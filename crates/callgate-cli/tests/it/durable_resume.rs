@@ -1800,7 +1800,7 @@ async fn until_file(held: &Path) {
 
 /// A `CALLGATE_TEST_STORE` hook holding at `stage` in a directory of its
 /// own under `setup`'s, named `name`: the hook and the directory.
-fn hold_hook(setup: &Setup, name: &str, stage: &str) -> (String, std::path::PathBuf) {
+fn hold_hook_named(setup: &Setup, name: &str, stage: &str) -> (String, std::path::PathBuf) {
     let dir = setup.path().join(name);
     std::fs::create_dir(&dir).expect("the hold's directory");
     (format!("hold:{stage}:{}", dir.display()), dir)
@@ -2269,8 +2269,8 @@ async fn app_006_589_two_finders_of_one_dead_holder_one_claims() {
     let setup = Setup::with_scenario(&slow_refund(5_000), "5m");
     let (approval, run_id) = killed_while_it_waits(&setup, &[]).await;
     setup.approve(&approval);
-    let (b_hook, b_hold) = hold_hook(&setup, "b-hold", "gone_proven");
-    let (c_hook, c_hold) = hold_hook(&setup, "c-hold", "gone_proven");
+    let (b_hook, b_hold) = hold_hook_named(&setup, "b-hold", "gone_proven");
+    let (c_hook, c_hold) = hold_hook_named(&setup, "c-hold", "gone_proven");
     let (b_child, b_client) = setup.serve(&[("CALLGATE_TEST_STORE", &b_hook)]).await;
     let (c_child, c_client) = setup.serve(&[("CALLGATE_TEST_STORE", &c_hook)]).await;
     let by_b = resume_as(&b_client, &run_id);
@@ -2317,7 +2317,7 @@ async fn app_006_589_a_row_claimed_between_the_proof_and_the_claim_is_not_taken(
     let setup = Setup::with_scenario(&slow_refund(20_000), "5m");
     let (approval, run_id) = killed_while_it_waits(&setup, &[]).await;
     setup.approve(&approval);
-    let (b_hook, b_hold) = hold_hook(&setup, "b-hold", "gone_proven");
+    let (b_hook, b_hold) = hold_hook_named(&setup, "b-hold", "gone_proven");
     let (b_child, b_client) = setup.serve(&[("CALLGATE_TEST_STORE", &b_hook)]).await;
     let (c_child, c_client) = setup.serve(&[]).await;
     let (b, by_c) = {
@@ -2374,7 +2374,7 @@ async fn app_006_589_a_start_that_races_a_sweep_keeps_its_own_file() {
     // there. Once C is killed and the request approved, B resumes the run
     // at once, which only a file of C's at that name can prove.
     let setup = Setup::new("5m", false, "");
-    let (c_hook, c_hold) = hold_hook(&setup, "c-hold", "own_file_made");
+    let (c_hook, c_hold) = hold_hook_named(&setup, "c-hold", "own_file_made");
     let c_env = [("CALLGATE_TEST_STORE", c_hook.as_str())];
     let c_held = c_hold.join("own_file_made-held");
     let c_start = setup.serve(&c_env);
@@ -2536,7 +2536,7 @@ async fn app_006_589_an_orderly_stop_under_a_claim_keeps_the_run_held_until_it_e
     let setup = Setup::with_scenario(&slow_refund(20_000), "0s");
     let (approval, run_id) = suspended(&setup).await;
     setup.approve(&approval);
-    let (hook, hold) = hold_hook(&setup, "a-hold", "stop_began,conclude");
+    let (hook, hold) = hold_hook_named(&setup, "a-hold", "stop_began,conclude");
     let (mut a_child, a_client) = setup.serve(&[("CALLGATE_TEST_STORE", &hook)]).await;
     let peer = a_client.peer().clone();
     let id = run_id.clone();
@@ -2646,8 +2646,8 @@ async fn app_006_589_two_finders_of_one_dead_claimer_one_takes_the_run() {
         .claimer
         .expect("A's claim");
 
-    let (b_hook, b_hold) = hold_hook(&setup, "b-hold", "gone_proven,conclude");
-    let (c_hook, c_hold) = hold_hook(&setup, "c-hold", "gone_proven");
+    let (b_hook, b_hold) = hold_hook_named(&setup, "b-hold", "gone_proven,conclude");
+    let (c_hook, c_hold) = hold_hook_named(&setup, "c-hold", "gone_proven");
     let (b_child, b_client) = setup.serve(&[("CALLGATE_TEST_STORE", &b_hook)]).await;
     let (c_child, c_client) = setup.serve(&[("CALLGATE_TEST_STORE", &c_hook)]).await;
     let (b, c, b_name, still) = {
@@ -2831,7 +2831,7 @@ async fn app_006_589_a_start_sweep_never_makes_a_proof_read_alive() {
     crate::support::until_let_go(setup.path(), &run_id).await;
     setup.approve(&approval);
     let (b_child, b_client) = setup.serve(&[]).await;
-    let (c_hook, c_hold) = hold_hook(&setup, "c-hold", "sweep_in_hand");
+    let (c_hook, c_hold) = hold_hook_named(&setup, "c-hold", "sweep_in_hand");
     let c_env = [("CALLGATE_TEST_STORE", c_hook.as_str())];
     let c_held = c_hold.join("sweep_in_hand-held");
     let c_start = setup.serve(&c_env);
@@ -3006,7 +3006,7 @@ async fn app_006_589_a_refused_end_that_takes_nothing_answers_run_resuming() {
     let (approval, run_id) = suspended(&setup).await;
     let denied = setup.callgate(&["approvals", "deny", &approval]);
     assert_eq!(denied.code, Some(0), "deny: {}", denied.stderr);
-    let (hook, hold) = hold_hook(&setup, "b-hold", "sweep_held,end_begin");
+    let (hook, hold) = hold_hook_named(&setup, "b-hold", "sweep_held,end_begin");
     let (child, client) = setup.serve(&[("CALLGATE_TEST_STORE", &hook)]).await;
     let answer = {
         let by_b = resume_as(&client, &run_id);
