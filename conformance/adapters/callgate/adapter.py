@@ -410,6 +410,35 @@ class Adapter(BaseAdapter):
                     f"callgate {' '.join(args)} failed ({done.returncode}): {done.stderr.strip()}"
                 )
 
+    def doctor(self) -> list[str]:
+        """``callgate doctor --json`` with this attempt's config, the
+        profile's, before a published run's checks (#236). Each check it
+        reports ``fail`` is named with its message; a ``warn`` stops nothing.
+        Its ``sandbox`` check starts the type checker as ``serve`` does, so a
+        binary the run lacks is named here, not found as scripts that all
+        ran unchecked."""
+        assert self.config_path is not None
+        done = subprocess.run(
+            [self._callgate(), "doctor", "--json", "--config", str(self.config_path)],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            env=self._env(),
+        )
+        try:
+            document = json.loads(done.stdout)
+            checks = document["checks"]
+        except (ValueError, KeyError, TypeError):
+            return [f"`callgate doctor --json` gave no JSON document (exit {done.returncode})"]
+        failed = [
+            f"`{check.get('name')}`: {check.get('message', '')}"
+            for check in checks
+            if isinstance(check, dict) and check.get("status") == "fail"
+        ]
+        if done.returncode != 0 and not failed:
+            failed.append(f"`callgate doctor --json` exited {done.returncode} with no check failed")
+        return failed
+
     def _env(self) -> dict[str, str]:
         """callgate's environment: the attempt's, with its home, and the
         harness's ``TMPDIR`` when it has one, where callgate's workers'

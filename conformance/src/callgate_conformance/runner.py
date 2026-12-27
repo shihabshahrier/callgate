@@ -62,6 +62,17 @@ class Refused(Exception):
     """The run cannot start (before anything is written)."""
 
 
+class HarnessUnhealthy(BaseException):
+    """The harness's own check failed before the suite started (#236): the
+    run stops as an environment error. A ``BaseException``, so that no
+    attempt's ``except Exception``, which keeps an adapter's failure as
+    evidence, takes it for one check's."""
+
+    def __init__(self, failed: list[str]) -> None:
+        super().__init__("; ".join(failed))
+        self.failed = failed
+
+
 @dataclass
 class RunOptions:
     adapter: Path
@@ -79,6 +90,9 @@ class RunOptions:
     #: ``False`` removes every claim from the manifest (self-test).
     claims: bool = True
     image: str | None = None
+    #: Before the first check, the harness checks itself (its adapter's
+    #: ``doctor``), and a failure stops the run (#236). The VM's run sets it.
+    doctor: bool = False
 
 
 @dataclass
@@ -88,6 +102,8 @@ class _Services:
     service: RunnerService
     model: ScriptedModel
     listeners: Listeners
+    #: Whether the harness has checked itself in this run (``doctor``).
+    doctored: bool = False
 
     def close(self) -> None:
         self.approver.close()
@@ -175,6 +191,11 @@ class Runner:
         try:
             for check in checks:
                 results.append(self._check(check.id, manifest, adapter, services))
+        except HarnessUnhealthy as stop:
+            raise Refused(
+                "environment: before the suite started, the harness's own check failed: "
+                + "; ".join(stop.failed)
+            ) from None
         finally:
             services.close()
         self._copy_adapter(options.adapter)
@@ -526,6 +547,14 @@ class _Attempt:
         self.services.service.hooks = hooks
         attempt = Attempt(self.check, self.home, self.directory, self.fixture, self._env())
         self.configured = self.adapter.configure(setup, attempt, self.options.profile)
+        if self.options.doctor and not self.services.doctored:
+            # Once a run, with the first check's harness as configured,
+            # before it starts (#236).
+            self.services.doctored = True
+            failed = self.adapter.doctor()
+            self.collector.record("control", action="doctor", failed=failed)
+            if failed:
+                raise HarnessUnhealthy(failed)
         config_dir = self.directory / "config"
         config_dir.mkdir(exist_ok=True)
         for path in self.configured.files:

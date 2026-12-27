@@ -81,6 +81,12 @@ A run:
 - In the VM, the suite runs as the user `conformance`, in scripted mode,
   with callgate's adapter and the default profile, 3 repetitions
   (`--profile`, `--repetitions`). `--check` takes only an id the suite has.
+  Before the first check, the harness checks itself (`--doctor`): for
+  callgate, `callgate doctor --json` with the profile's config, as the
+  first check's attempt writes it. A check that is `fail` stops the run as
+  an environment error naming it, so a binary the VM lacks (as the type
+  checker did in the run at `7ffa13e6`) is never found only as scripts that
+  all ran unchecked (#236).
   Then root puts the results in place (below), and the VM powers off.
 
 A path QEMU takes in an option (the results directory, the run's scratch)

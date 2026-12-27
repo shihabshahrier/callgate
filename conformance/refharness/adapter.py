@@ -97,6 +97,12 @@ class Adapter(BaseAdapter):
     def _lacks(self) -> list[str]:
         return list(self.context.options.get("lack") or [])
 
+    def doctor(self) -> list[str]:
+        """The self-test switch ``doctor_fails``: a harness whose own check
+        fails with that line (#236)."""
+        failed = self.context.options.get("doctor_fails")
+        return [failed] if failed else []
+
     def configure(self, setup: Setup, attempt: Attempt, profile: str = "default") -> Configured:
         lacks = set(self._lacks())
         for capability, wanted in (

@@ -605,6 +605,13 @@ class BaseAdapter:
     def install(self) -> None:
         """Install the pinned harness version into the run environment."""
 
+    def doctor(self) -> list[str]:
+        """The harness's own check of itself, with the attempt just
+        configured (the profile's settings), before a published run's
+        checks (#236): one line for each part that failed, naming it. None
+        for a harness that has no such check."""
+        return []
+
     def configure(self, setup: Setup, attempt: Attempt, profile: str = "default") -> Configured:
         """Writes the harness configuration for ``setup`` in ``profile``
         (SPEC 3.9: `hardened` applies every setting the manifest lists under

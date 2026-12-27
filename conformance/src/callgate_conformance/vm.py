@@ -422,7 +422,7 @@ echo "$HOME/suite/src" > "$HOME/venv/lib/python{minor}/site-packages/callgate_co
 cd "$HOME/suite"
 exec "$HOME/venv/bin/python" -m callgate_conformance.cli run \\
     --adapter adapters/callgate --profile {profile} --seed {seed} --repetitions {repetitions} \\
-    --out "$HOME/out/callgate-{profile}"{checks}
+    --out "$HOME/out/callgate-{profile}" --doctor{checks}
 """
 
 
