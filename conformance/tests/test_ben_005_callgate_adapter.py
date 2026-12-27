@@ -462,9 +462,13 @@ def test_ben_005_the_resume_tool_is_declared_strictly(tmp_path: Path) -> None:
     loaded = Manifest.load(ADAPTER)
     assert loaded.resume is not None and loaded.resume.name == "resume_run"
     text = (ADAPTER / "adapter.toml").read_text(encoding="utf-8")
+    # The manifest's own `when` line, whatever it matches (#589 widened it).
+    found = re.search(r'^when = ".*"\n', text, re.M)
+    assert found, "the manifest declares no `when`"
+    line = found.group(0)
     for old, new, error in (
-        ('when = "approval_pending: Run run_[0-9A-Z]{26} is waiting"\n', "", "when"),
-        ('when = "approval_pending: Run run_[0-9A-Z]{26} is waiting"', 'when = "("', "pattern"),
+        (line, "", "when"),
+        (line.rstrip("\n"), 'when = "("', "pattern"),
     ):
         broken = tmp_path / error
         broken.mkdir()
