@@ -1058,16 +1058,20 @@ async fn app_001_a_script_the_parser_refuses_or_that_passes_a_bound_is_a_script_
     let setup = Setup::new("");
     let (child, client) = setup.serve(&[]).await;
     let mut wrong = Vec::new();
-    for (case, code) in [
+    // 10,001 sites of `shop.get_order` are past the byte bound (#580), so
+    // the host refuses them by their length first; the walk's own bound is
+    // held below it (`callgate-catalog`'s `app_001_bounds_and_refusals_are_errors`).
+    for (case, code, expected) in [
         (
             "unparseable",
             "shop.refund(order='o-1', amount=5\nprint(\n".to_owned(),
+            "script_error",
         ),
-        ("nesting over 200", deep),
-        ("over 10,000 sites", many),
+        ("nesting over 200", deep, "script_error"),
+        ("over 10,000 sites", many, "limit_exceeded"),
     ] {
         let answer = run(&client, &code).await;
-        if answer["structuredContent"]["code"] != "script_error" {
+        if answer["structuredContent"]["code"] != expected {
             wrong.push(format!(
                 "{case}: {}",
                 answer.to_string().chars().take(400).collect::<String>()
@@ -1087,11 +1091,19 @@ async fn app_001_a_script_the_parser_refuses_or_that_passes_a_bound_is_a_script_
 /// worker's names the depth it measured. Both runs end in the journal the
 /// same way, `failed` with code `script_error` and no `failure`, `output`
 /// or `limit`, so `runs show` reads them alike. A script after each runs.
+///
+/// Within the byte bound (#580) the scan's own counts refuse every valid
+/// script that deep first, and the worker then names no depth. Behind the
+/// reviewer's prefix (8110535021) the scan reads one string to the end,
+/// so a chain of unary `-` reaches the parse on both paths and its depth
+/// is measured. Before #580 this was 5,600 steps of `1 or 1 and 1 <
+/// lambda: `, 128,806 bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exe_003_a_script_past_the_depth_bound_ends_alike_with_or_without_a_plan() {
-    // 5,600 steps of four levels each (`or`, `and`, `<` and the lambda):
-    // valid Python about 22,400 levels deep, past `MAX_DEPTH`, 22,000.
-    let code = format!("x = {}1\n", "1 or 1 and 1 < lambda: ".repeat(5_600));
+    // 22,100 levels of unary `-` under the prefix's few: past `MAX_DEPTH`,
+    // 22,000, and within 23,000.
+    let code = format!("x = f\"\"\"{{\"\"\"\ny = {}1\n", "-".repeat(22_100));
+    assert!(code.len() <= callgate_proto::MAX_SCRIPT_BYTES);
     let mut ends = Vec::new();
     for (path, setup) in [
         ("the plan", Setup::new("")),
@@ -1161,20 +1173,23 @@ async fn exe_003_a_script_past_the_depth_bound_ends_alike_with_or_without_a_plan
 }
 
 /// Test b of the architect's comment 8045485017 on #251 (#486): scripts
-/// of at most 1 MiB, the largest `execute_code` takes, whose syntax-error
-/// trees are as deep as the scan lets a line be long, parsed and measured
-/// on `serve`'s own plan thread. The shapes: attributes with no name
-/// (`a.. ..`, `a.().()`, `a.[0].[0]`), yields after commas, closers of
-/// another kind (`f(],f(]`), and `or`, `and` and `<` under lambdas, as
-/// lines of as many steps as the scan passes, and the last as one line
-/// just past the depth bound of 22,000. Each answer is a `script_error`,
-/// `serve` does not abort, and a script after them runs.
+/// filling the byte bound, the largest `execute_code` takes (64 KiB since
+/// #580, 1 MiB before), whose syntax-error trees are as deep as the scan
+/// lets a line be long, parsed and measured on `serve`'s own plan thread.
+/// The shapes: attributes with no name (`a.. ..`, `a.().()`, `a.[0].[0]`),
+/// yields after commas, closers of another kind (`f(],f(]`), and `or`,
+/// `and` and `<` under lambdas, as lines of as many steps as the scan
+/// passes, or as fit in the byte bound, and one line just past the depth
+/// bound of 22,000. Each answer is a `script_error`, `serve` does not
+/// abort, and a script after them runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_001_a_script_whose_tree_is_too_deep_is_a_script_error_and_serve_lives_on() {
-    const MIB: usize = 1024 * 1024;
+    const BOUND: usize = callgate_proto::MAX_SCRIPT_BYTES;
+    // Lines of `steps` steps, or of as many as fit in the byte bound.
     let lines = |head: &str, step: &str, steps: usize| {
+        let steps = steps.min((BOUND - head.len() - 1) / step.len());
         let line = format!("{head}{}\n", step.repeat(steps));
-        line.repeat(MIB / line.len())
+        line.repeat(BOUND / line.len())
     };
     // The step counts are fixed numbers, and two bounds make each row what
     // its name says (point 3 of the tester's read of #494, 8054744989).
@@ -1186,10 +1201,14 @@ async fn app_001_a_script_whose_tree_is_too_deep_is_a_script_error_and_serve_liv
     //   after the first. `f(],` is one `(`. `1 or 1 and 1 < lambda: ` is
     //   one `lambda`, as `or`, `and` and `<` do not count. If `MAX_CHAIN`
     //   moves, these are no longer the longest lines the scan passes.
-    // - The last row is one line of 5,600 steps, four levels each (`or`,
-    //   `and`, `<` and the lambda), about 22,400 deep: just past
-    //   `MAX_DEPTH`, 22,000. If `MAX_DEPTH` moves past it, the row is no
-    //   longer past the bound.
+    //   At the byte bound, a line of yields or of lambdas at the line
+    //   bound does not fit (90,000 and 230,000 bytes): those rows are one
+    //   line of as many steps as fit.
+    // - The last row is one line of 22,100 unary `-` behind the reviewer's
+    //   prefix (8110535021), which hides it from the scan: just past
+    //   `MAX_DEPTH`, 22,000. Before #580 it was 5,600 steps of four levels
+    //   each (`or`, `and`, `<` and the lambda), 128,806 bytes. If
+    //   `MAX_DEPTH` moves past it, the row is no longer past the bound.
     let shapes = [
         ("attributes with no name", lines("x = a", ".. ", 5_000)),
         (
@@ -1210,15 +1229,19 @@ async fn app_001_a_script_whose_tree_is_too_deep_is_a_script_error_and_serve_liv
             lines("x = ", "1 or 1 and 1 < lambda: ", 10_000),
         ),
         (
-            "or, and and < under lambdas, past the bound",
-            format!("x = {}1\n", "1 or 1 and 1 < lambda: ".repeat(5_600)),
+            "a unary chain behind the reviewer's prefix, past the bound",
+            format!("x = f\"\"\"{{\"\"\"\ny = {}1\n", "-".repeat(22_100)),
         ),
     ];
     let setup = Setup::new("");
     let (mut child, client) = setup.serve(&[]).await;
     let mut wrong = Vec::new();
     for (shape, code) in shapes {
-        assert!(code.len() <= MIB, "{shape}: {} bytes", code.len());
+        assert!(
+            !code.is_empty() && code.len() <= BOUND,
+            "{shape}: {} bytes",
+            code.len()
+        );
         let answer = run(&client, &code).await;
         if answer["structuredContent"]["code"] != "script_error" {
             wrong.push(format!(
@@ -2557,17 +2580,15 @@ async fn exe_003_a_script_past_a_pre_scan_bound_ends_alike_with_or_without_a_pla
             format!("x = a{}\n", ".b".repeat(10_001)),
             "chains more than 10000 operators",
         ),
-        // Four groups of 7,000 additions, each closed under the next: no
-        // level holds more than 7,000 operators at once and the nesting is
-        // 4, but each closed group lies under what follows it, so the
+        // Three groups of 8,000 additions, each closed under the next: no
+        // level holds more than 8,000 operators at once and the nesting is
+        // 3, but each closed group lies under what follows it, so the
         // scan's estimate passes 22,000 (prescan.rs, "Depth"). The plan
-        // answers it as nesting too deep.
+        // answers it as nesting too deep. 48,012 bytes, within the byte
+        // bound (the tester's shape, 8111288206 on #517).
         (
             "the depth estimate",
-            format!(
-                "x = ((((1{}\n",
-                format!("{})", " + 1".repeat(7_000)).repeat(4)
-            ),
+            format!("x = (((1{}\n", format!("{})", "+1".repeat(8_000)).repeat(3)),
             "more than 200 levels of brackets and blocks, or a syntax tree more than 22000 \
              levels deep",
         ),
@@ -2630,6 +2651,397 @@ async fn exe_003_a_script_past_a_pre_scan_bound_ends_alike_with_or_without_a_pla
         assert_eq!(
             ends[0].2, ends[1].2,
             "{shape}: the two runs end differently"
+        );
+    }
+}
+
+/// The names under `root` that callgate made: `serve`'s home and each
+/// worker's scratch directory. A worker replaced has a new one.
+fn made_by_callgate(root: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(root)
+        .expect("list the scratch root")
+        .map(|entry| {
+            entry
+                .expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name.starts_with("callgate-"))
+        .collect();
+    names.sort();
+    names
+}
+
+/// #567, criterion 4, through `callgate serve` and a real worker: a script
+/// whose parse ended the process that parsed it. A `yield` list nests
+/// through its commas past the parser's stack, then the parser drops a
+/// deep argument on one of its own segments. With a channel the plan's
+/// extractor parses it in `serve`; with none the worker does. Neither
+/// dies: the next script is answered by the same `serve`, on the same
+/// worker (one in the pool, and no scratch directory of a replacement).
+/// At the sizes #567 found, in a debug build and in a release one, the
+/// script is past the byte bound and refused by its length (#580; refused
+/// by its depth, and past `T`, before it). Filling the byte bound it is
+/// parsed, and answered `script_error`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_script_that_ended_its_parser_is_refused_and_serve_and_its_worker_go_on() {
+    let shape = |outer: usize, inner: usize| {
+        format!(
+            "x = {}f({}yield 1 = 1)\n",
+            "yield 1, ".repeat(outer),
+            "yield 1, ".repeat(inner)
+        )
+    };
+    let mut inner = 1;
+    while shape((inner + 1) * 4, inner + 1).len() <= callgate_proto::MAX_SCRIPT_BYTES {
+        inner += 1;
+    }
+    let too_long = format!("more than the {} bytes", callgate_proto::MAX_SCRIPT_BYTES);
+    let shapes = [
+        (
+            "the debug build's sizes",
+            shape(20_000, 5_000),
+            "limit_exceeded",
+            too_long.as_str(),
+        ),
+        (
+            "the release build's sizes",
+            shape(60_000, 25_000),
+            "limit_exceeded",
+            too_long.as_str(),
+        ),
+        (
+            "filling the byte bound",
+            shape(inner * 4, inner),
+            "script_error",
+            "",
+        ),
+    ];
+    for (size, code, expected, words) in &shapes {
+        for (path, approvals) in [
+            (
+                "the plan",
+                "[approvals]\nchannels = [\"terminal\"]\ntimeout = \"60s\"\n",
+            ),
+            ("the worker", ""),
+        ] {
+            let at = format!("{size}, {path}");
+            let setup = Setup::with_approvals(approvals, "[execute]\npool_size = 1\n", "");
+            let (mut child, client) = setup.serve(&[]).await;
+            let warm = run(&client, "print('warm')\n").await;
+            assert!(warm.to_string().contains("warm"), "{at}: {warm}");
+            let workers = made_by_callgate(setup.path());
+            let answer = run(&client, code).await;
+            assert_eq!(
+                answer["structuredContent"]["code"], *expected,
+                "{at}: {answer}"
+            );
+            let text = answer["content"][0]["text"].as_str().expect("text");
+            if *expected == "script_error" {
+                // With a channel the plan refuses it before any worker; with
+                // none the worker's own parser (Monty's nesting check) does.
+                let start = if path == "the plan" {
+                    "script_error: The script was not run: "
+                } else {
+                    "script_error: The script does not parse at line 1: SyntaxError: Source is \
+                     too deeply nested."
+                };
+                assert!(text.starts_with(start), "{at}: {text}");
+            }
+            assert!(text.contains(words), "{at}: {text}");
+            let after = run(&client, "print('still here')\n").await;
+            assert!(after.to_string().contains("still here"), "{at}: {after}");
+            assert!(
+                child.try_wait().expect("serve's status").is_none(),
+                "{at}: serve ended"
+            );
+            assert_eq!(
+                made_by_callgate(setup.path()),
+                workers,
+                "{at}: the worker was replaced"
+            );
+            stop(child, client).await;
+        }
+    }
+}
+/// The reviewer's repro behind `x = f"""{"""` (8110535021 on #580): the
+/// scan reads the second `"""` as a string never closed, one token to the
+/// end; the parser re-lexes it and parses the rest as code. `brackets`
+/// brackets left open, then `f(` around `yields` yields that the parser
+/// drops at `= 1`.
+fn hidden_repro(brackets: usize, yields: usize) -> String {
+    format!(
+        "x = f\"\"\"{{\"\"\"\ny = {}f({}yield 1 = 1)\n",
+        "(".repeat(brackets),
+        "yield 1, ".repeat(yields)
+    )
+}
+
+/// #567, the architect's ruling 8110750378 on #580 (finding 1), through
+/// `callgate serve` with a channel (the plan's extractor parses the script
+/// in `serve`) and with none (a real worker, one in the pool): the
+/// reviewer's hidden text, which ended `serve` at `67cb64c9`. Within the
+/// byte bound of 64 KiB (brackets left open to the end) it is read and
+/// refused as a `script_error`. Past it, the script of the debug build
+/// (295,032 bytes) is refused by the host with `limit_exceeded`
+/// (`script_bytes`, 65,536), before the plan and before any worker. Either
+/// way the next script is answered by the same `serve`, on the same worker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_the_reviewers_hidden_text_is_answered_and_serve_and_its_worker_go_on() {
+    let within = {
+        let rest = hidden_repro(0, 0).len();
+        hidden_repro(64 * 1024 - rest, 0)
+    };
+    assert_eq!(within.len(), 64 * 1024);
+    let past = hidden_repro(250_000, 5_000);
+    assert_eq!(past.len(), 295_032);
+    for (size, code, expected) in [
+        ("within 64 KiB", &within, "script_error"),
+        ("past 64 KiB", &past, "limit_exceeded"),
+    ] {
+        for (path, approvals) in [
+            (
+                "the plan",
+                "[approvals]\nchannels = [\"terminal\"]\ntimeout = \"60s\"\n",
+            ),
+            ("the worker", ""),
+        ] {
+            let at = format!("{size}, {path}");
+            let setup = Setup::with_approvals(approvals, "[execute]\npool_size = 1\n", "");
+            let (mut child, client) = setup.serve(&[]).await;
+            let warm = run(&client, "print('warm')\n").await;
+            assert!(warm.to_string().contains("warm"), "{at}: {warm}");
+            let workers = made_by_callgate(setup.path());
+            let answer = run(&client, code).await;
+            assert_eq!(
+                answer["structuredContent"]["code"], expected,
+                "{at}: {answer}"
+            );
+            if expected == "limit_exceeded" {
+                let details = &answer["structuredContent"]["details"];
+                assert_eq!(details["limit"], "script_bytes", "{at}: {answer}");
+                assert_eq!(details["limit_bytes"], 64 * 1024, "{at}: {answer}");
+                assert_eq!(details["script_bytes"], 295_032, "{at}: {answer}");
+            }
+            let after = run(&client, "print('still here')\n").await;
+            assert!(after.to_string().contains("still here"), "{at}: {after}");
+            assert!(
+                child.try_wait().expect("serve's status").is_none(),
+                "{at}: serve ended"
+            );
+            assert_eq!(
+                made_by_callgate(setup.path()),
+                workers,
+                "{at}: the worker was replaced"
+            );
+            stop(child, client).await;
+        }
+    }
+}
+
+/// #567, the architect's ruling 8110955972 on #580, point 2: text a script
+/// builds while it runs and hands to `exec` is parsed by the worker's
+/// interpreter, which no bound on the script's own text reaches (#584,
+/// after this). What holds today, for the reviewer's `exec` repro
+/// (8110535021), 165 bytes: whatever becomes of its worker, `serve` goes
+/// on, and the next script gets a worker and runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_script_whose_exec_may_end_its_worker_leaves_serve_running_and_the_next_script_a_worker()
+ {
+    const EXEC: &str = r#"try:
+    exec('x = f"""{"""\ny = ' + '(' * 250000 + 'f(' + 'yield 1, ' * 5000 + 'yield 1 = 1)')
+except SyntaxError as e:
+    print('SyntaxError', str(e)[:80])
+'end'
+"#;
+    let setup = Setup::with_approvals("", "[execute]\npool_size = 1\n", "");
+    let (mut child, client) = setup.serve(&[]).await;
+    let answer = run(&client, EXEC).await;
+    let after = run(&client, "print('still here')\n").await;
+    assert!(
+        after.to_string().contains("still here"),
+        "after {answer}: {after}"
+    );
+    assert!(
+        child.try_wait().expect("serve's status").is_none(),
+        "serve ended: {answer}"
+    );
+    stop(child, client).await;
+}
+
+/// Waits until `path` exists, at most [`LIMIT`].
+async fn appears(path: &Path) {
+    let deadline = tokio::time::Instant::now() + LIMIT;
+    while !path.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{} never appeared",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// #567, the ruling on its reserve: a plan read takes a slot, one for each
+/// of the type checker's (the pool's size, 1 here), and the wait for it
+/// and the read together stay within the type check's bound, the smaller of
+/// 10 s and the run's `wall_ms`. A read is held in its slot by the test
+/// stage `plan_read`.
+///
+/// With the slot held, a second `execute_code` waits, and runs once the
+/// held read ends. With `wall_ms = 1500`, a second one is refused at its
+/// bound with `executor_unavailable` (the architect's ruling 8102432248:
+/// nothing ran, and the same script may be run again), and its run ends
+/// once; the held read's own bound passes too, and it is refused the same
+/// way, its run ended once. Its thread keeps the slot until it ends; then
+/// the slot is free again, and the next script runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_plan_read_waits_for_a_slot_within_the_type_checks_bound_and_is_refused_past_it()
+{
+    let approvals = "[approvals]\nchannels = [\"terminal\"]\ntimeout = \"60s\"\n";
+
+    // A wait, then the read.
+    let setup = Setup::with_approvals(approvals, "[execute]\npool_size = 1\n", "");
+    let hold = format!("hold:plan_read:{}", setup.path().display());
+    let (child, client) = setup.serve(&[("CALLGATE_TEST_STORE", &hold)]).await;
+    let first = script_in_background(&client, "print('first')\n");
+    appears(&setup.path().join("plan_read-held")).await;
+    let second = script_in_background(&client, "print('second')\n");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        !second.is_finished(),
+        "the second read did not wait for the slot"
+    );
+    std::fs::write(setup.path().join("plan_read-release"), b"").expect("release");
+    for (handle, printed) in [(first, "first"), (second, "second")] {
+        let answer = result_of(&handle.await.expect("the call"));
+        assert!(answer.to_string().contains(printed), "{printed}: {answer}");
+    }
+    stop(child, client).await;
+
+    // Past the bound.
+    let setup = Setup::with_approvals(
+        approvals,
+        "[execute]\npool_size = 1\n\n[execute.limits]\nwall_ms = 1500\n",
+        "",
+    );
+    let hold = format!("hold:plan_read:{}", setup.path().display());
+    let (child, client) = setup.serve(&[("CALLGATE_TEST_STORE", &hold)]).await;
+    let held = script_in_background(&client, "print('held')\n");
+    appears(&setup.path().join("plan_read-held")).await;
+    let busy = "executor_unavailable: callgate is reading as many scripts as it reads at \
+                once, so the script did not start. Nothing ran and nothing was sent. Run the \
+                script again.";
+    let asked = std::time::Instant::now();
+    let refused = run(&client, "print('refused')\n").await;
+    let took = asked.elapsed();
+    assert_eq!(
+        refused["structuredContent"]["code"], "executor_unavailable",
+        "{refused}"
+    );
+    // At `wall_ms`, not at the type check's 10 s.
+    assert!(
+        took >= Duration::from_millis(1500) && took < Duration::from_secs(9),
+        "refused after {took:?}"
+    );
+    let text = refused["content"][0]["text"].as_str().expect("text");
+    assert!(text.starts_with(busy), "{text}");
+    let refused_run = refused["structuredContent"]["details"]["run_id"]
+        .as_str()
+        .expect("the refused run's id")
+        .to_owned();
+    let held = result_of(&held.await.expect("the call"));
+    assert_eq!(
+        held["structuredContent"]["code"], "executor_unavailable",
+        "{held}"
+    );
+    let text = held["content"][0]["text"].as_str().expect("text");
+    assert!(text.starts_with(busy), "{text}");
+    let held_run = held["structuredContent"]["details"]["run_id"]
+        .as_str()
+        .expect("the held run's id")
+        .to_owned();
+    std::fs::write(setup.path().join("plan_read-release"), b"").expect("release");
+    let deadline = tokio::time::Instant::now() + LIMIT;
+    let next = loop {
+        let next = run(&client, "print('next')\n").await;
+        if next.to_string().contains("next") || tokio::time::Instant::now() > deadline {
+            break next;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert!(
+        next.to_string().contains("next"),
+        "the slot came back: {next}"
+    );
+    stop(child, client).await;
+    let entries = crate::support::journal_entries(setup.path()).await;
+    for run_id in [&refused_run, &held_run] {
+        let ends = entries
+            .iter()
+            .filter(|e| &e.run_id == run_id && e.kind == callgate_journal::EntryKind::RunFinished)
+            .count();
+        assert_eq!(ends, 1, "run {run_id} ends once");
+    }
+}
+
+/// #567, the stop: with the one slot held (the test stage `plan_read`)
+/// and a second script waiting for it, `serve`'s stop (SIGTERM) refuses
+/// both reads at once, with #383's `executor_unavailable` ("callgate is
+/// stopping, so the script did not start"; the architect's ruling
+/// 8102432248). Each of the two runs ends once, with that code, while the
+/// stop waits for its runs: the
+/// journal is still open, and the held read's thread is still held. Then
+/// the thread is let go, and `serve` exits by itself, with 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_plan_reads_under_way_when_serve_stops_are_refused_and_their_runs_end_once() {
+    let approvals = "[approvals]\nchannels = [\"terminal\"]\ntimeout = \"60s\"\n";
+    let setup = Setup::with_approvals(approvals, "[execute]\npool_size = 1\n", "");
+    let hold = format!("hold:plan_read:{}", setup.path().display());
+    let (mut child, client) = setup.serve(&[("CALLGATE_TEST_STORE", &hold)]).await;
+    let held = script_in_background(&client, "print('held')\n");
+    appears(&setup.path().join("plan_read-held")).await;
+    let waiting = script_in_background(&client, "print('waiting')\n");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!waiting.is_finished(), "the second read did not wait");
+    crate::durable_resume::sigterm(&child);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let ended = loop {
+        let entries = crate::support::journal_entries(setup.path()).await;
+        let runs: std::collections::BTreeSet<String> = entries
+            .iter()
+            .filter(|e| e.kind == callgate_journal::EntryKind::RunStarted)
+            .map(|e| e.run_id.clone())
+            .collect();
+        let ends: Vec<&callgate_journal::Entry> = entries
+            .iter()
+            .filter(|e| e.kind == callgate_journal::EntryKind::RunFinished)
+            .collect();
+        if runs.len() == 2 && ends.len() >= 2 {
+            break (runs, ends.into_iter().cloned().collect::<Vec<_>>());
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the runs did not end within 15 s of the stop: {} started, {} ended",
+            runs.len(),
+            ends.len()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    std::fs::write(setup.path().join("plan_read-release"), b"").expect("release");
+    crate::durable_resume::exited_in_order(&mut child, "serve").await;
+    held.abort();
+    waiting.abort();
+    drop(client);
+    let (runs, ends) = ended;
+    for run_id in &runs {
+        let mine: Vec<&callgate_journal::Entry> =
+            ends.iter().filter(|e| &e.run_id == run_id).collect();
+        assert_eq!(mine.len(), 1, "run {run_id} ends once: {mine:?}");
+        assert_eq!(
+            mine[0].data["code"], "executor_unavailable",
+            "{run_id}: {mine:?}"
         );
     }
 }

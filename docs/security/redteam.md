@@ -79,6 +79,7 @@ Each parser of untrusted input has a fuzz target (TRU-003; testing.md, "Fuzzing"
 | `server_messages` | A2: any JSON-RPC message a downstream server sends |
 | `client_messages` | Any JSON-RPC message a client sends the front end |
 | `repeated_keys` | A2 and a client: a message that repeats a key, to be read two ways (#336) |
+| `journal_entry` | Whoever can write the store: an entry changed to a text another reader reads as something else (#425) |
 | `tools_list_pages` | A2; "Resource exhaustion": `tools/list` pages against the listing caps (CON-003) |
 | `http_body` | A2; "Resource exhaustion": an HTTP answer body, whatever length it declares (CON-001) |
 | `meta_tool_arguments` | A3; "Secret exfiltration" (#146): the meta-tools' arguments, and the errors that quote them |
@@ -91,6 +92,8 @@ Each parser of untrusted input has a fuzz target (TRU-003; testing.md, "Fuzzing"
 | `redact_json` | A2, "Secret exfiltration" (CRD-003): an all-digit secret written as a JSON number in any notation, or as a number string, anywhere in a JSON value the redactor reads |
 | `traceparent` | A client's `_meta.traceparent`, which becomes the parent of a run's exported span (JRN-006) |
 | `plan_extract` | A3 (the model writes scripts), "Resource exhaustion": any script the plan preview parses before it runs, against its bounds on nesting, chains and sites (APP-001) |
+| `plan_token_soup` | A3, "Resource exhaustion": scripts that nest in every way the parser does, up to the byte bound the parser's stack is sized from; a crash in the parse or in a drop it makes would end `serve` (APP-001, #567, #580) |
+| `stub_sections` | A2 (a server writes its `tools/list`), "Resource exhaustion": the stubs `serve` writes from it, which the checker parses with no byte bound; a section that is not valid Python could hide tokens from the pre-scan and pass the parser's stack (#580) |
 | `protected_paths` | I4 (GAT-002, #297): every string of a call's arguments, read as Node, Python, URL and C readers and the kernel's `/proc` and `/dev` links read it, against callgate's own files and directories; `cargo xtask protected-diff` runs the real readers in CI |
 | `policy_fixtures` | A fixture file for `callgate policy test`, which whoever sent the suite wrote (GAT-008) |
 | `policy_call` | A call for `callgate policy explain`, which may be built from a model's call or a server's tool (GAT-008) |

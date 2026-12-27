@@ -1161,7 +1161,7 @@ impl Calls {
                     at_ms: given,
                 })
                 .await;
-            if let Err(error) = self.journal.flush().await {
+            if let Err(error) = self.journal.flush_run(run_id).await {
                 tracing::warn!(run_id = %run_id, error = %error, "a grant could not be recorded, so it is not made; later calls ask");
                 continue;
             }
@@ -1930,7 +1930,10 @@ impl Calls {
         let logged = |error: &dyn fmt::Display| {
             tracing::warn!(run_id = %run_id, error = %error, "an ended run's journal cannot be read; a retry's result is withheld");
         };
-        self.journal.flush().await.map_err(|error| logged(&error))?;
+        self.journal
+            .flush_run(run_id)
+            .await
+            .map_err(|error| logged(&error))?;
         let entries = self
             .journal
             .entries(run_id)
@@ -2521,8 +2524,8 @@ impl Calls {
             .await;
         // Stored before the model hears of it, as a decision is (GAT-001):
         // a refused call is in the journal by the time its answer is read.
-        if let Err(error) = self.journal.flush().await {
-            tracing::warn!(error = %error, "a rejected call could not be stored");
+        if let Err(error) = self.journal.flush_run(&run_id).await {
+            tracing::warn!(run_id = %run_id, error = %error, "a rejected call could not be stored");
         }
         answer
     }

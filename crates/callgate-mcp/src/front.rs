@@ -254,6 +254,11 @@ pub type InputSender = tokio::sync::watch::Sender<Option<rmcp::model::InputRequi
 /// run and ends. A retry that drives the call waits for that end for a
 /// bounded time from then on ([`StoredWaits::until_suspending`]): the bound
 /// runs from the mark, not from the retry (item 2 of the review of #469).
+///
+/// And it says which requests the call hands with no live wait (#405): its
+/// run is stored waiting on them at once, as with a short wait of 0 s, so
+/// the call's `input_required` tells its client the run waits, and goes out
+/// only once the call has ended, its row free to resume.
 #[derive(Clone, Debug, Default)]
 pub struct StoredWaits(Arc<Waits>);
 
@@ -262,6 +267,8 @@ pub struct StoredWaits(Arc<Waits>);
 struct Waits {
     /// The requests the call noted.
     noted: std::sync::Mutex<Vec<String>>,
+    /// The requests the call hands with no live wait (#405).
+    at_once: std::sync::Mutex<Vec<String>>,
     /// When the call became suspending, on tokio's clock: set once, by the
     /// first mark, and never cleared.
     suspending: std::sync::OnceLock<tokio::time::Instant>,
@@ -336,6 +343,27 @@ impl StoredWaits {
             }
             marked.await;
         }
+    }
+
+    /// The call hands request `approval_id` with no live wait: its run is
+    /// stored waiting on it at once (#405). Noted before the request is
+    /// handed.
+    pub fn at_once(&self, approval_id: &str) {
+        self.0
+            .at_once
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(approval_id.to_owned());
+    }
+
+    /// Whether the call hands request `approval_id` with no live wait.
+    pub fn stores_at_once(&self, approval_id: &str) -> bool {
+        self.0
+            .at_once
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|noted| noted == approval_id)
     }
 
     fn noted(&self) -> std::sync::MutexGuard<'_, Vec<String>> {

@@ -216,7 +216,7 @@ async fn keeps_its_own_records(store: Arc<impl Both>) {
     let let_go = async |held: &Held, sequence| {
         a.call(stray(sequence)).await;
         a.leave_claim("run_1", held);
-        a.flush_leaving().await.expect("under its claim");
+        a.flush_leaving("run_1").await.expect("under its claim");
     };
     stored_run(&*store, &a, "run_1").await;
     // Stored again.

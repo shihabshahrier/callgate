@@ -34,6 +34,7 @@ mod pending;
 mod results;
 mod store;
 mod suspended;
+mod task;
 
 pub use approvals::{ApprovalItem, ApprovalRow, ApprovalState, ApprovalStore, GrantExpiry};
 
@@ -57,7 +58,7 @@ use serde_json::{Map, Value, json};
 use sha2::Sha256;
 use tokio::sync::{Notify, Semaphore, oneshot};
 
-pub use chain::{ChainError, render, verify_chain};
+pub use chain::{ChainError, ChainFault, is_grant_id, render, verify_chain};
 pub use checkpoint::{
     CHECKPOINT_FRAMES, CHECKPOINT_QUIET, PAST_B_WARN, TASK_LATE, WAL_BOUND, WAL_CLOSE_AT,
     WAL_FILE_LIMIT, WalCounts,
@@ -74,15 +75,18 @@ pub use pending::{PendingKind, PendingTool, PendingTools};
 pub use results::{
     MAX_RESULT_BYTES, RESULT_KEY_SECRET, ResultError, ResultKey, STUBS_SEQUENCE, SealedResult,
 };
+use task::{Ended, Watched};
+
 pub use store::{
-    CounterCharge, CounterState, Counters, DEFAULT_WALL_MS, DecodedEntries, Durability, GRACE_MS,
-    JournalReader, MemoryStore, PauseSeen, RunEntries, RunQuery, RunRow, SqliteStore, Store,
-    StoreError, UNDECODABLE_HASH, store_privacy, wal_path,
+    CheckedEntries, CounterCharge, CounterState, Counters, DEFAULT_WALL_MS, DecodedEntries,
+    Durability, EntryText, GRACE_MS, JournalReader, MemoryStore, PauseSeen, RunEntries, RunQuery,
+    RunRow, SqliteStore, Store, StoreError, UNDECODABLE_HASH, store_privacy, wal_path,
 };
 pub use suspended::{
     AlsoWaits, Claim, ConversationRun, Held, LEASE_GRACE_MS, MAX_JOIN_CANDIDATES, MAX_JOINS_SHOWN,
     MAX_STATE_BYTES, Proven, SuspendedJoin, SuspendedRow, SuspendedScript, SuspendedStore,
 };
+pub use task::TaskEnd;
 
 use chain::{entry_hash, hex, hex_sha256};
 
@@ -916,6 +920,38 @@ pub struct ApprovalRecordItem {
     pub site: Option<SiteRecord>,
 }
 
+/// A call site that refused its script at the plan preview (APP-001, #510;
+/// data.md, "Phase 2 records"): one `site_refused` record per certain deny
+/// or protected path, before the run's end. No worker ran the script, so
+/// the site has no call and no `decision`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefusedSite {
+    /// The run.
+    pub run_id: String,
+    /// The tool, as `server.tool`.
+    pub tool: String,
+    /// The site's arguments, as a plan's request shows them: redacted, a
+    /// dynamic one as `"dynamic(<expression text>)"`.
+    pub arguments: Value,
+    /// Their hash, or their MAC when anything in them is redacted; `None`
+    /// for a site whose arguments are not all literal.
+    pub args: Option<BoundArgs>,
+    /// Why: `denied` or `protected_path`.
+    pub code: String,
+    /// The rules that matched; none for a protected path.
+    pub rules: Vec<String>,
+    /// The rule that decided; `None` when no rule allows the call, and for
+    /// a protected path.
+    pub rule: Option<String>,
+    /// The hash of the policy those rules are in, as a `decision` holds it.
+    pub policy_hash: String,
+    /// Where the site is, and what the preview made of it.
+    pub site: SiteRecord,
+    /// On the last record of a script with more such sites than are
+    /// recorded, how many were left out.
+    pub more: Option<u64>,
+}
+
 /// An answer whose token authorized nothing (APP-003, ruling 3 on #215):
 /// one `approval_invalid` record in the run that asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1087,6 +1123,9 @@ pub enum EntryKind {
     /// A grant revoked (APP-004).
     GrantRevoked,
     GrantInvalid,
+    /// A call site that refused its script at the plan preview, before any
+    /// worker ran it (#510).
+    SiteRefused,
     /// A script that ran without its type check, and why (EXE-005).
     TypeCheck,
 }
@@ -1095,7 +1134,7 @@ impl EntryKind {
     /// The kind as stored: `run_started`, `call`, `decision`, `result`,
     /// `run_finished`, `read_output`, `approval`, `approval_invalid`,
     /// `approval_delivery_failed`, `replayed`, `run_state`, `grant`,
-    /// `grant_revoked` or `type_check`.
+    /// `grant_revoked`, `grant_invalid`, `site_refused` or `type_check`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::RunStarted => "run_started",
@@ -1112,6 +1151,7 @@ impl EntryKind {
             Self::Grant => "grant",
             Self::GrantRevoked => "grant_revoked",
             Self::GrantInvalid => "grant_invalid",
+            Self::SiteRefused => "site_refused",
             Self::TypeCheck => "type_check",
         }
     }
@@ -1136,6 +1176,7 @@ impl FromStr for EntryKind {
             "grant" => Self::Grant,
             "grant_revoked" => Self::GrantRevoked,
             "grant_invalid" => Self::GrantInvalid,
+            "site_refused" => Self::SiteRefused,
             "type_check" => Self::TypeCheck,
             other => return Err(format!("unknown entry kind `{other}`")),
         })
@@ -1360,6 +1401,8 @@ pub struct Journal {
     store: Arc<dyn Store>,
     /// What the writer redacts with, for [`Journal::bind_arguments`].
     config: JournalConfig,
+    /// When and how the writer's task ended.
+    writer: Ended,
 }
 
 impl fmt::Debug for Journal {
@@ -1391,13 +1434,38 @@ struct Shared {
     /// ended by another process keeps its mark until this process exits:
     /// a store failure while the run ran here is rare, and the mark stays
     /// rather than let a later resume here write to a run whose records
-    /// were refused.
-    failed_runs: Mutex<HashSet<String>>,
+    /// were refused. The mark says why, for that run alone (#468).
+    failed_runs: Mutex<HashMap<String, FailedRun>>,
+    /// Of the runs whose mark was dropped with no `flush` having reported
+    /// it: the first one's report, and how many more there are. One report,
+    /// so nothing grows with the runs that failed (#468).
+    ended_unreported: Mutex<(Option<String>, u64)>,
     /// The claims this process holds on stored runs' rows.
     claims: Mutex<Claims>,
-    /// A store error not yet reported by `flush`.
-    unreported_error: Mutex<Option<String>>,
 }
+
+/// The failed runs that have not ended which one whole-journal `flush`
+/// names; it counts the others, so its message is bounded (#468).
+const FAILED_RUNS_NAMED: usize = 8;
+
+/// Why a run is not writable.
+struct FailedRun {
+    /// The first failure's message.
+    message: String,
+    /// Whether a whole-journal `flush` reported it: each does so once, and
+    /// the run's own `flush_run` every time (#468).
+    reported: bool,
+}
+
+impl FailedRun {
+    /// What a whole-journal `flush` says of run `run_id`.
+    fn report(&self, run_id: &str) -> String {
+        format!("run {run_id}: {}", self.message)
+    }
+}
+
+/// What every waiter and every run is told once the writer has ended.
+const WRITER_STOPPED: &str = "the journal writer stopped";
 
 /// The claims a process's records of stored runs are written under
 /// ([`Journal::under_claim`]).
@@ -1412,6 +1480,8 @@ struct Claims {
     /// ([`Journal::claimer`]). A run's claim, a lost one too, is forgotten
     /// once the last is done, and never before.
     at_work: HashMap<String, usize>,
+    /// The writer has ended (#385): nothing more is held for a claimer.
+    writer_gone: bool,
 }
 
 /// A claimer of a stored run at work in this process, from before it claims
@@ -1513,9 +1583,10 @@ impl Claims {
     }
 
     /// The claim being let go of that run `run_id`'s records wait for: none
-    /// once this process claimed the run anew.
+    /// once this process claimed the run anew, or once the writer has ended,
+    /// so a record goes to the queue, which drops it.
     fn leaving(&mut self, run_id: &str) -> Option<&mut Leaving> {
-        if self.under.contains_key(run_id) {
+        if self.writer_gone || self.under.contains_key(run_id) {
             return None;
         }
         self.leaving
@@ -1552,12 +1623,47 @@ impl Shared {
     /// took a slot.
     fn push(&self, item: Item, holds_slot: bool) {
         let mut queue = lock(&self.queue);
+        if queue.gone {
+            // Dropped, and its waiter, if it has one, is told so.
+            return;
+        }
         if holds_slot {
             queue.records += 1;
         }
         queue.items.push_back(item);
         drop(queue);
         self.wake.notify_one();
+    }
+
+    /// Whether the writer has ended: nothing is stored any more.
+    fn writer_gone(&self) -> bool {
+        lock(&self.queue).gone
+    }
+
+    /// The writer's task has ended, however it did (#385): nothing queued,
+    /// held for a claimer, or queued later is stored, and each waiter of it
+    /// is told so, at once, by its sender being dropped. It is not started
+    /// again: after a panic between a write and its bookkeeping, what the
+    /// writer knew of the chains may be wrong.
+    ///
+    /// It runs in a `Drop`, so nothing in it panics, and it holds the locks
+    /// in the order the others take them, claims before queue. The writer
+    /// holds neither here: its own guards are gone with its task's state.
+    fn writer_ended(&self) {
+        let mut claims = lock(&self.claims);
+        let mut queue = lock(&self.queue);
+        claims.writer_gone = true;
+        queue.gone = true;
+        let queued = std::mem::take(&mut queue.items);
+        let held: Vec<_> = claims
+            .leaving
+            .iter_mut()
+            .map(|leaving| std::mem::take(&mut leaving.items))
+            .collect();
+        drop(queue);
+        drop(claims);
+        self.slots.close();
+        drop((queued, held));
     }
 
     /// Run `run_id`'s records are no longer written under `held`.
@@ -1604,6 +1710,8 @@ struct Queue {
     /// markers hold none).
     records: usize,
     closed: bool,
+    /// The writer has ended: what is pushed is dropped.
+    gone: bool,
 }
 
 enum Item {
@@ -1650,6 +1758,7 @@ enum Body {
     Grant(Box<GrantRecord>),
     GrantRevoked(GrantRevoked),
     GrantInvalid(GrantInvalid),
+    SiteRefused(Box<RefusedSite>),
     /// A script left unchecked, with why (EXE-005), and the pause it was
     /// refused a check in, when checks were paused (A-7 of the delta read
     /// of #251).
@@ -1774,11 +1883,15 @@ async fn hold_approval_storing(records: &[(String, u64, Body, Option<Box<Held>>)
     }
 }
 
-/// Marks run `run_id` not writable, with `message` for the next `flush`:
-/// no audit, no action.
+/// Marks run `run_id` not writable, with `message` for its own `flush_run`
+/// and, once, for the next whole-journal `flush`: no audit, no action.
 fn fail_run(shared: &Shared, run_id: &str, message: &str) {
-    lock(&shared.failed_runs).insert(run_id.to_owned());
-    lock(&shared.unreported_error).get_or_insert_with(|| message.to_owned());
+    lock(&shared.failed_runs)
+        .entry(run_id.to_owned())
+        .or_insert_with(|| FailedRun {
+            message: message.to_owned(),
+            reported: false,
+        });
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1807,9 +1920,9 @@ impl Journal {
             queue_warning: Mutex::new((None, 0)),
             redacted_without_mac_key: AtomicU64::new(0),
             no_mac_key_error: Mutex::new((None, 0)),
-            failed_runs: Mutex::new(HashSet::new()),
+            failed_runs: Mutex::new(HashMap::new()),
+            ended_unreported: Mutex::new((None, 0)),
             claims: Mutex::new(Claims::default()),
-            unreported_error: Mutex::new(None),
         });
         let writer = Writer {
             shared: shared.clone(),
@@ -1822,12 +1935,31 @@ impl Journal {
             unmatched_calls: HashMap::new(),
             asked: HashMap::new(),
         };
-        tokio::spawn(writer.run());
+        let at_end = {
+            let shared = shared.clone();
+            move || shared.writer_ended()
+        };
+        let (task, writer) = Watched::new(writer.run(), at_end);
+        tokio::spawn(task);
         Journal {
             shared,
             store,
             config,
+            writer,
         }
+    }
+
+    /// The tasks this journal keeps for its whole life, by name, each with a
+    /// future that ends when the task has, `true` when it panicked (#385).
+    /// None is started again, and a process should not go on without one:
+    /// once the writer has ended nothing is recorded, so every call is
+    /// refused, and once the checkpoints' supervisor has, a checkpoint task
+    /// that ends is not replaced. They end in order when the journal is
+    /// closed or dropped, so stop waiting before that.
+    pub fn tasks(&self) -> Vec<(&'static str, TaskEnd)> {
+        let mut tasks = vec![("journal writer", self.writer.wait())];
+        tasks.extend(self.store.tasks());
+        tasks
     }
 
     /// `text` redacted, then cut at `max` characters ending with `…`, the
@@ -2004,6 +2136,14 @@ impl Journal {
     pub async fn read_output(&self, read: OutputRead) {
         let run_id = read.run_id.clone();
         self.enqueue(run_id, Body::ReadOutput(read)).await;
+    }
+
+    /// Records a call site that refused its script before it ran (#510).
+    /// Does not wait for the store; waits only while the queue is full.
+    pub async fn site_refused(&self, record: RefusedSite) {
+        let run_id = record.run_id.clone();
+        self.enqueue(run_id, Body::SiteRefused(Box::new(record)))
+            .await;
     }
 
     /// Records an approval request's outcome: decided or expired. Does not
@@ -2480,43 +2620,82 @@ impl Journal {
         self.shared.redacted_without_mac_key.load(Ordering::Relaxed)
     }
 
-    /// Waits until every record queued before this call is stored. Reports a
-    /// store error that happened since the last flush.
+    /// Waits until every record queued before this call is stored: a
+    /// barrier over the whole journal, for a caller that acts for no one
+    /// run. Reports each run whose records could not be stored since the
+    /// last flush: the first eight by their ids, and how many more; of those
+    /// that have ended since, the first, and how many more. It takes nothing
+    /// from the run: [`flush_run`](Self::flush_run) still tells it, whoever
+    /// flushed in between (#468). A caller that acts for one run uses that.
     pub async fn flush(&self) -> Result<(), JournalError> {
-        self.stored_all(|_| true).await;
-        self.unreported()
+        self.stored_all(|_| true).await?;
+        let mut failed: Vec<String> = Vec::new();
+        {
+            let mut runs = lock(&self.shared.failed_runs);
+            let mut unreported: Vec<(&String, &mut FailedRun)> = runs
+                .iter_mut()
+                .filter(|(_, failure)| !failure.reported)
+                .collect();
+            unreported.sort_unstable_by_key(|(run_id, _)| *run_id);
+            let more = unreported.len().saturating_sub(FAILED_RUNS_NAMED);
+            for (n, (run_id, failure)) in unreported.into_iter().enumerate() {
+                failure.reported = true;
+                if n < FAILED_RUNS_NAMED {
+                    failed.push(failure.report(run_id));
+                }
+            }
+            if more > 0 {
+                failed.push(format!("and {more} more"));
+            }
+        }
+        let (ended, more) = std::mem::take(&mut *lock(&self.shared.ended_unreported));
+        failed.extend(ended);
+        if more > 0 {
+            failed.push(format!("and {more} more ended runs"));
+        }
+        if failed.is_empty() {
+            return Ok(());
+        }
+        Err(JournalError::failed(failed.join("; ")))
     }
 
-    /// [`flush`](Self::flush) for a claimer that lets go of its run
+    /// [`flush_run`](Self::flush_run) for a claimer that lets go of its run
     /// ([`leave_claim`](Self::leave_claim)): it waits for what was queued
     /// before, and not for records held until a claimer, itself among them,
-    /// let go.
-    pub async fn flush_leaving(&self) -> Result<(), JournalError> {
-        self.stored_all(|_| false).await;
-        self.unreported()
+    /// let go. A lost claim is no error here: the store says so when the
+    /// claimer's row is written.
+    pub async fn flush_leaving(&self, run_id: &str) -> Result<(), JournalError> {
+        self.stored_all(|_| false).await?;
+        self.stored_whole(run_id)
     }
 
-    /// [`flush_leaving`](Self::flush_leaving), a store error left for
-    /// [`flush`](Self::flush) to report.
+    /// The wait of [`flush_leaving`](Self::flush_leaving), reporting
+    /// nothing.
     pub async fn wait_leaving(&self) {
-        self.stored_all(|_| false).await;
+        let _ = self.stored_all(|_| false).await;
     }
 
-    /// The store error no `flush` reported yet.
-    fn unreported(&self) -> Result<(), JournalError> {
-        match lock(&self.shared.unreported_error).take() {
-            Some(message) => Err(JournalError::failed(message)),
+    /// Why run `run_id` is not writable, when a record of it was refused.
+    fn stored_whole(&self, run_id: &str) -> Result<(), JournalError> {
+        match lock(&self.shared.failed_runs).get(run_id) {
+            Some(failure) => Err(JournalError::failed(format!(
+                "the journal could not store a record of run {run_id}: {}",
+                failure.message
+            ))),
             None => Ok(()),
         }
     }
 
     /// Waits until every record queued before this call is stored, or
     /// failed, and those held for a run `held_too` names, whose claimer
-    /// lets go of it now.
-    async fn stored_all(&self, held_too: impl Fn(&str) -> bool) {
+    /// lets go of it now. An error, at once, when the writer has ended or
+    /// ends meanwhile: no one knows what of them is stored.
+    async fn stored_all(&self, held_too: impl Fn(&str) -> bool) -> Result<(), JournalError> {
         let mut waits = Vec::new();
         {
             let mut claims = lock(&self.shared.claims);
+            // Once the writer has ended nothing is held for a claimer, so
+            // the one flush goes to the queue, which drops it.
             for leaving in &mut claims.leaving {
                 if held_too(&leaving.run_id) && !leaving.items.is_empty() {
                     let (done, wait) = oneshot::channel();
@@ -2529,8 +2708,10 @@ impl Journal {
             waits.push(wait);
         }
         for wait in waits {
-            let _ = wait.await;
+            wait.await
+                .map_err(|_| JournalError::failed(WRITER_STOPPED))?;
         }
+        Ok(())
     }
 
     /// Waits until every record queued before this call is stored, or
@@ -2541,16 +2722,17 @@ impl Journal {
     /// [`flush`](Self::flush) to report, and the run's mark for
     /// [`ensure_writable`](Self::ensure_writable).
     pub async fn wait_stored(&self) {
-        self.stored_all(|_| true).await;
+        let _ = self.stored_all(|_| true).await;
     }
 
     /// Waits until every record queued before this call is stored, as
     /// [`flush`](Self::flush) does, and says whether every record of run
-    /// `run_id` was ([`ensure_writable`](Self::ensure_writable)). A store
-    /// error is left for `flush` to report: a stored run is released only
-    /// once its own records are stored (#383).
+    /// `run_id` was ([`ensure_writable`](Self::ensure_writable)), with the
+    /// store's message, every time it is asked until the run's end is
+    /// stored. Another run's failure is not told here (#468): a stored run
+    /// is released only once its own records are stored (#383).
     pub async fn flush_run(&self, run_id: &str) -> Result<(), JournalError> {
-        self.stored_all(|held| held == run_id).await;
+        self.stored_all(|held| held == run_id).await?;
         self.ensure_writable(run_id)
     }
 
@@ -2584,14 +2766,16 @@ impl Journal {
     }
 
     /// `Err(journal_error)` once a record of `run_id` was not stored (a store
-    /// error, a timeout, or a decision with no call record before it). The run
-    /// manager checks this before each dispatch: no audit, no action.
+    /// error, a timeout, or a decision with no call record before it), and
+    /// for every run once the writer has ended: which records went with it is
+    /// not known. The run manager checks this before each dispatch: no audit,
+    /// no action.
     pub fn ensure_writable(&self, run_id: &str) -> Result<(), JournalError> {
-        if lock(&self.shared.failed_runs).contains(run_id) {
-            Err(JournalError::failed(format!(
-                "the journal could not store a record of run {run_id}"
-            )))
-        } else if self.claim_lost(run_id) {
+        if self.shared.writer_gone() {
+            return Err(JournalError::failed(WRITER_STOPPED));
+        }
+        self.stored_whole(run_id)?;
+        if self.claim_lost(run_id) {
             Err(JournalError::failed(format!(
                 "another claim took run {run_id}, so nothing more of it is recorded here"
             )))
@@ -2631,7 +2815,8 @@ impl Journal {
                 self.queue_was_full();
                 match self.shared.slots.acquire().await {
                     Ok(permit) => permit,
-                    // The semaphore is never closed.
+                    // Closed: the writer has ended, so what the caller
+                    // pushes is dropped and its run is not writable.
                     Err(_) => return,
                 }
             }
@@ -2722,7 +2907,7 @@ impl DecisionLog for Journal {
         match stored.await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(message)) => Err(LogError::new(message)),
-            Err(_) => Err(LogError::new("the journal writer stopped")),
+            Err(_) => Err(LogError::new(WRITER_STOPPED)),
         }
     }
 }
@@ -2869,6 +3054,13 @@ impl Writer {
     /// Builds and stores the entries of `records`, one append per run, and
     /// per claim the run's records are written under.
     async fn write(&mut self, records: Vec<(String, u64, Body, Option<Box<Held>>)>) {
+        let ends = |body: &Body| matches!(body, Body::Result(_) | Body::RunFinished(_));
+        if (!records.is_empty() && hold::hold_if_asked(hold::WRITER_PANIC).await)
+            || (records.iter().any(|(_, _, body, _)| ends(body))
+                && hold::hold_if_asked(hold::WRITER_PANIC_END).await)
+        {
+            panic!("the journal's writer panics, as a test asked");
+        }
         #[cfg(feature = "test-hooks")]
         hold_approval_storing(&records).await;
         let mut groups: Vec<Group> = Vec::new();
@@ -3119,7 +3311,15 @@ impl Writer {
             self.finished.remove(&group.run_id);
         }
         if finished {
-            lock(&self.shared.failed_runs).remove(&group.run_id);
+            let failure = lock(&self.shared.failed_runs).remove(&group.run_id);
+            if let Some(failure) = failure.filter(|failure| !failure.reported) {
+                let mut ended = lock(&self.shared.ended_unreported);
+                if ended.0.is_none() {
+                    ended.0 = Some(failure.report(&group.run_id));
+                } else {
+                    ended.1 += 1;
+                }
+            }
             if let Some(held) = &group.held {
                 self.shared.leave(&group.run_id, held);
             }
@@ -3400,6 +3600,11 @@ impl Writer {
                 }
                 (EntryKind::ReadOutput, data, None)
             }
+            Body::SiteRefused(record) => (
+                EntryKind::SiteRefused,
+                self.refused_site_data(&record, at_ms),
+                None,
+            ),
             Body::Approval(record) => (
                 EntryKind::Approval,
                 self.approval_data(&record, at_ms),
@@ -3583,6 +3788,86 @@ impl Writer {
         redact_arguments(&self.config, arguments)
     }
 
+    /// Adds a call site's place, and what the preview made of it, to `data`:
+    /// a plan's site, or one that refused its script (#510).
+    fn site_data(&self, data: &mut Value, site: &SiteRecord) {
+        data["site"] = json!({"line": site.line, "column": site.column});
+        data["context"] = json!(site.context);
+        data["depends"] = json!(site.depends);
+        data["bound"] = json!(site.bound);
+        data["dynamic"] = json!(site.dynamic);
+        data["literal"] = json!(site.literal);
+        // A site's positions and mappings, apart from its
+        // keywords (#403); a site with none records as before.
+        // The request showed them, or a refused site's record is made with
+        // them, redacted by the paths: a position as the property its stub
+        // names, a mapping with its keys as the arguments' names (#512).
+        // Here each value goes through the loaded secret values again, as
+        // `arguments` do, and `redacted` says when either redacted one
+        // (item 1 of the architect's source read of #509). No path runs
+        // here: a path names a call's arguments, and neither an entry nor
+        // its value is their root (the ruling on #512). A plan's come from
+        // the stored row as it is, so an entry may be any JSON value: an
+        // object has its `value` redacted, then goes through the values
+        // whole, so a secret under any other key is not kept either; any
+        // other entry is redacted whole (B of the delta read of #509, and
+        // its answer).
+        if site.redacted {
+            data["redacted"] = json!(true);
+        }
+        for (key, entries) in [("positional", &site.positional), ("mapping", &site.mapping)] {
+            if entries.is_empty() {
+                continue;
+            }
+            let mut touched = false;
+            let redone: Vec<Value> = entries
+                .iter()
+                .map(|entry| {
+                    if !entry.is_object() {
+                        let (whole, redacted) = self.redact_values(entry);
+                        touched |= redacted;
+                        return whole;
+                    }
+                    let mut entry = entry.clone();
+                    if let Some(value) = entry.get_mut("value") {
+                        let (redone, redacted) = self.redact_values(value);
+                        touched |= redacted;
+                        *value = redone;
+                    }
+                    let (whole, redacted) = self.redact_values(&entry);
+                    touched |= redacted;
+                    whole
+                })
+                .collect();
+            data[key] = Value::Array(redone);
+            if touched {
+                data["redacted"] = json!(true);
+            }
+        }
+    }
+
+    /// A `site_refused` record's data: its arguments and its place as a plan
+    /// item's of an `approval` record.
+    fn refused_site_data(&self, record: &RefusedSite, at_ms: u64) -> Value {
+        let (arguments, redacted) = self.redact_arguments(&record.arguments);
+        let mut data = json!({
+            "tool": record.tool,
+            "arguments": arguments,
+            "verdict": "deny",
+            "code": record.code,
+            "rules": record.rules,
+            "rule": record.rule,
+            "policy_hash": record.policy_hash,
+            "at_ms": at_ms,
+        });
+        bound_data(&mut data, record.args, redacted);
+        self.site_data(&mut data, &record.site);
+        if let Some(more) = record.more {
+            data["more"] = json!(more);
+        }
+        data
+    }
+
     /// `value` with the loaded secret values in it redacted, and whether
     /// anything was: no path, since a path names a call's arguments, and
     /// `value` is not their root (#512).
@@ -3625,81 +3910,12 @@ impl Writer {
                         why
                     }).collect::<Vec<_>>(),
                 });
-                // The bound value the request showed, never one computed
-                // from the shown arguments (finding 5 on #241). Arguments
-                // bound by hash that still hold a value to redact here are
-                // stored with no hash at all, so none of a secret is kept.
-                match item.args {
-                    Some(BoundArgs::Mac(args_mac)) => {
-                        data["redacted"] = json!(true);
-                        data["args_mac"] = json!(args_mac.to_string());
-                    }
-                    Some(BoundArgs::Hash(_)) if redacted => data["redacted"] = json!(true),
-                    Some(BoundArgs::Hash(hash)) => data["args_hash"] = json!(hash.to_string()),
-                    // A plan's site with a dynamic argument binds nothing.
-                    None if redacted => data["redacted"] = json!(true),
-                    None => {}
-                }
+                bound_data(&mut data, item.args, redacted);
                 if let Some(sequence) = item.sequence {
                     data["sequence"] = json!(sequence);
                 }
                 if let Some(site) = &item.site {
-                    data["site"] = json!({"line": site.line, "column": site.column});
-                    data["context"] = json!(site.context);
-                    data["depends"] = json!(site.depends);
-                    data["bound"] = json!(site.bound);
-                    data["dynamic"] = json!(site.dynamic);
-                    data["literal"] = json!(site.literal);
-                    // A site's positions and mappings, apart from its
-                    // keywords (#403); a site with none records as before.
-                    // The request showed them redacted by the paths: a
-                    // position as the property its stub names, a mapping
-                    // with its keys as the arguments' names (#512). Here
-                    // each value goes through the loaded secret values
-                    // again, as `arguments` do, and `redacted` says when
-                    // either redacted one (item 1 of the architect's source
-                    // read of #509). No path runs here: a path names a
-                    // call's arguments, and neither an entry nor its value
-                    // is their root (the ruling on #512). They come from
-                    // the stored row as it is, so an entry may be any JSON
-                    // value: an object has its `value` redacted, then goes
-                    // through the values whole, so a secret under any other
-                    // key is not kept either; any other entry is redacted
-                    // whole (B of the delta read of #509, and its answer).
-                    if site.redacted {
-                        data["redacted"] = json!(true);
-                    }
-                    for (key, entries) in
-                        [("positional", &site.positional), ("mapping", &site.mapping)]
-                    {
-                        if entries.is_empty() {
-                            continue;
-                        }
-                        let mut touched = false;
-                        let redone: Vec<Value> = entries
-                            .iter()
-                            .map(|entry| {
-                                if !entry.is_object() {
-                                    let (whole, redacted) = self.redact_values(entry);
-                                    touched |= redacted;
-                                    return whole;
-                                }
-                                let mut entry = entry.clone();
-                                if let Some(value) = entry.get_mut("value") {
-                                    let (redone, redacted) = self.redact_values(value);
-                                    touched |= redacted;
-                                    *value = redone;
-                                }
-                                let (whole, redacted) = self.redact_values(&entry);
-                                touched |= redacted;
-                                whole
-                            })
-                            .collect();
-                        data[key] = Value::Array(redone);
-                        if touched {
-                            data["redacted"] = json!(true);
-                        }
-                    }
+                    self.site_data(&mut data, site);
                 }
                 data
             })
@@ -4102,6 +4318,25 @@ fn shown_cut(config: &JournalConfig, text: &str, max: usize, cut: bool) -> Strin
     }
     kept.push('…');
     kept
+}
+
+/// Adds to record `data` what its arguments are bound by, the value the
+/// request or the preview showed, never one computed from the shown
+/// arguments (finding 5 on #241). Arguments bound by hash that still hold a
+/// value to redact here (`redacted`) are stored with no hash at all, so none
+/// of a secret is kept.
+fn bound_data(data: &mut Value, args: Option<BoundArgs>, redacted: bool) {
+    match args {
+        Some(BoundArgs::Mac(args_mac)) => {
+            data["redacted"] = json!(true);
+            data["args_mac"] = json!(args_mac.to_string());
+        }
+        Some(BoundArgs::Hash(_)) if redacted => data["redacted"] = json!(true),
+        Some(BoundArgs::Hash(hash)) => data["args_hash"] = json!(hash.to_string()),
+        // A plan's site with a dynamic argument binds nothing.
+        None if redacted => data["redacted"] = json!(true),
+        None => {}
+    }
 }
 
 /// `arguments` shown as `shown`, bound by their hash when nothing in them
@@ -6838,6 +7073,133 @@ mod tests {
 
         async fn entries(&self, run_id: &str) -> Result<Vec<Entry>, StoreError> {
             self.0.entries(run_id).await
+        }
+    }
+
+    /// #468, the architect's condition on the journal side (acceptance of
+    /// the site table): a run's store failure is that run's own. Run A's
+    /// records are refused (`refused-` in its id), run B's stored.
+    /// - B's `flush_run`, before and after anything else, is `Ok`: B is
+    ///   never told of A's failure.
+    /// - A whole-journal `flush` reports A's failure, named by its run,
+    ///   and does not use it up: A's own `flush_run` returns A's error,
+    ///   with the store's message, every time it is called after.
+    /// - What a whole-journal `flush` reported, it does not report again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn jrn_001_a_runs_failure_is_reported_to_that_run_every_time_and_to_no_other() {
+        let store = Arc::new(RefusesSome(MemoryStore::new()));
+        let journal = Journal::new(store, JournalConfig::default());
+        let (failed, other) = ("refused-A", "run-B");
+        for run_id in [failed, other] {
+            journal.run_started(RunRecord::new(run_id, "python")).await;
+            journal
+                .call(CallRecord::new(run_id, 1, "svc.fetch", json!({"n": 1})))
+                .await;
+        }
+        journal
+            .flush_run(other)
+            .await
+            .expect("B is not told of A's failure");
+        let whole = journal.flush().await.expect_err("A failed");
+        assert!(
+            whole.to_string().contains(failed),
+            "not named by its run: {whole}"
+        );
+        for time in 1..=2 {
+            let own = journal.flush_run(failed).await.expect_err("A failed");
+            assert!(
+                own.to_string().contains("disk I/O error"),
+                "A's own flush, time {time}, without the store's message: {own}"
+            );
+        }
+        journal
+            .flush_run(other)
+            .await
+            .expect("B is still not told of A's failure");
+        journal
+            .flush()
+            .await
+            .expect("nothing failed since the last whole-journal flush");
+    }
+
+    /// #468, the architect's yes to its design note, point 1: two runs fail,
+    /// each for a reason of its own. The whole-journal flush names both,
+    /// once; each run's own flush gives its own reason, before and after,
+    /// and never the other's; and a failure after that flush is news.
+    #[tokio::test]
+    async fn jrn_001_two_runs_failures_are_each_told_to_their_run_and_once_to_the_whole_flush() {
+        let journal = Journal::new(Arc::new(MemoryStore::new()), JournalConfig::default());
+        fail_run(&journal.shared, "run_a", "reason one");
+        fail_run(&journal.shared, "run_b", "reason two");
+        // A run's first failure is the one it is told.
+        fail_run(&journal.shared, "run_b", "a later reason");
+        let own = async |run: &str, reason: &str, other: &str| {
+            let error = journal.flush_run(run).await.expect_err(run).to_string();
+            assert!(error.contains(run) && error.contains(reason), "{error}");
+            assert!(!error.contains(other), "{run} was told: {error}");
+        };
+        own("run_a", "reason one", "reason two").await;
+        own("run_b", "reason two", "reason one").await;
+        let whole = journal.flush().await.expect_err("both failed").to_string();
+        assert!(
+            whole.contains("run run_a: reason one; run run_b: reason two"),
+            "{whole}"
+        );
+        assert!(!whole.contains("a later reason"), "{whole}");
+        journal.flush().await.expect("each is reported once");
+        own("run_a", "reason one", "reason two").await;
+        own("run_b", "reason two", "reason one").await;
+        fail_run(&journal.shared, "run_c", "reason three");
+        let whole = journal.flush().await.expect_err("run_c").to_string();
+        assert!(whole.contains("run run_c: reason three"), "{whole}");
+        assert!(
+            !whole.contains("run_a") && !whole.contains("run_b"),
+            "{whole}"
+        );
+
+        // A run whose end is stored is no longer held, and the whole flush
+        // still tells of it, once: the first such run, and how many more.
+        for run in ["run_a", "run_d", "run_e", "run_f"] {
+            fail_run(&journal.shared, run, "reason four");
+            journal
+                .run_finished(RunFinished::new(run, RunEnd::Failed))
+                .await;
+            journal.flush_run(run).await.expect("its end is stored");
+        }
+        let whole = journal.flush().await.expect_err("three ended").to_string();
+        assert!(
+            whole.contains("run run_d: reason four; and 2 more ended runs"),
+            "{whole}"
+        );
+        assert!(!whole.contains("run_a"), "reported before: {whole}");
+        journal.flush().await.expect("each is reported once");
+    }
+
+    /// #468, item 2 of the architect's 8109177920: the whole flush names
+    /// eight of the failed runs that have not ended, the first by run id,
+    /// and counts the others. Every one is reported by it, named or not,
+    /// and each run is still told its own reason.
+    #[tokio::test]
+    async fn jrn_001_a_whole_flush_names_eight_failed_runs_and_counts_the_rest() {
+        let journal = Journal::new(Arc::new(MemoryStore::new()), JournalConfig::default());
+        let runs: Vec<String> = (0..10).map(|n| format!("run_{n}")).collect();
+        for run in runs.iter().rev() {
+            fail_run(&journal.shared, run, "one reason");
+        }
+        let whole = journal.flush().await.expect_err("ten failed").to_string();
+        let named = runs[..8].iter().map(|run| format!("run {run}: one reason"));
+        let named = named.collect::<Vec<_>>().join("; ");
+        assert!(whole.contains(&format!("{named}; and 2 more")), "{whole}");
+        for run in &runs[8..] {
+            assert!(!whole.contains(run.as_str()), "{run} is named: {whole}");
+        }
+        journal.flush().await.expect("each is reported once");
+        for run in &runs {
+            let own = journal.flush_run(run).await.expect_err(run).to_string();
+            assert!(
+                own.contains(run.as_str()) && own.contains("one reason"),
+                "{own}"
+            );
         }
     }
 
