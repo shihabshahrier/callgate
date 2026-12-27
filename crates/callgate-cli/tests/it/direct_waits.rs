@@ -109,8 +109,13 @@ impl Setup {
 
     /// As [`Setup::new`], with `more` at the end of the config.
     fn with(mode: &str, short_wait: &str, more: &str) -> Setup {
+        Setup::serving(&svc(), mode, short_wait, more)
+    }
+
+    /// As [`Setup::with`], in front of the server `scenario`.
+    fn serving(scenario: &Scenario, mode: &str, short_wait: &str, more: &str) -> Setup {
         let dir = tempfile::tempdir().expect("dir");
-        let svc = StdioMock::new(&svc());
+        let svc = StdioMock::new(scenario);
         let config = format!(
             "version = 1\n\n[expose]\nmode = {mode:?}\n\n[journal]\nstore = {journal:?}\n\n\
              [secrets]\nbackend = \"env\"\n\n\
@@ -9536,4 +9541,264 @@ async fn app_006_the_old_state_of_a_run_refused_with_no_call_out_is_answered_as_
         "{what}: journaled after the sweep's end"
     );
     assert_eq!(setup.called("refund"), 0, "{what}: the refund was sent");
+}
+
+// --- #493: a call whose result is in the chain and whose payload is not kept ------------------
+
+/// [`svc`], its refund answering with `bytes` bytes.
+fn svc_refunding(bytes: usize) -> Scenario {
+    Scenario::from_json(
+        &json!({
+            "name": "svc",
+            "tools": [
+                {"name": "ping", "description": "The ping tool.", "inputSchema": {"type": "object"}},
+                {"name": "refund", "description": "The refund tool.", "inputSchema": {"type": "object"}}
+            ],
+            "responses": {"ping": {"text": "pong"}, "refund": {"huge": bytes}}
+        })
+        .to_string(),
+    )
+    .expect("a valid scenario")
+}
+
+/// How the chain of #493 comes to be, or the chain beside it whose payload
+/// is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Between {
+    /// Killed once the refund's `result` entry is stored, before the
+    /// outcome the script gets is recorded.
+    Writes,
+    /// The refund passes `run_results_mb` (DAT-002), so its outcome is
+    /// never recorded; killed before the run's end.
+    LimitAndEnd,
+    /// The refund's outcome is recorded; killed before the run's end.
+    PayloadAndEnd,
+}
+
+/// How many recorded results the store holds of calls of run `run_id`
+/// (sequence 0 and below are not calls').
+async fn kept_results(dir: &Path, run_id: &str) -> i64 {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let kept =
+        sqlx::query_scalar("SELECT COUNT(*) FROM results WHERE run_id = ?1 AND sequence > 0")
+            .bind(run_id)
+            .fetch_one(&pool)
+            .await
+            .expect("count the results");
+    pool.close().await;
+    kept
+}
+
+/// A run of [`SCRIPT`] whose approved refund was sent and answered under
+/// one `serve`, killed at `between`, its lease then past: the setup, the
+/// run, its request, the clock's file and the refund's sequence. The
+/// refund's result entry is in the chain, once, and the run has no end; its
+/// payload is kept only for [`Between::PayloadAndEnd`].
+async fn killed_with_the_refund_answered(
+    between: Between,
+) -> (Setup, String, String, std::path::PathBuf, u64) {
+    let (stage, bytes, kept) = match between {
+        Between::Writes => ("result_entry_stored", 10, 1),
+        Between::LimitAndEnd => ("conclude", 1_200_000, 1),
+        Between::PayloadAndEnd => ("conclude", 10, 2),
+    };
+    let more = "[limits]\nrun_results_mb = 1\n";
+    let setup = Setup::serving(&svc_refunding(bytes), "code", "0s", more);
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let answer = setup.past_plans(&client, "c1", SCRIPT).await;
+    let (run, id) = waiting(&answer);
+    stop(child, client).await;
+    setup.approve(&id).await;
+
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:{stage}:{}", holds.display());
+    let (mut child, client) = setup
+        .serve_with(&[clock_env, ("CALLGATE_TEST_STORE", &hook)])
+        .await;
+    {
+        let resumed = resume_run(&client, Some("c1"), &run);
+        tokio::pin!(resumed);
+        until_held(&mut resumed, &holds, stage).await;
+        // What was queued before the hold is in the store.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let chain = chain(setup.path(), &run).await;
+            if results_of(&chain, call_sequence(&chain, "svc.refund")) == ["ok"]
+                && kept_results(setup.path(), &run).await == kept
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{between:?}: not stored");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    child.start_kill().expect("kill serve");
+    let _ = child.wait().await;
+    drop(client);
+    set_clock(&clock, 2_000);
+
+    let before = chain(setup.path(), &run).await;
+    let refund = call_sequence(&before, "svc.refund");
+    assert_eq!(results_of(&before, refund), ["ok"], "{between:?}");
+    assert_eq!(kept_results(setup.path(), &run).await, kept, "{between:?}");
+    assert!(ends(setup.path(), &run).await.is_empty(), "{between:?}");
+    (setup, run, id, clock, refund)
+}
+
+/// #493: the chain says the refund ended `ok`, and its payload is not kept.
+/// The run stops with `journal_error`, cause `result_not_kept`, naming the
+/// call, whether its request is found (`resume_run` replays the run) or
+/// gone (the start sweep ends it): never `unknown_outcome`, which says no
+/// result was recorded, nor `request_missing`. The call gets no second
+/// result and is not sent again, and the next resume says the same.
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_004_a_recorded_result_whose_payload_is_not_kept_stops_the_run(
+    #[values(Between::Writes, Between::LimitAndEnd)] between: Between,
+    #[values(false, true)] request_gone: bool,
+) {
+    let what = format!("{between:?}, request gone: {request_gone}");
+    let (setup, run, id, clock, refund) = killed_with_the_refund_answered(between).await;
+    if request_gone {
+        remove_request(setup.path(), &id).await;
+    }
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let first = resume_run(&client, Some("c1"), &run).await;
+    let next = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+
+    for answer in [&first, &next] {
+        assert_eq!(code_of(answer), "journal_error", "{what}: {answer}");
+        assert_eq!(
+            answer["structuredContent"]["details"],
+            json!({"run_id": run, "seq": refund, "tool": "svc.refund", "cause": "result_not_kept"}),
+            "{what}: {answer}"
+        );
+    }
+    let after = chain(setup.path(), &run).await;
+    assert_eq!(
+        results_of(&after, refund),
+        ["ok"],
+        "{what}: the refund's results"
+    );
+    let ends = ends(setup.path(), &run).await;
+    assert_eq!(ends.len(), 1, "{what}: {ends:?}");
+    assert_eq!(ends[0]["code"], "journal_error", "{what}: {ends:?}");
+    assert_eq!(ends[0]["cause"], "result_not_kept", "{what}: {ends:?}");
+    assert_eq!(ends[0]["sequence"], json!(refund), "{what}: {ends:?}");
+    assert_eq!(setup.called("refund"), 1, "{what}: the refund's sends");
+    assert_eq!(setup.called("ping"), 1, "{what}: the ping's sends");
+}
+
+/// #493, the guard: the same kill with the refund's payload kept. A resume
+/// serves it and the run is done; with its request gone, every call's
+/// payload is kept, so the run ends `request_missing`, as before.
+#[rstest::rstest]
+#[case::request_found(false)]
+#[case::request_gone(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_004_a_recorded_result_whose_payload_is_kept_is_served(#[case] request_gone: bool) {
+    let (setup, run, id, clock, refund) =
+        killed_with_the_refund_answered(Between::PayloadAndEnd).await;
+    if request_gone {
+        remove_request(setup.path(), &id).await;
+    }
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let answer = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    if request_gone {
+        request_missing(&answer, "every payload kept");
+    } else {
+        assert_ne!(answer["isError"], json!(true), "{answer}");
+        assert!(answer.to_string().contains("done"), "{answer}");
+    }
+    let after = chain(setup.path(), &run).await;
+    assert_eq!(results_of(&after, refund), ["ok"]);
+    assert_eq!(setup.called("refund"), 1, "the refund was sent again");
+}
+
+/// A refund that asks, then a ping, allowed, in one gather, through
+/// aliases so no plan is asked.
+const REFUND_AND_PING: &str = "import asyncio\n\
+     refund = svc.refund\n\
+     ping = svc.ping\n\
+     print(await asyncio.gather(refund(order='o-1'), ping()))\n";
+
+/// Removes the recorded result of call `seq` of run `run_id`, as if it had
+/// never been stored. Its `result` entry stays in the chain.
+async fn remove_result(dir: &Path, run_id: &str, seq: u64) {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("journal.db")))
+        .await
+        .expect("open the store");
+    let removed = sqlx::query("DELETE FROM results WHERE run_id = ?1 AND sequence = ?2")
+        .bind(run_id)
+        .bind(i64::try_from(seq).expect("a sequence"))
+        .execute(&pool)
+        .await
+        .expect("remove the result")
+        .rows_affected();
+    pool.close().await;
+    assert_eq!(removed, 1, "no recorded result of call {seq}");
+}
+
+/// #493, D1 of the architect's read of #566: in a batch, the run's end
+/// names the call whose result was not kept, not the lowest call the stop
+/// halted. The refund asks and the ping, gathered after it, is answered;
+/// the ping's payload is gone. The approved refund is not sent, and
+/// `run_finished` names the ping, as the answer does, whether the refund's
+/// request is found (a replay ends the run) or gone (the start sweep does).
+#[rstest::rstest]
+#[case::request_found(false)]
+#[case::request_gone(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_004_a_batchs_end_names_the_call_whose_payload_is_not_kept(#[case] request_gone: bool) {
+    let what = format!("request gone: {request_gone}");
+    let setup = Setup::with("code", "0s", "");
+    let (child, client) = setup.serve().await;
+    let answer = setup.past_plans(&client, "c1", REFUND_AND_PING).await;
+    let (run, id) = waiting(&answer);
+    stop(child, client).await;
+    let stored = chain(setup.path(), &run).await;
+    let refund = call_sequence(&stored, "svc.refund");
+    let ping = call_sequence(&stored, "svc.ping");
+    assert!(refund < ping, "{what}: {refund}, {ping}");
+    assert_eq!(results_of(&stored, ping), ["ok"], "{what}");
+    remove_result(setup.path(), &run, ping).await;
+    setup.approve(&id).await;
+    if request_gone {
+        remove_request(setup.path(), &id).await;
+    }
+
+    let (child, client) = setup.serve().await;
+    let answer = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "journal_error", "{what}: {answer}");
+    assert_eq!(
+        answer["structuredContent"]["details"],
+        json!({"run_id": run, "seq": ping, "tool": "svc.ping", "cause": "result_not_kept"}),
+        "{what}: {answer}"
+    );
+    let ends = ends(setup.path(), &run).await;
+    assert_eq!(ends.len(), 1, "{what}: {ends:?}");
+    assert_eq!(ends[0]["code"], "journal_error", "{what}: {ends:?}");
+    assert_eq!(ends[0]["cause"], "result_not_kept", "{what}: {ends:?}");
+    assert_eq!(ends[0]["sequence"], json!(ping), "{what}: {ends:?}");
+    assert_eq!(setup.called("refund"), 0, "{what}: the refund was sent");
+    assert_eq!(setup.called("ping"), 1, "{what}: the ping's sends");
 }
