@@ -5909,15 +5909,21 @@ async fn app_006_a_claimer_whose_end_is_not_stored_keeps_nothing_and_the_next_en
 }
 
 /// Item 4 of the review of #466: a batch of two, its row claimed by a
-/// claimer that stopped, its lease past. The request the client was not
-/// handed cannot be read (its row's state is not one callgate knows).
-/// The retry that approves the other claims the run: a request that
-/// cannot be read is no go-ahead, so the run is given back, unended, and
-/// the retry is answered `store_unavailable`. Nothing is sent: before,
-/// the replay went on and the approved refund was sent.
+/// claimer that stopped, its lease past. The retry approves the request the
+/// client was handed and is held at `claim_take`; the other cannot be read
+/// then. It is no go-ahead, so nothing is sent and nothing ended: before,
+/// the replay went on and the approved refund was sent. When the store cannot
+/// be read, with both approved, the retry is answered `store_unavailable` and
+/// gives the run back; when the other's row alone is damaged it still waits,
+/// by its columns, and the retry says so and claims nothing (#588).
+#[rstest::rstest]
+#[case::store(false, "journal_error")]
+#[case::row(true, "approval_pending")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn app_006_a_retry_whose_sibling_request_cannot_be_read_sends_nothing_and_gives_the_run_back()
-{
+async fn app_006_a_retry_whose_sibling_request_cannot_be_read_sends_nothing_and_gives_the_run_back(
+    #[case] row: bool,
+    #[case] code: &str,
+) {
     let setup = Setup::mcp("code", "0s");
     let (child, client) = setup.serve_answering().await;
     let asked = input_required(once(&client, execute(TWO_REFUNDS)).await);
@@ -5932,35 +5938,53 @@ async fn app_006_a_retry_whose_sibling_request_cannot_be_read_sends_nothing_and_
         message.contains("o-2"),
         "the client is handed one request: {message}"
     );
-    let unreadable = if message.contains("o-1") {
+    let sibling = if message.contains("o-1") {
         second
     } else {
         first
     };
-    let changed = edit_store(
-        setup.path(),
-        "UPDATE approvals SET data = json_set(data, '$.state', 'bogus') WHERE approval_id = ?1",
-        &[&unreadable],
-    )
-    .await;
-    assert_eq!(changed, 1, "no request {unreadable}");
     claimed_by_a_stopped_claimer(setup.path(), &run_id).await;
-    let (child, client) = setup.serve_answering().await;
-    let retried = complete(once(&client, retry(execute(TWO_REFUNDS), &state, approve())).await);
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:claim_take:{}", holds.display());
+    if row {
+        damaged_request(setup.path(), &sibling).await;
+    } else {
+        setup.approve(&sibling).await;
+    }
+    let hooks: &[(&str, &str)] = if row {
+        &[]
+    } else {
+        &[("CALLGATE_TEST_STORE", &hook)]
+    };
+    let (child, client) = setup.serve_answering_with(hooks).await;
+    let retried = {
+        let retried = async {
+            let answer = once(&client, retry(execute(TWO_REFUNDS), &state, approve())).await;
+            serde_json::to_value(complete(answer)).expect("json")
+        };
+        tokio::pin!(retried);
+        if !row {
+            until_held(&mut retried, &holds, "claim_take").await;
+            requests_unreadable(setup.path()).await;
+            std::fs::write(holds.join("claim_take-release"), b"").expect("release");
+        }
+        retried.await
+    };
     stop_answering(child, client).await;
-    let retried = serde_json::to_value(retried).expect("json");
-    assert_eq!(code_of(&retried), "journal_error", "{retried}");
-    assert!(
+    assert_eq!(code_of(&retried), code, "{retried}");
+    assert_eq!(
         text_of(&retried).contains(STORE_UNAVAILABLE),
-        "not store_unavailable: {retried}"
+        !row,
+        "store_unavailable, or not: {retried}"
     );
     assert_eq!(setup.called("refund"), 0, "a refund was sent");
     let ended = ends(setup.path(), &run_id).await;
     assert!(ended.is_empty(), "the run was ended: {ended:?}");
     assert_eq!(
         stored_row(setup.path(), &run_id).await,
-        Some((false, false)),
-        "the run was not given back, unended"
+        Some((false, row)),
+        "the run was not given back, or, with nothing claimed, left as it was"
     );
 }
 
@@ -6517,36 +6541,58 @@ async fn app_006_the_sweep_that_finds_an_end_in_the_chain_keeps_it_and_journals_
     assert_eq!(setup.called("refund"), 0, "{kind:?}: the refund was sent");
 }
 
-/// Makes request `approval_id` one that cannot be read: its state is one
-/// callgate does not know.
-async fn unreadable_request(dir: &Path, approval_id: &str) {
-    let changed = edit_store(
-        dir,
-        "UPDATE approvals SET data = json_set(data, '$.state', 'bogus') WHERE approval_id = ?1",
-        &[approval_id],
-    )
-    .await;
+/// Makes every read of a request fail in the store at `dir`, as a store that
+/// cannot be read does: the column its text is in goes by another name, till
+/// [`requests_readable`]. Not a damaged row, which the store reads, and which
+/// ends by its columns (#588).
+async fn requests_unreadable(dir: &Path) {
+    let away = "ALTER TABLE approvals RENAME COLUMN data TO data_away";
+    edit_store(dir, away, &[]).await;
+}
+
+/// Undoes [`requests_unreadable`].
+async fn requests_readable(dir: &Path) {
+    let back = "ALTER TABLE approvals RENAME COLUMN data_away TO data";
+    edit_store(dir, back, &[]).await;
+}
+
+/// Damages request `approval_id`'s row: its text no longer parses.
+async fn damaged_request(dir: &Path, approval_id: &str) {
+    let damage = "UPDATE approvals SET data = '{' WHERE approval_id = ?1";
+    let changed = edit_store(dir, damage, &[approval_id]).await;
     assert_eq!(changed, 1, "no request {approval_id}");
 }
 
 /// Item 4 of the review of #466, the delta read's tests, the one-call
 /// path: a one-call run whose request cannot be read is not sent and not
-/// ended. Its claimer (`resume_run`) gives the row back, untaken, and
-/// answers `store_unavailable`.
+/// ended, and its row stays untaken. When the store cannot be read its
+/// claimer (`resume_run`) answers `store_unavailable`. When the row alone is
+/// damaged it still waits, by its columns, and `resume_run` says so (#588).
+#[rstest::rstest]
+#[case::store(false, "journal_error")]
+#[case::row(true, "approval_pending")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn app_006_a_one_call_run_whose_request_cannot_be_read_sends_nothing_and_is_given_back() {
+async fn app_006_a_one_call_run_whose_request_cannot_be_read_sends_nothing_and_is_given_back(
+    #[case] row: bool,
+    #[case] code: &str,
+) {
     let setup = Setup::new("code", "0s");
     let (child, client) = setup.serve().await;
     let (run, id) = Stored::Call.store(&setup, &client).await;
     stop(child, client).await;
-    unreadable_request(setup.path(), &id).await;
     let (child, client) = setup.serve().await;
+    if row {
+        damaged_request(setup.path(), &id).await;
+    } else {
+        requests_unreadable(setup.path()).await;
+    }
     let resumed = resume_run(&client, Some("c1"), &run).await;
     stop(child, client).await;
-    assert_eq!(code_of(&resumed), "journal_error", "{resumed}");
-    assert!(
+    assert_eq!(code_of(&resumed), code, "{resumed}");
+    assert_eq!(
         text_of(&resumed).contains(STORE_UNAVAILABLE),
-        "not store_unavailable: {resumed}"
+        !row,
+        "store_unavailable, or not: {resumed}"
     );
     assert_eq!(setup.called("refund"), 0, "the refund was sent");
     assert!(
@@ -6598,7 +6644,6 @@ async fn app_006_a_run_whose_request_cannot_be_read_once_claimed_is_let_go_at_on
     let (_, state) = the_request(&asked);
     let pending = setup.wait_pending(1).await;
     let run = pending[0]["run_id"].as_str().expect("run_id").to_owned();
-    let id = pending[0]["id"].as_str().expect("id").to_owned();
     assert_eq!(pending[0]["kind"] == "plan", plan, "{what}: {pending:?}");
     stop_answering(child, client).await;
     if plan {
@@ -6617,7 +6662,7 @@ async fn app_006_a_run_whose_request_cannot_be_read_once_claimed_is_let_go_at_on
         };
         tokio::pin!(retried);
         until_held(&mut retried, &holds, "claim_take").await;
-        unreadable_request(setup.path(), &id).await;
+        requests_unreadable(setup.path()).await;
         std::fs::write(holds.join("claim_take-release"), b"").expect("release");
         retried.await
     };
@@ -6646,13 +6691,7 @@ async fn app_006_a_run_whose_request_cannot_be_read_once_claimed_is_let_go_at_on
     assert_eq!(lease, 0, "{what}: the claim's lease was not ended at once");
 
     // The request can be read again; the clock has not moved.
-    let readable = edit_store(
-        setup.path(),
-        "UPDATE approvals SET data = json_set(data, '$.state', 'approved') WHERE approval_id = ?1",
-        &[&id],
-    )
-    .await;
-    assert_eq!(readable, 1, "{what}: no request {id}");
+    requests_readable(setup.path()).await;
     let (child, client) = setup.serve_with(&[clock_env]).await;
     let next = resume_run(&client, None, &run).await;
     stop(child, client).await;
@@ -7963,7 +8002,7 @@ const ASKS_THEN_SENDS: &str = "for _ in range(1):\n    try:\n        svc.refund(
 ///
 /// The live run (A, a 30 s short wait) has its plan approved and runs; its
 /// refund asks, stores the run with the refund's request and waits for it.
-/// The request's row is made unreadable, so A's wait ends `Unavailable`.
+/// The store can then read no request, so A's wait ends `Unavailable`.
 /// A is held at its next call (`script_call`, the `send`), if it goes on.
 /// The request is put back and approved, and a second `serve` sends
 /// `resume_run`. Then A goes on.
@@ -8004,15 +8043,6 @@ async fn app_006_a_live_run_whose_wait_ends_unavailable_runs_its_rest_once() {
     let (a_child, a_client) = setup
         .serve_with(&[clock_env, ("CALLGATE_TEST_STORE", &hook)])
         .await;
-    let open = || async {
-        sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
-            )
-            .await
-            .expect("open the store")
-    };
     let (a_answer, resumed, run, went_on) = {
         let a = call_within(
             LIMIT,
@@ -8071,18 +8101,7 @@ async fn app_006_a_live_run_whose_wait_ends_unavailable_runs_its_rest_once() {
             "A waits with no stored row"
         );
         // A's wait reads the request and cannot: `Unavailable`.
-        let pool = open().await;
-        let data: String = sqlx::query_scalar("SELECT data FROM approvals WHERE approval_id = ?1")
-            .bind(&id)
-            .fetch_one(&pool)
-            .await
-            .expect("the request");
-        sqlx::query("UPDATE approvals SET data = '{' WHERE approval_id = ?1")
-            .bind(&id)
-            .execute(&pool)
-            .await
-            .expect("make the request unreadable");
-        pool.close().await;
+        requests_unreadable(setup.path()).await;
         // A goes on to its `send` and is held there, or answers: it does
         // not go on.
         let mut a_answer = None;
@@ -8095,14 +8114,7 @@ async fn app_006_a_live_run_whose_wait_ends_unavailable_runs_its_rest_once() {
         }
         let went_on = a_answer.is_none();
         // The request is readable again, and approved.
-        let pool = open().await;
-        sqlx::query("UPDATE approvals SET data = ?1 WHERE approval_id = ?2")
-            .bind(&data)
-            .bind(&id)
-            .execute(&pool)
-            .await
-            .expect("put the request back");
-        pool.close().await;
+        requests_readable(setup.path()).await;
         // Past A's `live_until_ms`: a stall longer than the run's wall time,
         // the short wait and the grace.
         set_clock(&clock, 600);
@@ -8217,53 +8229,15 @@ async fn app_006_a_claimer_that_lost_its_claim_cannot_end_the_run(#[case] kind: 
     assert_eq!(setup.called("refund"), 1, "{kind:?}: the refund");
 }
 
-/// Request `approval_id`'s stored data, after its row is made unreadable
-/// in the store at `dir`: a wait that reads it then ends `Unavailable`.
-async fn make_unreadable(dir: &Path, approval_id: &str) -> String {
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("journal.db")))
-        .await
-        .expect("open the store");
-    let data: String = sqlx::query_scalar("SELECT data FROM approvals WHERE approval_id = ?1")
-        .bind(approval_id)
-        .fetch_one(&pool)
-        .await
-        .expect("the request");
-    sqlx::query("UPDATE approvals SET data = '{' WHERE approval_id = ?1")
-        .bind(approval_id)
-        .execute(&pool)
-        .await
-        .expect("make the request unreadable");
-    pool.close().await;
-    data
-}
-
-/// Puts request `approval_id`'s `data` back in the store at `dir`.
-async fn make_readable(dir: &Path, approval_id: &str, data: &str) {
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("journal.db")))
-        .await
-        .expect("open the store");
-    sqlx::query("UPDATE approvals SET data = ?1 WHERE approval_id = ?2")
-        .bind(data)
-        .bind(approval_id)
-        .execute(&pool)
-        .await
-        .expect("put the request back");
-    pool.close().await;
-}
-
 /// #435 part 4 (the architect's comment 8060881511, builder 1's read
 /// 8066592028 and the ruling 8071687321): a plan's `requestState` retry on
 /// a run that ended.
 ///
 /// A 2026-07-28 client runs a script that asks for its plan. With a 30 s
 /// short wait the client is handed the plan's request (`input_required`)
-/// while the run waits for it live. The request's row is made unreadable,
+/// while the run waits for it live. The store can then read no request,
 /// so the wait ends `Unavailable`: the run ends, its `run_finished`
-/// journaled, and its request stays pending. The row is put back. A second
+/// journaled, and its request stays pending. The store reads again. A second
 /// `serve`, the first stopped so no answer is kept for the call, gets the
 /// client's `requestState` retry. Either a person answers the request
 /// first, through the CLI (`later`, builder 1's path), or the retry's own
@@ -8320,7 +8294,7 @@ async fn app_006_a_plans_retry_on_a_run_that_ended_runs_nothing_and_ends_nothing
     let id = pending[0]["id"].as_str().expect("id").to_owned();
     let run = pending[0]["run_id"].as_str().expect("run_id").to_owned();
     // The live wait reads the request and cannot: `Unavailable`.
-    let data = make_unreadable(setup.path(), &id).await;
+    requests_unreadable(setup.path()).await;
     let deadline = Instant::now() + Duration::from_secs(60);
     while ends(setup.path(), &run).await.is_empty() {
         assert!(
@@ -8330,7 +8304,7 @@ async fn app_006_a_plans_retry_on_a_run_that_ended_runs_nothing_and_ends_nothing
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     stop_answering(child, client).await;
-    make_readable(setup.path(), &id, &data).await;
+    requests_readable(setup.path()).await;
     let ended = ends(setup.path(), &run).await;
     assert_eq!(ended.len(), 1, "{what}: {ended:?}");
     assert_eq!(
@@ -8423,14 +8397,14 @@ async fn app_006_a_plans_retry_on_an_ended_run_with_no_row_runs_nothing_and_ends
     let pending = setup.wait_pending(1).await;
     let id = pending[0]["id"].as_str().expect("id").to_owned();
     let run = pending[0]["run_id"].as_str().expect("run_id").to_owned();
-    let data = make_unreadable(setup.path(), &id).await;
+    requests_unreadable(setup.path()).await;
     let deadline = Instant::now() + Duration::from_secs(60);
     while ends(setup.path(), &run).await.is_empty() {
         assert!(Instant::now() < deadline, "the plan's wait did not end");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     stop_answering(child, client).await;
-    make_readable(setup.path(), &id, &data).await;
+    requests_readable(setup.path()).await;
     edit_store(
         setup.path(),
         "DELETE FROM suspended WHERE run_id = ?1",

@@ -1836,29 +1836,15 @@ async fn app_008_a_plan_denied_between_its_read_and_its_expiry_ends_as_denied() 
     assert_eq!(setup.received("refund"), 0);
 }
 
-/// Request `approval_id`'s stored `data`, the text its row is read from.
-async fn request_data(setup: &Setup, approval_id: &str) -> String {
-    let pool = setup.store(true).await;
-    let data: String = sqlx::query_scalar("SELECT data FROM approvals WHERE approval_id = ?1")
-        .bind(approval_id)
-        .fetch_one(&pool)
-        .await
-        .expect("the request's data");
-    pool.close().await;
-    data
-}
-
-/// Request `approval_id`'s stored `data` set to `data`: text that does not
-/// parse makes every read of the request fail, as a store that cannot read
-/// it does.
-async fn set_request_data(setup: &Setup, approval_id: &str, data: &str) {
-    let changed = setup
-        .edit(
-            "UPDATE approvals SET data = ?2 WHERE approval_id = ?1",
-            &[approval_id, data],
-        )
-        .await;
-    assert_eq!(changed, 1, "no request {approval_id}");
+/// Whether the store can read a request: not, while the column its text is in
+/// goes by another name. Not a damaged row, which ends by its columns (#588).
+async fn requests_readable(setup: &Setup, readable: bool) {
+    let rename = if readable {
+        "ALTER TABLE approvals RENAME COLUMN data_away TO data"
+    } else {
+        "ALTER TABLE approvals RENAME COLUMN data TO data_away"
+    };
+    setup.edit(rename, &[]).await;
 }
 
 #[rstest::rstest]
@@ -1869,8 +1855,8 @@ async fn app_008_a_plans_request_that_cannot_be_read_leaves_the_run_to_a_later_c
     #[case] read: &str,
 ) {
     // Item 1 of the delta read of #444 at `e1aa31fa`: `resume_run`'s end of
-    // a denied stored plan cannot read the plan's request, as a store
-    // that fails the read: the request's text no longer parses
+    // a denied stored plan cannot read the plan's request: the store fails
+    // the read
     // (`first_read`: once the end holds at `end_refused`, before its first
     // read; `read_again`: past its expiry, read pending at `expiry_read`,
     // then denied, so the expiry does not take effect and the end reads
@@ -1910,8 +1896,7 @@ async fn app_008_a_plans_request_that_cannot_be_read_leaves_the_run_to_a_later_c
         setup.answer("deny", &request);
         setup.set_clock(61);
     }
-    let data = request_data(&setup, &request).await;
-    set_request_data(&setup, &request, "{garbled").await;
+    requests_readable(&setup, false).await;
     setup.release(stage);
     let failed = answered(resuming, "resume_run").await;
     let at_failure = (setup.records(&run, &request).await, setup.denials().await);
@@ -1927,7 +1912,7 @@ async fn app_008_a_plans_request_that_cannot_be_read_leaves_the_run_to_a_later_c
         ((0, 0, 0), 0),
         "a request that could not be read, yet journaled, counted or ended"
     );
-    set_request_data(&setup, &request, &data).await;
+    requests_readable(&setup, true).await;
     setup.lease_past(&run).await;
     let (child, client) = setup.serve(Some("sweep_held")).await;
     let ended = resume_run(&client, &run).await;
