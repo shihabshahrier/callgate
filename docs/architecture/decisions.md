@@ -92,7 +92,7 @@ Each decision records the context, the choice, the alternatives considered, and 
 
 **Status:** Proposed
 
-- **crates.io:** `callgate` (library facade) and `callgate-cli` (the binary, `cargo install callgate-cli`, following `sqlx-cli` and `wasm-bindgen-cli`); both free on 2026-11-01. crates.io requires every dependency to be published, so each release publishes the dependency closure of these two.
+- **crates.io:** `callgate` (library facade) and `callgate-cli` (the binary, following `sqlx-cli` and `wasm-bindgen-cli`; installed with the schema worker's crate at the same version, `cargo install callgate-cli callgate-schema`, ADR-019); both free on 2026-11-01. crates.io requires every dependency to be published, so each release publishes the dependency closure of these two.
 - **npm:** `callgate` (free) for the main package; platform packages under the `@shahriar-labs` scope.
 - **PyPI:** `callgate` is likely refused because the existing project `call-gate` normalizes to the same name. Try `callgate` once; otherwise publish as `callgate-mcp`. The import name is `callgate` either way.
 - **Containers:** `ghcr.io/shahriar-labs/callgate`. **Homebrew:** `shahriar-labs/tap/callgate`.

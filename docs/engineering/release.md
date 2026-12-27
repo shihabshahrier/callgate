@@ -12,7 +12,7 @@ callgate holds credentials for every connected service, so a compromised release
 | Installers | shell, PowerShell, Homebrew formula | `dist` | GitHub Release, `Shahriar-Labs/homebrew-tap` |
 | Python package | abi3 wheels (CPython 3.10+) for the same targets | maturin 1.16, PyO3 0.30 | PyPI (`callgate`, or `callgate-mcp` if the name is refused) |
 | npm package | `callgate` (root, with a `bin` shim) and one package per platform under `@shahriar-labs/` | napi-rs 3.16, @napi-rs/cli 3.10 | npm |
-| Rust crates | `callgate-cli` (the binary, installed with `cargo install callgate-cli`), `callgate` (library facade) and the crates they depend on | cargo | crates.io |
+| Rust crates | `callgate-cli` and `callgate-schema` (the binaries, installed together at the same version with `cargo install callgate-cli callgate-schema`), `callgate` (library facade) and the crates they depend on | cargo | crates.io |
 | Container image | linux/amd64, linux/arm64 | Docker Buildx | `ghcr.io/shahriar-labs/callgate` |
 
 `dist` is installed from its GitHub release (crates.io lags behind). Following uv's setup, `dist` orchestrates the release while custom jobs build the binaries and wheels with maturin and the container image (`build-local-artifacts = false`, custom `local-artifacts-jobs` and `publish-jobs`). We skip `dist`'s own npm installer because the napi-rs package owns the `callgate` name on npm.
@@ -64,7 +64,7 @@ What ships:
 | Registry | Packages |
 |---|---|
 | crates.io | `callgate` (the library), `callgate-cli` (the binaries `callgate` and `callgate-worker`) and `callgate-schema` (the binary `callgate-schema-worker`, #347), with the workspace crates they depend on: today `callgate-proto`, `callgate-confine`, `callgate-policy`, `callgate-gate`, `callgate-journal`, `callgate-catalog`, `callgate-exec`, `callgate-mcp`, `callgate-secrets` and `callgate-worker` (decisions.md: each release publishes the dependency closure). A crates.io install takes two crates, `cargo install callgate-cli callgate-schema`, at the same version: `callgate-cli` must not link `jsonschema` (`cargo xtask schema-deps`, ADR-019), so the schema worker cannot be its binary, and `serve` refuses a schema worker of another version. The npm packages and the wheel carry all three binaries side by side (decision on #112). The others have `publish = false` until the facade depends on them. `cargo xtask package --check` packages exactly this set (`PUBLISHED_CRATES` in `xtask/src/package.rs`). |
-| PyPI | `callgate`: maturin `bin` wheels for five targets, each with both binaries. No sdist: one built from a maturin `bin` package cannot build `callgate-schema-worker`, another crate's binary (ADR-019), so other platforms install with `cargo install callgate-cli` (#602). Fallback name `callgate-mcp` (change `[project].name` in `crates/callgate-cli/pyproject.toml`). |
+| PyPI | `callgate`: maturin `bin` wheels for five targets, each with both binaries. No sdist: one built from a maturin `bin` package cannot build `callgate-schema-worker`, another crate's binary (ADR-019), so other platforms install with `cargo install callgate-cli callgate-schema`, at the same version (#602). Fallback name `callgate-mcp` (change `[project].name` in `crates/callgate-cli/pyproject.toml`). |
 | npm | `callgate`, a launcher in `packaging/npm/callgate`, plus one `@shahriar-labs/callgate-<platform>` package per target with both binaries in its `bin/`. The targets are `linux-x64`, `linux-arm64` (static musl), `darwin-arm64`, `darwin-x64` and `win32-x64`. |
 
 Steps:
