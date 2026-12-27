@@ -437,12 +437,11 @@ impl Approver {
     /// request goes out: an answer taken here from then on is the wait's
     /// (S3 of the review of #431's fix). The wait is gone when the returned
     /// guard is closed or dropped.
-    fn register(&self, run_id: &str, approval_id: &str) -> Registered<'_> {
+    fn register(&self, approval_id: &str) -> Registered<'_> {
         let woken = Arc::new(Notify::new());
         lock(&self.waiting).insert(approval_id.to_owned(), woken.clone());
         Registered {
             approver: self,
-            run_id: run_id.to_owned(),
             approval_id: approval_id.to_owned(),
             woken,
         }
@@ -524,7 +523,7 @@ impl Approver {
         let expires_at_ms = pending.row.expires_at_ms;
         // A stored run's `requestState` resumes it (Q3 on #280), on any
         // `serve` of the store.
-        let registered = self.register(ask.run_id, &approval_id);
+        let registered = self.register(&approval_id);
         let (delivery, elicitation) =
             self.send_out(&pending, ask.client, ask.suspend.is_some(), true);
         self.sent_out().await;
@@ -728,7 +727,7 @@ impl Approver {
         // tester's re-check of #285).
         let registered: Vec<_> = pendings
             .iter()
-            .map(|pending| self.register(run_id, &pending.approval_id))
+            .map(|pending| self.register(&pending.approval_id))
             .collect();
         let sent: Vec<_> = pendings
             .iter()
@@ -1026,7 +1025,7 @@ impl Approver {
         };
         let approval_id = pending.approval_id.clone();
         let expires_at_ms = pending.row.expires_at_ms;
-        let registered = self.register(ask.run_id, &approval_id);
+        let registered = self.register(&approval_id);
         let (delivery, elicitation) = self.send_out(&pending, ask.client, false, true);
         self.sent_out().await;
         let live = ask.suspend.as_ref().map(Suspend::live_wait);
@@ -1582,11 +1581,11 @@ impl Approver {
                     if let Some(mcp) = &self.mcp {
                         mcp.sweep(now);
                     }
-                    match self
-                        .engine
-                        .expire_for(&registered.run_id, approval_id, now, false)
-                        .await
-                    {
+                    // A row that cannot be read is expired by its columns,
+                    // `Ok(false)`, and read again as `Unreadable`: its end
+                    // is journaled by whoever ends its run, under the claim
+                    // when the run is stored (finding 3 on #605).
+                    match self.engine.expire(approval_id, now).await {
                         // Expired here, and journaled with it.
                         Ok(true) => return WaitEnd::ExpiredHere,
                         // Answered meanwhile: read it again, at once the
@@ -1607,7 +1606,13 @@ impl Approver {
                 (ApprovalState::Pending, _) => {}
                 (ApprovalState::Closed, _) => return WaitEnd::Closed,
                 (_, Found::Read(row)) => return WaitEnd::Decided(row),
-                (_, Found::Unreadable(request)) => return WaitEnd::Unreadable(request),
+                (_, Found::Unreadable(request)) => {
+                    // The test stage `expiry_journaling`, here before the
+                    // run is claimed: the row is ended by its column, and no
+                    // record is queued yet.
+                    crate::script::hold_if_asked("expiry_journaling").await;
+                    return WaitEnd::Unreadable(request);
+                }
             }
             if let Some(until) = short_wait {
                 let short = until.saturating_duration_since(Instant::now());
@@ -1643,7 +1648,6 @@ async fn stops(live: Option<&LiveWait>) {
 /// leave answers marked as its own.
 struct Registered<'a> {
     approver: &'a Approver,
-    run_id: String,
     approval_id: String,
     woken: Arc<Notify>,
 }

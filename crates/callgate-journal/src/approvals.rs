@@ -406,6 +406,12 @@ fn stored_request(row: &SqliteRow) -> Result<ApprovalRow, UnreadableRequest> {
         }
         request.state = state;
         request.expires_at_ms = expires_at_ms;
+        // A text that reads, but not once it is written again (an edit of
+        // the store can make one): no end of the request could be written
+        // with it, so it is unreadable from its first read.
+        if !request.storable() {
+            return Err(Unreadable::Undecodable);
+        }
         Ok(request)
     };
     read().map_err(|why| UnreadableRequest {

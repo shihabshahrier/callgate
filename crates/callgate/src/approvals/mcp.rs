@@ -1452,13 +1452,14 @@ impl Approver {
         let now = engine.now_ms();
         let row = match engine.row(approval_id).await {
             Ok(row) => row?,
-            // Past its expiry by its columns, the retry goes on and learns
-            // how the plan ended; till then the plan takes no answer (#588).
+            // Ended or past its expiry by its columns, the retry goes on
+            // and learns how the plan ended; till then the plan takes no
+            // answer (#588).
             Err(error) if error.unreadable().is_some() => {
-                let due = error
-                    .unreadable()
-                    .is_some_and(|request| request.expires_at_ms <= now);
-                return (!due).then(unreadable);
+                let waits = error.unreadable().is_some_and(|request| {
+                    request.state == ApprovalState::Pending && request.expires_at_ms > now
+                });
+                return waits.then(unreadable);
             }
             Err(error) => {
                 tracing::warn!(approval_id, error = %error, "a plan's request cannot be read");
