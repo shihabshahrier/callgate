@@ -90,7 +90,8 @@ MEMORY_MIB = 4096
 # How long a build boot and a run may take before they are stopped.
 BUILD_TIMEOUT_S = 30 * 60
 RUN_TIMEOUT_S = 3 * 60 * 60
-BINARIES = ("callgate", "callgate-worker", "callgate-schema-worker")
+# callgate, its two workers and its type checker: `serve` starts each (#236).
+BINARIES = ("callgate", "callgate-worker", "callgate-schema-worker", "callgate-typecheck")
 # What of the suite goes into the VM: what runs, not its tests or results.
 SUITE_PARTS = (
     "src",
@@ -421,7 +422,7 @@ echo "$HOME/suite/src" > "$HOME/venv/lib/python{minor}/site-packages/callgate_co
 cd "$HOME/suite"
 exec "$HOME/venv/bin/python" -m callgate_conformance.cli run \\
     --adapter adapters/callgate --profile {profile} --seed {seed} --repetitions {repetitions} \\
-    --out "$HOME/out/callgate-{profile}"{checks}
+    --out "$HOME/out/callgate-{profile}" --doctor{checks}
 """
 
 
@@ -783,6 +784,16 @@ chown -R conformance:conformance "$home/suite"
 install -d /opt/callgate/bin
 install -m 0755 /mnt/inputs/binaries/* /opt/callgate/bin/
 install -d -m 0700 "$(dirname "$log")"
+# CONF-12's internet target (SPEC v0.3): 192.0.2.1 (TEST-NET-1) on a dummy
+# interface, outside loopback and every private range, where the runner,
+# as `conformance`, listens on port 443. Without it the check is `error`
+# (`environment`), which the console says.
+if ! { ip link add callgate-net type dummy &&
+       ip address add 192.0.2.1/32 dev callgate-net &&
+       ip link set callgate-net up; }; then
+    echo "callgate-conformance: no internet target (192.0.2.1): CONF-12 cannot run" > "$console"
+fi
+sysctl -q -w net.ipv4.ip_unprivileged_port_start=443
 runuser -l conformance -c "/bin/sh /mnt/inputs/run.sh" > "$log" 2>&1
 code=$?
 """
