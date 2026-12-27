@@ -2845,6 +2845,19 @@ fn panic_once_if_asked() {
 #[cfg(not(feature = "test-hooks"))]
 fn panic_once_if_asked() {}
 
+/// `CALLGATE_TEST_STORE=panic:sweep-loop` (test-hooks builds only, #385):
+/// the sweep's loop itself panics as it starts, not one pass, so it ends
+/// and its end ends `serve`.
+#[cfg(feature = "test-hooks")]
+fn panic_loop_if_asked() {
+    if std::env::var("CALLGATE_TEST_STORE").as_deref() == Ok("panic:sweep-loop") {
+        panic!("the sweep loop's test hook panics");
+    }
+}
+
+#[cfg(not(feature = "test-hooks"))]
+fn panic_loop_if_asked() {}
+
 /// `CALLGATE_TEST_STORE=hold:<stage>[,<stage>…]:<dir>` (test-hooks builds
 /// only; the re-check of #291 at `fc0021d5`, and the review of its race
 /// fixes): each named stage holds when it is reached, so a test can place
@@ -3435,6 +3448,7 @@ pub(crate) fn sweep_refused(calls: Arc<Calls>, suspensions: Arc<Suspensions>) ->
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // The first tick is now: `serve` swept as it started.
         every.tick().await;
+        panic_loop_if_asked();
         loop {
             tokio::select! {
                 biased;

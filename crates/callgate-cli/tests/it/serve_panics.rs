@@ -276,3 +276,152 @@ async fn dx_001_serve_ends_when_tokio_cannot_start_its_workers() {
         "serve ended {after:?} after its panic"
     );
 }
+
+// ---- serve's set (#385, the architect's order 8109693850) -------------------------------
+
+/// The keys a config with an approval channel needs, from the `env` store.
+const KEYS: [(&str, &str); 5] = [
+    (
+        "CALLGATE_SECRET_CALLGATE_APPROVAL_KEY",
+        "YXBwcm92YWwta2V5LWFwcC0wMDUtdGVzdC1rZXktMzI=",
+    ),
+    (
+        "CALLGATE_SECRET_CALLGATE_JOURNAL_MAC",
+        "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+    ),
+    (
+        "CALLGATE_SECRET_CALLGATE_RESULT_KEY",
+        "cmVzdWx0LWtleS1hcHAtMDA1LXRlc3RzLTMyLWJ5dGU=",
+    ),
+    (
+        "CALLGATE_SECRET_CALLGATE_RESUME_KEY",
+        "cmVzdW1lLWtleS1hcHAtMDA1LXRlc3RzLTMyLWJ5dGU=",
+    ),
+    (
+        "CALLGATE_SECRET_APPROVALS_CALLBACK",
+        "cb-secret-441-7f3e9a1c2b4d6e8f",
+    ),
+];
+
+/// A code-mode config whose `serve` keeps every task of its set: the
+/// approval channels `mcp` and `callback` (whose listener is a member, and
+/// with which stored runs are swept), and `[telemetry]`, whose exporter is
+/// one. Nothing listens at the telemetry endpoint; the exporter only runs.
+fn keyed(dir: &Path) {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("a free port")
+        .port();
+    let text = format!(
+        "version = 1\n\n[expose]\nmode = \"code\"\n\n[journal]\nstore = {journal:?}\n\n\
+         [secrets]\nbackend = \"env\"\n\n[telemetry]\notlp_endpoint = \"http://127.0.0.1:9\"\n\n\
+         [approvals]\nchannels = [\"mcp\", \"callback\"]\n\n[approvals.callback]\n\
+         url = \"http://127.0.0.1:9/approvals\"\nlisten = \"127.0.0.1:{port}\"\n\
+         secret = \"secret:approvals-callback\"\n",
+        journal = format!("sqlite:{}", dir.join("journal.db").display()),
+    );
+    callgate_testkit::home::write_config(&dir.join("callgate.toml"), &text);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dx_001_a_task_serve_keeps_for_its_life_that_panics_ends_serve() {
+    // The sweep's loop panics as it starts (`CALLGATE_TEST_STORE=
+    // panic:sweep-loop`, test-hooks builds), so it ends long before any
+    // stop: `serve` writes its one line, never the `JoinError`'s text,
+    // and ends with exit 1 within 2 s of it (the deadline is 1 s).
+    let dir = tempfile::tempdir().expect("dir");
+    keyed(dir.path());
+    let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+    command.args(["serve", "--stdio"]);
+    serve(&mut command, dir.path());
+    command
+        .envs(KEYS)
+        .env("CALLGATE_TEST_STORE", "panic:sweep-loop");
+    let ended = run(command, Duration::from_secs(30)).await;
+    assert_eq!(ended.status.code(), Some(1), "{}", ended.stderr());
+    assert!(ended.stdout_closed, "the client's stream did not close");
+    let said = "the sweep of the stored runs stopped: the task panicked";
+    let stopped = ended.the_line(said);
+    let after = ended.at.saturating_duration_since(stopped);
+    assert!(
+        after < Duration::from_secs(2),
+        "serve ended {after:?} after its line"
+    );
+    // The task's own message is only in the hook's line, redacted there.
+    let line = ended
+        .lines
+        .iter()
+        .find(|(_, line)| line.contains(said))
+        .map(|(_, line)| line.clone())
+        .unwrap_or_default();
+    assert!(!line.contains("test hook"), "{line}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dx_001_serves_set_holds_every_task_it_keeps_for_its_life() {
+    // The architect's order on #385: a member cannot be dropped quietly.
+    // Each member that joins says so at `debug`; with every one of them
+    // configured, the set is exactly these, in this order. The HTTP
+    // listener joins in `serve --http`. The health checks' loop is a member
+    // from the start, before and after the first server's lease.
+    for (args, http) in [
+        (&["serve", "--stdio"][..], false),
+        (&["serve", "--http", "127.0.0.1:0"][..], true),
+    ] {
+        let dir = tempfile::tempdir().expect("dir");
+        keyed(dir.path());
+        let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+        command.args(args);
+        serve(&mut command, dir.path());
+        command.envs(KEYS).env("CALLGATE_LOG", "callgate=debug");
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start serve");
+        let mut stderr = child.stderr.take().expect("stderr");
+        let mut said = String::new();
+        let began = Instant::now();
+        let mut buffer = [0u8; 4096];
+        let done = if http {
+            "the HTTP listener"
+        } else {
+            "callgate serve started"
+        };
+        while !said.contains(done) {
+            assert!(began.elapsed() < Duration::from_secs(60), "{said}");
+            if let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_secs(1), stderr.read(&mut buffer)).await
+            {
+                assert!(n > 0, "serve ended: {said}");
+                said.push_str(&String::from_utf8_lossy(&buffer[..n]));
+            }
+        }
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        let joined: Vec<&str> = said
+            .lines()
+            .filter(|line| line.contains("joined its set"))
+            .filter_map(|line| line.split("member=").nth(1))
+            .map(|rest| {
+                rest.trim_start_matches('"')
+                    .split('"')
+                    .next()
+                    .unwrap_or(rest)
+            })
+            .collect();
+        let mut expected = vec![
+            "the approval callback's listener",
+            "the sweep of the stored runs",
+            "the telemetry exporter",
+            "the observed types' writer",
+            "the servers' health checks",
+        ];
+        if http {
+            expected.push("the HTTP listener");
+        }
+        assert_eq!(joined, expected, "{args:?}: {said}");
+    }
+}
