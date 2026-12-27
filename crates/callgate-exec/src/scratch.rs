@@ -138,6 +138,8 @@ pub(crate) fn worker_dir(root: &Path) -> io::Result<WorkerDir> {
         home.workers += 1;
         home.dir.clone()
     };
+    #[cfg(test)]
+    tests::at(tests::Place::Counted);
     // Counted first: when the directory cannot be made, the drop uncounts it.
     let mut made = WorkerDir {
         dir: None,
@@ -288,7 +290,7 @@ fn remove_home(root: BorrowedFd<'_>, name: &OsStr, home: BorrowedFd<'_>, euid: u
         }
     }
     #[cfg(test)]
-    tests::between_list_and_removals();
+    tests::at(tests::Place::Listed);
     for entry in names {
         if entry == b"." || entry == b".." || entry == LOCK.as_bytes() {
             continue;
@@ -299,6 +301,11 @@ fn remove_home(root: BorrowedFd<'_>, name: &OsStr, home: BorrowedFd<'_>, euid: u
         let removed = entry.as_bytes().starts_with(WORKER_PREFIX.as_bytes())
             && rustix::fs::statat(home, entry, AtFlags::SYMLINK_NOFOLLOW)
                 .is_ok_and(|stat| is_owned(&stat, FileType::Directory, euid))
+            && {
+                #[cfg(test)]
+                tests::at(tests::Place::Looked);
+                true
+            }
             && rustix::fs::unlinkat(home, entry, AtFlags::REMOVEDIR).is_ok();
         if !removed {
             others = true;
@@ -381,21 +388,77 @@ mod tests {
     use std::cell::RefCell;
     use std::path::Path;
     use std::sync::mpsc;
+    use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
     use super::{WorkerDir, release_scratch, worker_dir};
 
-    thread_local! {
-        /// What a home's removal on this thread runs between its list of
-        /// the home and its removals, once: the place where another
-        /// thread's drop of a worker's directory can land (#633).
-        static BETWEEN: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    /// The places where another thread's work can land in a race of #633.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Place {
+        /// In a home's removal, between its list of the home and its
+        /// removals.
+        Listed,
+        /// In a home's removal, between its look at a worker's directory
+        /// (`statat`) and its removal of it (`unlinkat`).
+        Looked,
+        /// In `worker_dir`, once the home is counted for the worker, before
+        /// the worker's directory is made.
+        Counted,
     }
 
-    pub(super) fn between_list_and_removals() {
-        if let Some(hook) = BETWEEN.with(|between| between.borrow_mut().take()) {
+    thread_local! {
+        /// What this thread runs when it reaches the place, once.
+        static HOOK: RefCell<Option<(Place, Box<dyn FnOnce()>)>> = const { RefCell::new(None) };
+    }
+
+    /// Runs this thread's hook when it is for `place`.
+    pub(super) fn at(place: Place) {
+        let hook = HOOK.with(|hook| {
+            let mut hook = hook.borrow_mut();
+            if hook.as_ref().is_some_and(|(at, _)| *at == place) {
+                hook.take()
+            } else {
+                None
+            }
+        });
+        if let Some((_, hook)) = hook {
             hook();
         }
+    }
+
+    /// Sets this thread's hook for `place`.
+    fn hook(place: Place, run: impl FnOnce() + 'static) {
+        HOOK.with(|hook| *hook.borrow_mut() = Some((place, Box::new(run))));
+    }
+
+    /// Waits until `dir` is gone, up to 10 s, and says so.
+    fn gone(dir: &Path) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while dir.exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!dir.exists(), "the drop did not remove {}", dir.display());
+    }
+
+    /// The release of the process's homes, with a worker's directory held
+    /// and dropped on another thread when the release reaches `place`.
+    /// What is left under the root at the end.
+    fn dropped_at(place: Place) -> Vec<String> {
+        let scratch = tempfile::tempdir().expect("a root");
+        let root = std::fs::canonicalize(scratch.path()).expect("its canonical path");
+        let held = worker_dir(&root).expect("a worker's directory");
+        let dir = held.path().to_path_buf();
+        assert!(dir.is_dir(), "{}", dir.display());
+        let (send, receive) = mpsc::channel::<WorkerDir>();
+        let dropper = std::thread::spawn(move || drop(receive.recv().expect("the held directory")));
+        hook(place, move || {
+            send.send(held).expect("hand the directory over");
+            gone(&dir);
+        });
+        release_scratch();
+        dropper.join().expect("the drop ended");
+        names(&root)
     }
 
     /// The names under `root`, sorted.
@@ -425,28 +488,66 @@ mod tests {
     /// runs it: `release_scratch` is the process's.
     #[test]
     fn exe_003_a_workers_directory_dropped_while_the_release_lists_its_home_leaves_no_home() {
+        assert_eq!(
+            dropped_at(Place::Listed),
+            Vec::<String>::new(),
+            "a release that met a worker's directory already gone kept the home"
+        );
+    }
+
+    /// The same race, landing between the release's look at the worker's
+    /// directory and its removal: the look finds the directory, and the
+    /// removal finds it gone. That counts as removed too (the reviewer's
+    /// finding 1 on `c223f82b`, 8133641235).
+    #[test]
+    fn exe_003_a_workers_directory_dropped_between_the_releases_look_and_removal_leaves_no_home() {
+        assert_eq!(
+            dropped_at(Place::Looked),
+            Vec::<String>::new(),
+            "a release whose removal met a worker's directory already gone kept the home"
+        );
+    }
+
+    /// A start under way when the release runs (the reviewer's finding 2 on
+    /// `c223f82b`, 8133641235; the window of the design note, 8133406364):
+    /// its home is counted, and its directory not yet made, when the
+    /// release starts on another thread. That release must not list the
+    /// home before the directory is made and then remove the home's lock
+    /// while the directory keeps the home: the home would stay, without its
+    /// lock, after the start dropped its directory. Here the start waits up
+    /// to 2 s for the release to list the home, then makes its directory;
+    /// the release removes what it listed once the start has its
+    /// directory. At the end the root must be empty.
+    #[test]
+    fn exe_003_a_start_that_makes_its_directory_while_the_release_runs_leaves_no_home() {
         let scratch = tempfile::tempdir().expect("a root");
         let root = std::fs::canonicalize(scratch.path()).expect("its canonical path");
-        let held = worker_dir(&root).expect("a worker's directory");
-        let dir = held.path().to_path_buf();
-        assert!(dir.is_dir(), "{}", dir.display());
-        let (send, receive) = mpsc::channel::<WorkerDir>();
-        let dropper = std::thread::spawn(move || drop(receive.recv().expect("the held directory")));
-        BETWEEN.with(|between| {
-            *between.borrow_mut() = Some(Box::new(move || {
-                send.send(held).expect("hand the directory over");
-                let until = Instant::now() + Duration::from_secs(10);
-                while dir.exists() && Instant::now() < until {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            }));
+        let (listed, has_listed) = mpsc::channel::<()>();
+        let (go, may_go) = mpsc::channel::<()>();
+        let (send_releaser, releaser) = mpsc::channel::<JoinHandle<()>>();
+        hook(Place::Counted, move || {
+            let release = std::thread::spawn(move || {
+                hook(Place::Listed, move || {
+                    let _ = listed.send(());
+                    let _ = may_go.recv_timeout(Duration::from_secs(10));
+                });
+                release_scratch();
+            });
+            let _ = has_listed.recv_timeout(Duration::from_secs(2));
+            send_releaser.send(release).expect("hand the release over");
         });
-        release_scratch();
-        dropper.join().expect("the drop ended");
+        let started = worker_dir(&root);
+        let _ = go.send(());
+        releaser
+            .recv()
+            .expect("the release was started")
+            .join()
+            .expect("the release ended");
+        drop(started);
         assert_eq!(
             names(&root),
             Vec::<String>::new(),
-            "a release that met a worker's directory already gone kept the home"
+            "a start that made its directory while the release ran left the home"
         );
     }
 }

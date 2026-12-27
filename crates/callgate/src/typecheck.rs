@@ -1486,6 +1486,42 @@ mod tests {
         assert_eq!(checks.state(), State::Up);
     }
 
+    /// A start that the closed scratch registry refuses is `serve` ending,
+    /// not a checker that failed (#633, ruling 8133681473 on the reviewer's
+    /// finding 3, 8133641235). It is not counted toward the failures in a
+    /// row, so it is never the third, which would begin a backoff and warn
+    /// that the type checker failed again and again. Two failed starts,
+    /// then the release that `main` makes as the process ends, then one
+    /// more check: its start is refused, and the state stays `Up`. Like the
+    /// scratch tests, this needs a process of its own, as nextest runs it:
+    /// `release_scratch` is the process's.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exe_005_a_start_refused_as_serve_ends_is_not_a_failed_start() {
+        let dir = tempfile::tempdir().expect("dir");
+        let program = fake_checker(dir.path(), "broken", false, "exit 1");
+        let checks = Arc::new(TypeChecks::with_limits(
+            program,
+            1,
+            CHECK_WALL,
+            Duration::from_millis(800),
+        ));
+        let budget = Duration::from_secs(5);
+        for n in 1..=2 {
+            let (checked, _) = check_within(&checks, budget, Duration::from_secs(10)).await;
+            assert_eq!(checked, Checked::Unchecked(Cause::Crash), "start {n}");
+        }
+        assert_eq!(checks.state(), State::Up);
+        callgate_exec::release_scratch();
+        let (checked, _) = check_within(&checks, budget, Duration::from_secs(10)).await;
+        assert!(matches!(checked, Checked::Unchecked(_)), "{checked:?}");
+        assert_eq!(
+            checks.state(),
+            State::Up,
+            "a start refused as serve ends was counted as the third failure in a row"
+        );
+    }
+
     /// C1 of the architect's review of #251, pinned as its delta read asks:
     /// a checker that replaces one whose check ran out of its budget starts
     /// in the background, never under the script that just finished. This
