@@ -85,7 +85,7 @@ With `--json`:
 | `config_exists` | The config `init` would write exists; it never merges into one |
 | `secret_missing` | With `--secrets env` or `file`: a secret is not in the store yet; the message lists what to add |
 | `invalid_server` | A client's server entry cannot be imported as it is: neither `command` nor `url`, a header or bearer token shorter than 4 characters, a header callgate.toml cannot hold, an unset `${VAR}`, a value that is not a string |
-| `invalid_client_file` | A client file, or its backup, is not JSON (or UTF-8) callgate can use, or holds more than 1,000 servers |
+| `invalid_client_file` | A client file, or its backup, is not JSON (or UTF-8) callgate can use, has a key serde_json keeps for itself (`$serde_json::private::…`), or holds more than 1,000 servers |
 | `file_changed` | A client file could not be backed up, changed or restored (it kept changing, or disappeared); with `--undo`, also a missing backup |
 | `servers_changed` | The servers in a client file changed since `init` read them: during the import, or, for `--undo`, since `init` |
 | `nothing_to_undo` | `--undo` found no record of an `init` that changed a client file |
@@ -512,7 +512,7 @@ rules   = ["no-public-after-untrusted", "publish"]   # optional: every matching 
 - **Taint** lists source labels only: `untrusted`, `private`, or a source `[label_kinds]` declares. A sink there is refused.
 - **`[fixture.expect]`**: `verdict` (`allow`, `ask` or `deny`), and, when given, `code`, the decision's code (`denied_by_rule`, `no_matching_rule`, `approval_unavailable`, `budget_exceeded`, …); `rule`, the deciding rule; and `rules`, every matching rule, in any order. A fixture passes when the verdict and each one given are the decision's. An ask keeps its verdict while it is enforced as a deny: with no approval channel, its code is `approval_unavailable`; with approvals in use (`[approvals] channels`), it has no code, since it would wait for a person.
 - **Facts only.** A fixture cannot set a clock or a random value, since the gate has neither: any key not listed here (`now`, `seed`) is refused. A budget not in `over_budget` has counted no call. A grant in `grants` has no expiry: it is live.
-- **Strict.** An unknown key, a repeated key, a value of the wrong type, a label the policy does not have, or a file over its bound is `fixture_invalid`, with the file, line and column.
+- **Strict.** An unknown key, a repeated key, a key serde_json keeps for itself (`$serde_json::private::…`) in `arguments` (no call can have one, #588), a value of the wrong type, a label the policy does not have, or a file over its bound is `fixture_invalid`, with the file, line and column.
 
 ### `callgate policy test <FIXTURES> [--config <FILE>] [--json]`
 

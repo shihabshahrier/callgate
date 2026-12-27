@@ -298,7 +298,7 @@ unknown_approval: There is no approval request with that id, so this answer was 
 
 ### invalid_arguments
 
-A call's arguments do not match its tool's input schema, or a meta-tool's arguments do not match its own: an unknown key, a wrong type, a missing required argument or a value out of range. For a tool, the message names the JSON pointer of the first problem and quotes at most 100 characters of the value (interface.md, "Arguments"); the call was not made. Arguments are also refused, unchecked and not made, when their depth times the schema's objects and arrays is over 65,536, the most checking one call may cost (data.md, "Schema bounds"): that message gives the two counts and the bound, and nothing else of the arguments or the schema.
+A call's arguments do not match its tool's input schema, or a meta-tool's arguments do not match its own: an unknown key, a wrong type, a missing required argument or a value out of range. For a tool, the message names the JSON pointer of the first problem and quotes at most 100 characters of the value (interface.md, "Arguments"); the call was not made. Arguments are also refused, unchecked and not made, when their depth times the schema's objects and arrays is over 65,536, the most checking one call may cost (data.md, "Schema bounds"): that message gives the two counts and the bound, and nothing else of the arguments or the schema. A script whose literal argument has a key serde_json keeps for itself (`$serde_json::private::…`), which no tool can be sent (data.md, "One reading per message"; #588), is refused whole before it runs, when its plan is read: `details` has the call's `line` and `column`.
 
 ```text
 invalid_arguments: `search_tools` got arguments it cannot use. `detail` must be `name`, `signature` or `full`. Call it again with arguments that match its input schema.
@@ -587,7 +587,7 @@ timeout: The call to `repo__list_issues` failed: server `repo` did not answer in
 
 ### protocol_error
 
-The tool's server answered with a JSON-RPC error, or broke the protocol. The reason is the server's own message, redacted (CRD-003) and then cut to at most 500 characters, so a cut never leaves part of a secret (#133). An answer that repeats a key in one of its objects, at any depth, breaks the protocol too: it reads two ways, so callgate refuses it before reading it, and the reason names the key, redacted, escaped and cut at 64 characters. So does an answer nested 128 deep or more, which serde_json cannot read (data.md, "One reading per message"; #336).
+The tool's server answered with a JSON-RPC error, or broke the protocol. The reason is the server's own message, redacted (CRD-003) and then cut to at most 500 characters, so a cut never leaves part of a secret (#133). An answer that repeats a key in one of its objects, at any depth, breaks the protocol too: it reads two ways, so callgate refuses it before reading it, and the reason names the key, redacted, escaped and cut at 64 characters. So does an answer nested 128 deep or more, which serde_json cannot read, and one with an object that has a key serde_json keeps for itself (`$serde_json::private::…`; data.md, "One reading per message"; #336, #588).
 
 ```text
 protocol_error: The call to `svc__big` failed with a protocol error. Its answer was refused: it repeats the key `k` in one of its objects, so it reads two ways. Check the arguments against the tool's input schema, then try again.

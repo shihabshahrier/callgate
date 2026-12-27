@@ -46,6 +46,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use callgate_proto::prescan::{Bounds, Exceeded};
+use callgate_proto::private_key::private_name;
 use ruff_python_ast::{
     self as ast, BoolOp, ElifElseClause, ExceptHandler, Expr, InterpolatedStringElement, Number,
     PySourceType, Stmt, UnaryOp,
@@ -255,7 +256,8 @@ impl Context {
     }
 }
 
-/// Why a script has no plan: each is a `script_error` before any call.
+/// Why a script has no plan: each is a `script_error` before any call, but
+/// [`PlanError::PrivateKey`], an `invalid_arguments`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlanError {
     /// The parser refused it, at this line and column.
@@ -286,6 +288,15 @@ pub enum PlanError {
     /// such a script first, with `limit_exceeded`, so a model sees this only
     /// if a caller skipped that.
     TooManyBytes,
+    /// A literal argument of the call at this line and column has a dict
+    /// with a key serde_json keeps for itself, `name` ([`private_name`]): no
+    /// tool can be sent it, so the script does not run (#588). One in a dict
+    /// that is not all literal is refused by the worker, when it runs.
+    PrivateKey {
+        name: &'static str,
+        line: usize,
+        column: usize,
+    },
 }
 
 impl PlanError {
@@ -328,6 +339,11 @@ impl std::fmt::Display for PlanError {
                 f,
                 "it is longer than {} bytes",
                 callgate_proto::MAX_SCRIPT_BYTES
+            ),
+            Self::PrivateKey { name, line, column } => write!(
+                f,
+                "its tool call on line {line}, column {column} has an argument with the key \
+                 `{name}`, which serde_json keeps for itself, so no tool can be sent it"
             ),
         }
     }
@@ -1139,6 +1155,13 @@ impl<'a> Walker<'a> {
             }
         }
         let (line, column) = self.lines.at(call.start().to_usize());
+        let private = arguments.iter().find_map(|(_, argument)| match argument {
+            Argument::Literal(value) => value_private_key(value),
+            _ => None,
+        });
+        if let Some(name) = private {
+            return Err(PlanError::PrivateKey { name, line, column });
+        }
         self.plan.sites.push(Site {
             tool: format!("{server}.{tool}"),
             arguments,
@@ -1245,6 +1268,20 @@ fn literal(expr: &Expr, depth: usize) -> Option<Value> {
             }
             Some(Value::Object(map))
         }
+        _ => None,
+    }
+}
+
+/// The key serde_json keeps for itself ([`private_name`]) that an object in
+/// `value`, a literal of at most [`MAX_DEPTH`] levels, has. `value` was
+/// built here from the script's own syntax, not parsed as JSON, so the key
+/// is still a key in it.
+fn value_private_key(value: &Value) -> Option<&'static str> {
+    match value {
+        Value::Array(items) => items.iter().find_map(value_private_key),
+        Value::Object(map) => map
+            .iter()
+            .find_map(|(key, value)| private_name(key).or_else(|| value_private_key(value))),
         _ => None,
     }
 }

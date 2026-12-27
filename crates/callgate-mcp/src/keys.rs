@@ -5,6 +5,11 @@
 //! client or server. callgate's own scans refuse such a message before
 //! rmcp reads it, so every protocol message has one reading.
 //!
+//! An object with a key serde_json keeps for itself can read as something
+//! else too: as a number, or not at all (#588,
+//! `callgate_proto::private_key`).
+//! The same scan refuses it, with a reason of its own.
+//!
 //! [`KeyScan`] reads a message one byte at a time, in one pass: it keeps
 //! the keys of each object still open, compared after JSON unescaping (so
 //! `"a"` and `"\u0061"` repeat), and nothing else. Its memory is bounded by
@@ -14,6 +19,7 @@ use std::collections::HashSet;
 
 use crate::LineRedactor;
 use crate::error::quoted;
+use callgate_proto::private_key::{PREFIX, private_name};
 
 /// Most objects and arrays a message nests (F4 of the architect's review of
 /// #339): serde_json reads at most 127 levels into a value and refuses 128,
@@ -37,6 +43,9 @@ pub enum Refusal {
         /// Whether the key was cut to its first characters.
         cut: bool,
     },
+    /// One of its objects has a key serde_json keeps for itself, named as
+    /// [`private_name`] names it (#588).
+    PrivateKey(&'static str),
     /// It nests [`MAX_NESTING`] + 1 deep or more.
     TooDeep,
 }
@@ -69,18 +78,25 @@ impl Refusal {
                     _ => quoted(key, redactor),
                 }
             }
+            Self::PrivateKey(name) => (*name).to_owned(),
             Self::TooDeep => format!("nesting deeper than {MAX_NESTING}"),
         }
     }
 
     /// Why, as one clause: "it repeats the key `k` in one of its objects, so
-    /// it reads two ways", or that it nests too deep.
+    /// it reads two ways", that it has a key serde_json keeps for
+    /// itself, or that it nests too deep.
     pub fn reason(&self, redactor: Option<&dyn LineRedactor>) -> String {
         match self {
             Self::RepeatedKey { .. } => format!(
                 "it repeats the key `{}` in one of its objects, so it reads two ways",
                 self.named(redactor)
             ),
+            Self::PrivateKey(name) => {
+                format!(
+                    "one of its objects has the key `{name}`, which serde_json keeps for itself"
+                )
+            }
             Self::TooDeep => {
                 format!("it nests deeper than {MAX_NESTING}, which callgate does not read")
             }
@@ -403,6 +419,13 @@ impl KeyScan {
         if self.refused.is_some() {
             return;
         }
+        // The prefix is ASCII: as many units as bytes.
+        let start = key.iter().copied().take(PREFIX.len());
+        let private = start.eq(PREFIX.encode_utf16());
+        if private && let Some(name) = private_name(&String::from_utf16_lossy(&key)) {
+            self.refuse(Refusal::PrivateKey(name));
+            return;
+        }
         if let Some(Frame::Object { keys, .. }) = self.frames.last_mut()
             && let Some(repeated) = keys.replace(key)
         {
@@ -425,8 +448,9 @@ fn carried(key: &[u16]) -> Refusal {
 }
 
 /// Why `message` is refused: an object of it repeats a key, at any depth,
-/// or it nests too deep; `None` when neither (TRU-003, the ruling on #336;
-/// F4 of the review of #339).
+/// has a key serde_json keeps for itself (#588), or it nests too deep;
+/// `None` when none does (TRU-003, the ruling on #336; F4 of the review of
+/// #339).
 pub fn refusal(message: &[u8]) -> Option<Refusal> {
     let mut scan = KeyScan::new();
     for &byte in message {
@@ -439,7 +463,8 @@ pub fn refusal(message: &[u8]) -> Option<Refusal> {
 
 /// What refuses `message`, named as a log or a message names it with no
 /// redactor ([`Refusal::named`]): the repeated key, escaped and cut at 64
-/// characters, or the nesting; `None` when nothing does.
+/// characters, the key serde_json keeps for itself, or the nesting; `None`
+/// when nothing does.
 pub fn repeated_key(message: &[u8]) -> Option<String> {
     refusal(message).map(|refusal| refusal.named(None))
 }
@@ -447,7 +472,8 @@ pub fn repeated_key(message: &[u8]) -> Option<String> {
 /// What callgate's own request gets when the client's answer to it is
 /// refused (F7): the answer's content is not quoted.
 pub(crate) const REFUSED_ANSWER: &str = "callgate refused the client's answer: it repeats a key in \
-                                         one of its objects, or nests too deep, so it was not read";
+                                         one of its objects, has a key serde_json keeps for itself, or \
+                                         nests too deep, so it was not read";
 
 /// Whether `error`, a client's answer to callgate's own request, is the one
 /// callgate made of an answer it refused (F7; [`REFUSED_ANSWER`]): the

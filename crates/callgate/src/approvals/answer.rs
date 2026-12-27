@@ -20,6 +20,7 @@ use std::fmt;
 use std::time::Duration;
 
 use callgate_journal::ApprovalRow;
+use callgate_proto::private_key::private_key;
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
@@ -138,6 +139,12 @@ impl AnswerForm {
             )));
         }
         let not_json = || AnswerRefused::new("the answer is not a JSON object");
+        // It can read as another value, or not at all (#588).
+        if let Some(name) = private_key(bytes) {
+            return Err(AnswerRefused::new(format!(
+                "the answer has a key serde_json keeps for itself, `{name}`"
+            )));
+        }
         // A repeated key would otherwise read as its last value.
         serde_json::from_slice::<NoRepeatedKey>(bytes).map_err(|error| {
             if error.is_data() {

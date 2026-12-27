@@ -17,6 +17,7 @@
 pub mod clock;
 pub mod errors;
 pub mod prescan;
+pub mod private_key;
 pub mod python;
 pub mod schema;
 pub mod text;
@@ -790,6 +791,7 @@ fn parse<T: DeserializeOwned>(payload: &[u8]) -> Result<T, ProtocolError> {
         reason: "the payload is not UTF-8".into(),
     })?;
     check_nesting(payload)?;
+    check_private_key(payload)?;
     check_duplicate_keys(payload)?;
     let mut values = serde_json::Deserializer::from_slice(payload).into_iter::<T>();
     let message = match values.next() {
@@ -807,6 +809,19 @@ fn parse<T: DeserializeOwned>(payload: &[u8]) -> Result<T, ProtocolError> {
         });
     }
     Ok(message)
+}
+
+/// Refuses an object with a key serde_json keeps for itself, which it can
+/// read as another value or not at all (#588). The worker refuses a script's own
+/// such dict before it sends anything, with a message for the script: this
+/// is for a worker that did not.
+fn check_private_key(payload: &[u8]) -> Result<(), ProtocolError> {
+    match private_key::private_key(payload) {
+        None => Ok(()),
+        Some(name) => Err(ProtocolError::Malformed {
+            reason: format!("an object has the key `{name}`, which serde_json keeps for itself"),
+        }),
+    }
 }
 
 /// Counts open arrays and objects outside strings, without recursion, so

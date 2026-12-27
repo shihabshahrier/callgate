@@ -318,12 +318,15 @@ impl Visit for Fields<'_> {
     }
 
     /// A value given with `?` or `%`. One that prints as a JSON array or
-    /// object (a list of rule ids) is kept as JSON.
+    /// object (a list of rule ids) is kept as JSON, unless it holds
+    /// a key serde_json keeps for itself: that can log another value than it
+    /// prints (#588).
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
         let text = self.redaction.redact(&format!("{value:?}"));
-        let json = (text.starts_with('[') || text.starts_with('{'))
-            .then(|| serde_json::from_str::<Value>(&text).ok())
-            .flatten();
+        let json = ((text.starts_with('[') || text.starts_with('{'))
+            && callgate_proto::private_key::private_key(text.as_bytes()).is_none())
+        .then(|| serde_json::from_str::<Value>(&text).ok())
+        .flatten();
         self.put(field, json.unwrap_or(Value::String(text)));
     }
 }

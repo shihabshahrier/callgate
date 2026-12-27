@@ -6,6 +6,7 @@
 //! set, bytes, a function, a non-finite float) is refused ([`json_form`],
 //! #113); in the final value, such a value leaves as its `repr()`.
 
+use callgate_proto::private_key::private_name;
 use monty_types::{MontyObject, ObjectRef};
 use serde_json::{Map, Number, Value};
 
@@ -82,6 +83,11 @@ fn json_form_at(object: ObjectRef<'_>, depth: usize) -> Result<Value, String> {
                     let Some(key) = key.as_str().filter(|_| key.type_name() == "str") else {
                         return Err(format!("a dict with a {} key", key.type_name()));
                     };
+                    // The host refuses it: it can read it back as another
+                    // value than this dict (#588).
+                    if let Some(name) = private_name(key) {
+                        return Err(format!("a dict with the key '{name}'"));
+                    }
                     map.insert(key.to_owned(), json_form_at(value, depth + 1)?);
                 }
                 Ok(Value::Object(map))
@@ -138,6 +144,10 @@ fn to_json_at(object: ObjectRef<'_>, depth: usize) -> Value {
                         Some(text) if key.type_name() == "str" => text.to_owned(),
                         _ => key.py_repr(),
                     };
+                    // As a dict the host would refuse the message (#588).
+                    if private_name(&key).is_some() {
+                        return Value::String(object.py_repr());
+                    }
                     map.insert(key, to_json_at(value, depth + 1));
                 }
                 Value::Object(map)

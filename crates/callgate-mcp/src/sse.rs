@@ -39,8 +39,8 @@ pub(crate) const TOO_LARGE: &str = "callgate dropped the answer: it is over the 
 
 /// What a request gets in place of an answer refused before rmcp read it
 /// (#336): the request's own error names why ([`crate::keys::Refusal`]).
-pub(crate) const REFUSED: &str =
-    "callgate dropped the answer: it repeats a key in one of its objects, or nests too deep";
+pub(crate) const REFUSED: &str = "callgate dropped the answer: it repeats a key in one \
+                                  of its objects, has a key serde_json keeps for itself, or nests too deep";
 
 /// The refused answer to request `id`, as an error rmcp reads for it, so
 /// rmcp lets the request go.

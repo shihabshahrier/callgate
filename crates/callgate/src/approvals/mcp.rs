@@ -1276,7 +1276,7 @@ impl Approver {
                     // nothing of it, so nothing was approved (finding 3 of the
                     // re-review).
                     Ok(Err(error)) if callgate_mcp::is_refused_answer(&error) => {
-                        tracing::warn!(approval_id = %row.approval_id, "a client's answer was refused: it repeats a key in one of its objects, or nests too deep, so callgate did not read it and nothing was approved");
+                        tracing::warn!(approval_id = %row.approval_id, "a client's answer was refused: it repeats a key in one of its objects, has a key serde_json keeps for itself, or nests too deep, so callgate did not read it and nothing was approved");
                     }
                     Ok(Err(error)) => {
                         tracing::warn!(approval_id = %row.approval_id, error = %error, "a client answered the elicitation with an error");

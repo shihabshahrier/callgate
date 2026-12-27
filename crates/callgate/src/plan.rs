@@ -765,8 +765,19 @@ fn unextracted(run_id: &str) -> ModelError {
 }
 
 /// The `script_error` of a script with no plan (criterion 10, ruling 8):
-/// the parser refused it, or it passed a bound.
+/// the parser refused it, or it passed a bound. A call with an argument no
+/// tool can be sent is `invalid_arguments`, as it is when it is made (#588).
 pub(crate) fn script_error(run_id: &str, error: &PlanError) -> ModelError {
+    if let PlanError::PrivateKey { line, column, .. } = error {
+        return ModelError::new(
+            ErrorCode::InvalidArguments,
+            format!("The script was not run: {error}."),
+            "Every call's literal arguments are read before the script runs, and callgate cannot \
+             send an object with that key.",
+            "Rename or remove the key and run the script again.",
+        )
+        .details(json!({"run_id": run_id, "line": line, "column": column}));
+    }
     let mut details = json!({"run_id": run_id});
     if let PlanError::Syntax { line, column, .. } = error {
         details["line"] = json!(line);

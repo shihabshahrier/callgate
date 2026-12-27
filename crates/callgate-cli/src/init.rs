@@ -26,6 +26,7 @@ use callgate::secrets::{
     env_var_name,
 };
 use callgate::serve::{HostKey, JOURNAL_MAC, host_keys};
+use callgate_proto::private_key::private_key_place;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -369,8 +370,20 @@ fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>, Failure> {
 }
 
 /// `bytes`, the file at `path`, as JSON. The parser's message names a line
-/// and column, never a value.
+/// and column, never a value. A file with a key serde_json keeps for itself
+/// is refused: that object can read as another value, and the file would be
+/// written back changed (#588).
 fn parse_json(path: &Path, bytes: &[u8]) -> Result<Value, Failure> {
+    if let Some(found) = private_key_place(bytes) {
+        return Err(Failure::client_file(format!(
+            "{} has the key `{}`, which serde_json keeps for itself (line {}, column {}); rename or \
+             remove it",
+            path.display(),
+            found.name,
+            found.line,
+            found.column
+        )));
+    }
     serde_json::from_slice(bytes).map_err(|error| {
         Failure::client_file(format!(
             "{} is not valid JSON (line {}, column {})",

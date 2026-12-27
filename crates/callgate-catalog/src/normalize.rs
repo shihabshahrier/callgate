@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use base64::Engine as _;
+use callgate_proto::private_key::private_key;
 use callgate_proto::text::{Redact, redact_and_cut_chars};
 use rmcp::model::CallToolResult;
 use serde_json::{Map, Value, json};
@@ -256,10 +257,14 @@ fn block_text(block: &Value) -> Option<&str> {
 /// `text` as a JSON object or array, when that is all it holds (whitespace
 /// around it allowed): the normalizer's rule for JSON held in text, which
 /// redaction follows too. serde_json's nesting limit makes very deep text
-/// fail to parse, so it stays text.
+/// fail to parse, so it stays text; so does a text with a key serde_json
+/// keeps for itself, which can read as another value than it writes (#588).
 pub fn parse_structure(text: &str) -> Option<Value> {
     let trimmed = text.trim();
     if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+        return None;
+    }
+    if private_key(trimmed.as_bytes()).is_some() {
         return None;
     }
     serde_json::from_str::<Value>(trimmed)
