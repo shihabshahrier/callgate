@@ -97,6 +97,7 @@ mod server_lists;
 mod server_processes;
 mod size_controls;
 mod smoke;
+mod start_bounds;
 mod stopped_servers;
 mod store_modes;
 mod stub_budget;
