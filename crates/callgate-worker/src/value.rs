@@ -210,4 +210,48 @@ mod tests {
         let nan = MontyObject::float(f64::NAN);
         assert_eq!(to_json(nan.as_ref()), json!("nan"));
     }
+
+    /// #588, criterion 3: a dict with serde_json's own key for a number has
+    /// no JSON form, at any place, since the host would read it as a number
+    /// or not at all.
+    #[test]
+    fn gat_002_a_dict_with_the_number_key_is_no_argument() {
+        const KEY: &str = "$serde_json::private::Number";
+        let dict = |pairs: &[(&str, &str)]| {
+            MontyObject::dict(pairs.iter().map(|(key, value)| {
+                (
+                    MontyObject::string((*key).to_owned()),
+                    MontyObject::string((*value).to_owned()),
+                )
+            }))
+        };
+        for pairs in [
+            &[(KEY, "12")][..],
+            &[(KEY, "x"), ("a", "1")],
+            &[("a", "1"), (KEY, "x")],
+        ] {
+            for object in [dict(pairs), MontyObject::list(vec![dict(pairs)])] {
+                let refused = json_form(object.as_ref()).expect_err("accepted");
+                assert!(refused.contains(KEY), "{refused}");
+            }
+        }
+        // As a value it is text like any other.
+        let text = dict(&[("a", KEY)]);
+        assert_eq!(json_form(text.as_ref()), Ok(json!({"a": KEY})));
+    }
+
+    /// In the final value, such a dict leaves as its `repr()`, as every
+    /// value JSON cannot hold does.
+    #[test]
+    fn exe_002_a_final_dict_with_the_number_key_leaves_as_its_repr() {
+        const KEY: &str = "$serde_json::private::Number";
+        let bad = MontyObject::dict([(
+            MontyObject::string(KEY.to_owned()),
+            MontyObject::string("12".to_owned()),
+        )]);
+        let repr = json!(format!("{{'{KEY}': '12'}}"));
+        assert_eq!(to_json(bad.as_ref()), repr);
+        let held = MontyObject::list(vec![MontyObject::int(1), bad]);
+        assert_eq!(to_json(held.as_ref()), json!([1, repr]));
+    }
 }

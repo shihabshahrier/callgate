@@ -80,7 +80,13 @@ fuzz_target!(|data: &[u8]| {
         if let Ok(parsed @ (Value::Object(_) | Value::Array(_))) =
             serde_json::from_str::<Value>(texts[0].trim())
         {
-            assert_eq!(value, &parsed, "JSON in text was not parsed");
+            // One that serde_json reads as another value than it writes
+            // stays the text it is (#588).
+            if callgate_fuzz::holds_number_key(texts[0].trim().as_bytes()) {
+                assert_eq!(value, &Value::String(texts[0].to_owned()));
+            } else {
+                assert_eq!(value, &parsed, "JSON in text was not parsed");
+            }
         }
     }
 });

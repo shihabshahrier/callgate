@@ -7,6 +7,7 @@ mod batch;
 mod catalog;
 mod framing;
 mod handshake;
+mod number_key;
 mod round_trip;
 mod schema;
 mod strategies;

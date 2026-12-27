@@ -1546,3 +1546,158 @@ async fn tru_003_the_http_front_end_reads_a_body_at_its_bound_and_refuses_one_by
         "a body one byte over 4 MiB: {over_body:.300}"
     );
 }
+
+// --- serde_json's own key for a number (#588, criterion 3) --------------------------------
+
+/// Objects that hold the key: first, alone, not first, and escaped.
+const NUMBER_KEY_OBJECTS: [&str; 4] = [
+    r#"{"$serde_json::private::Number":"12"}"#,
+    r#"{"$serde_json::private::Number":"12","a":1}"#,
+    r#"{"a":1,"$serde_json::private::Number":"x"}"#,
+    r#"{"a":1,"\u0024serde_json::private::Number":"12"}"#,
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tru_003_a_servers_answer_with_the_number_key_is_refused_on_each_transport() {
+    for object in NUMBER_KEY_OBJECTS {
+        let result = format!(
+            r#"{{"content":[{{"type":"text","text":"pong"}}],"structuredContent":{{"k":{object}}}}}"#
+        );
+        for (what, kind) in [
+            ("a JSON body", "application/json"),
+            ("an SSE event", "text/event-stream"),
+        ] {
+            let result = result.clone();
+            let url = raw_http_server(Arc::new(move |id: &Value| {
+                let answer = answer(id, &result);
+                let body = if kind == "text/event-stream" {
+                    format!("data: {answer}\n\n")
+                } else {
+                    answer
+                };
+                Raw("200 OK", kind, body.into_bytes())
+            }))
+            .await;
+            let project = Project::http("passthrough", &url);
+            let serve = Serve::start(&project).await;
+            let got = serve.call("web__big").await;
+            serve.stop().await;
+            assert_refused(&format!("{what}: {object}"), &got);
+        }
+        // The body goes through a file, so the shell reads none of it.
+        let scripts = tempfile::tempdir().expect("dir");
+        let file = scripts.path().join("result");
+        std::fs::write(&file, &result).expect("write");
+        let call = format!(
+            r#"printf '%s%s%s%s}}\n' '{{"jsonrpc":"2.0","id":' "$id" ',"result":' "$(cat {})""#,
+            file.display()
+        );
+        let (project, _server) = sh_project(&call, "60s");
+        let serve = Serve::start(&project).await;
+        let got = serve.call("svc__big").await;
+        serve.stop().await;
+        assert_refused(&format!("a stdio line: {object}"), &got);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tru_003_a_clients_call_with_the_number_key_is_refused_on_each_front() {
+    let seen = Seen::default();
+    let url = raw_http_server_seen(
+        Arc::new(|id: &Value| {
+            Raw(
+                "200 OK",
+                "application/json",
+                answer(id, r#"{"content":[{"type":"text","text":"pong"}]}"#).into_bytes(),
+            )
+        }),
+        seen.clone(),
+    )
+    .await;
+    let project = Project::http("passthrough", &url);
+    let call = |id: usize, object: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"web__big","arguments":{{"to":{object}}}}}}}"#
+        )
+    };
+    let mut wrong = Vec::new();
+
+    let mut session = Session::start(project.serve_command()).await;
+    for (n, object) in NUMBER_KEY_OBJECTS.iter().enumerate() {
+        let id = 10 + n;
+        session.send(&call(id, object)).await;
+        let answer = session
+            .answer(i64::try_from(id).expect("small"), AT_ONCE, u64::MAX)
+            .await
+            .unwrap_or(Value::Null);
+        if answer["error"]["code"] != -32600 {
+            wrong.push(format!("stdio, {object}: {answer}"));
+        }
+    }
+    // The connection lives on, and a call without the key goes through.
+    session.send(&call(99, "12")).await;
+    let fine = session.answer(99, AT_ONCE, u64::MAX).await;
+    assert!(fine.is_some_and(|a| a["result"].is_object()), "no answer");
+    session.stop().await;
+
+    let (mut child, authority) = serve_http(&project).await;
+    for object in NUMBER_KEY_OBJECTS {
+        let (status, body) = post(&authority, "", call(7, object).as_bytes()).await;
+        let answer: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        if status != 400 || answer["error"]["code"] != -32600 || answer["id"] != 7 {
+            wrong.push(format!("http, {object}: {status} {body}"));
+        }
+    }
+    let _ = child.start_kill();
+
+    let calls = seen
+        .lock()
+        .expect("seen")
+        .iter()
+        .filter(|body| body["method"] == "tools/call")
+        .count();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert_eq!(calls, 1, "a refused call reached the server");
+}
+
+/// A script's own dict with the key: the script gets a `TypeError` it can
+/// catch, the call is not made, and the run goes on (#588, amendment 6: the
+/// friendly message is the worker's, the line is the host's decoder).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gat_002_a_scripts_call_with_the_number_key_is_a_type_error() {
+    let seen = Seen::default();
+    let url = raw_http_server_seen(
+        Arc::new(|id: &Value| {
+            Raw(
+                "200 OK",
+                "application/json",
+                answer(id, r#"{"content":[{"type":"text","text":"pong"}]}"#).into_bytes(),
+            )
+        }),
+        seen.clone(),
+    )
+    .await;
+    let project = Project::http("code", &url);
+    let serve = Serve::start(&project).await;
+    let mut wrong = Vec::new();
+    for call in [
+        "web.big(to=d)",
+        "web.big(to=[1, e])",
+        "web.big(**d)",
+        "web.big(**e)",
+    ] {
+        let code = format!(
+            "k = '$serde_json::private' + '::Number'\nd = {{k: '12'}}\ne = {{'a': 1, k: 'x'}}\n\
+             try:\n    {call}\nexcept TypeError as error:\n    print('caught', error)\n\
+             print('went on')\n"
+        );
+        let said = text(&serve.execute(&code).await);
+        if !(said.contains("caught") && said.contains("went on")) {
+            wrong.push(format!("{call}: {said}"));
+        }
+    }
+    let stderr = serve.stop().await;
+    assert!(wrong.is_empty(), "{}\n{stderr}", wrong.join("\n"));
+    let seen = seen.lock().expect("seen");
+    assert!(seen.iter().all(|body| body["method"] != "tools/call"));
+}

@@ -1,0 +1,6 @@
+[[fixture]]
+name = "a"
+tool = "svc.a"
+arguments = { a = 1, "$serde_json::private::Number" = "x" }
+[fixture.expect]
+verdict = "allow"

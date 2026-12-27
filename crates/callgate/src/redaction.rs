@@ -743,6 +743,34 @@ mod tests {
         );
     }
 
+    /// #588: a text block whose JSON holds serde_json's own key for a number
+    /// stays text for redaction too, as it does for the script. A secret in
+    /// it is still replaced, and nothing else in it changes.
+    #[test]
+    fn crd_003_json_text_with_the_number_key_is_redacted_as_text() {
+        let loaded = LoadedSecrets::shared();
+        loaded.add(
+            &SecretName::parse("shop").expect("name"),
+            &SecretString::from("tok-CANARY-0123".to_owned()),
+        );
+        for (before, after) in [
+            (
+                r#"{ "x": {"$serde_json::private::Number": "12"}, "t": "tok-CANARY-0123" }"#,
+                r#"{ "x": {"$serde_json::private::Number": "12"}, "t": "[REDACTED:shop]" }"#,
+            ),
+            (
+                r#"{ "a": 1, "$serde_json::private::Number": "tok-CANARY-0123" }"#,
+                r#"{ "a": 1, "$serde_json::private::Number": "[REDACTED:shop]" }"#,
+            ),
+        ] {
+            let answer = CallToolResult::success(vec![ContentBlock::text(before)]);
+            assert_eq!(
+                loaded.result(answer),
+                CallToolResult::success(vec![ContentBlock::text(after)])
+            );
+        }
+    }
+
     /// The generation moves when a new value joins the set, and only then,
     /// so a catalog built before is rebuilt with it.
     #[tokio::test]

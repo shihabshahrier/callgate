@@ -7,6 +7,8 @@
 //! - `repeated_key` agrees with an independent reading: serde's, which
 //!   collects each object's keys as serde_json unescapes them. Bytes that
 //!   are not one JSON value (or nest past serde_json's limit) are skipped.
+//!   It refuses serde_json's own key for a number too (#588), which
+//!   `callgate_fuzz::holds_number_key` finds in the text.
 //! - `refuse_lines`, the rule the stdio front end applies to a client's
 //!   lines, never passes on a line that repeats a key, and passes every
 //!   other line byte for byte, in order.
@@ -86,7 +88,7 @@ fuzz_target!(|data: &[u8]| {
     if let Some(found) = independent(data) {
         assert_eq!(
             callgate_mcp::repeated_key(data).is_some(),
-            found,
+            found || callgate_fuzz::holds_number_key(data),
             "the scan and serde disagree"
         );
     }
