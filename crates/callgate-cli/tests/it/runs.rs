@@ -2279,6 +2279,21 @@ async fn tamper(path: &Path, run_id: &str, sql: &'static str) {
     "wrong_text",
     true
 )]
+// Kinds that have a place, elsewhere: a grant's chain, a run's start
+// (ruling 8111787331 on #587).
+#[case::a_revocation_in_a_run(
+    "UPDATE journal_entries SET kind = 'grant_revoked' WHERE run_id = ?1 AND idx = 1",
+    1,
+    "wrong_kind",
+    true
+)]
+#[case::a_second_start(
+    "UPDATE journal_entries SET kind = 'run_started', \
+     data = json_set(data, '$.state', 'FORGED') WHERE run_id = ?1 AND idx = 1",
+    1,
+    "wrong_kind",
+    true
+)]
 // The start: what the summary shows is read from it.
 #[case::start_text(
     "UPDATE journal_entries SET data = '{\"client\":\"FORGED\",' || substr(data, 2) \
