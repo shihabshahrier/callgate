@@ -25,7 +25,8 @@
 //!   #277), before any worker starts.** A run that is no script run
 //!   (`not_a_script_run`), a script the journal kept cut
 //!   (`script_truncated`) or redacted (`script_redacted`), a start whose
-//!   limits or script no config could give (`results_unreadable`), a run
+//!   limits no config could give or whose script is longer than this build
+//!   runs (`results_unreadable`), a run
 //!   with no end (`run_not_finished`), an end that kept no output
 //!   (`output_missing`), an output the journal kept redacted
 //!   (`output_redacted`), a run whose stubs or a call's outcome is not
@@ -576,11 +577,18 @@ impl Facts {
             ));
         };
         if data["script_truncated"] == json!(true) {
+            // The stored script's own length, not a constant: a store can
+            // hold scripts cut at 1 MiB (before #580) and at 64 KiB (the
+            // reviewer's finding 2 of 8114954764 on #580).
+            let of = data["script_bytes"]
+                .as_u64()
+                .map_or_else(String::new, |bytes| format!(" of the {bytes} bytes"));
             return Err(Refusal::new(
                 "script_truncated",
                 format!(
-                    "the journal kept only the first 1 MiB of run {run_id}'s script, so the \
-                     script that ran is not there to replay"
+                    "the journal kept only the first {} bytes{of} of run {run_id}'s script, so \
+                     the script that ran is not there to replay",
+                    script.len()
                 ),
             ));
         }
@@ -621,8 +629,8 @@ impl Facts {
             denials_per_run: None,
         };
         // F3 of the review of #277: the journal is an input (threat-model
-        // B5: its chain is not keyed), so a start whose limits or script no
-        // config could give is refused, and no worker runs under them.
+        // B5: its chain is not keyed), so a start whose limits no config
+        // could give is refused, and no worker runs under them.
         let changed = |field: &str, what: String| {
             Refusal::new(
                 "results_unreadable",
@@ -639,11 +647,18 @@ impl Facts {
                 return Err(changed(field, format!("= {value}, outside 1 to {max}")));
             }
         }
+        // A script longer than this build runs is refused before a worker
+        // starts. A build before #580 kept one up to 1 MiB whole, with a
+        // chain that holds, and a rewritten, re-chained store looks the
+        // same; replay cannot tell the two apart, so it says what it sees
+        // and never that the journal was changed (the architect's 8114999768
+        // on #580). The chain's own check is what says that.
         if script.len() > callgate_journal::MAX_SCRIPT_BYTES {
-            return Err(changed(
-                "script",
+            return Err(Refusal::new(
+                "results_unreadable",
                 format!(
-                    "of {} bytes, past the {} bytes the journal keeps",
+                    "run {run_id}'s start records a script of {} bytes, longer than the {} \
+                     bytes this build runs, so it cannot be replayed here",
                     script.len(),
                     callgate_journal::MAX_SCRIPT_BYTES
                 ),
