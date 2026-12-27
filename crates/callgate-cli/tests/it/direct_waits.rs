@@ -577,6 +577,84 @@ fn waiting(answer: &Value) -> (String, String) {
     (text("run_id"), text("approval_id"))
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_589_a_killed_serves_one_call_run_resumes_at_the_first_resume_run() {
+    // #589, criteria 2 and 4, for a one-call run (#390): `serve` A is
+    // killed (SIGKILL) while the refund waits live for its approval, inside
+    // the short wait, and the request is approved. A's lock ended with it,
+    // so the next `serve` resumes the run at the first `resume_run` after
+    // the answer, the clock not moved, once the operating system has let go
+    // of A's lock (`until_let_go`). The refund is sent once.
+    let setup = Setup::new("code", "5m");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let (mut child, client) = setup.serve_with(&[clock_env]).await;
+    let pending = {
+        let waiting = refund(&client, Some("c1"), "o-1");
+        tokio::pin!(waiting);
+        tokio::select! {
+            answer = &mut waiting => panic!("answered within the short wait: {answer}"),
+            pending = setup.wait_pending(1) => pending,
+        }
+    };
+    let id = pending[0]["id"].as_str().expect("id").to_owned();
+    let run = pending[0]["run_id"].as_str().expect("run_id").to_owned();
+    child.start_kill().expect("kill serve");
+    let _ = child.wait().await;
+    drop(client);
+    assert_eq!(setup.called("refund"), 0, "sent before its approval");
+    crate::support::until_let_go(setup.path(), &run).await;
+
+    setup.approve_at(&id, &clock).await;
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let resumed = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert!(refunded(&resumed), "{resumed}");
+    assert_eq!(setup.called("refund"), 1, "the refund");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_589_a_one_call_run_killed_under_its_claim_is_taken_over_at_once() {
+    // #589, criterion 4's second bullet for a one-call run (finding 2 of the
+    // tester's read 8113584578): a one-call run, stored past its short wait
+    // and approved, is resumed by `serve` A, which is killed (SIGKILL) while
+    // the transfer is sent and not answered (it answers after 5 s). A's
+    // claim's lease is in force. The next `resume_run`, the clock not moved,
+    // takes the run at once: `unknown_outcome`, the transfer sent once.
+    let setup = Setup::with("code", "0s", TRANSFERS_ASK);
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let env = [("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"))];
+    let (child, client) = setup.serve_with(&env).await;
+    let (run, id) = waiting(&call_tool(&client, Some("c1"), "svc.transfer", json!({})).await);
+    stop(child, client).await;
+    setup.approve_at(&id, &clock).await;
+    let (mut child, client) = setup.serve_with(&env).await;
+    {
+        let resumed = resume_run(&client, Some("c1"), &run);
+        tokio::pin!(resumed);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while setup.called("transfer") == 0 {
+            tokio::select! {
+                answer = resumed.as_mut() => panic!("the resume answered before its transfer was out: {answer}"),
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+            assert!(Instant::now() < deadline, "the transfer was never sent");
+        }
+    }
+    child.start_kill().expect("kill serve");
+    let _ = child.wait().await;
+    drop(client);
+    crate::support::until_let_go(setup.path(), &run).await;
+
+    let (child, client) = setup.serve_with(&env).await;
+    let next = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&next), "unknown_outcome", "{next}");
+    assert_eq!(setup.called("transfer"), 1, "the transfer was sent again");
+}
+
 /// Whether `answer` is the refund's result, not an error.
 fn refunded(answer: &Value) -> bool {
     answer["isError"] != json!(true) && answer.to_string().contains("refunded")
@@ -5908,15 +5986,21 @@ async fn app_006_a_claimer_whose_end_is_not_stored_keeps_nothing_and_the_next_en
 }
 
 /// Item 4 of the review of #466: a batch of two, its row claimed by a
-/// claimer that stopped, its lease past. The request the client was not
-/// handed cannot be read (its row's state is not one callgate knows).
-/// The retry that approves the other claims the run: a request that
-/// cannot be read is no go-ahead, so the run is given back, unended, and
-/// the retry is answered `store_unavailable`. Nothing is sent: before,
-/// the replay went on and the approved refund was sent.
+/// claimer that stopped, its lease past. The retry approves the request the
+/// client was handed and is held at `claim_take`; the other cannot be read
+/// then. It is no go-ahead, so nothing is sent and nothing ended: before,
+/// the replay went on and the approved refund was sent. When the store cannot
+/// be read, with both approved, the retry is answered `store_unavailable` and
+/// gives the run back; when the other's row alone is damaged it still waits,
+/// by its columns, and the retry says so and claims nothing (#588).
+#[rstest::rstest]
+#[case::store(false, "journal_error")]
+#[case::row(true, "approval_pending")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn app_006_a_retry_whose_sibling_request_cannot_be_read_sends_nothing_and_gives_the_run_back()
-{
+async fn app_006_a_retry_whose_sibling_request_cannot_be_read_sends_nothing_and_gives_the_run_back(
+    #[case] row: bool,
+    #[case] code: &str,
+) {
     let setup = Setup::mcp("code", "0s");
     let (child, client) = setup.serve_answering().await;
     let asked = input_required(once(&client, execute(TWO_REFUNDS)).await);
@@ -5931,35 +6015,53 @@ async fn app_006_a_retry_whose_sibling_request_cannot_be_read_sends_nothing_and_
         message.contains("o-2"),
         "the client is handed one request: {message}"
     );
-    let unreadable = if message.contains("o-1") {
+    let sibling = if message.contains("o-1") {
         second
     } else {
         first
     };
-    let changed = edit_store(
-        setup.path(),
-        "UPDATE approvals SET data = json_set(data, '$.state', 'bogus') WHERE approval_id = ?1",
-        &[&unreadable],
-    )
-    .await;
-    assert_eq!(changed, 1, "no request {unreadable}");
     claimed_by_a_stopped_claimer(setup.path(), &run_id).await;
-    let (child, client) = setup.serve_answering().await;
-    let retried = complete(once(&client, retry(execute(TWO_REFUNDS), &state, approve())).await);
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:claim_take:{}", holds.display());
+    if row {
+        damaged_request(setup.path(), &sibling).await;
+    } else {
+        setup.approve(&sibling).await;
+    }
+    let hooks: &[(&str, &str)] = if row {
+        &[]
+    } else {
+        &[("CALLGATE_TEST_STORE", &hook)]
+    };
+    let (child, client) = setup.serve_answering_with(hooks).await;
+    let retried = {
+        let retried = async {
+            let answer = once(&client, retry(execute(TWO_REFUNDS), &state, approve())).await;
+            serde_json::to_value(complete(answer)).expect("json")
+        };
+        tokio::pin!(retried);
+        if !row {
+            until_held(&mut retried, &holds, "claim_take").await;
+            requests_unreadable(setup.path()).await;
+            std::fs::write(holds.join("claim_take-release"), b"").expect("release");
+        }
+        retried.await
+    };
     stop_answering(child, client).await;
-    let retried = serde_json::to_value(retried).expect("json");
-    assert_eq!(code_of(&retried), "journal_error", "{retried}");
-    assert!(
+    assert_eq!(code_of(&retried), code, "{retried}");
+    assert_eq!(
         text_of(&retried).contains(STORE_UNAVAILABLE),
-        "not store_unavailable: {retried}"
+        !row,
+        "store_unavailable, or not: {retried}"
     );
     assert_eq!(setup.called("refund"), 0, "a refund was sent");
     let ended = ends(setup.path(), &run_id).await;
     assert!(ended.is_empty(), "the run was ended: {ended:?}");
     assert_eq!(
         stored_row(setup.path(), &run_id).await,
-        Some((false, false)),
-        "the run was not given back, unended"
+        Some((false, row)),
+        "the run was not given back, or, with nothing claimed, left as it was"
     );
 }
 
@@ -6516,36 +6618,58 @@ async fn app_006_the_sweep_that_finds_an_end_in_the_chain_keeps_it_and_journals_
     assert_eq!(setup.called("refund"), 0, "{kind:?}: the refund was sent");
 }
 
-/// Makes request `approval_id` one that cannot be read: its state is one
-/// callgate does not know.
-async fn unreadable_request(dir: &Path, approval_id: &str) {
-    let changed = edit_store(
-        dir,
-        "UPDATE approvals SET data = json_set(data, '$.state', 'bogus') WHERE approval_id = ?1",
-        &[approval_id],
-    )
-    .await;
+/// Makes every read of a request fail in the store at `dir`, as a store that
+/// cannot be read does: the column its text is in goes by another name, till
+/// [`requests_readable`]. Not a damaged row, which the store reads, and which
+/// ends by its columns (#588).
+async fn requests_unreadable(dir: &Path) {
+    let away = "ALTER TABLE approvals RENAME COLUMN data TO data_away";
+    edit_store(dir, away, &[]).await;
+}
+
+/// Undoes [`requests_unreadable`].
+async fn requests_readable(dir: &Path) {
+    let back = "ALTER TABLE approvals RENAME COLUMN data_away TO data";
+    edit_store(dir, back, &[]).await;
+}
+
+/// Damages request `approval_id`'s row: its text no longer parses.
+async fn damaged_request(dir: &Path, approval_id: &str) {
+    let damage = "UPDATE approvals SET data = '{' WHERE approval_id = ?1";
+    let changed = edit_store(dir, damage, &[approval_id]).await;
     assert_eq!(changed, 1, "no request {approval_id}");
 }
 
 /// Item 4 of the review of #466, the delta read's tests, the one-call
 /// path: a one-call run whose request cannot be read is not sent and not
-/// ended. Its claimer (`resume_run`) gives the row back, untaken, and
-/// answers `store_unavailable`.
+/// ended, and its row stays untaken. When the store cannot be read its
+/// claimer (`resume_run`) answers `store_unavailable`. When the row alone is
+/// damaged it still waits, by its columns, and `resume_run` says so (#588).
+#[rstest::rstest]
+#[case::store(false, "journal_error")]
+#[case::row(true, "approval_pending")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn app_006_a_one_call_run_whose_request_cannot_be_read_sends_nothing_and_is_given_back() {
+async fn app_006_a_one_call_run_whose_request_cannot_be_read_sends_nothing_and_is_given_back(
+    #[case] row: bool,
+    #[case] code: &str,
+) {
     let setup = Setup::new("code", "0s");
     let (child, client) = setup.serve().await;
     let (run, id) = Stored::Call.store(&setup, &client).await;
     stop(child, client).await;
-    unreadable_request(setup.path(), &id).await;
     let (child, client) = setup.serve().await;
+    if row {
+        damaged_request(setup.path(), &id).await;
+    } else {
+        requests_unreadable(setup.path()).await;
+    }
     let resumed = resume_run(&client, Some("c1"), &run).await;
     stop(child, client).await;
-    assert_eq!(code_of(&resumed), "journal_error", "{resumed}");
-    assert!(
+    assert_eq!(code_of(&resumed), code, "{resumed}");
+    assert_eq!(
         text_of(&resumed).contains(STORE_UNAVAILABLE),
-        "not store_unavailable: {resumed}"
+        !row,
+        "store_unavailable, or not: {resumed}"
     );
     assert_eq!(setup.called("refund"), 0, "the refund was sent");
     assert!(
@@ -6597,7 +6721,6 @@ async fn app_006_a_run_whose_request_cannot_be_read_once_claimed_is_let_go_at_on
     let (_, state) = the_request(&asked);
     let pending = setup.wait_pending(1).await;
     let run = pending[0]["run_id"].as_str().expect("run_id").to_owned();
-    let id = pending[0]["id"].as_str().expect("id").to_owned();
     assert_eq!(pending[0]["kind"] == "plan", plan, "{what}: {pending:?}");
     stop_answering(child, client).await;
     if plan {
@@ -6616,7 +6739,7 @@ async fn app_006_a_run_whose_request_cannot_be_read_once_claimed_is_let_go_at_on
         };
         tokio::pin!(retried);
         until_held(&mut retried, &holds, "claim_take").await;
-        unreadable_request(setup.path(), &id).await;
+        requests_unreadable(setup.path()).await;
         std::fs::write(holds.join("claim_take-release"), b"").expect("release");
         retried.await
     };
@@ -6645,13 +6768,7 @@ async fn app_006_a_run_whose_request_cannot_be_read_once_claimed_is_let_go_at_on
     assert_eq!(lease, 0, "{what}: the claim's lease was not ended at once");
 
     // The request can be read again; the clock has not moved.
-    let readable = edit_store(
-        setup.path(),
-        "UPDATE approvals SET data = json_set(data, '$.state', 'approved') WHERE approval_id = ?1",
-        &[&id],
-    )
-    .await;
-    assert_eq!(readable, 1, "{what}: no request {id}");
+    requests_readable(setup.path()).await;
     let (child, client) = setup.serve_with(&[clock_env]).await;
     let next = resume_run(&client, None, &run).await;
     stop(child, client).await;
@@ -7962,7 +8079,7 @@ const ASKS_THEN_SENDS: &str = "for _ in range(1):\n    try:\n        svc.refund(
 ///
 /// The live run (A, a 30 s short wait) has its plan approved and runs; its
 /// refund asks, stores the run with the refund's request and waits for it.
-/// The request's row is made unreadable, so A's wait ends `Unavailable`.
+/// The store can then read no request, so A's wait ends `Unavailable`.
 /// A is held at its next call (`script_call`, the `send`), if it goes on.
 /// The request is put back and approved, and a second `serve` sends
 /// `resume_run`. Then A goes on.
@@ -8003,15 +8120,6 @@ async fn app_006_a_live_run_whose_wait_ends_unavailable_runs_its_rest_once() {
     let (a_child, a_client) = setup
         .serve_with(&[clock_env, ("CALLGATE_TEST_STORE", &hook)])
         .await;
-    let open = || async {
-        sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
-            )
-            .await
-            .expect("open the store")
-    };
     let (a_answer, resumed, run, went_on) = {
         let a = call_within(
             LIMIT,
@@ -8070,18 +8178,7 @@ async fn app_006_a_live_run_whose_wait_ends_unavailable_runs_its_rest_once() {
             "A waits with no stored row"
         );
         // A's wait reads the request and cannot: `Unavailable`.
-        let pool = open().await;
-        let data: String = sqlx::query_scalar("SELECT data FROM approvals WHERE approval_id = ?1")
-            .bind(&id)
-            .fetch_one(&pool)
-            .await
-            .expect("the request");
-        sqlx::query("UPDATE approvals SET data = '{' WHERE approval_id = ?1")
-            .bind(&id)
-            .execute(&pool)
-            .await
-            .expect("make the request unreadable");
-        pool.close().await;
+        requests_unreadable(setup.path()).await;
         // A goes on to its `send` and is held there, or answers: it does
         // not go on.
         let mut a_answer = None;
@@ -8094,14 +8191,7 @@ async fn app_006_a_live_run_whose_wait_ends_unavailable_runs_its_rest_once() {
         }
         let went_on = a_answer.is_none();
         // The request is readable again, and approved.
-        let pool = open().await;
-        sqlx::query("UPDATE approvals SET data = ?1 WHERE approval_id = ?2")
-            .bind(&data)
-            .bind(&id)
-            .execute(&pool)
-            .await
-            .expect("put the request back");
-        pool.close().await;
+        requests_readable(setup.path()).await;
         // Past A's `live_until_ms`: a stall longer than the run's wall time,
         // the short wait and the grace.
         set_clock(&clock, 600);
@@ -8327,53 +8417,15 @@ async fn app_006_a_lost_claimer_whose_worker_refused_the_script_ends_nothing(
     assert_eq!(setup.called("refund"), 0, "{kind:?}: the refund");
 }
 
-/// Request `approval_id`'s stored data, after its row is made unreadable
-/// in the store at `dir`: a wait that reads it then ends `Unavailable`.
-async fn make_unreadable(dir: &Path, approval_id: &str) -> String {
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("journal.db")))
-        .await
-        .expect("open the store");
-    let data: String = sqlx::query_scalar("SELECT data FROM approvals WHERE approval_id = ?1")
-        .bind(approval_id)
-        .fetch_one(&pool)
-        .await
-        .expect("the request");
-    sqlx::query("UPDATE approvals SET data = '{' WHERE approval_id = ?1")
-        .bind(approval_id)
-        .execute(&pool)
-        .await
-        .expect("make the request unreadable");
-    pool.close().await;
-    data
-}
-
-/// Puts request `approval_id`'s `data` back in the store at `dir`.
-async fn make_readable(dir: &Path, approval_id: &str, data: &str) {
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("journal.db")))
-        .await
-        .expect("open the store");
-    sqlx::query("UPDATE approvals SET data = ?1 WHERE approval_id = ?2")
-        .bind(data)
-        .bind(approval_id)
-        .execute(&pool)
-        .await
-        .expect("put the request back");
-    pool.close().await;
-}
-
 /// #435 part 4 (the architect's comment 8060881511, builder 1's read
 /// 8066592028 and the ruling 8071687321): a plan's `requestState` retry on
 /// a run that ended.
 ///
 /// A 2026-07-28 client runs a script that asks for its plan. With a 30 s
 /// short wait the client is handed the plan's request (`input_required`)
-/// while the run waits for it live. The request's row is made unreadable,
+/// while the run waits for it live. The store can then read no request,
 /// so the wait ends `Unavailable`: the run ends, its `run_finished`
-/// journaled, and its request stays pending. The row is put back. A second
+/// journaled, and its request stays pending. The store reads again. A second
 /// `serve`, the first stopped so no answer is kept for the call, gets the
 /// client's `requestState` retry. Either a person answers the request
 /// first, through the CLI (`later`, builder 1's path), or the retry's own
@@ -8430,7 +8482,7 @@ async fn app_006_a_plans_retry_on_a_run_that_ended_runs_nothing_and_ends_nothing
     let id = pending[0]["id"].as_str().expect("id").to_owned();
     let run = pending[0]["run_id"].as_str().expect("run_id").to_owned();
     // The live wait reads the request and cannot: `Unavailable`.
-    let data = make_unreadable(setup.path(), &id).await;
+    requests_unreadable(setup.path()).await;
     let deadline = Instant::now() + Duration::from_secs(60);
     while ends(setup.path(), &run).await.is_empty() {
         assert!(
@@ -8440,7 +8492,7 @@ async fn app_006_a_plans_retry_on_a_run_that_ended_runs_nothing_and_ends_nothing
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     stop_answering(child, client).await;
-    make_readable(setup.path(), &id, &data).await;
+    requests_readable(setup.path()).await;
     let ended = ends(setup.path(), &run).await;
     assert_eq!(ended.len(), 1, "{what}: {ended:?}");
     assert_eq!(
@@ -8533,14 +8585,14 @@ async fn app_006_a_plans_retry_on_an_ended_run_with_no_row_runs_nothing_and_ends
     let pending = setup.wait_pending(1).await;
     let id = pending[0]["id"].as_str().expect("id").to_owned();
     let run = pending[0]["run_id"].as_str().expect("run_id").to_owned();
-    let data = make_unreadable(setup.path(), &id).await;
+    requests_unreadable(setup.path()).await;
     let deadline = Instant::now() + Duration::from_secs(60);
     while ends(setup.path(), &run).await.is_empty() {
         assert!(Instant::now() < deadline, "the plan's wait did not end");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     stop_answering(child, client).await;
-    make_readable(setup.path(), &id, &data).await;
+    requests_readable(setup.path()).await;
     edit_store(
         setup.path(),
         "DELETE FROM suspended WHERE run_id = ?1",
@@ -10482,4 +10534,533 @@ async fn jrn_004_a_batchs_end_names_the_call_whose_payload_is_not_kept(#[case] r
     assert_eq!(ends[0]["sequence"], json!(ping), "{what}: {ends:?}");
     assert_eq!(setup.called("refund"), 0, "{what}: the refund was sent");
     assert_eq!(setup.called("ping"), 1, "{what}: the ping's sends");
+}
+
+// --- #588: a stored run whose request says one thing in its columns, another in its text --------
+
+/// The correction 8113522769, point 1, for a stored run: its request's
+/// expiry column is no integer, so the request is due, whatever its text
+/// says. `serve` expires it, and the run's `resume_run` ends it
+/// `approval_expired`, once; nothing is sent.
+#[rstest::rstest]
+#[case::script(Stored::Script)]
+#[case::plan(Stored::Plan)]
+#[case::call(Stored::Call)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_request_that_is_due_by_its_column_ends_its_stored_run(#[case] kind: Stored) {
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    let damage = "UPDATE approvals SET expires_at_ms = 'soon' WHERE approval_id = ?1";
+    assert_eq!(edit_store(setup.path(), damage, &[&id]).await, 1);
+    let (child, client) = setup.serve().await;
+    let first = resume_run(&client, Some("c1"), &run).await;
+    let second = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&first), "approval_expired", "{kind:?}: {first}");
+    assert_eq!(second, first, "{kind:?}: the second asker");
+    assert_eq!(setup.called("refund"), 0, "{kind:?}: it was sent");
+}
+
+/// The denials counted in every conversation at `dir` (APP-008).
+async fn denials_counted(dir: &Path) -> i64 {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let counted = sqlx::query_scalar("SELECT COALESCE(SUM(denials), 0) FROM conversations")
+        .fetch_one(&pool)
+        .await
+        .expect("read the denials");
+    pool.close().await;
+    counted
+}
+
+/// The `approval` and `approval_invalid` records of request `id` in a chain.
+fn records_of<'a>(
+    entries: &'a [callgate_journal::Entry],
+    id: &str,
+) -> Vec<(callgate_journal::EntryKind, &'a Value)> {
+    use callgate_journal::EntryKind::{Approval, ApprovalInvalid};
+    entries
+        .iter()
+        .filter(|entry| matches!(entry.kind, Approval | ApprovalInvalid))
+        .filter(|entry| entry.data["approval_id"] == json!(id))
+        .map(|entry| (entry.kind, &entry.data))
+        .collect()
+}
+
+/// #588, points 4 and 5 of 8113522769 and the ruling 8113866554: a stored
+/// run whose request's row cannot be read ends `approval_expired` when the
+/// row's expiry passes. One `approval_invalid` record carries the request's
+/// id and the word, and nothing of the row. The denial is counted for the
+/// tool of the call the run waits at, which its journal names; a plan waits
+/// at no call, and only the row knew its tool, so nothing is counted and
+/// the record says so (`denial_counted: false`).
+#[rstest::rstest]
+#[case::script(Stored::Script, true)]
+#[case::call(Stored::Call, true)]
+#[case::plan(Stored::Plan, false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_an_unreadable_requests_expiry_says_whether_its_denial_counted(
+    #[case] kind: Stored,
+    #[case] counted: bool,
+) {
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    let before = denials_counted(setup.path()).await;
+    let damage = "UPDATE approvals SET data = '{FORGED', expires_at_ms = 1 WHERE approval_id = ?1";
+    assert_eq!(edit_store(setup.path(), damage, &[&id]).await, 1);
+
+    let (child, client) = setup.serve().await;
+    let answer = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "approval_expired", "{kind:?}: {answer}");
+    assert_eq!(setup.called("refund"), 0, "{kind:?}: it was sent");
+    let after = denials_counted(setup.path()).await;
+    assert_eq!(after - before, i64::from(counted), "{kind:?}: the denials");
+
+    let entries = verified_chain(setup.path(), &run).await;
+    let of_request = records_of(&entries, &id);
+    assert_eq!(of_request.len(), 1, "{kind:?}: one record: {of_request:?}");
+    let (record_kind, record) = of_request[0];
+    let invalid = callgate_journal::EntryKind::ApprovalInvalid;
+    assert_eq!(record_kind, invalid, "{kind:?}: {record}");
+    assert_eq!(record["reason"], "undecodable", "{kind:?}: {record}");
+    let said = record.get("denial_counted");
+    assert_eq!(
+        said,
+        (!counted).then_some(&json!(false)),
+        "{kind:?}: {record}"
+    );
+    for entry in &entries {
+        assert!(
+            !entry.data.to_string().contains("FORGED"),
+            "{kind:?}: {entry:?}"
+        );
+    }
+}
+
+/// The architect's note on the red step (8115141192): a later claimer reads
+/// in the chain whether a request's record was written. A damaged request's
+/// expiry is an `approval_invalid` record, so that one counts for it. A's
+/// sweep is killed with the record stored and before the run's end; the next
+/// claimer ends the run and writes no second record.
+#[rstest::rstest]
+#[case::script(Stored::Script)]
+#[case::call(Stored::Call)]
+#[case::plan(Stored::Plan)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_an_unreadable_requests_expiry_is_recorded_once_by_two_claimers(
+    #[case] kind: Stored,
+) {
+    let setup = Setup::new("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    let before = denials_counted(setup.path()).await;
+    let damage = "UPDATE approvals SET data = '{FORGED' WHERE approval_id = ?1";
+    assert_eq!(edit_store(setup.path(), damage, &[&id]).await, 1);
+
+    // A: past the request's hour, its sweep held before the run's end. It starts
+    // before that: the sweep a `serve` starts with would hold its handshake.
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:run_ending:{}", holds.display());
+    let (mut a_child, a_client) = setup
+        .serve_with(&[clock_env, ("CALLGATE_TEST_STORE", &hook)])
+        .await;
+    set_clock(&clock, 4_000);
+    {
+        let nobody = std::future::pending::<Value>();
+        tokio::pin!(nobody);
+        until_held(&mut nobody, &holds, "run_ending").await;
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while records_of(&verified_chain(setup.path(), &run).await, &id).is_empty() {
+        assert!(Instant::now() < deadline, "{kind:?}: A wrote no record");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    a_child.start_kill().expect("kill serve");
+    let _ = a_child.wait().await;
+    drop(a_client);
+    assert!(
+        ends(setup.path(), &run).await.is_empty(),
+        "{kind:?}: A ended the run before it was killed"
+    );
+
+    // B: past A's lease.
+    set_clock(&clock, 8_000);
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while ends(setup.path(), &run).await.is_empty() {
+        assert!(Instant::now() < deadline, "{kind:?}: B did not end the run");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let answer = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "approval_expired", "{kind:?}: {answer}");
+    let entries = verified_chain(setup.path(), &run).await;
+    let of_request = records_of(&entries, &id);
+    assert_eq!(of_request.len(), 1, "{kind:?}: one record: {of_request:?}");
+    assert_eq!(ends(setup.path(), &run).await.len(), 1, "{kind:?}: one end");
+    let counted = i64::from(!matches!(kind, Stored::Plan));
+    let after = denials_counted(setup.path()).await;
+    assert_eq!(after - before, counted, "{kind:?}: the denials");
+}
+
+/// The change the design note took (8115949306): the record of a damaged
+/// request's expiry is a claimer's, queued under its claim as an `approval`
+/// record is. A's sweep makes the request expired and is held before it
+/// queues the record (`expiry_journaling`) while its lease passes. B finds
+/// no record: it writes one, ends the run and counts. A goes on, its claim
+/// lost: its record is dropped, and nothing follows the run's end.
+#[rstest::rstest]
+#[case::script(Stored::Script)]
+#[case::call(Stored::Call)]
+#[case::plan(Stored::Plan)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_an_unreadable_requests_expiry_is_not_recorded_by_a_claimer_past_its_lease(
+    #[case] kind: Stored,
+) {
+    let setup = Setup::new("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    let before = denials_counted(setup.path()).await;
+    let damage = "UPDATE approvals SET data = '{FORGED' WHERE approval_id = ?1";
+    assert_eq!(edit_store(setup.path(), damage, &[&id]).await, 1);
+
+    // A: past the request's hour, held with the column written. It starts
+    // before that: the sweep a `serve` starts with would hold its handshake.
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:expiry_journaling,run_ending:{}", holds.display());
+    let (a_child, a_client) = setup
+        .serve_with(&[clock_env, ("CALLGATE_TEST_STORE", &hook)])
+        .await;
+    set_clock(&clock, 4_000);
+    {
+        let nobody = std::future::pending::<Value>();
+        tokio::pin!(nobody);
+        until_held(&mut nobody, &holds, "expiry_journaling").await;
+    }
+    let entries = verified_chain(setup.path(), &run).await;
+    assert!(
+        records_of(&entries, &id).is_empty(),
+        "{kind:?}: A wrote its record before it was held"
+    );
+
+    // B: past A's lease. It records, ends and counts.
+    set_clock(&clock, 8_000);
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while ends(setup.path(), &run).await.is_empty() {
+        assert!(Instant::now() < deadline, "{kind:?}: B did not end the run");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let answer = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "approval_expired", "{kind:?}: {answer}");
+    let ended = verified_chain(setup.path(), &run).await;
+    assert_eq!(records_of(&ended, &id).len(), 1, "{kind:?}: {ended:#?}");
+
+    // A goes on. At `run_ending` it has queued what it records of the
+    // expiry, and it stores what is queued before it stops.
+    std::fs::write(holds.join("expiry_journaling-release"), b"").expect("release A");
+    {
+        let nobody = std::future::pending::<Value>();
+        tokio::pin!(nobody);
+        until_held(&mut nobody, &holds, "run_ending").await;
+    }
+    std::fs::write(holds.join("run_ending-release"), b"").expect("release A");
+    stop(a_child, a_client).await;
+    let after = verified_chain(setup.path(), &run).await;
+    assert_eq!(after, ended, "{kind:?}: A wrote after the run's end");
+    let last = after.last().map(|entry| entry.kind);
+    let end = callgate_journal::EntryKind::RunFinished;
+    assert_eq!(last, Some(end), "{kind:?}: {after:#?}");
+    assert_eq!(ends(setup.path(), &run).await.len(), 1, "{kind:?}: one end");
+    let counted = i64::from(!matches!(kind, Stored::Plan));
+    let denials = denials_counted(setup.path()).await;
+    assert_eq!(denials - before, counted, "{kind:?}: the denials");
+}
+
+/// The request's column `state`, as the store holds it.
+async fn state_column(dir: &Path, id: &str) -> String {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let state = sqlx::query_scalar("SELECT state FROM approvals WHERE approval_id = ?1")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .expect("the request");
+    pool.close().await;
+    state
+}
+
+/// Point 4 of the design note on #588 (8115880067): a call and a plan whose
+/// request's row is damaged while they wait live. The waiter holds the
+/// tool, so the expiry counts one denial, a plan's too, and its one record
+/// does not say otherwise. `runs show` tells the request apart from an
+/// answer's token.
+#[rstest::rstest]
+#[case::plan("execute_code", json!({"code": PLANNED}))]
+#[case::call("call_tool", json!({"tool": "svc.refund", "arguments": {"order": "o-1"}}))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_an_unreadable_request_that_expires_live_counts_its_denial(
+    #[case] tool: &str,
+    #[case] arguments: Value,
+) {
+    let setup = Setup::new("code", "30s");
+    let (child, client) = setup.serve().await;
+    let before = denials_counted(setup.path()).await;
+    let answer = call_within(LIMIT, &client, Some("c1"), tool, arguments);
+    let damaged = async {
+        let pending = setup.wait_pending(1).await;
+        let id = pending[0]["id"].as_str().expect("id").to_owned();
+        let run = pending[0]["run_id"].as_str().expect("run_id").to_owned();
+        let damage =
+            "UPDATE approvals SET data = '{FORGED', expires_at_ms = 1 WHERE approval_id = ?1";
+        assert_eq!(edit_store(setup.path(), damage, &[&id]).await, 1);
+        (run, id)
+    };
+    let (answer, (run, id)) = tokio::join!(answer, damaged);
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "approval_expired", "{tool}: {answer}");
+    assert_eq!(setup.called("refund"), 0, "{tool}: it was sent");
+    let after = denials_counted(setup.path()).await;
+    assert_eq!(after - before, 1, "{tool}: the denials");
+    let entries = verified_chain(setup.path(), &run).await;
+    let of_request = records_of(&entries, &id);
+    assert_eq!(of_request.len(), 1, "{tool}: one record: {of_request:?}");
+    let (kind, record) = of_request[0];
+    let invalid = callgate_journal::EntryKind::ApprovalInvalid;
+    assert_eq!(kind, invalid, "{tool}: {record}");
+    assert_eq!(record["reason"], "undecodable", "{tool}: {record}");
+    assert_eq!(record.get("denial_counted"), None, "{tool}: {record}");
+    let shown = setup
+        .command(&["runs", "show", &run])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .expect("callgate runs show");
+    let shown = String::from_utf8_lossy(&shown.stdout).into_owned();
+    let line = format!("{id}  the request could not be read and ended: undecodable\n");
+    assert!(shown.contains(&line), "{tool}: {shown}");
+}
+
+/// Point 4 of the design note on #588 (8115880067): a request ended by
+/// someone else, its row damaged, while its plan or its call waits live. The
+/// waiter goes by the state column: a denial refuses the call as any denial
+/// does, an approval whose token nobody can read permits nothing, and the
+/// waiter writes the request's one record.
+#[rstest::rstest]
+#[case::plan_denied("denied", "approval_denied", "execute_code", json!({"code": PLANNED}))]
+#[case::plan_approved("approved", "approval_unavailable", "execute_code", json!({"code": PLANNED}))]
+#[case::call_denied("denied", "approval_denied", "call_tool", json!({"tool": "svc.refund", "arguments": {"order": "o-1"}}))]
+#[case::call_approved("approved", "approval_unavailable", "call_tool", json!({"tool": "svc.refund", "arguments": {"order": "o-1"}}))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_an_unreadable_request_ended_elsewhere_answers_by_its_column(
+    #[case] state: &str,
+    #[case] code: &str,
+    #[case] tool: &str,
+    #[case] arguments: Value,
+) {
+    let setup = Setup::new("code", "30s");
+    let (child, client) = setup.serve().await;
+    let answer = call_within(LIMIT, &client, Some("c1"), tool, arguments);
+    let ended = async {
+        let pending = setup.wait_pending(1).await;
+        let id = pending[0]["id"].as_str().expect("id").to_owned();
+        let run = pending[0]["run_id"].as_str().expect("run_id").to_owned();
+        let end = "UPDATE approvals SET data = '{FORGED', state = ?2 WHERE approval_id = ?1";
+        assert_eq!(edit_store(setup.path(), end, &[&id, state]).await, 1);
+        (run, id)
+    };
+    let (answer, (run, id)) = tokio::join!(answer, ended);
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), code, "{tool}: {answer}");
+    assert_eq!(setup.called("refund"), 0, "{tool}: it was sent");
+    let entries = verified_chain(setup.path(), &run).await;
+    let of_request = records_of(&entries, &id);
+    assert_eq!(of_request.len(), 1, "{tool}: one record: {of_request:?}");
+    let (kind, record) = of_request[0];
+    let invalid = callgate_journal::EntryKind::ApprovalInvalid;
+    assert_eq!(kind, invalid, "{tool}: {record}");
+    assert_eq!(record["reason"], "undecodable", "{tool}: {record}");
+}
+
+/// The architect's finding 3 on #605 (8125160596): A waits live on a stored
+/// plan whose request is damaged and due, and is held with the request's
+/// column written and no record yet. Whoever ends the run writes the one
+/// record, and only it knows whether the denial is counted.
+/// - `ended_elsewhere`: B's sweep ends the run meanwhile. A then goes on,
+///   and writes nothing after the run's end.
+/// - `claim_fails`: A goes on while the store refuses its claim, so A leaves
+///   the run stored. B's sweep ends it.
+///
+/// Either way B has only the row to know the tool by, and cannot read it:
+/// the denial is counted nowhere, and the record says so.
+#[rstest::rstest]
+#[case::ended_elsewhere(false)]
+#[case::claim_fails(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_live_plans_unreadable_expiry_is_recorded_by_whoever_ends_its_run(
+    #[case] claim_fails: bool,
+) {
+    let setup = Setup::new("code", "30s");
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    // A's own sweep ends nothing here: B's does.
+    let hook = format!("hold:expiry_journaling,sweep_held:{}", holds.display());
+    let (a_child, a_client) = setup.serve_with(&[("CALLGATE_TEST_STORE", &hook)]).await;
+    let before = denials_counted(setup.path()).await;
+    let script = json!({"code": PLANNED});
+    let mut answer = Box::pin(call_within(
+        LIMIT,
+        &a_client,
+        Some("c1"),
+        "execute_code",
+        script,
+    ));
+    let damaged = async {
+        let pending = setup.wait_pending(1).await;
+        let id = pending[0]["id"].as_str().expect("id").to_owned();
+        let run = pending[0]["run_id"].as_str().expect("run_id").to_owned();
+        let damage =
+            "UPDATE approvals SET data = '{FORGED', expires_at_ms = 1 WHERE approval_id = ?1";
+        assert_eq!(edit_store(setup.path(), damage, &[&id]).await, 1);
+        (run, id)
+    };
+    let (run, id) = tokio::select! {
+        early = &mut answer => panic!("answered before its request was damaged: {early}"),
+        damaged = damaged => damaged,
+    };
+    until_held(&mut answer.as_mut(), &holds, "expiry_journaling").await;
+    assert_eq!(state_column(setup.path(), &id).await, "expired");
+    let entries = verified_chain(setup.path(), &run).await;
+    assert!(records_of(&entries, &id).is_empty(), "A wrote its record");
+
+    let release = || std::fs::write(holds.join("expiry_journaling-release"), b"").expect("release");
+    if claim_fails {
+        let refuse = "CREATE TRIGGER no_claim BEFORE UPDATE ON suspended \
+                      BEGIN SELECT RAISE(ABORT, 'no claim'); END";
+        edit_store(setup.path(), refuse, &[]).await;
+        release();
+        let left = (&mut answer).await;
+        assert_ne!(code_of(&left), "approval_expired", "A ended it: {left}");
+        edit_store(setup.path(), "DROP TRIGGER no_claim", &[]).await;
+    }
+    let (child, client) = setup.serve().await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while ends(setup.path(), &run).await.is_empty() {
+        assert!(Instant::now() < deadline, "B did not end the run");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let ended = verified_chain(setup.path(), &run).await;
+    if !claim_fails {
+        release();
+        let _ = (&mut answer).await;
+    }
+    stop(child, client).await;
+    drop(answer);
+    stop(a_child, a_client).await;
+
+    let after = verified_chain(setup.path(), &run).await;
+    assert_eq!(after, ended, "A wrote after the run's end");
+    let of_request = records_of(&after, &id);
+    assert_eq!(of_request.len(), 1, "one record: {of_request:?}");
+    let (kind, record) = of_request[0];
+    let invalid = callgate_journal::EntryKind::ApprovalInvalid;
+    assert_eq!(kind, invalid, "{record}");
+    assert_eq!(record["denial_counted"], json!(false), "{record}");
+    let last = after.last().map(|entry| entry.kind);
+    let end = callgate_journal::EntryKind::RunFinished;
+    assert_eq!(last, Some(end), "{after:#?}");
+    let denials = denials_counted(setup.path()).await;
+    assert_eq!(denials - before, 0, "the denial has no tool to count for");
+    assert_eq!(setup.called("refund"), 0, "it was sent");
+}
+
+/// The reviewer's finding 2 on #605: a plan that someone else decided, its
+/// row damaged before its expiry, and then the client's `requestState`
+/// retry. The state column says how the plan ended, so the retry gets that
+/// end and is not told that the plan still waits.
+#[rstest::rstest]
+#[case::denied("denied", "approval_denied")]
+#[case::approved("approved", "approval_unavailable")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_a_retry_of_a_decided_unreadable_plan_gets_its_end(
+    #[case] state: &str,
+    #[case] code: &str,
+) {
+    let setup = Setup::mcp("code", "30s");
+    let (child, client) = setup.serve_answering().await;
+    let asked = input_required(once(&client, execute(PLANNED)).await);
+    let (_, request_state) = the_request(&asked);
+    let pending = setup.wait_pending(1).await;
+    let id = pending[0]["id"].as_str().expect("id").to_owned();
+    let end = "UPDATE approvals SET data = '{FORGED', state = ?2 WHERE approval_id = ?1";
+    assert_eq!(edit_store(setup.path(), end, &[&id, state]).await, 1);
+    let again = retry(execute(PLANNED), &request_state, approve());
+    let answer = complete(once(&client, again).await);
+    stop_answering(child, client).await;
+    let said = texts(&answer);
+    assert_eq!(
+        crate::approval_mcp::code(&answer).as_deref(),
+        Some(code),
+        "{said}"
+    );
+    assert!(!said.contains("FORGED"), "{said}");
+    assert_eq!(setup.called("refund"), 0, "{state}: it was sent");
+}
+
+/// Criterion 8 of #588 (the end of its own run closes a damaged row): of a
+/// batch's two requests one has no row, which ends the run, and the other's
+/// row cannot be read. The run ends once, and the damaged request is closed
+/// by its column, with no record, as one that reads is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_runs_end_closes_its_unreadable_request() {
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    setup.past_plans(&client, "c1", TWO_REFUNDS).await;
+    let pending = setup.wait_pending(2).await;
+    let run = pending[0]["run_id"].as_str().expect("run_id").to_owned();
+    let id = |n: usize| pending[n]["id"].as_str().expect("id").to_owned();
+    let (gone, damaged) = (id(0), id(1));
+    setup.suspended(&run).await;
+    remove_request(setup.path(), &gone).await;
+    let damage = "UPDATE approvals SET data = '{FORGED' WHERE approval_id = ?1";
+    assert_eq!(edit_store(setup.path(), damage, &[&damaged]).await, 1);
+    let answer = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    request_missing(&answer, "the resume");
+    assert_eq!(state_column(setup.path(), &damaged).await, "closed");
+    let entries = verified_chain(setup.path(), &run).await;
+    let of_request = records_of(&entries, &damaged);
+    assert!(of_request.is_empty(), "{of_request:?}");
+    assert_eq!(ends(setup.path(), &run).await.len(), 1, "one end");
+    assert_eq!(setup.called("refund"), 0, "it was sent");
 }
