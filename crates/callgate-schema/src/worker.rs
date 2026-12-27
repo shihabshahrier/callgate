@@ -38,9 +38,8 @@ pub const MEMORY_BYTES: usize = 512 * 1024 * 1024;
 /// [`MEMORY_BYTES`] for what the count does not see (the 256 MiB stack,
 /// the binary, the allocator's slack), and on macOS from 15.4 only, in an
 /// arm64 build, over what the worker has mapped when it confines itself,
-/// before `on_deep_stack` maps its thread's stack (#584). An allocation
-/// the backstop refuses ends the worker as the count does
-/// ([`crate::held`]). Then the CPU seconds over its life, a backstop too,
+/// its work thread's stack included (#584). An allocation the backstop
+/// refuses ends the worker as the count does ([`crate::held`]). Then the CPU seconds over its life, a backstop too,
 /// since the host bounds each request by the worker's CPU time and retires
 /// a worker by its age before this.
 pub const LIMITS: callgate_confine::Limits = callgate_confine::Limits {
@@ -83,12 +82,24 @@ pub fn main() -> ExitCode {
         eprintln!("callgate-schema-worker: {error}");
         return ExitCode::from(EXIT_STACK);
     }
+    // The deep stack comes first and the confinement on it, so on macOS
+    // the work thread's stack is in the size the address-space limit
+    // starts from, as the script worker's and the checker's are ((b) of
+    // the ruling 8131229995 on #584).
+    on_deep_stack(confined).unwrap_or_else(|error| {
+        eprintln!("callgate-schema-worker: {error}");
+        ExitCode::from(EXIT_IO)
+    })
+}
+
+/// [`main`]'s work, on the deep stack: the confinement, then the requests.
+fn confined() -> ExitCode {
     if let Err(error) = callgate_confine::confine(LIMITS) {
         eprintln!("callgate-schema-worker: {error}");
         return ExitCode::from(EXIT_CONFINE);
     }
     crate::held::set_limit(MEMORY_BYTES);
-    match on_deep_stack(|| serve(&mut std::io::stdin().lock(), &mut std::io::stdout().lock())) {
+    match serve(&mut std::io::stdin().lock(), &mut std::io::stdout().lock()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(Fatal::Protocol(error)) => {
             eprintln!("callgate-schema-worker: {error}");
@@ -156,23 +167,22 @@ fn send(output: &mut impl Write, answer: &SchemaAnswer) -> Result<(), Fatal> {
 }
 
 /// Runs `work` where the stack is deep: on Linux this thread, after
-/// [`deep_stack`]; elsewhere a thread of [`STACK_BYTES`].
-fn on_deep_stack(work: impl FnOnce() -> Result<(), Fatal> + Send) -> Result<(), Fatal> {
+/// [`deep_stack`], so the confinement `work` applies holds for the
+/// worker's only thread; elsewhere a thread of [`STACK_BYTES`], started
+/// before `work` confines the process, so its stack is mapped before the
+/// address-space limit is set (#584). An error is a thread that could not
+/// start or that panicked.
+fn on_deep_stack<T: Send>(work: impl FnOnce() -> T + Send) -> std::io::Result<T> {
     if cfg!(target_os = "linux") {
-        return work();
+        return Ok(work());
     }
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("callgate-schema-worker".into())
             .stack_size(usize::try_from(STACK_BYTES).unwrap_or(usize::MAX))
-            .spawn_scoped(scope, work)
-            .map_err(Fatal::Io)?
+            .spawn_scoped(scope, work)?
             .join()
-            .unwrap_or_else(|_| {
-                Err(Fatal::Io(std::io::Error::other(
-                    "the schema worker's thread panicked",
-                )))
-            })
+            .map_err(|_| std::io::Error::other("the schema worker's thread panicked"))
     })
 }
 
