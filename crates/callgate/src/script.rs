@@ -2685,10 +2685,17 @@ impl Scripts {
                             .await;
                     }
                     let answer = error_result(&error);
-                    let cause = error
-                        .details_value()
+                    let details = error.details_value();
+                    let cause = details
                         .and_then(|details| details["cause"].as_str())
                         .map(str::to_owned);
+                    // An error that names its own call ends the run at that
+                    // call: `seq` is the lowest call of a batch the stop
+                    // halted, which may be one never sent (D1 of the
+                    // architect's read of #566).
+                    let seq = details
+                        .and_then(|details| details["seq"].as_u64())
+                        .unwrap_or(seq);
                     let ended = calls
                         .stop_script(
                             &run_id,
@@ -4695,6 +4702,25 @@ async fn outcome_journaled(calls: &Calls, run_id: &str) {
     let _ = (calls, run_id);
 }
 
+/// The test stage `result_entry_stored` (test-hooks builds only; #493): a
+/// script's call whose `result` entry is journaled holds here once that
+/// entry is in the store, before the outcome the script gets is sealed and
+/// recorded, so a test can stop callgate between the two writes. Without
+/// the feature, or when the stage is not named, it waits for no store.
+async fn result_entry_stored(calls: &Calls, run_id: &str) {
+    #[cfg(feature = "test-hooks")]
+    {
+        let stage = "result_entry_stored";
+        if crate::approvals::terminal::asked_to_hold(stage).is_some()
+            && calls.journal().flush_run(run_id).await.is_ok()
+        {
+            crate::approvals::terminal::hold_if_asked(stage).await;
+        }
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    let _ = (calls, run_id);
+}
+
 /// The first request of `waits` with no row in the approvals store
 /// (#462), in the order the stored run's sealed state lists them; else the
 /// first one [closed](callgate_journal::ApprovalState::Closed). A request is
@@ -4785,7 +4811,11 @@ pub(crate) async fn unread_request(
 ///   out and may have taken effect. An `unknown` result is journaled for
 ///   that call unless the chain holds a result for it already. That is
 ///   asked of the entries alone, by the rule a resume reads what was sent
-///   with.
+///   with;
+/// - a script's run with a call whose result the chain holds and whose
+///   payload is not kept ([`crate::recorded::first_not_kept`]; #493), before
+///   any call that is not settled, ends `journal_error`, cause
+///   `result_not_kept`, at that call, as its replay would.
 ///
 /// The end it journals settles the run's other requests
 /// ([`settle_others`]): one still pending is closed, with no `approval` record and no denial counted (item 5
@@ -4801,8 +4831,8 @@ pub(crate) async fn unread_request(
 ///
 /// Its end is stored first (`flush_run`, for this run's records alone) and
 /// kept on its row only then (item 3): `request_missing`, which the
-/// journal can give again, for `kept_for`, and `unknown_outcome` for every
-/// asker (item 1 of the read at `1564b28a`). An end that is not stored keeps
+/// journal can give again, for `kept_for`, and `unknown_outcome` and
+/// `result_not_kept` for every asker (item 1 of the read at `1564b28a`). An end that is not stored keeps
 /// nothing: the row stays claimed, as a claimer that stopped
 /// leaves it, so the next claimer reads it as claimed before; with
 /// `retry_now`, which a caller that took the row itself passes, its lease
@@ -4848,8 +4878,25 @@ pub(crate) async fn end_claimed_missing(
     // Settled, or the first call that is not (item 2 of the delta read at
     // `b757a8dd`): the one rule a resume asks too.
     let unsettled = crate::recorded::first_unsettled(entries);
-    let (error, code, at) = match unsettled {
-        Some((seq, _)) => {
+    // A call with its result in the chain and no payload kept, when it comes
+    // first: a resume stops there (#493).
+    let before = unsettled.map(|(seq, _)| seq);
+    let not_kept = crate::recorded::first_not_kept(calls.journal(), run_id, entries, before).await;
+    let unsettled = unsettled.filter(|_| not_kept.is_none());
+    let (error, code, at) = match (not_kept, unsettled) {
+        (Some(seq), _) => {
+            tracing::warn!(
+                run_id,
+                seq,
+                "a stored run holds a call's result and not its payload, and its approval request is not in the store; the run ends at that call"
+            );
+            (
+                crate::recorded::result_not_kept(run_id, seq, tool_of(entries, seq)),
+                ErrorCode::JournalError,
+                (seq, Some(crate::recorded::RESULT_NOT_KEPT.to_owned())),
+            )
+        }
+        (None, Some((seq, _))) => {
             tracing::warn!(
                 run_id,
                 seq,
@@ -4858,7 +4905,7 @@ pub(crate) async fn end_claimed_missing(
             let error = unsettled_error(run_id, stored.as_ref(), entries, seq);
             (error, ErrorCode::UnknownOutcome, (seq, None))
         }
-        None => {
+        (None, None) => {
             tracing::warn!(
                 run_id,
                 approval_id = %missing.approval_id,
@@ -4890,9 +4937,8 @@ pub(crate) async fn end_claimed_missing(
             refused_tools,
             conversation,
             // `request_missing` is in the journal, which can give it again;
-            // `unknown_outcome` it cannot.
-            again: unsettled
-                .is_none()
+            // `unknown_outcome` and `result_not_kept` it cannot.
+            again: (unsettled.is_none() && not_kept.is_none())
                 .then(|| (Rebuilt::missing(run_id), kept_for)),
         },
         retry_now,
@@ -7522,6 +7568,7 @@ impl Host<'_> {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(seq);
         let end = self.calls.send(*ready, out).await;
+        result_entry_stored(self.calls, self.run_id).await;
         let outcome = self.outcome(seq, tool, end);
         self.settled_outcome(seq, outcome, ends.done).await;
     }
