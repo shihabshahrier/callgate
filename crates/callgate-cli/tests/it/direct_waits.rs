@@ -9991,6 +9991,14 @@ async fn jrn_001_a_resumed_run_whose_journals_writer_panicked_keeps_no_answer(
         "{kind:?}: the writer did not panic: {first}"
     );
     assert_eq!(setup.called("refund"), 1, "{kind:?}: the refund: {first}");
+    // An end that is not stored is still the caller's answer, as for a store
+    // that refuses it (#468): the refund was sent, and nothing the caller
+    // is told says otherwise (ruling 8112722560).
+    let own_end = match kind {
+        Stored::Call => refunded(&first),
+        _ => first["isError"] != json!(true) && text_of(&first).contains("done"),
+    };
+    assert!(own_end, "{kind:?}: not the run's own answer: {first}");
     let (kept, _, _) = row_kept_taken_claimer(setup.path(), &run)
         .await
         .unwrap_or_else(|| panic!("{kind:?}: the row went: {first}"));
