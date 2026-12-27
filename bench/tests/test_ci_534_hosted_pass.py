@@ -11,6 +11,7 @@ import json
 import re
 import shutil
 import subprocess
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,10 @@ PASS_LINE = (
     """(.key == "dco" and .value.result == "skipped"))' <<< "$NEEDS\""""
 )
 LIMIT = 14
+# The workflow's list of the compile-fail tests (the architect's ruling
+# 8117526282): the build job runs exactly these, and the shards leave them out.
+COMPILE_FAIL = "COMPILE_FAIL_TESTS"
+COMPILE_FAIL_TERM = re.compile(r"\(binary_id\(([\w-]+::[\w-]+)\) & test\(=([\w:]+)\)\)")
 
 
 def workflow() -> dict[str, Any]:
@@ -101,15 +106,98 @@ def test_ci_534_the_workspace_is_compiled_once_and_the_shards_run_its_archive() 
 
 
 def test_ci_534_a_test_shard_installs_the_toolchain_before_its_tests() -> None:
-    # Some tests run cargo while they run: the trybuild compile-fail tests of
-    # callgate-gate and callgate-mcp, and xtask's schema_deps test (by the
-    # path of the toolchain that built it). A shard job starts on a fresh
-    # runner, so it installs rust-toolchain.toml's toolchain before the run.
+    # Some tests run cargo while they run: xtask's schema_deps test (by the
+    # path of the toolchain that built it) does in a shard; the compile-fail
+    # tests do too, and run in the build job (the next test). A shard job
+    # starts on a fresh runner, so it installs rust-toolchain.toml's
+    # toolchain before the run.
     steps = workflow()["jobs"]["test"]["steps"]
     runs = [s.get("run", "") for s in steps]
     install = runs.index("rustup toolchain install")
     archive = next(i for i, r in enumerate(runs) if "--archive-file" in r)
     assert install < archive, runs
+
+
+def compile_fail_tests() -> set[tuple[str, str]]:
+    """Each test that calls ``TestCases::new`` in a crate that depends on
+    trybuild, as nextest names it: (binary id, test name)."""
+    found: set[tuple[str, str]] = set()
+    for manifest in sorted((REPO / "crates").glob("*/Cargo.toml")):
+        data = tomllib.loads(manifest.read_text())
+        tables = [data.get(k, {}) for k in ("dependencies", "dev-dependencies")]
+        if not any("trybuild" in table for table in tables):
+            continue
+        crate = manifest.parent
+        package = data["package"]["name"]
+        for path in sorted(crate.rglob("*.rs")):
+            text = path.read_text()
+            calls = [m.start() for m in re.finditer(r"\bTestCases::new\(", text)]
+            if not calls:
+                continue
+            parts = path.relative_to(crate).parts
+            # An integration test: tests/<name>.rs, or a file of tests/<name>/.
+            assert parts[0] == "tests" and len(parts) >= 2, (
+                f"{path}: a compile-fail test outside tests/ has no rule here yet"
+            )
+            if len(parts) == 2:
+                binary, modules = parts[1].removesuffix(".rs"), []
+            else:
+                binary, modules = parts[1], list(parts[2:])
+                last = modules.pop().removesuffix(".rs")
+                if last not in ("main", "mod"):
+                    modules.append(last)
+            for call in calls:
+                names = re.findall(r"\bfn\s+(\w+)", text[:call])
+                assert names, f"{path}: TestCases::new outside a function"
+                found.add((f"{package}::{binary}", "::".join([*modules, names[-1]])))
+    return found
+
+
+def test_ci_534_compile_fail_tests_run_in_the_build_job_and_no_shard() -> None:
+    # The first hosted run (52090558926) and the architect's ruling
+    # 8117526282: a trybuild test compiles a crate while it runs, with cargo
+    # `--offline`, so it needs the dependencies' sources and a target
+    # directory, which only the build job has. These tests hold the "one
+    # choke point" rule at compile time, so each runs exactly once: in the
+    # build job, after the archive, and in no shard, by one list in the
+    # workflow's env. Every compile-fail test of the sources is on the list,
+    # so a new one fails here until it is added.
+    data = workflow()
+    value = " ".join(data["env"][COMPILE_FAIL].split())
+    listed = COMPILE_FAIL_TERM.findall(value)
+    assert value == " | ".join(f"(binary_id({b}) & test(={t}))" for b, t in listed), value
+    assert len(listed) == len(set(listed)), listed
+    assert set(listed) == compile_fail_tests(), (sorted(listed), sorted(compile_fail_tests()))
+    jobs = data["jobs"]
+    # One list: no job or step sets its own.
+    for name, job in jobs.items():
+        assert COMPILE_FAIL not in job.get("env", {}), name
+        for step in job["steps"]:
+            assert COMPILE_FAIL not in step.get("env", {}), (name, step)
+    # The build job runs the list, after the archive is made, on the copy of
+    # the nextest config without setup scripts (theirs build the binaries
+    # again).
+    build = [s.get("run", "") for s in jobs["build"]["steps"]]
+    archive = next(i for i, r in enumerate(build) if r.startswith("cargo nextest archive "))
+    config = build.index(
+        "python3 -I .github/scripts/nextest-shard-config.py .config/nextest.toml "
+        '"$RUNNER_TEMP/nextest-shard.toml"'
+    )
+    run = build.index(
+        'cargo nextest run --workspace --locked --config-file "$RUNNER_TEMP/nextest-shard.toml" '
+        '--profile ci -E "$COMPILE_FAIL_TESTS"'
+    )
+    assert archive < config < run, build
+    # Each shard leaves the same list out.
+    shard = [s.get("run", "") for s in jobs["test"]["steps"]]
+    partition = next(r for r in shard if '--partition "hash:$SHARD"' in r)
+    assert partition.endswith(' --partition "hash:$SHARD" -E "not ($COMPILE_FAIL_TESTS)"'), (
+        partition
+    )
+    # Nothing else names a compile-fail test.
+    text = CI.read_text()
+    for _, test in listed:
+        assert text.count(test) == 1, test
 
 
 def test_ci_534_each_shard_list_counts_from_one() -> None:
