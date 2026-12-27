@@ -11,12 +11,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from test_ben_001_timing import _dogfood, _single_tasks
 from test_ben_001_timing_intervals import _call, _document
 
 CLOSING = "attempts have no callgate time because the journal and the runner disagree"
 
 
+@pytest.mark.serial  # #532: measures time
 def test_ben_001_timing_the_closing_line_counts_attempts_with_no_callgate_time_even_none(
     tmp_path: Path,
 ) -> None:
