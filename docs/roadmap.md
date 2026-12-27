@@ -10,6 +10,8 @@ Launch after Phase 3, then build in public (owner, 2026-12-08, D8; replaces D7):
 
 Public before the launch (owner, 2026-12-26, D9; amends D8): the repository is made public while Phase 2 is still being finished, with no announcement, so that CI runs in parallel on GitHub's hosted runners instead of on one self-hosted runner. v0.1 at the end of Phase 3 is still the launch: nothing is announced before it, and neither gate is cut short. What must be true before the switch is the checklist on #533.
 
+What holds v0.1 (owner, 2026-12-27, D10; amends D8): v0.1 is held only by a crash, a security hole, a wrong result or record, a way round the gate, or something the launch needs in order to exist (packages, licenses, docs that are true, CI). Open issues that are none of these moved to the "After v0.1" milestone and ship as known issues, listed in the release notes. Both gates still run and pass first. The reason: the list of open work had stopped shrinking, because every review finding was held to the same bar as a hole in the gate.
+
 BikroyBuddy after callgate (owner, 2026-11-10, D6): we finish callgate first and then test it inside BikroyBuddy (our test product, in its own repository). From Phase 2 on, each gate's end-to-end test runs against callgate's test kit only. BikroyBuddy work is paused, and every BikroyBuddy item a gate used to carry moves to the [BikroyBuddy integration gate](#bikroybuddy-integration-after-callgate-is-complete) at the end. Phases 0 and 1 passed with BikroyBuddy runs; their text below is kept as it was.
 
 Week numbers are estimates for one human owner plus Claude agents doing most of the implementation (see [workflow.md](engineering/workflow.md)). They will move; the order matters more than the dates.
@@ -161,5 +163,6 @@ Under D8, this phase ends with the public launch of v0.1. The repository itself 
 | D7 | Build everything to 1.0 before going public; outside-party gate items follow the launch | 2026-11-24 | Replaced by D8 |
 | D8 | Launch v0.1 publicly after Phase 3; build Phases 4 and 5 in public | 2026-12-08 | Decided (owner) |
 | D9 | Make the repository public before v0.1, with no announcement, so CI runs on GitHub's hosted runners; v0.1 stays the launch | 2026-12-26 | Decided (owner) |
+| D10 | v0.1 is held only by a crash, a security hole, a wrong result or record, a way round the gate, or something the launch needs in order to exist; every other open issue ships as a known issue (the "After v0.1" milestone). A fifth session, the reviewer, gives every pull request its second read ([workflow.md](engineering/workflow.md#review-depth-and-what-holds-a-pull-request)). This amends D8's "not cut short" for open issues; both gates still run | 2026-12-27 | Decided (owner) |
 
 Architecture decisions are recorded separately in [decisions.md](architecture/decisions.md).
