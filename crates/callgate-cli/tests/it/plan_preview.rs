@@ -2727,6 +2727,17 @@ async fn app_001_a_script_that_ended_its_parser_is_refused_and_serve_and_its_wor
                 "{at}: {answer}"
             );
             let text = answer["content"][0]["text"].as_str().expect("text");
+            if *expected == "script_error" {
+                // With a channel the plan refuses it before any worker; with
+                // none the worker's own parser (Monty's nesting check) does.
+                let start = if path == "the plan" {
+                    "script_error: The script was not run: "
+                } else {
+                    "script_error: The script does not parse at line 1: SyntaxError: Source is \
+                     too deeply nested."
+                };
+                assert!(text.starts_with(start), "{at}: {text}");
+            }
             assert!(text.contains(words), "{at}: {text}");
             let after = run(&client, "print('still here')\n").await;
             assert!(after.to_string().contains("still here"), "{at}: {after}");

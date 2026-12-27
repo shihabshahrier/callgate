@@ -850,20 +850,17 @@ async fn exe_003_replay_refuses_a_start_whose_script_is_past_the_byte_bound() {
     // #486 (ruling 8045829884): `execute_code` takes at most
     // `MAX_SCRIPT_BYTES` (64 KiB since #580, 1 MiB before), and `callgate
     // replay` refuses a start that records a longer script, with the same
-    // constant. Only a rewritten, re-chained store holds one (threat-model
-    // B5), or a store written before #580. It is refused before a worker
-    // starts, naming the script's size and the limit.
+    // constant. A store an earlier build wrote holds one whose chain holds
+    // (up to 1 MiB, kept whole), and so does a rewritten, re-chained store
+    // (threat-model B5). Replay cannot tell the two apart, so its refusal
+    // (the architect's 8114999768 on #580, the reviewer's finding 1 of
+    // 8114954764) says only what it sees: a script of N bytes, longer than
+    // the bytes this build runs. It never says the journal was changed, for
+    // any N; the chain's own check is what says that. It is refused before
+    // a worker starts.
     const MAX: usize = callgate_proto::MAX_SCRIPT_BYTES;
     let setup = Setup::new("code", true, "", "");
     let (run_id, _) = record(&setup, "print(svc.ping())\n").await;
-    let head = "print(svc.ping())\n# ";
-    let script = format!("{head}{}\n", "x".repeat(MAX + 1 - head.len() - 1));
-    assert_eq!(script.len(), MAX + 1);
-    rewrite(setup.path(), &run_id, true, |rows| {
-        assert_eq!(rows[0].0, "run_started");
-        rows[0].1["script"] = json!(script);
-    })
-    .await;
     let marker = setup.path().join("worker-started");
     let wrapper = setup.path().join("worker.sh");
     std::fs::write(
@@ -880,21 +877,40 @@ async fn exe_003_replay_refuses_a_start_whose_script_is_past_the_byte_bound() {
     )
     .expect("chmod");
     let worker = wrapper.display().to_string();
-    let (code, document, said) =
-        replay_json(&setup, &[("CALLGATE_WORKER", worker.as_str())], &run_id);
-    assert_eq!(code, Some(1), "{said}");
-    assert_eq!(document["error"]["code"], "results_unreadable", "{said}");
-    let message = document["error"]["message"].as_str().unwrap_or_default();
-    for part in [
-        format!("of {} bytes", MAX + 1),
-        format!("past the {MAX} bytes"),
-    ] {
-        assert!(message.contains(&part), "{part}: {said}");
+    // One byte past the bound, and one byte past what a build before #580
+    // kept whole.
+    for bytes in [MAX + 1, (1 << 20) + 1] {
+        let head = "print(svc.ping())\n# ";
+        let script = format!("{head}{}\n", "x".repeat(bytes - head.len() - 1));
+        assert_eq!(script.len(), bytes);
+        rewrite(setup.path(), &run_id, true, |rows| {
+            assert_eq!(rows[0].0, "run_started");
+            rows[0].1["script"] = json!(script);
+        })
+        .await;
+        let (code, document, said) =
+            replay_json(&setup, &[("CALLGATE_WORKER", worker.as_str())], &run_id);
+        assert_eq!(code, Some(1), "{bytes}: {said}");
+        assert_eq!(
+            document["error"]["code"], "results_unreadable",
+            "{bytes}: {said}"
+        );
+        let message = document["error"]["message"].as_str().unwrap_or_default();
+        for part in [
+            format!("a script of {bytes} bytes"),
+            format!("longer than the {MAX} bytes this build runs"),
+        ] {
+            assert!(message.contains(&part), "{bytes}: {part}: {said}");
+        }
+        assert!(
+            !said.contains("changed"),
+            "{bytes}: the refusal says the journal was changed: {said}"
+        );
+        assert!(
+            !marker.exists(),
+            "{bytes}: a worker was started for a script past the byte bound"
+        );
     }
-    assert!(
-        !marker.exists(),
-        "a worker was started for a script past the byte bound"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
