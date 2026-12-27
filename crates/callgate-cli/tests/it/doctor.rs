@@ -315,9 +315,12 @@ fn without_the_sandbox_line(text: &str) -> String {
     out
 }
 
-/// `text` with timings, the mock's port and the test's directories replaced.
+/// `text` with timings, the mock's port and the test's directories replaced;
+/// callgate's own config directory is written as Linux has it.
 fn normalize(text: &str, setup: &Setup) -> String {
+    let own_config = own_config_dir(setup.home.path()).display().to_string();
     let mut out = text
+        .replace(&own_config, "[HOME]/.config/callgate")
         .replace(&setup.home.path().display().to_string(), "[HOME]")
         .replace(setup.http.url(), "[WEB]")
         .replace(&setup.stdio.program().display().to_string(), "[SVC]");
