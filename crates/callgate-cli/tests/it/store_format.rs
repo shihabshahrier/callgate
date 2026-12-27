@@ -18,17 +18,18 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::support::{Run, callgate_with_env};
 
-/// The commands that open the store today, with made-up ids: each must
-/// refuse at the open, before it looks anything up. Writers first, then
+/// The commands that open the store today, with made-up ids that pass
+/// argument parsing (letters, digits and `_`; a run id of at least 6
+/// characters): each must refuse at the open, before it looks anything up. Writers first, then
 /// readers (ruling 3). `serve` has a test of its own below.
 const COMMANDS: &[&[&str]] = &[
-    &["approvals", "approve", "a-1"],
-    &["approvals", "deny", "a-1"],
+    &["approvals", "approve", "apr_0000000001"],
+    &["approvals", "deny", "apr_0000000001"],
     &["approvals", "watch"],
-    &["grants", "revoke", "g-1"],
+    &["grants", "revoke", "grt_0000000001"],
     &["runs", "list"],
-    &["runs", "show", "run-1"],
-    &["replay", "run-1"],
+    &["runs", "show", "run_0000000001"],
+    &["replay", "run_0000000001"],
     &["approvals", "list"],
     &["grants", "list"],
 ];
@@ -150,7 +151,7 @@ async fn jrn_001_every_command_that_opens_the_store_refuses_a_newer_one_and_writ
         with_json.push("--json");
         let json = setup.callgate(&with_json);
         let code = serde_json::from_str::<Value>(&json.stdout)
-            .map(|document| document["code"].clone())
+            .map(|document| document["error"]["code"].clone())
             .unwrap_or(Value::Null);
         if json.code != Some(1) || code != "store_newer" {
             wrong.push(format!(
