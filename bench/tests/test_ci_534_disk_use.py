@@ -1,0 +1,131 @@
+"""#534, criterion 7: each job of the pass reports its peak disk use.
+
+Every job of the pass starts ``.github/scripts/disk-use.sh start`` right after
+its checkout and runs ``disk-use.sh report`` as a last step that runs whatever
+came before, so the table of job times can give each job's peak disk use from
+the run's logs. The platforms (macOS, Windows) are not part of the pass.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+REPO = Path(__file__).resolve().parents[2]
+CI = REPO / ".github/workflows/ci.yml"
+SCRIPT = REPO / ".github/scripts/disk-use.sh"
+START = "bash .github/scripts/disk-use.sh start"
+REPORT = "bash .github/scripts/disk-use.sh report"
+
+# A stand-in df: `--output=avail` gives 777, and each other call gives the
+# next of DF_VALUES's lines (the last one again once they run out).
+STAND_IN_DF = """#!/usr/bin/env bash
+case "$*" in *avail*) printf 'Avail\\n777\\n'; exit 0 ;; esac
+n=$(cat "$DF_COUNT" 2>/dev/null || echo 0)
+echo $((n + 1)) > "$DF_COUNT"
+value=$(sed -n "$((n + 1))p" "$DF_VALUES")
+[ -n "$value" ] || value=$(tail -n 1 "$DF_VALUES")
+printf 'Used\\n%s\\n' "$value"
+"""
+
+
+def jobs() -> dict[str, Any]:
+    return yaml.safe_load(CI.read_text())["jobs"]
+
+
+def test_ci_534_every_job_of_the_pass_reports_its_peak_disk_use() -> None:
+    for name, job in jobs().items():
+        if name == "platforms":
+            continue
+        steps = job["steps"]
+        runs = [step.get("run") for step in steps]
+        assert "actions/checkout@" in steps[0].get("uses", ""), name
+        assert runs[1] == START, (name, runs[1])
+        # `pass`'s last step is its rule, so it reports just before it.
+        at = len(steps) - (2 if name == "pass" else 1)
+        assert runs[at] == REPORT, (name, runs)
+        assert steps[at].get("if") == "always()", (name, steps[at])
+        assert runs.count(START) == 1 and runs.count(REPORT) == 1, (name, runs)
+
+
+def run(tmp_path: Path, *args: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    # Not the job's environment: only what the script reads, and the stand-in
+    # df first on PATH.
+    return subprocess.run(
+        ["bash", str(SCRIPT), *args],
+        cwd=tmp_path,
+        env={"PATH": f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}", **env},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+@pytest.fixture
+def stand_in(tmp_path: Path) -> dict[str, str]:
+    (tmp_path / "bin").mkdir()
+    df = tmp_path / "bin" / "df"
+    df.write_text(STAND_IN_DF)
+    df.chmod(0o755)
+    (tmp_path / "values").write_text("1000\n1500\n1200\n")
+    (tmp_path / "temp").mkdir()
+    return {
+        "DF_VALUES": str(tmp_path / "values"),
+        "DF_COUNT": str(tmp_path / "count"),
+        "RUNNER_TEMP": str(tmp_path / "temp"),
+        "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
+        "GITHUB_WORKSPACE": str(tmp_path),
+    }
+
+
+def test_ci_534_the_report_gives_the_peak_over_the_start_and_stops_the_sampler(
+    tmp_path: Path, stand_in: dict[str, str]
+) -> None:
+    started = run(tmp_path, "start", env=stand_in)
+    assert started.returncode == 0, started.stderr
+    sampler = int((tmp_path / "temp" / "disk-use.pid").read_text())
+    # The start read 1000; wait for the sampler's 1500 and 1200.
+    deadline = time.monotonic() + 15
+    count = tmp_path / "count"
+    while time.monotonic() < deadline:
+        if count.exists() and int(count.read_text() or 0) >= 3:
+            break
+        time.sleep(0.1)
+    else:
+        pytest.fail(f"the sampler read df {count.read_text() if count.exists() else 0} times")
+    reported = run(tmp_path, "report", env=stand_in)
+    assert reported.returncode == 0, reported.stderr
+    line = "disk use: peak 500 MiB over the 1000 MiB in use at the start; 777 MiB free at the end"
+    assert reported.stdout == line + "\n"
+    assert (tmp_path / "summary").read_text() == line + "\n"
+    # The sampler is gone (a zombie of a reaped child reads as gone too).
+    time.sleep(0.3)
+    with pytest.raises(ProcessLookupError):
+        os.kill(sampler, 0)
+
+
+def test_ci_534_a_report_without_a_measurement_does_not_fail_its_job(
+    tmp_path: Path, stand_in: dict[str, str]
+) -> None:
+    no_start = run(tmp_path, "report", env=stand_in)
+    assert (no_start.returncode, no_start.stdout) == (0, "disk use: not measured (no start)\n")
+    without = {k: v for k, v in stand_in.items() if k != "RUNNER_TEMP"}
+    for word in ("start", "report"):
+        done = run(tmp_path, word, env=without)
+        assert done.returncode == 0, (word, done.stderr)
+        assert done.stdout == "disk use: not measured (RUNNER_TEMP is not set)\n", word
+
+
+@pytest.mark.parametrize("args", [[], ["peak"], ["Start"]])
+def test_ci_534_another_word_is_a_usage_error(
+    tmp_path: Path, stand_in: dict[str, str], args: list[str]
+) -> None:
+    done = run(tmp_path, *args, env=stand_in)
+    assert done.returncode == 2, done.stderr
+    assert "usage: disk-use.sh start|report" in done.stderr
