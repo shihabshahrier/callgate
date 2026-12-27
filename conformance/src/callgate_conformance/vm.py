@@ -90,7 +90,8 @@ MEMORY_MIB = 4096
 # How long a build boot and a run may take before they are stopped.
 BUILD_TIMEOUT_S = 30 * 60
 RUN_TIMEOUT_S = 3 * 60 * 60
-BINARIES = ("callgate", "callgate-worker", "callgate-schema-worker")
+# callgate, its two workers and its type checker: `serve` starts each (#236).
+BINARIES = ("callgate", "callgate-worker", "callgate-schema-worker", "callgate-typecheck")
 # What of the suite goes into the VM: what runs, not its tests or results.
 SUITE_PARTS = (
     "src",
