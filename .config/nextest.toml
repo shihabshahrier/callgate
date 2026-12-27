@@ -33,6 +33,18 @@ slow-timeout = { period = "60s", terminate-after = 15 }
 [profile.ci.junit]
 path = "junit.xml"
 
+# #534: a CI test shard runs the build job's archive on another runner, with
+# no setup script (they run cargo build). The archive carries what the setup
+# scripts build, beside the test binaries, where the tests look for them.
+[profile.ci.archive]
+include = [
+    { path = "debug/mock-mcp-server", relative-to = "target", on-missing = "error" },
+    { path = "debug/fake-worker", relative-to = "target", on-missing = "error" },
+    { path = "debug/outside-group", relative-to = "target", on-missing = "error" },
+    { path = "debug/callgate-worker", relative-to = "target", on-missing = "error" },
+    { path = "debug/callgate-schema-worker", relative-to = "target", on-missing = "error" },
+]
+
 [profile.release-depth]
 # The plan's and the worker's depth and token tests (#567, criterion 5), for
 # `cargo nextest run --release --profile release-depth` in the nightly: the
