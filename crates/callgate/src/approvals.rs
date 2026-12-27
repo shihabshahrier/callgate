@@ -6499,13 +6499,15 @@ mod tests {
     }
 
     /// #614: a plan item's record says `"redacted": true` when anything in
-    /// its site is shown redacted, whatever hid it. Here a dynamic keyword
-    /// is the only thing hidden: by a path that names it, by one that goes
-    /// below it, or because its expression holds a loaded secret. Such a
-    /// site binds nothing, so no MAC says it either. With nothing hidden the
-    /// item has no such field.
+    /// its site is shown redacted, whatever hid it. Here one keyword of a
+    /// site with a dynamic argument is the only thing hidden: the dynamic
+    /// one, by a path that names it, by one that goes below it, or because
+    /// its expression holds a loaded secret; or a literal one beside it that
+    /// holds a loaded secret (the ruling 8131748348). Such a site binds
+    /// nothing, so no MAC says it either. With nothing hidden the item has no
+    /// such field.
     #[tokio::test]
-    async fn jrn_001_a_plan_item_whose_only_hidden_value_is_a_dynamic_keyword_says_redacted() {
+    async fn jrn_001_a_plan_item_with_one_hidden_keyword_and_a_dynamic_argument_says_redacted() {
         struct Loaded;
         impl callgate_journal::SecretValues for Loaded {
             fn redact(&self, value: &Value) -> Value {
@@ -6536,6 +6538,13 @@ mod tests {
                 .secret_values(Arc::new(Loaded))
                 .mac_key([5; 32]),
         );
+        let literal_beside = plan_item(
+            1,
+            json!({"order": LITERAL_571, "user": "dynamic(name)"}),
+            "once",
+            false,
+            &["user"],
+        );
         let mut wrong = Vec::new();
         for (case, config, item, hidden) in [
             (
@@ -6554,6 +6563,12 @@ mod tests {
                 "a loaded secret in it",
                 loaded.clone(),
                 dynamic_user(&secret),
+                true,
+            ),
+            (
+                "a loaded secret in a literal beside it",
+                loaded.clone(),
+                literal_beside,
                 true,
             ),
             (
