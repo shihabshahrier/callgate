@@ -1023,6 +1023,9 @@ enum StoredRuns {
 #[derive(Debug, Clone)]
 pub struct JournalReader {
     pool: SqlitePool,
+    /// The claimers of stored runs proved gone (#589), as a JSON array: a
+    /// claim of theirs reads as past its lease, `interrupted`.
+    gone: String,
 }
 
 /// The condition that leaves out a stored run whose chain has its end: a
@@ -1230,6 +1233,7 @@ macro_rules! runs_query {
            -- of the architect's read of #396 at `e838de3c`).
            (held.run_id IS NOT NULL AND held.answer IS NULL) AS row_open,
            (held.taken = 1 AND held.lease_until_ms > 0) AS row_claimed,
+           held.claimer AS row_claimer,
            held.lease_until_ms AS row_lease
     FROM runs LEFT JOIN journal_entries AS last
         ON last.run_id = runs.run_id AND last.idx = runs.state_idx
@@ -1253,7 +1257,10 @@ macro_rules! runs_query {
         -- back by its claimer (`taken = 1` with a lease of 0, or a one-call
         -- run's row untaken again), waits for a resume, whatever state its
         -- last claimer journaled, and reads as its requests stand.
-        WHEN row_open AND row_claimed AND row_lease <= ?1 THEN 'interrupted'
+        -- A claim whose claimer is proved gone stopped too (#589).
+        WHEN row_open AND row_claimed
+            AND (row_lease <= ?1 OR row_claimer IN (SELECT value FROM json_each(?8)))
+            THEN 'interrupted'
         WHEN row_open AND row_claimed THEN 'running'
         WHEN row_open AND request_state = 'closed' THEN 'closed'
         WHEN row_open AND request_state = 'denied' THEN 'denied'
@@ -1424,7 +1431,8 @@ const RUNS_ALL_BEFORE: &str = runs_query!(
     "LEFT JOIN (SELECT NULL AS run_id, NULL AS request_state, NULL AS request_expires)
          AS req ON 0",
     "LEFT JOIN (SELECT NULL AS run_id, NULL AS plan_expires) AS plan ON 0",
-    "LEFT JOIN (SELECT NULL AS run_id, NULL AS answer, NULL AS taken, NULL AS lease_until_ms)
+    "LEFT JOIN (SELECT NULL AS run_id, NULL AS answer, NULL AS taken, NULL AS lease_until_ms,
+                       NULL AS claimer)
          AS held ON 0"
 );
 /// [`RUNS_ONE`], for a journal from before the store of suspended runs.
@@ -1433,7 +1441,8 @@ const RUNS_ONE_BEFORE: &str = runs_query!(
     "LEFT JOIN (SELECT NULL AS run_id, NULL AS request_state, NULL AS request_expires)
          AS req ON 0",
     "LEFT JOIN (SELECT NULL AS run_id, NULL AS plan_expires) AS plan ON 0",
-    "LEFT JOIN (SELECT NULL AS run_id, NULL AS answer, NULL AS taken, NULL AS lease_until_ms)
+    "LEFT JOIN (SELECT NULL AS run_id, NULL AS answer, NULL AS taken, NULL AS lease_until_ms,
+                       NULL AS claimer)
          AS held ON 0"
 );
 
@@ -1451,7 +1460,10 @@ impl JournalReader {
             .connect_with(options)
             .await
             .map_err(sql)?;
-        Ok(JournalReader { pool })
+        Ok(JournalReader {
+            pool,
+            gone: "[]".to_owned(),
+        })
     }
 
     /// Whether the journal was ever opened on this database: whether any
@@ -1476,7 +1488,7 @@ impl JournalReader {
             return Ok(Vec::new());
         }
         let stored_runs = self.stored_runs().await?;
-        Self::runs_on(&self.pool, query, stored_runs).await
+        Self::runs_on(&self.pool, query, stored_runs, &self.gone).await
     }
 
     /// Run `run_id`'s row, its status judged at `now_ms`, and its entries,
@@ -1502,7 +1514,7 @@ impl JournalReader {
         // A deferred transaction: its first read fixes the snapshot (WAL)
         // that the second reads too.
         let mut transaction = self.pool.begin().await.map_err(sql)?;
-        let rows = Self::runs_on(&mut *transaction, &query, stored_runs).await?;
+        let rows = Self::runs_on(&mut *transaction, &query, stored_runs, &self.gone).await?;
         let Some(row) = rows.into_iter().next() else {
             return Ok(None);
         };
@@ -1517,6 +1529,7 @@ impl JournalReader {
         executor: impl sqlx::SqliteExecutor<'c>,
         query: &RunQuery,
         stored_runs: StoredRuns,
+        gone: &str,
     ) -> Result<Vec<RunRow>, StoreError> {
         let text = match (query.run_id.is_some(), stored_runs) {
             (true, StoredRuns::Several) => RUNS_ONE,
@@ -1527,16 +1540,16 @@ impl JournalReader {
             (false, StoredRuns::None) => RUNS_ALL_BEFORE,
         };
         let int = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
-        let mut statement = sqlx::query(text)
+        let statement = sqlx::query(text)
             .bind(int(query.now_ms))
             .bind(int(DEFAULT_WALL_MS))
             .bind(int(GRACE_MS))
             .bind(query.since_ms.map(int))
             .bind(query.status.as_deref())
-            .bind(i64::from(query.limit));
-        if let Some(id) = &query.run_id {
-            statement = statement.bind(id);
-        }
+            .bind(i64::from(query.limit))
+            // `?7`, read only by the queries of one run, and `?8`.
+            .bind(query.run_id.as_deref())
+            .bind(gone);
         let rows = statement.fetch_all(executor).await.map_err(sql)?;
         let count = |row: &sqlx::sqlite::SqliteRow, column: &str| {
             let n: Option<i64> = row.try_get(column).map_err(sql)?;
@@ -1711,14 +1724,42 @@ impl JournalReader {
         let count: i64 = sqlx::query_scalar(concat!(
             "SELECT COUNT(*) FROM suspended AS s
              WHERE s.taken = 1 AND s.answer IS NULL AND s.lease_until_ms > 0
-               AND s.lease_until_ms <= ?1",
+               AND (s.lease_until_ms <= ?1
+                    OR s.claimer IN (SELECT value FROM json_each(?2)))",
             run_not_ended!()
         ))
         .bind(i64::try_from(now_ms).unwrap_or(i64::MAX))
+        .bind(&self.gone)
         .fetch_one(&self.pool)
         .await
         .map_err(sql)?;
         Ok(u64::try_from(count).unwrap_or(0))
+    }
+
+    /// The claimers of stored runs whose claim may hold: taken, with no
+    /// answer and a lease above 0 (#589). The caller proves which are gone
+    /// and says so ([`proving_gone`](Self::proving_gone)).
+    pub async fn claimers(&self) -> Result<Vec<String>, StoreError> {
+        if !self.has_suspended_table().await? {
+            return Ok(Vec::new());
+        }
+        sqlx::query_scalar(
+            "SELECT DISTINCT claimer FROM suspended
+             WHERE taken = 1 AND answer IS NULL AND lease_until_ms > 0
+               AND claimer IS NOT NULL",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(sql)
+    }
+
+    /// This reader, with `gone`, the claimers proved gone (#589): `runs`
+    /// and `doctor` read a claim of theirs as past its lease, and write
+    /// nothing (criterion 5).
+    #[must_use]
+    pub fn proving_gone(mut self, gone: &[String]) -> Self {
+        self.gone = serde_json::to_string(gone).unwrap_or_else(|_| "[]".to_owned());
+        self
     }
 
     /// Whether the journal has the store of suspended runs: one written

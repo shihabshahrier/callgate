@@ -55,12 +55,31 @@ pub async fn open(path: &Path, config: Option<&Path>) -> Result<JournalReader, R
     }
     let cwd = std::env::current_dir().unwrap_or_default();
     crate::protected::journal_access(path, config, &cwd).map_err(RunsError)?;
-    JournalReader::open(path).await.map_err(|error| {
+    let reader = JournalReader::open(path).await.map_err(|error| {
         RunsError(format!(
             "cannot read the journal {}: {error}",
             path.display()
         ))
-    })
+    })?;
+    Ok(proving_gone(reader, path).await)
+}
+
+/// `reader`, told which claimers of stored runs are proved gone by their
+/// lock files beside the journal at `path` (#589, criterion 5): `runs` and
+/// `doctor` read such a claim as past its lease. Each lock is tried and
+/// let go at once; nothing is written or created.
+pub(crate) async fn proving_gone(reader: JournalReader, path: &Path) -> JournalReader {
+    let Some(held) = crate::held::Held::existing_beside(path) else {
+        return reader;
+    };
+    let Ok(claimers) = reader.claimers().await else {
+        return reader;
+    };
+    let gone: Vec<String> = claimers
+        .into_iter()
+        .filter(|id| held.prove(id) == crate::held::Proof::Gone)
+        .collect();
+    reader.proving_gone(&gone)
 }
 
 /// A run's status (cli.md, `callgate runs list`).
@@ -1061,6 +1080,7 @@ mod tests {
                 claimer: None,
                 lease_until_ms: 0,
                 live_until_ms: 0,
+                holder: None,
                 sealed: vec![1],
                 answer: None,
                 also: Vec::new(),
@@ -1075,6 +1095,7 @@ mod tests {
                 &Claim {
                     claimer: "srv_a".to_owned(),
                     now_ms: now,
+                    ..Default::default()
                 },
             )
             .await

@@ -94,7 +94,14 @@ extract = { run_id = "(run_[0-9A-Z]{26})" }
 tool = "resume_run"
 arguments = { run_id = "{run_id}" }
 extract = { run_id = "(run_[0-9A-Z]{26})" }
-when = "approval_pending: Run run_[0-9A-Z]{26} is waiting"
+# `when` matches each of callgate's texts that tells a client to call
+# `resume_run` again (docs/reference/errors.md, #589): `approval_pending`
+# ("then call `resume_run` with run_id ...") and `run_resuming` for a
+# script's run ("Call `resume_run` with run_id ... again ..."): one being
+# resumed elsewhere, one still running, one not resumed for want of a worker.
+# A one-call run's `run_resuming` says to make the same call again instead,
+# and is not matched.
+when = "(approval_pending: Run run_[0-9A-Z]{26} is waiting|run_resuming: Run run_[0-9A-Z]{26} (is being resumed|is still running|was not resumed))"
 
 [capabilities]
 code_mode = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/interface.md#meta-tools", note = "callgate serve --stdio in code mode, callgate's default (the hybrid profile adds the direct tools). execute_code runs a Python (Monty) script in the Tier 0 worker pool; scripts call tools as <server>.<tool>(...), or tools.<server>.<tool>(...) after import tools." }

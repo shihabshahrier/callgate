@@ -3317,6 +3317,9 @@ pub(crate) async fn kept_refusal(
 /// keeps stored runs (`Scripts::end_refused_runs` says how). The sweep at
 /// `serve`'s start.
 pub(crate) async fn end_refused_runs(calls: &Calls, suspensions: &Suspensions) {
+    // Left-over lock files first (#589, criterion 6), so a file this start
+    // removes is one no row needs.
+    suspensions.sweep_held().await;
     end_refused_until(calls, suspensions, &AtomicBool::new(false)).await;
 }
 
@@ -3549,7 +3552,7 @@ pub(crate) async fn retried_row(
     // a request it waits on that was refused, or expired, ends the run as
     // it would have, with its record and its count (F4 of the review of
     // #444), rather than reaching a continuation that cannot use it.
-    if (!row.taken || row.lease_until_ms <= now)
+    if !suspensions.claim_holds(&row, now)
         && let Some(approver) = calls.approver()
         && let Some(waits) = &waits
     {
@@ -3595,8 +3598,9 @@ pub(crate) async fn retried_row(
         }
     }
     // Claimed: under a lease that holds, it is being resumed: retry later.
-    // Past the lease, it is claimed again (A2 of the review of #280).
-    if row.taken && now < row.lease_until_ms {
+    // Past the lease, or with its claimer proved gone (#589), it is claimed
+    // again (A2 of the review of #280).
+    if suspensions.claim_holds(&row, now) {
         return Some(Err(still_resuming(suspensions, &row, now)));
     }
     // Nor while some process may still run it, whatever its requests say
@@ -3710,9 +3714,10 @@ pub(crate) async fn before_claim(
     }
     // A claimed run with none: `run_resuming` while its claim's lease
     // holds, once any end of it under way here is done (`answer_claimed`).
-    // Past the lease, the claimer stopped mid-way, and this resume claims
-    // it again (A2 of the review of #280).
-    if row.taken && now < row.lease_until_ms {
+    // Past the lease, or with its claimer proved gone (#589), the claimer
+    // stopped mid-way, and this resume claims it again (A2 of the review
+    // of #280).
+    if suspensions.claim_holds(&row, now) {
         return BeforeClaim::Answer(answer_claimed(calls, suspensions, row, from).await);
     }
     // From the sealed state (F4 of the re-check of #285); one that does
@@ -10590,6 +10595,7 @@ mod tests {
             claimer: None,
             lease_until_ms: 0,
             live_until_ms: 0,
+            holder: None,
             sealed: vec![1],
             answer: None,
             also: Vec::new(),
@@ -10598,6 +10604,7 @@ mod tests {
         let claim = |claimer: &str, now_ms| Claim {
             claimer: claimer.to_owned(),
             now_ms,
+            ..Default::default()
         };
         let ours = store
             .take_suspended(RUN, "apr_1", &claim("a", 0))
@@ -12289,6 +12296,7 @@ mod tests {
                 let claim = callgate_journal::Claim {
                     claimer: "srv_ended".to_owned(),
                     now_ms: 0,
+                    ..Default::default()
                 };
                 let row = run.rows.take_suspended(&run.run_id, &run.request, &claim);
                 let held = row.await.expect("claim").expect("the row").held();
@@ -12507,6 +12515,7 @@ mod tests {
             let newer = callgate_journal::Claim {
                 claimer: "srv_newer".to_owned(),
                 now_ms: lease_until_ms,
+                ..Default::default()
             };
             let takes = async {
                 pause.there.notified().await;

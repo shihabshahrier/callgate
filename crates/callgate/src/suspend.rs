@@ -32,7 +32,7 @@ use std::time::Duration;
 use callgate_exec::RunRequest;
 use callgate_journal::{
     AlsoWaits, ApprovalRow, Claim, Claimer, ConversationRun, Held, Journal, LEASE_GRACE_MS, LetGo,
-    ResultKey, RunStateKind, StoreError, SuspendedJoin, SuspendedRow, SuspendedScript,
+    Proven, ResultKey, RunStateKind, StoreError, SuspendedJoin, SuspendedRow, SuspendedScript,
     SuspendedStore,
 };
 
@@ -488,6 +488,14 @@ pub(crate) struct Suspensions {
     clock: Arc<dyn Clock>,
     /// This process, as its claims name it (A2 of the review of #280).
     claimer: String,
+    /// The lock files beside the journal, when its file system is local
+    /// (#589): what proves another process gone.
+    held: Option<crate::held::Held>,
+    /// Whether this process holds a lock file named [`claimer`]: only then
+    /// does a row it stores name it as `holder`.
+    ///
+    /// [`claimer`]: Self::claimer
+    own: bool,
     /// The runs this process runs now, each counted once per run of it:
     /// no sweep here ends one (N2 of the re-check of #291).
     running: std::sync::Mutex<std::collections::HashMap<String, usize>>,
@@ -601,6 +609,15 @@ impl std::fmt::Debug for Suspensions {
     }
 }
 
+/// A name for this process: `srv_` and 26 random Crockford digits. `None`
+/// with no randomness, or with the test hook `CALLGATE_TEST_HELD=no-random`.
+fn draw_name() -> Option<String> {
+    if crate::held::test_held("no-random") {
+        return None;
+    }
+    crate::outputs::random_id("srv_")
+}
+
 impl Suspensions {
     /// Runs kept in `store`, sealed under `key`, their results flushed
     /// through `journal` before each is stored; a run keeps its worker for
@@ -617,7 +634,9 @@ impl Suspensions {
             journal,
             short_wait,
             clock: crate::clock::from_env(),
-            claimer: crate::outputs::random_id("srv_").unwrap_or_else(|| "srv_".to_owned()),
+            claimer: draw_name().unwrap_or_else(|| "srv_".to_owned()),
+            held: None,
+            own: false,
             running: std::sync::Mutex::default(),
             stopping: tokio::sync::watch::Sender::new(false),
             ending: std::sync::Mutex::default(),
@@ -726,9 +745,11 @@ impl Suspensions {
     /// Whether some process may still run stored run `row` at `now_ms`, so
     /// no sweep may end it (N2 of the re-check of #291): this one runs it,
     /// or the row says its run may run until later (another process's, or
-    /// one that died running it, until its wall-time deadline).
+    /// one that died running it, until its wall-time deadline), and its
+    /// holder is not proved gone (#589).
     pub(crate) fn may_run(&self, row: &SuspendedRow, now_ms: u64) -> bool {
-        now_ms < row.live_until_ms || self.running().contains_key(&row.run_id)
+        (now_ms < row.live_until_ms && !self.gone(row.holder.as_deref()))
+            || self.running().contains_key(&row.run_id)
     }
 
     /// Whether this process runs run `run_id` now ([`running_here`]): for
@@ -926,6 +947,94 @@ impl Suspensions {
         self
     }
 
+    /// Takes this process's lock file beside the journal at `journal`
+    /// before anything is stored or claimed (#589): its exclusive lock
+    /// holds until the process exits, and proves it alive to every other.
+    /// Its name becomes this process's, as its claims and rows name it.
+    /// With no file (no journal path, a file system not known to be local,
+    /// or none could be made), it says so once: the rows it stores name no
+    /// holder, and its claims and rows are freed by time alone.
+    pub(crate) fn held_beside(mut self, journal: Option<&std::path::Path>) -> Self {
+        self.held = journal.and_then(crate::held::Held::beside);
+        let own = self
+            .held
+            .as_ref()
+            .and_then(|held| held.own(&self.claimer, draw_name));
+        match own {
+            Some(name) => {
+                self.claimer = name;
+                self.own = true;
+            }
+            None => tracing::warn!(
+                "no lock file for this process: a run it holds is freed only once its time \
+                 bound passes, if this process stops"
+            ),
+        }
+        self
+    }
+
+    /// Whether the process named `id`, holding a row, is proved gone: its
+    /// lock file is there and nothing holds its lock (#589). Never this
+    /// process, and never where the journal's file system is not local.
+    fn gone(&self, id: Option<&str>) -> bool {
+        match (id, &self.held) {
+            (Some(id), Some(held)) if id != self.claimer => {
+                held.prove(id) == crate::held::Proof::Gone
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether row `row`'s claim holds at `now_ms`: its lease is ahead, and
+    /// its claimer is not proved gone (#589).
+    pub(crate) fn claim_holds(&self, row: &SuspendedRow, now_ms: u64) -> bool {
+        row.taken && now_ms < row.lease_until_ms && !self.gone(row.claimer.as_deref())
+    }
+
+    /// The holds of run `run_id`'s row proved gone, as the row is read now:
+    /// what a claim of it carries and compares in its own statement (point
+    /// 1 of the architect's amendments, 8112903064). The lock only ever
+    /// shortens a hold: one whose time passed is claimed as before.
+    async fn proven(&self, run_id: &str) -> Proven {
+        let Ok(Some(row)) = self.store.suspended(run_id).await else {
+            return Proven::default();
+        };
+        let now = self.now_ms();
+        let proven = Proven {
+            claim: (row.taken && now < row.lease_until_ms && self.gone(row.claimer.as_deref()))
+                .then(|| row.held()),
+            holder: row
+                .holder
+                .clone()
+                .filter(|holder| now < row.live_until_ms && self.gone(Some(holder)))
+                .map(|holder| (holder, row.live_until_ms)),
+        };
+        if proven != Proven::default() {
+            crate::script::hold_if_asked("gone_proven").await;
+        }
+        proven
+    }
+
+    /// The start's sweep of left-over lock files (#589, criterion 6): of at
+    /// most 64 files of other processes, each whose exclusive lock this
+    /// process gets is removed under that lock, unless a row names its
+    /// process with a hold in force, so that hold can still be proved gone.
+    pub(crate) async fn sweep_held(&self) {
+        let Some(held) = &self.held else {
+            return;
+        };
+        let now = self.now_ms();
+        for (id, lock) in held.unheld(self.own.then_some(self.claimer.as_str())) {
+            match self.store.names_in_force(&id, now).await {
+                Ok(false) => held.remove(&id, lock),
+                Ok(true) => {}
+                Err(error) => {
+                    tracing::warn!(error = %error, "a left-over lock file is kept: the stored runs cannot be read");
+                }
+            }
+        }
+    }
+
     /// Now, on `serve`'s clock.
     pub(crate) fn now_ms(&self) -> u64 {
         crate::clock::now_ms(self.clock.as_ref())
@@ -1049,9 +1158,11 @@ impl Suspensions {
         approval_id: &str,
     ) -> Result<Option<(SuspendedRow, Claimer)>, StoreError> {
         let claimer = self.journal.claimer(run_id);
+        let proven = self.proven(run_id).await;
         let claim = Claim {
             claimer: self.claimer.clone(),
             now_ms: self.now_ms(),
+            proven,
         };
         let taken = self
             .store
@@ -1073,9 +1184,11 @@ impl Suspensions {
         approval_id: &str,
     ) -> Result<Option<Taken>, StoreError> {
         let claimer = self.journal.claimer(run_id);
+        let proven = self.proven(run_id).await;
         let claim = Claim {
             claimer: self.claimer.clone(),
             now_ms: self.now_ms(),
+            proven,
         };
         let taken = self
             .store
@@ -1146,9 +1259,11 @@ impl Suspensions {
         unless_live: bool,
     ) -> Result<Option<(Held, Claimer)>, StoreError> {
         let claimer = self.journal.claimer(run_id);
+        let proven = self.proven(run_id).await;
         let claim = Claim {
             claimer: self.claimer.clone(),
             now_ms: self.now_ms(),
+            proven,
         };
         let claimed = if unless_live {
             self.store.claim_to_end_unless_live(run_id, &claim).await?
@@ -1435,6 +1550,9 @@ impl Suspensions {
             claimer: held.map(|held| held.claimer.clone()),
             lease_until_ms: held.map_or(0, |held| held.lease_until_ms),
             live_until_ms,
+            // The process that may still run it names itself, when its
+            // lock file can show it gone (#589).
+            holder: (live_until_ms > 0 && self.own).then(|| self.claimer.clone()),
             sealed,
             answer: None,
             also: also
@@ -2560,6 +2678,10 @@ impl SuspendedStore for FailingPut {
         self.0.claim_to_end(run_id, claim).await
     }
 
+    async fn names_in_force(&self, id: &str, now_ms: u64) -> Result<bool, StoreError> {
+        self.0.names_in_force(id, now_ms).await
+    }
+
     async fn claim_to_end_unless_live(
         &self,
         run_id: &str,
@@ -3594,6 +3716,7 @@ mod tests {
             claimer: None,
             lease_until_ms: 0,
             live_until_ms: 0,
+            holder: None,
             sealed: b"state".to_vec(),
             answer: None,
             also: Vec::new(),
@@ -4151,6 +4274,7 @@ mod tests {
                         let later = Claim {
                             claimer: "srv_newer".to_owned(),
                             now_ms: held.lease_until_ms,
+                            ..Default::default()
                         };
                         store
                             .rows
@@ -4218,6 +4342,7 @@ mod tests {
                 let later = Claim {
                     claimer: "srv_newer".to_owned(),
                     now_ms: held.lease_until_ms,
+                    ..Default::default()
                 };
                 let taken = store.rows.take_suspended(run, "apr_1", &later).await;
                 taken.expect("claim").expect("the lease passed");
