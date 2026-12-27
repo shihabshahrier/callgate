@@ -11,8 +11,12 @@
 //! Any such script gives a plan or one of the extractor's errors, and the
 //! process lives: no stack overflow in the parse or in a drop. A script of
 //! more than `T` tokens is refused, and one within `T` whose tree is deeper
-//! than `MAX_DEPTH` is never walked. The seeds are the shapes that ended
-//! the process before (#567).
+//! than `MAX_DEPTH` is never walked. The parser's own token list of a text
+//! of `B` bytes never has more than `B + B/3 + 3` entries, however the scan
+//! read the text (the architect's ruling 8110750378 on #580, amended by
+//! 8110955972). The seeds are
+//! the shapes that ended the process before (#567), and the reviewer's
+//! repro behind `x = f"""{"""` (8110535021 on #580).
 #![no_main]
 
 use callgate_catalog::plan::{MAX_DEPTH, PlanError, STACK_BYTES, Tools, extract};
@@ -63,6 +67,14 @@ const WORDS: &[&str] = &[
     "\n",
     ";",
     ":",
+    // What the scan and the parser read apart (8110535021 on #580): an
+    // f-string's code opened, a string the scan never closes, a comment.
+    // Kept last, so the seeds' word numbers stay.
+    "f\"\"\"{",
+    "\"\"\"",
+    "f\"{",
+    "\"",
+    "#",
 ];
 
 const T: usize = callgate_proto::MAX_TOKENS;
@@ -78,6 +90,24 @@ fuzz_target!(|data: &[u8]| {
             break;
         }
     }
+    // The parser's token list of a text of `B` bytes, comments and all, has
+    // at most `B + B/3 + 3` entries, whatever the scan counts (the ruling
+    // 8110750378 on #580, amended by 8110955972): on the plan thread's own
+    // stack.
+    let tokens = stacker::grow(STACK_BYTES, || {
+        let parsed = ruff_python_parser::parse_unchecked_source(
+            &source,
+            ruff_python_ast::PySourceType::Python,
+        );
+        let tokens = parsed.tokens().len();
+        callgate_proto::tree::teardown(parsed.into_syntax());
+        tokens
+    });
+    let bytes = source.len();
+    assert!(
+        tokens <= bytes + bytes / 3 + 3,
+        "{tokens} tokens in {bytes} bytes"
+    );
     let answer = extract(&source, &Tools::new());
     let only_tokens = Bounds {
         nesting: usize::MAX,
