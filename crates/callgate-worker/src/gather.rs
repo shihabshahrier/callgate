@@ -574,4 +574,94 @@ mod tests {
             }
         }
     }
+
+    /// The reviewer's prefix (8110535021 on #580): the scan reads the second
+    /// `"""` as a string that is never closed, one token to the end of the
+    /// text; the parser re-lexes it as the end of the f-string and parses
+    /// the rest as code. No bound of the scan holds for what follows it.
+    const HIDDEN: &str = "x = f\"\"\"{\"\"\"\n";
+
+    /// The byte bound of the architect's ruling 8110750378 on #580: 64 KiB.
+    const BYTES: usize = 64 * 1024;
+
+    /// The reviewer's repro behind [`HIDDEN`]: `brackets` brackets left
+    /// open, then `f(` takes a list of `yields` yields as its argument,
+    /// which the parser drops at `= 1`.
+    fn hidden_repro(brackets: usize, yields: usize) -> String {
+        format!(
+            "{HIDDEN}y = {}f({}yield 1 = 1)\n",
+            "(".repeat(brackets),
+            "yield 1, ".repeat(yields)
+        )
+    }
+
+    /// [`hidden_repro`] of exactly `bytes` bytes: `yields` yields, and as
+    /// many brackets as fill the rest.
+    fn hidden_repro_of(bytes: usize, yields: usize) -> String {
+        let rest = hidden_repro(0, yields).len();
+        let code = hidden_repro(bytes - rest, yields);
+        assert_eq!(code.len(), bytes);
+        code
+    }
+
+    /// Texts past the byte bound: one byte past it behind the reviewer's
+    /// prefix, with and without yields; brackets the scan refuses for their
+    /// nesting (the byte bound answers first); and the reviewer's two
+    /// scripts that ended the process at `67cb64c9`, in a debug build
+    /// (295,032 bytes) and in a release one (475,032 bytes).
+    fn past_the_byte_bound() -> [(&'static str, String); 5] {
+        [
+            (
+                "one byte past, behind the prefix",
+                hidden_repro_of(BYTES + 1, 0),
+            ),
+            (
+                "one byte past, with yields",
+                hidden_repro_of(BYTES + 1, 5_000),
+            ),
+            ("brackets the scan refuses", "(".repeat(BYTES + 1)),
+            ("the debug build's repro", hidden_repro(250_000, 5_000)),
+            ("the release build's repro", hidden_repro(250_000, 25_000)),
+        ]
+    }
+
+    /// The ruling 8110750378 on #580, finding 1: the worker's stack rests on
+    /// the byte bound, not on the scan. The reviewer's repro, sized to fill
+    /// the bound, from brackets left open to the end to the most yields
+    /// that fit: the scan does not see past the prefix, the worker parses
+    /// all of it on its own stack and answers, in either profile (the
+    /// release run is the nightly's `release-depth`). It does not parse, so
+    /// it has no futures.
+    #[test]
+    fn exe_003_the_reviewers_hidden_text_within_the_byte_bound_is_read_on_the_workers_stack() {
+        for yields in [0, 1_000, 5_000, 7_000] {
+            let code = hidden_repro_of(BYTES, yields);
+            let read = on_stack(crate::STACK_BYTES, move || {
+                let read = FutureCalls::of(&code);
+                (read.past_bound(), read.ranges.len())
+            });
+            assert_eq!(read, (None, 0), "{yields} yields");
+        }
+    }
+
+    /// The ruling 8110750378 on #580, finding 1, point 3: the worker's
+    /// gather refuses a text longer than the byte bound itself, before any
+    /// lexer runs, whatever the host checked: it is never parsed, measured
+    /// or walked, so it has no depth and no futures, and the worker refuses
+    /// it.
+    #[test]
+    fn exe_003_a_text_past_the_byte_bound_is_refused_before_it_is_parsed_in_the_worker() {
+        for (name, code) in past_the_byte_bound() {
+            assert!(code.len() > BYTES, "{name}");
+            let read = on_stack(crate::STACK_BYTES, move || {
+                let read = FutureCalls::of(&code);
+                (
+                    read.past_bound().is_some(),
+                    read.too_deep(),
+                    read.ranges.len(),
+                )
+            });
+            assert_eq!(read, (true, None, 0), "{name}");
+        }
+    }
 }

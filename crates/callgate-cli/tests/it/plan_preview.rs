@@ -2683,6 +2683,110 @@ async fn app_001_a_script_that_ended_its_parser_is_refused_and_serve_and_its_wor
         }
     }
 }
+/// The reviewer's repro behind `x = f"""{"""` (8110535021 on #580): the
+/// scan reads the second `"""` as a string never closed, one token to the
+/// end; the parser re-lexes it and parses the rest as code. `brackets`
+/// brackets left open, then `f(` around `yields` yields that the parser
+/// drops at `= 1`.
+fn hidden_repro(brackets: usize, yields: usize) -> String {
+    format!(
+        "x = f\"\"\"{{\"\"\"\ny = {}f({}yield 1 = 1)\n",
+        "(".repeat(brackets),
+        "yield 1, ".repeat(yields)
+    )
+}
+
+/// #567, the architect's ruling 8110750378 on #580 (finding 1), through
+/// `callgate serve` with a channel (the plan's extractor parses the script
+/// in `serve`) and with none (a real worker, one in the pool): the
+/// reviewer's hidden text, which ended `serve` at `67cb64c9`. Within the
+/// byte bound of 64 KiB (brackets left open to the end) it is read and
+/// refused as a `script_error`. Past it, the script of the debug build
+/// (295,032 bytes) is refused by the host with `limit_exceeded`
+/// (`script_bytes`, 65,536), before the plan and before any worker. Either
+/// way the next script is answered by the same `serve`, on the same worker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_the_reviewers_hidden_text_is_answered_and_serve_and_its_worker_go_on() {
+    let within = {
+        let rest = hidden_repro(0, 0).len();
+        hidden_repro(64 * 1024 - rest, 0)
+    };
+    assert_eq!(within.len(), 64 * 1024);
+    let past = hidden_repro(250_000, 5_000);
+    assert_eq!(past.len(), 295_032);
+    for (size, code, expected) in [
+        ("within 64 KiB", &within, "script_error"),
+        ("past 64 KiB", &past, "limit_exceeded"),
+    ] {
+        for (path, approvals) in [
+            (
+                "the plan",
+                "[approvals]\nchannels = [\"terminal\"]\ntimeout = \"60s\"\n",
+            ),
+            ("the worker", ""),
+        ] {
+            let at = format!("{size}, {path}");
+            let setup = Setup::with_approvals(approvals, "[execute]\npool_size = 1\n", "");
+            let (mut child, client) = setup.serve(&[]).await;
+            let warm = run(&client, "print('warm')\n").await;
+            assert!(warm.to_string().contains("warm"), "{at}: {warm}");
+            let workers = made_by_callgate(setup.path());
+            let answer = run(&client, code).await;
+            assert_eq!(
+                answer["structuredContent"]["code"], expected,
+                "{at}: {answer}"
+            );
+            if expected == "limit_exceeded" {
+                let details = &answer["structuredContent"]["details"];
+                assert_eq!(details["limit"], "script_bytes", "{at}: {answer}");
+                assert_eq!(details["limit_bytes"], 64 * 1024, "{at}: {answer}");
+                assert_eq!(details["script_bytes"], 295_032, "{at}: {answer}");
+            }
+            let after = run(&client, "print('still here')\n").await;
+            assert!(after.to_string().contains("still here"), "{at}: {after}");
+            assert!(
+                child.try_wait().expect("serve's status").is_none(),
+                "{at}: serve ended"
+            );
+            assert_eq!(
+                made_by_callgate(setup.path()),
+                workers,
+                "{at}: the worker was replaced"
+            );
+            stop(child, client).await;
+        }
+    }
+}
+
+/// #567, the architect's ruling 8110955972 on #580, point 2: text a script
+/// builds while it runs and hands to `exec` is parsed by the worker's
+/// interpreter, which no bound on the script's own text reaches (#584,
+/// after this). What holds today, for the reviewer's `exec` repro
+/// (8110535021), 165 bytes: whatever becomes of its worker, `serve` goes
+/// on, and the next script gets a worker and runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_script_whose_exec_may_end_its_worker_leaves_serve_running_and_the_next_script_a_worker()
+ {
+    const EXEC: &str = r#"try:
+    exec('x = f"""{"""\ny = ' + '(' * 250000 + 'f(' + 'yield 1, ' * 5000 + 'yield 1 = 1)')
+except SyntaxError as e:
+    print('SyntaxError', str(e)[:80])
+'end'
+"#;
+    let setup = Setup::with_approvals("", "[execute]\npool_size = 1\n", "");
+    let (mut child, client) = setup.serve(&[]).await;
+    let answer = run(&client, EXEC).await;
+    let after = run(&client, "print('still here')\n").await;
+    assert!(
+        after.to_string().contains("still here"),
+        "after {answer}: {after}"
+    );
+    assert!(
+        child.try_wait().expect("serve's status").is_none(),
+        "serve ended: {answer}"
+    );
+    stop(child, client).await;
+}
 
 /// Waits until `path` exists, at most [`LIMIT`].
 async fn appears(path: &Path) {

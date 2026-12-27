@@ -2283,4 +2283,103 @@ mod tests {
             [(1, FindingKind::ArgumentType, "repo.count")]
         );
     }
+
+    /// The reviewer's prefix (8110535021 on #580): the scan reads the second
+    /// `"""` as a string that is never closed, one token to the end of the
+    /// text; the parser re-lexes it as the end of the f-string and parses
+    /// the rest as code. No bound of the scan holds for what follows it.
+    const HIDDEN: &str = "x = f\"\"\"{\"\"\"\n";
+
+    /// The byte bound of the architect's ruling 8110750378 on #580: 64 KiB.
+    const BYTES: usize = 64 * 1024;
+
+    /// The reviewer's repro behind [`HIDDEN`]: `brackets` brackets left
+    /// open, then `f(` takes a list of `yields` yields as its argument,
+    /// which the parser drops at `= 1`.
+    fn hidden_repro(brackets: usize, yields: usize) -> String {
+        format!(
+            "{HIDDEN}y = {}f({}yield 1 = 1)\n",
+            "(".repeat(brackets),
+            "yield 1, ".repeat(yields)
+        )
+    }
+
+    /// [`hidden_repro`] of exactly `bytes` bytes: `yields` yields, and as
+    /// many brackets as fill the rest.
+    fn hidden_repro_of(bytes: usize, yields: usize) -> String {
+        let rest = hidden_repro(0, yields).len();
+        let code = hidden_repro(bytes - rest, yields);
+        assert_eq!(code.len(), bytes);
+        code
+    }
+
+    /// Texts past the byte bound: one byte past it behind the reviewer's
+    /// prefix, with and without yields; brackets the scan refuses for their
+    /// nesting (the byte bound answers first); and the reviewer's two
+    /// scripts that ended the process at `67cb64c9`, in a debug build
+    /// (295,032 bytes) and in a release one (475,032 bytes).
+    fn past_the_byte_bound() -> [(&'static str, String); 5] {
+        [
+            (
+                "one byte past, behind the prefix",
+                hidden_repro_of(BYTES + 1, 0),
+            ),
+            (
+                "one byte past, with yields",
+                hidden_repro_of(BYTES + 1, 5_000),
+            ),
+            ("brackets the scan refuses", "(".repeat(BYTES + 1)),
+            ("the debug build's repro", hidden_repro(250_000, 5_000)),
+            ("the release build's repro", hidden_repro(250_000, 25_000)),
+        ]
+    }
+
+    /// The ruling 8110750378 on #580, finding 1: the checker's stack rests
+    /// on the byte bound, not on the scan. The reviewer's repro, sized to
+    /// fill the bound, from brackets left open to the end to the most
+    /// yields that fit: the type check's scan does not see past the prefix,
+    /// the checker parses all of it on its own stack and answers, in either
+    /// profile: not checked by its depth, or clean, since a script that
+    /// does not parse is the worker's to report.
+    #[test]
+    fn exe_005_the_reviewers_hidden_text_within_the_byte_bound_is_answered_on_the_checkers_stack() {
+        for yields in [0, 1_000, 5_000, 7_000] {
+            let script = hidden_repro_of(BYTES, yields);
+            assert_eq!(
+                prescan(&script, &Bounds::TYPE_CHECK),
+                Ok(()),
+                "{yields}: the scan does not see past the prefix"
+            );
+            let answer =
+                on_the_checkers_stack(|| Checker::default().check(&request(&script, STUBS)));
+            assert!(
+                answer == clean()
+                    || answer
+                        == CheckerMessage::Unchecked {
+                            cause: Unchecked::Bounds
+                        },
+                "{yields} yields: {answer:?}"
+            );
+        }
+    }
+
+    /// The ruling 8110750378 on #580, finding 1, point 3, as amended by
+    /// 8110955972: `Checker::check` refuses a script longer than the byte
+    /// bound itself, before any lexer runs, whatever its caller checked: it
+    /// is not checked, by the type check's bounds. (A stub section is no
+    /// script, and keeps the scan's token count.)
+    #[test]
+    fn exe_005_a_script_past_the_byte_bound_is_not_parsed_by_the_checker() {
+        for (name, text) in past_the_byte_bound() {
+            assert!(text.len() > BYTES, "{name}");
+            let answer = on_the_checkers_stack(|| Checker::default().check(&request(&text, STUBS)));
+            assert_eq!(
+                answer,
+                CheckerMessage::Unchecked {
+                    cause: Unchecked::Bounds
+                },
+                "{name}"
+            );
+        }
+    }
 }

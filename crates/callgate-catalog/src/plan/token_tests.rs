@@ -390,3 +390,93 @@ fn app_001_a_parse_of_t_tokens_touches_at_most_three_quarters_of_the_plan_thread
          the measure does not see the parse"
     );
 }
+
+/// The reviewer's prefix (8110535021 on #580): the scan reads the second
+/// `"""` as a string that is never closed, one token to the end of the
+/// text; the parser re-lexes it as the end of the f-string and parses the
+/// rest as code. No bound of the scan holds for what follows it.
+const HIDDEN: &str = "x = f\"\"\"{\"\"\"\n";
+
+/// The byte bound of the architect's ruling 8110750378 on #580: 64 KiB.
+const BYTES: usize = 64 * 1024;
+
+/// The reviewer's repro behind [`HIDDEN`]: `brackets` brackets left open,
+/// then `f(` takes a list of `yields` yields as its argument, which the
+/// parser drops at `= 1`.
+fn hidden_repro(brackets: usize, yields: usize) -> String {
+    format!(
+        "{HIDDEN}y = {}f({}yield 1 = 1)\n",
+        "(".repeat(brackets),
+        "yield 1, ".repeat(yields)
+    )
+}
+
+/// [`hidden_repro`] of exactly `bytes` bytes: `yields` yields, and as many
+/// brackets as fill the rest.
+fn hidden_repro_of(bytes: usize, yields: usize) -> String {
+    let rest = hidden_repro(0, yields).len();
+    let code = hidden_repro(bytes - rest, yields);
+    assert_eq!(code.len(), bytes);
+    code
+}
+
+/// The ruling 8110750378 on #580, finding 1: the plan thread's stack and
+/// memory rest on the byte bound, not on the scan. The reviewer's repro,
+/// sized to fill the bound, from brackets left open to the end (the shape
+/// that holds the most memory) to the most yields that fit: the scan does
+/// not see past the prefix, the parser reads all of it on the plan thread,
+/// and the extractor answers, in either profile (the release run is the
+/// nightly's `release-depth`).
+#[test]
+fn app_001_the_reviewers_hidden_text_within_the_byte_bound_is_answered() {
+    for yields in [0, 1_000, 5_000, 7_000] {
+        let code = hidden_repro_of(BYTES, yields);
+        assert_eq!(
+            prescan(&code, &Bounds::PLAN),
+            Ok(()),
+            "{yields}: the scan does not see past the prefix"
+        );
+        let answer = extracted(code);
+        assert!(
+            matches!(answer, Err(PlanError::Syntax { .. } | PlanError::TooDeep)),
+            "{yields} yields: {answer:?}"
+        );
+    }
+}
+
+/// The ruling 8110750378 on #580, finding 1, point 3: the extractor refuses
+/// a text longer than the byte bound itself, before any lexer runs (the
+/// scan's included), whatever its caller checked. Refused in words that
+/// name the bound: one byte past it behind the reviewer's prefix, a text
+/// the scan would refuse for its nesting (the byte bound answers first),
+/// and the reviewer's two scripts that ended the process at `67cb64c9`, in
+/// a debug build (295,032 bytes) and in a release one (475,032 bytes).
+#[test]
+fn app_001_a_text_past_the_byte_bound_is_refused_before_any_lexer_runs() {
+    let cases = [
+        (
+            "one byte past, behind the prefix",
+            hidden_repro_of(BYTES + 1, 0),
+        ),
+        (
+            "one byte past, with yields",
+            hidden_repro_of(BYTES + 1, 5_000),
+        ),
+        ("brackets the scan refuses", "(".repeat(BYTES + 1)),
+        ("the debug build's repro", hidden_repro(250_000, 5_000)),
+        ("the release build's repro", hidden_repro(250_000, 25_000)),
+    ];
+    for (name, code) in cases {
+        assert!(code.len() > BYTES, "{name}");
+        let answer = extracted(code);
+        let refused = answer.expect_err(name);
+        assert!(
+            !matches!(refused, PlanError::Syntax { .. } | PlanError::TooDeep),
+            "{name}: parsed or scanned, not refused by its length: {refused:?}"
+        );
+        assert!(
+            refused.to_string().contains(&BYTES.to_string()),
+            "{name}: the refusal does not name the byte bound: {refused}"
+        );
+    }
+}
