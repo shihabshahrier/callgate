@@ -341,6 +341,32 @@ def test_ben_005_env_the_overlay_is_deleted_after_a_signal(tmp_path: Path) -> No
     assert not scratch_left(tmp_path), f"left behind: {scratch_left(tmp_path)}"
 
 
+# ---- the binaries (#236, item 4) ---------------------------------------------------------
+
+
+def test_ben_005_env_a_run_without_the_type_checker_is_refused(tmp_path: Path) -> None:
+    # The gate run at 7ffa13e6 ran every script unchecked: the VM had no
+    # `callgate-typecheck`. A run whose binaries lack it is refused before
+    # anything starts, and the refusal names it.
+    import argparse
+
+    binaries, results, image = inputs(tmp_path)
+    (binaries / "callgate-typecheck").unlink()
+    args = argparse.Namespace(binaries=str(binaries), results=str(results), image=str(image))
+    with pytest.raises(vm().Refused) as refused:
+        vm().run(args)
+    assert "callgate-typecheck" in str(refused.value), refused.value
+
+
+def test_ben_005_env_the_readme_builds_every_binary_a_run_takes() -> None:
+    # The README's build command is the one a person runs before a gate
+    # run: it builds exactly the binaries `run` takes, the type checker
+    # among them.
+    built = set(re.findall(r"--bin (\S+)", (ENV / "README.md").read_text()))
+    assert built == set(vm().BINARIES), built
+    assert "callgate-typecheck" in vm().BINARIES
+
+
 # ---- the disk rule -----------------------------------------------------------------------
 
 
