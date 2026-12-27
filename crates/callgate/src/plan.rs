@@ -98,10 +98,16 @@ pub(crate) async fn analyze(calls: &Calls, run_id: &str, code: &str) -> Result<D
     // its own with a large stack, inside `extract`.
     let plan: Plan = match tokio::task::spawn_blocking(move || extract(&source, &tools)).await {
         Ok(plan) => plan?,
-        Err(error) => {
+        Err(joined) => {
             // A panic in the extractor is a bug; the script does not run
             // without its plan.
-            tracing::error!(run_id, error = %error, "a script's plan could not be extracted");
+            // Only whether it panicked: a `JoinError`'s own text carries
+            // the panic's payload, which the hook never redacts (#43, #385).
+            tracing::error!(
+                run_id,
+                error = callgate_proto::text::join_error_text(joined.is_panic()),
+                "a script's plan could not be extracted"
+            );
             return Ok(Decided::Rejected(unextracted(run_id)));
         }
     };
