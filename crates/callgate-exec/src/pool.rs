@@ -2606,15 +2606,18 @@ mod tests {
             "{metrics:?}"
         );
 
-        let outcome = pool
-            .run_resumed_started_by(
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(120),
+            pool.run_resumed_started_by(
                 RunRequest::new("run-1", Language::Python, code).limits(own),
                 &host,
                 std::future::pending(),
-            )
-            .await
-            .expect("ran")
-            .expect("started");
+            ),
+        )
+        .await
+        .expect("within 120 s")
+        .expect("ran")
+        .expect("started");
         let RunOutcome::Done { output, .. } = &outcome else {
             panic!("{outcome:?}");
         };
@@ -2631,6 +2634,166 @@ mod tests {
             ),
             (1, 3, 2, 0),
             "{metrics:?}"
+        );
+    }
+    /// The `--memory-mb` of each live worker this test process started:
+    /// its children, by `/proc` (Linux, where a worker is started as
+    /// itself). A zombie is not live.
+    #[cfg(target_os = "linux")]
+    fn live_workers_memory_mb() -> Vec<u64> {
+        let me = std::process::id().to_string();
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let path = entry.path();
+            let Ok(stat) = std::fs::read_to_string(path.join("stat")) else {
+                continue;
+            };
+            // After the command's closing parenthesis: the state, then the
+            // parent.
+            let Some((_, rest)) = stat.rsplit_once(')') else {
+                continue;
+            };
+            let mut fields = rest.split_whitespace();
+            let (Some(state), Some(parent)) = (fields.next(), fields.next()) else {
+                continue;
+            };
+            if parent != me || state == "Z" {
+                continue;
+            }
+            let Ok(cmdline) = std::fs::read(path.join("cmdline")) else {
+                continue;
+            };
+            let args: Vec<&[u8]> = cmdline.split(|byte| *byte == 0).collect();
+            let memory_mb = args
+                .iter()
+                .position(|arg| *arg == b"--memory-mb")
+                .and_then(|at| args.get(at + 1))
+                .and_then(|value| std::str::from_utf8(value).ok())
+                .and_then(|value| value.parse().ok());
+            found.extend(memory_mb);
+        }
+        found.sort_unstable();
+        found
+    }
+
+    /// At each call, the `--memory-mb` of the live workers.
+    #[cfg(target_os = "linux")]
+    #[derive(Default)]
+    struct Looker {
+        seen: Mutex<Vec<Vec<u64>>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl ToolHost for Looker {
+        async fn call(
+            &self,
+            _seq: u64,
+            _tool: &str,
+            _arguments: Map<String, Value>,
+            _position: Position,
+        ) -> ToolOutcome {
+            self.seen
+                .lock()
+                .expect("seen")
+                .push(live_workers_memory_mb());
+            ToolOutcome::Result(json!({"issues": []}))
+        }
+
+        fn output(&self, _stream: Stream, _chunk: &str) {}
+    }
+
+    /// The tester's finding 1 on `30699974` (8131400996), condition 3 of
+    /// the ruling 8130567338 from above: a resumed run's worker has room
+    /// for the run's own limit and no more. A worker holds a script to the
+    /// limit its start names whatever room it has, so the room is read
+    /// from the process itself: while the run calls a tool, the one live
+    /// worker is `--memory-mb 97` for a stored limit of 96 MiB and one
+    /// byte. The place's ordinary worker (64) may not be gone yet; no other
+    /// number may be there.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exe_003_a_resumed_runs_worker_has_room_for_its_own_limit_and_no_more() {
+        const MIB: u64 = 1024 * 1024;
+        let root = tempfile::tempdir().expect("scratch root");
+        let sandbox = Sandbox::new(worker_path()).scratch_root(root.path());
+        let pool = WorkerPool::start_with(sandbox, PoolOptions::new(1).memory_mb(64))
+            .await
+            .expect("the pool");
+        let own = Limits {
+            memory_bytes: 96 * MIB + 1,
+            ..DEFAULT_LIMITS
+        };
+        let host = Looker::default();
+        let outcome = pool
+            .run_resumed_started_by(
+                RunRequest::new(
+                    "run-1",
+                    Language::Python,
+                    "repo.list_issues(owner='o')\nprint('ok')\n",
+                )
+                .tools(STUBS, names())
+                .limits(own),
+                &host,
+                std::future::pending(),
+            )
+            .await
+            .expect("ran")
+            .expect("started");
+        assert!(
+            matches!(&outcome, RunOutcome::Done { output, .. } if output == "ok\n"),
+            "{outcome:?}"
+        );
+        let seen = host.seen.lock().expect("seen").clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(
+            seen[0].contains(&97) && seen[0].iter().all(|mb| *mb == 97 || *mb == 64),
+            "{seen:?}"
+        );
+    }
+
+    /// The tester's finding 1 on `30699974` (8131400996), as asked: a
+    /// resumed run is held to its own limit. Its script holds 120 MiB under
+    /// a stored limit of 96, above the pool's 64, and ends as the memory
+    /// limit, not `Done`.
+    #[tokio::test]
+    async fn exe_003_a_resumed_run_is_held_to_its_own_memory_limit() {
+        const MIB: u64 = 1024 * 1024;
+        let root = tempfile::tempdir().expect("scratch root");
+        let sandbox = Sandbox::new(worker_path()).scratch_root(root.path());
+        let pool = WorkerPool::start_with(sandbox, PoolOptions::new(1).memory_mb(64))
+            .await
+            .expect("the pool");
+        let own = Limits {
+            memory_bytes: 96 * MIB,
+            ..DEFAULT_LIMITS
+        };
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(120),
+            pool.run_resumed_started_by(
+                RunRequest::new(
+                    "run-1",
+                    Language::Python,
+                    "x = 'a' * (120 * 1024 * 1024)\nprint(len(x))\n",
+                )
+                .limits(own),
+                &Host::default(),
+                std::future::pending(),
+            ),
+        )
+        .await
+        .expect("within 120 s")
+        .expect("ran")
+        .expect("started");
+        assert!(
+            matches!(
+                &outcome,
+                RunOutcome::Failed {
+                    kind: FailureKind::Limit,
+                    limit: Some(LimitKind::Memory),
+                    ..
+                }
+            ),
+            "{outcome:?}"
         );
     }
 }
