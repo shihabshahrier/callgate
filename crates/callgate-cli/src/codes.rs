@@ -181,13 +181,18 @@ mod tests {
     use super::*;
 
     /// Decision on #108: a CLI code never collides with a model-facing one,
-    /// but for the three approval answer codes (APP-005, the architect's
-    /// ruling of 2026-11-11 on #217): what happened to an answer has one
+    /// but for the four approval answer codes (APP-005, the architect's
+    /// ruling of 2026-11-11 on #217, and `approval_unreadable` of #588): what happened to an answer has one
     /// name in every channel, the CLI's and the MCP channel's tool results
     /// alike.
     #[test]
     fn dx_001_cli_codes_are_apart_from_the_model_catalog() {
-        const ANSWER_CODES: [&str; 3] = ["invalid_answer", "approval_decided", "unknown_approval"];
+        const ANSWER_CODES: [&str; 4] = [
+            "invalid_answer",
+            "approval_decided",
+            "unknown_approval",
+            "approval_unreadable",
+        ];
         let model: BTreeSet<&str> = ErrorCode::ALL.iter().map(|code| code.as_str()).collect();
         let shared: Vec<&&str> = ALL
             .iter()
