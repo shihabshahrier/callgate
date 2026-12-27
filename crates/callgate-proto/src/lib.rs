@@ -395,8 +395,8 @@ pub enum FailureKind {
     TooDeep,
     /// The script is past one of the pre-scan's bounds, the plan's
     /// ([`prescan::Bounds::PLAN`]), so it was neither parsed nor run (#518):
-    /// `message` is the bound's name and the count it reached,
-    /// `<bound> <count>` ([`prescan::refusal_text`]).
+    /// `message` is the bound's name and one more than the bound it
+    /// passed, `<bound> <count>` ([`prescan::refusal_text`]).
     PastBound,
 }
 

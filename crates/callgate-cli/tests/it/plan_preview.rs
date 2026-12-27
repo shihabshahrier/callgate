@@ -2521,8 +2521,11 @@ async fn app_001_a_plan_whose_first_site_has_no_room_is_refused_before_a_worker_
 /// reads it, and the worker refuses it before it parses it. Both answers
 /// are the plan's own: `script_error`, one text block in the same words,
 /// with only `run_id` in `details`. Both runs end in the journal the same
-/// way, so `runs show` reads them alike. For nesting and for a chain of
-/// operators; a script after each runs.
+/// way, so `runs show` reads them alike. For nesting, a chain of
+/// operators, a postfix chain and the depth estimate (item 2 of the
+/// architect's read of #517, 8099517525: each bound's own words, so a
+/// postfix chain or a deep estimate answered as the other bound's refusal
+/// fails); a script after each runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exe_003_a_script_past_a_pre_scan_bound_ends_alike_with_or_without_a_plan() {
     let shapes = [
@@ -2535,6 +2538,27 @@ async fn exe_003_a_script_past_a_pre_scan_bound_ends_alike_with_or_without_a_pla
             "a chain",
             format!("x = {}1\n", "1+".repeat(10_001)),
             "chains more than 10000 operators",
+        ),
+        // 10,001 attributes on one name: past the postfix bound only. The
+        // plan answers it as a chain.
+        (
+            "a postfix chain",
+            format!("x = a{}\n", ".b".repeat(10_001)),
+            "chains more than 10000 operators",
+        ),
+        // Four groups of 7,000 additions, each closed under the next: no
+        // level holds more than 7,000 operators at once and the nesting is
+        // 4, but each closed group lies under what follows it, so the
+        // scan's estimate passes 22,000 (prescan.rs, "Depth"). The plan
+        // answers it as nesting too deep.
+        (
+            "the depth estimate",
+            format!(
+                "x = ((((1{}\n",
+                format!("{})", " + 1".repeat(7_000)).repeat(4)
+            ),
+            "more than 200 levels of brackets and blocks, or a syntax tree more than 22000 \
+             levels deep",
         ),
     ];
     for (shape, code, words) in &shapes {

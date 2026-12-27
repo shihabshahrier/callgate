@@ -8217,6 +8217,117 @@ async fn app_006_a_claimer_that_lost_its_claim_cannot_end_the_run(#[case] kind: 
     assert_eq!(setup.called("refund"), 1, "{kind:?}: the refund");
 }
 
+/// The architect's ask on the merge `11bac11f` (8110415733 on #517): the
+/// end of a script its worker refused before running it (too deep, #495;
+/// past a pre-scan bound, #518) gives the run back to `lost_claim` when
+/// its end was not stored under its claim, by #519's rule. The site is new
+/// with #517, so #519's tests do not reach it.
+///
+/// A run stored at its plan, approved. Claimer A (a second `serve`)
+/// resumes it with a worker that refuses the script at once (too deep, or
+/// past a pre-scan bound), reaches the refusal's end and holds at
+/// `claim_held`: its check that the claim still holds said yes, and its
+/// end is not yet written. The test clock passes A's whole lease and
+/// grace. Claimer B (a third `serve`, the real worker) claims the run and
+/// runs its script; at that clock the plan's binding of the refund has
+/// expired, so the refund asks again and B stores the run, waiting. A
+/// goes on.
+///
+/// Required: A answers as for a run another process holds
+/// (`run_resuming`), never its refusal ("was not run"); no `run_finished`,
+/// A's or anyone's; the row is B's, waiting, with no answer kept; the chain
+/// verifies; nothing refunded.
+///
+/// Only a run stored at its plan reaches this end on a resume. A run
+/// stored at a call's ask runs its script again from the start, so a
+/// refusal ends it before the call that asked: that is the early end's
+/// answer (`replay_diverged`), which has its own `lost_claim` return.
+#[rstest::rstest]
+#[case::too_deep(
+    Stored::Plan,
+    json!({"type": "failed", "kind": "too_deep", "message": "22001", "line": null,
+           "partial_output": "", "limit": null})
+)]
+#[case::past_bound(
+    Stored::Plan,
+    json!({"type": "failed", "kind": "past_bound", "message": "nesting 201", "line": null,
+           "partial_output": "", "limit": null})
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_lost_claimer_whose_worker_refused_the_script_ends_nothing(
+    #[case] kind: Stored,
+    #[case] refusal: Value,
+) {
+    let setup = Setup::new("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    setup.approve(&id).await;
+    // The worker's run ends with its refusal: nothing after it, so the
+    // run's chain holds no message after its end for B's replay to meet.
+    let refusing = callgate_testkit::fake_worker::install_scripted(
+        setup.path(),
+        &[refusal, json!({"end": true})],
+    );
+    let refusing = refusing.to_str().expect("a UTF-8 path").to_owned();
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:claim_held:{}", holds.display());
+    let (a_child, a_client) = setup
+        .serve_with(&[
+            clock_env,
+            ("CALLGATE_TEST_STORE", &hook),
+            ("CALLGATE_WORKER", &refusing),
+        ])
+        .await;
+    let (a_answer, b_answer) = {
+        let a = resume_run(&a_client, Some("c1"), &run);
+        tokio::pin!(a);
+        until_held(&mut a, &holds, "claim_held").await;
+        // Past A's whole lease and grace, as in the test above.
+        set_clock(&clock, 600);
+        let (b_child, b_client) = setup.serve_with(&[clock_env]).await;
+        let b = resume_run(&b_client, Some("c1"), &run).await;
+        stop(b_child, b_client).await;
+        std::fs::write(holds.join("claim_held-release"), b"").expect("release");
+        (a.await, b)
+    };
+    stop(a_child, a_client).await;
+    let ends = ends(setup.path(), &run).await;
+    let row = row_kept_taken_claimer(setup.path(), &run).await;
+    assert_eq!(
+        code_of(&b_answer),
+        "approval_pending",
+        "{kind:?}: B: {b_answer}"
+    );
+    assert!(
+        !a_answer.to_string().contains("was not run"),
+        "{kind:?}: A answered its refusal, though its claim was lost: {a_answer}\nB: {b_answer}"
+    );
+    assert_eq!(
+        code_of(&a_answer),
+        "run_resuming",
+        "{kind:?}: A does not answer as for a run another process holds\nA: {a_answer}\nB: \
+         {b_answer}"
+    );
+    assert_eq!(
+        ends.len(),
+        0,
+        "{kind:?}: a claimer that lost its claim ended the run: {ends:?}\nA: {a_answer}\nB: {b_answer}"
+    );
+    let (kept, taken, claimer) = row.unwrap_or_else(|| panic!("{kind:?}: the row is gone"));
+    assert!(!kept, "{kind:?}: an answer is kept on the row B stored");
+    // B stored the run and let it go: a claimer that lost its claim marks
+    // nothing on a row it no longer holds.
+    assert!(!taken, "{kind:?}: the row B stored is taken");
+    assert_eq!(claimer, None, "{kind:?}: the row B stored has a claimer");
+    verified_chain(setup.path(), &run).await;
+    assert_eq!(setup.called("refund"), 0, "{kind:?}: the refund");
+}
+
 /// Request `approval_id`'s stored data, after its row is made unreadable
 /// in the store at `dir`: a wait that reads it then ends `Unavailable`.
 async fn make_unreadable(dir: &Path, approval_id: &str) -> String {

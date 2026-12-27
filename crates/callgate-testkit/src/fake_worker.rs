@@ -69,7 +69,10 @@ pub fn install_scripted(dir: &Path, messages: &[serde_json::Value]) -> PathBuf {
 /// protocol message (it has a `type`), `{"stderr": "<line>"}`, which writes
 /// the line and a `\n` to the worker's stderr, or `{"exit": <code>}`, which
 /// ends the worker with that exit code (#201: a compiled worker that writes
-/// on stderr, since the macOS sandbox runs no shell script as a worker).
+/// on stderr, since the macOS sandbox runs no shell script as a worker). In
+/// `messages`, `{"end": true}` ends the script with no `done` after it, for
+/// a run the worker ended with a `failed`; the worker then waits for its
+/// next `start`.
 pub fn install_scripted_start(
     dir: &Path,
     startup: &[serde_json::Value],
