@@ -159,7 +159,10 @@ struct Exporter {
     warn: Box<dyn Fn(&str) + Send + Sync>,
     wake: tokio::sync::Notify,
     stopping: AtomicBool,
-    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// The export loop, stopped at the end of `stop`'s flush.
+    abort: Mutex<Option<tokio::task::AbortHandle>>,
+    /// The export loop's end (#385, row 8): a member of `serve`'s set.
+    ended: Mutex<Option<crate::lifetime::Ended>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -293,10 +296,13 @@ impl Telemetry {
             warn,
             wake: tokio::sync::Notify::new(),
             stopping: AtomicBool::new(false),
-            task: Mutex::new(None),
+            abort: Mutex::new(None),
+            ended: Mutex::new(None),
         });
-        let task = tokio::spawn(export_loop(exporter.clone()));
-        *lock(&exporter.task) = Some(task);
+        let (abort, ended) =
+            crate::lifetime::Ended::watch(tokio::spawn(export_loop(exporter.clone())));
+        *lock(&exporter.abort) = Some(abort);
+        *lock(&exporter.ended) = Some(ended);
         Ok(Self {
             exporter: Some(exporter),
         })
@@ -410,12 +416,24 @@ impl Telemetry {
         };
         exporter.stopping.store(true, Ordering::SeqCst);
         exporter.wake.notify_one();
-        let task = lock(&exporter.task).take();
-        if let Some(mut task) = task
-            && tokio::time::timeout(STOP_FLUSH, &mut task).await.is_err()
+        let ended = lock(&exporter.ended).take();
+        let abort = lock(&exporter.abort).take();
+        if let Some(ended) = ended
+            && tokio::time::timeout(STOP_FLUSH, ended.wait())
+                .await
+                .is_err()
+            && let Some(abort) = abort
         {
-            task.abort();
+            abort.abort();
         }
+    }
+
+    /// The export loop's end, when there is an exporter: a member of
+    /// `serve`'s set (#385, row 8).
+    pub(crate) fn ended(&self) -> Option<crate::lifetime::Ended> {
+        self.exporter
+            .as_ref()
+            .and_then(|exporter| lock(&exporter.ended).clone())
     }
 }
 
@@ -605,6 +623,7 @@ impl Exporter {
 /// does (finding 2 of the review of #252). Ends after a last flush once
 /// stopping.
 async fn export_loop(exporter: Arc<Exporter>) {
+    callgate_mcp::test_hooks::panic_member_if_asked("telemetry-exporter");
     let mut warned: Option<SystemTime> = None;
     loop {
         tokio::select! {
