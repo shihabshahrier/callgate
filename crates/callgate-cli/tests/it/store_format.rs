@@ -45,6 +45,10 @@ const COMMANDS: &[&[&str]] = &[
     &["grants", "list"],
 ];
 
+/// The store's path in a [`Run`], which shows the test's directory as
+/// `[DIR]`.
+const SHOWN: &str = "[DIR]/journal.db";
+
 struct Setup {
     dir: tempfile::TempDir,
     _svc: StdioMock,
@@ -170,7 +174,7 @@ async fn jrn_001_every_command_that_opens_the_store_refuses_a_newer_one_and_writ
         let human = setup.callgate(command);
         if human.code != Some(1) {
             wrong.push(format!("{name}: exit {:?}: {}", human.code, human.stderr));
-        } else if let Err(why) = names_both_formats(&human.stderr, &setup.store()) {
+        } else if let Err(why) = names_both_formats(&human.stderr, Path::new(SHOWN)) {
             wrong.push(format!("{name}: {why}"));
         }
         let mut with_json = command.to_vec();
@@ -281,7 +285,7 @@ async fn jrn_001_doctor_fails_its_config_check_on_a_newer_store_and_writes_nothi
         .unwrap_or_else(|| panic!("no config check: {document}"));
     assert_eq!(config["status"], "fail", "{config}");
     let message = config["message"].as_str().unwrap_or_default();
-    names_both_formats(message, &setup.store()).unwrap_or_else(|why| panic!("{why}"));
+    names_both_formats(message, Path::new(SHOWN)).unwrap_or_else(|why| panic!("{why}"));
     let fix = config["fix"].as_str().unwrap_or_default();
     assert!(
         fix.contains("newer"),
