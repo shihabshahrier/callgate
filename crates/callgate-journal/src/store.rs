@@ -14,7 +14,7 @@ use sqlx::sqlite::{
 };
 
 use crate::approvals::MemoryApprovals;
-use crate::chain::{is_grant_id, misplaced};
+use crate::chain::{is_grant_id, misplaced, stands_for_a_start};
 use crate::checkpoint::{Checkpointer, Shared, WalCounts};
 use crate::results::SealedResult;
 use crate::{ChainError, ChainFault, Entry, EntryKind, verify_chain};
@@ -1060,37 +1060,46 @@ fn entry_of(row: &sqlx::sqlite::SqliteRow, kind: EntryKind) -> Result<Entry, Sto
 /// entry left out (#425). An error is a store that cannot be read.
 fn checked(id: &str, rows: &[sqlx::sqlite::SqliteRow]) -> Result<CheckedEntries, StoreError> {
     let mut found = CheckedEntries::default();
-    // The entries before the first that is left out: what is wrong past it
-    // is not the first thing wrong.
-    let mut before = 0;
+    // The first entry with a fault of its own, and the entries before it:
+    // what is wrong past it is not the first thing wrong.
+    let mut first: Option<(usize, ChainError)> = None;
     for (position, row) in rows.iter().enumerate() {
-        let placed = entry(row).and_then(|entry| match misplaced(id, entry.index, entry.kind) {
-            None => Ok(entry),
-            Some(why) => Err(StoreError::undecodable_as(ChainFault::WrongKind, why)),
-        });
-        match placed {
-            Ok(entry) => found.entries.push(entry),
+        let before = found.entries.len();
+        let wrong = match entry(row) {
+            Ok(entry) => {
+                let why = misplaced(id, entry.index, entry.kind);
+                // The chain links and hashes as it should, so only this
+                // says that the run's start is missing.
+                if why.is_none() || stands_for_a_start(id, &entry) {
+                    found.entries.push(entry);
+                }
+                why.map(|why| (ChainFault::WrongKind, why.to_owned()))
+            }
             Err(error) => {
                 let Some(fault) = error.undecodable else {
                     return Err(error);
                 };
-                if found.left_out.is_empty() {
-                    before = found.entries.len();
-                }
-                found.unknown += usize::from(fault == ChainFault::UnknownKind);
-                found.left_out.push(ChainError {
-                    position,
-                    fault,
-                    reason: error.message,
-                });
+                Some((fault, error.message))
             }
+        };
+        let Some((fault, reason)) = wrong else {
+            continue;
+        };
+        let wrong = ChainError {
+            position,
+            fault,
+            reason,
+        };
+        if found.entries.len() == before {
+            found.unknown += usize::from(fault == ChainFault::UnknownKind);
+            found.left_out.push(wrong.clone());
         }
+        first.get_or_insert((before, wrong));
     }
-    let first = found.left_out.first().cloned();
-    if first.is_none() {
-        before = found.entries.len();
-    }
-    found.broken = verify_chain(&found.entries[..before]).err().or(first);
+    let before = first.as_ref().map_or(found.entries.len(), |(at, _)| *at);
+    found.broken = verify_chain(&found.entries[..before])
+        .err()
+        .or(first.map(|(_, wrong)| wrong));
     Ok(found)
 }
 
@@ -1280,7 +1289,9 @@ pub struct CheckedEntries {
     pub broken: Option<ChainError>,
     /// The entries left out, by their place, each with why: one that does
     /// not decode, or whose text is not callgate's, has no one reading, and
-    /// one whose kind has no place where it is says nothing there.
+    /// one whose kind has no place where it is says nothing there. An entry
+    /// callgate wrote where its run's start should be, since the store
+    /// refused the start, is shown, and is where the chain is `broken`.
     pub left_out: Vec<ChainError>,
 }
 

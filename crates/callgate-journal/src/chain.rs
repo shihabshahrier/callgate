@@ -104,6 +104,25 @@ pub(crate) fn misplaced(id: &str, index: u64, kind: EntryKind) -> Option<&'stati
         .then_some("a run's first entry, and no other, is its start")
 }
 
+/// Whether `entry`, which [`misplaced`] finds out of its place, is one
+/// callgate writes there: the first entry stored of a run whose start the
+/// store refused, such as its end. It holds only while the entry's own hash
+/// does, which covers its kind: a start changed to another kind is none. A
+/// revocation is none either, whatever its hash.
+pub(crate) fn stands_for_a_start(id: &str, entry: &Entry) -> bool {
+    !is_grant_id(id)
+        && entry.index == 0
+        && entry.kind != EntryKind::GrantRevoked
+        && entry.hash
+            == entry_hash(
+                &entry.run_id,
+                entry.index,
+                entry.kind,
+                &entry.data,
+                entry.prev_hash.as_deref(),
+            )
+}
+
 /// A run's entries do not form an intact chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChainError {

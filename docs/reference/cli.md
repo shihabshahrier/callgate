@@ -234,11 +234,11 @@ Without `--json`: the run, its script (redacted), each call in order with its ar
   | `wrong_link` | Does not link to the entry before it |
   | `wrong_hash` | Was changed: its hash is not its content's |
   | `unknown_kind` | Has a kind this build does not know, so the chain cannot be checked |
-  | `wrong_kind` | Has a kind with no place where it is: a run's first entry, and no other, is its start, and only a grant's chain holds revocations |
+  | `wrong_kind` | Has a kind with no place where it is: a run's first entry, and no other, is its start, and only a grant's chain holds revocations. It is also the reason when the store refused a run's start and took what came after |
   | `undecodable` | Is damaged: its data is not JSON, or a column has the wrong type |
   | `wrong_text` | Has a text that is not the one callgate writes for what it reads as, such as a repeated key or an added space |
 
-  An entry of the last four reasons has no one reading, or none where it is, so it is left out of everything `runs show` prints, the run's own fields included, and `chain.left_out` names each: `[{"entry", "reason"}]`. The text view lists them as `not shown: entry <n>: <reason>`. Nothing says what a changed entry holds, only its place and the reason. A run whose start is left out or gone is still shown as a run, with the fields a start gives `null` (`-` in the text view). The chain shows a change, an insertion or a removal before its last entry, not entries removed from its end: a run cut short there still verifies.
+  An entry of the last four reasons has no one reading, or none where it is, so it is left out of everything `runs show` prints, the run's own fields included, and `chain.left_out` names each: `[{"entry", "reason"}]`. The text view lists them as `not shown: entry <n>: <reason>`. One entry of kind `wrong_kind` is shown, and not in `left_out`: the first entry of a run whose start the store refused, such as the end that says why the run failed. callgate wrote it there, and its hash holds; the chain is still marked at entry 0, since the start is missing. Nothing says what a changed entry holds, only its place and the reason. A run whose start is left out or gone is still shown as a run, with the fields a start gives `null` (`-` in the text view). The chain shows a change, an insertion or a removal before its last entry, not entries removed from its end: a run cut short there still verifies.
 - `skipped_entries` appears when the run has entries of kinds this build does not know (a later phase's): it counts them, and the rest of the run is shown. The text view says so too.
 
 **Phase 2 adds** these fields, named as data.md's "Phase 2 records" names them (the provisional ones may still change there):
