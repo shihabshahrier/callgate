@@ -3432,7 +3432,9 @@ else:
     /// Whether `line` installs the PyPI project `callgate` with pip, pipx,
     /// `uv pip` or `uv tool install`, or runs it with `uvx`, `uv tool run`
     /// or `pipx run` without `--from` or `--spec`. PyPI names compare
-    /// without case.
+    /// without case. A word's quotes and commas, and a full stop at its end,
+    /// are not part of it (the reviewer's finding on #604: the npm
+    /// launcher's help ends `uvx callgate.`).
     fn installs_the_old_name(line: &str) -> bool {
         let project = |word: &str| {
             word.split(['=', '<', '>', '[', '~', '!', '@'])
@@ -3444,7 +3446,10 @@ else:
         line.split([';', '|', '&', '`', '(', ')']).any(|command| {
             let words: Vec<&str> = command
                 .split_whitespace()
-                .map(|word| word.trim_matches(|c| matches!(c, '"' | '\'' | ',')))
+                .map(|word| {
+                    word.trim_matches(|c| matches!(c, '"' | '\'' | ','))
+                        .trim_end_matches('.')
+                })
                 .filter(|word| !word.is_empty())
                 .collect();
             words.iter().enumerate().any(|(at, word)| {
