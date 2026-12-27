@@ -110,5 +110,6 @@ mod tools;
 mod typecheck;
 mod typecheck_confined;
 mod typecheck_valid;
+mod unreadable_requests;
 mod version;
 mod worker_paths;
