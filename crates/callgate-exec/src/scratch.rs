@@ -14,7 +14,10 @@
 //!   them, and made again with the next worker.
 //! - **A backstop** ([`release_scratch`]), which `callgate`'s `main` calls
 //!   when it returns, removes the process's homes when something still
-//!   holds a worker's directory then.
+//!   holds a worker's directory then. It closes the registry too: a start
+//!   that comes later (a type checker still being started, the pool
+//!   replacing a killed worker) gets no directory, and so makes no home
+//!   that nothing would remove (#633).
 //! - **A sweep** of the root runs once per process, before it first makes a
 //!   home there: a home whose lock no process holds (its process died) is
 //!   removed, with the empty workers' directories in it. It holds no lock of
@@ -70,6 +73,8 @@ struct Homes {
     /// By canonical scratch root.
     homes: HashMap<PathBuf, Home>,
     swept: HashSet<PathBuf>,
+    /// Set by [`release_scratch`]: no worker's directory is made after it.
+    closed: bool,
 }
 
 fn homes() -> MutexGuard<'static, Homes> {
@@ -113,54 +118,99 @@ impl Drop for WorkerDir {
     }
 }
 
+/// Why no worker's directory was made.
+#[derive(Debug)]
+pub(crate) enum NoDir {
+    /// After [`release_scratch`]: the process is ending (#633). A start
+    /// that meets it is not a failure of what it started.
+    Released,
+    /// The file system refused.
+    Io(io::Error),
+}
+
+impl From<io::Error> for NoDir {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
 /// A fresh working directory for a worker, owner-only, in this process's
 /// home under `root` (a canonical path), made first when there is none,
-/// after a sweep of `root` the first time.
+/// after a sweep of `root` the first time. After [`release_scratch`] it is
+/// [`NoDir::Released`], and nothing is made, not even the sweep (#633).
 ///
 /// The sweep runs with no lock held, so another pool's first worker, or a
 /// worker's directory being dropped, does not wait for it. A home this
 /// process makes or holds meanwhile is safe from it as from another
 /// process's sweep: `flock` locks belong to the open file, so the sweep's
 /// own `try_lock` fails on a home whose lock this process holds.
-pub(crate) fn worker_dir(root: &Path) -> io::Result<WorkerDir> {
-    if homes().swept.insert(root.to_path_buf()) {
+///
+/// The worker's directory is made under the registry's lock, as its home
+/// is, and [`release_scratch`] takes the homes and closes the registry in
+/// one hold of that lock. So every start is whole before the release takes
+/// its home, with its directory there to be listed and removed, or it
+/// meets the closed registry and makes nothing (#633).
+pub(crate) fn worker_dir(root: &Path) -> Result<WorkerDir, NoDir> {
+    let first = {
+        let mut homes = homes();
+        if homes.closed {
+            return Err(NoDir::Released);
+        }
+        homes.swept.insert(root.to_path_buf())
+    };
+    if first {
         sweep(root, euid());
     }
-    let home = {
-        let mut homes = homes();
-        let Homes { homes, .. } = &mut *homes;
-        if !homes.contains_key(root) {
-            homes.insert(root.to_path_buf(), make_home(root)?);
-        }
-        let home = homes
-            .get_mut(root)
-            .ok_or_else(|| io::Error::other("no home"))?;
-        home.workers += 1;
-        home.dir.clone()
-    };
+    let mut homes = homes();
+    if homes.closed {
+        return Err(NoDir::Released);
+    }
+    let Homes { homes, .. } = &mut *homes;
+    if !homes.contains_key(root) {
+        homes.insert(root.to_path_buf(), make_home(root)?);
+    }
+    let home = homes
+        .get_mut(root)
+        .ok_or_else(|| io::Error::other("no home"))?;
     #[cfg(test)]
     tests::at(tests::Place::Counted);
-    // Counted first: when the directory cannot be made, the drop uncounts it.
-    let mut made = WorkerDir {
-        dir: None,
-        root: root.to_path_buf(),
-        home,
-    };
-    made.dir = Some(
-        tempfile::Builder::new()
-            .prefix(WORKER_PREFIX)
-            .permissions(owner_only())
-            .tempdir_in(&made.home)?,
-    );
-    Ok(made)
+    let made = tempfile::Builder::new()
+        .prefix(WORKER_PREFIX)
+        .permissions(owner_only())
+        .tempdir_in(&home.dir);
+    match made {
+        Ok(dir) => {
+            home.workers += 1;
+            Ok(WorkerDir {
+                dir: Some(dir),
+                root: root.to_path_buf(),
+                home: home.dir.clone(),
+            })
+        }
+        // A home made for this directory alone goes with it.
+        Err(err) => {
+            if home.workers == 0
+                && let Some(home) = homes.remove(root)
+            {
+                remove_own_home(&home.dir, euid());
+            }
+            Err(err.into())
+        }
+    }
 }
 
 /// Removes this process's homes, and the workers' directories left in
 /// them: what a stop in order calls once its workers are stopped. A worker
 /// still running keeps running; its directory, which it never uses, is
-/// removed when empty.
+/// removed when empty. From then on no worker's directory is made in this
+/// process: a start that asks for one gets [`NoDir::Released`] (#633).
 pub fn release_scratch() {
-    let released = std::mem::take(&mut homes().homes);
+    // The take and the close are one hold of the registry's lock (#633).
+    let released = {
+        let mut homes = homes();
+        homes.closed = true;
+        std::mem::take(&mut homes.homes)
+    };
     let euid = euid();
     for home in released.into_values() {
         remove_own_home(&home.dir, euid);
@@ -276,7 +326,11 @@ fn remove_own_home(dir: &Path, euid: u32) {
 /// Removes, from the home's descriptor `home`, its empty workers'
 /// directories that `euid` owns; then, when nothing but its lock is left,
 /// the lock, and the home by its `name` in `root`, which removes it only
-/// when it is empty. Anything else stays.
+/// when it is empty. Anything else stays. A worker's directory listed and
+/// then gone ("no such file" from the look or from the removal) counts as
+/// removed: a `WorkerDir` dropped on another thread meanwhile removes its
+/// own directory, and then finds the home already taken from the registry
+/// (#633). Any other error keeps the home and its lock.
 fn remove_home(root: BorrowedFd<'_>, name: &OsStr, home: BorrowedFd<'_>, euid: u32) {
     let Ok(entries) = Dir::read_from(home) else {
         return;
@@ -299,14 +353,18 @@ fn remove_home(root: BorrowedFd<'_>, name: &OsStr, home: BorrowedFd<'_>, euid: u
         // `AT_REMOVEDIR` removes only an empty directory, and a link is not
         // a directory to `statat` with `AT_SYMLINK_NOFOLLOW`.
         let removed = entry.as_bytes().starts_with(WORKER_PREFIX.as_bytes())
-            && rustix::fs::statat(home, entry, AtFlags::SYMLINK_NOFOLLOW)
-                .is_ok_and(|stat| is_owned(&stat, FileType::Directory, euid))
-            && {
-                #[cfg(test)]
-                tests::at(tests::Place::Looked);
-                true
-            }
-            && rustix::fs::unlinkat(home, entry, AtFlags::REMOVEDIR).is_ok();
+            && match rustix::fs::statat(home, entry, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => {
+                    #[cfg(test)]
+                    tests::at(tests::Place::Looked);
+                    is_owned(&stat, FileType::Directory, euid)
+                        && matches!(
+                            rustix::fs::unlinkat(home, entry, AtFlags::REMOVEDIR),
+                            Ok(()) | Err(rustix::io::Errno::NOENT)
+                        )
+                }
+                Err(errno) => errno == rustix::io::Errno::NOENT,
+            };
         if !removed {
             others = true;
         }

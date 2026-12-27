@@ -21,7 +21,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::task::JoinHandle;
 
-use crate::scratch::WorkerDir;
+use crate::scratch::{NoDir, WorkerDir};
 use crate::{ExecError, WorkerChannel};
 
 /// How long a worker may take to confine itself and say `ready`.
@@ -251,11 +251,13 @@ impl Sandbox {
     /// under `/var`, a link to `/private/var`.
     fn scratch(&self) -> Result<WorkerDir, ExecError> {
         let root = canonical(&self.scratch_root, "the scratch directory's root")?;
-        crate::scratch::worker_dir(&root).map_err(|e| {
-            start_error(&format!(
+        crate::scratch::worker_dir(&root).map_err(|e| match e {
+            // `serve` is ending (#633): told apart by its kind.
+            NoDir::Released => ExecError::Stopping,
+            NoDir::Io(e) => start_error(&format!(
                 "no scratch directory under {}: {e}",
                 self.scratch_root.display()
-            ))
+            )),
         })
     }
 

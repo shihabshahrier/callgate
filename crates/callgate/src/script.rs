@@ -418,6 +418,10 @@ impl Scripts {
             }
             Err(error) => {
                 match retry {
+                    // `serve` is ending (#633): no failure of the sandbox.
+                    _ if error.is_stopping() => {
+                        tracing::debug!(error = %error, "the script sandbox did not start");
+                    }
                     // Said once; a later failure is the same news.
                     None => tracing::warn!(error = %error, "the script sandbox could not start"),
                     Some(_) => {
@@ -1154,7 +1158,9 @@ impl Scripts {
     /// Type-checks run `run_id`'s script with `request` (EXE-005), before
     /// any worker runs it. `Err` with the `type_error` that refuses it. A
     /// script the checker could not check runs (fail open, the rulings on
-    /// #228), and its run's journal says why.
+    /// #228), and its run's journal says why; but not when no checker could
+    /// start because `serve` is ending: `Err` with `executor_unavailable`
+    /// then, and no worker is taken (#633).
     async fn type_check(
         &self,
         calls: &Calls,
@@ -1188,6 +1194,16 @@ impl Scripts {
                 calls.type_check_paused(run_id, pause).await;
                 checks.note_unchecked(&Scope::of(from), Cause::Unavailable);
                 Ok(())
+            }
+            // `serve` is ending (#633): no checker started, and that is no
+            // failure of one, so the script does not run unchecked: it
+            // ends before any worker is taken, as a run that could not get
+            // a worker ends (`executor_unavailable`; the architect's
+            // condition 8133929228). No record says a checker crashed, and
+            // the session's count of unchecked scripts does not count it.
+            Checked::Stopping => {
+                tracing::debug!(run_id, "the script is not checked: callgate is stopping");
+                Err(stopping(Stopped::Script))
             }
         }
     }
@@ -2826,7 +2842,13 @@ impl Scripts {
                 )
             }
             Err(error) => {
-                tracing::warn!(error = %error, run_id = %run_id, "the script could not run");
+                // `serve` is ending (#633): no worker starts, and that is no
+                // failure of the run's to log at `warn`.
+                if error.is_stopping() {
+                    tracing::debug!(error = %error, run_id = %run_id, "the script did not run");
+                } else {
+                    tracing::warn!(error = %error, run_id = %run_id, "the script could not run");
+                }
                 (
                     internal(&run_id, &summary, false),
                     RunEnd::Failed,

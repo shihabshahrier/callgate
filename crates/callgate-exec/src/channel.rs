@@ -34,6 +34,10 @@ pub enum ExecError {
     ProbeOutput(String),
     /// The pool was asked for no workers.
     EmptyPool,
+    /// No worker starts: the process is ending, and its workers' scratch
+    /// homes are already removed (`release_scratch`, #633). A start that
+    /// meets this is not a failure of the worker or of what it runs.
+    Stopping,
 }
 
 impl fmt::Display for ExecError {
@@ -49,7 +53,20 @@ impl fmt::Display for ExecError {
             Self::WorkerStart(reason) => write!(f, "the worker did not start: {reason}"),
             Self::ProbeOutput(reason) => write!(f, "sandbox probe {reason}"),
             Self::EmptyPool => f.write_str("a worker pool needs at least one worker"),
+            Self::Stopping => f.write_str(
+                "callgate is stopping, and its workers' scratch homes are already removed",
+            ),
         }
+    }
+}
+
+impl ExecError {
+    /// Whether this is [`ExecError::Stopping`]: no worker starts because
+    /// the process is ending (#633). Every site that tells this refusal
+    /// apart asks here, never the error's text.
+    #[must_use]
+    pub fn is_stopping(&self) -> bool {
+        matches!(self, Self::Stopping)
     }
 }
 
@@ -62,7 +79,8 @@ impl std::error::Error for ExecError {
             | Self::Truncated { .. }
             | Self::WorkerStart(_)
             | Self::ProbeOutput(_)
-            | Self::EmptyPool => None,
+            | Self::EmptyPool
+            | Self::Stopping => None,
         }
     }
 }
