@@ -1,0 +1,22 @@
+### Security
+
+- A script could hold memory outside its `memory_mb` by handing text to Python's parser while
+  it ran (`eval`, `exec`, an annotation written as text): the parser's stack segments are not
+  counted by the interpreter's allocator, and a worker's only other bound was a flat 4 GiB of
+  address space (#584). Now a script's worker is started with the `memory_mb` of its runs and
+  confines itself on Linux to an address space that follows it: the allocator's ceiling for
+  that limit, the worker's stack and a measured fixed part of 96 MiB (717 MiB at the default
+  256 MiB in a release build). The worker checks the limit from both sides once it is set, and
+  refuses a run that asks for more memory than it was started for. A parse that the bound
+  stops ends its run as the memory limit, in words of its own: the worker ran out of memory,
+  and code a script parses while it runs takes room too. A parse that runs into a guard page
+  of the parser's stack first still ends as `internal_error` (#599). Either way only that run
+  ends, and the worker is replaced.
+
+### Changed
+
+- `callgate-worker` now needs `--memory-mb <M>` to serve, `M` from 1 to 4096; anything else
+  stops it before it is ready. `callgate-worker probe` is unchanged. `callgate_exec`'s
+  `PoolOptions` has a `memory_mb` (256 by default), and a pool refuses a run with a larger
+  memory limit (`ExecError::MemoryAbovePool`). A run whose worker ran out of memory has
+  `worker_out_of_memory` set on `RunOutcome::Failed`.

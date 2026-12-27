@@ -34,8 +34,8 @@ use std::time::{Duration, Instant};
 
 use callgate_catalog::{Normalized, normalize_redacted};
 use callgate_exec::{
-    BatchCall, Ending, Executor, LimitKind, OutputRead, RunOutcome, RunRequest, Sandbox, ToolHost,
-    ToolOutcome, Violation, WorkerPool,
+    BatchCall, Ending, Executor, LimitKind, OutputRead, PoolOptions, RunOutcome, RunRequest,
+    Sandbox, ToolHost, ToolOutcome, Violation, WorkerPool,
 };
 use callgate_gate::Answered;
 use callgate_gate::approvals::Taint;
@@ -408,7 +408,9 @@ impl Scripts {
         if let Some(redact) = &self.redact {
             sandbox = sandbox.redacting(redact.clone());
         }
-        match WorkerPool::start(sandbox, self.size).await {
+        // Each worker's address space follows the runs' memory limit (#584).
+        let options = PoolOptions::new(self.size).memory_mb(self.limits.memory_mb);
+        match WorkerPool::start_with(sandbox, options).await {
             Ok(started) => {
                 tracing::info!(workers = self.size, "the script sandbox is ready");
                 *state = PoolState::Ready(started.clone());
@@ -2573,6 +2575,7 @@ impl Scripts {
                 line,
                 partial_output,
                 limit,
+                worker_out_of_memory,
                 ..
             }) => {
                 let message = failure_message(&message, calls.secrets());
@@ -2587,7 +2590,13 @@ impl Scripts {
                 drop(partial_output);
                 let partial = show(redacted_text, self.limits.output_bytes(), keep);
                 let shown = (partial.text.clone(), redacted);
-                let answer = failed(&run_id, &failure, &self.limits, partial, &summary);
+                // One answer for a worker that ran out of memory, whichever
+                // way (condition 6 of the ruling on #584).
+                let answer = if worker_out_of_memory {
+                    out_of_memory(&run_id, &self.limits, partial, &summary)
+                } else {
+                    failed(&run_id, &failure, &self.limits, partial, &summary)
+                };
                 // A limit the host enforced itself has no `LimitKind`: the
                 // results' (DAT-002) is journaled as `results`.
                 let limit = limit
@@ -8291,6 +8300,20 @@ impl ScriptLimits {
             .cpu_ms(self.cpu_ms)
     }
 
+    /// What a worker that ran out of memory means (#584, condition 6 of
+    /// 8115414003): the worker's room holds the interpreter's `memory_mb`,
+    /// and the code a script parses while it runs takes room too. Not that
+    /// the script "used more than" `memory_mb`, which is not known on this
+    /// path.
+    fn out_of_memory_text(&self) -> String {
+        format!(
+            "its worker ran out of memory. The worker has room for the script's {} MiB \
+             (`memory_mb`), and code the script parses while it runs (`eval`, `exec`, \
+             annotations written as text) takes room too.",
+            self.memory_mb
+        )
+    }
+
     /// What hitting `limit` means, naming the configured value.
     fn text(&self, limit: LimitKind) -> String {
         match limit {
@@ -8544,12 +8567,56 @@ fn failed(
         ),
         FailureKind::Internal => return internal(run_id, summary, false),
     };
+    failed_answer(
+        run_id,
+        line,
+        ModelError::new(code, what, reason, next),
+        &partial_output,
+        summary,
+    )
+}
+
+/// The answer to a script whose worker ran out of memory and ended (#584,
+/// condition 6 of 8115414003), whichever way: its allocator was refused or
+/// passed its ceiling, or the address space refused a stack segment of the
+/// parser. `limit_exceeded`, naming `memory_mb`, as [`failed`] answers a
+/// limit, without the line, which is not known.
+fn out_of_memory(
+    run_id: &str,
+    limits: &ScriptLimits,
+    partial_output: Shown,
+    summary: &[Summary],
+) -> CallToolResult {
+    failed_answer(
+        run_id,
+        None,
+        ModelError::new(
+            ErrorCode::LimitExceeded,
+            format!("The script was stopped: {}", limits.out_of_memory_text()),
+            "It hit one of its run's limits, so callgate stopped it; catching the error does \
+             not save a run.",
+            "Use less memory in one script, and parse less text while it runs.",
+        ),
+        &partial_output,
+        summary,
+    )
+}
+
+/// A failed run's answer: `error` with the run's `details`, then what the
+/// script printed before it failed, then its report.
+fn failed_answer(
+    run_id: &str,
+    line: Option<u32>,
+    error: ModelError,
+    partial_output: &Shown,
+    summary: &[Summary],
+) -> CallToolResult {
     let mut base = Map::new();
     base.insert("run_id".into(), json!(run_id));
     base.insert("line".into(), json!(line));
     base.insert("truncated".into(), partial_output.truncated.clone());
     let (details, listed) = report_details(base, summary);
-    let error = ModelError::new(code, what, reason, next).details(details);
+    let error = error.details(details);
     let mut result = error_result(&error);
     let printed = if partial_output.text.is_empty() {
         "It printed nothing before it failed.".to_owned()

@@ -461,6 +461,12 @@ The script hit one of its run's limits (EXE-003) and callgate stopped it. The me
 limit_exceeded: The script was stopped: it used more than 64 MiB of memory (`memory_mb`). It hit one of its run's limits, so callgate stopped it; catching the error does not save a run. Do less in one script: fewer calls, smaller values, or print only what you need.
 ```
 
+A script whose worker ran out of memory gets other words (#584): the worker's allocator was refused memory or passed its ceiling, or its address space, which follows `memory_mb`, refused the parser a stack segment for text the script handed to Python's parser while it ran (`eval`, `exec`, an annotation written as text). Then what the script itself held is not known, so the message does not say that it used more than `memory_mb`: it says that the worker ran out of memory, gives `memory_mb` and its value, and says that code the script parses while it runs takes room too. The limit is `memory`, as above, and the answer has no line. A script that the interpreter stops with `MemoryError` keeps the words above.
+
+```text
+limit_exceeded: The script was stopped: its worker ran out of memory. The worker has room for the script's 64 MiB (`memory_mb`), and code the script parses while it runs (`eval`, `exec`, annotations written as text) takes room too. It hit one of its run's limits, so callgate stopped it; catching the error does not save a run. Use less memory in one script, and parse less text while it runs.
+```
+
 ```text
 limit_exceeded: The script was stopped: its tool results passed 64 MiB (`run_results_mb`) at call 3 (`repo.get_file`), whose result did not reach the script; no later call was made. It hit one of its run's limits, so callgate stopped it; catching the error does not save a run. Do less in one script: fewer calls, smaller values, or print only what you need.
 ```
@@ -626,6 +632,8 @@ credentials_unavailable: The call to `repo__list_issues` failed: server `repo` h
 callgate failed in a way the call did not cause. The log has the details.
 
 For `execute_code`, it also covers a worker that stopped while running the script (it is replaced) or broke the sandbox protocol. `details` then holds `run_id`, `calls`, `calls_total` and `calls_shown`, and the answer has the partial-failure report as a text block of its own after the first, as for `script_error`, without a line.
+
+A worker stopped by a signal is one of these. That includes a parse of text the script built while it ran that runs into a guard page of the parser's stack before the worker's address space is full: the parser's red zone does not cover every frame, so such a parse can end its worker before its stack is refused (#584, ruling 8119509950). Its run ends once and the worker is replaced; a classified answer for it is #599.
 
 ```text
 internal_error: The call to `repo__list_issues` failed inside callgate. This is not caused by the call. Tell the user; callgate's log has the details.

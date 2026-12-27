@@ -119,6 +119,13 @@ const _: () = assert!(STACK_BYTES >= 2 * MAX_TOKENS * STACK_A_TOKEN);
 // note): past it, T is ruled again.
 const _: () = assert!(STACK_BYTES <= 1 << 30);
 
+/// The largest memory limit a script run may have, in MiB: `[execute.limits]
+/// memory_mb` is from 1 to this. The host passes a pool's limit to each of
+/// its script workers as it starts them (`callgate-worker --memory-mb
+/// <M>`), and the worker sets its address space from it (#584), so both
+/// read the bound from here.
+pub const MAX_MEMORY_MB: u64 = 4096;
+
 /// Deepest nesting of arrays and objects in one message, the message object
 /// itself included.
 pub const MAX_NESTING_DEPTH: usize = 64;

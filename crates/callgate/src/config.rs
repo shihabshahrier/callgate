@@ -120,7 +120,8 @@ const OUTPUT_STORE_MB_MAX: i64 = 4096;
 pub(crate) const EXECUTE_LIMITS: &[(&str, i64)] = &[
     ("wall_ms", 600_000),
     ("cpu_ms", 600_000),
-    ("memory_mb", 4096),
+    // The script worker reads the same bound (#584).
+    ("memory_mb", callgate_proto::MAX_MEMORY_MB as i64),
     ("output_kb", 1024),
     ("recursion", 10_000),
 ];

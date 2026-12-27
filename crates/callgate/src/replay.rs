@@ -38,8 +38,8 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use callgate_exec::{
-    BatchCall, Executor, OutputRead, RunOutcome, RunRequest, Sandbox, ToolHost, ToolOutcome,
-    WorkerPool,
+    BatchCall, Executor, OutputRead, PoolOptions, RunOutcome, RunRequest, Sandbox, ToolHost,
+    ToolOutcome, WorkerPool,
 };
 use callgate_journal::{
     Entry, EntryKind, JournalConfig, JournalReader, ResultKey, STUBS_SEQUENCE, records_call,
@@ -269,7 +269,9 @@ pub async fn replay(
             .seed(facts.seed)
             .clock_ms(facts.clock_ms),
     );
-    let pool = WorkerPool::start(Sandbox::new(worker), 1)
+    // A worker for the run's recorded memory limit (#584).
+    let options = PoolOptions::new(1).memory_mb(facts.limits.memory_mb);
+    let pool = WorkerPool::start_with(Sandbox::new(worker), options)
         .await
         .map_err(|error| {
             Refusal::new(

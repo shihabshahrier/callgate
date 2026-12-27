@@ -55,7 +55,12 @@ pub const MAX_IN_FLIGHT: u64 = callgate_proto::MAX_CALLS_IN_FLIGHT;
 /// (`monty_types::OOM_EXIT_CODE`).
 const OOM_EXIT_CODE: i32 = 65;
 
-/// How a pool is sized and how long a worker serves.
+/// The memory limit a pool's runs have by default, in MiB: that of
+/// [`DEFAULT_LIMITS`](crate::DEFAULT_LIMITS) (runtime.md, "Limits").
+pub const DEFAULT_MEMORY_MB: u64 = crate::DEFAULT_LIMITS.memory_bytes / (1024 * 1024);
+
+/// How a pool is sized, how long a worker serves, and the memory limit its
+/// runs have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PoolOptions {
@@ -63,15 +68,30 @@ pub struct PoolOptions {
     pub size: usize,
     /// Runs a worker serves before it is replaced.
     pub max_runs: u32,
+    /// The largest memory limit a run of the pool may have, in MiB. Each
+    /// worker is started with it (`--memory-mb`) and confines itself to an
+    /// address space that follows it (#584), so a run that asks for more is
+    /// refused ([`ExecError::MemoryAbovePool`]).
+    pub memory_mb: u64,
 }
 
 impl PoolOptions {
-    /// `size` workers, each serving [`MAX_RUNS`] runs.
+    /// `size` workers, each serving [`MAX_RUNS`] runs, for runs with at
+    /// most [`DEFAULT_MEMORY_MB`] of memory.
     pub fn new(size: usize) -> Self {
         Self {
             size,
             max_runs: MAX_RUNS,
+            memory_mb: DEFAULT_MEMORY_MB,
         }
+    }
+
+    /// The pool's runs have at most `memory_mb` MiB of memory: the
+    /// `[execute.limits] memory_mb` they all run with.
+    #[must_use]
+    pub fn memory_mb(mut self, memory_mb: u64) -> Self {
+        self.memory_mb = memory_mb;
+        self
     }
 
     /// Each worker serves `max_runs` runs (at least 1).
@@ -167,7 +187,7 @@ impl Inner {
     /// says.
     async fn start_worker(&self, mut counted: Starting<'_>) -> Result<Worker, ExecError> {
         let began = Instant::now();
-        let started = self.sandbox.spawn().await;
+        let started = self.sandbox.spawn_for(self.options.memory_mb).await;
         let mut state = self.state();
         state.metrics.starting -= 1;
         counted.armed = false;
@@ -393,6 +413,7 @@ impl Executor for WorkerPool {
         request: RunRequest,
         host: &H,
     ) -> Result<RunOutcome, ExecError> {
+        self.fits(&request)?;
         let pooled = self.checkout_clean(host).await?;
         Ok(self.run_on(pooled, request, host).await)
     }
@@ -415,12 +436,28 @@ impl WorkerPool {
         host: &H,
         give_up: impl Future<Output = ()>,
     ) -> Result<Option<RunOutcome>, ExecError> {
+        self.fits(&request)?;
         let pooled = tokio::select! {
             biased;
             () = give_up => return Ok(None),
             pooled = self.checkout_clean(host) => pooled?,
         };
         Ok(Some(self.run_on(pooled, request, host).await))
+    }
+
+    /// Refuses `request` when it may use more memory than the pool's
+    /// workers were started for: each one's address space follows
+    /// [`PoolOptions::memory_mb`], and the worker would refuse the `start`
+    /// itself (#584).
+    fn fits(&self, request: &RunRequest) -> Result<(), ExecError> {
+        let memory_mb = self.inner.options.memory_mb;
+        if request.limits.memory_bytes > memory_mb.saturating_mul(1024 * 1024) {
+            return Err(ExecError::MemoryAbovePool {
+                memory_bytes: request.limits.memory_bytes,
+                memory_mb,
+            });
+        }
+        Ok(())
     }
 
     /// Runs `request` for `host` on `pooled`, a worker checked out for it.
@@ -854,6 +891,7 @@ impl Run<'_> {
                         stats: self.stats(None),
                         violation: None,
                         limit,
+                        worker_out_of_memory: false,
                     });
                 }
                 other => {
@@ -1146,6 +1184,7 @@ impl Run<'_> {
     async fn broken(&mut self, worker: &mut Worker, broken: Broken) -> RunOutcome {
         let mut violation = None;
         let mut limit = None;
+        let mut worker_out_of_memory = false;
         let (kind, message) = match broken {
             Broken::Ended { error, limit } => {
                 return RunOutcome::Ended {
@@ -1183,12 +1222,16 @@ impl Run<'_> {
                 )
             }
             Broken::Exited(reason) => match worker.exit_status().await {
+                // Its allocator was refused or passed its ceiling, or the
+                // address space refused a stack segment (#584): the worker
+                // ran out of memory, whichever way.
                 Some(status) if status.code() == Some(OOM_EXIT_CODE) => {
                     limit = Some(LimitKind::Memory);
+                    worker_out_of_memory = true;
                     (
                         FailureKind::Limit,
                         format!(
-                            "the script used more than {} bytes of memory",
+                            "the script's worker ran out of memory (a memory limit of {} bytes)",
                             self.request.limits.memory_bytes
                         ),
                     )
@@ -1224,6 +1267,7 @@ impl Run<'_> {
             stats: self.stats(None),
             violation,
             limit,
+            worker_out_of_memory,
         }
     }
 

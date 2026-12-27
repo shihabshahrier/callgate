@@ -29,7 +29,9 @@ pub use executor::{
     Outside, RunOutcome, RunRequest, RunStats, ToolHost, ToolOutcome, Violation, ViolationKind,
 };
 #[cfg(unix)]
-pub use pool::{MAX_IN_FLIGHT, MAX_RUNS, PoolMetrics, PoolOptions, PooledWorker, WorkerPool};
+pub use pool::{
+    DEFAULT_MEMORY_MB, MAX_IN_FLIGHT, MAX_RUNS, PoolMetrics, PoolOptions, PooledWorker, WorkerPool,
+};
 #[cfg(unix)]
 pub use sandbox::{Probe, ProbeReport, ProbeResult, ProgramDir, Sandbox};
 #[cfg(unix)]

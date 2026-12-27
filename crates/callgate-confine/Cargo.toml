@@ -17,8 +17,9 @@ serde_json.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # Closing inherited descriptors, rlimits, `no_new_privs`, and the probes
-# (ptrace, the home directory from the user database), without unsafe code.
-nix = { workspace = true, features = ["fs", "ptrace", "process", "resource", "signal", "user"] }
+# (ptrace, the home directory from the user database), without unsafe code;
+# the address-space mappings of `space` (#584).
+nix = { workspace = true, features = ["fs", "mman", "ptrace", "process", "resource", "signal", "user"] }
 # Syscall numbers for the seccomp allowlist (Linux); the KERN_PROCARGS2
 # sysctl of the parent_env probe (macOS).
 libc.workspace = true

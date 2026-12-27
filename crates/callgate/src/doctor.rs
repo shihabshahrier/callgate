@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use callgate_exec::{
-    Executor, Probe, ProbeResult, RunOutcome, RunRequest, Sandbox, ToolHost, ToolOutcome,
-    WorkerPool,
+    Executor, PoolOptions, Probe, ProbeResult, RunOutcome, RunRequest, Sandbox, ToolHost,
+    ToolOutcome, WorkerPool,
 };
 use callgate_mcp::{Dispatcher, ServerConfig};
 use callgate_proto::errors::{ErrorCode, ModelError};
@@ -869,7 +869,9 @@ async fn sandbox_check(limits: &ScriptLimits, backend: Option<&str>) -> Check {
     drop(listener);
     details.insert("probes_refused".into(), json!(refused));
     let began = Instant::now();
-    let pool = match WorkerPool::start(Sandbox::new(&worker), 1).await {
+    // A worker for the config's memory limit, as `serve` starts (#584).
+    let options = PoolOptions::new(1).memory_mb(limits.memory_mb);
+    let pool = match WorkerPool::start_with(Sandbox::new(&worker), options).await {
         Ok(pool) => pool,
         Err(error) => {
             return fail(
