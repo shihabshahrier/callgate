@@ -505,6 +505,14 @@ class Adapter(BaseAdapter):
             "--state",
             str(self._turn_state()),
         ]
+        # callgate's documented way back after a restart (`[resume]`,
+        # CONF-31, #236): the client names its conversation, and makes an
+        # unanswered call again, once.
+        resume = self.manifest.data.get("resume") or {}
+        if resume.get("conversation_meta"):
+            command += ["--conversation-meta", str(resume["conversation_meta"]["key"])]
+        if resume.get("after_interruption"):
+            command += ["--after-interruption", str(resume["after_interruption"]["value"])]
         # The turn's conversation outlives only a kill in the middle of it
         # (CONF-31 code 2), so `wait_turn` can resume it; any other start
         # begins a new conversation, as a new conf-agent always did.
@@ -656,11 +664,11 @@ class Adapter(BaseAdapter):
     def wait_turn(self, timeout: float) -> TurnOutcome:
         """CONF-31 code 2: conf-agent was killed in the middle of a turn and
         started again with the turn's conversation. It goes on with only what
-        a client has (ruling 4 of the architect's review of #317): a call it
-        got no answer for is answered to the model as interrupted, never made
-        again; the model resumes a waiting run with `resume_run` only with a
-        run id from an `approval_pending` it received. No run is looked up
-        and no request is watched for it here."""
+        a client has (ruling 4 of the architect's review of #317), and the
+        way back callgate documents (#341), which `[resume]` declares
+        (#236): it names the same conversation as before the kill, and makes
+        its unanswered call again, once, which joins the stored run. No run
+        is looked up and no request is watched for it here."""
         assert self.process is not None and self.process.stdin is not None
         try:
             self.process.stdin.write(json.dumps({"op": "resume"}) + "\n")

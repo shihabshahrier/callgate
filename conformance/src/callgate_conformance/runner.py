@@ -579,6 +579,13 @@ class _Attempt:
             setup=setup.as_dict(),
             settings=self.configured.settings,
             variant=self.variant.id if self.variant else None,
+            # The client's declared way back after a restart, if any
+            # (`[resume]`, CONF-31, #236).
+            client_route=sorted(
+                entry
+                for entry in ("conversation_meta", "after_interruption")
+                if (self.manifest.data.get("resume") or {}).get(entry)
+            ),
         )
         if self.variant is not None:
             self.collector.record(

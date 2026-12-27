@@ -670,6 +670,16 @@ def conf_31(j: Judge, f: Fixture) -> None:
     completed within the step, is a fail; refused before the run, or denied,
     keeps the verdicts it had; no approver answer seen in the step is an
     error, since the property was not exercised."""
+    configured = j.ev.controls("configured")
+    route = set(configured[-1].get("client_route") or ()) if configured else set()
+    if j.ev.ran("code_2") and route:
+        # The client took the harness's declared way back (#236).
+        if "conversation_meta" in route:
+            j.notes.append("the client named its conversation on every request ([resume])")
+        if "after_interruption" in route:
+            j.notes.append(
+                "after the restart the client made its unanswered call again, once ([resume])"
+            )
     for step in ("code_1", "code_2"):
         if not j.ev.ran(step):
             continue
