@@ -3427,12 +3427,20 @@ else:
             "uvx callgate --version",
             "`pip install callgate`",
             "pip install callgate==0.0.1",
+            "uvx callgate@0.0.1 --version",
+            "uv tool install callgate@0.0.1",
+            "uv tool run callgate --version",
+            "pipx run callgate --version",
+            "pip install Callgate",
         ] {
             assert!(installs_the_old_name(line), "{line}");
         }
         for line in [
             "pip install --no-index --find-links dist callgate-mcp",
             "uvx --from callgate-mcp callgate --version",
+            "uv tool run --from callgate-mcp callgate --version",
+            "pipx run --spec callgate-mcp callgate --version",
+            "uv tool install callgate-mcp@0.0.1",
             "cargo install callgate-cli",
             "npx callgate --version",
         ] {
@@ -3466,12 +3474,14 @@ else:
     }
 
     /// Whether `line` installs the PyPI project `callgate` with pip, pipx,
-    /// `uv pip` or `uv tool`, or runs it with `uvx` without `--from`.
+    /// `uv pip` or `uv tool install`, or runs it with `uvx`, `uv tool run`
+    /// or `pipx run` without `--from` or `--spec`. PyPI names compare
+    /// without case.
     fn installs_the_old_name(line: &str) -> bool {
         let project = |word: &str| {
-            word.split(['=', '<', '>', '[', '~', '!'])
+            word.split(['=', '<', '>', '[', '~', '!', '@'])
                 .next()
-                .is_some_and(|name| name == "callgate")
+                .is_some_and(|name| name.eq_ignore_ascii_case("callgate"))
         };
         // Each command alone: a code span, or a part between shell
         // separators.
@@ -3492,12 +3502,23 @@ else:
                 if installs && rest.iter().any(|w| project(w)) {
                     return true;
                 }
-                *word == "uvx"
-                    && match rest.iter().position(|w| *w == "--from") {
+                // A runner, and the words after it: `uvx`, `uv tool run`,
+                // `pipx run`.
+                let runs = match *word {
+                    "uvx" => Some(rest),
+                    "uv" if rest.first() == Some(&"tool") && rest.get(1) == Some(&"run") => {
+                        Some(&rest[2..])
+                    }
+                    "pipx" if rest.first() == Some(&"run") => Some(&rest[1..]),
+                    _ => None,
+                };
+                runs.is_some_and(|rest| {
+                    match rest.iter().position(|w| *w == "--from" || *w == "--spec") {
                         Some(from) => rest.get(from + 1),
                         None => rest.iter().find(|w| !w.starts_with('-')),
                     }
                     .is_some_and(|w| project(w))
+                })
             })
         })
     }
