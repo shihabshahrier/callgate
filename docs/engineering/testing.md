@@ -2,7 +2,7 @@
 
 Status: draft v0.1 · 2026-11-01
 
-callgate is a security product. Its tests are the specification we can run. Every feature starts as a failing test tied to a requirement ID, written by someone who has not written the implementation (see [workflow.md](workflow.md#how-a-feature-moves)).
+callgate is a security product. Its tests are the specification we can run. Every feature starts as a failing test tied to a requirement ID, written by someone who has not written the implementation (see [workflow.md](workflow.md#how-a-feature-moves)). The one exception is a defect with a known failing case: the builder who fixes it writes the failing test as its own first commit, and the tester reads that test in the pull request before it counts.
 
 ## Rules
 
