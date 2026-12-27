@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use callgate_proto::Language;
+use callgate_proto::slots::{SLOTS, Slots};
 use callgate_proto::text::Redact;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -100,10 +101,8 @@ impl Sandbox {
         let scratch = self.scratch()?;
         let mut command = self.command(scratch.path())?;
         command.arg("probe").args(probe.args()).stdin(Stdio::null());
-        let child = command
-            .spawn()
-            .map_err(|e| start_error(&format!("spawn: {e}")))?;
-        let output = tokio::time::timeout(PROBE_LIMIT, child.wait_with_output())
+        let child = Owned::spawn(&mut command)?;
+        let output = tokio::time::timeout(PROBE_LIMIT, child.output())
             .await
             .map_err(|_| {
                 ExecError::ProbeOutput(format!("the probe did not finish in {PROBE_LIMIT:?}"))
@@ -122,13 +121,11 @@ impl Sandbox {
     /// # Errors
     ///
     /// The scratch directory could not be made, or the program not started.
-    pub fn start_program(&self) -> Result<(Child, ProgramDir), ExecError> {
+    pub fn start_program(&self) -> Result<(Owned, ProgramDir), ExecError> {
         let scratch = self.scratch()?;
         let mut command = self.command(scratch.path())?;
         command.stdin(Stdio::piped());
-        let child = command
-            .spawn()
-            .map_err(|e| start_error(&format!("spawn: {e}")))?;
+        let child = Owned::spawn(&mut command)?;
         Ok((child, ProgramDir { _dir: scratch }))
     }
 
@@ -177,15 +174,12 @@ impl Sandbox {
         let scratch = self.scratch()?;
         let mut command = self.command(scratch.path())?;
         command.stdin(Stdio::piped());
-        let mut child = command
-            .spawn()
-            .map_err(|e| start_error(&format!("spawn: {e}")))?;
+        let mut child = Owned::spawn(&mut command)?;
         let stderr = Arc::new(Mutex::new(Tail::default()));
         let drain = child
-            .stderr
-            .take()
+            .take_stderr()
             .map(|pipe| tokio::spawn(keep_tail(pipe, stderr.clone())));
-        let (Some(stdout), Some(stdin)) = (child.stdout.take(), child.stdin.take()) else {
+        let (Some(stdout), Some(stdin)) = (child.take_stdout(), child.take_stdin()) else {
             return Err(start_error("the worker's pipes were not set up"));
         };
         Ok(Started {
@@ -532,8 +526,193 @@ impl fmt::Debug for ProgramDir {
     }
 }
 
-struct Started {
+/// Every child this crate started that is still ours, for the kill of an
+/// exit that runs no destructor and no stop (#385, criterion 4): a panic on
+/// `serve`'s main thread, or its early end's deadline. Workers, schema
+/// workers and type checkers enter with their spawn ([`Owned::spawn`]) and
+/// leave before they are reaped, so a number here is never another
+/// process's.
+static CHILDREN: Slots = Slots::new();
+
+/// What [`kill_all_now`] would have sent, in unit tests, which never signal
+/// a real child this way.
+#[cfg(test)]
+static SENT: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+
+/// SIGKILL to every child the executor started that has not left, at once
+/// (#385): for an exit that runs no destructor and no stop. It reads
+/// [`CHILDREN`] and takes no lock, allocates nothing and awaits nothing, so
+/// it can run in a panic hook whatever lock another thread holds. The
+/// children share callgate's process group, so each is killed by its pid.
+pub fn kill_all_now() {
+    CHILDREN.each(kill_now);
+}
+
+fn kill_now(id: i32) {
+    #[cfg(test)]
+    SENT.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(id);
+    #[cfg(all(unix, not(test)))]
+    if let Some(pid) = rustix::process::Pid::from_raw(id) {
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+    }
+    #[cfg(all(not(unix), not(test)))]
+    let _ = id;
+}
+
+/// A child the executor started, and the only owner of its [`Child`]
+/// (#385; the architect's condition 2 on the children, 8109934029). It is
+/// entered into [`CHILDREN`] with its spawn, and its methods are the only
+/// way to take its pipes, read its pid, probe it, wait on it or kill it.
+/// Each one that may reap it leaves first; `is_alive`, and a wait that
+/// times out, enter it again while it still runs. Dropping it leaves, then
+/// `kill_on_drop` ends and reaps it.
+#[derive(Debug)]
+pub struct Owned {
     child: Child,
+    /// The number it is entered with: `None` once it has left, or when it
+    /// could not enter (a full registry).
+    entered: Option<i32>,
+}
+
+impl Owned {
+    /// Spawns `command` and enters the child, with no await between.
+    fn spawn(command: &mut Command) -> Result<Owned, ExecError> {
+        let child = command
+            .spawn()
+            .map_err(|e| start_error(&format!("spawn: {e}")))?;
+        let entered = child.id().and_then(|id| i32::try_from(id).ok());
+        let mut owned = Owned {
+            child,
+            entered: None,
+        };
+        owned.enter(entered, None);
+        Ok(owned)
+    }
+
+    /// Enters `id`, into `slot` when it is still free; a full registry is
+    /// said once.
+    fn enter(&mut self, id: Option<i32>, slot: Option<usize>) {
+        let Some(id) = id else {
+            return;
+        };
+        let entered = match slot {
+            Some(slot) => CHILDREN.enter_at(slot, id),
+            None => CHILDREN.enter(id),
+        };
+        if entered {
+            self.entered = Some(id);
+        } else if id > 1 && CHILDREN.first_full() {
+            tracing::warn!(
+                pid = id,
+                "the registry of children for an exit with no stop is full ({SLOTS}); \
+                 a child not in it is ended only by a stop"
+            );
+        }
+    }
+
+    /// Leaves the registry: the number it had and the slot it left.
+    fn leave(&mut self) -> (Option<i32>, Option<usize>) {
+        let id = self.entered.take();
+        (id, id.and_then(|id| CHILDREN.leave_slot(id)))
+    }
+
+    /// Its pid, until it has been reaped.
+    #[must_use]
+    pub fn id(&self) -> Option<u32> {
+        self.child.id()
+    }
+
+    /// Its stdin, once.
+    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    /// Its stdout, once.
+    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    /// Its stderr, once.
+    pub fn take_stderr(&mut self) -> Option<tokio::process::ChildStderr> {
+        self.child.stderr.take()
+    }
+
+    /// Whether it still runs. It leaves first, since `try_wait` reaps a
+    /// child that has exited, and enters again, into the same slot when it
+    /// can, if it still runs.
+    pub(crate) fn is_alive(&mut self) -> bool {
+        let (id, slot) = self.leave();
+        let alive = matches!(self.child.try_wait(), Ok(None));
+        if alive {
+            self.enter(id, slot);
+        }
+        alive
+    }
+
+    /// How it ended, once it has exited or closed its pipes: it leaves,
+    /// then is waited on for at most 2 s. If that wait ends without its
+    /// status, it was not reaped, and it enters again.
+    pub(crate) async fn exit_status(&mut self) -> Option<ExitStatus> {
+        let (id, slot) = self.leave();
+        let status = tokio::time::timeout(Duration::from_secs(2), self.child.wait())
+            .await
+            .ok()
+            .and_then(Result::ok);
+        if status.is_none() {
+            self.enter(id, slot);
+        }
+        status
+    }
+
+    /// Waits for it to exit, for a child that has exited before it was
+    /// ready: it leaves first.
+    async fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        let _ = self.leave();
+        self.child.wait().await
+    }
+
+    /// Ends it now and reaps it: it leaves first.
+    pub async fn kill(&mut self) {
+        let _ = self.leave();
+        let _ = self.child.kill().await;
+    }
+
+    /// Its stdout and stderr, each read to its end, then its status: it
+    /// leaves only once its pipes are closed, before it is waited on (the
+    /// probe, which runs until it has written its report).
+    async fn output(mut self) -> std::io::Result<Output> {
+        async fn read_all(pipe: Option<impl AsyncRead + Unpin>) -> std::io::Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                pipe.read_to_end(&mut bytes).await?;
+            }
+            Ok(bytes)
+        }
+        let (stdout, stderr) = tokio::try_join!(
+            read_all(self.child.stdout.take()),
+            read_all(self.child.stderr.take())
+        )?;
+        let _ = self.leave();
+        let status = self.child.wait().await?;
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+}
+
+impl Drop for Owned {
+    /// It leaves before its `Child` is dropped, which kills and reaps it.
+    fn drop(&mut self) {
+        let _ = self.leave();
+    }
+}
+
+struct Started {
+    child: Owned,
     stdout: ChildStdout,
     stdin: ChildStdin,
     scratch: WorkerDir,
@@ -545,7 +724,7 @@ struct Started {
 /// quotes. Dropping it kills the process and removes its scratch
 /// directory.
 pub(crate) struct Process {
-    child: Child,
+    child: Owned,
     _scratch: WorkerDir,
     /// The task reading its stderr, so a child that writes much never
     /// blocks on the pipe; what it wrote is never used (a hostile library
@@ -564,33 +743,30 @@ impl fmt::Debug for Process {
 impl Process {
     /// How the process ended (waits briefly for the exit to be reported).
     pub(crate) async fn exit_status(&mut self) -> Option<ExitStatus> {
-        tokio::time::timeout(Duration::from_secs(2), self.child.wait())
-            .await
-            .ok()
-            .and_then(Result::ok)
+        self.child.exit_status().await
     }
 
     /// Ends the process now.
     pub(crate) async fn kill(&mut self) {
-        let _ = self.child.kill().await;
+        self.child.kill().await;
     }
 
     /// Lets it use `budget` more CPU time, from now, as
     /// [`Worker::limit_cpu`] does a script's worker (Linux only).
     pub(crate) fn limit_cpu(&self, budget: Duration) -> std::io::Result<()> {
-        limit_cpu_of(&self.child, budget)
+        limit_cpu_of(&self.child.child, budget)
     }
 
     /// Whether the process is still running.
     pub(crate) fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        self.child.is_alive()
     }
 }
 
 /// A started, ready worker. Dropping it kills the process and removes its
 /// scratch directory.
 pub(crate) struct Worker {
-    child: Child,
+    child: Owned,
     pub(crate) channel: WorkerChannel<ChildStdout, ChildStdin>,
     _scratch: WorkerDir,
     stderr: Arc<Mutex<Tail>>,
@@ -613,16 +789,13 @@ impl fmt::Debug for Worker {
 impl Worker {
     /// Whether the process is still running.
     pub(crate) fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        self.child.is_alive()
     }
 
     /// How the process ended, after it closed its pipes (waits briefly for
     /// the exit to be reported).
     pub(crate) async fn exit_status(&mut self) -> Option<ExitStatus> {
-        tokio::time::timeout(Duration::from_secs(2), self.child.wait())
-            .await
-            .ok()
-            .and_then(Result::ok)
+        self.child.exit_status().await
     }
 
     /// The end of what the worker wrote on stderr, redacted. Call it once
@@ -638,7 +811,7 @@ impl Worker {
     /// sends `SIGXCPU`, which ends the worker. Linux only; elsewhere wall time
     /// bounds a run.
     pub(crate) fn limit_cpu(&self, budget: Duration) -> std::io::Result<()> {
-        limit_cpu_of(&self.child, budget)
+        limit_cpu_of(&self.child.child, budget)
     }
 }
 

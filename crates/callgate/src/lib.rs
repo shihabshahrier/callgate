@@ -54,10 +54,12 @@ pub use redaction::redact_panic_message;
 /// Kills every child callgate keeps registered, at once and without waiting
 /// (#385, criterion 4), for an exit that runs no destructor and no stop: a
 /// panic on `main`, or `serve`'s early-end deadline. These are the stdio
-/// servers' process groups. It takes no lock, allocates nothing and awaits
-/// nothing.
+/// servers' process groups, then the executor's children (script workers,
+/// schema workers, type checkers). It takes no lock, allocates nothing and
+/// awaits nothing.
 pub fn kill_children() {
     callgate_mcp::kill_all_servers_now();
+    callgate_exec::kill_all_children_now();
 }
 // TRU-003's fuzz target `meta_tool_arguments` parses as code mode does.
 #[doc(hidden)]

@@ -52,18 +52,34 @@ impl Slots {
 
     /// `id` leaves its slot: one slot that holds it is emptied, if any does.
     pub fn leave(&self, id: i32) {
+        let _ = self.leave_slot(id);
+    }
+
+    /// [`leave`](Self::leave), with the slot `id` left, for
+    /// [`enter_at`](Self::enter_at); `None` when no slot held it.
+    pub fn leave_slot(&self, id: i32) -> Option<usize> {
         if id <= 1 {
-            return;
+            return None;
         }
-        for slot in &self.slots {
-            if slot.load(Ordering::Relaxed) == id
+        self.slots.iter().position(|slot| {
+            slot.load(Ordering::Relaxed) == id
                 && slot
                     .compare_exchange(id, 0, Ordering::SeqCst, Ordering::Relaxed)
                     .is_ok()
-            {
-                return;
-            }
-        }
+        })
+    }
+
+    /// Enters `id` into `slot` if it is empty, and otherwise as
+    /// [`enter`](Self::enter) does: a child that left to be probed, and
+    /// still runs, comes back to the slot it left, so a registry that filled
+    /// meanwhile does not lose it. False when `id` is 1 or less, or every
+    /// slot is taken.
+    pub fn enter_at(&self, slot: usize, id: i32) -> bool {
+        id > 1
+            && (self.slots.get(slot).is_some_and(|slot| {
+                slot.compare_exchange(0, id, Ordering::SeqCst, Ordering::Relaxed)
+                    .is_ok()
+            }) || self.enter(id))
     }
 
     /// Calls `send` with each number entered now that is above 1, whatever
