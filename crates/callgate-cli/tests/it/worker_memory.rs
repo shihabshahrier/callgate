@@ -16,8 +16,11 @@
 //!
 //! The answers to deep text below were measured on Monty 1.7.0 (8119428915)
 //! and are measured again at a Monty bump: the issue's repro dies on a
-//! guard page of the parser's stack, in debug and in release (8119509950);
-//! the `eval` of a long run of brackets reaches the bound.
+//! guard page of the parser's stack, in debug and in release (8119509950),
+//! at a `memory_mb` of 1024; the `eval` of a long run of brackets reaches
+//! the bound at 64. At 64 and 128 MiB the debug worker's bound refuses the
+//! repro's memory before the guard page, and it ends as out of memory; from
+//! 256 MiB, and in release at every limit, it reaches the guard page.
 
 use std::io::{Read as _, Write as _};
 use std::os::unix::process::ExitStatusExt as _;
@@ -382,17 +385,18 @@ fn exe_003_the_worker_address_space_follows_its_memory_limit() {
     );
 }
 
-/// What a worker at `--memory-mb 64`, under [`CAP_KIB`], did with `code`:
-/// its end, its bound, and the largest resident set of any process this
-/// test waited for (`RUSAGE_CHILDREN`: here, that worker alone).
+/// What a worker at `--memory-mb <memory_mb>`, under [`CAP_KIB`], did with
+/// `code`: its end (past its `ready`, which this reads first), its bound,
+/// and the largest resident set of any process this test waited for
+/// (`RUSAGE_CHILDREN`: here, that worker alone).
 #[cfg(target_os = "linux")]
-fn parsed(code: &str) -> (Ended, u64, u64) {
-    let mut started = start(&["--memory-mb", "64"], Some(CAP_KIB));
+fn parsed(code: &str, memory_mb: u64) -> (Ended, u64, u64) {
+    let mut started = start(&["--memory-mb", &memory_mb.to_string()], Some(CAP_KIB));
     let ready = started.first_message();
     assert!(is_ready(&ready), "{ready:?}");
     let (bound, _) = address_space_limit(started.child.id());
     let bound = bound.expect("a bound");
-    let ended = started.finish(&start_message(code, 64 * MIB));
+    let ended = started.finish(&start_message(code, memory_mb * MIB));
     let usage = nix::sys::resource::getrusage(nix::sys::resource::UsageWho::RUSAGE_CHILDREN)
         .expect("getrusage");
     // KiB on Linux.
@@ -401,15 +405,19 @@ fn parsed(code: &str) -> (Ended, u64, u64) {
 }
 
 /// Criterion 4: the worker's peak resident memory stays under its bound,
-/// for the issue's repro and for the deepest `eval`s. Each case is its own
-/// test, so its process waited for that worker alone.
+/// for the issue's repro (at 1024 MiB, where it reaches the guard page) and
+/// for the deepest `eval`s. Each case is its own test, so its process
+/// waited for that worker alone.
 #[cfg(target_os = "linux")]
 #[rstest::rstest]
-#[case::repro(REPRO.to_owned())]
-#[case::eval_of_a_million_brackets(deep_eval(1_000_000))]
-#[case::eval_of_brackets_as_long_as_memory_mb_allows(deep_eval(16 * 1024 * 1024))]
-fn exe_003_a_parse_of_deep_text_stays_under_the_address_space_bound(#[case] code: String) {
-    let (ended, bound, peak) = parsed(&code);
+#[case::repro(REPRO.to_owned(), 1024)]
+#[case::eval_of_a_million_brackets(deep_eval(1_000_000), 64)]
+#[case::eval_of_brackets_as_long_as_memory_mb_allows(deep_eval(16 * 1024 * 1024), 64)]
+fn exe_003_a_parse_of_deep_text_stays_under_the_address_space_bound(
+    #[case] code: String,
+    #[case] memory_mb: u64,
+) {
+    let (ended, bound, peak) = parsed(&code, memory_mb);
     assert!(
         peak < bound,
         "peak resident memory {peak} bytes, bound {bound} bytes: {:?} {}",
@@ -457,7 +465,7 @@ fn exe_003_a_stack_segment_the_bound_refuses_ends_the_worker_as_out_of_memory() 
     // ends the worker with OOM_EXIT_CODE, which the host answers as the
     // memory limit, and not with a panic (101) or a signal. The million
     // brackets reach the bound in debug and in release (8119428915).
-    let (ended, _, _) = parsed(&deep_eval(1_000_000));
+    let (ended, _, _) = parsed(&deep_eval(1_000_000), 64);
     assert_eq!(
         ended.status.code(),
         Some(OOM_EXIT_CODE),
@@ -466,9 +474,8 @@ fn exe_003_a_stack_segment_the_bound_refuses_ends_the_worker_as_out_of_memory() 
         ended.messages,
         ended.stderr
     );
-    assert_eq!(
-        ended.messages.len(),
-        1,
+    assert!(
+        ended.messages.is_empty(),
         "the worker answered past its ready: {:?}",
         ended.messages
     );

@@ -1727,7 +1727,9 @@ async fn exe_003_text_a_script_parses_while_it_runs_ends_as_the_memory_limit(#[c
 }
 
 /// Criteria 4 and 5, as ruled in 8119509950: the issue's repro dies on a
-/// guard page of the parser's stack before the bound. Its run ends once,
+/// guard page of the parser's stack before the bound, at a `memory_mb` of
+/// 1024 (at 64 and 128 MiB a debug worker's bound refuses its memory
+/// first, and it ends as the memory limit; `worker_memory.rs`). Its run ends once,
 /// with the answer a worker stopped by a signal gets (#599 is the
 /// classified answer), and is not started again; the next script, in
 /// another conversation, gets a worker at once and completes; and the
@@ -1735,7 +1737,7 @@ async fn exe_003_text_a_script_parses_while_it_runs_ends_as_the_memory_limit(#[c
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exe_003_a_parse_that_overflows_its_stack_ends_only_its_own_run() {
-    let setup = Setup::new("memory_mb = 64", 100);
+    let setup = Setup::new("memory_mb = 1024", 100);
     let session = setup.serve_under(PARSE_CAP_KIB).await;
     session.good("print('warm')", "warm").await;
     let bound = pool_bound(&session).await;
