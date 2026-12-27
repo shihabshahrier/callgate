@@ -3203,6 +3203,15 @@ impl Calls {
             && let Err(refused) = crate::approvals::askable(&namespaced, call.args())
         {
             let error = refused.error(&format!("`{name}` was not called"));
+            // It was answered, so it has a result as any call that failed
+            // (the ruling 8131433496): `abandoned` is for one whose run
+            // ended before its answer.
+            self.journal
+                .result(
+                    ResultRecord::new(run_id, seq, CallStatus::Failed, error.structured())
+                        .error_code(error.code().as_str()),
+                )
+                .await;
             let rules = ticket.decision().rules.clone();
             log_call(
                 run_id,
