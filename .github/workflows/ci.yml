@@ -314,13 +314,14 @@ jobs:
     permissions:
       contents: read
     steps:
+      # The default checkout: on a pull request, the merge of its head into
+      # main, the tree every other job tests, with the history that holds
+      # the base (#625). A head older than main's deny.toml does not fail
+      # for an advisory main already ignores.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
-      # This job checks out the head, which may be older than disk-use.sh,
-      # so its lines cannot fail the job.
       - name: Measure the disk use from here (#534)
         run: bash .github/scripts/disk-use.sh start || true
       - name: Install toolchain from rust-toolchain.toml
@@ -424,13 +425,15 @@ jobs:
     permissions:
       contents: read
     steps:
+      # The default checkout (#625): on a pull request, the merge of its head
+      # into main. The scripts it lints and tests are then the ones this
+      # workflow, which is main's merged with the head's, lists, so a head
+      # older than a script test main gained does not fail for that. The
+      # full history holds every commit of base..head for the DCO check.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      # This job checks out the head, which may be older than disk-use.sh,
-      # so its lines cannot fail the job.
       - name: Measure the disk use from here (#534)
         run: bash .github/scripts/disk-use.sh start || true
       - name: Lint and test the DCO check
@@ -465,13 +468,13 @@ jobs:
     permissions:
       contents: read
     steps:
+      # The default checkout (#625): on a pull request, the merge of its head
+      # into main, so main's commands run against the files they were
+      # written for; base..merge is the pull request's own change.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
-      # This job checks out the head, which may be older than disk-use.sh,
-      # so its lines cannot fail the job.
       - name: Measure the disk use from here (#534)
         run: bash .github/scripts/disk-use.sh start || true
       - name: Install toolchain from rust-toolchain.toml
