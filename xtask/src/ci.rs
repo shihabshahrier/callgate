@@ -317,7 +317,9 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         "uv",
         &["run", "--locked", "pytest", "-q"],
         Some("conformance"),
-        &[],
+        // The callgate its real-binary tests drive, as the bench step's
+        // (the architect's read of #585): without it they skip.
+        &[("CALLGATE_BIN", "<target>/debug/callgate")],
     );
     conformance.own_tmpdir = true;
     steps.push(conformance);

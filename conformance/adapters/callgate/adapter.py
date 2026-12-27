@@ -470,9 +470,9 @@ class Adapter(BaseAdapter):
         warned = [line(c) for c in checks if c.get("status") == "warn"]
         sandbox = next((c for c in checks if c.get("name") == "sandbox"), None)
         details = sandbox.get("details") if sandbox is not None else None
-        checked = isinstance(details, dict) and isinstance(
-            details.get("type_check_ms"), (int, float)
-        )
+        took = details.get("type_check_ms") if isinstance(details, dict) else None
+        # A number, and a `bool` is none, though Python counts it an `int`.
+        checked = isinstance(took, (int, float)) and not isinstance(took, bool)
         if not checked and not any(f.startswith("`sandbox`") for f in failed):
             said = sandbox.get("message", "") if sandbox is not None else "no sandbox check"
             failed.append(f"`sandbox`: the type checker checked no script: {said}")
