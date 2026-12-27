@@ -387,4 +387,46 @@ mod tests {
         let leap = UNIX_EPOCH + Duration::from_secs(951_782_400);
         assert_eq!(timestamp(leap), "2000-02-29T00:00:00.000Z");
     }
+
+    /// #588: a value that prints as JSON is logged as JSON, but one with
+    /// serde_json's own key for a number stays the text it printed as:
+    /// read, it would be logged as another value.
+    #[test]
+    fn dx_001_a_logged_value_with_the_number_key_stays_text() {
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::Layer;
+
+        #[derive(Clone, Default)]
+        struct Seen(Arc<Mutex<Vec<(String, Value)>>>);
+        impl<S: Subscriber> Layer<S> for Seen {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                let redaction = Redaction::default();
+                let mut fields = Fields::new(&redaction);
+                event.record(&mut fields);
+                self.0.lock().expect("seen").extend(fields.fields);
+            }
+        }
+
+        const KEY: &str = "$serde_json::private::Number";
+        let seen = Seen::default();
+        let subscriber = tracing_subscriber::registry().with(seen.clone());
+        let number = BTreeMap::from([(KEY, "12")]);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(number = ?number, nested = ?[&number], rules = ?["a", KEY]);
+        });
+        let printed = format!("{number:?}");
+        assert_eq!(
+            *seen.0.lock().expect("seen"),
+            [
+                ("number".to_owned(), Value::String(printed.clone())),
+                ("nested".to_owned(), Value::String(format!("[{printed}]"))),
+                ("rules".to_owned(), serde_json::json!(["a", KEY])),
+            ]
+        );
+    }
 }
