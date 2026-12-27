@@ -8695,6 +8695,7 @@ enum Meanwhile {
 #[case::a_calls_unreadable_row(false, Meanwhile::Unreadable)]
 #[case::a_plans_expiry(true, Meanwhile::Expired)]
 #[case::a_plans_unreadable_row(true, Meanwhile::Unreadable)]
+#[case::a_plans_unavailable(true, Meanwhile::Unavailable)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_006_a_wait_that_goes_on_with_an_answer_takes_its_request_back(
     #[case] plan: bool,
@@ -8752,6 +8753,64 @@ async fn app_006_a_wait_that_goes_on_with_an_answer_takes_its_request_back(
         !text.contains("before its row was free"),
         "{what}: a teardown was counted: {text}"
     );
+    if plan {
+        // The run ended here, once, and nothing can go on with it later.
+        let ends = entries_of(
+            setup.path(),
+            &run_id,
+            callgate_journal::EntryKind::RunFinished,
+        );
+        assert_eq!(ends.await.len(), 1, "{what}: its ends");
+        let row = row_of(setup.path(), &run_id).await;
+        assert_ne!(row, Some((0, false)), "{what}: it still waits");
+    }
+}
+
+/// The ruling 8131433496 on #588, point 2: a plan whose request the store
+/// cannot read, and whose stored run this wait cannot claim either, ends
+/// nothing: the run stays stored with no `run_finished`, and the client's
+/// next continuation goes on with it once the store works again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_plans_unavailable_wait_that_cannot_claim_leaves_its_run_stored() {
+    let setup = Setup::with_channels(MCP, "0s", false, "");
+    let (holds, hook) = hold_hook(&setup, "sent_out");
+    let (child, client) = setup
+        .serve_as(answering_client(), &[("CALLGATE_TEST_STORE", &hook)])
+        .await;
+    let mut asking = Box::pin(once(&client, execute(SEEDED)));
+    unanswered_while_held(asking.as_mut(), &holds, "sent_out").await;
+    let (_, run_id) = setup.one_pending().await;
+    for sql in [
+        "ALTER TABLE approvals RENAME COLUMN data TO data_away",
+        "CREATE TRIGGER no_claims BEFORE UPDATE OF taken ON suspended \
+         WHEN NEW.taken = 1 BEGIN SELECT RAISE(ABORT, 'no claims'); END",
+    ] {
+        edit_store(setup.path(), sql, &[]).await;
+    }
+    release_stage(&holds, "sent_out");
+    let answer = asking.await;
+    let ends = entries_of(
+        setup.path(),
+        &run_id,
+        callgate_journal::EntryKind::RunFinished,
+    );
+    assert_eq!(ends.await, Vec::<Value>::new(), "the run's end: {answer:?}");
+    assert_eq!(row_of(setup.path(), &run_id).await, Some((0, false)));
+    for sql in [
+        "DROP TRIGGER no_claims",
+        "ALTER TABLE approvals RENAME COLUMN data_away TO data",
+    ] {
+        edit_store(setup.path(), sql, &[]).await;
+    }
+    // The client still holds the plan's request, and its answer runs the
+    // script to the refund, which asks.
+    let (message, state) = the_request(&input_required(answer));
+    assert!(message.contains("Plan approval needed"), "{message}");
+    let next = input_required(once(&client, retry(execute(SEEDED), &state, approve())).await);
+    let (message, _) = the_request(&next);
+    assert!(!message.contains("Plan approval needed"), "{message}");
+    assert_eq!(setup.received("ping"), 1, "the script ran");
+    stop(child, client).await;
 }
 
 /// Runs `sql` on the store in `dir`, on a connection of the test's own.

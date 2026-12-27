@@ -9304,6 +9304,54 @@ mod tests {
         }
     }
 
+    /// The ruling 8131433496 on #588: a stored run that ended on its
+    /// request's denial is given again as one that waited on that call
+    /// alone. A call before it that nobody could be asked about has its
+    /// result, so it is not one the run waited on; without one it was, and
+    /// the answer spoke of several calls.
+    #[test]
+    fn app_005_a_rebuilt_end_does_not_wait_on_a_call_refused_when_asked() {
+        use callgate_journal::{Entry, EntryKind};
+        const RUN: &str = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
+        let entry = |kind, data| Entry {
+            run_id: RUN.to_owned(),
+            index: 0,
+            kind,
+            data,
+            prev_hash: None,
+            hash: String::new(),
+        };
+        let ask = |seq: u64| {
+            entry(
+                EntryKind::Decision,
+                json!({"sequence": seq, "verdict": "ask"}),
+            )
+        };
+        let end = json!({"cause": "approval_denied", "approval_id": "apr_2"});
+        let refused = json!({"sequence": 1, "status": "failed", "error_code": "invalid_arguments"});
+        let start = json!({"mode": "code", "user": LOCAL_USER});
+        let mut chain = vec![
+            entry(EntryKind::RunStarted, start),
+            ask(1),
+            entry(EntryKind::Result, refused),
+            ask(2),
+            entry(EntryKind::RunFinished, end),
+        ];
+        let said = |entries: &[Entry]| {
+            let rebuilt = ended_answer_in(RUN, entries).expect("an end");
+            rebuilt.error().text()
+        };
+        let waited_for = |several| {
+            let waited = WaitedFor::Script { several };
+            Rebuilt::refused(RUN, "apr_2", Refusal::Denied, waited)
+                .error()
+                .text()
+        };
+        assert_eq!(said(&chain), waited_for(false));
+        chain.remove(2);
+        assert_eq!(said(&chain), waited_for(true), "the call has no result");
+    }
+
     #[test]
     fn app_006_ended_after_sending_is_errors_md_golden() {
         const RUN: &str = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";

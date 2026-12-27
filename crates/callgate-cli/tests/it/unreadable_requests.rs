@@ -236,6 +236,56 @@ async fn app_005_arguments_too_deep_to_ask_about_are_refused(
     stop(child, client).await;
 }
 
+/// The ruling 8131433496, point 1: such a call was answered, so it has a
+/// result as any call that failed: `failed`, with the code its caller got.
+/// Nobody was asked, so no request is recorded, and nothing was sent. A
+/// script's call cannot nest so deep, so the two ways in are these.
+#[rstest::rstest]
+#[case::direct(Path::Direct)]
+#[case::passthrough(Path::Passthrough)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_a_call_nobody_can_be_asked_about_has_its_result(#[case] path: Path) {
+    let (setup, _books) = path.setup();
+    let (child, client) = setup.serve().await;
+    let answer = answered(path.refund(&client, BOUND + 1)).await;
+    let code = answer.error_code().expect("a code");
+    stop(child, client).await;
+    let entries = crate::support::journal_entries(setup.path()).await;
+    let run_id = &entries
+        .iter()
+        .find(|entry| entry.kind.as_str() == "call")
+        .expect("the call")
+        .run_id;
+    let of = |kind: &str| -> Vec<&Value> {
+        let run = entries.iter().filter(|entry| entry.run_id == *run_id);
+        run.filter(|entry| entry.kind.as_str() == kind)
+            .map(|entry| &entry.data)
+            .collect()
+    };
+    let decisions = of("decision");
+    assert_eq!(decisions.len(), 1, "{path:?}: {decisions:?}");
+    assert_eq!(decisions[0]["verdict"], "ask", "{path:?}");
+    let results = of("result");
+    assert_eq!(results.len(), 1, "{path:?}: {entries:#?}");
+    assert_eq!(results[0]["status"], "failed", "{path:?}: {}", results[0]);
+    assert_eq!(results[0]["error_code"], json!(code), "{path:?}");
+    assert_eq!(results[0]["sequence"], decisions[0]["sequence"]);
+    assert!(results[0].get("reason").is_none(), "{}", results[0]);
+    assert!(of("approval").is_empty(), "{path:?}: a request's record");
+    let ends = of("run_finished");
+    assert_eq!(ends.len(), 1, "{path:?}: {ends:?}");
+    assert_eq!(ends[0]["status"], "rejected", "{path:?}: {}", ends[0]);
+
+    let shown = setup.callgate(&["runs", "show", run_id]);
+    assert_eq!(shown.code, Some(0), "{}", shown.stderr);
+    let line = shown.stdout.lines().find(|line| line.contains("result "));
+    assert!(
+        line.is_some_and(|line| line.contains("failed (invalid_arguments)")),
+        "{path:?}: {}",
+        shown.stdout
+    );
+}
+
 /// Criterion 2, at the bound: the request is made, listed, and what is
 /// approved is what is sent.
 #[rstest::rstest]

@@ -8160,6 +8160,103 @@ mod tests {
         }
     }
 
+    /// The ruling 8131433496 on #588, for a script's call: one that nobody
+    /// can be asked about has its `ask` and a `failed` result with the code
+    /// the script got, no request, and the script's next call is made. It is
+    /// tested at the host's side of a call, since no script gets there: the
+    /// worker refuses arguments that nest over 64 levels or hold a key
+    /// serde_json keeps for itself, and the host refuses a worker's message
+    /// that does.
+    #[tokio::test]
+    async fn app_005_a_scripts_call_refused_when_asked_has_its_result_and_the_next_is_made() {
+        use base64::Engine as _;
+        use callgate_policy::{Rule, Verdict};
+
+        let calls = calls_over_with(
+            Arc::new(MemoryStore::new()),
+            Arc::new(crate::clock::SystemClock),
+            vec![
+                Rule::new("ping-asks", Verdict::Ask).tools(["svc.ping"]),
+                Rule::new("look", Verdict::Allow).tools(["svc.look"]),
+            ],
+        );
+        let ring = crate::approvals::parse_key_ring(
+            &base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
+        )
+        .expect("a ring");
+        let requests = Arc::new(MemoryStore::new());
+        let journal = calls.journal.clone();
+        let engine = crate::approvals::Approvals::new(
+            Arc::new(ring),
+            requests.clone(),
+            journal.clone(),
+            Duration::from_secs(60),
+        );
+        let mut calls = calls.with_approver(Arc::new(Approver::new(Arc::new(engine), journal)));
+        calls.gate = calls.gate.approvals(true);
+        let (ping, mut look) = (ping_tool(), ping_tool());
+        look.name = "look".into();
+        let run_id = calls.start("code", &CallContext::new(), None).await;
+        let mut deep = json!([]);
+        for _ in 1..crate::approvals::MAX_ASKED_DEPTH {
+            deep = json!([deep]);
+        }
+        let asked = Dispatch {
+            caller: Caller::Code,
+            ..direct_call(&run_id, &ping)
+        };
+        let code = match calls
+            .call(asked, json!({"note": deep}), Shaped::whole)
+            .await
+        {
+            CallEnd::Rejected(error) => error.code(),
+            other => panic!("it was not refused: {other:?}"),
+        };
+        let next = Dispatch {
+            caller: Caller::Code,
+            seq: 2,
+            name: "svc.look",
+            ..direct_call(&run_id, &look)
+        };
+        // Allowed, it goes on to its dispatch: these `Calls` have no server.
+        match calls.call(next, json!({}), Shaped::whole).await {
+            CallEnd::Failed(error) => assert_eq!(error.code(), ErrorCode::InternalError),
+            other => panic!("the next call was not made: {other:?}"),
+        }
+        calls.journal().flush().await.expect("flushed");
+        let entries = calls.journal().entries(&run_id).await.expect("the records");
+        let chain: Vec<(&str, Value, Value)> = entries
+            .iter()
+            .filter(|entry| entry.data["sequence"].is_u64())
+            .map(|entry| {
+                let said = if entry.kind == callgate_journal::EntryKind::Decision {
+                    entry.data["verdict"].clone()
+                } else {
+                    json!([entry.data["status"], entry.data["error_code"]])
+                };
+                (entry.kind.as_str(), entry.data["sequence"].clone(), said)
+            })
+            .collect();
+        let none = json!([null, null]);
+        assert_eq!(
+            chain,
+            [
+                ("call", json!(1), none.clone()),
+                ("decision", json!(1), json!("ask")),
+                ("result", json!(1), json!(["failed", code.as_str()])),
+                ("call", json!(2), none),
+                ("decision", json!(2), json!("allow")),
+                ("result", json!(2), json!(["failed", "internal_error"])),
+            ],
+            "{entries:#?}"
+        );
+        let requests = callgate_journal::ApprovalStore::pending_approvals(&*requests, u64::MAX);
+        assert!(
+            requests.await.expect("read").is_empty(),
+            "somebody is asked"
+        );
+    }
+
     /// The fallback: when the start read fails, the call reads once more,
     /// for its taint and its denials together, and decides on that. When
     /// that read fails too, the call fails closed (`taint_unavailable`), as
