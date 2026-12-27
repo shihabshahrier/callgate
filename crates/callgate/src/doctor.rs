@@ -368,6 +368,7 @@ async fn interrupted_runs(loaded: &Loaded, now_ms: u64) -> Option<u64> {
         return None;
     }
     let reader = callgate_journal::JournalReader::open(path).await.ok()?;
+    let reader = crate::runs::proving_gone(reader, path).await;
     let count = reader.interrupted_runs(now_ms).await.ok()?;
     (count > 0).then_some(count)
 }
@@ -2056,6 +2057,7 @@ mod tests {
             claimer: None,
             lease_until_ms: 0,
             live_until_ms: 0,
+            holder: None,
             sealed: vec![1],
             answer: None,
             also: Vec::new(),
@@ -2077,6 +2079,7 @@ mod tests {
         let claim = callgate_journal::Claim {
             claimer: "srv_a".to_owned(),
             now_ms: 10,
+            ..Default::default()
         };
         store
             .take_suspended("run_1", "apr_1", &claim)
@@ -2119,6 +2122,7 @@ mod tests {
         let claim = callgate_journal::Claim {
             claimer: "srv_a".to_owned(),
             now_ms: 10,
+            ..Default::default()
         };
         let row = store
             .take_suspended("run_1", "apr_1", &claim)
