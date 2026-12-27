@@ -1,0 +1,645 @@
+# cargo-about's config for THIRD-PARTY-NOTICES (#451), read by `cargo xtask package
+# notices`, which runs cargo-about 0.9.3 (`cargo install --locked cargo-about --version
+# 0.9.3`) with `--frozen`, and renders the file itself. Never edit THIRD-PARTY-NOTICES by
+# hand: change this file or Cargo.lock, then run the command again.
+#
+# `accepted` is deny.toml's `allow`, in the order that decides every choice: a crate
+# under `A OR B` is taken under the one listed first here (ruling on #451). The short
+# permissive texts come first, so `ISC AND (Apache-2.0 OR ISC)` is taken under ISC alone,
+# as cargo-about takes it. A test holds the two lists equal, and each crate exception
+# below equal to deny.toml's.
+accepted = [
+    "MIT",
+    "ISC",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "BSD-2-Clause",
+    "Zlib",
+    "MIT-0",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+    "BlueOak-1.0.0",
+    "Python-2.0.1",
+]
+# release.md's seven release targets: the closure is their union (ruling 3).
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "x86_64-pc-windows-msvc",
+]
+# Nothing we ship contains a build or a dev dependency (ADR-020).
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+
+# deny.toml's one exception.
+[colored]
+accepted = ["MPL-2.0"]
+
+# --- Clarifications -------------------------------------------------------------------------
+# Each names a license file the crate's own package holds that cargo-about does not match
+# with enough confidence, and pins it by its sha256. The generator takes a clarified
+# crate's texts from these files only. A file that holds no license text (a relative path,
+# or under 256 bytes) cannot be named.
+
+[antlr4rust.clarify]
+license = "BSD-3-Clause"
+[[antlr4rust.clarify.files]]
+path = "LICENSE.txt"
+license = "BSD-3-Clause"
+checksum = "3e1f197b6b221b918470078665608303aeebb27c1f54cd8241873b35f3affa62"
+
+[aws-lc-rs.clarify]
+license = "ISC AND (Apache-2.0 OR ISC)"
+[[aws-lc-rs.clarify.files]]
+path = "LICENSE"
+license = "ISC AND Apache-2.0"
+checksum = "b50b376e7d24a0598488b730c3034ffcd0b58dd36c0913a24b9903a3cfd04bf7"
+
+[aws-lc-sys.clarify]
+license = "ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)"
+[[aws-lc-sys.clarify.files]]
+path = "LICENSE"
+license = "ISC AND Apache-2.0 AND MIT AND BSD-3-Clause"
+checksum = "728536b4160e051f86d7c9c388f704866b3d512cd7df97ac3516c65279523c4e"
+
+[chrono.clarify]
+license = "MIT OR Apache-2.0"
+[[chrono.clarify.files]]
+path = "LICENSE.txt"
+license = "MIT"
+checksum = "946c9835d8034d24404f8cfec5f4654cee5dad17e944afc3d06d742cf2882831"
+
+[constant_time_eq.clarify]
+license = "CC0-1.0 OR MIT-0 OR Apache-2.0"
+[[constant_time_eq.clarify.files]]
+path = "LICENSE-APACHE"
+license = "Apache-2.0"
+checksum = "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+
+[libm.clarify]
+license = "MIT"
+[[libm.clarify.files]]
+path = "LICENSE.txt"
+license = "MIT"
+checksum = "3823dda7cf046602f4b4e77ec8e227863dc4736037cc85bb33d9f19febe16bb7"
+
+[rmcp.clarify]
+license = "Apache-2.0"
+[[rmcp.clarify.files]]
+path = "LICENSE"
+license = "Apache-2.0"
+checksum = "0382b0057770ca05e9c350a50aa3b1c1fea84da0bc81d723bf00b9aa841be58a"
+
+[rpassword.clarify]
+license = "Apache-2.0"
+[[rpassword.clarify.files]]
+path = "LICENSE-APACHE"
+license = "Apache-2.0"
+checksum = "a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9"
+
+[rtoolbox.clarify]
+license = "Apache-2.0"
+[[rtoolbox.clarify.files]]
+path = "LICENSE-APACHE"
+license = "Apache-2.0"
+checksum = "a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9"
+
+# ruff_unicode_names2 declares "(MIT OR Apache-2.0) AND Unicode-DFS-2016", but its
+# data/LICENSE-UNICODE is the Unicode License v3 without its title line ("UNICODE LICENSE
+# V3"), and otherwise byte for byte SPDX's `Unicode-3.0`: the notice names the text by what
+# it is (#451).
+[ruff_unicode_names2.clarify]
+license = "(MIT OR Apache-2.0) AND Unicode-3.0"
+[[ruff_unicode_names2.clarify.files]]
+path = "LICENSE-MIT"
+license = "MIT"
+checksum = "6d3a9431e65e69c73a8923e6517b889d17549b23db406b9ec027710d16af701f"
+[[ruff_unicode_names2.clarify.files]]
+path = "data/LICENSE-UNICODE"
+license = "Unicode-3.0"
+checksum = "f858d5fab15f87699a92876e78d7699a92bdb116b57bf64bf6778c374b5cb0fe"
+
+[ryu.clarify]
+license = "Apache-2.0 OR BSL-1.0"
+[[ryu.clarify.files]]
+path = "LICENSE-APACHE"
+license = "Apache-2.0"
+checksum = "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+
+[sync_wrapper.clarify]
+license = "Apache-2.0"
+[[sync_wrapper.clarify.files]]
+path = "LICENSE"
+license = "Apache-2.0"
+checksum = "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594"
+
+# unicode_names2 declares "(MIT OR Apache-2.0) AND Unicode-DFS-2016", but its
+# data/LICENSE-UNICODE is the Unicode License v3 without its title line ("UNICODE LICENSE
+# V3"), and otherwise byte for byte SPDX's `Unicode-3.0`: the notice names the text by what
+# it is (#451).
+[unicode_names2.clarify]
+license = "(MIT OR Apache-2.0) AND Unicode-3.0"
+[[unicode_names2.clarify.files]]
+path = "LICENSE-MIT"
+license = "MIT"
+checksum = "6d3a9431e65e69c73a8923e6517b889d17549b23db406b9ec027710d16af701f"
+[[unicode_names2.clarify.files]]
+path = "data/LICENSE-UNICODE"
+license = "Unicode-3.0"
+checksum = "f858d5fab15f87699a92876e78d7699a92bdb116b57bf64bf6778c374b5cb0fe"
+
+[windows.clarify]
+license = "MIT OR Apache-2.0"
+[[windows.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[windows-collections.clarify]
+license = "MIT OR Apache-2.0"
+[[windows-collections.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[windows-core.clarify]
+license = "MIT OR Apache-2.0"
+[[windows-core.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[windows-future.clarify]
+license = "MIT OR Apache-2.0"
+[[windows-future.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[windows-implement.clarify]
+license = "MIT OR Apache-2.0"
+[[windows-implement.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[windows-interface.clarify]
+license = "MIT OR Apache-2.0"
+[[windows-interface.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[windows-link.clarify]
+license = "MIT OR Apache-2.0"
+[[windows-link.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[windows-numerics.clarify]
+license = "MIT OR Apache-2.0"
+[[windows-numerics.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[windows-result.clarify]
+license = "MIT OR Apache-2.0"
+[[windows-result.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[windows-strings.clarify]
+license = "MIT OR Apache-2.0"
+[[windows-strings.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[windows-sys.clarify]
+license = "MIT OR Apache-2.0"
+[[windows-sys.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[windows-threading.clarify]
+license = "MIT OR Apache-2.0"
+[[windows-threading.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+# --- Texts from upstream repositories (#451, 8091232157) ------------------------------------
+# For crates whose package holds no license text. cargo-about never sees this part: the
+# generator gives it this file up to the first `[[upstream]]` line. Each entry is for one
+# crate at one version: the file at `path` in `repository` at `commit`, kept at
+# packaging/notices/upstream/<owner>/<name>/<commit>/<path> and pinned by its sha256.
+# `from` says where the commit comes from: the crate's `.cargo_vcs_info.json`, which the
+# generator reads and compares, or `tag <tag>` for a crate published without one. A
+# version bump fails the generation until the entry is renewed.
+
+[[upstream]]
+crate = "cel"
+version = "0.15.0"
+repository = "https://github.com/cel-rust/cel-rust"
+commit = "57b2a7e9b835425be0a7320e6bc0461380843f2d"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "MIT"
+sha256 = "87dd66ad9efb705e70f28a2f9efe4cfaca69073d9ce1447bdece366471c4664f"
+
+[[upstream]]
+crate = "jsonschema-graph"
+version = "0.65.0"
+repository = "https://github.com/Stranger6667/jsonschema"
+commit = "37f9b146aef84fc790b8482a0d24fbeadfe12933"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "MIT"
+sha256 = "117829c3ca21efb132d81a44b55363d395ab8eea18526873bc828da4c0e5f038"
+
+[[upstream]]
+crate = "jsonschema-regex"
+version = "0.65.0"
+repository = "https://github.com/Stranger6667/jsonschema"
+commit = "37f9b146aef84fc790b8482a0d24fbeadfe12933"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "MIT"
+sha256 = "117829c3ca21efb132d81a44b55363d395ab8eea18526873bc828da4c0e5f038"
+
+[[upstream]]
+crate = "jsonschema-value"
+version = "0.65.0"
+repository = "https://github.com/Stranger6667/jsonschema"
+commit = "37f9b146aef84fc790b8482a0d24fbeadfe12933"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "MIT"
+sha256 = "117829c3ca21efb132d81a44b55363d395ab8eea18526873bc828da4c0e5f038"
+
+[[upstream]]
+crate = "monty-alloc"
+version = "1.7.0"
+repository = "https://github.com/pydantic/monty"
+commit = "46a2daa8a6273216bd3969d23576bfcfa998b460"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "MIT"
+sha256 = "5841db47ee6e1f0becafe2d19ca43c08cbc6d2c0952822ccf88cbbf2bd0749bd"
+
+[[upstream]]
+crate = "monty-macros"
+version = "1.7.0"
+repository = "https://github.com/pydantic/monty"
+commit = "46a2daa8a6273216bd3969d23576bfcfa998b460"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "MIT"
+sha256 = "5841db47ee6e1f0becafe2d19ca43c08cbc6d2c0952822ccf88cbbf2bd0749bd"
+
+[[upstream]]
+crate = "monty-type-checking"
+version = "1.7.0"
+repository = "https://github.com/pydantic/monty"
+commit = "46a2daa8a6273216bd3969d23576bfcfa998b460"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "MIT"
+sha256 = "5841db47ee6e1f0becafe2d19ca43c08cbc6d2c0952822ccf88cbbf2bd0749bd"
+
+[[upstream]]
+crate = "monty-types"
+version = "1.7.0"
+repository = "https://github.com/pydantic/monty"
+commit = "46a2daa8a6273216bd3969d23576bfcfa998b460"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "MIT"
+sha256 = "5841db47ee6e1f0becafe2d19ca43c08cbc6d2c0952822ccf88cbbf2bd0749bd"
+
+[[upstream]]
+crate = "opentelemetry"
+version = "0.33.1"
+repository = "https://github.com/open-telemetry/opentelemetry-rust"
+commit = "372ebbc74d4dba71bb9820732f57f7316b4e7a1e"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "Apache-2.0"
+sha256 = "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+
+[[upstream]]
+crate = "opentelemetry_sdk"
+version = "0.33.1"
+repository = "https://github.com/open-telemetry/opentelemetry-rust"
+commit = "372ebbc74d4dba71bb9820732f57f7316b4e7a1e"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "Apache-2.0"
+sha256 = "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+
+[[upstream]]
+crate = "ruff_db"
+version = "0.0.21"
+repository = "https://github.com/astral-sh/ruff"
+commit = "05cdc36a45a29e078c2af9358969d0f576408bef"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "MIT"
+sha256 = "2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18"
+
+[[upstream]]
+crate = "ruff_diagnostics"
+version = "0.0.21"
+repository = "https://github.com/astral-sh/ruff"
+commit = "05cdc36a45a29e078c2af9358969d0f576408bef"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "MIT"
+sha256 = "2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18"
+
+[[upstream]]
+crate = "ruff_index"
+version = "0.0.21"
+repository = "https://github.com/astral-sh/ruff"
+commit = "05cdc36a45a29e078c2af9358969d0f576408bef"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "MIT"
+sha256 = "2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18"
+
+[[upstream]]
+crate = "ruff_macros"
+version = "0.0.21"
+repository = "https://github.com/astral-sh/ruff"
+commit = "05cdc36a45a29e078c2af9358969d0f576408bef"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "MIT"
+sha256 = "2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18"
+
+[[upstream]]
+crate = "ruff_memory_usage"
+version = "0.0.21"
+repository = "https://github.com/astral-sh/ruff"
+commit = "05cdc36a45a29e078c2af9358969d0f576408bef"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "MIT"
+sha256 = "2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18"
+
+[[upstream]]
+crate = "ruff_notebook"
+version = "0.0.21"
+repository = "https://github.com/astral-sh/ruff"
+commit = "05cdc36a45a29e078c2af9358969d0f576408bef"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "MIT"
+sha256 = "2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18"
+
+[[upstream]]
+crate = "ruff_python_ast"
+version = "0.0.21"
+repository = "https://github.com/astral-sh/ruff"
+commit = "05cdc36a45a29e078c2af9358969d0f576408bef"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "MIT"
+sha256 = "2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18"
+
+[[upstream]]
+crate = "ruff_python_codegen"
+version = "0.0.21"
+repository = "https://github.com/astral-sh/ruff"
+commit = "05cdc36a45a29e078c2af9358969d0f576408bef"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "MIT"
+sha256 = "2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18"
+
+[[upstream]]
+crate = "ruff_python_edits"
+version = "0.0.21"
+repository = "https://github.com/astral-sh/ruff"
+commit = "05cdc36a45a29e078c2af9358969d0f576408bef"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "MIT"
+sha256 = "2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18"
+
+[[upstream]]
+crate = "ruff_python_importer"
+version = "0.0.21"
+repository = "https://github.com/astral-sh/ruff"
+commit = "05cdc36a45a29e078c2af9358969d0f576408bef"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "MIT"
+sha256 = "2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18"
+
+[[upstream]]
+crate = "ruff_python_literal"
+version = "0.0.21"
+repository = "https://github.com/astral-sh/ruff"
+commit = "05cdc36a45a29e078c2af9358969d0f576408bef"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "MIT"
+sha256 = "2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18"
+
+[[upstream]]
+crate = "ruff_python_parser"
+version = "0.0.21"
+repository = "https://github.com/astral-sh/ruff"
+commit = "05cdc36a45a29e078c2af9358969d0f576408bef"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "MIT"
+sha256 = "2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18"
+
+[[upstream]]
+crate = "ruff_python_stdlib"
+version = "0.0.21"
+repository = "https://github.com/astral-sh/ruff"
+commit = "05cdc36a45a29e078c2af9358969d0f576408bef"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "MIT"
+sha256 = "2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18"
+
+[[upstream]]
+crate = "ruff_python_trivia"
+version = "0.0.21"
+repository = "https://github.com/astral-sh/ruff"
+commit = "05cdc36a45a29e078c2af9358969d0f576408bef"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "MIT"
+sha256 = "2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18"
+
+[[upstream]]
+crate = "ruff_ranged_value"
+version = "0.0.21"
+repository = "https://github.com/astral-sh/ruff"
+commit = "05cdc36a45a29e078c2af9358969d0f576408bef"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "MIT"
+sha256 = "2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18"
+
+[[upstream]]
+crate = "ruff_source_file"
+version = "0.0.21"
+repository = "https://github.com/astral-sh/ruff"
+commit = "05cdc36a45a29e078c2af9358969d0f576408bef"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "MIT"
+sha256 = "2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18"
+
+[[upstream]]
+crate = "ruff_text_size"
+version = "0.0.21"
+repository = "https://github.com/astral-sh/ruff"
+commit = "05cdc36a45a29e078c2af9358969d0f576408bef"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "MIT"
+sha256 = "2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18"
+
+[[upstream]]
+crate = "ty_combine"
+version = "0.0.21"
+repository = "https://github.com/astral-sh/ruff"
+commit = "05cdc36a45a29e078c2af9358969d0f576408bef"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "MIT"
+sha256 = "2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18"
+
+[[upstream]]
+crate = "ty_module_resolver"
+version = "0.0.21"
+repository = "https://github.com/astral-sh/ruff"
+commit = "05cdc36a45a29e078c2af9358969d0f576408bef"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "MIT"
+sha256 = "2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18"
+
+[[upstream]]
+crate = "ty_python_core"
+version = "0.0.21"
+repository = "https://github.com/astral-sh/ruff"
+commit = "05cdc36a45a29e078c2af9358969d0f576408bef"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "MIT"
+sha256 = "2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18"
+
+[[upstream]]
+crate = "ty_python_semantic"
+version = "0.0.21"
+repository = "https://github.com/astral-sh/ruff"
+commit = "05cdc36a45a29e078c2af9358969d0f576408bef"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "MIT"
+sha256 = "2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18"
+
+[[upstream]]
+crate = "ty_site_packages"
+version = "0.0.21"
+repository = "https://github.com/astral-sh/ruff"
+commit = "05cdc36a45a29e078c2af9358969d0f576408bef"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "MIT"
+sha256 = "2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18"
+
+[[upstream]]
+crate = "ty_static"
+version = "0.0.21"
+repository = "https://github.com/astral-sh/ruff"
+commit = "05cdc36a45a29e078c2af9358969d0f576408bef"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "MIT"
+sha256 = "2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18"
+
+[[upstream]]
+crate = "ty_vendored"
+version = "0.0.21"
+repository = "https://github.com/astral-sh/ruff"
+commit = "05cdc36a45a29e078c2af9358969d0f576408bef"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "MIT"
+sha256 = "2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18"
+
+[[upstream]]
+crate = "uuid-simd"
+version = "0.8.0"
+repository = "https://github.com/Nugine/simd"
+commit = "d74c030d9dc4f3cae02146d1f497ff62726ef09a"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "MIT"
+sha256 = "71674605ec4c087fe9eb534e3e4f9e26eb2e4aabcd76a29fd156c6a844d44b3d"
+
+[[upstream]]
+crate = "vsimd"
+version = "0.8.0"
+repository = "https://github.com/Nugine/simd"
+commit = "d74c030d9dc4f3cae02146d1f497ff62726ef09a"
+from = ".cargo_vcs_info.json"
+path = "LICENSE"
+license = "MIT"
+sha256 = "71674605ec4c087fe9eb534e3e4f9e26eb2e4aabcd76a29fd156c6a844d44b3d"
+
+[[upstream]]
+crate = "sqlx-core"
+version = "0.9.0"
+repository = "https://github.com/launchbadge/sqlx"
+commit = "003b698e99e024f3621b8043a2426fde5b741171"
+from = ".cargo_vcs_info.json"
+path = "LICENSE-MIT"
+license = "MIT"
+sha256 = "5abbdd842310c8f1650fcde3a5a51a3e09412b9e5a6eea87519e0db9e32b339d"
+
+[[upstream]]
+crate = "sqlx-sqlite"
+version = "0.9.0"
+repository = "https://github.com/launchbadge/sqlx"
+commit = "003b698e99e024f3621b8043a2426fde5b741171"
+from = ".cargo_vcs_info.json"
+path = "LICENSE-MIT"
+license = "MIT"
+sha256 = "5abbdd842310c8f1650fcde3a5a51a3e09412b9e5a6eea87519e0db9e32b339d"
+
+# --- Taken under Apache-2.0 with no text of its own ------------------------------------------
+# xtask reads these, and cargo-about is not given them (it refuses a clarification that names
+# no file). An entry is for one crate at one version, so a version bump fails the generation
+# until it is renewed. The generator allows it only when the crate offers Apache-2.0, its
+# package holds no NOTICE, no COPYRIGHT and no Apache-2.0 text, and another crate ships an
+# Apache-2.0 text for THIRD-PARTY-NOTICES to point it to (the architect's answers 8098896493
+# on #451 and 8107511683 on #547).
+#
+# dunce 1.0.5 offers "CC0-1.0 OR MIT-0 OR Apache-2.0" and packages the text of one of them,
+# CC0-1.0's (LICENSE), which we do not take. Neither its package nor its repository at the
+# published commit holds an Apache-2.0 text, and it packages no NOTICE. It is taken under
+# Apache-2.0, which is allowed and which `accepted` picks: that text is the same file for
+# every project and holds no copyright line, so no text is fetched for it. deny.toml needs
+# nothing for it.
+[[apache-without-text]]
+crate = "dunce"
+version = "1.0.5"

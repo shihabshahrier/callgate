@@ -56,11 +56,9 @@ allow = [
     # session snapshots), are BlueOak-1.0.0: permissive and OSI approved.
     # Approved by the architect on #27.
     "BlueOak-1.0.0",
-    # unicode_names2 4.0 (monty 1.7) and ruff_unicode_names2 0.0.21 (via
-    # ruff_python_parser 0.0.21, monty's parser) are "(MIT OR Apache-2.0) AND
-    # Unicode-DFS-2016"; the Unicode data license is permissive and OSI approved.
-    # Approved by the architect on #27.
-    "Unicode-DFS-2016",
+    # Unicode-DFS-2016 is no longer here: the two crates that declare it,
+    # unicode_names2 and ruff_unicode_names2, ship the Unicode License v3 and
+    # are clarified below (#451). Any other crate that declares it fails.
     # O21, allowed by the owner on 2026-12-24 (#1; ADR-020). monty 1.7 is
     # "MIT AND Python-2.0.1": it embeds three CPython standard modules, and it
     # ships in callgate-worker only. The PSF License asks that its terms and
@@ -80,6 +78,28 @@ unused-allowed-license = "allow"
 [[licenses.exceptions]]
 crate = "colored"
 allow = ["MPL-2.0"]
+
+# Each clarification below pins its file by cargo-deny's hash of it: xxHash32,
+# seed 0, of the file with LF line ends and a final newline. When the file
+# changes, the clarification no longer applies, and cargo-deny checks the
+# crate's own `license` again without a word. A wrong hash is ignored the same
+# way, so whoever renews a clarification computes the hash of the file
+# itself, normalized so (#451).
+
+# unicode_names2 4.0 (monty 1.7) and ruff_unicode_names2 0.0.21 (via
+# ruff_python_parser 0.0.21, monty's parser) declare "(MIT OR Apache-2.0) AND
+# Unicode-DFS-2016", but data/LICENSE-UNICODE is the Unicode License v3
+# (SPDX `Unicode-3.0`) without its title line, so they are clarified as that
+# (#451). Unicode-3.0 is permissive and OSI approved.
+[[licenses.clarify]]
+crate = "unicode_names2@4.0.0"
+expression = "(MIT OR Apache-2.0) AND Unicode-3.0"
+license-files = [{ path = "data/LICENSE-UNICODE", hash = 0x43265414 }]
+
+[[licenses.clarify]]
+crate = "ruff_unicode_names2@0.0.21"
+expression = "(MIT OR Apache-2.0) AND Unicode-3.0"
+license-files = [{ path = "data/LICENSE-UNICODE", hash = 0x43265414 }]
 
 [bans]
 # Two versions of one crate must be a visible decision (decisions.md, crate stack):
