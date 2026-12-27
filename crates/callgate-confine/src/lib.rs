@@ -8,8 +8,9 @@
 //! 2. resource limits: no new processes (not on macOS, where Seatbelt
 //!    denies them), no core files, no more than the three standard
 //!    descriptors, a bounded address space and CPU time. On macOS the
-//!    address space is bounded from Darwin 24.4 (macOS 15.4) only, counted
-//!    from what the process has mapped by then ([`address_space_rule`]).
+//!    address space is bounded only by an aarch64 build from Darwin 24.4
+//!    (macOS 15.4), counted from what the process has mapped by then
+//!    ([`address_space_rule`]).
 //!    Once set, the address-space limit is checked from both sides (#584):
 //!    the room under it is where the limit says it is;
 //! 3. on Linux, `no_new_privs`, Landlock with every file-system and network
@@ -41,7 +42,8 @@ pub mod space;
 pub struct Limits {
     /// The address space it may use, in bytes (`RLIMIT_AS`). On macOS it
     /// is counted on top of what the process has mapped when it confines
-    /// itself, and only from Darwin 24.4 ([`address_space_rule`]).
+    /// itself, and only in an aarch64 build from Darwin 24.4
+    /// ([`address_space_rule`]).
     pub address_space_bytes: u64,
     /// The CPU seconds over its life (`RLIMIT_CPU`): a backstop, since the
     /// host bounds each request on its own.
@@ -247,16 +249,22 @@ fn check_address_space(
     }
 }
 
-/// What a macOS kernel release allows for the address-space limit (#584,
-/// the ruling 8128469216).
+/// What a macOS build and kernel release allow for the address-space limit
+/// (#584, the rulings 8128469216 and 8130926689).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddressSpaceRule {
-    /// Darwin 24.4 (macOS 15.4) or later: the limit is set and checked.
+    /// An aarch64 build on Darwin 24.4 (macOS 15.4) or later: the limit is
+    /// set and checked.
     Bounded,
-    /// An older release: no limit is set, which is a named platform limit
-    /// (`doctor` and `check` say so). An exec under a limit can panic its
-    /// kernel.
-    Unbounded,
+    /// An aarch64 build on an older release: no limit is set, which is a
+    /// named platform limit (`doctor` and `check` say so). An exec under a
+    /// limit can panic its kernel.
+    UnboundedRelease,
+    /// A build for another architecture, on any release: no limit is set,
+    /// a named platform limit too (#623). Under Rosetta 2 `setrlimit`
+    /// refuses the limit an x86_64 worker sets (`EINVAL`), and none has run
+    /// on an Intel Mac.
+    UnboundedArchitecture,
 }
 
 /// The first Darwin release whose kernel fails an exec that does not fit
@@ -264,15 +272,20 @@ pub enum AddressSpaceRule {
 /// (xnu-11417.101.15).
 pub const BOUNDED_FROM: (u64, u64) = (24, 4);
 
-/// The rule for the kernel release `release`, as `kern.osrelease` (and
-/// `uname -r`) gives it: three decimal numbers, each written without a
-/// leading zero, parsed strictly. It is an allow rule: only the releases
-/// known to be safe, from [`BOUNDED_FROM`], get the limit. `None` for a
-/// string that does not parse, on which a process does no work: no real
-/// Mac gives one, and a wrong guess must not set the limit where an exec
-/// under it is not safe.
+/// The rule for a build for `arch`, as [`std::env::consts::ARCH`] gives it,
+/// on the kernel release `release`, as `kern.osrelease` (and `uname -r`)
+/// gives it: three decimal numbers, each written without a leading zero,
+/// parsed strictly. It is an allow rule: only an `aarch64` build, on the
+/// releases known to be safe, from [`BOUNDED_FROM`], gets the limit. Any
+/// other build gets none, whatever its release. `None` for an aarch64
+/// build's release that does not parse, on which a process does no work:
+/// no real Mac gives one, and a wrong guess must not set the limit where an
+/// exec under it is not safe.
 #[must_use]
-pub fn address_space_rule(release: &str) -> Option<AddressSpaceRule> {
+pub fn address_space_rule(arch: &str, release: &str) -> Option<AddressSpaceRule> {
+    if arch != "aarch64" {
+        return Some(AddressSpaceRule::UnboundedArchitecture);
+    }
     let number = |part: &str| {
         let digits = !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
         let leading_zero = part.len() > 1 && part.starts_with('0');
@@ -290,7 +303,7 @@ pub fn address_space_rule(release: &str) -> Option<AddressSpaceRule> {
     Some(if (major, minor) >= BOUNDED_FROM {
         AddressSpaceRule::Bounded
     } else {
-        AddressSpaceRule::Unbounded
+        AddressSpaceRule::UnboundedRelease
     })
 }
 
@@ -338,19 +351,23 @@ mod macos {
         AddressSpaceRule, ConfineError, SELF_CHECK, address_space_rule, check_address_space, failed,
     };
 
-    /// The address-space limit on macOS (#584, the ruling 8128469216), by
-    /// the kernel's release: from Darwin 24.4, `bytes` on top of what the
+    /// The address-space limit on macOS (#584, the rulings 8128469216 and
+    /// 8130926689), by the build's architecture and the kernel's release:
+    /// for an aarch64 build from Darwin 24.4, `bytes` on top of what the
     /// process has mapped now, soft and hard limits equal, then the
-    /// two-sided self-check; on an older release none; on a release that
-    /// does not parse, the process stops.
+    /// two-sided self-check; on an older release, or for any other build,
+    /// none; on a release that does not parse, an aarch64 build's process
+    /// stops.
     pub(super) fn limit_address_space(bytes: u64) -> Result<(), ConfineError> {
         let release = kernel_release()?;
-        match address_space_rule(&release) {
+        match address_space_rule(std::env::consts::ARCH, &release) {
             None => Err(failed(
                 "the kernel's release",
                 format!("{release:?} is not three decimal numbers"),
             )),
-            Some(AddressSpaceRule::Unbounded) => Ok(()),
+            Some(AddressSpaceRule::UnboundedRelease | AddressSpaceRule::UnboundedArchitecture) => {
+                Ok(())
+            }
             Some(AddressSpaceRule::Bounded) => {
                 let mapped = size()?;
                 let limit = mapped.checked_add(bytes).ok_or_else(|| {

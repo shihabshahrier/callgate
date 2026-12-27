@@ -490,8 +490,9 @@ fn check(path: &Path, default: bool, output: Output) -> ExitCode {
                 .ok()
                 .map(|loaded| callgate::protected::Protected::of(&loaded, &cwd, home.as_deref()));
             let mut warnings = summary.warnings.clone();
-            // #584, the ruling 8128469216: a macOS before 15.4 bounds no
-            // worker's address space.
+            // #584, the rulings 8128469216 and 8130926689: a macOS before
+            // 15.4, or a build for another architecture than aarch64, bounds
+            // no worker's address space.
             if let Some(unbounded) = callgate::doctor::unbounded_address_space() {
                 warnings.push(Diagnostic {
                     file: None,
