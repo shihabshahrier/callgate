@@ -212,7 +212,7 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         // Advisories are their own job (#343).
         command(
             "cargo-deny",
-            minutes(10),
+            minutes(20),
             "cargo",
             &["deny", "--locked", "check", "bans", "licenses", "sources"],
             None,
@@ -220,7 +220,7 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         ),
         command(
             "cargo-deny: the worker's dependency allowlist",
-            minutes(10),
+            minutes(20),
             "cargo",
             &["xtask", "worker-deps"],
             None,
@@ -228,7 +228,7 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         ),
         command(
             "cargo-deny: the type checker's dependency allowlist",
-            minutes(10),
+            minutes(20),
             "cargo",
             &["xtask", "typecheck-deps"],
             None,
@@ -236,9 +236,19 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         ),
         command(
             "cargo-deny: no jsonschema outside the schema worker",
-            minutes(10),
+            minutes(20),
             "cargo",
             &["xtask", "schema-deps"],
+            None,
+            &[],
+        ),
+        // #451: needs cargo-about 0.9.3 on the PATH (RUNNER_SETUP installs it
+        // on a runner).
+        command(
+            "cargo-deny: THIRD-PARTY-NOTICES is current",
+            minutes(20),
+            "cargo",
+            &["xtask", "package", "notices", "--check"],
             None,
             &[],
         ),
@@ -885,13 +895,24 @@ mod tests {
         "jq -e 'to_entries | all(.[]; .value.result == \"success\" or (.key == \"dco\" and .value.result == \"skipped\"))' <<< \"$NEEDS\"",
     ];
 
+    /// Commands of the jobs that run after `pass`, on pushes to main and on
+    /// a dispatch, that `cargo xtask ci` does not run: the release-depth
+    /// tests (#567), a release build that the nightly runs on its own.
+    const AFTER_THE_PASS: &[&str] =
+        &["cargo nextest run --release --locked --profile release-depth"];
+
     const RUNNER_SETUP: &[&str] = &[
         // Each Linux job's measure of its own disk use (#534, criterion 7).
         "bash .github/scripts/disk-use.sh start",
         "bash .github/scripts/disk-use.sh report",
+        // In the jobs that check out the head, which may lack the script.
+        "bash .github/scripts/disk-use.sh start || true",
+        "bash .github/scripts/disk-use.sh report || true",
         "rustup toolchain install",
         "rustup toolchain install nightly-2026-10-31 --profile minimal",
         "cargo +nightly-2026-10-31 install --locked cargo-fuzz@0.13.2",
+        "cargo install --locked cargo-about --version 0.9.3 --features cli",
+        "cargo fetch --locked",
     ];
 
     /// The shell block of `ci.yml`'s pending-snapshot step, which
@@ -1149,6 +1170,7 @@ jobs:
         for ci in &commands {
             if RUNNER_SETUP.contains(&ci.command.as_str())
                 || SPLIT_ONLY.contains(&ci.command.as_str())
+                || AFTER_THE_PASS.contains(&ci.command.as_str())
             {
                 continue;
             }

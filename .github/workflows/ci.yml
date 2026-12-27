@@ -11,9 +11,10 @@
 # Jobs at once (#534, criterion 8): the first stage is the 11 jobs that need
 # nothing. The shards wait for `build` and every first-stage job but `clippy`
 # and `fuzz-build`, so at most those 2 and the 12 shards run together. `pass`
-# waits for all of them, and the platforms (main and dispatch only) wait for
-# `pass`. So a pass never runs more than 14 jobs at once, and two passes fit
-# in the account's 40 (testing.md, "CI on GitHub's runners").
+# waits for all of them, and the platforms and release-depth (main and
+# dispatch only) wait for `pass`. So a pass never runs more than 14 jobs at
+# once, and two passes fit in the account's 40 (testing.md, "CI on GitHub's
+# runners").
 #
 # Who gets a pass: every pull request, drafts too, on each push. A pull request
 # from a fork runs only after a maintainer approves its run (a repository
@@ -269,7 +270,7 @@ jobs:
   deny:
     name: cargo-deny
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -292,6 +293,11 @@ jobs:
       - run: cargo xtask typecheck-deps
       # ADR-019: only the schema worker links jsonschema (#347).
       - run: cargo xtask schema-deps
+      # #451: THIRD-PARTY-NOTICES is what Cargo.lock and about.toml make, with
+      # the pinned cargo-about, offline, from the downloaded crate sources.
+      - run: cargo install --locked cargo-about --version 0.9.3 --features cli
+      - run: cargo fetch --locked
+      - run: cargo xtask package notices --check
       - name: Peak disk use
         if: always()
         run: bash .github/scripts/disk-use.sh report
@@ -313,8 +319,10 @@ jobs:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
+      # This job checks out the head, which may be older than disk-use.sh,
+      # so its lines cannot fail the job.
       - name: Measure the disk use from here (#534)
-        run: bash .github/scripts/disk-use.sh start
+        run: bash .github/scripts/disk-use.sh start || true
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
@@ -327,7 +335,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
       - name: Peak disk use
         if: always()
-        run: bash .github/scripts/disk-use.sh report
+        run: bash .github/scripts/disk-use.sh report || true
 
   # The harness conformance suite (BEN-005, #236): each self-test runs the
   # reference harness end to end. The two harnesses' lint is here too.
@@ -421,8 +429,10 @@ jobs:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
+      # This job checks out the head, which may be older than disk-use.sh,
+      # so its lines cannot fail the job.
       - name: Measure the disk use from here (#534)
-        run: bash .github/scripts/disk-use.sh start
+        run: bash .github/scripts/disk-use.sh start || true
       - name: Lint and test the DCO check
         run: |
           shellcheck .github/scripts/*.sh
@@ -445,7 +455,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       - name: Peak disk use
         if: always()
-        run: bash .github/scripts/disk-use.sh report
+        run: bash .github/scripts/disk-use.sh report || true
 
   # Changelog fragments (changelog.d/README.md; workflow.md, "Definition of done").
   changelog:
@@ -460,8 +470,10 @@ jobs:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
+      # This job checks out the head, which may be older than disk-use.sh,
+      # so its lines cannot fail the job.
       - name: Measure the disk use from here (#534)
-        run: bash .github/scripts/disk-use.sh start
+        run: bash .github/scripts/disk-use.sh start || true
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - name: Every fragment is well formed
@@ -474,7 +486,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
       - name: Peak disk use
         if: always()
-        run: bash .github/scripts/disk-use.sh report
+        run: bash .github/scripts/disk-use.sh report || true
 
   # The Rust tests, from the build job's archive, one hash partition per
   # shard. nextest.toml's setup scripts run cargo build, so a shard runs a
@@ -701,3 +713,34 @@ jobs:
       - name: The real OS keychain (macOS)
         if: runner.os == 'macOS'
         run: cargo nextest run -p callgate-secrets --run-ignored only -E 'test(real_keychain)'
+
+  # #567, criterion 5: the plan's and the worker's depth and token tests in a
+  # release build, whose stack for a parse differs from debug's (the pass
+  # builds debug only). On pushes to main and on a dispatch, after the pass
+  # like the platforms, so it never adds to a pass's jobs at once. The same
+  # command as the nightly's "release depth" step.
+  release-depth:
+    needs: [pass]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    name: release-depth
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Measure the disk use from here (#534)
+        run: bash .github/scripts/disk-use.sh start
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: cargo-nextest@0.9.149
+          fallback: none
+      - name: The depth and token tests in release
+        run: cargo nextest run --release --locked --profile release-depth
+      - name: Peak disk use
+        if: always()
+        run: bash .github/scripts/disk-use.sh report
