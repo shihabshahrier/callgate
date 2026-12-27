@@ -116,19 +116,72 @@ pub(crate) fn reading_from(old: &Path, new: &Path) -> Result<Reading, String> {
 pub fn migrate(path: &Path) -> Result<Option<Migration>, String> {
     match crate::config::default_journal_path() {
         Some(default) if default == path => {
-            let moved = migrate_from(&path.with_file_name(OLD_NAME), path)?;
-            if let Some(migration) = &moved {
-                tracing::info!(
-                    from = %migration.from.display(),
-                    to = %migration.to.display(),
-                    moved = ?migration.moved,
-                    "store_migrated: the default journal has its new name"
-                );
-            }
-            Ok(moved)
+            logged(migrate_from(&path.with_file_name(OLD_NAME), path)?)
         }
         _ => Ok(None),
     }
+}
+
+/// [`migrate`], as `serve`'s start runs it, inside its journal step's
+/// limit (R2 of the architect's read of #562): the lock is tried, and while
+/// another process holds it, the wait is a sleep on the runtime. So the
+/// step's limit can end the wait, and no thread is left blocked on a lock
+/// that is never let go.
+pub(crate) async fn migrate_waiting(path: &Path) -> Result<Option<Migration>, String> {
+    match crate::config::default_journal_path() {
+        Some(default) if default == path => {
+            let old = path.with_file_name(OLD_NAME);
+            if !exists(&old)? {
+                return Ok(None);
+            }
+            let (lock, lock_path) = lock_file(path)?;
+            loop {
+                match lock.try_lock() {
+                    Ok(()) => break,
+                    Err(std::fs::TryLockError::WouldBlock) => {
+                        tokio::time::sleep(LOCK_RETRY).await;
+                    }
+                    Err(std::fs::TryLockError::Error(error)) => {
+                        return Err(format!("cannot lock {}: {error}", lock_path.display()));
+                    }
+                }
+            }
+            let moved = move_files(&old, path);
+            let _ = lock.unlock();
+            logged(moved?)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// How often [`migrate_waiting`] tries a lock another process holds.
+const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// `moved`, logged when the journal was moved.
+fn logged(moved: Option<Migration>) -> Result<Option<Migration>, String> {
+    if let Some(migration) = &moved {
+        tracing::info!(
+            from = %migration.from.display(),
+            to = %migration.to.display(),
+            moved = ?migration.moved,
+            "store_migrated: the default journal has its new name"
+        );
+    }
+    Ok(moved)
+}
+
+/// The lock `<new>.lock`, opened (made when missing, readable only by this
+/// user), and its path.
+fn lock_file(new: &Path) -> Result<(std::fs::File, PathBuf), String> {
+    let lock_path = with_suffix(new, ".lock");
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let lock = options
+        .open(&lock_path)
+        .map_err(|error| format!("cannot open {}: {error}", lock_path.display()))?;
+    Ok((lock, lock_path))
 }
 
 /// Moves the journal `old`, with its side files, to `new`, under the lock
@@ -139,14 +192,7 @@ pub(crate) fn migrate_from(old: &Path, new: &Path) -> Result<Option<Migration>, 
     if !exists(old)? {
         return Ok(None);
     }
-    let lock_path = with_suffix(new, ".lock");
-    let mut options = OpenOptions::new();
-    options.create(true).truncate(false).write(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let lock = options
-        .open(&lock_path)
-        .map_err(|error| format!("cannot open {}: {error}", lock_path.display()))?;
+    let (lock, lock_path) = lock_file(new)?;
     lock.lock()
         .map_err(|error| format!("cannot lock {}: {error}", lock_path.display()))?;
     let moved = move_files(old, new);
