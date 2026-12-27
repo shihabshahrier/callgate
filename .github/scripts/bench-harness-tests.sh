@@ -20,7 +20,26 @@ set -uo pipefail
 
 cd "$(dirname "$0")/../../bench" || exit 1
 
+# On GitHub's runners each part runs in jobs of its own (#534):
+# CALLGATE_BENCH_PART=workers runs only the first, serial only the second,
+# and without it both run. A job's shard, CALLGATE_BENCH_SHARD, reaches
+# pytest through the environment (bench/tests/harness_shard.py).
+part=${CALLGATE_BENCH_PART-both}
+case $part in
+    workers | serial) ;;
+    both) [ -z "${CALLGATE_BENCH_PART+set}" ] || part=wrong ;;
+    *) part=wrong ;;
+esac
+if [ "$part" = wrong ]; then
+    echo "bench-harness-tests: CALLGATE_BENCH_PART is '${CALLGATE_BENCH_PART}': it must be workers or serial, or unset for both" >&2
+    exit 2
+fi
+
 status=0
-uv run --locked pytest -q -m "not serial" -n 6 --dist worksteal || status=$?
-uv run --locked pytest -q -m serial || status=$?
+if [ "$part" != serial ]; then
+    uv run --locked pytest -q -m "not serial" -n 6 --dist worksteal || status=$?
+fi
+if [ "$part" != workers ]; then
+    uv run --locked pytest -q -m serial || status=$?
+fi
 exit "$status"
