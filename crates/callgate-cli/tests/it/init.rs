@@ -2109,6 +2109,31 @@ fn assert_codex_entry(servers_part: &str, config: &Path) {
     assert_callgate_entry(&parsed["mcp_servers"], config);
 }
 
+/// The entry `init` puts in a Codex file is TOML put together by hand:
+/// with a `--config` path that holds quotes and a backslash, it still
+/// parses to exactly that path (8114147416). On Windows, which allows no
+/// `"` in a name, a `'` and the path's own backslashes.
+#[test]
+fn con_002_a_config_path_with_a_quote_and_a_backslash_is_written_to_codex_as_that_path() {
+    let machine = Machine::new().with_codex();
+    let name = if cfg!(windows) {
+        "conf 'q'"
+    } else {
+        "conf \"q\" 'sq' back\\slash"
+    };
+    let dir = machine.project.path().join(name);
+    std::fs::create_dir(&dir).expect("mkdir");
+    let config = dir.join("gate.toml");
+    let given = config.display().to_string();
+
+    let result = machine.init(&["--client", "codex", "--config", &given]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert!(config.exists(), "no config at {given}");
+    let text = std::fs::read_to_string(machine.codex_user()).expect("read");
+    assert_codex_entry(&codex_servers_part(&text), &config);
+}
+
 #[test]
 fn con_002_imports_codex_servers_into_a_valid_callgate_toml() {
     let machine = Machine::new().with_claude_code().with_codex();
