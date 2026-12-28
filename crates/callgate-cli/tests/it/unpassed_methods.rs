@@ -466,8 +466,12 @@ async fn gat_001_resources_prompts_and_completions_are_method_not_found_over_htt
     }
     let pong = answer_to(3, request(3, "tools/call", ping())).await;
     assert!(pong.to_string().contains("pong"), "the second call: {pong}");
-    let _ = child.start_kill();
-    let _ = child.wait().await;
+    // Stopped in order, never killed, before the journal is read: the
+    // result and the run's end are queued behind the answer (data.md), so a
+    // kill could cut the second run's records (the ruling 8148890654 on
+    // #579).
+    crate::durable_resume::sigterm(&child);
+    crate::durable_resume::exited_in_order(&mut child, "http").await;
     assert_nothing_passed("http", &project).await;
 }
 
