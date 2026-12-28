@@ -2,11 +2,11 @@
 source: crates/callgate-cli/tests/it/model_errors.rs
 expression: "normalize(&golden, setup.dir.path())"
 ---
-server_unavailable: The call to `mute.ping` failed: server `mute` is unavailable. callgate started the server, and it did not answer within 1 s (`timeout` in its config). The call may or may not have taken effect; check before you repeat it.
+server_unavailable: The call to `mute.ping` failed: server `mute` is unavailable. The server did not answer within 1 s when callgate started or connected to it (`timeout` in its config). The call may or may not have taken effect; check before you repeat it.
 
 {
   "code": "server_unavailable",
   "message": "The call to `mute.ping` failed: server `mute` is unavailable.",
   "next": "The call may or may not have taken effect; check before you repeat it.",
-  "reason": "callgate started the server, and it did not answer within 1 s (`timeout` in its config)."
+  "reason": "The server did not answer within 1 s when callgate started or connected to it (`timeout` in its config)."
 }
