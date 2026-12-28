@@ -24,6 +24,9 @@ serde_json.workspace = true
 # sequence"), removed with the worker.
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "process", "rt", "sync", "time", "macros"] }
+# A full registry of the children the exit's kill reads is said once, at
+# `warn` (#385).
+tracing.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # Signal numbers: SIGSYS (a seccomp kill) and SIGXCPU (RLIMIT_CPU).

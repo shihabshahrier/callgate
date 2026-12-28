@@ -168,8 +168,9 @@ struct PlanItemSite {
     position_names: Vec<Option<String>>,
     /// Its tool's stub table ([`PlanItem::parameters`]).
     parameters: Vec<(String, String)>,
-    /// Whether the request shows one of its positions or mappings redacted
-    /// (#512), set with them by [`shown_plan_arguments`].
+    /// Whether the request shows anything of it redacted, a keyword, a
+    /// position or a mapping, whatever hid it (#512, #614), set with them by
+    /// [`shown_plan_arguments`].
     redacted: bool,
 }
 
@@ -224,7 +225,7 @@ fn shown_plan_arguments(
             journal.bind_arguments_hiding(&asked.arguments, &hide)
         })
         .collect::<Result<Vec<Shown>, NoMacKey>>()?;
-    for ((shown, _, keys), site) in bound.iter_mut().zip(sites) {
+    for ((shown, args, keys), site) in bound.iter_mut().zip(sites) {
         let names: Vec<String> = site
             .dynamic
             .iter()
@@ -252,7 +253,11 @@ fn shown_plan_arguments(
         }
         // Its positions and mappings (#403), redacted as its keywords are
         // (#512), a dynamic one's expression cut only once it is redacted.
-        let mut redacted = false;
+        // Its keywords bind by MAC exactly when their redaction hid one, by
+        // a path, a hidden keyword or a loaded value. The binding itself is
+        // not recorded for a site with a dynamic argument, so the flag is
+        // (#614).
+        let mut redacted = matches!(args, BoundArgs::Mac(_));
         for (index, unnamed) in site.site.positional.iter_mut().enumerate() {
             let name = site.position_names.get(index).cloned().flatten();
             let how = name.as_deref().map_or(Unkeyed::Unnamed, Unkeyed::Named);
@@ -1783,8 +1788,9 @@ impl Approvals {
                     // without them is one from before #403.
                     fields.insert("positional".into(), unnamed_json(&site.positional));
                     fields.insert("mapping".into(), unnamed_json(&site.mapping));
-                    // Whether one of them is shown redacted, which its
-                    // record says (#512); only when one is.
+                    // Whether anything of the site is shown redacted, which
+                    // its record says (#512); only when something is. The
+                    // name is from when its keywords were not counted (#614).
                     if *redacted {
                         fields.insert("unkeyed_redacted".into(), json!(true));
                     }
@@ -6778,6 +6784,115 @@ mod tests {
                 pending.text
             );
         }
+    }
+
+    /// #614: a plan item's record says `"redacted": true` when anything in
+    /// its site is shown redacted, whatever hid it. Here one keyword of a
+    /// site with a dynamic argument is the only thing hidden: the dynamic
+    /// one, by a path that names it, by one that goes below it, or because
+    /// its expression holds a loaded secret; or a literal one beside it that
+    /// holds a loaded secret (the ruling 8131748348). Such a site binds
+    /// nothing, so no MAC says it either. With nothing hidden the item has no
+    /// such field.
+    #[tokio::test]
+    async fn jrn_001_a_plan_item_with_one_hidden_keyword_and_a_dynamic_argument_says_redacted() {
+        struct Loaded;
+        impl callgate_journal::SecretValues for Loaded {
+            fn redact(&self, value: &Value) -> Value {
+                match value {
+                    Value::String(text) => {
+                        Value::String(text.replace(LITERAL_571, "[REDACTED:key]"))
+                    }
+                    Value::Array(items) => {
+                        Value::Array(items.iter().map(|item| self.redact(item)).collect())
+                    }
+                    Value::Object(map) => Value::Object(
+                        map.iter()
+                            .map(|(key, item)| (key.clone(), self.redact(item)))
+                            .collect(),
+                    ),
+                    other => other.clone(),
+                }
+            }
+
+            fn partial_suffix(&self, _text: &str) -> usize {
+                0
+            }
+        }
+        let secret = format!("name + '{LITERAL_571}'");
+        let (paths, loaded) = (
+            |path: &'static str| JournalConfig::default().redact([path]).mac_key([5; 32]),
+            JournalConfig::default()
+                .secret_values(Arc::new(Loaded))
+                .mac_key([5; 32]),
+        );
+        let literal_beside = plan_item(
+            1,
+            json!({"order": LITERAL_571, "user": "dynamic(name)"}),
+            "once",
+            false,
+            &["user"],
+        );
+        let mut wrong = Vec::new();
+        for (case, config, item, hidden) in [
+            (
+                "a path below it",
+                paths("args.user.password"),
+                dynamic_user(&a_dict()),
+                true,
+            ),
+            (
+                "a path that names it",
+                paths("args.user"),
+                dynamic_user("name"),
+                true,
+            ),
+            (
+                "a loaded secret in it",
+                loaded.clone(),
+                dynamic_user(&secret),
+                true,
+            ),
+            (
+                "a loaded secret in a literal beside it",
+                loaded.clone(),
+                literal_beside,
+                true,
+            ),
+            (
+                "one name, a path below it",
+                paths("args.user.password"),
+                dynamic_user("name"),
+                false,
+            ),
+            ("no secret in it", loaded, dynamic_user("name + 'x'"), false),
+        ] {
+            for (name, fixture) in fixtures_with(config).await {
+                let pending = fixture
+                    .engine
+                    .request_plan("run_1", vec![item.clone()], SUMMARY, "code", NOW_MS)
+                    .await
+                    .expect("requested");
+                let id = &pending.approval_id;
+                let answered = fixture
+                    .engine
+                    .answer(id, Answer::Deny, "local", "terminal", NOW_MS + 1_000)
+                    .await;
+                assert_eq!(answered, Ok(()), "{case} ({name})");
+                journal_decided(&fixture, id, NOW_MS + 1_000).await;
+                let records = fixture.records("run_1").await;
+                let (_, approval) = records
+                    .iter()
+                    .find(|(kind, _)| *kind == EntryKind::Approval)
+                    .unwrap_or_else(|| panic!("{case} ({name}): no record: {records:?}"));
+                let item = &approval["items"][0];
+                assert!(!item.to_string().contains(LITERAL_571), "{case}: {item}");
+                if item.get("redacted") != hidden.then_some(&json!(true)) {
+                    wrong.push(format!("{case} ({name}): {item}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// #571's rule for a position the stub names (#512): it is redacted as
