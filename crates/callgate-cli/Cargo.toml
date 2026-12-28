@@ -100,6 +100,9 @@ toml.workspace = true
 # EXE-003, #584: a worker's peak resident memory (`RUSAGE_CHILDREN`), and
 # the kill of one that outlives its time limit, without unsafe code.
 nix = { workspace = true, features = ["resource", "signal"] }
+# `net`: the I8 family probes' own calls made unconfined, to know which
+# `doctor` must report as refused by stand-in (#620, condition 3).
+rustix = { workspace = true, features = ["net"] }
 
 [lints]
 workspace = true

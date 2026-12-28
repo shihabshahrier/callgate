@@ -2678,3 +2678,110 @@ fn exe_003_check_warns_once_on_an_x86_64_macos_build() {
         run.stderr
     );
 }
+
+/// What the I8 family probes' own calls give this user with no sandbox (#620,
+/// condition 3): `None` when the socket opens, else the errno that sends
+/// the probe to its stand-in. By the names `doctor` reports.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn families_unconfined() -> Vec<(&'static str, Option<i32>)> {
+    use rustix::net::{AddressFamily, Protocol, SocketType, ipproto};
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut families: Vec<(&str, AddressFamily, SocketType, Option<Protocol>)> = vec![(
+        "raw",
+        AddressFamily::INET,
+        SocketType::RAW,
+        Some(ipproto::ICMP),
+    )];
+    #[cfg(target_os = "linux")]
+    families.extend([
+        ("af_alg", AddressFamily::ALG, SocketType::SEQPACKET, None),
+        (
+            "packet",
+            AddressFamily::PACKET,
+            SocketType::RAW,
+            Some(rustix::net::eth::ALL),
+        ),
+        // NETLINK_ROUTE is protocol 0.
+        ("netlink", AddressFamily::NETLINK, SocketType::RAW, None),
+        ("vsock", AddressFamily::VSOCK, SocketType::STREAM, None),
+    ]);
+    families
+        .into_iter()
+        .map(|(name, family, kind, protocol)| {
+            let before = rustix::net::socket(family, kind, protocol)
+                .err()
+                .map(|errno| errno.raw_os_error());
+            (name, before)
+        })
+        .collect()
+}
+
+/// #620, condition 3 (8139973856), and builder 3's design (8139714623):
+/// `doctor` runs the I8 network probes (`unix`, `dns` and `raw` on both
+/// platforms; `af_alg`, `packet`, `netlink` and `vsock` on Linux) and
+/// counts them in `probes_refused`, and a stand-in is never silent: the
+/// sandbox check's `stand_in` names each family refused by stand-in with
+/// the errno its own call gave before confinement, and the text prints the
+/// family as refused by stand-in.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_002_doctor_runs_the_network_probes_and_names_each_stand_in() {
+    let setup = Setup::new().await;
+    setup.healthy_default();
+    setup.wired();
+    let (run, checks) = setup.report(&[]);
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    let sandbox = check(&checks, "sandbox");
+    assert_eq!(sandbox["status"], sandbox_when_working(), "{sandbox}");
+    let refused: Vec<&str> = sandbox["details"]["probes_refused"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no probes_refused: {sandbox}"))
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut names = vec!["unix", "dns", "raw"];
+    if cfg!(target_os = "linux") {
+        names.extend(["af_alg", "packet", "netlink", "vsock"]);
+    }
+    for name in &names {
+        assert!(
+            refused.contains(name),
+            "doctor did not run `{name}`: {refused:?}"
+        );
+    }
+
+    let not_built_in = [
+        rustix::io::Errno::AFNOSUPPORT.raw_os_error(),
+        rustix::io::Errno::PROTONOSUPPORT.raw_os_error(),
+    ];
+    let no_cap_net_raw = rustix::io::Errno::PERM.raw_os_error();
+    let mut want = serde_json::Map::new();
+    for (name, before) in families_unconfined() {
+        let Some(errno) = before else { continue };
+        let reason = not_built_in.contains(&errno)
+            || (errno == no_cap_net_raw && matches!(name, "raw" | "packet"));
+        assert!(
+            reason,
+            "`{name}`'s own call gives errno {errno} here, no reason for a stand-in: its probe \
+             is inconclusive on this host (redteam/sandbox.rs holds that case)"
+        );
+        want.insert(name.to_owned(), json!(errno));
+    }
+    assert_eq!(
+        sandbox["details"]["stand_in"],
+        Value::Object(want.clone()),
+        "the families refused by stand-in, each with its errno: {sandbox}"
+    );
+
+    let text = setup.doctor(&["--timeout", "2s"], &[]);
+    assert_eq!(text.code, Some(0), "{}", text.stderr);
+    for name in want.keys() {
+        assert!(
+            text.stdout
+                .lines()
+                .any(|line| line.contains(name.as_str()) && line.contains("stand-in")),
+            "the text does not print `{name}` as refused by stand-in:\n{}",
+            text.stdout
+        );
+    }
+}

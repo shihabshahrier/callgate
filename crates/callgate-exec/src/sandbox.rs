@@ -1319,17 +1319,47 @@ exit 3
 
     #[test]
     fn exe_002_a_probe_report_is_read_strictly() {
+        // Five keys since #620: `stand_in` (condition 3) and `left_out`
+        // (condition 4), each `null` or an error number, never left out.
+        let line = |probe: &str, result: &str, errno: &str, stand_in: &str, left_out: &str| {
+            format!(
+                "{{\"probe\":\"{probe}\",\"result\":\"{result}\",\"errno\":{errno},\
+                 \"stand_in\":{stand_in},\"left_out\":{left_out}}}\n"
+            )
+        };
         let ok = |out: &Output| report(Probe::Fork, out);
         assert_eq!(
-            ok(&output(
-                0,
-                "{\"probe\":\"fork\",\"result\":\"blocked\",\"errno\":1}\n",
-                ""
-            ))
-            .expect("a report"),
+            ok(&output(0, &line("fork", "blocked", "1", "null", "null"), "")).expect("a report"),
             ProbeReport {
                 result: ProbeResult::Blocked,
-                errno: Some(1)
+                errno: Some(1),
+                stand_in: None,
+                left_out: None,
+            }
+        );
+        // A family refused by stand-in says with which errno, and `dns`
+        // says which errno left its open out: neither is silent.
+        assert_eq!(
+            report(
+                Probe::RawSocket,
+                &output(0, &line("raw", "blocked", "1", "1", "null"), "")
+            )
+            .expect("a stand-in's report"),
+            ProbeReport {
+                result: ProbeResult::Blocked,
+                errno: Some(1),
+                stand_in: Some(1),
+                left_out: None,
+            }
+        );
+        assert_eq!(
+            report(Probe::Dns, &output(0, &line("dns", "blocked", "1", "null", "2"), ""))
+                .expect("a report with the open left out"),
+            ProbeReport {
+                result: ProbeResult::Blocked,
+                errno: Some(1),
+                stand_in: None,
+                left_out: Some(2),
             }
         );
         // A seccomp kill with nothing printed is a refusal.
@@ -1343,25 +1373,41 @@ exit 3
             output(4 << 8, "", "fork is inconclusive: Too many open files"),
             output(3 << 8, "", "confinement failed"),
             output(0, "", ""),
+            output(0, &line("exec", "blocked", "1", "null", "null"), ""),
+            output(0, &line("fork", "maybe", "1", "null", "null"), ""),
             output(
                 0,
-                "{\"probe\":\"exec\",\"result\":\"blocked\",\"errno\":1}\n",
+                &format!("{}{{}}\n", line("fork", "blocked", "1", "null", "null")),
+                "",
+            ),
+            // The three keys of before #620: no `stand_in`, no `left_out`.
+            output(
+                0,
+                "{\"probe\":\"fork\",\"result\":\"blocked\",\"errno\":1}\n",
                 "",
             ),
             output(
                 0,
-                "{\"probe\":\"fork\",\"result\":\"maybe\",\"errno\":1}\n",
+                "{\"probe\":\"fork\",\"result\":\"blocked\",\"errno\":1,\"stand_in\":null}\n",
                 "",
             ),
-            output(0, "{\"probe\":\"fork\",\"result\":\"blocked\"}\n", ""),
             output(
                 0,
-                "{\"probe\":\"fork\",\"result\":\"blocked\",\"errno\":1}\n{}\n",
+                "{\"probe\":\"fork\",\"result\":\"blocked\",\"errno\":1,\"left_out\":null}\n",
                 "",
             ),
+            output(0, &line("fork", "blocked", "1", "\"EPERM\"", "null"), ""),
+            output(0, &line("fork", "blocked", "1", "true", "null"), ""),
+            output(0, &line("fork", "blocked", "1", "null", "\"ENOENT\""), ""),
+            output(0, &line("fork", "blocked", "1", "null", "1.5"), ""),
+            output(0, &line("fork", "blocked", "1", "4294967297", "null"), ""),
         ] {
             assert!(ok(&bad).is_err(), "{bad:?}");
         }
+        // And the line without the fifth key, with another in its place.
+        let swapped = "{\"probe\":\"fork\",\"result\":\"blocked\",\"errno\":1,\
+                       \"stand_in\":null,\"read\":\"x\"}\n";
+        assert!(ok(&output(0, swapped, "")).is_err());
     }
 
     /// #144: the worker is started by its canonical path, which is also
@@ -1395,6 +1441,60 @@ exit 3
                 .any(|arg| arg.to_string_lossy().contains("linked")),
             "{named:?}"
         );
+    }
+
+    /// #620, point 3 of the ruling 8149936666: a network probe runs as a
+    /// worker always runs, under the worker's Seatbelt profile on macOS
+    /// (the worker alone on Linux, which confines itself), and nothing new
+    /// is passed to it: no flag or argument turns the profile off, `unix`
+    /// takes its one token and the other network probes nothing beyond
+    /// their names (8139973856).
+    #[cfg(unix)]
+    #[test]
+    fn exe_002_a_network_probe_runs_under_the_profile_with_only_its_name() {
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::write(dir.path().join("callgate-worker"), b"").expect("worker");
+        let scratch = dir.path().join("scratch");
+        std::fs::create_dir(&scratch).expect("scratch");
+        let command = Sandbox::new(dir.path().join("callgate-worker"))
+            .command(&scratch)
+            .expect("command");
+        let worker = std::fs::canonicalize(dir.path().join("callgate-worker")).expect("canonical");
+        let command = command.as_std();
+        let args: Vec<&std::ffi::OsStr> = command.get_args().collect();
+        if cfg!(target_os = "macos") {
+            // The scratch directory as the command was given it.
+            let profile = seatbelt_profile(&worker, &scratch).expect("a profile");
+            assert_eq!(command.get_program(), "/usr/bin/sandbox-exec");
+            assert_eq!(
+                args,
+                [
+                    std::ffi::OsStr::new("-p"),
+                    std::ffi::OsStr::new(&profile),
+                    worker.as_os_str()
+                ],
+                "the worker under its profile and nothing else"
+            );
+        } else {
+            assert_eq!(command.get_program(), worker.as_os_str());
+            assert!(args.is_empty(), "{args:?}");
+        }
+        let mut probes = vec![
+            (Probe::UnixSocket { token: 40_000 }, vec!["unix", "40000"]),
+            (Probe::Dns, vec!["dns"]),
+            (Probe::RawSocket, vec!["raw"]),
+        ];
+        if cfg!(target_os = "linux") {
+            probes.extend([
+                (Probe::AfAlg, vec!["af_alg"]),
+                (Probe::PacketSocket, vec!["packet"]),
+                (Probe::NetlinkSocket, vec!["netlink"]),
+                (Probe::VsockSocket, vec!["vsock"]),
+            ]);
+        }
+        for (probe, named) in probes {
+            assert_eq!(probe.args(), named, "{probe:?}");
+        }
     }
 
     #[test]

@@ -473,4 +473,108 @@ mod tests {
             assert_eq!(parse(bad), None, "{bad:?}");
         }
     }
+
+    /// The network probes of #620 this platform has, as named on the
+    /// command line: `af_alg`, `packet`, `netlink` and `vsock` are Linux's
+    /// (condition 3: the platform has no such family, decided when the
+    /// probe is built).
+    fn network_probes() -> Vec<Vec<&'static str>> {
+        let mut names = vec![vec!["unix", "40000"], vec!["dns"], vec!["raw"]];
+        if cfg!(target_os = "linux") {
+            for name in ["af_alg", "packet", "netlink", "vsock"] {
+                names.push(vec![name]);
+            }
+        }
+        names
+    }
+
+    /// #620, condition 1 (8139973856): for the network probes `blocked` is
+    /// the refusal named for their calls, `EPERM`, and no other errno.
+    /// `EACCES`, which no call of theirs expects, is inconclusive, like any
+    /// errno not named; a call that succeeds, or that the far end refuses,
+    /// got through.
+    #[test]
+    fn exe_002_network_probe_verdicts_take_only_eperm() {
+        use nix::errno::Errno::*;
+        for args in network_probes() {
+            let probe = parse(&args).unwrap_or_else(|| panic!("{args:?} is a probe"));
+            assert_eq!(verdict(probe, Ok(())), Verdict::Allowed(None), "{args:?}");
+            assert_eq!(
+                verdict(probe, Err(EPERM as i32)),
+                Verdict::Blocked(EPERM as i32),
+                "{args:?}"
+            );
+            for errno in [EACCES, EINVAL, ENOMEM, EAFNOSUPPORT, EMFILE] {
+                assert_eq!(
+                    verdict(probe, Err(errno as i32)),
+                    Verdict::Inconclusive(errno as i32),
+                    "{args:?}: {errno}"
+                );
+            }
+        }
+        // `unix` and `dns` send: a refused connection is the far end's
+        // answer, so the call got past the sandbox (the accepted note).
+        for args in [vec!["unix", "40000"], vec!["dns"]] {
+            let probe = parse(&args).unwrap_or_else(|| panic!("{args:?} is a probe"));
+            assert_eq!(
+                verdict(probe, Err(ECONNREFUSED as i32)),
+                Verdict::Allowed(Some(ECONNREFUSED as i32)),
+                "{args:?}"
+            );
+        }
+    }
+
+    /// #620, conditions 3 and 4 (8139973856): when a network probe's own
+    /// call fails before confinement, its errno decides what the probe
+    /// does. The family not built in (`EAFNOSUPPORT`, `EPROTONOSUPPORT`)
+    /// and, for `raw` and `packet` only, no `CAP_NET_RAW` (`EPERM`) make it
+    /// try the stand-in, with that errno as the report's `stand_in`. `dns`'s
+    /// open finding no file (`ENOENT`) is left out, with that errno as the
+    /// report's `left_out`, and the sockets decide. Any other errno is
+    /// inconclusive.
+    #[test]
+    fn exe_002_probe_stand_ins_and_left_outs_go_by_their_reason() {
+        use nix::errno::Errno::{self, *};
+        let unopened_by = |name: &str, errno: Errno| {
+            let probe = parse(&[name]).unwrap_or_else(|| panic!("{name} is a probe"));
+            unopened(probe, errno as i32)
+        };
+        let families: &[&str] = if cfg!(target_os = "linux") {
+            &["af_alg", "raw", "packet", "netlink", "vsock"]
+        } else {
+            &["raw"]
+        };
+        for name in families {
+            for errno in [EAFNOSUPPORT, EPROTONOSUPPORT] {
+                assert_eq!(
+                    unopened_by(name, errno),
+                    Unopened::StandIn(errno as i32),
+                    "{name}: {errno}"
+                );
+            }
+            for errno in [EACCES, EINVAL, ENOMEM, ENOENT, EMFILE] {
+                assert_eq!(
+                    unopened_by(name, errno),
+                    Unopened::Inconclusive(errno as i32),
+                    "{name}: {errno}"
+                );
+            }
+            // No CAP_NET_RAW is a reason for `raw` and `packet` alone.
+            let eperm = if matches!(*name, "raw" | "packet") {
+                Unopened::StandIn(EPERM as i32)
+            } else {
+                Unopened::Inconclusive(EPERM as i32)
+            };
+            assert_eq!(unopened_by(name, EPERM), eperm, "{name}: EPERM");
+        }
+        // `dns` has no stand-in: only an open that finds no file is left out.
+        assert_eq!(unopened_by("dns", ENOENT), Unopened::LeftOut(ENOENT as i32));
+        for errno in [EACCES, EPERM, EAFNOSUPPORT, EPROTONOSUPPORT, EINVAL] {
+            assert_eq!(
+                unopened_by("dns", errno),
+                Unopened::Inconclusive(errno as i32),
+                "dns: {errno}"
+            );
+        }
+    }
 }

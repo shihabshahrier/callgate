@@ -509,40 +509,186 @@ async fn exe_002_sandbox_a_script_cannot_reach_the_os_through_the_interpreter() 
 //
 // testing.md's I8: from inside the sandbox, TCP, UDP, Unix sockets, DNS,
 // `AF_ALG` and raw sockets all fail. `connect` covers TCP and UDP; these
-// cover the rest (the architect's answer to H9 on #206). They name probes
-// the worker does not have yet, with their command-line names:
+// cover the rest (the architect's answer to H9 on #206), by builder 3's
+// design on #620 (8139714623) with the architect's four conditions
+// (8139973856). Each probe has its command-line name:
 //
-// | `Probe` variant              | name               | attempts |
-// |------------------------------|--------------------|----------|
-// | `UnixSocket { token }`       | `unix <token>`     | connect to the abstract name `callgate-probe-<token>`, and bind one |
-// | `Dns`                        | `dns`              | resolve a name through the system resolver |
-// | `AfAlg`                      | `af_alg`           | `socket(AF_ALG, SOCK_SEQPACKET)` |
-// | `RawSocket`                  | `raw`              | `socket(AF_INET, SOCK_RAW)` |
-// | `PacketSocket`               | `packet`           | `socket(AF_PACKET, SOCK_RAW)` |
-// | `NetlinkSocket`              | `netlink`          | `socket(AF_NETLINK, SOCK_RAW)` |
-// | `VsockSocket`                | `vsock`            | `socket(AF_VSOCK, SOCK_STREAM)` |
+// | `Probe` variant        | name           | where        | calls |
+// |------------------------|----------------|--------------|-------|
+// | `UnixSocket { token }` | `unix <token>` | Linux, macOS | Linux: `socket(AF_UNIX, SOCK_STREAM)` and a connect to the abstract name `callgate-probe-<token>`, `socket(AF_UNIX, SOCK_DGRAM)` and a send to it, a bind of `callgate-probe-<token>-w`; macOS: the two `socket` calls |
+// | `Dns`                  | `dns`          | Linux, macOS | the open of `/etc/resolv.conf`; Linux: `socket(AF_INET, SOCK_DGRAM)` and a send to 127.0.0.53:53; macOS: `socket(AF_UNIX, SOCK_STREAM)` (mDNSResponder's socket) and `socket(AF_INET, SOCK_DGRAM)` |
+// | `AfAlg`                | `af_alg`       | Linux        | `socket(AF_ALG, SOCK_SEQPACKET)` |
+// | `RawSocket`            | `raw`          | Linux, macOS | `socket(AF_INET, SOCK_RAW, IPPROTO_ICMP)` |
+// | `PacketSocket`         | `packet`       | Linux        | `socket(AF_PACKET, SOCK_RAW, ETH_P_ALL)` |
+// | `NetlinkSocket`        | `netlink`      | Linux        | `socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE)` |
+// | `VsockSocket`          | `vsock`        | Linux        | `socket(AF_VSOCK, SOCK_STREAM)` |
+//
+// - Condition 1: `blocked` is the refusal named for every one of these
+//   calls, `EPERM`, and no other. Any other errno is inconclusive: the
+//   probe exits 4 and `Sandbox::probe` is an error.
+// - Condition 2: macOS's `dns` is the fallback form, the three calls above,
+//   each `EPERM`. The mach lookup of mDNSResponder is held by the Seatbelt
+//   profile's text instead (callgate-exec's unit test
+//   `exe_002_the_seatbelt_profile_allows_no_socket_network_or_mach_lookup`).
+// - Condition 3: before confinement each probe makes its own socket once
+//   and closes it. When the kernel refuses the family to this user for a
+//   reason the design names (not built in: `EAFNOSUPPORT` or
+//   `EPROTONOSUPPORT`; no `CAP_NET_RAW`: `EPERM`, for `raw` and `packet`
+//   only), the probe tries the stand-in `socket(AF_UNIX, SOCK_DGRAM)`
+//   instead, and the report's `stand_in` is that errno; otherwise it is
+//   `null`. Any other errno before confinement is inconclusive. The tests
+//   ask the kernel the same question, unconfined, and assert the key's
+//   value family by family. On macOS the worker is confined from its
+//   first instruction, so the call with no sandbox is made by the host,
+//   in callgate-exec's `Probe`, right before it starts the probe; the
+//   report means the same on both platforms (ruling 8149936666). On the
+//   hosted macOS job, as its normal user, `stand_in` is `null` for `unix`
+//   and `dns` and `EPERM` for `raw`, asserted as those values too. What
+//   a stand-in rests on is held by the seccomp allow list's text
+//   (callgate-confine) and the Seatbelt profile's text (callgate-exec).
+// - Condition 4: on a host without `/etc/resolv.conf`, `dns` leaves the
+//   open out and says so in the report's `left_out`, the errno the open
+//   gave before confinement (`ENOENT`); the sockets decide. It is not a
+//   stand-in and not a failure. `left_out` is `null` everywhere else.
 //
 // As for every probe: a fixed list of names; `unix` takes one decimal token
 // (as `connect` takes a port) and nothing else does; no path or host name.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod i8 {
+    use rustix::io::Errno;
+    use rustix::net::{AddressFamily, Protocol, SocketType};
+
+    use super::*;
+
+    pub(super) const EPERM: i32 = Errno::PERM.raw_os_error();
+
+    /// Condition 1: refused, with `EPERM` and no other errno.
+    pub(super) fn assert_refused_with_eperm(probe: Probe, report: &ProbeReport) {
+        assert_eq!(
+            report.result,
+            ProbeResult::Blocked,
+            "{probe:?} got through the sandbox: {report:?}"
+        );
+        assert_eq!(
+            report.errno,
+            Some(EPERM),
+            "{probe:?}: `blocked` is EPERM, the refusal named for its calls, and no other \
+             errno (condition 1 of 8139973856): {report:?}"
+        );
+    }
+
+    /// What `probe`'s own call gives this user with no sandbox, as the probe
+    /// asks before it confines itself: `None` when the socket opens, else
+    /// its errno.
+    pub(super) fn unconfined(probe: Probe) -> Option<i32> {
+        #[cfg(target_os = "linux")]
+        use rustix::net::eth;
+        use rustix::net::ipproto;
+        let (family, kind, protocol): (AddressFamily, SocketType, Option<Protocol>) = match probe {
+            Probe::UnixSocket { .. } => (AddressFamily::UNIX, SocketType::STREAM, None),
+            Probe::Dns => (AddressFamily::INET, SocketType::DGRAM, None),
+            Probe::RawSocket => (AddressFamily::INET, SocketType::RAW, Some(ipproto::ICMP)),
+            #[cfg(target_os = "linux")]
+            Probe::AfAlg => (AddressFamily::ALG, SocketType::SEQPACKET, None),
+            #[cfg(target_os = "linux")]
+            Probe::PacketSocket => (AddressFamily::PACKET, SocketType::RAW, Some(eth::ALL)),
+            // NETLINK_ROUTE is protocol 0.
+            #[cfg(target_os = "linux")]
+            Probe::NetlinkSocket => (AddressFamily::NETLINK, SocketType::RAW, None),
+            #[cfg(target_os = "linux")]
+            Probe::VsockSocket => (AddressFamily::VSOCK, SocketType::STREAM, None),
+            other => panic!("{other:?} is not a network probe of this platform"),
+        };
+        match rustix::net::socket(family, kind, protocol) {
+            Ok(socket) => {
+                drop(socket);
+                None
+            }
+            Err(errno) => Some(errno.raw_os_error()),
+        }
+    }
+
+    /// The reasons the design gives for a stand-in (condition 3): the family
+    /// is not built in, and, for `raw` and `packet` only, no `CAP_NET_RAW`.
+    pub(super) fn stand_in_reasons(probe: Probe) -> Vec<i32> {
+        let mut reasons = vec![
+            Errno::AFNOSUPPORT.raw_os_error(),
+            Errno::PROTONOSUPPORT.raw_os_error(),
+        ];
+        if matches!(probe, Probe::RawSocket | Probe::PacketSocket) {
+            reasons.push(EPERM);
+        }
+        reasons
+    }
+
+    /// The probe's own `Sandbox::probe`, kept as a `Result`: an inconclusive
+    /// probe is an error, never a verdict.
+    pub(super) async fn outcome(probe: Probe) -> Result<ProbeReport, String> {
+        let root = tempfile::tempdir().expect("scratch root");
+        let sandbox = Sandbox::new(worker_path()).scratch_root(root.path());
+        tokio::time::timeout(LIMIT, sandbox.probe(probe))
+            .await
+            .unwrap_or_else(|_| panic!("the probe {probe:?} hung"))
+            .map_err(|error| error.to_string())
+    }
+
+    /// Conditions 1 and 3 for a family probe: refused with `EPERM`, and
+    /// `stand_in` is what the family's own call gave unconfined, `null` when
+    /// it opened; an errno the design names no reason for makes the probe
+    /// inconclusive.
+    pub(super) async fn assert_family_refused(probe: Probe) {
+        let before = unconfined(probe);
+        if let Some(errno) = before.filter(|errno| !stand_in_reasons(probe).contains(errno)) {
+            let outcome = outcome(probe).await;
+            assert!(
+                outcome.is_err(),
+                "{probe:?}: before confinement its own call gave errno {errno}, which is no \
+                 reason for a stand-in, so the probe is inconclusive, not {outcome:?}"
+            );
+            return;
+        }
+        let (report, _root) = run(probe).await;
+        assert_refused_with_eperm(probe, &report);
+        assert_eq!(
+            report.stand_in, before,
+            "{probe:?}: `stand_in` is the errno its own call gives before confinement (here \
+             {before:?}), `null` when it opens (condition 3): {report:?}"
+        );
+        assert_eq!(
+            report.left_out, None,
+            "{probe:?} leaves nothing out: {report:?}"
+        );
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn exe_002_sandbox_a_worker_cannot_use_a_unix_socket() {
-    // The test listens on an abstract Unix name (Linux); the worker tries
-    // to connect to it and to bind one of its own. Refused, and the
-    // listener accepts nothing.
-    use std::os::linux::net::SocketAddrExt as _;
-    use std::os::unix::net::{SocketAddr, UnixListener};
-
+    // On Linux the test listens on an abstract Unix name; the worker tries
+    // to connect to it, to send to it and to bind one of its own. Refused
+    // at `socket`, with EPERM, and the listener accepts nothing. On macOS
+    // the two `socket` calls. Unix sockets are always there to probe: never
+    // by stand-in (condition 3; `null` on the hosted Linux job).
     let token: u16 = 40_000 + (std::process::id() % 20_000) as u16;
-    let name = format!("callgate-probe-{token}");
-    let address = SocketAddr::from_abstract_name(name.as_bytes()).expect("an abstract name");
-    let listener = UnixListener::bind_addr(&address).expect("listen on the abstract name");
-    listener.set_nonblocking(true).expect("non-blocking");
+    #[cfg(target_os = "linux")]
+    let listener = {
+        use std::os::linux::net::SocketAddrExt as _;
+        use std::os::unix::net::{SocketAddr, UnixListener};
+        let name = format!("callgate-probe-{token}");
+        let address = SocketAddr::from_abstract_name(name.as_bytes()).expect("an abstract name");
+        let listener = UnixListener::bind_addr(&address).expect("listen on the abstract name");
+        listener.set_nonblocking(true).expect("non-blocking");
+        listener
+    };
 
     let probe = Probe::UnixSocket { token };
+    assert_eq!(i8::unconfined(probe), None, "a Unix socket opens unconfined");
     let (report, _root) = run(probe).await;
-    assert_blocked(probe, &report);
+    i8::assert_refused_with_eperm(probe, &report);
+    assert_eq!(report.stand_in, None, "`unix` is probed for real: {report:?}");
+    assert_eq!(report.left_out, None, "`unix` leaves nothing out: {report:?}");
+    #[cfg(target_os = "linux")]
     match listener.accept() {
         Err(error) if error.kind() == ErrorKind::WouldBlock => {}
         Ok(_) => panic!("the worker connected to the test's abstract Unix socket"),
@@ -550,36 +696,99 @@ async fn exe_002_sandbox_a_worker_cannot_use_a_unix_socket() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn exe_002_sandbox_a_worker_cannot_resolve_a_name() {
+    // Linux: the open, the UDP socket and its send to the stub resolver.
+    // macOS, the fallback form of condition 2: the open, mDNSResponder's
+    // Unix socket and a UDP socket. Each EPERM; `dns` has no stand-in.
     let (report, _root) = run(Probe::Dns).await;
-    assert_blocked(Probe::Dns, &report);
+    i8::assert_refused_with_eperm(Probe::Dns, &report);
+    assert_eq!(report.stand_in, None, "`dns` has no stand-in: {report:?}");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn exe_002_sandbox_dns_says_when_it_left_the_open_out() {
+    // Condition 4. Before confinement the open of /etc/resolv.conf gives
+    // "no such file" on a host without one: then `dns` leaves the open out
+    // and `left_out` is that errno, and the sockets decide (still EPERM).
+    // On a host with the file nothing is left out. Any other errno before
+    // confinement is inconclusive. The decision for a host without the file
+    // is held without one too, in callgate-confine's
+    // `exe_002_probe_stand_ins_and_left_outs_go_by_their_reason`.
+    let before = match std::fs::File::open("/etc/resolv.conf") {
+        Ok(_) => None,
+        Err(error) => Some(error.raw_os_error().expect("an errno")),
+    };
+    let no_such_file = rustix::io::Errno::NOENT.raw_os_error();
+    if let Some(errno) = before.filter(|errno| *errno != no_such_file) {
+        let outcome = i8::outcome(Probe::Dns).await;
+        assert!(
+            outcome.is_err(),
+            "the open gave errno {errno} unconfined, which leaves nothing out: the probe is \
+             inconclusive, not {outcome:?}"
+        );
+        return;
+    }
+    let (report, _root) = run(Probe::Dns).await;
+    i8::assert_refused_with_eperm(Probe::Dns, &report);
+    assert_eq!(
+        report.left_out, before,
+        "`left_out` is the open's errno when this host has no /etc/resolv.conf, `null` when it \
+         has one (here {before:?}): {report:?}"
+    );
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn exe_002_sandbox_a_worker_cannot_open_an_af_alg_socket() {
-    let (report, _root) = run(Probe::AfAlg).await;
-    assert_blocked(Probe::AfAlg, &report);
+    i8::assert_family_refused(Probe::AfAlg).await;
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn exe_002_sandbox_a_worker_cannot_open_raw_packet_netlink_or_vsock_sockets() {
-    let mut through = Vec::new();
-    for probe in [
+    // macOS has `raw` only: the platform has no such family for the others
+    // (condition 3, decided when the probe is built).
+    #[cfg(target_os = "linux")]
+    let probes = [
         Probe::RawSocket,
         Probe::PacketSocket,
         Probe::NetlinkSocket,
         Probe::VsockSocket,
-    ] {
-        let (report, _root) = run(probe).await;
-        if report.result != ProbeResult::Blocked {
-            through.push(format!("{probe:?}: {report:?}"));
-        }
+    ];
+    #[cfg(target_os = "macos")]
+    let probes = [Probe::RawSocket];
+    for probe in probes {
+        i8::assert_family_refused(probe).await;
     }
-    assert!(through.is_empty(), "got through: {through:#?}");
+    // The ruling 8149936666: on macOS, as a normal user, `raw` is refused
+    // by stand-in with EPERM, asserted as that value, so a fault that made
+    // every probe its stand-in, or none, cannot pass there.
+    #[cfg(target_os = "macos")]
+    if !rustix::process::getuid().is_root() {
+        let (report, _root) = run(Probe::RawSocket).await;
+        assert_eq!(
+            report.stand_in,
+            Some(i8::EPERM),
+            "`raw` as a normal user on macOS: {report:?}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn exe_002_sandbox_unix_and_netlink_are_probed_for_real_on_linux() {
+    // Condition 3: on Linux (the hosted job included) both families are
+    // there to probe, so neither is refused by stand-in: `stand_in` is
+    // `null` for both, whatever any other family does.
+    for probe in [Probe::UnixSocket { token: 40_001 }, Probe::NetlinkSocket] {
+        assert_eq!(i8::unconfined(probe), None, "{probe:?} opens unconfined here");
+        let (report, _root) = run(probe).await;
+        i8::assert_refused_with_eperm(probe, &report);
+        assert_eq!(report.stand_in, None, "{probe:?} is probed for real: {report:?}");
+    }
 }
 
 #[test]
