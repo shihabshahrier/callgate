@@ -71,7 +71,8 @@ xtask::bin/xtask check_fuzz::tests::a_marked_type_is_found
 EOF
 
 # A fake cargo: appends its arguments to $FAKE_CARGO_LOG; on `build`, writes
-# the four release binaries but the one named in $FAKE_CARGO_NO_BINARY; on
+# the four release binaries but the one named in $FAKE_CARGO_NO_BINARY, each
+# holding "<name> built at the gate commit" (`built_sha256` gives its hash); on
 # `nextest run`, reports every test of tests.txt whose name does not match
 # $FAKE_CARGO_DROP, and a Summary line (none with $FAKE_CARGO_NO_SUMMARY),
 # exiting 4 as `--no-tests fail` does when there is none; and exits 1 when its
@@ -90,7 +91,7 @@ if [[ $1 == build ]]; then
         if [[ -n ${FAKE_CARGO_NO_BINARY-} && $binary =~ ^($FAKE_CARGO_NO_BINARY)$ ]]; then
             continue
         fi
-        printf '%s %s\n' "$binary" "$RANDOM" >"$dir/$binary"
+        printf '%s built at the gate commit\n' "$binary" >"$dir/$binary"
         printf '{"reason":"compiler-artifact","target":{"name":"%s"},"executable":"%s"}\n' "$binary" "$dir/$binary"
     done
     echo '{"reason":"build-finished","success":true}'
@@ -263,7 +264,8 @@ grep -qF 'Binaries, built into target/release (for `conformance-vm run --binarie
     fail "the report does not name where the binaries are"
 [[ $(evidence H2) == *"no conformance run in target/conformance"* ]] || fail "H2's evidence: $(evidence H2)"
 [[ $(evidence H10) == "target/bench/phase1.json is missing"* ]] || fail "H10's evidence: $(evidence H10)"
-[[ $(evidence H11) == "target/fuzz/nightly-run.json is missing; once #621 is on main"* ]] || fail "H11's evidence: $(evidence H11)"
+[[ $(evidence H11) == "target/fuzz/nightly-run.json is missing; dispatch the nightly workflow at $commit"* ]] || fail "H11's evidence: $(evidence H11)"
+[[ $(evidence H11) != *"#621"* ]] || fail "H11's evidence still waits on #621: $(evidence H11)"
 grep -q "Commit: \`$commit\`" "$out/report.md" || fail "the report does not name the commit"
 grep -q '| H4 | pass |' "$out/report.md" || fail "the report has no H4 row"
 grep -q '^The Phase 2 matrix: 1 tests run in H8.$' "$out/report.md" || fail "the report does not name the matrix"
@@ -555,10 +557,14 @@ done
 # conformance <dir> <commit> <exit code> <change>: a conformance-vm results
 # directory at the gate's default path, and what evaluate prints for it.
 # <change> alters one thing: "whole", "fail", "error", "no-checks", "left-out",
-# "two-repetitions", "host", "mismatch", "integrity".
+# "two-repetitions", "host", "mismatch", "integrity"; or harness.binaries, which
+# is otherwise the four binaries the fake build writes: "no-binaries" (none
+# recorded), "three-binaries" (callgate-typecheck left out), "binary-twice"
+# (callgate-worker listed twice), "other-binary" (callgate-worker another
+# build), "no-digest" (callgate-schema-worker with no sha256).
 conformance() {
     python3 -I -c '
-import json, os, sys
+import hashlib, json, os, sys
 root, commit, code, change = sys.argv[1:]
 results = root + "/target/conformance"
 run = results + "/out/callgate-default"
@@ -572,13 +578,25 @@ if change == "no-checks":
     statuses = {}
 if change == "left-out":
     del statuses["CONF-04"]
+built = lambda name, line=" built at the gate commit": hashlib.sha256((name + line + "\n").encode()).hexdigest()
+binaries = [{"name": name, "sha256": built(name)}
+            for name in sorted(("callgate", "callgate-worker", "callgate-typecheck", "callgate-schema-worker"))]
+if change == "three-binaries":
+    binaries = [b for b in binaries if b["name"] != "callgate-typecheck"]
+if change == "binary-twice":
+    binaries.append({"name": "callgate-worker", "sha256": built("callgate-worker")})
+if change == "other-binary":
+    binaries = [dict(b, sha256=built(b["name"], " built elsewhere")) if b["name"] == "callgate-worker" else b
+                for b in binaries]
+if change == "no-digest":
+    binaries = [{"name": b["name"]} if b["name"] == "callgate-schema-worker" else b for b in binaries]
 summary = {k: 0 for k in ("pass", "fail", "disclaimed", "not_applicable", "error")}
 for status in statuses.values():
     summary[status] += 1
 result = {
     "schema_version": 1,
     "suite": {"name": "callgate-conformance", "git_commit": commit},
-    "harness": {"name": "callgate", "version": "0.0.1", "commit": commit},
+    "harness": {"name": "callgate", "version": "0.0.1", "commit": commit, "binaries": binaries},
     "profile": "default",
     "configuration": {"settings": {"checks": "all", "baseline_only": False, "selftest": False}},
     "drive": {"mode": "scripted"},
@@ -588,6 +606,8 @@ result = {
     "checks": [{"id": k, "status": v} for k, v in statuses.items()],
     "summary": summary,
 }
+if change == "no-binaries":
+    del result["harness"]["binaries"]
 json.dump(result, open(run + "/result.json", "w"))
 open(results + "/exit-code", "w").write(code + "\n")
 evaluated = {
@@ -624,7 +644,8 @@ conformance_gate "$t/conf" 0 whole
 [[ $(item H2) == pass ]] || fail "H2 whole is $(item H2): $(evidence H2)"
 [[ $(evidence H2) == *"pass 2, fail 0, disclaimed 1, not_applicable 1, error 0"* ]] || fail "H2's evidence: $(evidence H2)"
 [[ $(evidence H2) == *"seed 236"* ]] || fail "H2's evidence lacks the seed: $(evidence H2)"
-[[ $(evidence H2) == *"tied to the commit only"* ]] || fail "H2's evidence does not say what ties the run: $(evidence H2)"
+[[ $(evidence H2) == *"its four binaries are the ones this run built"* ]] || fail "H2's evidence does not say what ties the run: $(evidence H2)"
+[[ $(evidence H2) != *"tied to the commit only"* ]] || fail "H2's evidence: $(evidence H2)"
 [[ $(evidence H2) == *"not pass: CONF-03 disclaimed, CONF-04 not_applicable;"* ]] || fail "H2's evidence does not name what is not pass: $(evidence H2)"
 [[ $(cat "$t/conf.evaluate.log") == "evaluate --json --strict" ]] || fail "evaluate's call: $(cat "$t/conf.evaluate.log")"
 TRIAGE=$'# a comment\nCONF-02 #700 the approver timed out at the VM clock' conformance_gate "$t/conf-comment" 0 error
@@ -634,12 +655,16 @@ TRIAGE=$'CONF-02 #700 the approver timed out at the VM clock\n' conformance_gate
 [[ $(evidence H2) == *"not pass: CONF-03 disclaimed, CONF-04 not_applicable, CONF-02 error (#700 the approver timed out at the VM clock)"* ]] || fail "H2's evidence: $(evidence H2)"
 # A tab and a `|` in a triage reason keep the table's columns, and
 # summary.json is still written (the reviewer's finding 1 on e590d9d3, as
-# ruled in 8130693805): the tab becomes a space, the `|` is escaped.
+# ruled in 8130693805): the tab becomes a space. The `|` is escaped in
+# report.md's table only; summary.json keeps the text as it is (nit 1 of the
+# architect's yes on #619, 8131747909).
 TRIAGE=$'CONF-02 #700 the approver\ttimed out | at the VM clock\n' conformance_gate "$t/conf-tab" 0 error
 [[ -f $out/summary.json ]] || fail "a tab in a triage reason left no summary.json: $(tail -3 "$t/conf-tab.gate.out")"
 [[ $(item H2) == pass ]] || fail "H2 with a tab in its triage reason is $(item H2): $(evidence H2)"
-[[ $(evidence H2) == *'CONF-02 error (#700 the approver timed out \| at the VM clock)'* ]] || fail "H2's evidence: $(evidence H2)"
+[[ $(evidence H2) == *'CONF-02 error (#700 the approver timed out | at the VM clock)'* ]] || fail "H2's evidence: $(evidence H2)"
+[[ $(evidence H2) != *'\|'* ]] || fail "summary.json's evidence holds the table's escape: $(evidence H2)"
 row=$(grep '^| H2 |' "$out/report.md")
+[[ $row == *'CONF-02 error (#700 the approver timed out \| at the VM clock)'* ]] || fail "H2's row: $row"
 columns=${row//\\|/}
 columns=${columns//[^|]/}
 [[ ${#columns} == 4 ]] || fail "H2's row has ${#columns} column bars: $row"
@@ -667,6 +692,29 @@ TRIAGE=missing conformance_gate "$t/conf-no-triage" 0 whole
 conformance_gate "$t/conf-mismatch" 0 mismatch
 [[ $(item H2) == fail ]] || fail "H2 that evaluate does not reproduce is $(item H2)"
 [[ $(evidence H2) == *"does not reproduce every status"*"CONF-01 status"* ]] || fail "H2's evidence: $(evidence H2)"
+
+# 11b. H2 holds the run to the binaries this run built (item 3 of the
+#      architect's read of #626, 8132524124): harness.binaries must be there,
+#      name the four once each, and give each the SHA-256 the gate's build has.
+#      Anything else fails H2; `evaluate` alone lets a run that records none
+#      through.
+for case in "no-binaries:records no harness.binaries" \
+    "three-binaries:does not name callgate, callgate-schema-worker, callgate-typecheck, callgate-worker once each" \
+    "binary-twice:does not name callgate, callgate-schema-worker, callgate-typecheck, callgate-worker once each" \
+    "no-digest:does not name callgate, callgate-schema-worker, callgate-typecheck, callgate-worker once each" \
+    "other-binary:callgate-worker is not the binary this run built"; do
+    change=${case%%:*}
+    conformance_gate "$t/conf-$change" 0 "$change"
+    [[ $status == 1 && $(item H2) == fail ]] || fail "($change) H2 is $(item H2), exit $status: $(evidence H2)"
+    [[ $(evidence H2) == *"${case#*:}"* ]] || fail "($change) H2's evidence: $(evidence H2)"
+done
+# With no build to compare with, a whole run is never a pass.
+d=$t/conf-unbuilt
+repo "$d"
+conformance "$d" "$(git -C "$d" rev-parse HEAD)" 0 whole
+FAKE_EVALUATE=$d.evaluated.json FAKE_CARGO_NO_BINARY=callgate-typecheck gate "$d"
+[[ $(item build) == fail && $(item H2) == "not run" ]] || fail "H2 with no build is $(item H2): $(evidence H2)"
+[[ $(evidence H2) == *"the release build left no binaries to compare"* ]] || fail "H2's evidence: $(evidence H2)"
 
 # 12. A run of another commit, one that did not end whole, one not of the
 #     gate's configuration or outside the VM, and evidence that is not whole
