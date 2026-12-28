@@ -517,9 +517,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        # #618, this branch only: one job, which runs the stress below.
+        shard: [1]
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 120
     permissions:
       contents: read
     steps:
@@ -544,10 +545,13 @@ jobs:
         run: python3 -I .github/scripts/nextest-shard-config.py .config/nextest.toml "$RUNNER_TEMP/nextest-shard.toml"
       # Extracted where the build job built it, so the paths compiled into
       # the tests (CARGO_MANIFEST_DIR, CARGO_BIN_EXE_*) hold.
-      - name: Tests and snapshots
-        run: cargo-nextest nextest run --archive-file nextest-archive.tar.zst --workspace-remap . --extract-to . --extract-overwrite --config-file "$RUNNER_TEMP/nextest-shard.toml" --profile ci --partition "hash:$SHARD" -E "not ($COMPILE_FAIL_TESTS)"
+      # #618, this branch only (it is not merged): the flaky test, its
+      # twin and the two-serves test that stalled once in a local run, 50
+      # times, all three at once in each iteration. The ci profile retries
+      # nothing and stops at no failure.
+      - name: "#618: the two Case 2 count tests and the two-serves test, 50 times"
+        run: cargo-nextest nextest run --archive-file nextest-archive.tar.zst --workspace-remap . --extract-to . --extract-overwrite --config-file "$RUNNER_TEMP/nextest-shard.toml" --profile ci -E 'binary_id(callgate-cli::it) & test(/^checkpoints::jrn_001_(a_case_2_(restart_a_reader_blocks|with_no_reader)_counts_|two_serves_on_one_store_keep_answering_and_the_wal_under_b$)/)' --stress-count 50
         env:
-          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
           INSTA_UPDATE: "no"
           INSTA_SNAPSHOT_REFERENCES_FILE: ${{ runner.temp }}/insta-references
       - name: Keep the shard's snapshot references
