@@ -3469,23 +3469,55 @@ mod tests {
         code.replace(" .", ".")
     }
 
-    /// Whether `code` ([`one_line`]) takes the write turn before `write`.
+    /// Whether `code` ([`one_line`]) takes the write turn before `write`, and
+    /// holds it: the two spellings in use, and no other. `let _ =` gives the
+    /// turn back at once, and nothing else in the crate would show it.
     fn takes_the_turn(code: &str, write: usize) -> bool {
-        const TURN: &str = "self.write_turn().await?";
-        code.find(TURN).is_some_and(|turn| turn < write)
+        const TURNS: &[&str] = &[
+            "let _turn = self.write_turn().await?;",
+            "let turn = self.write_turn().await?;",
+        ];
+        TURNS
+            .iter()
+            .filter_map(|turn| code.find(turn))
+            .any(|turn| turn < write)
     }
 
     /// How many ways out of a function after it begins a transaction, each
-    /// `return` and its end, have no `rollback` or `commit` of their own
-    /// before them.
+    /// `return` and the end of the block it began in, may leave it open: they
+    /// have no `rollback` or `commit` before them in their own block or in
+    /// one around it. The blocks are told by their indent, as rustfmt sets
+    /// it.
     fn returns_left_open(body: &str) -> usize {
-        let code = one_line(body);
-        let Some((_, code)) = code.split_once(".begin") else {
+        let indent = |line: &str| line.len() - line.trim_start().len();
+        let lines: Vec<&str> = body.lines().filter(|l| !l.trim().is_empty()).collect();
+        let Some(begin) = lines.iter().position(|line| line.contains(".begin")) else {
             return 0;
         };
-        code.split(" return ")
-            .filter(|way| !way.contains(".rollback()") && !way.contains(".commit()"))
-            .count()
+        // The statement that begins it, whose calls may be on lines of their
+        // own.
+        let level = lines[..=begin]
+            .iter()
+            .rev()
+            .find(|line| line.trim_start().starts_with("let "))
+            .map_or(0, |line| indent(line));
+        let mut open = 0;
+        // The indent of each end seen, in the blocks not closed yet.
+        let mut ended: Vec<usize> = Vec::new();
+        for line in &lines[begin + 1..] {
+            if indent(line) < level {
+                break;
+            }
+            ended.retain(|end| *end <= indent(line));
+            if line.contains(".rollback()") || line.contains(".commit()") {
+                ended.push(indent(line));
+            }
+            let returns = line.split(|c: char| !c.is_alphanumeric() && c != '_');
+            if ended.is_empty() && returns.into_iter().any(|word| word == "return") {
+                open += 1;
+            }
+        }
+        open + usize::from(ended.is_empty())
     }
 
     /// The scan below on shapes no function of the crate has today: each is
@@ -3607,10 +3639,12 @@ mod tests {
     /// **The lock is let go before the turn.** A transaction left to its
     /// drop is rolled back a moment later, when the turn may be another
     /// writer's. So in a function of `TAKES` each `return` after the begin
-    /// has the transaction's `rollback` or `commit` before it, and so has
-    /// the function's end. The race needs luck to show, so this asks for the
-    /// shape. An error returned with `?` is still left to the drop: it is
-    /// rare, and it is an error already.
+    /// has the transaction's `rollback` or `commit` before it, in its own
+    /// block or one around it, and so has the end of the block that began
+    /// it. An arm that ends with a value and leaves the transaction open is
+    /// refused by that: the end is then inside an arm. The race needs luck
+    /// to show, so this asks for the shape. An error returned with `?` is
+    /// still left to the drop: it is rare, and it is an error already.
     #[test]
     fn jrn_001_618_every_write_of_the_store_takes_its_turn() {
         const TAKES: &[(&str, &str)] = &[
