@@ -517,9 +517,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        # #615, this branch only: one job, which runs the stress below.
+        shard: [1]
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 120
     permissions:
       contents: read
     steps:
@@ -544,10 +545,12 @@ jobs:
         run: python3 -I .github/scripts/nextest-shard-config.py .config/nextest.toml "$RUNNER_TEMP/nextest-shard.toml"
       # Extracted where the build job built it, so the paths compiled into
       # the tests (CARGO_MANIFEST_DIR, CARGO_BIN_EXE_*) hold.
-      - name: Tests and snapshots
-        run: cargo-nextest nextest run --archive-file nextest-archive.tar.zst --workspace-remap . --extract-to . --extract-overwrite --config-file "$RUNNER_TEMP/nextest-shard.toml" --profile ci --partition "hash:$SHARD" -E "not ($COMPILE_FAIL_TESTS)"
+      # #615, this branch only (it is not merged): the gate's row and its
+      # siblings in redteam::protocol, 50 times, all at once in each
+      # iteration. The ci profile retries nothing and stops at no failure.
+      - name: "#615: the gate's row and its redteam::protocol siblings, 50 times"
+        run: cargo-nextest nextest run --archive-file nextest-archive.tar.zst --workspace-remap . --extract-to . --extract-overwrite --config-file "$RUNNER_TEMP/nextest-shard.toml" --profile ci -E 'binary_id(callgate-cli::it) & test(/^redteam::protocol::/)' --stress-count 50
         env:
-          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
           INSTA_UPDATE: "no"
           INSTA_SNAPSHOT_REFERENCES_FILE: ${{ runner.temp }}/insta-references
       - name: Keep the shard's snapshot references
