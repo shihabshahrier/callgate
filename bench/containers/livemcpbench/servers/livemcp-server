@@ -1,0 +1,37 @@
+#!/usr/local/bin/python3 -I
+"""Runs one of LiveMCPBench's servers as its all_config.json does, from what
+the image installed: ``livemcp-server <name>`` (see servers.json)."""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+HERE = Path("/opt/livemcp")
+
+
+def command(name: str, spec: dict) -> list[str]:
+    if spec["kind"] == "npm":
+        return [str(HERE / "node_modules/.bin" / spec["bin"]), *spec["args"]]
+    if spec["kind"] == "npm-git":
+        package = spec["repo"].rsplit("/", 1)[-1]
+        manifest = json.loads((HERE / "node_modules" / package / "package.json").read_text())
+        bins = manifest["bin"]
+        target = bins if isinstance(bins, str) else next(iter(bins.values()))
+        return ["/usr/local/bin/node", str(HERE / "node_modules" / package / target), *spec["args"]]
+    return [str(HERE / "venv" / name / "bin" / spec["entry"]), *spec["args"]]
+
+
+def main() -> None:
+    servers = json.loads((HERE / "servers.json").read_text(encoding="utf-8"))
+    if len(sys.argv) != 2 or sys.argv[1] not in servers:
+        sys.exit(f"usage: livemcp-server <one of {len(servers)} servers in servers.json>")
+    name = sys.argv[1]
+    spec = servers[name]
+    Path(os.environ.get("HOME", "/tmp/home")).mkdir(parents=True, exist_ok=True)
+    environment = {**os.environ, **spec["env"]}
+    argv = command(name, spec)
+    os.execve(argv[0], argv, environment)
+
+
+main()

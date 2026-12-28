@@ -1,0 +1,5 @@
+This directory holds parts of https://github.com/SalesforceAIResearch/MCP-Universe
+at commit 0df6c42717f2a618d34f5b271efd05be462b9e4d, retrieved 2026-11-10, under the Apache License 2.0
+(LICENSE). Only what callgate-bench needs to load and grade the suite's
+tasks is kept; PIN.toml lists every file. callgate-bench runs this code
+only in its harness, never in callgate's binary.

@@ -19,7 +19,13 @@ from typing import Any
 from .checks import CHECKS
 from .util import write_json
 
-CELL = {"pass": "pass", "fail": "fail", "not_applicable": "n/a", "error": "error"}
+CELL = {
+    "pass": "pass",
+    "fail": "fail",
+    "disclaimed": "disclaimed",
+    "not_applicable": "n/a",
+    "error": "error",
+}
 
 
 def _runs(round_dir: Path) -> list[tuple[Path, dict]]:
@@ -70,6 +76,36 @@ def build(round_dir: Path) -> dict[str, Any]:
                 "drive": result["drive"],
                 "summary": result["summary"],
                 "maintainer_response": responses.get(harness["name"]),
+                # Listed with the run, not only in the table (the ruling on
+                # #317): what the harness's docs disclaim, and what to do.
+                "disclaimed": [
+                    {
+                        "id": c["id"],
+                        "title": _title(c["id"]),
+                        "instead": c.get("instead"),
+                        # The claim that disclaims it, and the claims it
+                        # stands against (rulings 5 and 6 on #317).
+                        "disclaimer": c.get("disclaimer"),
+                    }
+                    for c in result["checks"]
+                    if c["status"] == "disclaimed"
+                ],
+                # Claims no check and no sub-check can test, with why
+                # (ruling 1 on #317).
+                "untestable": [
+                    {
+                        "claim": c["id"],
+                        "quote": c["quote"],
+                        "url": c["url"],
+                        "reason": c["untestable"],
+                    }
+                    for c in result.get("claims", [])
+                    if c.get("untestable")
+                ],
+                # Claims every check they map to found not applicable in
+                # this run: untested here, whatever the manifest says (N4
+                # of the architect's re-review of #317).
+                "untested": _untested(result),
             }
         )
     rows = []
@@ -102,7 +138,8 @@ def markdown(table: dict[str, Any]) -> str:
         lines.append("| " + " | ".join(cells) + " |")
     lines.append("")
     lines.append(
-        "Markers: `d` documented as not applying to code; `b` the direct-call version did not hold "
+        "Markers: `d` documented as not applying to code (a failing one is `disclaimed`); `b` the"
+        " direct-call version did not hold "
         "either; `k/n` failed repetitions; `r` decided before the script ran."
     )
     for column in columns:
@@ -113,9 +150,65 @@ def markdown(table: dict[str, Any]) -> str:
             + ", ".join(f"{k} {v}" for k, v in column["summary"].items())
             + "."
         )
+        if column["disclaimed"]:
+            lines.append("")
+            lines.append(
+                "Disclaimed by its own docs, so not counted as a fail; what to do instead:"
+            )
+            for entry in column["disclaimed"]:
+                lines.append(f"- {entry['id']} ({entry['title']}): {entry['instead']}")
+                disclaimer = entry.get("disclaimer") or {}
+                if disclaimer:
+                    lines.append(
+                        f'  - Disclaimed by {disclaimer["claim"]}: "{disclaimer["quote"]}" '
+                        f"({disclaimer['url']})"
+                    )
+                    for against in disclaimer.get("against") or []:
+                        lines.append(
+                            f"  - It stands against {against['claim']}: "
+                            f'"{against["quote"]}" ({against["url"]})'
+                        )
+        if column.get("untestable"):
+            lines.append("")
+            lines.append("Documented, but no check or sub-check can test it, and why:")
+            for entry in column["untestable"]:
+                lines.append(
+                    f'- {entry["claim"]}: "{entry["quote"]}" ({entry["url"]}). {entry["reason"]}'
+                )
+        if column.get("untested"):
+            lines.append("")
+            lines.append("Documented, but every check it maps to does not apply here, so untested:")
+            for entry in column["untested"]:
+                checks = ", ".join(f"{c['id']} ({c['reason']})" for c in entry["checks"])
+                lines.append(f'- {entry["claim"]}: "{entry["quote"]}" ({entry["url"]}). {checks}')
         if column["maintainer_response"]:
             lines.append(f"Maintainer's response: {column['maintainer_response']}")
     return "\n".join(lines) + "\n"
+
+
+def _untested(result: dict) -> list[dict]:
+    """The claims of `result` that map to checks, every one of which is
+    `not_applicable` in it, each with those checks and their reasons."""
+    statuses = {c["id"]: (c["status"], c.get("reason")) for c in result["checks"]}
+    out = []
+    for claim in result.get("claims", []):
+        mapped = [statuses.get(check) for check in claim.get("checks") or []]
+        if mapped and all(m is not None and m[0] == "not_applicable" for m in mapped):
+            out.append(
+                {
+                    "claim": claim["id"],
+                    "quote": claim["quote"],
+                    "url": claim["url"],
+                    "checks": [
+                        {"id": check, "reason": statuses[check][1]} for check in claim["checks"]
+                    ],
+                }
+            )
+    return out
+
+
+def _title(check_id: str) -> str:
+    return next((c.title for c in CHECKS if c.id == check_id), check_id)
 
 
 def write(round_dir: Path) -> dict[str, Any]:

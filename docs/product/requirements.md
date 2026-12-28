@@ -45,7 +45,7 @@ Every feature has an ID. Tests name the ID they cover (for example `gat_001_ever
 - CON-002: Given fixture config files for each client, `callgate init --dry-run` prints the exact servers it will import and the file it will change; a real run writes `callgate.toml`, rewrites the client config's server entries to a single callgate entry and leaves the rest of the file as it is, saves a timestamped backup, and `callgate init --undo` restores the original server entries and leaves the rest of the client file as it is now (byte for byte when nothing else changed). Both edits are compare-and-swap: a client that writes its file meanwhile keeps its write, and `--undo` refuses, changing nothing, when the servers changed since `init`.
 - CON-003: A stdio server killed mid-session is restarted on the next call; a call to a hung server fails with a timeout error naming the server within the configured limit; concurrency above the limit queues rather than fails.
 - CON-004: Changing one character of a tool description in a test server causes that tool to disappear from search and calls to fail with `tool_quarantined`, until `callgate tools accept <tool>` is run; the diff is shown.
-- CON-005: A cached catalog is served without a downstream request until its TTL expires; `list_changed` invalidates it.
+- CON-005: A cached catalog is served without a downstream request until its TTL expires; `list_changed` invalidates it. A negative `ttlMs` is treated as 0 (SEP-2549; the MCP library applies this before callgate sees the value, so there is no warning). A non-integer `ttlMs` counts as absent and is warned of once, naming the server.
 - CON-006: A server not on the allow list is not started and is reported by `callgate doctor`.
 
 ## EXP: what clients and models see
@@ -143,7 +143,7 @@ Every feature has an ID. Tests name the ID they cover (for example `gat_001_ever
 - GAT-007: The 11th call in a run with a limit of 10 fails with `budget_exceeded`.
 - GAT-008: `policy test` exits non-zero on any mismatch; `policy explain` names the matching rule and the labels it used.
 - GAT-009: Editing the policy file changes decisions for new calls within 1 s without dropping in-flight runs.
-- Performance (all GAT): `Gate::check` p99 < 100 µs for a policy with 200 rules (benchmark in CI).
+- Performance (all GAT): `Gate::check` p99 < 100 µs for a policy with 200 rules (the `gate_check` benchmark, held to the budget by `cargo xtask bench-check`; CI does not run it: overview.md, "Performance budgets").
 
 ## APP: approvals
 

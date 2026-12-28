@@ -1,0 +1,2 @@
+repo.list_issues(owner="a", repository="d")
+lookup(key=1)

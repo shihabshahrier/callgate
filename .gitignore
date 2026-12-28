@@ -6,9 +6,14 @@
 *.pem
 *.key
 /bench/results/**/raw/
+/bench/results/**/listing/
 /fuzz/artifacts/
 /fuzz/corpus/
 __pycache__/
 .venv/
 node_modules/
 /fuzz/target/
+# The schema worker staged for the wheel (#347).
+/crates/callgate-cli/wheel-data/
+# THIRD-PARTY-NOTICES staged for the wheel (#451): committed once, at the root.
+/crates/callgate-cli/THIRD-PARTY-NOTICES

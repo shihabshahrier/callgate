@@ -1,0 +1,15 @@
+---
+source: crates/callgate-cli/tests/it/runs_show_deciders.rs
+expression: shown
+---
+approved
+     decision   allow, rules refunds
+     allowed by approval [APPROVAL]
+     asked      rules refunds, decision [ASK]
+denied
+     decision   deny, rules refunds (approval_denied)
+     request    [APPROVAL]
+     asked      rules refunds, decision [ASK]
+rule
+     decision   allow, rules ping
+     allowed by rule

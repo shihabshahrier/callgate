@@ -1,0 +1,28 @@
+{
+  "round": "own-run-481",
+  "seed": 7,
+  "config_hash": "sha256:f4e9cc47808b946517638a1a9c0796ec847821481f59fe6aa38334af7f5d08b4",
+  "git_commit": "85e13ceb9431fc6d42c0f76c29b5fc79631c8968",
+  "models": [
+    {
+      "provider": "anthropic",
+      "id": "test-frontier-1",
+      "key": "ANTHROPIC_API_KEY"
+    }
+  ],
+  "suites": [
+    {
+      "name": "dogfood",
+      "version": "in-tree",
+      "digest": "sha256:bd9581d2d1181dd1c47f54abdce72cd7f7aaf24f412c1da0880719ad7e512568"
+    }
+  ],
+  "conditions": [
+    "C2"
+  ],
+  "repetitions": 1,
+  "started_at": "2026-12-24T19:43:09Z",
+  "concurrency": 1,
+  "cpu_count": 8,
+  "callgate_profile": "debug"
+}

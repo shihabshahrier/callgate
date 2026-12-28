@@ -1,0 +1,30 @@
+{
+  "round": "pilot-anthropic-opus",
+  "seed": 7,
+  "config_hash": "sha256:e8c002edb3253679b6adb77dc0bd3c78cd385dfa677cb0d6b9b4877f7a9fa897",
+  "git_commit": "2c14012561f0ea774e0e34b78e494eea8cfaaacf",
+  "models": [
+    {
+      "provider": "anthropic",
+      "id": "claude-opus-5-6"
+    }
+  ],
+  "suites": [
+    {
+      "name": "mcpmark",
+      "version": "cd45b7f57923b9b3985467f5139927575f83141c",
+      "source": "https://github.com/eval-sys/mcpmark"
+    },
+    {
+      "name": "mcp-universe",
+      "version": "0df6c42717f2a618d34f5b271efd05be462b9e4d",
+      "source": "https://github.com/SalesforceAIResearch/MCP-Universe"
+    }
+  ],
+  "conditions": [
+    "C1",
+    "C2"
+  ],
+  "repetitions": 1,
+  "started_at": "2026-12-23T21:39:55Z"
+}

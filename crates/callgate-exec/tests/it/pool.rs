@@ -120,28 +120,44 @@ async fn exe_002_a_worker_serves_the_next_run_with_nothing_left_from_the_last() 
     }
 }
 
+/// A budget test (#415; testing.md, "Budget tests"): five batches of 200
+/// checkouts, 100 ms apart, and the best batch's p50 is held to the budget.
+/// Slower code is slower in every batch; a busy box slows some batches, not
+/// the best one.
 #[tokio::test]
 async fn exe_002_pool_checkout_p50_is_under_5_ms() {
     // runtime.md, "Worker pool": checkout target p50 under 5 ms. The pool is
     // warm once `start` returns; each checkout is handed back unused, which
     // returns a healthy worker to the pool (#26).
     let (pool, _root) = pool(4).await;
-    let mut times = Vec::with_capacity(200);
-    for _ in 0..200 {
-        let started = Instant::now();
-        let worker = tokio::time::timeout(LIMIT, pool.checkout())
-            .await
-            .expect("checkout in time")
-            .expect("checkout");
-        times.push(started.elapsed());
-        drop(worker);
+    let mut batches = Vec::with_capacity(5);
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut times = Vec::with_capacity(200);
+        for _ in 0..200 {
+            let started = Instant::now();
+            let worker = tokio::time::timeout(LIMIT, pool.checkout())
+                .await
+                .expect("checkout in time")
+                .expect("checkout");
+            times.push(started.elapsed());
+            drop(worker);
+        }
+        times.sort();
+        // p50, p90 and the slowest checkout of the batch.
+        batches.push([
+            times[times.len() / 2],
+            times[times.len() * 9 / 10],
+            times[times.len() - 1],
+        ]);
     }
-    times.sort();
-    let p50 = times[times.len() / 2];
+    batches.sort();
+    // Shown with `--success-output`, for the numbers a run had.
+    eprintln!("batch (p50, p90, max), best first: {batches:?}");
+    let [p50, p90, max] = batches[0];
     assert!(
         p50 < Duration::from_millis(5),
-        "checkout p50 is {p50:?} (p90 {:?}, max {:?})",
-        times[times.len() * 9 / 10],
-        times[times.len() - 1]
+        "checkout p50 is {p50:?} (p90 {p90:?}, max {max:?}) in the best of five batches \
+         (p50, p90, max of each: {batches:?})"
     );
 }

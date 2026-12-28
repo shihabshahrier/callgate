@@ -39,6 +39,7 @@ fn serve_command(dir: &Path, args: &[&str]) -> Command {
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("NO_COLOR", "1")
         .env("HOME", dir)
+        .env("TMPDIR", dir)
         .env("USERPROFILE", dir)
         .env("XDG_CONFIG_HOME", dir.join(".config"))
         .env("XDG_DATA_HOME", dir.join(".local/share"))

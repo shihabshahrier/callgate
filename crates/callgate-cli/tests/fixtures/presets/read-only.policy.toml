@@ -1,0 +1,30 @@
+version = 1
+
+# GAT-006: the read-only preset alone, with the labels its fixtures resolve:
+# a declared custom source (`finance`) and sink (`notify`), and `when`
+# labels on `mail.send` and `repo.update_file`.
+
+[policy]
+presets = ["read-only"]
+
+[label_kinds]
+sources = ["finance"]
+sinks   = ["notify"]
+
+[[label]]
+tools = ["mail.send"]
+add   = ["egress"]
+
+[[label]]
+tools = ["mail.send"]
+when  = 'has(args.attachment) && args.attachment == "payroll"'
+add   = ["private"]
+
+[[label]]
+tools = ["repo.update_file"]
+add   = []
+
+[[label]]
+tools = ["repo.update_file"]
+when  = 'has(args.branch) && args.branch == "main"'
+add   = ["write"]

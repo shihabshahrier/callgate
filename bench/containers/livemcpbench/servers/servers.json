@@ -1,0 +1,973 @@
+{
+  "12306-mcp": {
+    "args": [],
+    "bin": "12306-mcp",
+    "env": {},
+    "kind": "npm",
+    "package": "12306-mcp",
+    "upstream": [
+      "npx",
+      "-y",
+      "12306-mcp"
+    ],
+    "version": "0.3.7"
+  },
+  "Ant Design Components": {
+    "args": [],
+    "bin": "antd-components-mcp",
+    "env": {},
+    "kind": "npm",
+    "package": "@jzone-mcp/antd-components-mcp",
+    "upstream": [
+      "npx",
+      "@jzone-mcp/antd-components-mcp"
+    ],
+    "version": "2.0.1"
+  },
+  "Asset_Price_MCP": {
+    "args": [],
+    "bin": "asset-price-mcp",
+    "env": {},
+    "kind": "npm",
+    "package": "asset-price-mcp",
+    "upstream": [
+      "npx",
+      "-y",
+      "asset-price-mcp"
+    ],
+    "version": "1.2.0"
+  },
+  "Bazi": {
+    "args": [],
+    "bin": "bazi-mcp",
+    "env": {},
+    "kind": "npm",
+    "package": "bazi-mcp",
+    "upstream": [
+      "npx",
+      "bazi-mcp"
+    ],
+    "version": "0.1.0"
+  },
+  "Context7": {
+    "args": [],
+    "bin": "context7-mcp",
+    "env": {},
+    "kind": "npm",
+    "package": "@upstash/context7-mcp",
+    "upstream": [
+      "npx",
+      "-y",
+      "@upstash/context7-mcp"
+    ],
+    "version": "1.0.33"
+  },
+  "MetaTagGenie": {
+    "args": [],
+    "bin": "metatag-genie",
+    "env": {},
+    "kind": "npm",
+    "package": "metatag-genie",
+    "upstream": [
+      "npx",
+      "-y",
+      "metatag-genie"
+    ],
+    "version": "0.1.4"
+  },
+  "airbnb": {
+    "args": [
+      "--ignore-robots-txt"
+    ],
+    "bin": "mcp-server-airbnb",
+    "env": {},
+    "kind": "npm",
+    "package": "@openbnb/mcp-server-airbnb",
+    "upstream": [
+      "npx",
+      "-y",
+      "@openbnb/mcp-server-airbnb",
+      "--ignore-robots-txt"
+    ],
+    "version": "0.1.3"
+  },
+  "arxiv-mcp-server": {
+    "args": [
+      "--storage-path",
+      "./annotated_data/files"
+    ],
+    "entry": "arxiv-mcp-server",
+    "env": {},
+    "kind": "py",
+    "package": "arxiv-mcp-server",
+    "python": "3.12",
+    "upstream": [
+      "uv",
+      "tool",
+      "run",
+      "arxiv-mcp-server",
+      "--storage-path",
+      "./annotated_data/files"
+    ],
+    "version": "0.3.1",
+    "with": []
+  },
+  "basic-memory": {
+    "args": [
+      "mcp"
+    ],
+    "entry": "basic-memory",
+    "env": {},
+    "kind": "py",
+    "package": "basic-memory",
+    "python": "3.12",
+    "upstream": [
+      "uvx",
+      "basic-memory",
+      "mcp"
+    ],
+    "version": "0.16.2",
+    "with": []
+  },
+  "biomcp": {
+    "args": [
+      "run"
+    ],
+    "entry": "biomcp",
+    "env": {},
+    "kind": "py",
+    "package": "biomcp-python",
+    "python": "3.12",
+    "upstream": [
+      "uv",
+      "run",
+      "--with",
+      "biomcp-python",
+      "biomcp",
+      "run"
+    ],
+    "version": "0.7.1",
+    "with": []
+  },
+  "calculator": {
+    "args": [],
+    "entry": "mcp-server-calculator",
+    "env": {},
+    "kind": "py",
+    "package": "mcp-server-calculator",
+    "python": "3.12",
+    "upstream": [
+      "uvx",
+      "mcp-server-calculator"
+    ],
+    "version": "0.2.0",
+    "with": []
+  },
+  "chess": {
+    "args": [],
+    "entry": "mcp-chess",
+    "env": {},
+    "kind": "py",
+    "package": "mcp-chess",
+    "python": "3.12",
+    "upstream": [
+      "uvx",
+      "mcp-chess"
+    ],
+    "version": "0.1.9",
+    "with": []
+  },
+  "coin-flip": {
+    "args": [],
+    "bin": "mcp-server-leetcode",
+    "env": {},
+    "kind": "npm",
+    "package": "@mcpfun/mcp-server-leetcode",
+    "upstream": [
+      "npx",
+      "-y",
+      "@mcpfun/mcp-server-leetcode"
+    ],
+    "version": "1.0.1"
+  },
+  "datagov": {
+    "args": [],
+    "bin": "datagov-mcp-server",
+    "env": {},
+    "kind": "npm",
+    "package": "@melaodoidao/datagov-mcp-server",
+    "upstream": [
+      "npx",
+      "-y",
+      "@melaodoidao/datagov-mcp-server"
+    ],
+    "version": "0.1.1"
+  },
+  "desktop-commander": {
+    "args": [],
+    "bin": "desktop-commander",
+    "env": {},
+    "kind": "npm",
+    "package": "@wonderwhy-er/desktop-commander",
+    "upstream": [
+      "npx",
+      "-y",
+      "@wonderwhy-er/desktop-commander"
+    ],
+    "version": "0.2.24"
+  },
+  "docker-mcp": {
+    "args": [],
+    "entry": "docker-mcp",
+    "env": {},
+    "kind": "py",
+    "package": "docker-mcp",
+    "python": "3.12",
+    "upstream": [
+      "uvx",
+      "docker-mcp"
+    ],
+    "version": "0.2.0",
+    "with": []
+  },
+  "duckduckgo-search": {
+    "args": [],
+    "bin": "duckduckgo-mcp-server",
+    "env": {},
+    "kind": "npm",
+    "package": "duckduckgo-mcp-server",
+    "upstream": [
+      "npx",
+      "-y",
+      "duckduckgo-mcp-server"
+    ],
+    "version": "0.1.2"
+  },
+  "excel": {
+    "args": [],
+    "bin": "excel-mcp-server",
+    "env": {
+      "EXCEL_MCP_PAGING_CELLS_LIMIT": "4000"
+    },
+    "kind": "npm",
+    "package": "@negokaz/excel-mcp-server",
+    "upstream": [
+      "npx",
+      "--yes",
+      "@negokaz/excel-mcp-server"
+    ],
+    "version": "0.12.0"
+  },
+  "exchange-rate-mcp": {
+    "args": [],
+    "bin": "exchange-rate-mcp",
+    "env": {},
+    "kind": "npm",
+    "package": "@karashiiro/exchange-rate-mcp",
+    "upstream": [
+      "npx",
+      "-y",
+      "@karashiiro/exchange-rate-mcp"
+    ],
+    "version": "1.0.1"
+  },
+  "fetch": {
+    "args": [],
+    "entry": "mcp-server-fetch",
+    "env": {},
+    "kind": "py",
+    "package": "mcp-server-fetch",
+    "python": "3.12",
+    "upstream": [
+      "uvx",
+      "mcp-server-fetch"
+    ],
+    "version": "2025.4.7",
+    "with": []
+  },
+  "filesystem": {
+    "args": [
+      "/"
+    ],
+    "bin": "mcp-server-filesystem",
+    "env": {},
+    "kind": "npm",
+    "package": "@modelcontextprotocol/server-filesystem",
+    "upstream": [
+      "npx",
+      "-y",
+      "@modelcontextprotocol/server-filesystem@2025.8.18",
+      "/"
+    ],
+    "version": "2025.8.18"
+  },
+  "git": {
+    "args": [],
+    "entry": "mcp-server-git",
+    "env": {},
+    "kind": "py",
+    "package": "mcp-server-git",
+    "python": "3.12",
+    "upstream": [
+      "uvx",
+      "mcp-server-git"
+    ],
+    "version": "2025.11.25",
+    "with": []
+  },
+  "hackernews": {
+    "args": [],
+    "bin": "hackernews-mcp",
+    "env": {},
+    "kind": "npm",
+    "package": "@devabdultech/hn-mcp-server",
+    "upstream": [
+      "npx",
+      "-y",
+      "@devabdultech/hn-mcp-server"
+    ],
+    "version": "1.2.2"
+  },
+  "howtocook-mcp": {
+    "args": [],
+    "bin": "howtocook-mcp",
+    "env": {},
+    "kind": "npm",
+    "package": "howtocook-mcp",
+    "upstream": [
+      "npx",
+      "-y",
+      "howtocook-mcp"
+    ],
+    "version": "0.1.1"
+  },
+  "hugeicons": {
+    "args": [],
+    "bin": "hugeicons-mcp",
+    "env": {},
+    "kind": "npm",
+    "package": "@hugeicons/mcp-server",
+    "upstream": [
+      "npx",
+      "-y",
+      "@hugeicons/mcp-server"
+    ],
+    "version": "0.2.1"
+  },
+  "image-extractor": {
+    "args": [],
+    "bin": "mcp-image-extractor",
+    "env": {},
+    "kind": "npm",
+    "package": "mcp-image-extractor",
+    "upstream": [
+      "npx",
+      "-y",
+      "mcp-image-extractor"
+    ],
+    "version": "1.1.0"
+  },
+  "investor": {
+    "args": [],
+    "entry": "investor-agent",
+    "env": {},
+    "kind": "py",
+    "package": "investor-agent",
+    "python": "3.12",
+    "upstream": [
+      "uvx",
+      "investor-agent"
+    ],
+    "version": "1.5.0",
+    "with": []
+  },
+  "kospi-kosdaq": {
+    "args": [],
+    "entry": "kospi_kosdaq_stock_server",
+    "env": {},
+    "kind": "py",
+    "package": "kospi_kosdaq_stock_server",
+    "python": "3.12",
+    "upstream": [
+      "uvx",
+      "kospi_kosdaq_stock_server"
+    ],
+    "version": "0.2.2",
+    "with": []
+  },
+  "magicuidesign_mcp": {
+    "args": [],
+    "bin": "mcp",
+    "env": {},
+    "kind": "npm",
+    "package": "@magicuidesign/mcp",
+    "upstream": [
+      "npx",
+      "-y",
+      "@magicuidesign/mcp@latest"
+    ],
+    "version": "1.0.6"
+  },
+  "maven-deps-server": {
+    "args": [],
+    "bin": "mcp-maven-deps",
+    "env": {},
+    "kind": "npm",
+    "package": "mcp-maven-deps",
+    "upstream": [
+      "npx",
+      "mcp-maven-deps"
+    ],
+    "version": "0.1.7"
+  },
+  "mcp-crypto-price": {
+    "args": [],
+    "bin": "mcp-crypto-price",
+    "env": {},
+    "kind": "npm",
+    "package": "mcp-crypto-price",
+    "upstream": [
+      "npx",
+      "-y",
+      "mcp-crypto-price"
+    ],
+    "version": "2.1.3"
+  },
+  "mcp-deepwiki": {
+    "args": [],
+    "bin": "mcp-instruct",
+    "env": {},
+    "kind": "npm",
+    "package": "mcp-deepwiki",
+    "upstream": [
+      "npx",
+      "-y",
+      "mcp-deepwiki@latest"
+    ],
+    "version": "0.0.10"
+  },
+  "mcp-github-trending": {
+    "args": [],
+    "entry": "mcp-github-trending",
+    "env": {},
+    "kind": "py",
+    "package": "mcp-github-trending",
+    "python": "3.12",
+    "upstream": [
+      "uvx",
+      "mcp-github-trending"
+    ],
+    "version": "0.1.0",
+    "with": []
+  },
+  "mcp-server-chart": {
+    "args": [],
+    "bin": "mcp-server-chart",
+    "env": {},
+    "kind": "npm",
+    "package": "@antv/mcp-server-chart",
+    "upstream": [
+      "npx",
+      "-y",
+      "@antv/mcp-server-chart"
+    ],
+    "version": "0.9.6"
+  },
+  "mcp-simple-arxiv": {
+    "args": [
+      "mcp-simple-arxiv"
+    ],
+    "entry": "mcp-simple-arxiv",
+    "env": {},
+    "kind": "py",
+    "package": "mcp-simple-arxiv",
+    "python": "3.12",
+    "upstream": [
+      "uvx",
+      "mcp-simple-arxiv==0.2.3",
+      "mcp-simple-arxiv"
+    ],
+    "version": "0.2.3",
+    "with": []
+  },
+  "memory": {
+    "args": [],
+    "bin": "mcp-server-memory",
+    "env": {},
+    "kind": "npm",
+    "package": "@modelcontextprotocol/server-memory",
+    "upstream": [
+      "npx",
+      "-y",
+      "@modelcontextprotocol/server-memory"
+    ],
+    "version": "2025.11.25"
+  },
+  "mermaid-validator": {
+    "args": [],
+    "bin": "mcp-mermaid-validator",
+    "env": {},
+    "kind": "npm",
+    "package": "@rtuin/mcp-mermaid-validator",
+    "upstream": [
+      "npx",
+      "-y",
+      "@rtuin/mcp-mermaid-validator@latest"
+    ],
+    "version": "0.7.0"
+  },
+  "met-museum": {
+    "args": [],
+    "bin": "metmuseum-mcp",
+    "env": {},
+    "kind": "npm",
+    "package": "metmuseum-mcp",
+    "upstream": [
+      "npx",
+      "-y",
+      "metmuseum-mcp"
+    ],
+    "version": "0.9.5"
+  },
+  "mindmap": {
+    "args": [
+      "--return-type",
+      "html"
+    ],
+    "entry": "mindmap-mcp-server",
+    "env": {},
+    "kind": "py",
+    "package": "mindmap-mcp-server",
+    "python": "3.12",
+    "upstream": [
+      "uvx",
+      "mindmap-mcp-server",
+      "--return-type",
+      "html"
+    ],
+    "version": "0.1.1",
+    "with": []
+  },
+  "music-analysis": {
+    "args": [],
+    "entry": "mcp-music-analysis",
+    "env": {},
+    "kind": "py",
+    "package": "mcp-music-analysis",
+    "python": "3.12",
+    "upstream": [
+      "uvx",
+      "-n",
+      "mcp-music-analysis"
+    ],
+    "version": "0.1.41",
+    "with": []
+  },
+  "npm-sentinel-mcp": {
+    "args": [],
+    "bin": "mcp-server-nekzus",
+    "env": {},
+    "kind": "npm",
+    "package": "@nekzus/mcp-server",
+    "upstream": [
+      "npx",
+      "-y",
+      "@nekzus/mcp-server@latest"
+    ],
+    "version": "1.11.8"
+  },
+  "npx_fetch": {
+    "args": [],
+    "bin": "mcp-npx-fetch",
+    "env": {},
+    "kind": "npm",
+    "package": "@tokenizin/mcp-npx-fetch",
+    "upstream": [
+      "npx",
+      "-y",
+      "@tokenizin/mcp-npx-fetch"
+    ],
+    "version": "1.0.0"
+  },
+  "okppt": {
+    "args": [],
+    "entry": "mcp-server-okppt",
+    "env": {},
+    "kind": "py",
+    "package": "mcp-server-okppt",
+    "python": "3.12",
+    "upstream": [
+      "uvx",
+      "mcp-server-okppt"
+    ],
+    "version": "0.2.0",
+    "with": []
+  },
+  "opgg-mcp": {
+    "args": [
+      "--streamableHttp",
+      "https://mcp-api.op.gg/mcp"
+    ],
+    "bin": "supergateway",
+    "env": {},
+    "kind": "npm",
+    "package": "supergateway",
+    "upstream": [
+      "npx",
+      "-y",
+      "supergateway",
+      "--streamableHttp",
+      "https://mcp-api.op.gg/mcp"
+    ],
+    "version": "3.4.3"
+  },
+  "osm-mcp-server": {
+    "args": [],
+    "entry": "osm-mcp-server",
+    "env": {},
+    "kind": "py",
+    "package": "osm-mcp-server",
+    "python": "3.13",
+    "upstream": [
+      "uvx",
+      "osm-mcp-server"
+    ],
+    "version": "0.1.1",
+    "with": []
+  },
+  "painter": {
+    "args": [],
+    "commit": "c938c2b0bc8b5c0afda918a197d5718c6c4c7438",
+    "env": {},
+    "kind": "npm-git",
+    "repo": "flrngel/mcp-painter",
+    "upstream": [
+      "npx",
+      "-y",
+      "github:flrngel/mcp-painter"
+    ]
+  },
+  "pdf-reader-mcp": {
+    "args": [],
+    "bin": "pdf-reader-mcp",
+    "env": {},
+    "kind": "npm",
+    "package": "@sylphlab/pdf-reader-mcp",
+    "upstream": [
+      "npx",
+      "@sylphlab/pdf-reader-mcp"
+    ],
+    "version": "0.3.23"
+  },
+  "playwright": {
+    "args": [],
+    "bin": "playwright-mcp-server",
+    "env": {},
+    "kind": "npm",
+    "package": "@executeautomation/playwright-mcp-server",
+    "upstream": [
+      "npx",
+      "-y",
+      "@executeautomation/playwright-mcp-server"
+    ],
+    "version": "1.0.12"
+  },
+  "ppt": {
+    "args": [],
+    "entry": "ppt_mcp_server",
+    "env": {},
+    "kind": "py",
+    "package": "office-powerpoint-mcp-server",
+    "python": "3.12",
+    "upstream": [
+      "uvx",
+      "--from",
+      "office-powerpoint-mcp-server",
+      "ppt_mcp_server"
+    ],
+    "version": "2.0.6",
+    "with": []
+  },
+  "puppeteer": {
+    "args": [],
+    "bin": "mcp-server-puppeteer",
+    "env": {},
+    "kind": "npm",
+    "package": "@modelcontextprotocol/server-puppeteer",
+    "upstream": [
+      "npx",
+      "-y",
+      "@modelcontextprotocol/server-puppeteer"
+    ],
+    "version": "2025.5.12"
+  },
+  "random-number": {
+    "args": [],
+    "entry": "random-number-mcp",
+    "env": {},
+    "kind": "py",
+    "package": "random-number-mcp",
+    "python": "3.12",
+    "upstream": [
+      "uvx",
+      "random-number-mcp"
+    ],
+    "version": "0.1.1",
+    "with": []
+  },
+  "searxng": {
+    "args": [],
+    "bin": "mcp-doc-forge",
+    "env": {},
+    "kind": "npm",
+    "package": "@cablate/mcp-doc-forge",
+    "upstream": [
+      "npx",
+      "-y",
+      "@cablate/mcp-doc-forge"
+    ],
+    "version": "0.0.8"
+  },
+  "sequential-thinking": {
+    "args": [],
+    "bin": "mcp-server-sequential-thinking",
+    "env": {},
+    "kind": "npm",
+    "package": "@modelcontextprotocol/server-sequential-thinking",
+    "upstream": [
+      "npx",
+      "-y",
+      "@modelcontextprotocol/server-sequential-thinking"
+    ],
+    "version": "2025.11.25"
+  },
+  "shadcn-ui-server": {
+    "args": [],
+    "bin": "shadcn-ui-server",
+    "env": {},
+    "kind": "npm",
+    "package": "shadcn-ui-mcp-server",
+    "upstream": [
+      "npx",
+      "-y",
+      "shadcn-ui-mcp-server"
+    ],
+    "version": "0.1.2"
+  },
+  "sitemap": {
+    "args": [],
+    "entry": "sitemap-mcp-server",
+    "env": {
+      "TRANSPORT": "stdio"
+    },
+    "kind": "py",
+    "package": "sitemap-mcp-server",
+    "python": "3.12",
+    "upstream": [
+      "uvx",
+      "--with",
+      "mcp==1.9.0",
+      "sitemap-mcp-server"
+    ],
+    "version": "0.1.3",
+    "with": [
+      "mcp==1.9.0"
+    ]
+  },
+  "taskmanager": {
+    "args": [],
+    "bin": "mcp-taskmanager",
+    "env": {},
+    "kind": "npm",
+    "package": "@kazuph/mcp-taskmanager",
+    "upstream": [
+      "npx",
+      "-y",
+      "@kazuph/mcp-taskmanager"
+    ],
+    "version": "1.0.2"
+  },
+  "text-editor": {
+    "args": [],
+    "entry": "mcp-text-editor",
+    "env": {},
+    "kind": "py",
+    "package": "mcp-text-editor",
+    "python": "3.12",
+    "upstream": [
+      "uvx",
+      "mcp-text-editor"
+    ],
+    "version": "1.0.2",
+    "with": []
+  },
+  "time": {
+    "args": [
+      "--local-timezone=America/New_York"
+    ],
+    "entry": "mcp-server-time",
+    "env": {},
+    "kind": "py",
+    "package": "mcp-server-time",
+    "python": "3.12",
+    "upstream": [
+      "uvx",
+      "mcp-server-time",
+      "--local-timezone=America/New_York"
+    ],
+    "version": "2025.9.25",
+    "with": []
+  },
+  "trends-hub": {
+    "args": [],
+    "bin": "mcp-trends-hub",
+    "env": {},
+    "kind": "npm",
+    "package": "mcp-trends-hub",
+    "upstream": [
+      "npx",
+      "-y",
+      "mcp-trends-hub@1.6.2"
+    ],
+    "version": "1.6.2"
+  },
+  "weather": {
+    "args": [],
+    "commit": "19dd99a4a64005fae3c9475c9d05c23197d1065c",
+    "entry": "mcp-weather-free",
+    "env": {},
+    "kind": "py-git",
+    "python": "3.12",
+    "repo": "microagents/mcp-weather-free",
+    "upstream": [
+      "uvx",
+      "--from",
+      "git+https://github.com/microagents/mcp-weather-free.git",
+      "mcp-weather-free"
+    ],
+    "with": []
+  },
+  "web3-research-mcp": {
+    "args": [],
+    "bin": "web3-research-mcp",
+    "env": {},
+    "kind": "npm",
+    "package": "web3-research-mcp",
+    "upstream": [
+      "npx",
+      "-y",
+      "web3-research-mcp@latest"
+    ],
+    "version": "1.0.1"
+  },
+  "whois": {
+    "args": [],
+    "bin": "whois-mcp",
+    "env": {},
+    "kind": "npm",
+    "package": "@bharathvaj/whois-mcp",
+    "upstream": [
+      "npx",
+      "-y",
+      "@bharathvaj/whois-mcp@latest"
+    ],
+    "version": "1.0.1"
+  },
+  "wikipedia": {
+    "args": [],
+    "entry": "wikipedia-mcp",
+    "env": {},
+    "kind": "py",
+    "package": "wikipedia-mcp",
+    "python": "3.12",
+    "upstream": [
+      "uvx",
+      "wikipedia-mcp"
+    ],
+    "version": "1.7.0",
+    "with": []
+  },
+  "word-document-server": {
+    "args": [],
+    "entry": "word_mcp_server",
+    "env": {},
+    "kind": "py",
+    "package": "office-word-mcp-server",
+    "python": "3.12",
+    "upstream": [
+      "uvx",
+      "--from",
+      "office-word-mcp-server",
+      "word_mcp_server"
+    ],
+    "version": "1.1.10",
+    "with": []
+  },
+  "wuwa-mcp": {
+    "args": [],
+    "entry": "wuwa-mcp-server",
+    "env": {},
+    "kind": "py",
+    "package": "wuwa-mcp-server",
+    "python": "3.12",
+    "upstream": [
+      "uvx",
+      "wuwa-mcp-server"
+    ],
+    "version": "2.0.1",
+    "with": []
+  },
+  "yahoo-finance": {
+    "args": [],
+    "entry": "mcp-yahoo-finance",
+    "env": {},
+    "kind": "py",
+    "package": "mcp-yahoo-finance",
+    "python": "3.12",
+    "upstream": [
+      "uvx",
+      "mcp-yahoo-finance"
+    ],
+    "version": "0.1.3",
+    "with": []
+  },
+  "yfmcp": {
+    "args": [],
+    "entry": "yfmcp",
+    "env": {},
+    "kind": "py",
+    "package": "yfmcp",
+    "python": "3.12",
+    "upstream": [
+      "uvx",
+      "yfmcp@latest"
+    ],
+    "version": "0.6.0",
+    "with": []
+  },
+  "ygocdb": {
+    "args": [],
+    "bin": "ygocdb-mcp-server",
+    "env": {},
+    "kind": "npm",
+    "package": "ygocdb-mcp-server",
+    "upstream": [
+      "npx",
+      "ygocdb-mcp-server"
+    ],
+    "version": "1.1.0"
+  },
+  "youtube-transcript": {
+    "args": [],
+    "bin": "mcp-server-youtube-transcript",
+    "env": {},
+    "kind": "npm",
+    "package": "@kimtaeyoon83/mcp-server-youtube-transcript",
+    "upstream": [
+      "npx",
+      "-y",
+      "@kimtaeyoon83/mcp-server-youtube-transcript"
+    ],
+    "version": "0.1.1"
+  }
+}

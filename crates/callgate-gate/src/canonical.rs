@@ -70,6 +70,22 @@ fn write_number(n: &Number, out: &mut String) {
     }
 }
 
+/// Whether `value` compares exactly through [`canonical_json`] (N5 of the
+/// re-check of #289 at `ca1ab657`, which replaces R9's rule): anything but
+/// a number, an integer literal, or a number whose text is exactly what
+/// [`canonical_json`] writes for it. Any other number (`1.50`, `100.0`,
+/// `1e3`, `9007199254740993.0`) reads as a double that another text shares,
+/// and its raw text is what goes downstream, so it equals nothing a grant
+/// names, on either side; the call asks. That covers the 2^53 case with no
+/// threshold.
+pub fn compares_exactly(value: &Value) -> bool {
+    let Value::Number(number) = value else {
+        return true;
+    };
+    let text = number.to_string();
+    integer_digits(&text).is_some() || canonical_json(value) == text
+}
+
 /// The digits of an integer literal (`-?(0|[1-9][0-9]*)`), with `-0` as `0`.
 fn integer_digits(text: &str) -> Option<&str> {
     let unsigned = text.strip_prefix('-').unwrap_or(text);

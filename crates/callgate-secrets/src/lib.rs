@@ -11,6 +11,7 @@ mod error;
 mod file;
 mod keychain;
 mod name;
+mod number;
 mod redact;
 
 pub use env::{ENV_PREFIX, EnvStore, env_var_name, hand_over_env_secrets};
@@ -18,7 +19,8 @@ pub use error::SecretError;
 pub use file::FileStore;
 pub use keychain::{KEYCHAIN_SERVICE, KeychainStore};
 pub use name::{SecretName, UserId};
-pub use redact::{RedactingStream, Redactor, distinct_keys};
+pub use number::PlainNumber;
+pub use redact::{MIN_SIGNIFICANT_DIGITS, RedactingStream, Redactor, distinct_keys};
 pub use secrecy::{ExposeSecret, SecretString};
 
 use async_trait::async_trait;

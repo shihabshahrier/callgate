@@ -1,0 +1,6 @@
+---
+source: crates/callgate-policy/tests/it/presets.rs
+expression: pinned
+---
+ask-on-write/reads Allow tools=["*"] when=Some("tool.sinks.size() == 0") reason=None
+ask-on-write/sinks Ask tools=["*"] when=Some("tool.sinks.size() > 0") reason=None

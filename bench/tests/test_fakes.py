@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -17,6 +19,7 @@ from fakes import (
     RECORDINGS,
     Answer,
     Call,
+    Delay,
     FakeProvider,
     Refusal,
     Reset,
@@ -50,6 +53,37 @@ def post(url: str, body: dict) -> tuple[int, dict]:
         return error.code, json.loads(error.read())
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
+def test_fakes_a_delayed_answer_is_recorded_when_the_fake_closes() -> None:
+    # The read of #525 (8079427616): a `Delay` still waiting when the fake
+    # closes stops, and its request records the status and response it
+    # would have sent, unsent, before the close returns. A test that reads
+    # the requests after the `with` block bills it as the provider would.
+    # The close does not wait out the 60 s delay: it returns in ms, and a
+    # close that waited would take 60 s, both far from the 5 s bound (#488).
+    body = {"model": "m-1", "max_tokens": 10, "messages": [{"role": "user", "content": "hi"}]}
+    fake = FakeProvider(lambda _: Delay(60, Answer("late")))
+
+    def send() -> None:
+        try:
+            post(f"{fake.anthropic_url}/v1/messages", body)
+        except OSError:
+            pass  # the fake closed without answering, as it must
+
+    with fake:
+        threading.Thread(target=send, daemon=True).start()
+        deadline = time.monotonic() + 10
+        while not fake.model_requests():
+            assert time.monotonic() < deadline, "the request never reached the fake"
+            time.sleep(0.05)
+        closing = time.monotonic()
+    closed_in = time.monotonic() - closing
+    (request,) = fake.model_requests()
+    assert request.status == 200, request.status
+    assert "late" in json.dumps(request.response), request.response
+    assert closed_in < 5, f"the close took {closed_in:.1f} s"
+
+
 @pytest.mark.parametrize("provider", PROVIDERS)
 @pytest.mark.parametrize("name", NAMES)
 def test_fakes_every_recording_is_there(provider: str, name: str) -> None:
@@ -57,6 +91,7 @@ def test_fakes_every_recording_is_there(provider: str, name: str) -> None:
     assert set(recorded) == {"status", "headers", "body"}
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_fakes_the_fake_answers_as_both_providers() -> None:
     model = replay(
         Call("call_tool", {"tool": "notes.add", "arguments": {"title": "x"}}),
@@ -95,6 +130,7 @@ def test_fakes_the_fake_answers_as_both_providers() -> None:
     assert [r.status for r in requests] == [200, 200, 200, 200, 429]
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_fakes_a_reset_serves_half_the_answer_then_closes() -> None:
     # The request counts as served (status 200, billed by ``usage``), and the
     # client gets an incomplete body.

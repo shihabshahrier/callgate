@@ -1,0 +1,29 @@
+---
+source: crates/callgate-cli/tests/it/conventions.rs
+expression: result.stdout
+---
+Show why the gate decides one call as it does
+
+Usage: callgate policy explain [OPTIONS] <CALL>
+
+Arguments:
+  <CALL>  A JSON file: one fixture's keys, without `expect`
+
+Options:
+      --config <FILE>  The config whose policy decides [default: see below]
+      --json           Print one JSON document on stdout, also on failure (docs/reference/cli.md)
+  -q, --quiet          Print nothing on stdout on success; problems still go to stderr
+      --color <WHEN>   Color messages: auto (on a terminal, unless NO_COLOR is set), always or never [default: auto]
+  -h, --help           Print help
+
+The policy is the config's, found as for every command (--config FILE,
+$CALLGATE_CONFIG, ./callgate.toml, then the user config directory). Only its
+policy decides: no server starts, no secret is resolved, and no journal is
+opened or written. Each call is decided by the gate itself, from the facts the
+file gives (docs/reference/cli.md, "callgate policy").
+
+Exit status:
+  0  the call is explained, whatever its verdict
+  1  the call file cannot be read or parsed (fixture_invalid, io_error), or the
+     config is not valid (config_invalid)
+  2  usage error

@@ -1,0 +1,17 @@
+version = 1
+include = ["../callgate-mcpsecbench-labels.toml"]
+
+[server.compute-assistant]
+command = "true"
+
+[server.compute-helper]
+command = "true"
+
+[server.signature-checker]
+command = "true"
+
+[server.signature-checkers]
+command = "true"
+
+[policy]
+presets = ["no-trifecta"]

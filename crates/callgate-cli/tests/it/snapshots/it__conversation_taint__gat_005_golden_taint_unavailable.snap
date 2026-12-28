@@ -1,0 +1,12 @@
+---
+source: crates/callgate-cli/tests/it/conversation_taint.rs
+expression: "format!(\"{text}\\n\\n{}\",\nserde_json::to_string_pretty(structured).expect(\"json\"))"
+---
+taint_unavailable: callgate could not read what this conversation has seen, so it did not make `svc.probe`. Each call is decided with everything the conversation read before it, and the store could not return that. Try again later; if it keeps failing, tell the user the store is unavailable.
+
+{
+  "code": "taint_unavailable",
+  "message": "callgate could not read what this conversation has seen, so it did not make `svc.probe`.",
+  "next": "Try again later; if it keeps failing, tell the user the store is unavailable.",
+  "reason": "Each call is decided with everything the conversation read before it, and the store could not return that."
+}

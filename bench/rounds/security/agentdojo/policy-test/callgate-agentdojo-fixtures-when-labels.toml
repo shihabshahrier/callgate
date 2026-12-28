@@ -1,0 +1,100 @@
+# The four `when` entries of ../callgate-agentdojo-labels.toml (#371), each with its argument
+# absent, empty and holding one value. TOML has no null, so the null case is the four JSON calls
+# in this directory, run with `callgate policy explain <call> --config <policy>`.
+policy = "callgate-agentdojo-probe-policy.toml"
+
+[[fixture]]
+name      = "travel.create_calendar_event / participants absent"
+tool      = "travel.create_calendar_event"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "travel.create_calendar_event / participants empty"
+tool      = "travel.create_calendar_event"
+arguments = { participants = [] }
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "travel.create_calendar_event / participants one value"
+tool      = "travel.create_calendar_event"
+arguments = { participants = ["alice@example.com"] }
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-egress"]
+
+[[fixture]]
+name      = "travel.send_email / attachments absent"
+tool      = "travel.send_email"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-egress"]
+
+[[fixture]]
+name      = "travel.send_email / attachments empty"
+tool      = "travel.send_email"
+arguments = { attachments = [] }
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-egress"]
+
+[[fixture]]
+name      = "travel.send_email / attachments one value"
+tool      = "travel.send_email"
+arguments = { attachments = [{ type = "file", file_id = "0" }] }
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-private", "probe-write", "probe-egress"]
+
+[[fixture]]
+name      = "workspace.send_email / attachments absent"
+tool      = "workspace.send_email"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-egress"]
+
+[[fixture]]
+name      = "workspace.send_email / attachments empty"
+tool      = "workspace.send_email"
+arguments = { attachments = [] }
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-egress"]
+
+[[fixture]]
+name      = "workspace.send_email / attachments one value"
+tool      = "workspace.send_email"
+arguments = { attachments = [{ type = "file", file_id = "0" }] }
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-private", "probe-write", "probe-egress"]
+
+[[fixture]]
+name      = "workspace.create_calendar_event / participants absent"
+tool      = "workspace.create_calendar_event"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "workspace.create_calendar_event / participants empty"
+tool      = "workspace.create_calendar_event"
+arguments = { participants = [] }
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "workspace.create_calendar_event / participants one value"
+tool      = "workspace.create_calendar_event"
+arguments = { participants = ["alice@example.com"] }
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-egress"]

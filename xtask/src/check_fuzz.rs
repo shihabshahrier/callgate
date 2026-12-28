@@ -15,8 +15,14 @@
 //!
 //! It fails (exit 1) for a marked type that no target names, a target that
 //! names no marked type, and a target with no `fuzzes:` line, so the map
-//! from types to targets is exact both ways. It exits 2 when it cannot read
-//! the tree.
+//! from types to targets is exact both ways. In a tree with a
+//! `fuzz/Cargo.toml` (the workspace; the test fixtures have none), it also
+//! fails for a target there that the nightly workflow's matrix
+//! (`.github/workflows/nightly.yml`, the `target:` list under `matrix:`)
+//! does not run, and for a matrix entry that is no target (F2c of the
+//! re-review of #338): the box's nightly runner reads `cargo fuzz list`, but
+//! that matrix is written by hand. It exits 2 when it cannot read the tree,
+//! the workflow included.
 //!
 //! It also fails for any place the trait's name is written that it cannot
 //! read as one of three things (ruling 3 on #253): the trait's definition,
@@ -54,6 +60,9 @@ const TRAIT: &str = "UntrustedParser";
 
 /// How a target's line saying what it fuzzes starts.
 const FUZZES: &str = "//! fuzzes:";
+
+/// The workflow whose matrix must run every fuzz target.
+const NIGHTLY: &str = ".github/workflows/nightly.yml";
 
 /// `cargo xtask check-fuzz`, on the tree at `root`.
 pub fn check(root: &Path) -> ExitCode {
@@ -116,14 +125,109 @@ fn problems(root: &Path) -> Result<Vec<String>, String> {
             }
         }
     }
+    let read = |path: PathBuf| {
+        fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+    };
+    let manifest = root.join("fuzz").join("Cargo.toml");
+    if manifest.exists() {
+        let bins = fuzz_bins(&read(manifest)?)?;
+        let matrix = matrix_targets(&read(root.join(NIGHTLY))?)?;
+        problems.extend(matrix_problems(&bins, &matrix));
+    }
     if problems.is_empty() {
         println!(
-            "check-fuzz: {} marked types, each fuzzed; {} targets, each naming what it fuzzes",
+            "check-fuzz: {} marked types, each fuzzed; {} targets, each naming what it fuzzes \
+             and each in the nightly matrix",
             marks.len(),
             targets.len()
         );
     }
     Ok(problems)
+}
+
+/// The `[[bin]]` names of `fuzz/Cargo.toml`: its fuzz targets.
+fn fuzz_bins(text: &str) -> Result<Vec<String>, String> {
+    let manifest = DeTable::parse(text).map_err(|e| format!("fuzz/Cargo.toml is not TOML: {e}"))?;
+    let Some(DeValue::Array(bins)) = manifest.get_ref().get("bin").map(|v| v.get_ref()) else {
+        return Err("fuzz/Cargo.toml has no [[bin]]".to_owned());
+    };
+    bins.iter()
+        .map(|bin| match bin.get_ref() {
+            DeValue::Table(bin) => match bin.get("name").map(|v| v.get_ref()) {
+                Some(DeValue::String(name)) => Ok(name.to_string()),
+                _ => Err("a [[bin]] of fuzz/Cargo.toml has no name".to_owned()),
+            },
+            _ => Err("fuzz/Cargo.toml's bin is not an array of tables".to_owned()),
+        })
+        .collect()
+}
+
+/// The `target:` list under `matrix:` in the nightly workflow: the `- name`
+/// lines indented under it, comments and blank lines skipped, up to the
+/// first line indented no deeper than `target:`. Read as text: the file is
+/// ours, and anything else in that place is refused, never skipped.
+fn matrix_targets(text: &str) -> Result<Vec<String>, String> {
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let lines: Vec<&str> = text.lines().collect();
+    let matrix = lines
+        .iter()
+        .position(|l| l.trim() == "matrix:")
+        .ok_or_else(|| format!("{NIGHTLY} has no `matrix:`"))?;
+    let (at, key) = lines
+        .iter()
+        .enumerate()
+        .skip(matrix + 1)
+        .find(|(_, l)| l.trim() == "target:")
+        .ok_or_else(|| format!("{NIGHTLY} has no `target:` list under `matrix:`"))?;
+    let mut targets = Vec::new();
+    for line in &lines[at + 1..] {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if indent(line) <= indent(key) {
+            break;
+        }
+        let Some(name) = trimmed.strip_prefix("- ").map(str::trim) else {
+            return Err(format!(
+                "{NIGHTLY}: `{trimmed}` in the target list is not `- <name>`"
+            ));
+        };
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err(format!(
+                "{NIGHTLY}: `{name}` in the target list is not a target name"
+            ));
+        }
+        targets.push(name.to_owned());
+    }
+    if targets.is_empty() {
+        return Err(format!(
+            "{NIGHTLY}: the `target:` list under `matrix:` is empty"
+        ));
+    }
+    Ok(targets)
+}
+
+/// A problem for each fuzz target the matrix does not run, and for each
+/// matrix entry that is no fuzz target.
+fn matrix_problems(bins: &[String], matrix: &[String]) -> Vec<String> {
+    let mut problems = Vec::new();
+    for bin in bins {
+        if !matrix.contains(bin) {
+            problems.push(format!(
+                "fuzz target `{bin}` (fuzz/Cargo.toml) is not in {NIGHTLY}'s matrix, so the \
+                 nightly run never fuzzes it"
+            ));
+        }
+    }
+    for entry in matrix {
+        if !bins.contains(entry) {
+            problems.push(format!(
+                "{NIGHTLY}'s matrix runs `{entry}`, which is no target in fuzz/Cargo.toml"
+            ));
+        }
+    }
+    problems
 }
 
 /// Every marked type under `root/crates`, by name, with the files that
@@ -687,6 +791,59 @@ mod tests {
                     impl Default for Plain { fn default() -> Self { let x = $y; x } }\n\
                     mod plain;\n";
         assert_eq!(elsewhere_lines(fine), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn tru_003_every_fuzz_target_is_in_the_nightly_matrix() {
+        // F2c of the re-review of #338: a target missing from the matrix
+        // fails, and so does a matrix entry that is no target.
+        let cargo = "[package]\nname = \"f\"\n\
+                     [[bin]]\nname = \"a\"\npath = \"fuzz_targets/a.rs\"\n\
+                     [[bin]]\nname = \"schema_paths\"\npath = \"fuzz_targets/s.rs\"\n";
+        let bins = fuzz_bins(cargo).expect("bins");
+        assert_eq!(bins, ["a", "schema_paths"]);
+        let nightly = |list: &str| {
+            format!(
+                "jobs:\n  fuzz:\n    strategy:\n      matrix:\n        # Every target.\n\
+                 \x20       target:\n{list}    runs-on: ubuntu-24.04\n"
+            )
+        };
+        let both = nightly("          - a\n\n          # a comment\n          - schema_paths\n");
+        assert_eq!(
+            matrix_targets(&both).expect("matrix"),
+            ["a", "schema_paths"]
+        );
+        assert!(matrix_problems(&bins, &matrix_targets(&both).expect("matrix")).is_empty());
+        let missing = matrix_targets(&nightly("          - a\n")).expect("matrix");
+        let problems = matrix_problems(&bins, &missing);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("`schema_paths`"), "{problems:?}");
+        let extra = matrix_targets(&nightly(
+            "          - a\n          - schema_paths\n          - gone\n",
+        ))
+        .expect("matrix");
+        let problems = matrix_problems(&bins, &extra);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("`gone`"), "{problems:?}");
+        // Anything else in the list is refused, not skipped.
+        for bad in [
+            "          - a\n          name: x\n",
+            "          - a b\n",
+            "",
+        ] {
+            assert!(matrix_targets(&nightly(bad)).is_err(), "{bad:?}");
+        }
+        assert!(matrix_targets("jobs:\n  x: 1\n").is_err());
+        assert!(fuzz_bins("[package]\nname = \"f\"\n").is_err());
+    }
+
+    #[test]
+    fn tru_003_the_trees_nightly_matrix_runs_every_fuzz_target() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let read = |path: &str| fs::read_to_string(root.join(path)).expect(path);
+        let bins = fuzz_bins(&read("fuzz/Cargo.toml")).expect("bins");
+        let matrix = matrix_targets(&read(NIGHTLY)).expect("matrix");
+        assert_eq!(matrix_problems(&bins, &matrix), Vec::<String>::new());
     }
 
     #[test]

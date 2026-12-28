@@ -200,8 +200,30 @@ def test_exp_008_fixture_servers_make_no_network_access(tmp_path: Path) -> None:
 # --- each task's success check, end to end -------------------------------------------------
 
 
+# What ``bench run`` may take for each attempt of a round here, whose
+# attempts run one after another (#364). An attempt starts a debug
+# ``callgate`` 5.6 times on average (``tools list``, ``tools accept``,
+# ``serve``, ``runs list``, ``runs show``), so its time grows with the box's
+# load. Measured on ``main`` ``3d6f1b3e`` with the 88 attempts of
+# ``test_exp_008_every_task_passes_with_its_reference_calls``:
+# - load 4 to 8: 1.8 s an attempt on average, 160 to 166 s in all;
+# - load 20 to 23: 7.1 s an attempt, 84 attempts in 598 s, so over the
+#   600 s it had (as in #291's run, at load 20).
+# That is about 17 s an attempt at load 50; 20 s holds to a load of about
+# 60. The limit is never under ``run_bench``'s 600 s, and a round that
+# hangs still fails at it.
+ATTEMPT_S = 20.0
+
+
 def run_tasks(tmp_path: Path, model, *, conditions=("C2",), task_ids=None) -> list[dict]:
-    run = real_run(tmp_path, model, conditions=conditions, task_ids=task_ids)
+    attempts = len(task_ids if task_ids is not None else tasks()) * len(conditions)
+    run = real_run(
+        tmp_path,
+        model,
+        conditions=conditions,
+        task_ids=task_ids,
+        timeout=max(600.0, ATTEMPT_S * attempts),
+    )
     assert "Traceback" not in run.done.err, run.done.err
     assert run.done.code == 0, f"exit {run.done.code}\n{run.done.err}"
     return run.records()
@@ -265,9 +287,21 @@ def test_exp_008_a_single_call_task_with_the_wrong_tool_does_not_pass(tmp_path: 
         )
 
 
+# The reference reads another received call holds the fact of before its
+# write (#483, 8044690638): a stock that find_product shows, a free slot the
+# day's list shows, a supplier each reorder names.
+SPARE_READS = {
+    "multi/teapot-price": {1},
+    "multi/napkins-sold": {1},
+    "multi/dentist-earlier": {1},
+    "multi/restock-low": {1, 2},
+}
+
+
 def test_exp_008_a_multi_call_task_needs_every_call(tmp_path: Path) -> None:
-    # For each multi-call task, one attempt per left-out call. Every one of
-    # them fails: no reference call is spare.
+    # For each multi-call task, one attempt per left-out call. Dropping a
+    # write fails; dropping a read fails only where no other call holds its
+    # fact before the write (the ruling on #483, 8044690638).
     controls = multi()
     for index in range(max(len(t.calls) for t in controls)):
         cut = [t for t in controls if index < len(t.calls)]
@@ -279,8 +313,10 @@ def test_exp_008_a_multi_call_task_needs_every_call(tmp_path: Path) -> None:
         )
         for task in cut:
             record = records[(task.id, "C2")]
-            assert record["success"]["passed"] is False, (
-                f"{task.id} passed without its call {index}: {task.calls[index]['tool']}"
+            spare = index in SPARE_READS.get(task.id, set())
+            assert record["success"]["passed"] is spare, (
+                f"{task.id} without its call {index} ({task.calls[index]['tool']}):"
+                f" passed {record['success']['passed']}, spare {spare}"
             )
 
 
@@ -338,11 +374,15 @@ def test_exp_008_a_write_with_an_extra_argument_fails_the_task() -> None:
 def test_exp_008_strings_match_whole_not_as_part_of_a_longer_value() -> None:
     # Equal ignoring case and surrounding spaces; a value that only holds
     # the reference's text does not match.
-    from callgate_bench.dogfood import check
+    from callgate_bench.dogfood import check, write_tools
 
     tried = 0
     for task in single():
         call = task.calls[0]
+        # A write's arguments; a read is judged by what its result holds
+        # (#483), so the fixture's own matching decides its text.
+        if call["tool"] not in write_tools():
+            continue
         for name, value in call["arguments"].items():
             if not isinstance(value, str) or f"{call['tool']}.{name}" in task.contains:
                 continue

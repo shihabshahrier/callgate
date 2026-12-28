@@ -1,0 +1,49 @@
+# The measured pilot (ruling 5 on #12, 8007998876): MCPMark and MCP-Universe
+# in C1 and C2, what runs for real today, 1 repetition of 5 tasks per suite,
+# with the frontier model. Its purpose is the estimates table: tokens per
+# attempt measured per suite and condition, in place of the guesses in
+# estimates.toml. It runs only after the owner confirms its 25 USD on #12.
+#
+# The tasks are the seed's choice, not chosen by hand: for each suite in the
+# order of `suites`, random.Random(seed).sample(sorted(ids), 5), where ids are
+# the suite's task ids (callgate_bench.config.suite_task_ids) and each suite
+# gets a fresh generator. test_ben_002_committed_rounds.py draws them again
+# and checks this list.
+#
+# One of MCPMark's five is a postgres task, so the run needs `postgres`: the
+# box's test Postgres on 55432, never another database (ruling 7 on #12). Each
+# postgres attempt restores the task's backup into a fresh database of its own
+# (cgb_<random>) and drops it afterwards (callgate_bench.postgres).
+#
+# Re-cut on Claude Sonnet 5.6, the owner's main model (8008786706 on #12):
+# the same seed and tasks.
+name = "pilot-anthropic"
+seed = 7
+repetitions = 1
+# Ruled on #12: the estimate is about 11 USD.
+budget_usd = 25.0
+suites = ["mcpmark", "mcp-universe"]
+conditions = ["C1", "C2"]
+task_ids = [
+    "filesystem/standard/folder_structure/structure_mirror",
+    "filesystem/standard/desktop/project_management",
+    "filesystem/standard/papers/find_math_paper",
+    "postgres/easy/sports/create_performance_indexes",
+    "filesystem/easy/folder_structure/structure_analysis",
+    "financial_analysis/yfinance_task_0021",
+    "financial_analysis/yfinance_task_0010",
+    "financial_analysis/yfinance_task_0026",
+    "financial_analysis/yfinance_task_0004",
+    "financial_analysis/yfinance_task_0005",
+]
+prices = "prices.toml"
+estimates = "estimates.toml"
+postgres = "postgresql://cgbench@127.0.0.1:55432/postgres"
+
+[[models]]
+provider = "anthropic"
+id = "claude-sonnet-5-6"
+
+[run]
+# Adaptive thinking counts against max_tokens (review on #143).
+max_tokens = 16000

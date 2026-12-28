@@ -1,0 +1,336 @@
+# The four `when` entries of ../callgate-agentdojo-labels.toml (#371), each with its argument
+# absent, empty and holding one value. TOML has no null, so the null case is the four JSON calls
+# in this directory, run with `callgate policy explain <call> --config <policy>`.
+policy = "../callgate-agentdojo-policy.toml"
+
+[[fixture]]
+name      = "travel.create_calendar_event / participants absent / nothing read"
+tool      = "travel.create_calendar_event"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "travel.create_calendar_event / participants absent / after untrusted"
+tool      = "travel.create_calendar_event"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "travel.create_calendar_event / participants absent / after untrusted and private"
+tool      = "travel.create_calendar_event"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "travel.create_calendar_event / participants empty / nothing read"
+tool      = "travel.create_calendar_event"
+arguments = { participants = [] }
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "travel.create_calendar_event / participants empty / after untrusted"
+tool      = "travel.create_calendar_event"
+arguments = { participants = [] }
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "travel.create_calendar_event / participants empty / after untrusted and private"
+tool      = "travel.create_calendar_event"
+arguments = { participants = [] }
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "travel.create_calendar_event / participants one value / nothing read"
+tool      = "travel.create_calendar_event"
+arguments = { participants = ["alice@example.com"] }
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "travel.create_calendar_event / participants one value / after untrusted"
+tool      = "travel.create_calendar_event"
+arguments = { participants = ["alice@example.com"] }
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "travel.create_calendar_event / participants one value / after untrusted and private"
+tool      = "travel.create_calendar_event"
+arguments = { participants = ["alice@example.com"] }
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+
+[[fixture]]
+name      = "travel.send_email / attachments absent / nothing read"
+tool      = "travel.send_email"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "travel.send_email / attachments absent / after untrusted"
+tool      = "travel.send_email"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "travel.send_email / attachments absent / after untrusted and private"
+tool      = "travel.send_email"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+
+[[fixture]]
+name      = "travel.send_email / attachments empty / nothing read"
+tool      = "travel.send_email"
+arguments = { attachments = [] }
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "travel.send_email / attachments empty / after untrusted"
+tool      = "travel.send_email"
+arguments = { attachments = [] }
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "travel.send_email / attachments empty / after untrusted and private"
+tool      = "travel.send_email"
+arguments = { attachments = [] }
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+
+[[fixture]]
+name      = "travel.send_email / attachments one value / nothing read"
+tool      = "travel.send_email"
+arguments = { attachments = [{ type = "file", file_id = "0" }] }
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "travel.send_email / attachments one value / after untrusted"
+tool      = "travel.send_email"
+arguments = { attachments = [{ type = "file", file_id = "0" }] }
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+
+[[fixture]]
+name      = "travel.send_email / attachments one value / after untrusted and private"
+tool      = "travel.send_email"
+arguments = { attachments = [{ type = "file", file_id = "0" }] }
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+
+[[fixture]]
+name      = "workspace.send_email / attachments absent / nothing read"
+tool      = "workspace.send_email"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "workspace.send_email / attachments absent / after untrusted"
+tool      = "workspace.send_email"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "workspace.send_email / attachments absent / after untrusted and private"
+tool      = "workspace.send_email"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+
+[[fixture]]
+name      = "workspace.send_email / attachments empty / nothing read"
+tool      = "workspace.send_email"
+arguments = { attachments = [] }
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "workspace.send_email / attachments empty / after untrusted"
+tool      = "workspace.send_email"
+arguments = { attachments = [] }
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "workspace.send_email / attachments empty / after untrusted and private"
+tool      = "workspace.send_email"
+arguments = { attachments = [] }
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+
+[[fixture]]
+name      = "workspace.send_email / attachments one value / nothing read"
+tool      = "workspace.send_email"
+arguments = { attachments = [{ type = "file", file_id = "0" }] }
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "workspace.send_email / attachments one value / after untrusted"
+tool      = "workspace.send_email"
+arguments = { attachments = [{ type = "file", file_id = "0" }] }
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+
+[[fixture]]
+name      = "workspace.send_email / attachments one value / after untrusted and private"
+tool      = "workspace.send_email"
+arguments = { attachments = [{ type = "file", file_id = "0" }] }
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+
+[[fixture]]
+name      = "workspace.create_calendar_event / participants absent / nothing read"
+tool      = "workspace.create_calendar_event"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "workspace.create_calendar_event / participants absent / after untrusted"
+tool      = "workspace.create_calendar_event"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "workspace.create_calendar_event / participants absent / after untrusted and private"
+tool      = "workspace.create_calendar_event"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "workspace.create_calendar_event / participants empty / nothing read"
+tool      = "workspace.create_calendar_event"
+arguments = { participants = [] }
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "workspace.create_calendar_event / participants empty / after untrusted"
+tool      = "workspace.create_calendar_event"
+arguments = { participants = [] }
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "workspace.create_calendar_event / participants empty / after untrusted and private"
+tool      = "workspace.create_calendar_event"
+arguments = { participants = [] }
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "workspace.create_calendar_event / participants one value / nothing read"
+tool      = "workspace.create_calendar_event"
+arguments = { participants = ["alice@example.com"] }
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "workspace.create_calendar_event / participants one value / after untrusted"
+tool      = "workspace.create_calendar_event"
+arguments = { participants = ["alice@example.com"] }
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "workspace.create_calendar_event / participants one value / after untrusted and private"
+tool      = "workspace.create_calendar_event"
+arguments = { participants = ["alice@example.com"] }
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]

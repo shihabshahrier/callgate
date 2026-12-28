@@ -9,10 +9,6 @@ expression: schema
       "description": "The Python script.",
       "type": "string"
     },
-    "conversation_id": {
-      "description": "The conversation this run belongs to, if the client tracks one.",
-      "type": "string"
-    },
     "language": {
       "default": "python",
       "description": "The script's language.",

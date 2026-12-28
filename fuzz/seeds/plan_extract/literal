@@ -1,0 +1,1 @@
+shop.refund(order='o-1', amount=5)

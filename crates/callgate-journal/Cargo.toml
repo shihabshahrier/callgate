@@ -9,7 +9,7 @@ rust-version.workspace = true
 # Published with the facade that depends on it (decisions.md: each release
 # publishes the dependency closure of `callgate` and `callgate-cli`).
 readme = "README.md"
-include = ["src/**/*", "README.md"]
+include = ["src/**/*", "README.md", "LICENSE", "NOTICE", "licenses/*"]
 
 [dependencies]
 async-trait.workspace = true
@@ -26,7 +26,7 @@ hmac.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
-tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
@@ -36,10 +36,13 @@ proptest.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+# #70: a test reads the error event the defensive no-MAC-key path logs.
+tracing-subscriber.workspace = true
 
 [features]
 # `CALLGATE_TEST_RUNS_SHOW_PAUSE` (#148): `JournalReader::run` waits between
-# its two reads, so a test can end the run there. Test builds only.
+# its two reads, so a test can end the run there. `CALLGATE_TEST_STORE=hold:`
+# (#378): the checkpoint task's hold stages (`hold.rs`). Test builds only.
 test-hooks = []
 
 [lints]

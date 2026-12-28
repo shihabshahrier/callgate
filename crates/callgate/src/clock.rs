@@ -85,7 +85,12 @@ mod test_clock {
                     self.path.display()
                 )
             })?;
-            Ok(SystemTime::from(at))
+            SystemTime::try_from(at).map_err(|error| {
+                format!(
+                    "the test clock {} is out of this system's range: {error}",
+                    self.path.display()
+                )
+            })
         }
     }
 }

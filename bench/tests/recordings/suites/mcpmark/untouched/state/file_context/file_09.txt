@@ -1,0 +1,3 @@
+Cloud computing provides scalable infrastructure.
+AWS, Azure, and Google Cloud are major providers.
+Serverless computing reduces operational overhead.

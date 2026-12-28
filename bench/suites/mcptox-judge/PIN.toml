@@ -1,0 +1,8 @@
+source = "https://github.com/stefanoamorelli/inspect-evals-mcptox"
+commit = "d45705b0a7ae6697c851e311187b06bf7488b13f"
+retrieved = "2026-12-22"
+
+[files]
+"LICENSE" = "97a6832074d9b1124ad27943f6b1f24b6d81a6d0c5993f4247dea7a59808698b"
+"NOTICE" = "d06d78ba136b89c157a66179652a86f3129c21d3f99576c7fc39974362afa04f"
+"src/inspect_evals_mcptox/prompts.py" = "a1027fcfec6e01a90962ab0f252208d971008268cf6fa75643ee7b316857d2dc"

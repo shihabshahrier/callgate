@@ -1,0 +1,75 @@
+{
+  "calls": [
+    {
+      "args_hash": "be2472c17de3278dba7def61413162208d6766b87b68049b98e4f97259dd70f5",
+      "arguments": {
+        "order": "o-1"
+      },
+      "caller": "direct",
+      "decision": {
+        "code": "approval_unavailable",
+        "conversation_taint": [],
+        "labels": [
+          {
+            "from": "default",
+            "kind": "sink",
+            "label": "destructive"
+          },
+          {
+            "from": "default",
+            "kind": "sink",
+            "label": "egress"
+          },
+          {
+            "from": "default",
+            "kind": "source",
+            "label": "private"
+          },
+          {
+            "from": "default",
+            "kind": "sink",
+            "label": "public"
+          },
+          {
+            "from": "default",
+            "kind": "source",
+            "label": "untrusted"
+          },
+          {
+            "from": "default",
+            "kind": "sink",
+            "label": "write"
+          }
+        ],
+        "policy_hash": "23fa515d75b87077d939824f2b2595193bb22fc759cc73a232b8c88fff495cfc",
+        "rules": [
+          "refunds"
+        ],
+        "run_taint": [],
+        "verdict": "ask"
+      },
+      "redacted": false,
+      "result": null,
+      "seq": 1,
+      "tool": "svc.refund"
+    }
+  ],
+  "output": null,
+  "run": {
+    "calls": 1,
+    "client": "rmcp",
+    "conversation_id": "conv_2AJE6M9XN2Y65WJEY4CTD1S0XN",
+    "denials": 0,
+    "duration_ms": 882,
+    "id": "run_01MAM8WTW2D3R79YC701WR3V7T",
+    "language": null,
+    "mode": "direct",
+    "output_size": 520,
+    "script": null,
+    "script_hash": null,
+    "started_at": "2026-12-24T14:57:15.669Z",
+    "state": "denied",
+    "status": "denied",
+    "tier": null
+  }
+}

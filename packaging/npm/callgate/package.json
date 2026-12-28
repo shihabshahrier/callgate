@@ -11,7 +11,7 @@
   "bin": {
     "callgate": "bin/callgate.js"
   },
-  "files": ["bin/callgate.js", "README.md"],
+  "files": ["bin/callgate.js", "README.md", "NOTICE", "licenses/"],
   "engines": {
     "node": ">=18"
   },
@@ -19,7 +19,6 @@
     "@shahriar-labs/callgate-darwin-arm64": "0.0.1",
     "@shahriar-labs/callgate-darwin-x64": "0.0.1",
     "@shahriar-labs/callgate-linux-arm64": "0.0.1",
-    "@shahriar-labs/callgate-linux-x64": "0.0.1",
-    "@shahriar-labs/callgate-win32-x64": "0.0.1"
+    "@shahriar-labs/callgate-linux-x64": "0.0.1"
   }
 }

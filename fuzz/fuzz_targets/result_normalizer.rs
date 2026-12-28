@@ -13,7 +13,9 @@
 //!   always normalizes the same way.
 #![no_main]
 
-use callgate_catalog::{MAX_ERROR_CHARS, Normalized, normalize};
+use std::sync::Arc;
+
+use callgate_catalog::{MAX_ERROR_CHARS, Normalized, OutputSchemas};
 use libfuzzer_sys::fuzz_target;
 use rmcp::model::CallToolResult;
 use serde_json::Value;
@@ -30,12 +32,12 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let schema = schema.and_then(|s| serde_json::from_slice::<Value>(s).ok());
-    let normalized = normalize(&result, schema.as_ref());
-    assert_eq!(
-        normalized,
-        normalize(&result, schema.as_ref()),
-        "not deterministic"
-    );
+    // The output schema is checked in process here; in `serve`, in a schema
+    // worker (#347), whose answer the normalizer reads the same way.
+    let schemas = OutputSchemas::new(Arc::new(callgate_schema::InProcess::new()));
+    let normalize = |result| callgate_fuzz::now(schemas.normalize(result, schema.as_ref(), None));
+    let normalized = normalize(&result);
+    assert_eq!(normalized, normalize(&result), "not deterministic");
 
     let wire = serde_json::to_value(&result).expect("a result serializes");
     if result.is_error == Some(true) {
@@ -78,7 +80,13 @@ fuzz_target!(|data: &[u8]| {
         if let Ok(parsed @ (Value::Object(_) | Value::Array(_))) =
             serde_json::from_str::<Value>(texts[0].trim())
         {
-            assert_eq!(value, &parsed, "JSON in text was not parsed");
+            // One that serde_json reads as another value than it writes
+            // stays the text it is (#588).
+            if callgate_fuzz::holds_private_key(texts[0].trim().as_bytes()) {
+                assert_eq!(value, &Value::String(texts[0].to_owned()));
+            } else {
+                assert_eq!(value, &parsed, "JSON in text was not parsed");
+            }
         }
     }
 });

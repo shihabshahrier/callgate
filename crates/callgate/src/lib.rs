@@ -25,6 +25,16 @@ pub mod config;
 
 pub mod doctor;
 
+pub mod grants;
+
+pub mod journal_store;
+pub mod lifetime;
+
+pub mod policy_test;
+
+pub mod protected;
+pub mod replay;
+
 pub mod review;
 
 pub mod runs;
@@ -37,13 +47,34 @@ pub mod tools;
 #[doc(hidden)]
 pub mod bench;
 
+pub use callgate_exec::release_scratch;
 pub use callgate_mcp::{SERVER_STOP_GRACE, stop_all_servers};
 pub use redaction::redact_panic_message;
+
+/// Kills every child callgate keeps registered, at once and without waiting
+/// (#385, criterion 4), for an exit that runs no destructor and no stop: a
+/// panic on `main`, `serve`'s early-end deadline, or a write to a closed
+/// stdout or stderr (`callgate-cli`'s `output`). These are the stdio
+/// servers' process groups, then the executor's children (script workers,
+/// schema workers, type checkers). It takes no lock, allocates nothing and
+/// awaits nothing.
+pub fn kill_children() {
+    callgate_mcp::kill_all_servers_now();
+    // The executor's registry is Unix only, as its sandbox is (#602).
+    #[cfg(unix)]
+    callgate_exec::kill_all_children_now();
+}
 // TRU-003's fuzz target `meta_tool_arguments` parses as code mode does.
 #[doc(hidden)]
 pub use approvals::{
-    AnswerForm, AnswerGrant, AnswerRefused, AnswerScope, AnswerVerdict, MAX_ANSWER_BYTES, terminal,
+    AnswerForm, AnswerGrant, AnswerRefused, AnswerScope, AnswerVerdict, KeyRingText,
+    MAX_ANSWER_BYTES, MAX_ARGUMENTS_JSON_BYTES, MAX_REQUEST_BYTES, MAX_REQUEST_STATE_CHARS,
+    NotItemNumbers, RequestBody, RequestState, item_numbers, terminal,
 };
+/// A grant's constraint as its offer line writes it (APP-004), for the
+/// CLI's `grants list` and `runs show`.
+#[doc(hidden)]
+pub use callgate_gate::approvals::offer_constraint_text;
 pub use code::MetaToolCall;
 
 mod approvals;
@@ -51,15 +82,25 @@ mod budgets;
 mod calls;
 pub mod clock;
 mod code;
+mod given_once;
+mod held;
 mod listing;
+mod observed;
 mod outputs;
 mod passthrough;
 mod pins;
+mod plan;
 mod recorded;
 mod redaction;
 mod script;
+mod sizes;
+mod start;
+mod suspend;
 mod telemetry;
+#[cfg(feature = "test-hooks")]
+mod test_store;
 mod tool_labels;
+mod typecheck;
 
 /// `callgate.lock`, the pins of the servers' tools (CON-004).
 pub mod lock {
@@ -74,7 +115,7 @@ pub mod secrets {
         hand_over_env_secrets,
     };
 
-    pub use crate::redaction::{hold_secret, test_panic};
+    pub use crate::redaction::{hold_secret, test_panic, test_panic_serving};
 
     use crate::config::SecretsSettings;
 

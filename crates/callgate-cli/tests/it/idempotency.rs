@@ -104,6 +104,7 @@ impl Project {
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", dir)
+            .env("TMPDIR", dir)
             .env("XDG_CONFIG_HOME", dir.join(".config"))
             .env("XDG_DATA_HOME", dir.join(".local/share"))
             .stdin(Stdio::piped())
@@ -320,8 +321,20 @@ async fn jrn_004_a_redacted_call_sends_the_plain_key() {
 
 // --- the sealed result store (ruling 1 on #221, data.md "Recorded results") ---------------------
 
-/// The rows of the `results` table, read after `serve` has ended.
+/// The calls' rows of the `results` table, read after `serve` has ended:
+/// those of a sequence past 0, where a run keeps its stubs (JRN-005).
 async fn result_rows(dir: &std::path::Path) -> i64 {
+    count_rows(dir, "SELECT COUNT(*) FROM results WHERE sequence > 0").await
+}
+
+/// Every row of the `results` table, the stubs' included, read after
+/// `serve` has ended (F7 of the review of #277).
+async fn all_result_rows(dir: &std::path::Path) -> i64 {
+    count_rows(dir, "SELECT COUNT(*) FROM results").await
+}
+
+/// What `query`, a count of the store's rows, gives.
+async fn count_rows(dir: &std::path::Path, query: &'static str) -> i64 {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .connect_with(
             sqlx::sqlite::SqliteConnectOptions::new()
@@ -330,7 +343,7 @@ async fn result_rows(dir: &std::path::Path) -> i64 {
         )
         .await
         .expect("open the store read-only");
-    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM results")
+    let rows: i64 = sqlx::query_scalar(query)
         .fetch_one(&pool)
         .await
         .expect("the `results` table");
@@ -386,7 +399,11 @@ async fn jrn_004_direct_calls_record_no_results() {
     let (serve, client) = passthrough.serve().await;
     call(&client, "repo__list_issues", args.clone()).await;
     stop(serve, client).await;
-    assert_eq!(result_rows(passthrough.dir.path()).await, 0, "passthrough");
+    assert_eq!(
+        all_result_rows(passthrough.dir.path()).await,
+        0,
+        "passthrough"
+    );
 
     let code = Project::recording("code", canary);
     let (serve, client) = code.serve().await;
@@ -397,7 +414,7 @@ async fn jrn_004_direct_calls_record_no_results() {
     )
     .await;
     stop(serve, client).await;
-    assert_eq!(result_rows(code.dir.path()).await, 0, "call_tool");
+    assert_eq!(all_result_rows(code.dir.path()).await, 0, "call_tool");
     for project in [&passthrough, &code] {
         assert!(!at_rest(project.dir.path(), canary));
     }

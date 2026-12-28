@@ -1,0 +1,14 @@
+---
+source: crates/callgate-cli/tests/it/size_controls.rs
+expression: golden(&within)
+---
+{
+  "content": [
+    {
+      "text": "a short document",
+      "type": "text"
+    }
+  ],
+  "isError": false,
+  "resultType": "complete"
+}

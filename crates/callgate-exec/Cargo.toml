@@ -9,9 +9,13 @@ rust-version.workspace = true
 # Published with the facade that depends on it (decisions.md: each release
 # publishes the dependency closure of `callgate` and `callgate-cli`).
 readme = "README.md"
-include = ["src/**/*", "README.md"]
+include = ["src/**/*", "README.md", "LICENSE", "NOTICE", "licenses/*"]
 
 [dependencies]
+# The rule by which a macOS kernel release gets the workers' address-space
+# limit (#584), which `doctor` and `check` read, and the release itself: the
+# workers' own code, so host and worker go by one function.
+callgate-confine.workspace = true
 callgate-gate.workspace = true
 callgate-proto.workspace = true
 # Tool arguments and results, and probe reports.
@@ -20,10 +24,16 @@ serde_json.workspace = true
 # sequence"), removed with the worker.
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "process", "rt", "sync", "time", "macros"] }
+# A full registry of the children the exit's kill reads is said once, at
+# `warn` (#385).
+tracing.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # Signal numbers: SIGSYS (a seccomp kill) and SIGXCPU (RLIMIT_CPU).
 libc.workspace = true
+# The effective uid whose stale scratch homes a start removes, and the
+# descriptor-relative steps of that removal (EXE-003, #422).
+rustix = { workspace = true, features = ["process", "fs"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # A run's CPU budget: prlimit(RLIMIT_CPU) on the worker, safely (EXE-003).
@@ -39,6 +49,7 @@ landlock.workspace = true
 test-hooks = []
 
 [dev-dependencies]
+rstest.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "time"] }

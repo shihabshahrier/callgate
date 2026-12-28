@@ -10,9 +10,12 @@ rust-version.workspace = true
 # (decision on #112; decisions.md: each release publishes the dependency
 # closure of `callgate` and `callgate-cli`).
 readme = "README.md"
-include = ["src/**/*", "README.md"]
+include = ["src/**/*", "README.md", "LICENSE", "NOTICE", "licenses/*"]
 
 [dependencies]
+# Start-up confinement (ADR-007), shared with the schema worker (#347) and the
+# type checker (EXE-005).
+callgate-confine.workspace = true
 callgate-proto.workspace = true
 # The Tier 0 Python interpreter (EXE-002; runtime.md).
 monty.workspace = true
@@ -22,7 +25,16 @@ monty-types.workspace = true
 monty-alloc = { workspace = true, features = ["exit-code"] }
 # Integers of any size between JSON and the interpreter.
 num-bigint.workspace = true
+# Which calls of a script are futures, read from its syntax (EXE-006, ruling
+# 2 on #229): the parser Monty itself links, at its version, so the worker's
+# dependency closure does not change.
+ruff_python_ast.workspace = true
+ruff_python_parser.workspace = true
+ruff_text_size.workspace = true
 serde_json.workspace = true
+# Its own stack, of a named size (`STACK_BYTES`), so a script's answer never
+# depends on the stack limit the worker inherits (#495).
+stacker.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # Closing inherited descriptors, rlimits, and the probes (ptrace, the home
@@ -31,12 +43,6 @@ nix = { workspace = true, features = ["fs", "ptrace", "process", "resource", "si
 # Syscall numbers for the seccomp allowlist (Linux); the KERN_PROCARGS2
 # sysctl of the parent_env probe (macOS).
 libc.workspace = true
-
-[target.'cfg(target_os = "linux")'.dependencies]
-# Self-confinement before any input (ADR-007): Landlock deny-all and a seccomp
-# allowlist.
-landlock.workspace = true
-seccompiler.workspace = true
 
 [lints]
 workspace = true

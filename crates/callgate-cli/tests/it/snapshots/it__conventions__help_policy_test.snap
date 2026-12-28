@@ -1,0 +1,33 @@
+---
+source: crates/callgate-cli/tests/it/conventions.rs
+expression: result.stdout
+---
+Decide every fixture's call and check each decision against what it expects
+
+Usage: callgate policy test [OPTIONS] <FIXTURES>
+
+Arguments:
+  <FIXTURES>  A TOML file of [[fixture]] entries
+
+Options:
+      --config <FILE>  The config whose policy decides [default: see below]
+      --json           Print one JSON document on stdout, also on failure (docs/reference/cli.md)
+  -q, --quiet          Print nothing on stdout on success; problems still go to stderr
+      --color <WHEN>   Color messages: auto (on a terminal, unless NO_COLOR is set), always or never [default: auto]
+  -h, --help           Print help
+
+The policy is the config's, found as for every command (--config FILE,
+$CALLGATE_CONFIG, ./callgate.toml, then the user config directory). Only its
+policy decides: no server starts, no secret is resolved, and no journal is
+opened or written. Each call is decided by the gate itself, from the facts the
+file gives (docs/reference/cli.md, "callgate policy").
+
+A fixture file may name its own policy instead, with `policy = "<path>"`,
+relative to the fixture file; --config then is a usage error.
+
+Exit status:
+  0  every fixture's decision is the one it expects
+  1  a fixture's decision differs (fixtures_failed), the fixture file cannot be
+     read or parsed (fixture_invalid, io_error), or the config is not valid
+     (config_invalid)
+  2  usage error, also --config with a fixture file that names its own policy

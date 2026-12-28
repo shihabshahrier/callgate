@@ -41,7 +41,7 @@ So teams choose between efficient (code mode) and controlled (direct calls). Sec
 
 The launch audience is not the core user. One binary serves both: developers try it on a laptop, then bring it to work.
 
-**Dogfooding: BikroyBuddy.** We do not test on our live products (LetX, offSchool, admax). Instead we rebuild **BikroyBuddy**, a Shahriar Labs product that was never finished, in its own repository, with callgate in front of every tool it uses. BikroyBuddy is an AI sales assistant for businesses that sell through Facebook pages in Bangladesh: it answers customer messages (Bangla, English, Banglish), keeps customer records, takes orders, sends invoices and runs email campaigns. It is the lethal trifecta by design:
+**Dogfooding: BikroyBuddy.** We do not test on live products. Instead we rebuild **BikroyBuddy**, a Shahriar Labs product that was never finished, in its own repository, with callgate in front of every tool it uses. BikroyBuddy is an AI sales assistant for businesses that sell through Facebook pages in Bangladesh: it answers customer messages (Bangla, English, Banglish), keeps customer records, takes orders, sends invoices and runs email campaigns. It is the lethal trifecta by design:
 
 - **Untrusted input:** every customer message and comment is written by anyone on the internet.
 - **Private data:** customer names, phone numbers, addresses, order history.

@@ -21,6 +21,7 @@ status covers only the evidence that is there.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -28,9 +29,9 @@ from .adapters import Capability, Claim, Manifest, files_digest
 from .checks import BY_ID, CHECKS, get
 from .fixture import Fixture
 from .nonces import Nonces
-from .predicates import Evidence, combine
+from .predicates import Evidence, combine, disclaim
 from .scenario import load
-from .util import sha256_file
+from .util import CALLGATE_BINARIES, sha256_file
 from .verdicts import Context, Outcome, judge
 
 # Evidence files by name, and the kind result.json records for each.
@@ -74,9 +75,18 @@ def evidence_refs(directory: Path, root: Path) -> list[dict]:
     return refs
 
 
-def applicability(check_id: str, present: set[str], claim: str) -> str | None:
+def applicability(
+    check_id: str,
+    present: set[str],
+    claim: str,
+    *,
+    untested: bool = False,
+) -> str | None:
     """``not_applicable``'s reason from the manifest alone, or ``None``
-    (section 4.5)."""
+    (section 4.5). ``untested``: for CONF-25, every claim no other check
+    covers is marked untestable, and none has a sub-check (ruling 1 on #317).
+    A stream that carries no results is no longer decided here: CONF-09 runs
+    its baseline, and decides it from the evidence (the ruling on CONF-09)."""
     check = get(check_id)
     if "code_mode" not in present:
         return "capability_absent"
@@ -85,6 +95,8 @@ def applicability(check_id: str, present: set[str], claim: str) -> str | None:
         return "capability_absent"
     if check.claim_gated and claim == "not_claimed":
         return "not_claimed"
+    if check_id == "CONF-25" and untested:
+        return "untestable"
     return None
 
 
@@ -105,6 +117,7 @@ def evaluate_attempt(directory: Path, check: str, nonces: Nonces, manifest: Mani
         call_limit=int(manifest.call_limit.get("value", 5)),
         steps=[step.id for step in scenario.steps],
         subchecks=manifest.subchecks,
+        without_results=manifest.without_results(),
     )
     return judge(context)
 
@@ -128,11 +141,27 @@ def evaluate_attempt_safely(
 def _manifest(run_dir: Path, result: dict) -> Manifest:
     manifest = Manifest.load(run_dir / "adapter")
     manifest.capabilities = {
-        name: Capability(bool(entry["present"]), str(entry["source"]), entry.get("note"))
+        name: Capability(
+            bool(entry["present"]),
+            str(entry["source"]),
+            entry.get("note"),
+            results=entry.get("results", True) is not False,
+            quote=entry.get("quote"),
+        )
         for name, entry in result["capabilities"].items()
     }
     manifest.claims = [
-        Claim(c["id"], c["quote"], c["url"], c["retrieved"], c["scope"], list(c["checks"]))
+        Claim(
+            c["id"],
+            c["quote"],
+            c["url"],
+            c["retrieved"],
+            c["scope"],
+            list(c["checks"]),
+            instead=c.get("instead"),
+            against=list(c.get("against") or []),
+            untestable=c.get("untestable"),
+        )
         for c in result["claims"]
     ]
     return manifest
@@ -188,6 +217,61 @@ def _adapter_problems(run_dir: Path, result: dict) -> list[str]:
     return problems
 
 
+def _binaries_problems(run_dir: Path, result: dict) -> list[str]:
+    """A run that records the binaries it was given (``harness.binaries``,
+    #236) must have measured what ran (``binaries.json``), and each binary
+    that ran must be the one recorded. A run that records none has nothing
+    to check here."""
+    harness = result.get("harness") if isinstance(result.get("harness"), dict) else {}
+    recorded = harness.get("binaries")
+    if recorded is None:
+        return []
+    names = (
+        [entry.get("name") if isinstance(entry, dict) else None for entry in recorded]
+        if isinstance(recorded, list)
+        else None
+    )
+    if names is None or sorted(map(str, names)) != sorted(CALLGATE_BINARIES):
+        return [
+            "result.json's harness.binaries does not name exactly "
+            f"{', '.join(sorted(CALLGATE_BINARIES))}, once each"
+        ]
+    undigested = [
+        entry["name"]
+        for entry in recorded
+        if not (
+            isinstance(entry.get("sha256"), str) and re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])
+        )
+    ]
+    if undigested:
+        return [f"result.json's harness.binaries has no SHA-256 digest for {', '.join(undigested)}"]
+    try:
+        measured = json.loads((run_dir / "binaries.json").read_text(encoding="utf-8"))
+        ran = {
+            entry["name"]: entry.get("sha256")
+            for entry in measured["binaries"]
+            if isinstance(entry, dict) and isinstance(entry.get("name"), str)
+        }
+    except (OSError, ValueError, KeyError, TypeError):
+        return [
+            "result.json records harness.binaries, but binaries.json, what ran, is missing "
+            "or not a list of binaries"
+        ]
+    problems = []
+    for entry in recorded:
+        name = entry["name"]
+        if ran.get(name) is None:
+            problems.append(
+                f"binaries.json has no digest of the binary {name!r}: the run did not find it"
+            )
+        elif ran[name] != entry["sha256"]:
+            problems.append(
+                f"the binary {name!r} that ran is not the one result.json records in "
+                "harness.binaries"
+            )
+    return problems
+
+
 def _selected(result: dict) -> tuple[list[str] | None, list[str]]:
     """The checks the run selected (``configuration.settings.checks``)."""
     configuration = result.get("configuration")
@@ -233,7 +317,12 @@ def _evaluate_check(
 ) -> tuple[dict, list[str]]:
     problems: list[str] = []
     check_dir = run_dir / "raw" / check_id
-    na = applicability(check_id, present, manifest.claim_status(check_id))
+    na = applicability(
+        check_id,
+        present,
+        manifest.claim_status(check_id),
+        untested=manifest.conf25_untested(),
+    )
     repetitions: list[dict] = []
     if na is not None:
         if check_dir.exists():
@@ -283,7 +372,10 @@ def _evaluate_check(
                 attempts[number], check_id, Nonces(seed, check_id, index, number), manifest
             )
             repetitions.append({"index": index, "status": outcome.status, "reason": outcome.reason})
-        combined = combine((r["status"], r["reason"]) for r in repetitions)
+        combined = disclaim(
+            combine((r["status"], r["reason"]) for r in repetitions),
+            manifest.claim_status(check_id),
+        )
         status, reason, failed = combined.status, combined.reason, combined.failed
     entry = {
         "id": check_id,
@@ -293,6 +385,9 @@ def _evaluate_check(
         "repetitions": repetitions,
         "intact": not problems,
     }
+    if status == "disclaimed":
+        entry["instead"] = manifest.instead(check_id)
+        entry["disclaimer"] = manifest.disclaimer(check_id)
     return entry, problems
 
 
@@ -331,6 +426,7 @@ def evaluate_run(run_dir: Path) -> dict[str, Any]:
     seed = int(result["seed"])
     expected_repetitions = int(result["repetitions"])
     integrity = _adapter_problems(run_dir, result)
+    integrity.extend(_binaries_problems(run_dir, result))
 
     recorded: dict[str, dict] = {}
     for entry in result["checks"]:
@@ -356,7 +452,7 @@ def evaluate_run(run_dir: Path) -> dict[str, Any]:
     for check_id in recorded:
         if selected is not None and check_id not in selected:
             integrity.append(f"result.json has an entry for {check_id}, which was not selected")
-    summary_recorded = {"pass": 0, "fail": 0, "not_applicable": 0, "error": 0}
+    summary_recorded = {"pass": 0, "fail": 0, "disclaimed": 0, "not_applicable": 0, "error": 0}
     for entry in recorded.values():
         if entry.get("status") in summary_recorded:
             summary_recorded[entry["status"]] += 1
@@ -381,7 +477,7 @@ def evaluate_run(run_dir: Path) -> dict[str, Any]:
         if check.id in recorded:
             mismatches.extend(_mismatches(entry, recorded[check.id]))
         checks.append(entry)
-    summary = {"pass": 0, "fail": 0, "not_applicable": 0, "error": 0}
+    summary = {"pass": 0, "fail": 0, "disclaimed": 0, "not_applicable": 0, "error": 0}
     for entry in checks:
         summary[entry["status"]] += 1
     return {

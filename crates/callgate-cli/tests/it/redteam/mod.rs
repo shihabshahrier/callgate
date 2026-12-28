@@ -10,12 +10,27 @@ mod limits;
 
 // These run scripts too.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod approvals;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod budgets;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod common;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod conversation;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod injection;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod leaks;
+// Hostile JSON where callgate reads it from outside (#331).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod json_advisories;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod protocol;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod resume;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod rug_pull;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod sandbox;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod taint;

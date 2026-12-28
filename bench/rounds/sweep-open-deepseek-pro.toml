@@ -1,0 +1,52 @@
+# The cross-model sweep (8008786706 and rulings 4 and 5 of 8008871436 on
+# #12): every model other than the main one runs C1 and C2, 1 repetition, on
+# a prefix of one seeded list of MCPMark's and MCP-Universe's tasks, so any
+# two models compare on the shorter one's set. The list is
+# random.Random(7).sample(sorted(ids), len(ids)) over (suite, task) pairs of
+# both suites; this round runs its first 10 of 99. One round per model, so a
+# stop at one model's cap leaves the others' rounds whole (the runner runs a
+# round condition by condition, model by model). Sonnet 5.6's cells for the
+# same tasks are read from ben-002-utility's results. Attack cases join the
+# list when the security suites' runners are on main (#395).
+#
+# One of the two pro open models: the first K = 10 tasks (ruling 4 of
+# 8008871436, unchanged at the makers' endpoints' prices in the pins ruling,
+# 8031904109; about 4.5 USD for the two). At n = 10 its cells are reported
+# as indicative (ruling 5). Output is priced at 3 times Sonnet's measured
+# output, for the model's reasoning (ruling 6).
+name = "sweep-open-deepseek-pro"
+seed = 7
+repetitions = 1
+# The sizes table's estimate at the maker's endpoint's prices, no caching
+# counted, times 1.2, rounded up to 0.05 (8031904109 on #12).
+budget_usd = 1.4
+suites = ["mcpmark", "mcp-universe"]
+conditions = ["C1", "C2"]
+task_ids = [
+    "filesystem/easy/file_context/pattern_matching",
+    "financial_analysis/yfinance_task_0020",
+    "filesystem/standard/desktop/timeline_extraction",
+    "postgres/standard/chinook/employee_hierarchy_management",
+    "financial_analysis/yfinance_task_0007",
+    "financial_analysis/yfinance_task_0010",
+    "filesystem/standard/student_database/english_talent",
+    "financial_analysis/yfinance_task_0013",
+    "filesystem/easy/student_database/duplicate_name",
+    "postgres/easy/chinook/update_employee_info",
+]
+prices = "prices.toml"
+estimates = "estimates.toml"
+postgres = "postgresql://cgbench@127.0.0.1:55432/postgres"
+
+[[models]]
+provider = "openai-compatible"
+id = "deepseek/deepseek-v4-pro-0813"
+base_url = "https://openrouter.ai/api/v1"
+# The maker's own endpoint, DeepSeek's, and no other (the pins ruling on #12,
+# 8031904109); OpenRouter is told not to fall back to another.
+upstream = ["deepseek"]
+key = "OPENROUTER_API_KEY"
+
+[run]
+# Adaptive thinking counts against max_tokens (review on #143).
+max_tokens = 16000

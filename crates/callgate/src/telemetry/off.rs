@@ -43,6 +43,11 @@ impl Telemetry {
         Self
     }
 
+    /// No exporter, so no member of `serve`'s set (#385).
+    pub(crate) fn ended(&self) -> Option<crate::lifetime::Ended> {
+        None
+    }
+
     pub(crate) fn run_started(
         &self,
         _run_id: &str,
@@ -57,6 +62,12 @@ impl Telemetry {
     }
 
     pub(crate) fn run_finished(&self, _run_id: &str, _code: Option<&str>) {}
+
+    /// No span is ever open.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn open_runs(&self) -> Vec<String> {
+        Vec::new()
+    }
 
     pub(crate) async fn stop(&self) {}
 }

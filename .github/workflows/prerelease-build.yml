@@ -22,7 +22,7 @@ jobs:
   check:
     name: package checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
@@ -31,14 +31,28 @@ jobs:
           persist-credentials: false
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.13.0"
           enable-cache: false
+      # #451: the root THIRD-PARTY-NOTICES is what Cargo.lock and about.toml
+      # make, before anything is built: every artifact's copy is compared
+      # with it, so a stale one would pass everywhere. cargo-about is
+      # pinned, and the generation is offline once the sources are fetched.
+      - name: Install cargo-about
+        run: cargo install --locked cargo-about --version 0.9.3 --features cli
+      - name: THIRD-PARTY-NOTICES is what Cargo.lock and about.toml make
+        run: |
+          cargo fetch --locked
+          cargo xtask package notices --check
       # Packages (and verifies) every crate in PUBLISHED_CRATES
       # (xtask/src/package.rs) into target/package-check/cargo/package.
       - name: cargo xtask package --check
         run: cargo xtask package --check
+      # #451: every archive a job uploads is verified first, with the
+      # predicate `package --check` uses.
+      - name: Verify the crate packages
+        run: cargo xtask package verify target/package-check/cargo/package/*.crate
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: crates
@@ -56,7 +70,6 @@ jobs:
           - { platform: darwin-arm64, runner: macos-15, target: aarch64-apple-darwin, exe: callgate }
           # Built on Apple silicon; the smoke steps run it under Rosetta 2.
           - { platform: darwin-x64, runner: macos-15, target: x86_64-apple-darwin, exe: callgate }
-          - { platform: win32-x64, runner: windows-2025, target: x86_64-pc-windows-msvc, exe: callgate.exe }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     permissions:
@@ -79,8 +92,42 @@ jobs:
       - name: Install Rosetta 2 (x86_64 binaries on Apple silicon)
         if: matrix.platform == 'darwin-x64'
         run: arch -x86_64 /usr/bin/true 2> /dev/null || sudo softwareupdate --install-rosetta --agree-to-license
+      # #602: the crates that compile C (psm, aws-lc-sys, ring, libsqlite3-sys,
+      # zstd-sys) need a C compiler for musl. The distribution's musl-tools gives
+      # one for this runner's own architecture; Rust's own musl target and
+      # linker stay as they are (the ruling on #575).
+      - name: Install the musl C compiler
+        if: endsWith(matrix.target, '-linux-musl')
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
       - name: Build
-        run: cargo build --release --locked -p callgate-cli --target "$TARGET"
+        # The schema worker is callgate-schema's binary (#347), built beside the others.
+        # The cc crate reads CC_<target>; each name is read only for its own target.
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+        run: cargo build --release --locked -p callgate-cli -p callgate-schema --target "$TARGET"
+      # #602, criterion 2: a musl binary that names an interpreter or a shared
+      # library would not run on a machine without them.
+      - name: Each musl binary is static
+        if: endsWith(matrix.target, '-linux-musl')
+        run: |
+          for name in callgate callgate-worker callgate-schema-worker callgate-typecheck; do
+            bin="target/$TARGET/release/$name"
+            kind=$(file -b "$bin")
+            echo "$name: $kind"
+            case "$kind" in
+              *interpreter* | *"dynamically linked"*)
+                echo "$name is not static" >&2
+                exit 1
+                ;;
+            esac
+            libs=$(ldd "$bin" 2>&1 || true)
+            echo "$libs"
+            if printf '%s\n' "$libs" | grep -q '=>'; then
+              echo "$name links a shared library" >&2
+              exit 1
+            fi
+          done
       - name: Smoke test the binary
         run: |
           bin="target/$TARGET/release/$EXE"
@@ -90,9 +137,47 @@ jobs:
           printf 'version = 2\n' > bad.toml
           status=0; "$bin" check bad.toml || status=$?
           test "$status" = 1
-      # The tests fake platforms and signals with Unix tools; Windows runs the smoke step.
+      # #584: from macOS 15.4 each arm64 worker and type checker sets its own
+      # address-space limit and checks it from both sides, and a size read
+      # wrongly stops it before it is ready. An x86_64 build sets none (the
+      # kernel refuses it under Rosetta 2; #623). `--version` and `check`
+      # start neither; doctor's sandbox check starts a script worker and a
+      # type checker, under Rosetta 2 for darwin-x64. Each platform has its
+      # own allow list. With no config the config check fails, so doctor's
+      # exit status is not the test.
+      - name: Smoke test real workers (doctor's sandbox check)
+        if: startsWith(matrix.platform, 'darwin-')
+        run: |
+          bin="$PWD/target/$TARGET/release/$EXE"
+          echo "kernel release: $(uname -r), machine: $(uname -m)"
+          mkdir doctor-smoke && cd doctor-smoke
+          status=0; "$bin" doctor --json > doctor.json || status=$?
+          echo "doctor exit $status"
+          cat doctor.json
+          python3 -I - doctor.json "$PLATFORM" <<'EOF'
+          import json, sys
+          checks = {c["name"]: c for c in json.load(open(sys.argv[1]))["checks"]}
+          platform = sys.argv[2]
+          sandbox = checks["sandbox"]
+          print("sandbox:", sandbox["status"], "-", sandbox["message"])
+          details = sandbox.get("details") or {}
+          assert "type_check_ms" in details, "the type checker did not check a script: " + sandbox["message"]
+          if platform == "darwin-arm64":
+              # These runners are macOS 15.4 or later: an arm64 worker sets
+              # its limit and checks it, so an unbounded address space is a
+              # misread release, and the self-check never ran.
+              assert sandbox["status"] in ("ok", "warn"), "a worker did not start: " + sandbox["message"]
+              assert details.get("address_space") != "unbounded", "no address-space limit was set: " + sandbox["message"]
+          elif platform == "darwin-x64":
+              # An x86_64 build sets no limit on any macOS (#623): the
+              # workers start without it, and doctor warns with that reason.
+              assert sandbox["status"] == "warn", "not the x86_64 warning: " + sandbox["message"]
+              assert details.get("address_space") == "unbounded", "an x86_64 build set a limit: " + sandbox["message"]
+              assert details.get("reason") == "architecture", "not the x86_64 reason: " + sandbox["message"]
+          else:
+              sys.exit("no smoke rule for " + platform)
+          EOF
       - name: Test the npm launcher
-        if: matrix.platform != 'win32-x64'
         run: node --test packaging/npm/callgate/test/launcher.test.js
       - name: Build and pack the npm packages
         run: |
@@ -120,6 +205,10 @@ jobs:
           npm install --no-audit --no-fund --offline
           npx --offline callgate --version
           npx --offline callgate check ../smoke.toml
+      # The bare binary stays inside the workflow (#451, ruling 5); the
+      # tarballs are what is published.
+      - name: Verify the npm packages
+        run: cargo xtask package verify dist/shahriar-labs-callgate-*.tgz dist/callgate-*.tgz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binary-${{ matrix.platform }}
@@ -146,7 +235,6 @@ jobs:
           # An x86_64 wheel only installs into an x86_64 Python: every Python
           # command runs under Rosetta 2 (the venv's python is a universal binary).
           - { platform: darwin-x64, runner: macos-15, target: x86_64-apple-darwin, python: /usr/bin/python3, run: "arch -x86_64" }
-          - { platform: win32-x64, runner: windows-2025, target: x86_64-pc-windows-msvc, python: python, run: "" }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     permissions:
@@ -161,12 +249,27 @@ jobs:
       - name: Install Rosetta 2 (x86_64 Python on Apple silicon)
         if: matrix.platform == 'darwin-x64'
         run: arch -x86_64 /usr/bin/true 2> /dev/null || sudo softwareupdate --install-rosetta --agree-to-license
+      # The schema worker (#347) goes into the wheel through maturin's `data`
+      # directory: built and staged first, on Linux inside the manylinux
+      # container (before-script-linux), elsewhere on the runner.
+      - name: Stage the schema worker for the wheel
+        if: runner.os != 'Linux'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup target add "$TARGET"
+          .github/scripts/stage-schema-worker.sh "$TARGET"
+      # pyproject.toml's license-files names it (#451, ruling 4); the
+      # container sees the checkout, so one copy serves every platform.
+      - name: Stage THIRD-PARTY-NOTICES for the wheel
+        run: cp THIRD-PARTY-NOTICES crates/callgate-cli/THIRD-PARTY-NOTICES
       # Linux wheels build in the manylinux container, so pip on older glibc accepts them.
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           maturin-version: "1.16.0"
           target: ${{ matrix.target }}
           manylinux: auto
+          before-script-linux: .github/scripts/stage-schema-worker.sh
           args: --release --locked --out dist -m crates/callgate-cli/Cargo.toml
       - name: Smoke test the wheel in a clean venv
         env:
@@ -175,40 +278,20 @@ jobs:
         run: |
           $RUN "$PYTHON" -m venv venv
           if [ -d venv/Scripts ]; then bin=venv/Scripts; else bin=venv/bin; fi
-          $RUN "$bin/python" -m pip install --no-index --find-links dist callgate
+          $RUN "$bin/python" -m pip install --no-index --find-links dist callgate-mcp
           $RUN "$bin/callgate" --version
+          # The other three binaries, beside `callgate` (#112, #347).
+          for name in callgate-worker callgate-schema-worker callgate-typecheck; do
+            test -f "$bin/$name" || test -f "$bin/$name.exe"
+          done
           printf 'version = 1\n\n[server.echo]\ncommand = "echo-mcp-server"\n' > smoke.toml
           $RUN "$bin/callgate" check smoke.toml
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Verify the wheel
+        run: cargo xtask package verify dist/*.whl
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheel-${{ matrix.platform }}
           path: dist/*.whl
-          if-no-files-found: error
-
-  sdist:
-    name: sdist
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
-        with:
-          maturin-version: "1.16.0"
-          command: sdist
-          args: --out dist -m crates/callgate-cli/Cargo.toml
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup toolchain install
-      - name: Smoke test a build from the sdist
-        run: |
-          python3 -m venv venv
-          venv/bin/python -m pip install dist/*.tar.gz
-          venv/bin/callgate --version
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: sdist
-          path: dist/*.tar.gz
           if-no-files-found: error

@@ -100,6 +100,15 @@ impl KeychainStore {
 /// The store for this platform, or the mock that `CALLGATE_TEST_KEYCHAIN=mock`
 /// selects in a test build.
 fn platform_store(data_dir: &Path) -> Result<(Arc<CredentialStore>, &'static str), SecretError> {
+    // A keychain whose open never returns (`CALLGATE_TEST_KEYCHAIN=hang`), as
+    // a locked one waiting on its owner can: `serve`'s start holds it to the
+    // secrets step's limit (#441).
+    #[cfg(feature = "test-hooks")]
+    if std::env::var_os("CALLGATE_TEST_KEYCHAIN").is_some_and(|value| value == "hang") {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3600));
+        }
+    }
     #[cfg(feature = "test-hooks")]
     if std::env::var_os("CALLGATE_TEST_KEYCHAIN").is_some_and(|value| value == "mock") {
         let store: Arc<CredentialStore> = mock::Store::new(data_dir.join("callgate"));
@@ -333,7 +342,15 @@ fn update_index(
     change: impl FnOnce(&mut BTreeSet<SecretName>),
 ) -> Result<(), SecretError> {
     let dir = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir).map_err(|error| index_error(dir, &error))?;
+    // callgate's own data directory, which also holds the default journal:
+    // the user's alone (#299).
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+        .create(dir)
+        .map_err(|error| index_error(dir, &error))?;
     let lock_path = path.with_extension("lock");
     let lock = OpenOptions::new()
         .create(true)

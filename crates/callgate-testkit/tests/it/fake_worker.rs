@@ -44,7 +44,7 @@ fn the_fake_worker_answers_or_floods() {
 
     assert_eq!(
         receive(&mut output),
-        json!({"type": "ready", "protocol": 1, "engines": ["python"]})
+        json!({"type": "ready", "protocol": callgate_proto::PROTOCOL_VERSION, "engines": ["python"]})
     );
     send(&mut input, &start("print('hi')"));
     let done = receive(&mut output);

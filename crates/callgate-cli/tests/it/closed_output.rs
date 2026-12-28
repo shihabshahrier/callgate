@@ -19,6 +19,9 @@ use std::time::Duration;
 use callgate_testkit::stdio::{Scenario, StdioMock};
 use serde_json::{Value, json};
 
+#[cfg(unix)]
+use crate::support::{left_after, runs_within};
+
 /// The status a closed output ends a command with (proposed on #155).
 const CLOSED: i32 = 141;
 
@@ -42,6 +45,7 @@ fn with_closed(dir: &Path, home: &Path, closed: Closed, args: &[&str]) -> (Optio
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", home)
+        .env("TMPDIR", home)
         .env("NO_COLOR", "1")
         .stdin(Stdio::null());
     match closed {
@@ -135,8 +139,10 @@ async fn dx_001_check_with_a_closed_stdout_exits_quietly() {
     for args in [&["check"][..], &["check", "--json"][..]] {
         let result = project.run(Closed::Stdout, args);
         assert_quiet_exit(&args.join(" "), &result);
+        // `check` lists the protected paths on stderr (#297, criterion 3);
+        // nothing else may be there.
         assert_eq!(
-            result.1,
+            crate::support::without_protected_notes(&result.1),
             "",
             "{}: wrote on stderr: {}",
             args.join(" "),
@@ -201,6 +207,7 @@ fn read_both(project: &Project, args: &[&str]) -> std::process::Output {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", project.home.path())
+        .env("TMPDIR", project.home.path())
         .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .output()
@@ -243,30 +250,6 @@ async fn dx_001_the_commands_write_to_the_output_the_tests_close() {
         !output.stderr.is_empty(),
         "check (invalid config): no stderr: {output:?}"
     );
-}
-
-/// The pids of processes whose command line holds `pattern`, after they
-/// had `within` to go; any left are then killed, so a failure leaves none.
-#[cfg(unix)]
-fn left_after(pattern: &str, within: Duration) -> Vec<String> {
-    let deadline = std::time::Instant::now() + within;
-    loop {
-        let out = Command::new("pgrep")
-            .args(["-f", pattern])
-            .output()
-            .expect("pgrep");
-        let pids: Vec<String> = String::from_utf8_lossy(&out.stdout)
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect();
-        if pids.is_empty() || std::time::Instant::now() > deadline {
-            for pid in &pids {
-                let _ = Command::new("kill").args(["-9", pid]).status();
-            }
-            return pids;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
 }
 
 #[cfg(unix)]
@@ -373,6 +356,7 @@ async fn dx_001_a_full_stdout_is_an_error_not_a_crash() {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", project.home.path())
+        .env("TMPDIR", project.home.path())
         .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::from(full))
@@ -401,6 +385,7 @@ async fn dx_001_serve_stdio_with_a_closed_stdout_ends_as_the_client_left() {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", project.home.path())
+        .env("TMPDIR", project.home.path())
         .env("NO_COLOR", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::from(writer))
@@ -444,6 +429,7 @@ fn serve_until_stdout_closes(project: &Project, log: Option<&str>) -> std::proce
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", project.home.path())
+        .env("TMPDIR", project.home.path())
         .env("NO_COLOR", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -542,6 +528,7 @@ async fn dx_001_serve_stdio_with_a_closed_stderr_keeps_serving() {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", project.home.path())
+        .env("TMPDIR", project.home.path())
         .env("NO_COLOR", "1")
         .env("CALLGATE_LOG", "debug")
         .stdin(Stdio::piped())
@@ -637,6 +624,7 @@ async fn dx_001_serve_stdio_stops_its_servers_when_stdout_closes_mid_session() {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", project.home.path())
+        .env("TMPDIR", project.home.path())
         .env("NO_COLOR", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -661,11 +649,10 @@ async fn dx_001_serve_stdio_stops_its_servers_when_stdout_closes_mid_session() {
     assert!(answer.contains("pong"), "{answer}");
     // The server runs, with its `sleep`; the client closes its end of
     // serve's stdout, then asks for something.
-    let running = Command::new("pgrep")
-        .args(["-f", &format!("sleep {mark}")])
-        .status()
-        .expect("pgrep");
-    assert!(running.success(), "the server's sleep is not running");
+    assert!(
+        runs_within(&format!("sleep {mark}"), Duration::from_secs(10)),
+        "the server's sleep is not running"
+    );
     drop(stdout);
     send(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}));
     let (done, receive) = std::sync::mpsc::channel();

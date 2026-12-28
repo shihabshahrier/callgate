@@ -6,11 +6,6 @@ use callgate_proto::{
 };
 
 #[test]
-fn exe_001_protocol_version_is_1() {
-    assert_eq!(PROTOCOL_VERSION, 1);
-}
-
-#[test]
 fn exe_001_ready_with_this_version_is_accepted() {
     let ready = WorkerMessage::Ready {
         protocol: PROTOCOL_VERSION,

@@ -1,6 +1,7 @@
-//! G7, gate overhead (#119; overview.md, "Performance budgets"): one
-//! allowed call through `Calls::call` (the call record, the gate, the
-//! permit, the dispatcher's own work and the result record) against `svc`,
+//! G7, gate overhead (#119; overview.md, "Performance budgets"): a run's
+//! start, which reads its conversation (#373), and one allowed call through
+//! `Calls::call` (the call record, the gate, the permit, the dispatcher's
+//! own work and the result record) against `svc`,
 //! which answers at once. `mock_alone` is the same call straight to `svc`,
 //! so `calls_call` minus `mock_alone` is callgate's own time. Budget: p50
 //! under 1 ms, p99 under 5 ms (`cargo xtask bench-check`), with the default

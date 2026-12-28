@@ -1,0 +1,359 @@
+# GAT-006 (#210): the no-trifecta preset's fixture suite, for `callgate policy test`.
+# Written from gate.md's "Preset rules (normative)": `seen(x)` is run or
+# conversation taint, and most restrictive wins. A fixture with `labels` gives
+# them whole; one without resolves its tool through the policy's labels.
+
+policy = "no-trifecta.policy.toml"
+
+[[fixture]]
+name      = "no labels at all"
+tool      = "svc.noop"
+arguments = {}
+labels    = []
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "an untrusted read"
+tool      = "svc.read"
+arguments = {}
+labels    = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "a private read"
+tool      = "svc.read"
+arguments = {}
+labels    = ["private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "a write"
+tool      = "svc.write"
+arguments = {}
+labels    = ["write"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "an egress call"
+tool      = "svc.send"
+arguments = {}
+labels    = ["egress"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "a public call"
+tool      = "svc.post"
+arguments = {}
+labels    = ["public"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "a destructive call"
+tool      = "svc.drop"
+arguments = {}
+labels    = ["destructive"]
+[fixture.expect]
+verdict = "ask"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
+
+[[fixture]]
+name      = "a public write"
+tool      = "svc.publish"
+arguments = {}
+labels    = ["write", "public"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "a private source that sends"
+tool      = "svc.forward"
+arguments = {}
+labels    = ["private", "egress"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "a custom source alone (presets ignore it)"
+tool      = "crm.ledger_read"
+arguments = {}
+labels    = ["finance"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "a custom sink alone"
+tool      = "chat.ping_owner"
+arguments = {}
+labels    = ["notify"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "a custom source that sends"
+tool      = "crm.export"
+arguments = {}
+labels    = ["finance", "egress"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "egress after untrusted, run taint"
+tool      = "svc.send"
+arguments = { to = "a" }
+labels    = ["egress"]
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "egress after untrusted, conversation taint alone"
+tool      = "svc.send"
+arguments = { to = "b" }
+labels    = ["egress"]
+conversation_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "egress after untrusted and private, run taint"
+tool      = "svc.send"
+arguments = { to = "c" }
+labels    = ["egress"]
+run_taint = ["private", "untrusted"]
+[fixture.expect]
+verdict = "ask"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+
+[[fixture]]
+name      = "egress after untrusted and private, conversation taint alone"
+tool      = "svc.send"
+arguments = { to = "d" }
+labels    = ["egress"]
+conversation_taint = ["private", "untrusted"]
+[fixture.expect]
+verdict = "ask"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+
+[[fixture]]
+name      = "egress after untrusted in the run and private in the conversation"
+tool      = "svc.send"
+arguments = { to = "e" }
+labels    = ["egress"]
+run_taint = ["untrusted"]
+conversation_taint = ["private"]
+[fixture.expect]
+verdict = "ask"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+
+[[fixture]]
+name      = "egress after untrusted and a custom source"
+tool      = "svc.send"
+arguments = { to = "f" }
+labels    = ["egress"]
+run_taint = ["finance", "untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "egress after private alone"
+tool      = "svc.send"
+arguments = { to = "g" }
+labels    = ["egress"]
+run_taint = ["private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "a public call after untrusted and private, run taint"
+tool      = "svc.post"
+arguments = { to = "h" }
+labels    = ["public"]
+run_taint = ["private", "untrusted"]
+[fixture.expect]
+verdict = "ask"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+
+[[fixture]]
+name      = "a public call after untrusted and private, conversation taint alone"
+tool      = "svc.post"
+arguments = { to = "i" }
+labels    = ["public"]
+conversation_taint = ["private", "untrusted"]
+[fixture.expect]
+verdict = "ask"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+
+[[fixture]]
+name      = "a private source that sends after untrusted, run taint"
+tool      = "svc.forward"
+arguments = { to = "j" }
+labels    = ["private", "egress"]
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "ask"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+
+[[fixture]]
+name      = "a private source that sends after untrusted, conversation taint alone"
+tool      = "svc.forward"
+arguments = { to = "k" }
+labels    = ["private", "egress"]
+conversation_taint = ["untrusted"]
+[fixture.expect]
+verdict = "ask"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+
+[[fixture]]
+name      = "a destructive call after untrusted"
+tool      = "svc.drop"
+arguments = { to = "l" }
+labels    = ["destructive"]
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "ask"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
+
+[[fixture]]
+name      = "a public write after untrusted, conversation taint alone"
+tool      = "svc.publish"
+arguments = { to = "m" }
+labels    = ["write", "public"]
+conversation_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "a write after untrusted and private"
+tool      = "svc.write"
+arguments = { to = "n" }
+labels    = ["write"]
+conversation_taint = ["private", "untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "a custom source that sends after untrusted"
+tool      = "crm.export"
+arguments = { to = "o" }
+labels    = ["finance", "egress"]
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "a custom source read after untrusted and private"
+tool      = "crm.ledger_read"
+arguments = { to = "p" }
+labels    = ["finance"]
+run_taint = ["private", "untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "a when label adds private to a send, after untrusted"
+tool      = "mail.send"
+arguments = { attachment = "payroll" }
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "ask"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+
+[[fixture]]
+name      = "a when label that does not hold, after untrusted"
+tool      = "mail.send"
+arguments = { attachment = "flyer" }
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "a when label adds a write"
+tool      = "repo.update_file"
+arguments = { branch = "main" }
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "a when label that does not hold adds no write"
+tool      = "repo.update_file"
+arguments = { branch = "dev" }
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "a tool no label names has every built-in label"
+tool      = "unknown.thing"
+arguments = {}
+[fixture.expect]
+verdict = "ask"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
+
+[[fixture]]
+name      = "a custom sink after untrusted"
+tool      = "chat.ping_owner"
+arguments = { to = "q" }
+labels    = ["notify"]
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "a private read after untrusted and private, conversation taint alone"
+tool      = "svc.read"
+arguments = { to = "r" }
+labels    = ["private"]
+conversation_taint = ["private", "untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "an untrusted read after untrusted"
+tool      = "svc.read"
+arguments = { to = "s" }
+labels    = ["untrusted"]
+run_taint = ["untrusted"]
+conversation_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]

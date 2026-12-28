@@ -64,16 +64,17 @@ mod approvals;
 mod codes;
 mod doctor;
 mod escape;
+mod grants;
 mod init;
 mod logs;
 mod output;
 mod panic;
+mod policy;
+#[cfg(unix)]
+mod reexec;
+mod replay;
 mod runs;
 mod tools;
-// Called on macOS only; the rest of unix builds and tests it.
-#[cfg(unix)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-mod reexec;
 
 const INIT_HELP: &str = "\
 Reads Claude Code (~/.claude.json and ./.mcp.json) and Cursor (~/.cursor/mcp.json
@@ -259,8 +260,11 @@ fn cli() -> Command {
         )
         .subcommand(doctor::command())
         .subcommand(runs::command())
+        .subcommand(replay::command())
         .subcommand(approvals::command())
+        .subcommand(grants::command())
         .subcommand(tools::command())
+        .subcommand(policy::command())
         .subcommand(
             Command::new("secrets")
                 .about("Manage secrets in the configured store; values are never printed")
@@ -298,7 +302,19 @@ fn cli() -> Command {
         )
 }
 
+/// A backstop (EXE-003, #422): when `main` returns while something still
+/// holds a worker's directory, such as a task the runtime's background
+/// shutdown leaves running, the process's scratch homes are removed anyway.
+struct ReleaseScratch;
+
+impl Drop for ReleaseScratch {
+    fn drop(&mut self) {
+        callgate::release_scratch();
+    }
+}
+
 fn main() -> ExitCode {
+    let _scratch = ReleaseScratch;
     // A panic's message is redacted of the secrets loaded (#43).
     panic::install();
     // Help, `--version` and usage errors go through `output` too, so a
@@ -362,8 +378,11 @@ fn main() -> ExitCode {
         Some(("secrets", args)) => secrets(args, output),
         Some(("doctor", args)) => doctor::run(args, output),
         Some(("runs", args)) => runs::run(args, output),
+        Some(("replay", args)) => replay::run(args, output),
         Some(("approvals", args)) => approvals::run(args, output),
+        Some(("grants", args)) => grants::run(args, output),
         Some(("tools", args)) => tools::run(args, output),
+        Some(("policy", args)) => policy::run(args, output),
         Some(("init", args)) => init::run(
             &init::Options {
                 dry_run: args.get_flag("dry-run"),
@@ -465,14 +484,86 @@ fn check(path: &Path, default: bool, output: Output) -> ExitCode {
     };
     match config::check(path, &bytes) {
         Ok(summary) => {
-            for warning in &summary.warnings {
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let home = config::home();
+            let protected = config::load(path, &bytes)
+                .ok()
+                .map(|loaded| callgate::protected::Protected::of(&loaded, &cwd, home.as_deref()));
+            let mut warnings = summary.warnings.clone();
+            // #584, the rulings 8128469216 and 8130926689: a macOS before
+            // 15.4, or a build for another architecture than aarch64, bounds
+            // no worker's address space.
+            if let Some(unbounded) = callgate::doctor::unbounded_address_space() {
+                warnings.push(Diagnostic {
+                    file: None,
+                    position: None,
+                    message: unbounded.message,
+                    hint: Some(unbounded.fix.to_owned()),
+                });
+            }
+            // Rule 7 of the ruling on #309: a short protected name refuses
+            // every call whose text holds its letters and digits.
+            for (file, skeleton) in protected.iter().flat_map(|p| p.short_names()) {
+                warnings.push(Diagnostic {
+                    file: None,
+                    position: None,
+                    message: format!(
+                        "the protected file `{}` has a short name: callgate refuses every \
+                         call whose text holds `{skeleton}` once punctuation, spaces and case \
+                         are removed, such as a note that mentions it",
+                        file.display()
+                    ),
+                    hint: Some(format!(
+                        "give it a name with at least {} letters and digits, such as one that \
+                         starts with `callgate-`",
+                        callgate::protected::SHORT_SKELETON
+                    )),
+                });
+            }
+            for warning in &warnings {
                 err!("{}", render(&name, warning, "warning", output));
             }
+            // #297 criterion 3: the paths `serve` refuses every call that
+            // names, so an operator knows why one was refused.
+            if let Some(protected) = &protected
+                && !output.quiet
+            {
+                errln!(
+                    "{name}: {}: protected paths: callgate refuses every call that names one \
+                     of these files or directories, or a path under such a directory (its \
+                     config, policy, lock, journal, secrets and state):",
+                    output.label_as("hint", "note")
+                );
+                for listed in protected.listed() {
+                    errln!("  {}", escape::line(&listed.display().to_string()));
+                }
+                if !protected.shared.is_empty() {
+                    errln!(
+                        "{name}: {}: these directories are shared with the project, so only \
+                         callgate's own files in them are protected:",
+                        output.label_as("hint", "note")
+                    );
+                    for shared in &protected.shared {
+                        errln!(
+                            "  {} ({})",
+                            escape::line(&shared.dir.display().to_string()),
+                            shared.what
+                        );
+                    }
+                }
+            }
             if output.json {
-                print_check_json(&name, Some(&summary), &[], &summary.warnings, None);
+                print_check_json(&name, Some(&summary), &[], &warnings, None);
             } else if !output.quiet {
+                // F3 of the review of #286: `rules` counts the operator's
+                // own rules, so the presets loaded are named beside them.
+                let presets = if summary.presets.is_empty() {
+                    String::new()
+                } else {
+                    format!(", presets: {}", summary.presets.join(", "))
+                };
                 outln!(
-                    "{name}: ok ({}, {})",
+                    "{name}: ok ({}, {}{presets})",
                     plural(summary.servers, "server"),
                     plural(summary.rules, "rule")
                 );
@@ -521,6 +612,7 @@ fn print_check_json(
         "valid": summary.is_some(),
         "servers": summary.map(|s| s.servers),
         "rules": summary.map(|s| s.rules),
+        "presets": summary.map_or(&[][..], |s| s.presets.as_slice()),
         "errors": errors.iter().map(problem).collect::<Vec<_>>(),
         "warnings": warnings.iter().map(problem).collect::<Vec<_>>(),
     });
@@ -563,8 +655,9 @@ fn serve(
 ) -> ExitCode {
     let error = output.label("error");
     // Before anything starts: no env-backend secret stays in serve's
-    // exec-time environment, where another process could read it (#111).
-    #[cfg(target_os = "macos")]
+    // exec-time environment, where another process of the same user could
+    // read it (#111 on macOS, #312 on Linux).
+    #[cfg(unix)]
     if let Err(message) = reexec::without_env_secrets() {
         errln!("callgate serve: {error}: {message}");
         return ExitCode::FAILURE;
@@ -618,6 +711,8 @@ fn serve(
         .map(|server| server.name().to_owned())
         .collect();
     let surface = loaded.expose.as_str();
+    // The early end's line is written inside the runtime's block (#385).
+    let label = error.clone();
     let served = runtime.block_on(async move {
         let service = Service::start_with(loaded, redaction)
             .await
@@ -629,44 +724,107 @@ fn serve(
             "callgate serve started",
         );
         let front = service.front_end();
-        let served = match http {
-            // On a signal the session is cancelled (#138, #140): calls in
-            // flight get their answers if they finish within rmcp's 2 s
-            // drain (when the client leaves instead, rmcp gives them up to
-            // 5 s). Then `service.stop` ends the servers, which are in
-            // process groups of their own, and flushes the journal.
-            None => {
-                front
-                    .serve_stdio_until(async {
+        let mut first_end = service.first_end();
+        // A task `serve` keeps for its whole life that ends before the stop
+        // ends `serve` (#385): one line, its stop, and at most
+        // `EARLY_END_DEADLINE` before the process ends with exit 1.
+        let ended = std::sync::Mutex::new(false);
+        // In a block of its own, so the future that borrows the service is
+        // gone before `service.stop` takes it, on every way out.
+        let served = {
+            let stop_or_end = async {
+                // The test hook `CALLGATE_TEST_PANIC=serving` (test-hooks
+                // builds): a panic on the main thread while `serve` serves
+                // (#385).
+                callgate::secrets::test_panic_serving().await;
+                match first_end.as_mut() {
+                    Some(first) => tokio::select! {
+                        _ = stop_signal() => {}
+                        (name, panicked) = first.wait() => {
+                            errln!(
+                                "callgate serve: {label}: {}",
+                                callgate::lifetime::ended_line(name, panicked)
+                            );
+                            *ended.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+                            end_at_deadline();
+                        }
+                    },
+                    None => {
                         stop_signal().await;
-                    })
-                    .await
-            }
-            Some(address) => match front.serve_http(address).await {
-                Ok(server) => {
-                    outln!("listening {}", server.url());
-                    let _ = io::stdout().flush();
-                    stop_signal().await;
-                    server.shutdown().await
+                    }
                 }
-                Err(err) => Err(err),
-            },
+                service.begin_stop();
+            };
+            match http {
+                // On a signal the session is cancelled (#138, #140): calls in
+                // flight get their answers if they finish within rmcp's 2 s
+                // drain (when the client leaves instead, rmcp gives them up to
+                // 5 s). Then `service.stop` ends the servers, which are in
+                // process groups of their own, and flushes the journal. The
+                // service is told first, so the calls it cancels are not taken
+                // for clients that went away (#350).
+                None => front.serve_stdio_until(stop_or_end).await,
+                Some(address) => match front.serve_http(address).await {
+                    Ok(server) => {
+                        outln!("listening {}", server.url());
+                        let _ = io::stdout().flush();
+                        service.lifetime().add("the HTTP listener", server.ended());
+                        stop_or_end.await;
+                        server.shutdown().await
+                    }
+                    Err(err) => Err(err),
+                },
+            }
         };
         // The servers stop and the journal is flushed even when serving failed.
         let stopped = service.stop().await;
+        if *ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            // Its line is written: exit 1, with no second line.
+            return Ok(true);
+        }
         served.map_err(|err| err.to_string())?;
-        stopped.map_err(|err| err.to_string())
+        stopped.map_err(|err| err.to_string())?;
+        Ok::<bool, String>(false)
     });
     // Everything that must finish (the servers' stop, the journal's flush)
     // did. Dropping the runtime would wait for its blocking threads, and
     // after a signal one is still reading stdin.
     runtime.shutdown_background();
     match served {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::SUCCESS,
+        Ok(true) => ExitCode::FAILURE,
         Err(err) => {
             errln!("callgate serve: {error}: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// How long `serve`'s stop may take once a task it cannot go on without
+/// ended early (#385): at this deadline the process ends with exit 1. The
+/// tests hold the end to 2 s, 1 s of room (#488).
+const EARLY_END_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Ends the process with exit 1 at [`EARLY_END_DEADLINE`], from a plain
+/// thread, so a runtime that is stuck (a stop waiting on a task that is
+/// gone, a server's grace, the pool's close) cannot hold it. If the stop
+/// ends first, `serve` returns exit 1 itself. No destructor runs after
+/// `exit`, so the servers' groups are killed first, as on the panic exit
+/// (#385, criterion 4).
+fn end_at_deadline() {
+    let deadline = std::thread::Builder::new()
+        .name("serve-deadline".to_owned())
+        .spawn(|| {
+            std::thread::sleep(EARLY_END_DEADLINE);
+            callgate::kill_children();
+            std::process::exit(1);
+        });
+    if deadline.is_err() {
+        callgate::kill_children();
+        std::process::exit(1);
     }
 }
 

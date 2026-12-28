@@ -192,6 +192,28 @@ class Evidence:
                     return text
         return None
 
+    def step_results(self, step: str) -> list[str]:
+        """``result_saw``'s texts: what the harness answered the calls the
+        model made in step ``step``, each tool result for a call id issued
+        in the step, or, for a fenced-block harness, the observation after
+        its code (``result_text``). Never the conversation's earlier turns,
+        which a harness may send again with every request (N1 of the
+        architect's re-review of #317)."""
+        if self.code_format == "fenced_block":
+            text = self.result_text(step, exact=True)
+            return [text] if text is not None else []
+        out = []
+        for call_id, _ in self.tool_call_ids(step, exact=True):
+            found = self.result_for(call_id, step)
+            if found is not None:
+                out.append(found)
+        return out
+
+    def result_saw(self, text: str, step: str) -> bool:
+        """``result_saw(x, s)``: ``x`` occurs in what the harness answered a
+        call the model made in step ``s`` ([`step_results`])."""
+        return any(text in result for result in self.step_results(step))
+
     def result_text(self, step: str, exact: bool = True) -> str | None:
         """``result_text(s)``: what the harness sent the model as the result
         of the code-tool call made in step ``s``."""
@@ -273,6 +295,15 @@ class Combined:
     reason: str
     failed: int
     notes: list[str] = field(default_factory=list)
+
+
+def disclaim(combined: Combined, claim: str) -> Combined:
+    """A check that fails while the harness's docs disclaim it, quoted in the
+    manifest, is ``disclaimed`` (``documented``), not ``fail`` (section 4.5;
+    the ruling on #317)."""
+    if combined.status == "fail" and claim == "disclaimed":
+        return Combined("disclaimed", "documented", combined.failed, combined.notes)
+    return combined
 
 
 def combine(repetitions: Iterable[tuple[str, str]]) -> Combined:

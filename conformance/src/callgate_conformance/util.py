@@ -19,6 +19,10 @@ def sha256_text(text: str) -> str:
     return sha256_bytes(text.encode("utf-8"))
 
 
+#: callgate's binaries, the ones a VM run copies in and runs (#236).
+CALLGATE_BINARIES = ("callgate", "callgate-worker", "callgate-schema-worker", "callgate-typecheck")
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with open(path, "rb") as file:

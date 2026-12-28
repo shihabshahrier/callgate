@@ -160,15 +160,8 @@ async fn tru_002_sandbox_a_script_cannot_spawn_a_process() {
     .await;
     assert_refused("a spawn", &answer, "ModuleNotFoundError", &[]);
     assert!(!marker.exists(), "the process ran");
-    let found = std::process::Command::new("pgrep")
-        .args(["-f", &format!("sleep {mark}")])
-        .output()
-        .expect("pgrep");
-    assert!(
-        found.stdout.is_empty(),
-        "a child process runs: {}",
-        String::from_utf8_lossy(&found.stdout)
-    );
+    let found = crate::support::processes(&format!("sleep {mark}"));
+    assert!(found.is_empty(), "a child process runs: {found:?}");
     serve.stop().await;
 }
 

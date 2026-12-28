@@ -1,0 +1,32 @@
+---
+source: crates/callgate-cli/tests/it/conventions.rs
+expression: result.stdout
+---
+Re-run a recorded script against its recorded results, and compare its output
+
+Usage: callgate replay [OPTIONS] <RUN>
+
+Arguments:
+  <RUN>  The run's id, or a prefix of it of at least 6 characters
+
+Options:
+      --config <FILE>  The config file whose journal and secrets to read [default: see below]
+      --json           Print one JSON document on stdout, also on failure (docs/reference/cli.md)
+  -q, --quiet          Print nothing on stdout on success; problems still go to stderr
+      --color <WHEN>   Color messages: auto (on a terminal, unless NO_COLOR is set), always or never [default: auto]
+  -h, --help           Print help
+
+The run is replayed from the config's [journal] store (the config is found as
+for every command: --config FILE, $CALLGATE_CONFIG, ./callgate.toml, then the
+user config directory). The replay runs the recorded script in a fresh worker
+with the run's seed, clock, limits and stubs, and answers every call with the
+outcome the run recorded: no server is started and nothing is sent. Only a
+code-mode run that recorded its results can be replayed (results are recorded
+when approvals are in use, or with [journal] record_results = true). It reads
+the secret callgate.result-key and no other, and writes nothing.
+
+Exit status:
+  0  the output matches the recording
+  1  it does not (a diff is printed), the script made a call the record does
+     not hold, or the run cannot be replayed
+  2  usage error

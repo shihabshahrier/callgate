@@ -29,19 +29,23 @@ use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use callgate_journal::{ApprovalRow, ApprovalState, DeliveryFailed, Journal};
+use callgate_journal::ApprovalState;
 use callgate_secrets::{ExposeSecret, SecretString};
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
 use sha2::Sha256;
 
-use super::answer::{AnswerForm, CONVERSATION_TTL, MAX_ANSWER_BYTES, Verdict};
+use super::answer::{AnswerForm, MAX_ANSWER_BYTES, Verdict};
 use super::ask::Approver;
-use super::{Answer, AnswerError, decided_how};
+use super::{Answer, AnswerError, Found};
 use crate::clock::Clock;
 
 /// Who answers through the callback, until team mode (ruling 5 on #217):
 /// the operator's own screen.
+/// The callback channel's failures are not capped: its retries are bounded
+/// by their backoff and the request's expiry (#350).
+const UNCAPPED: u32 = u32::MAX;
+
 const APPROVER: &str = "callback";
 
 /// The channel, as the journal names it.
@@ -58,7 +62,7 @@ const MAX_RETRY: Duration = Duration::from_secs(60);
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The longest a request body, and so a delivery, may be (interface.md).
-const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
 /// The header both directions are signed in.
 const SIGNATURE: &str = "callgate-signature";
@@ -146,24 +150,26 @@ impl Callback {
     }
 
     /// Delivers request `approval_id`'s `body` until a 2xx, while the
-    /// request is pending, journaling each failure in run `run_id`.
+    /// request is pending, journaling each failure in run `run_id`
+    /// (`Approvals::delivery_failed`).
     pub(crate) async fn deliver(
         self: Arc<Self>,
         approver: Arc<Approver>,
-        journal: Arc<Journal>,
         run_id: String,
         approval_id: String,
         body: Value,
     ) {
         let bytes = body.to_string().into_bytes();
         if bytes.len() > MAX_REQUEST_BYTES {
-            journal
-                .approval_delivery_failed(DeliveryFailed {
-                    run_id,
-                    approval_id,
-                    channel: CHANNEL.to_owned(),
-                    error: "the request is over 1 MiB".to_owned(),
-                })
+            approver
+                .engine()
+                .delivery_failed(
+                    &run_id,
+                    &approval_id,
+                    CHANNEL,
+                    "the request is over 1 MiB",
+                    UNCAPPED,
+                )
                 .await;
             return;
         }
@@ -193,13 +199,9 @@ impl Callback {
                 Err(_) => "the delivery failed".into(),
             };
             tracing::warn!(approval_id = %approval_id, error = %error, "an approval request was not delivered; it is sent again");
-            journal
-                .approval_delivery_failed(DeliveryFailed {
-                    run_id: run_id.clone(),
-                    approval_id: approval_id.clone(),
-                    channel: CHANNEL.to_owned(),
-                    error,
-                })
+            approver
+                .engine()
+                .delivery_failed(&run_id, &approval_id, CHANNEL, &error, UNCAPPED)
                 .await;
             tokio::time::sleep(wait).await;
             wait = (wait * 2).min(MAX_RETRY);
@@ -248,6 +250,7 @@ impl Callback {
             .layer(DefaultBodyLimit::max(MAX_ANSWER_BYTES + 1))
             .with_state(Arc::new(state));
         Ok(Some(tokio::spawn(async move {
+            callgate_mcp::test_hooks::panic_member_if_asked("callback-listener");
             if let Err(error) = axum::serve(listener, app).await {
                 tracing::warn!(error = %error, "the approval answer listener stopped");
             }
@@ -314,8 +317,9 @@ async fn answer(
         return invalid("the answer's `id` is not the one in the path");
     }
     let engine = listener.approver.engine();
-    let row = match engine.row(&id).await {
-        Ok(Some(row)) => row,
+    let now = listener.callback.now_ms();
+    let found = match engine.find(&id).await {
+        Ok(Some(found)) => found,
         Ok(None) => {
             return refused(
                 StatusCode::NOT_FOUND,
@@ -332,19 +336,28 @@ async fn answer(
             );
         }
     };
-    let now = listener.callback.now_ms();
-    if row.state != ApprovalState::Pending || row.expires_at_ms <= now {
-        return decided(&row, now);
+    if found.state() != ApprovalState::Pending || found.expires_at_ms() <= now {
+        return decided(&id, &found, now);
     }
-    if let Err(error) = form.check(&row, CONVERSATION_TTL) {
+    let Found::Read(row) = found else {
+        return unreadable();
+    };
+    if let Err(error) = form.check(&row, engine.grant_cap()) {
         return invalid(error.message());
     }
-    let answer = match form.verdict {
-        Verdict::Approve(_) => Answer::Approve,
-        Verdict::Deny => Answer::Deny,
+    let (answer, grants) = match &form.verdict {
+        Verdict::Approve(grants) => (Answer::Approve, grants.as_slice()),
+        Verdict::Deny => (Answer::Deny, &[][..]),
     };
     match engine
-        .answer(&id, answer, APPROVER, CHANNEL, listener.callback.now_ms())
+        .answer_with_grants(
+            &id,
+            answer,
+            grants,
+            APPROVER,
+            CHANNEL,
+            listener.callback.now_ms(),
+        )
         .await
     {
         Ok(()) => {
@@ -356,8 +369,9 @@ async fn answer(
             "unknown_approval",
             "there is no approval with that id",
         ),
-        Err(AnswerError::Decided(_) | AnswerError::Expired) => match engine.row(&id).await {
-            Ok(Some(row)) => decided(&row, listener.callback.now_ms()),
+        Err(AnswerError::Unreadable) => unreadable(),
+        Err(AnswerError::Decided(_) | AnswerError::Expired) => match engine.find(&id).await {
+            Ok(Some(found)) => decided(&id, &found, listener.callback.now_ms()),
             _ => refused(
                 StatusCode::CONFLICT,
                 "approval_decided",
@@ -367,6 +381,7 @@ async fn answer(
         Err(AnswerError::Invalid(_)) => {
             invalid("the request was changed in the store, so it takes no answer")
         }
+        Err(AnswerError::Refused(why)) => invalid(&why),
         Err(AnswerError::Store(error)) => {
             tracing::warn!(error = %error, "an approval answer could not be stored");
             refused(
@@ -380,13 +395,23 @@ async fn answer(
 
 /// 409 `approval_decided`, saying how and through which channel at
 /// `now_ms`.
-fn decided(row: &ApprovalRow, now_ms: u64) -> Response {
+fn decided(id: &str, found: &Found, now_ms: u64) -> Response {
     let message = format!(
-        "approval {} is decided already: {}",
-        row.approval_id,
-        decided_how(row, now_ms)
+        "approval {id} is decided already: {}",
+        found.decided_how(now_ms)
     );
     refused(StatusCode::CONFLICT, "approval_decided", &message)
+}
+
+/// 409 `approval_unreadable` (#588): the request is pending, and its row
+/// cannot be read, so it takes no answer.
+fn unreadable() -> Response {
+    refused(
+        StatusCode::CONFLICT,
+        "approval_unreadable",
+        "the approval cannot be read from the store, so it takes no answer; it ends when it \
+         expires",
+    )
 }
 
 /// Whether `host`, a `Host` header, names a loopback address.

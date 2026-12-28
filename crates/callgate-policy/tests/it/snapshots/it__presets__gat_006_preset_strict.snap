@@ -1,0 +1,8 @@
+---
+source: crates/callgate-policy/tests/it/presets.rs
+expression: pinned
+---
+strict/reads Allow tools=["*"] when=Some("tool.sinks.size() == 0") reason=None
+strict/sinks Ask tools=["*"] when=Some("tool.sinks.size() > 0") reason=None
+strict/destructive Deny tools=["*"] when=Some("\"destructive\" in tool.sinks") reason=None
+strict/exfiltration Deny tools=["*"] when=Some("(run.seen(\"untrusted\") || conv.seen(\"untrusted\")) && (\"egress\" in tool.sinks || \"public\" in tool.sinks)") reason=None

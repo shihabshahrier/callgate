@@ -1,0 +1,2 @@
+x = f'{shop.refund(order=1)!r:{w}}'
+lambda: shop.list_orders()

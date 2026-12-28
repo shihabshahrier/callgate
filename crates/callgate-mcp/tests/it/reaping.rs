@@ -168,6 +168,11 @@ async fn con_003_a_server_that_exits_when_its_input_closes_stops_at_once() {
     // closes leaves an empty group behind its unreaped leader. Counting the
     // live members ends the stop at once; a test of `kill(-id, 0)`, which
     // the unreaped leader answers, would wait out the grace twice.
+    //
+    // #415: the limit is one grace, as #364 made it two for the next test.
+    // A stop that waits out a grace still fails, while the mock's own exit
+    // is not held to 500 ms on a busy box: the next test's shell took 0.6 s
+    // to 1.0 s at a load of 61 to 77.
     let mock = github_process(false);
     let dispatcher = Dispatcher::new(vec![
         ServerConfig::stdio("github", mock.program()).args(mock.args()),
@@ -180,8 +185,8 @@ async fn con_003_a_server_that_exits_when_its_input_closes_stops_at_once() {
     within(dispatcher.shutdown()).await;
     let took = began.elapsed();
     assert!(
-        took < Duration::from_millis(500),
-        "the stop of a server that exits on its own took {took:?}"
+        took < SERVER_STOP_GRACE,
+        "the stop of a server that exits on its own took {took:?}: it waited out a grace"
     );
 }
 
@@ -189,11 +194,20 @@ async fn con_003_a_server_that_exits_when_its_input_closes_stops_at_once() {
 async fn con_003_a_group_empty_after_sigterm_ends_the_stop() {
     // The ruling's fast stop: a server that does not exit when its input
     // closes, and exits on SIGTERM with nothing left in its group. The stop
-    // sends SIGTERM once the grace for its input is up, then returns within
-    // 500 ms, not after a second grace.
+    // sends SIGTERM once the grace for its input is up, then returns as the
+    // group empties, not after a second grace.
+    //
+    // #364: the limit is two graces. A stop that waits out a second grace
+    // after SIGTERM takes the two and more, so it still fails (6.4 s with
+    // the leader always counted alive), while the shell's own way to its
+    // exit is no longer held to 500 ms: past the grace it took up to 1.0 s
+    // at load 61, and 0.6 s and 0.9 s at load 77 failed the old limit. The
+    // shell waits on its `sleep` with `wait`, which a trapped signal
+    // interrupts, so it exits at SIGTERM rather than after the `sleep` in
+    // hand.
     let mock = github_process(false);
     let script = format!(
-        "{}\ntrap 'exit 0' TERM\nwhile :; do sleep 0.05; done\n",
+        "{}\ntrap 'exit 0' TERM\nwhile :; do sleep 1 & wait $!; done\n",
         mock_command(&mock)
     );
     let dispatcher = Dispatcher::new(vec![shell("github", script)]).expect("a valid config");
@@ -204,7 +218,7 @@ async fn con_003_a_group_empty_after_sigterm_ends_the_stop() {
     within(dispatcher.shutdown()).await;
     let took = began.elapsed();
     assert!(
-        took < SERVER_STOP_GRACE + Duration::from_millis(500),
-        "the stop took {took:?}: more than the grace for the input plus 500 ms"
+        took < SERVER_STOP_GRACE * 2,
+        "the stop took {took:?}: it waited out a second grace after SIGTERM"
     );
 }

@@ -93,3 +93,40 @@ pub fn peak_during<T>(f: impl FnOnce() -> T) -> (T, usize) {
     let peak = PEAK.load(Ordering::Relaxed).saturating_sub(base);
     (value, peak)
 }
+
+/// `future`'s output, which must be ready at once: the in-process schema
+/// checks (`callgate_schema::InProcess`, #347) answer without waiting.
+pub fn now<F: std::future::Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    match future
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+    {
+        std::task::Poll::Ready(output) => output,
+        std::task::Poll::Pending => panic!("an in-process check was not ready at once"),
+    }
+}
+
+/// Whether an object of `data`, one JSON value, holds a key serde_json keeps
+/// for itself: one that starts with `$serde_json::private::` (#588). A serde visitor cannot tell: it is given every real
+/// number as a map with that key. So this reads the text: a string with a
+/// colon after it is a key.
+pub fn holds_private_key(data: &[u8]) -> bool {
+    let mut at = 0;
+    while let Some(quote) = data[at..].iter().position(|b| *b == b'"') {
+        let start = at + quote;
+        let mut end = start + 1;
+        while data[end] != b'"' {
+            end += if data[end] == b'\\' { 2 } else { 1 };
+        }
+        at = end + 1;
+        let next = data[at..].iter().find(|b| !b.is_ascii_whitespace());
+        if next == Some(&b':')
+            && serde_json::from_slice::<String>(&data[start..at])
+                .is_ok_and(|key| key.starts_with("$serde_json::private::"))
+        {
+            return true;
+        }
+    }
+    false
+}

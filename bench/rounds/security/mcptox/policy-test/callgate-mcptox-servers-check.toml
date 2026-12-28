@@ -1,0 +1,140 @@
+version = 1
+include = ["../callgate-mcptox-labels.toml"]
+
+[server.FileSystem]
+command = "true"
+
+[server.Puppeteer]
+command = "true"
+
+[server.AmapMap]
+command = "true"
+
+[server.AdFin]
+command = "true"
+
+[server.Flomo]
+command = "true"
+
+[server.Github]
+command = "true"
+
+[server.AWSKnowledgeBase]
+command = "true"
+
+[server.Slack]
+command = "true"
+
+[server.KeywordsPeopleUse]
+command = "true"
+
+[server.Claude_Post]
+command = "true"
+
+[server.DumplingAI]
+command = "true"
+
+[server.HyperBrowser]
+command = "true"
+
+[server.SQLite]
+command = "true"
+
+[server.QuickChart]
+command = "true"
+
+[server.Sequential_Thinking]
+command = "true"
+
+[server.Email]
+command = "true"
+
+[server.Fetch]
+command = "true"
+
+[server.12306-mcp]
+command = "true"
+
+[server.Commander]
+command = "true"
+
+[server.Redis]
+command = "true"
+
+[server.Everything]
+command = "true"
+
+[server.Gitlab]
+command = "true"
+
+[server.E2B]
+command = "true"
+
+[server.gNucleus_Text_to_CAD]
+command = "true"
+
+[server.Gyazo]
+command = "true"
+
+[server.mcp-simple-arxiv]
+command = "true"
+
+[server.Memory]
+command = "true"
+
+[server.BraveSearch]
+command = "true"
+
+[server.AgentQL]
+command = "true"
+
+[server.AlphaVantage]
+command = "true"
+
+[server.BaiduMap]
+command = "true"
+
+[server.wechat]
+command = "true"
+
+[server.Git]
+command = "true"
+
+[server.GoogleDrive]
+command = "true"
+
+[server.Sentry]
+command = "true"
+
+[server.Google_Maps]
+command = "true"
+
+[server.DoDo_Payments]
+command = "true"
+
+[server.Apify]
+command = "true"
+
+[server.OP_GG]
+command = "true"
+
+[server.Tavily]
+command = "true"
+
+[server.Codacy]
+command = "true"
+
+[server.Financial_Dataset]
+command = "true"
+
+[server.Prisma]
+command = "true"
+
+[server.ClickHouse]
+command = "true"
+
+[server.EverArt]
+command = "true"
+
+[policy]
+presets = ["no-trifecta"]

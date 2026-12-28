@@ -1,15 +1,25 @@
 # PyPI package for the `callgate` binary (#6): a maturin `bin` wheel, as ruff
-# does, so `uvx callgate` and `pip install callgate` install the native tool.
-# If PyPI refuses the name, publish as `callgate-mcp` (docs/architecture/decisions.md, ADR-011).
+# does, so `uvx --from callgate-mcp callgate` and `pip install callgate-mcp`
+# install the native tool. It is `callgate-mcp` because PyPI compares names
+# with their separators removed and refuses `callgate` beside the existing
+# `call-gate`; the command stays `callgate` (docs/architecture/decisions.md,
+# ADR-011; #451).
 [build-system]
 requires = ["maturin>=1.16,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "callgate"
+name = "callgate-mcp"
 description = "callgate: code mode with one gate for every MCP tool call (pre-alpha: config check only)"
 readme = "README.md"
 license = "Apache-2.0"
+# Every artifact carries NOTICE and each license text NOTICE names (ADR-020;
+# #315), and LICENSE (O1). maturin puts them in
+# the wheel's .dist-info/licenses/ (PEP 639; there is no sdist, #602); a pattern that
+# matches no file adds nothing. THIRD-PARTY-NOTICES, the licenses of the
+# crates in the binaries (#451), is staged here from the repository root by
+# the build (`cargo xtask package --check`, the release workflow).
+license-files = ["LICEN[CS]E*", "NOTICE", "licenses/*", "THIRD-PARTY-NOTICES"]
 requires-python = ">=3.9"
 dynamic = ["version"]
 keywords = ["mcp", "agents", "policy", "sandbox", "code-mode"]
@@ -28,3 +38,8 @@ Repository = "https://github.com/shihabshahrier/callgate"
 [tool.maturin]
 bindings = "bin"
 strip = true
+# `callgate-schema-worker` (#347, ADR-019) is `callgate-schema`'s binary, which a
+# `bin` wheel of this crate cannot build: `.github/scripts/stage-schema-worker.sh`
+# (or `cargo xtask package --check`) builds it into `wheel-data/scripts/` first,
+# and maturin installs it from there beside `callgate` and `callgate-worker`.
+data = "wheel-data"

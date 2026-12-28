@@ -16,11 +16,12 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "zvariant, merged into zbus 6; via secret-service 5.2 (keychain on Linux)" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names, merged into zbus 6; via secret-service 5.2 (keychain on Linux)" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive, merged into zbus 6; via secret-service 5.2 (keychain on Linux)" },
-    # monty 1.4 (callgate-worker, EXE-002) encodes snapshots with postcard 1.1,
-    # whose heapless 0.7 uses atomic-polyfill; its author archived it, and no
-    # vulnerability is reported. Approved on #104. Remove when monty moves to
-    # postcard 2 or to heapless 0.8 or later, or drops postcard (#110).
-    { id = "RUSTSEC-2023-0089", reason = "atomic-polyfill, unmaintained; via heapless 0.7 in postcard 1.1 (monty 1.4, the worker); #110" },
+    # zbus 5.19.0, the newest 5.x: a message with an unknown header field can
+    # cut a program off from D-Bus, so a peer on the session bus can end the
+    # connection. zbus 5 arrives only through secret-service 5.2, for the
+    # keychain backend on Linux (CRD-001), so no lock change fixes it.
+    # Removed by #92, which moves that backend to secret-service 6.
+    { id = "RUSTSEC-2026-0724", reason = "zbus 5.19.0, a peer can cut the D-Bus connection; via secret-service 5.2 (keychain on Linux); removed by #92" },
     # The bundled SQLite before 3.54.0 returns uninitialized page-cache memory
     # for a database opened with a crafted `-wal` file. sqlx 0.9.0, the newest,
     # requires libsqlite3-sys 0.37, so no lock change fixes it (ruling (a) on
@@ -28,10 +29,10 @@ ignore = [
     { id = "RUSTSEC-2026-0459", reason = "bundled SQLite < 3.54.0 via sqlx 0.9; only `runs --store` opens a journal someone else wrote, and its memory holds no server secret; #258" },
     # chrono is marked unmaintained, every version, with no vulnerability
     # reported and no upgrade. callgate calls none of it (it dates with jiff,
-    # and CEL is built without chrono); it arrives through monty 1.4 (the
-    # worker's `datetime`), rmcp 3.9 and schemars 1.2's `chrono04`. Proposed
-    # on #282. Remove when the three drop it (#283).
-    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no vulnerability; via monty 1.4, rmcp 3.9 and schemars 1.2, never called by callgate; #283" },
+    # and CEL is built without chrono); it arrives through rmcp 3.9 and
+    # schemars 1.2's `chrono04` (monty 1.7 dropped it for jiff). Proposed on
+    # #282. Remove when the two drop it (#283).
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no vulnerability; via rmcp 3.9 and schemars 1.2, never called by callgate; #283" },
 ]
 
 [licenses]
@@ -57,19 +58,54 @@ allow = [
     # foldhash (hashbrown's default hasher, via sqlx-core 0.9) is Zlib, a permissive
     # OSI license. Needs the architect's approval (JRN-001, #58).
     "Zlib",
-    # minicbor and minicbor-serde, via monty 1.4 (callgate-worker, EXE-002; its
+    # minicbor and minicbor-serde, via monty 1.7 (callgate-worker, EXE-002; its
     # session snapshots), are BlueOak-1.0.0: permissive and OSI approved.
     # Approved by the architect on #27.
     "BlueOak-1.0.0",
-    # unicode_names2 1.3, via monty 1.4 and via ruff_python_parser 0.0.14 in
-    # ruff_python_codegen (monty's parser), is "(MIT OR Apache-2.0) AND
-    # Unicode-DFS-2016"; the Unicode data license is permissive and OSI approved.
-    # Approved by the architect on #27.
-    "Unicode-DFS-2016",
+    # Unicode-DFS-2016 is no longer here: the two crates that declare it,
+    # unicode_names2 and ruff_unicode_names2, ship the Unicode License v3 and
+    # are clarified below (#451). Any other crate that declares it fails.
+    # O21, allowed by the owner on 2026-12-24 (#1; ADR-020). monty 1.7 is
+    # "MIT AND Python-2.0.1": it embeds three CPython standard modules, and it
+    # ships in callgate-worker only. The PSF License asks that its terms and
+    # notice travel with copies: NOTICE and licenses/Python-2.0.1.txt.
+    "Python-2.0.1",
+    # O21: zstd-sys, through EXE-005's type checker, at build time only, so
+    # nothing callgate ships contains it.
+    "BSD-2-Clause",
 ]
 confidence-threshold = 0.93
 # The list covers the planned crate stack; not every license is in use yet.
 unused-allowed-license = "allow"
+
+# O21 (#1; ADR-020): MPL-2.0 for `colored` only, which EXE-005's type checker
+# links through ty_site_packages and no feature drops. Any other MPL-2.0 crate
+# still fails. Used unmodified, it asks that NOTICE say where its source is.
+[[licenses.exceptions]]
+crate = "colored"
+allow = ["MPL-2.0"]
+
+# Each clarification below pins its file by cargo-deny's hash of it: xxHash32,
+# seed 0, of the file with LF line ends and a final newline. When the file
+# changes, the clarification no longer applies, and cargo-deny checks the
+# crate's own `license` again without a word. A wrong hash is ignored the same
+# way, so whoever renews a clarification computes the hash of the file
+# itself, normalized so (#451).
+
+# unicode_names2 4.0 (monty 1.7) and ruff_unicode_names2 0.0.21 (via
+# ruff_python_parser 0.0.21, monty's parser) declare "(MIT OR Apache-2.0) AND
+# Unicode-DFS-2016", but data/LICENSE-UNICODE is the Unicode License v3
+# (SPDX `Unicode-3.0`) without its title line, so they are clarified as that
+# (#451). Unicode-3.0 is permissive and OSI approved.
+[[licenses.clarify]]
+crate = "unicode_names2@4.0.0"
+expression = "(MIT OR Apache-2.0) AND Unicode-3.0"
+license-files = [{ path = "data/LICENSE-UNICODE", hash = 0x43265414 }]
+
+[[licenses.clarify]]
+crate = "ruff_unicode_names2@0.0.21"
+expression = "(MIT OR Apache-2.0) AND Unicode-3.0"
+license-files = [{ path = "data/LICENSE-UNICODE", hash = 0x43265414 }]
 
 [bans]
 # Two versions of one crate must be a visible decision (decisions.md, crate stack):
@@ -96,19 +132,27 @@ skip = [
     { crate = "r-efi@5", reason = "via getrandom 0.3 in ahash 0.8 (jsonschema)" },
     { crate = "bit-set@0.8", reason = "fancy-regex 0.19 (jsonschema) uses bit-set 0.8; antlr4rust (cel) uses 0.11" },
     { crate = "bit-vec@0.8", reason = "via bit-set 0.8 in fancy-regex 0.19 (jsonschema)" },
-    # monty 1.4 (callgate-worker, EXE-002) and the ruff 0.0.14 crates it parses
-    # with pin older releases than the rest of the tree (approved on #27). Each
-    # entry says when to remove it.
-    { crate = "itertools@0.14", reason = "monty 1.4 uses itertools 0.14, ruff_python_* 0.0.14 use 0.15; remove when monty moves to 0.15" },
-    { crate = "fancy-regex@0.17", reason = "monty 1.4 uses fancy-regex 0.17, jsonschema 0.60 uses 0.19; remove when monty moves to 0.19" },
-    { crate = "strum@0.27", reason = "monty 1.4 (and monty-types, speedate) use strum 0.27, jsonschema 0.60 uses 0.28; remove when monty moves to 0.28" },
-    { crate = "strum_macros@0.27", reason = "via strum 0.27 in monty 1.4; remove with strum@0.27" },
-    { crate = "phf@0.11", reason = "unicode_names2 1.3 (monty, ruff_python_parser) uses phf 0.11, strum 0.27 uses 0.12; remove when unicode_names2 moves to phf 0.12 or later" },
-    { crate = "phf_generator@0.11", reason = "via phf 0.11 in unicode_names2 1.3; remove with phf@0.11" },
-    { crate = "phf_shared@0.11", reason = "via phf 0.11 in unicode_names2 1.3; remove with phf@0.11" },
-    { crate = "rand@0.8", reason = "unicode_names2 1.3's build script (phf_codegen 0.11) uses rand 0.8, proptest (dev only) uses 0.10; remove with phf@0.11" },
+    # monty (callgate-worker, EXE-002; 1.7 since the ruling of 2026-11-25 on
+    # #228) and the ruff 0.0.21 crates it parses with pin other releases than
+    # the rest of the tree (approved on #27). Each entry says when to remove it.
+    { crate = "itertools@0.14", reason = "prost-derive 0.14 (opentelemetry-proto, JRN-006) uses itertools 0.14, ruff_python_* 0.0.21 (monty's parser) use 0.15; remove when prost-derive moves to 0.15" },
+    { crate = "phf@0.11", reason = "unicode_names2 4.0 (monty 1.7) uses phf 0.11, strum 0.28 0.13 and ruff_unicode_names2 0.0.21 0.14; remove when unicode_names2 moves on" },
+    { crate = "phf_generator@0.11", reason = "via phf 0.11 in unicode_names2 4.0; remove with phf@0.11" },
+    { crate = "phf_shared@0.11", reason = "via phf 0.11 in unicode_names2 4.0; remove with phf@0.11" },
+    { crate = "phf_codegen@0.11", reason = "unicode_names2_generator 4.0 (monty 1.7's build) uses phf_codegen 0.11, ruff_unicode_names2_generator 0.0.21 uses 0.14; remove with phf@0.11" },
+    { crate = "phf@0.13", reason = "strum 0.28 (monty 1.7, monty-types 1.7 and speedate 0.18 in the worker; jsonschema 0.65 in the schema worker) uses phf 0.13, ruff_unicode_names2 0.0.21 (monty's parser) uses 0.14; remove when strum moves to 0.14" },
+    { crate = "phf_generator@0.13", reason = "via phf 0.13 in strum 0.28; remove with phf@0.13" },
+    { crate = "phf_shared@0.13", reason = "via phf 0.13 in strum 0.28; remove with phf@0.13" },
+    { crate = "rand@0.8", reason = "unicode_names2 4.0's build script (phf_codegen 0.11) uses rand 0.8, proptest (dev only) uses 0.10; remove with phf@0.11" },
     { crate = "rand_core@0.6", reason = "via rand 0.8 in unicode_names2's build script; remove with phf@0.11" },
     { crate = "getrandom@0.2", reason = "via rand_core 0.6 in unicode_names2's build script; remove with phf@0.11" },
+    # EXE-005's type checker (`callgate-typecheck`, #228): `ty` and ruff_db
+    # 0.0.21, as monty-type-checking 1.7 embeds them, pin other releases than
+    # the host's crates. The checker's whole closure is held to its own
+    # allowlist (`cargo xtask typecheck-deps`).
+    { crate = "hashbrown@0.14", reason = "dashmap 6.2 (ruff_db 0.0.21, the type checker) uses hashbrown 0.14; remove when dashmap moves on" },
+    { crate = "hashlink@0.11", reason = "sqlx-core 0.9 uses hashlink 0.11, salsa 0.28.5 (the type checker) uses 0.12; remove when sqlx-core moves to 0.12" },
+    { crate = "matchit@0.8", reason = "axum 0.8 uses matchit 0.8, ruff_db 0.0.21 (the type checker) uses 0.9; remove when axum moves to 0.9" },
     # opentelemetry_sdk 0.33 (JRN-006; data.md, "Telemetry") makes trace and span
     # ids with rand 0.9; proptest (dev only) uses 0.10. The test kit's collector
     # reaches it through opentelemetry-proto's `trace` feature (#223).

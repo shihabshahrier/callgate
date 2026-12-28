@@ -1,0 +1,3 @@
+API development enables system integration.
+REST APIs use HTTP methods for communication.
+GraphQL provides flexible data querying.

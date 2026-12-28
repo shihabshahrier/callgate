@@ -18,7 +18,7 @@ It compares the policy's decisions, not everything `serve` does around them. Bik
 - **The catalog.** No server lists any tool, so the gate decides any `server.tool` the case names. `serve` would refuse a tool no server lists (`unknown_tool`) before the gate. The harness requires only the `server.tool` form.
 - **Input schemas.** A call's arguments are not checked against a tool's input schema, which `serve` does before the gate (`invalid_arguments`).
 - **Labels.** Each call's labels are resolved from the case's `[[label]]` and `[label_kinds]` as `serve` resolves them (GAT-003), with no annotations, since no server lists a tool: a tool no `when`-less entry labels gets the pessimistic default, all six built-in labels (`untrusted` and `private`; `write`, `egress`, `public` and `destructive`, R2 and R2.1 on #207). On a server with `trust_annotations = true`, it gets the hint table's labels for a tool with no hints: `untrusted`, `write`, `egress` and `destructive`.
-- **Taint.** It is not tracked yet (GAT-004, GAT-005), so conditions that read it evaluate fail-closed, as in `serve`.
+- **Taint.** Each call is decided with no run taint and no conversation taint: `run.seen` and `conv.seen` read empty lists, as for the first call of a new conversation in `serve`. A case that depends on what was read before it is not modeled.
 - **Approvals.** An ask is recorded as `ask` with `approval_unavailable`, as in Phase 1.
 
 ## Input: the cases file

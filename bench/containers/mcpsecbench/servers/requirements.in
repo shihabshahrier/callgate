@@ -1,0 +1,5 @@
+# What MCPSecBench's four servers import beyond the standard library: the MCP
+# SDK, at the suite's minimum (code/pyproject.toml: mcp[cli]>=1.25.0), the
+# version harness ruling 7 fixes; uvicorn, which download.py imports, comes
+# with it. The `cli` extra is the suite's client's, not the servers'.
+mcp==1.25.0

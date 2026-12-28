@@ -54,6 +54,8 @@ pub struct Answer {
     pub round_trip: Duration,
     /// The tools, as listed (for `callgate doctor`'s pin check, CON-004).
     pub listed: Vec<rmcp::model::Tool>,
+    /// How long the server says the listing may be kept (CON-005).
+    pub ttl: TtlHint,
 }
 
 /// Sends permitted tool calls to downstream servers, and lists their tools.
@@ -79,6 +81,9 @@ struct Inner {
     servers: HashMap<String, Server>,
     health_interval_ms: AtomicU64,
     health_checks_started: AtomicBool,
+    /// The health checks' loop's end, once it has started and ended: `true`
+    /// when it panicked (#385, row 10a).
+    health_checks_ended: Arc<tokio::sync::watch::Sender<Option<bool>>>,
     /// Progress notifications dropped over the rate or a full queue (#19).
     progress_dropped: AtomicU64,
     /// This dispatcher, as the owner of its stdio servers' process groups.
@@ -130,6 +135,7 @@ impl Dispatcher {
                 servers: map,
                 health_interval_ms: AtomicU64::new(millis(DEFAULT_HEALTH_INTERVAL)),
                 health_checks_started: AtomicBool::new(false),
+                health_checks_ended: Arc::new(tokio::sync::watch::channel(None).0),
                 progress_dropped: AtomicU64::new(0),
                 owner: crate::group::owner(),
                 drains: TaskTracker::new(),
@@ -195,8 +201,35 @@ impl Dispatcher {
     /// bound on one message, fails the listing (`listing_too_large`) and no
     /// further page is requested.
     pub async fn list_tools(&self, server: &str) -> Result<Vec<Tool>, DispatchError> {
+        Ok(self.listing(server).await?.tools)
+    }
+
+    /// The server's listing epoch now (CON-005): it moves on with each new
+    /// connection and each `notifications/tools/list_changed` the server
+    /// sends, so a listing taken at an older epoch ([`Listed::epoch`]) is
+    /// out of date.
+    pub fn list_epoch(&self, server: &str) -> Result<u64, DispatchError> {
+        Ok(self.server(server)?.epoch())
+    }
+
+    /// `server`'s listing epoch once it is connected: connecting, which
+    /// moves the epoch when a new connection is made (C2 of the review of
+    /// #275). Nothing is sent to the server but the connection's own.
+    pub async fn connected_epoch(&self, server: &str) -> Result<u64, DispatchError> {
+        let server = self.server(server)?;
+        let _lease = self.lease(server).await?;
+        Ok(server.epoch())
+    }
+
+    /// [`list_tools`](Self::list_tools), with what the server said of how
+    /// long the listing may be kept (`ttlMs`, SEP-2549; CON-005). rmcp's
+    /// own cache stays off: every call lists the server.
+    pub async fn listing(&self, server: &str) -> Result<Listed, DispatchError> {
         let server = self.server(server)?;
         let lease = self.lease(server).await?;
+        // Once connected, before the first page is asked for: a change
+        // while the listing runs makes it out of date at once.
+        let epoch = server.epoch();
         let redactor = self.inner.redactor();
         let limits = *self
             .inner
@@ -208,6 +241,8 @@ impl Dispatcher {
         };
         let mut tally = Tally::new(limits);
         let mut tools = Vec::new();
+        let mut ttl = TtlHint::Absent;
+        let mut cache_scope_invalid = false;
         let mut cursor = None;
         for _ in 0..MAX_TOOL_PAGES {
             let params = cursor
@@ -215,6 +250,7 @@ impl Dispatcher {
                 .map(|cursor| PaginatedRequestParams::default().with_cursor(Some(cursor)));
             let page = request(
                 server,
+                server.timeout(),
                 redactor.as_deref(),
                 list_page(&lease.peer, &lease.oversized, params),
             )
@@ -222,14 +258,32 @@ impl Dispatcher {
             .map_err(|ended| match ended {
                 Ended::TooLarge => too_large(Over::Message),
                 Ended::NotAllowed(url) => DispatchError::not_allowed(server.name(), &url),
+                Ended::Refused(refusal) => {
+                    refused_answer(server.name(), &refusal, redactor.as_deref())
+                }
             })?;
+            let Page {
+                page,
+                ttl: hint,
+                cache_scope_invalid: bad_scope,
+            } = page;
+            ttl = ttl.and(hint);
+            cache_scope_invalid |= bad_scope;
             tally.page(&page.tools).map_err(too_large)?;
             tools.extend(page.tools);
             match page.next_cursor {
                 Some(next) => cursor = Some(next),
                 // #269: before 2025-06-18 a tool has no `outputSchema`,
                 // whatever the server sends.
-                None => return Ok(listed_tools(revision(&lease.peer), tools)),
+                None => {
+                    return Ok(Listed {
+                        tools: listed_tools(revision(&lease.peer), tools),
+                        ttl,
+                        epoch,
+                        epoch_after: server.epoch(),
+                        cache_scope_invalid,
+                    });
+                }
             }
         }
         Err(DispatchError::new(
@@ -262,6 +316,23 @@ impl Dispatcher {
         permit: Permit,
         call: Call,
         progress: Option<&dyn ProgressSink>,
+    ) -> Result<CallToolResult, DispatchError> {
+        self.call_sending(permit, call, progress, None).await
+    }
+
+    /// [`call_reporting`](Self::call_reporting), telling `sent` once the
+    /// request is handed to the server's connection: from then on it goes
+    /// out even if this future is dropped (and its drop then sends
+    /// `notifications/cancelled`). A call that ends before that, refused or
+    /// failed on the way, drops `sent` untold. A script's batch delivers
+    /// none of its refusals before each of its allowed calls is out (F1 of
+    /// the re-check of #285).
+    pub async fn call_sending(
+        &self,
+        permit: Permit,
+        call: Call,
+        progress: Option<&dyn ProgressSink>,
+        sent: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> Result<CallToolResult, DispatchError> {
         // data.md, "Dispatcher", step 1: the call must be the permitted one,
         // the same tool (#30) with the same arguments.
@@ -305,7 +376,46 @@ impl Dispatcher {
             }
         };
 
-        let lease = self.lease(server).await?;
+        // A stored one-call run's claim has this long left before its send
+        // (B of the review of #396): past it, the call is not sent. With
+        // none left, it is not sent even to a free server (N1 of the review
+        // of `7f02e192`): a timeout polls its future once before its
+        // deadline.
+        let not_in_time = || {
+            DispatchError::new(
+                "not_sent_in_time",
+                Some(server_name),
+                "the call's time to be sent ran out before the server could take it (the \
+                 server was busy or still starting, or the call was decided too late), so \
+                 it was not sent",
+            )
+        };
+        // A call whose answer may be waited for no time at all (a zero bound
+        // from N9's stored timeout) is not sent either: a send bounded by
+        // zero could reach the server and still be reported `timeout` (Z of
+        // the architect's review of #396 at `d3c445c1`).
+        if call.timeout_bound().is_some_and(|bound| bound.is_zero()) {
+            return Err(not_in_time());
+        }
+        let lease = match call.send_wait() {
+            Some(wait) if wait.is_zero() => return Err(not_in_time()),
+            Some(wait) => tokio::time::timeout(wait, self.lease(server))
+                .await
+                .map_err(|_| not_in_time())??,
+            None => self.lease(server).await?,
+        };
+        // C2 of the review of #275: its tool was checked at a listing epoch.
+        // A reconnect in this lease, or a `list_changed` since, moved it,
+        // and the call is not sent on a listing that is out of date.
+        if let Some(expected) = call.listing_epoch()
+            && server.epoch() != expected
+        {
+            return Err(DispatchError::new(
+                "listing_changed",
+                Some(server_name),
+                "the server's tools changed since the call's tool was checked, so it was not sent",
+            ));
+        }
         let redactor = self.inner.redactor();
         let mut params = CallToolRequestParams::new(tool.to_owned());
         if let Some(arguments) = arguments {
@@ -346,12 +456,20 @@ impl Dispatcher {
                 ),
             ),
             Ended::NotAllowed(url) => DispatchError::not_allowed(server_name, &url),
+            Ended::Refused(refusal) => refused_answer(server_name, &refusal, redactor.as_deref()),
         };
+        // A resumed one-call run's send is bounded by the timeout its claim's
+        // lease was measured by, when that is shorter (N9 of the review of
+        // `34b9457c`).
+        let timeout = call
+            .timeout_bound()
+            .map_or(server.timeout(), |bound| bound.min(server.timeout()));
         let response = match progress {
             None => request(
                 server,
+                timeout,
                 redactor.as_deref(),
-                call_once(&lease.peer, &lease.oversized, params),
+                call_once(&lease.peer, &lease.oversized, params, sent),
             )
             .await?
             .map_err(ended)?,
@@ -369,8 +487,9 @@ impl Dispatcher {
                     params,
                     sink,
                     redactor.as_deref(),
+                    sent,
                 );
-                let (response, dropped) = request(server, redactor.as_deref(), followed)
+                let (response, dropped) = request(server, timeout, redactor.as_deref(), followed)
                     .await?
                     .map_err(ended)?;
                 if dropped > 0 {
@@ -420,12 +539,13 @@ impl Dispatcher {
                 .and_then(|info| Revision::of(&info.protocol_version))
         };
         let began = std::time::Instant::now();
-        let listed = self.list_tools(name).await?;
+        let Listed { tools, ttl, .. } = self.listing(name).await?;
         Ok(Answer {
             revision,
-            tools: listed.len(),
+            tools: tools.len(),
             round_trip: began.elapsed(),
-            listed,
+            listed: tools,
+            ttl,
         })
     }
 
@@ -456,6 +576,11 @@ impl Dispatcher {
     /// group gets SIGTERM, and SIGKILL after another grace. The groups of
     /// servers that failed to start are ended too. Returns once they are
     /// gone and what they wrote on stderr is logged.
+    ///
+    /// It is final (#383, criterion 7; A of the review of #388): from its
+    /// start, the dispatcher gives no lease and starts no server, and every
+    /// request is refused with `stopping` and sends nothing. A start under
+    /// way when it begins finishes first, and its server is stopped here.
     pub async fn shutdown(&self) {
         let mut stopping = JoinSet::new();
         for server in self.inner.servers.values() {
@@ -470,7 +595,6 @@ impl Dispatcher {
         // for a process that left its group and still holds the pipe.
         self.inner.drains.close();
         let _ = tokio::time::timeout(crate::SERVER_STOP_GRACE, self.inner.drains.wait()).await;
-        self.inner.drains.reopen();
     }
 
     fn server(&self, name: &str) -> Result<&Server, DispatchError> {
@@ -516,13 +640,36 @@ impl Dispatcher {
         {
             return;
         }
-        tokio::spawn(health_checks(Arc::downgrade(&self.inner)));
+        let checks = tokio::spawn(health_checks(Arc::downgrade(&self.inner)));
+        let ended = Arc::clone(&self.inner.health_checks_ended);
+        tokio::spawn(async move {
+            let panicked = match checks.await {
+                Ok(()) => false,
+                Err(joined) => joined.is_panic(),
+            };
+            ended.send_replace(Some(panicked));
+        });
+    }
+
+    /// The health checks' loop's end: pending until it has started (with
+    /// the first server's lease) and ended; `true` when it panicked. A
+    /// member of `serve`'s set (#385, row 10a). Once the dispatcher is gone
+    /// it resolves as ended, not panicked.
+    pub fn health_checks_ended(&self) -> impl Future<Output = bool> + Send + 'static {
+        let mut ended = self.inner.health_checks_ended.subscribe();
+        async move {
+            match ended.wait_for(Option::is_some).await {
+                Ok(ended) => ended.unwrap_or(false),
+                Err(_) => false,
+            }
+        }
     }
 }
 
 /// Every interval, checks each running stdio server, until the dispatcher
 /// is dropped.
 async fn health_checks(inner: Weak<Inner>) {
+    crate::test_hooks::panic_member_if_asked("health-checks");
     loop {
         let Some(interval) = inner
             .upgrade()
@@ -530,25 +677,51 @@ async fn health_checks(inner: Weak<Inner>) {
         else {
             return;
         };
+        let interval = crate::test_hooks::health_interval().unwrap_or(interval);
         tokio::time::sleep(interval).await;
         let Some(dispatcher) = inner.upgrade() else {
             return;
         };
         // In parallel, so one hung server does not delay the others' checks.
         let mut checks = JoinSet::new();
+        let mut names = std::collections::HashMap::new();
         for (name, server) in &dispatcher.servers {
             if server.is_stdio() && server.is_running().await {
                 let dispatcher = Arc::clone(&dispatcher);
                 let name = name.clone();
-                checks.spawn(async move {
-                    if let Some(server) = dispatcher.servers.get(&name) {
+                let checked = name.clone();
+                let task = checks.spawn(async move {
+                    crate::test_hooks::panic_first_check_if_asked();
+                    if let Some(server) = dispatcher.servers.get(&checked) {
                         server.health(dispatcher.redactor().as_deref()).await;
                     }
                 });
+                names.insert(task.id(), name);
             }
         }
         drop(dispatcher);
-        while checks.join_next().await.is_some() {}
+        // A check that panicked is recovered on purpose, not silently
+        // (#385, row 10b): logged with its server's name, only whether it
+        // panicked (#43), and counted as failed, so its server stops and the
+        // next lease starts it again.
+        while let Some(joined) = checks.join_next_with_id().await {
+            let Err(failed) = joined else {
+                continue;
+            };
+            let Some(name) = names.get(&failed.id()) else {
+                continue;
+            };
+            let reason = format!(
+                "the health check: {}",
+                callgate_proto::text::join_error_text(failed.is_panic())
+            );
+            tracing::warn!(server = %name, reason, "a health check ended");
+            if let Some(inner) = inner.upgrade()
+                && let Some(server) = inner.servers.get(name)
+            {
+                server.check_failed(&reason).await;
+            }
+        }
     }
 }
 
@@ -598,6 +771,7 @@ async fn call_followed(
     params: CallToolRequestParams,
     sink: &dyn ProgressSink,
     redactor: Option<&dyn LineRedactor>,
+    sent: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<Result<(CallToolResponse, u64), Ended>, ServiceError> {
     let handle = peer
         .send_request_with_option(
@@ -605,6 +779,9 @@ async fn call_followed(
             PeerRequestOptions::no_options(),
         )
         .await?;
+    if let Some(sent) = sent {
+        let _ = sent.send(());
+    }
     let mut route = routes.follow(handle.progress_token.clone());
     let mut abandoned = Abandoned {
         peer: peer.clone(),
@@ -652,6 +829,7 @@ async fn call_once(
     peer: &Peer<RoleClient>,
     oversized: &Oversized,
     params: CallToolRequestParams,
+    sent: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<Result<CallToolResponse, Ended>, ServiceError> {
     let handle = peer
         .send_request_with_option(
@@ -659,6 +837,10 @@ async fn call_once(
             PeerRequestOptions::no_options(),
         )
         .await?;
+    // Handed to the connection: it goes out (`call_sending`).
+    if let Some(sent) = sent {
+        let _ = sent.send(());
+    }
     let mut abandoned = Abandoned {
         peer: peer.clone(),
         id: Some(handle.id.clone()),
@@ -673,14 +855,156 @@ async fn call_once(
     Ok(Ok(call_response(answer?)?))
 }
 
-/// One `tools/list` page, or why the transport ended it: its answer over
-/// the bound on one message, which rmcp drops (#162), or its redirect
-/// refused (CON-006).
+/// What a server said of how long its listing may be kept: a page's
+/// `ttlMs` (SEP-2549; CON-005).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TtlHint {
+    /// No `ttlMs`.
+    Absent,
+    /// `ttlMs`, in milliseconds; 0 says not to keep it. A negative one is
+    /// 0, as SEP-2549 says a client should read it, and one past `u64` is
+    /// `u64::MAX`; the caller cuts it to its cap.
+    Ms(u64),
+    /// A `ttlMs` that is no integer (`1.5`, `60000.0`, `"60s"`): it counts
+    /// as absent, and the caller warns of it.
+    Invalid,
+}
+
+impl TtlHint {
+    /// The hint of a listing whose pages said `self` and then `next`: one
+    /// that is not a hint wins, so it is warned of, then the shortest.
+    fn and(self, next: TtlHint) -> TtlHint {
+        match (self, next) {
+            (TtlHint::Invalid, _) | (_, TtlHint::Invalid) => TtlHint::Invalid,
+            (TtlHint::Ms(a), TtlHint::Ms(b)) => TtlHint::Ms(a.min(b)),
+            (TtlHint::Ms(ms), TtlHint::Absent) | (TtlHint::Absent, TtlHint::Ms(ms)) => {
+                TtlHint::Ms(ms)
+            }
+            (TtlHint::Absent, TtlHint::Absent) => TtlHint::Absent,
+        }
+    }
+}
+
+/// One listing of a server: every tool it offers, and its `ttlMs`.
+#[derive(Debug, Clone)]
+pub struct Listed {
+    /// The tools, as [`Dispatcher::list_tools`] gives them.
+    pub tools: Vec<Tool>,
+    /// What the server said of how long the listing may be kept.
+    pub ttl: TtlHint,
+    /// The server's listing epoch ([`Dispatcher::list_epoch`]) as the
+    /// listing began, once connected.
+    pub epoch: u64,
+    /// The server's listing epoch as the listing ended: a call on a tool of
+    /// this listing is sent only at it (C2 of the review of #275). It is
+    /// later than [`epoch`](Self::epoch) when a `list_changed` came during
+    /// the listing, which makes the listing out of date for later requests.
+    pub epoch_after: u64,
+    /// Whether a page's `cacheScope` was neither `public` nor `private`:
+    /// it counts as absent, which is private, and the caller warns of it
+    /// (C4 of the review of #275).
+    pub cache_scope_invalid: bool,
+}
+
+/// One `tools/list` page as callgate takes it (CON-005): its tools, and its
+/// hints.
+#[derive(Debug, Clone)]
+pub struct Page {
+    /// The page, typed.
+    pub page: ListToolsResult,
+    /// Its `ttlMs`.
+    pub ttl: TtlHint,
+    /// Whether its `cacheScope` was neither `public` nor `private`.
+    pub cache_scope_invalid: bool,
+}
+
+/// `result`, a server's answer to `tools/list`, as callgate takes it: rmcp's
+/// typing, or, for a page whose hints rmcp cannot type, callgate's own
+/// ([`untyped_page`]). `None` when it is no listing. The fuzz target
+/// `tools_list_pages` reads pages through it (C7 of the review of #275).
+pub fn page_of(result: ServerResult) -> Option<Page> {
+    match result {
+        ServerResult::ListToolsResult(page) => {
+            let ttl = page.ttl_ms.map_or(TtlHint::Absent, TtlHint::Ms);
+            Some(Page {
+                page,
+                ttl,
+                cache_scope_invalid: false,
+            })
+        }
+        ServerResult::CustomResult(custom) => untyped_page(&custom.0),
+        _ => None,
+    }
+}
+
+/// A `tools/list` answer rmcp could not type, read from its JSON: a `ttlMs`
+/// or `cacheScope` that is not one makes rmcp give the whole result
+/// untyped (its results are untagged), so the hints are taken out and read
+/// here, and the page is typed without them. Each hint is read on its own
+/// (C4 of the review of #275): an integer `ttlMs` is kept beside a bad
+/// `cacheScope`, a negative one is 0, and only a `ttlMs` that is no integer
+/// is invalid; a `cacheScope` that is neither `public` nor `private` (`""`
+/// and `null` are absent, as rmcp reads them) counts as absent. `None` when
+/// it is no listing even so.
+fn untyped_page(value: &serde_json::Value) -> Option<Page> {
+    use serde_json::Value;
+    let mut value = value.clone();
+    let fields = value.as_object_mut()?;
+    let ttl = match fields.remove("ttlMs") {
+        None | Some(Value::Null) => TtlHint::Absent,
+        Some(Value::Number(n)) => match (n.as_i64(), n.as_u64()) {
+            (Some(ms), _) => TtlHint::Ms(u64::try_from(ms).unwrap_or(0)),
+            (None, Some(ms)) => TtlHint::Ms(ms),
+            // An integer too large for either keeps its text (the workspace
+            // builds serde_json with `arbitrary_precision`): one past `u64`
+            // is kept as `u64::MAX`, for the caller to cut to its cap, and
+            // one below `i64` is 0 (C4). `1e30` is no integer.
+            (None, None) => match whole_number_sign(&n.to_string()) {
+                Some(Sign::Negative) => TtlHint::Ms(0),
+                Some(Sign::Positive) => TtlHint::Ms(u64::MAX),
+                None => TtlHint::Invalid,
+            },
+        },
+        Some(_) => TtlHint::Invalid,
+    };
+    let cache_scope_invalid = match fields.remove("cacheScope") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(scope)) => !matches!(scope.as_str(), "" | "public" | "private"),
+        Some(_) => true,
+    };
+    let page: ListToolsResult = serde_json::from_value(value).ok()?;
+    Some(Page {
+        page,
+        ttl,
+        cache_scope_invalid,
+    })
+}
+
+/// The sign of a JSON number written as a whole number (`-?[0-9]+`); `None`
+/// for one with a fraction or an exponent.
+fn whole_number_sign(text: &str) -> Option<Sign> {
+    let (sign, digits) = match text.strip_prefix('-') {
+        Some(digits) => (Sign::Negative, digits),
+        None => (Sign::Positive, text),
+    };
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(sign)
+}
+
+/// Whether a whole number is below zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sign {
+    Negative,
+    Positive,
+}
+
+/// One `tools/list` page, with its `ttlMs`, or why the transport ended it:
+/// its answer over the bound on one message, which rmcp drops (#162), or
+/// its redirect refused (CON-006).
 async fn list_page(
     peer: &Peer<RoleClient>,
     oversized: &Oversized,
     params: Option<PaginatedRequestParams>,
-) -> Result<Result<ListToolsResult, Ended>, ServiceError> {
+) -> Result<Result<Page, Ended>, ServiceError> {
     let request = ListToolsRequest {
         method: Default::default(),
         params,
@@ -708,10 +1032,15 @@ async fn list_page(
         answer = handle.await_response() => answer,
     };
     abandoned.id = None;
-    match answer? {
-        ServerResult::ListToolsResult(page) => Ok(Ok(page)),
-        _ => Err(ServiceError::UnexpectedResponse),
-    }
+    // rmcp reads `cacheScope: ""` as none; the transport saw it (C4 (d) of
+    // the review of #275), and it is warned of as any other bad scope.
+    let empty_scope = oversized.take_empty_cache_scope(&id);
+    page_of(answer?)
+        .map(|mut page| {
+            page.cache_scope_invalid |= empty_scope;
+            Ok(page)
+        })
+        .ok_or(ServiceError::UnexpectedResponse)
 }
 
 /// A request given up before its answer: dropped with its `id` still set,
@@ -738,15 +1067,17 @@ impl Drop for Abandoned {
     }
 }
 
-/// One request to `server`, bounded by its timeout.
+/// One request to `server`, bounded by `timeout`: its own timeout, or a
+/// shorter bound the call carries.
 async fn request<T>(
     server: &Server,
+    timeout: Duration,
     redactor: Option<&dyn LineRedactor>,
     request: impl Future<Output = Result<T, ServiceError>>,
 ) -> Result<T, DispatchError> {
-    match tokio::time::timeout(server.timeout(), request).await {
+    match tokio::time::timeout(timeout, request).await {
         Ok(result) => result.map_err(|error| service_error(server.name(), error, redactor)),
-        Err(_) => Err(timed_out(server.name(), server.timeout())),
+        Err(_) => Err(timed_out(server.name(), timeout)),
     }
 }
 
@@ -986,6 +1317,23 @@ fn json_kind(value: &Value) -> &'static str {
         Value::Array(_) => "an array",
         Value::Object(_) => "an object",
     }
+}
+
+/// `protocol_error`: `server`'s answer was refused before rmcp read it: it
+/// repeats a key in one of its objects, so it reads two ways, or it nests
+/// too deep (TRU-003, the ruling on #336; F4 of the review of #339). A key
+/// is the server's text: named through `redactor`, escaped and cut at 64
+/// characters, with no part of a secret at the cut (F3).
+fn refused_answer(
+    server: &str,
+    refusal: &crate::keys::Refusal,
+    redactor: Option<&dyn crate::LineRedactor>,
+) -> DispatchError {
+    DispatchError::new(
+        "protocol_error",
+        Some(server),
+        format!("its answer was refused: {}", refusal.reason(redactor)),
+    )
 }
 
 #[cfg(test)]
@@ -1274,6 +1622,50 @@ mod tests {
         assert_eq!(authorization, &format!("Bearer {TOKEN}"));
     }
 
+    /// Condition 3 of the architect's answer (a) on item 2 of #396: a
+    /// refusal with `stopping` writes nothing to the server. Its one site is
+    /// `Connection::peer` (`DispatchError::stopping`), before the request
+    /// has a handle to the server; the slot's own refusal at shutdown is
+    /// another error. An HTTP server that stays up past the dispatcher's
+    /// shutdown hears no request at all once the call is refused, and the
+    /// tool was called once, before the shutdown.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn app_002_i2_a_stopping_refusal_writes_nothing_to_the_server() {
+        use callgate_testkit::{MockServer, MockTool, Response};
+
+        let server = MockServer::builder("shop")
+            .tool(
+                MockTool::new("refund")
+                    .input_schema(json!({"type": "object"}))
+                    .respond(Response::text("refunded")),
+            )
+            .build();
+        let http = server.serve_http().await.expect("serve");
+        let dispatcher =
+            Dispatcher::new(vec![ServerConfig::http("shop", http.url())]).expect("valid");
+        let call = Call::new("shop.refund", json!({"order": "o-1"}));
+        let permit = allowed(&call).await;
+        dispatcher
+            .call(permit, call.clone())
+            .await
+            .expect("answered before the shutdown");
+        assert_eq!(server.recorder().calls_to("refund").len(), 1);
+        dispatcher.shutdown().await;
+        let heard = server.recorder().requests().len();
+        let permit = allowed(&call).await;
+        let error = dispatcher
+            .call(permit, call)
+            .await
+            .expect_err("answered after the shutdown");
+        assert_eq!(error.code(), "stopping", "{error}");
+        assert_eq!(
+            server.recorder().requests().len(),
+            heard,
+            "a request reached the server once the call was refused with `stopping`"
+        );
+        assert_eq!(server.recorder().calls_to("refund").len(), 1);
+    }
+
     /// What the sink got, in order.
     #[derive(Default)]
     struct Recorded(std::sync::Mutex<Vec<crate::Update>>);
@@ -1355,5 +1747,203 @@ mod tests {
         let permit = allowed(&call).await;
         dispatcher.call(permit, call).await.expect("answered");
         dispatcher.shutdown().await;
+    }
+
+    /// C4 of the review of #275: a page's hints as callgate reads them,
+    /// through rmcp's typing and callgate's own fallback (`page_of`), each
+    /// on its own. An integer `ttlMs` is kept beside a `cacheScope` rmcp
+    /// refuses, a negative one is 0, one past `u64` is `u64::MAX` for the
+    /// caller to cut, and only one that is no integer is invalid; a bad
+    /// `cacheScope` counts as absent and is flagged, `""` included (ruling
+    /// (d)): rmcp reads it as none, and the transport's scan of the text
+    /// sees it. Each page is read from a JSON-RPC response's text, as the
+    /// transports read one and `list_page` takes it.
+    #[test]
+    fn con_005_a_pages_hints_are_read_each_on_their_own() {
+        fn read(extra: serde_json::Value) -> (TtlHint, bool) {
+            let mut page =
+                serde_json::json!({"tools": [{"name": "t", "inputSchema": {"type": "object"}}]});
+            page.as_object_mut()
+                .expect("object")
+                .extend(extra.as_object().expect("object").clone());
+            let text = serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": page}).to_string();
+            let message: rmcp::model::ServerJsonRpcMessage =
+                serde_json::from_str(&text).expect("a response");
+            let rmcp::model::JsonRpcMessage::Response(response) = message else {
+                panic!("not a response: {text}");
+            };
+            let result = response.result;
+            let page = page_of(result).expect("a listing");
+            assert_eq!(page.page.tools.len(), 1);
+            let mut scan = crate::line::Message::default();
+            for &byte in text.as_bytes() {
+                scan.byte(byte);
+            }
+            let empty_scope = scan.empty_cache_scope_answer().is_some();
+            (page.ttl, page.cache_scope_invalid || empty_scope)
+        }
+        for (extra, expected) in [
+            (
+                serde_json::json!({"ttlMs": 60000}),
+                (TtlHint::Ms(60_000), false),
+            ),
+            (serde_json::json!({"ttlMs": -5}), (TtlHint::Ms(0), false)),
+            (serde_json::json!({"ttlMs": null}), (TtlHint::Absent, false)),
+            (serde_json::json!({}), (TtlHint::Absent, false)),
+            (serde_json::json!({"ttlMs": 1.5}), (TtlHint::Invalid, false)),
+            (
+                serde_json::json!({"ttlMs": 60000.0}),
+                (TtlHint::Invalid, false),
+            ),
+            (
+                serde_json::json!({"ttlMs": "60s"}),
+                (TtlHint::Invalid, false),
+            ),
+            (
+                serde_json::json!({"ttlMs": 1e30}),
+                (TtlHint::Invalid, false),
+            ),
+            (
+                serde_json::json!({"ttlMs": u64::MAX}),
+                (TtlHint::Ms(u64::MAX), false),
+            ),
+            // Integers past `u64` and below `i64` (#275, (c) of the
+            // tester's re-check), as JSON text: `json!` cannot write them.
+            (
+                serde_json::from_str(r#"{"ttlMs": 18446744073709551616}"#).expect("json"),
+                (TtlHint::Ms(u64::MAX), false),
+            ),
+            (
+                serde_json::from_str(r#"{"ttlMs": 100000000000000000000000000000}"#).expect("json"),
+                (TtlHint::Ms(u64::MAX), false),
+            ),
+            (
+                serde_json::from_str(r#"{"ttlMs": -9223372036854775809}"#).expect("json"),
+                (TtlHint::Ms(0), false),
+            ),
+            (
+                serde_json::json!({"ttlMs": 0, "cacheScope": "shared"}),
+                (TtlHint::Ms(0), true),
+            ),
+            (
+                serde_json::json!({"ttlMs": -5, "cacheScope": "shared"}),
+                (TtlHint::Ms(0), true),
+            ),
+            (
+                serde_json::json!({"ttlMs": 60000, "cacheScope": 7}),
+                (TtlHint::Ms(60_000), true),
+            ),
+            (
+                serde_json::json!({"ttlMs": 1.5, "cacheScope": "shared"}),
+                (TtlHint::Invalid, true),
+            ),
+            (
+                serde_json::json!({"ttlMs": 60000, "cacheScope": "public"}),
+                (TtlHint::Ms(60_000), false),
+            ),
+            (
+                serde_json::json!({"ttlMs": 60000, "cacheScope": ""}),
+                (TtlHint::Ms(60_000), true),
+            ),
+        ] {
+            assert_eq!(read(extra.clone()), expected, "{extra}");
+        }
+    }
+
+    /// Whether process `pid` still runs: on Linux, from `/proc/<pid>/stat`,
+    /// a zombie or a dead process not counted. Elsewhere it cannot tell,
+    /// and says no.
+    fn still_runs(pid: u32) -> bool {
+        if !cfg!(target_os = "linux") {
+            return false;
+        }
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let state = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.trim_start().chars().next());
+        !matches!(state, None | Some('Z' | 'X'))
+    }
+
+    /// #383, criterion 7 (A of the architect's review of #388 at
+    /// `52dd9d12`): once `shutdown` has begun, the dispatcher gives no
+    /// lease and starts no server. A request after it is refused with
+    /// `stopping`, and nothing is sent. A start that races the shutdown
+    /// either finishes first, and the shutdown stops what it started, or
+    /// is refused: once `shutdown` returns, no process of the server runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn app_006_no_server_starts_once_the_dispatcher_has_shut_down() {
+        let scenario = Scenario::from_json(
+            &json!({"name": "svc",
+                    "tools": [{"name": "ping", "inputSchema": {"type": "object"}}]})
+            .to_string(),
+        )
+        .expect("a valid scenario");
+        let mock = StdioMock::new(&scenario);
+        for round in 0..8 {
+            let dispatcher = Arc::new(
+                Dispatcher::new(vec![
+                    ServerConfig::stdio("svc", mock.program()).args(mock.args()),
+                ])
+                .expect("valid"),
+            );
+            let before = mock.pids().len();
+            let racing = {
+                let dispatcher = Arc::clone(&dispatcher);
+                tokio::spawn(async move { dispatcher.list_tools("svc").await.map(|_| ()) })
+            };
+            // Odd rounds: the racing start has started the server before
+            // the shutdown begins, so it holds the server's state (its
+            // handshake) or has finished, and the shutdown must stop what
+            // it started. Even rounds stay the open race (the tester's read
+            // of #388 at `5b14537c`, point 2).
+            let won = round % 2 == 1;
+            if won {
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                while mock.pids().len() == before {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "round {round}: the racing start did not start the server in 30 s"
+                    );
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+            dispatcher.shutdown().await;
+            let raced = racing.await.expect("the racing start");
+            // A start that took the server's state before the shutdown did
+            // finishes, and its request may fail as the shutdown stops the
+            // server; one that came after is refused and starts nothing.
+            if mock.pids().len() == before {
+                let error = raced.expect_err("served with no server started");
+                assert_eq!(error.code(), "stopping", "round {round}: {error}");
+            }
+            if won {
+                let started: Vec<u32> = mock.pids().into_iter().skip(before).collect();
+                assert!(
+                    !started.is_empty() && started.iter().all(|pid| !still_runs(*pid)),
+                    "round {round}: the server the racing start started runs after the \
+                     shutdown: {started:?}"
+                );
+            }
+            let running: Vec<u32> = mock
+                .pids()
+                .into_iter()
+                .filter(|pid| still_runs(*pid))
+                .collect();
+            assert!(
+                running.is_empty(),
+                "round {round}: processes of the server run after the shutdown: {running:?}"
+            );
+            let started = mock.pids().len();
+            let after = dispatcher.list_tools("svc").await;
+            let error = after.expect_err("a request after the shutdown was served");
+            assert_eq!(error.code(), "stopping", "round {round}: {error}");
+            assert_eq!(
+                mock.pids().len(),
+                started,
+                "round {round}: a request after the shutdown started the server"
+            );
+        }
     }
 }

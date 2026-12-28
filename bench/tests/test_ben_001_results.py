@@ -115,7 +115,7 @@ REQUIRED_PATHS = [
 
 BAD_VALUES = [
     ("schema_version", 1),
-    ("schema_version", 3),
+    ("schema_version", 4),
     # The route is call_tool, execute_code or neither (null); the calls are
     # callgate's meta-tools, each with the tool it named (#142).
     ("routing.route", "search_tools"),
@@ -209,6 +209,8 @@ def test_ben_001_validate_record_accepts_direct_condition_record() -> None:
     record["journal"] = None
     record["routing"] = None
     record["server_calls"] = None
+    # No callgate in C1, so no callgate time (fix 2 of the review of #473).
+    record["efficiency"]["callgate_ms"] = None
     validate_record(record)
 
 

@@ -29,7 +29,8 @@ def _parser() -> argparse.ArgumentParser:
         "run", help="run the suite against a harness, inside the conformance VM"
     )
     run.add_argument("--adapter", required=True, type=Path, help="the adapter directory")
-    run.add_argument("--profile", choices=("default", "hardened"), default="default")
+    # `default`, `hardened`, or a profile the adapter declares (`[[profiles]]`).
+    run.add_argument("--profile", default="default")
     run.add_argument("--seed", required=True, type=int)
     run.add_argument("--out", required=True, type=Path, help="the run directory to create")
     run.add_argument(
@@ -38,7 +39,19 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--baseline-only", action="store_true", help="P-WARM and every baseline (the dry run)"
     )
+    run.add_argument(
+        "--doctor",
+        action="store_true",
+        help="before the first check, the harness checks itself; a failure stops the run (#236)",
+    )
     run.add_argument("--repetitions", type=int, default=3)
+    run.add_argument(
+        "--binaries",
+        type=Path,
+        help="the SHA-256 of each of callgate's binaries the run uses, as conformance-vm run "
+        "hands them in (#236): recorded as harness.binaries, and what runs is measured into "
+        "binaries.json",
+    )
 
     ev = commands.add_parser("evaluate", help="recompute every status from a run's raw evidence")
     ev.add_argument("run_dir", type=Path)
@@ -76,7 +89,9 @@ def main(argv: list[str] | None = None) -> int:
             checks=args.check,
             repetitions=args.repetitions,
             baseline_only=args.baseline_only,
+            doctor=args.doctor,
             timing=Timing(1.0),
+            binaries=args.binaries,
         )
         try:
             directory = Runner(options).run()

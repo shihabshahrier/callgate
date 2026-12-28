@@ -38,7 +38,7 @@ use rmcp::transport::streamable_http_client::{
 };
 use sse_stream::{Sse, SseStream};
 
-use crate::line::{Oversized, Seen, handle};
+use crate::line::{Message, Oversized, Seen, handle};
 use crate::listing::MAX_MESSAGE_BYTES;
 use crate::server_lists::ServerLists;
 use crate::sse::{Bounded, Events, too_large};
@@ -128,6 +128,37 @@ impl BoundedHttp {
 
     /// `body` over the bound, for `message`: an answer is recorded and
     /// replaced by an error for its request; anything else is logged.
+    /// The answer to `message` when `body` is refused before anything parses
+    /// it: it repeats a key in one of its objects, or nests too deep (#336;
+    /// F4 of the architect's review of #339). A request gets an error in its
+    /// place, so rmcp lets it go at once; anything else is taken as
+    /// accepted. Run on every body callgate parses, a failure's JSON-RPC
+    /// error too (F8). `None` when the body passes.
+    fn refused_body(
+        &self,
+        message: &ClientJsonRpcMessage,
+        body: &[u8],
+        session_id: Option<String>,
+    ) -> Option<StreamableHttpPostResponse> {
+        let refusal = crate::keys::refusal(body)?;
+        let id = match message {
+            JsonRpcMessage::Request(request) => Some(request.id.clone()),
+            _ => None,
+        };
+        handle(
+            &self.server,
+            &self.oversized,
+            Seen::Refused {
+                id: id.clone(),
+                refusal,
+            },
+        );
+        Some(match id {
+            Some(id) => StreamableHttpPostResponse::Json(crate::sse::refused(id), session_id),
+            None => StreamableHttpPostResponse::Accepted,
+        })
+    }
+
     fn too_large(
         &self,
         message: &ClientJsonRpcMessage,
@@ -156,8 +187,63 @@ impl BoundedHttp {
     /// The SSE events of `response`, each bounded.
     fn events(&self, response: reqwest::Response) -> BoxStream<'static, Result<Sse, SseError>> {
         let events = Events::new(&self.server, self.oversized.clone());
-        SseStream::from_bytes_stream(Bounded::new(response.bytes_stream(), events)).boxed()
+        fused_events(response.bytes_stream(), events)
     }
+}
+
+/// The `data` of every event callgate's own reader hands rmcp from
+/// `bytes`, an HTTP server's SSE response, fed in chunks cut at `cuts`, its
+/// events bounded at `bound`, polled to the end ([`fused_events`]): the
+/// splitter, the scan, `sse-stream` and the fuse, as `serve` reads them.
+/// For the `sse_events` fuzz target (finding 4 of the architect's
+/// re-review of #339).
+pub fn read_sse_events(bytes: &[u8], cuts: &[usize], bound: usize) -> Vec<String> {
+    use futures_util::FutureExt as _;
+    let mut chunks = Vec::new();
+    let mut at = 0;
+    for &cut in cuts.iter().chain(std::iter::once(&bytes.len())) {
+        let cut = cut.clamp(at, bytes.len());
+        if cut > at {
+            chunks.push(Ok::<_, std::io::Error>(bytes::Bytes::copy_from_slice(
+                &bytes[at..cut],
+            )));
+        }
+        at = cut;
+    }
+    let events = Events::bounded(bound, "fuzz", Arc::new(Oversized::default()));
+    let mut read = fused_events(futures_util::stream::iter(chunks), events);
+    let mut data = Vec::new();
+    while let Some(Some(event)) = read.next().now_or_never() {
+        if let Ok(event) = event {
+            data.extend(event.data);
+        }
+    }
+    data
+}
+
+/// The SSE events of `bytes`, each bounded and scanned ([`Events`]), and
+/// fused: after the first error the stream yields nothing more (finding 4
+/// of the architect's re-review of #339). `sse-stream` keeps the data lines
+/// of an event it failed in, so a reader that polled past the error would
+/// be handed two events' data joined, which no scan read as one message.
+/// rmcp 3.9.0 stops at the first error; callgate's guarantee does not rest
+/// on that.
+fn fused_events<E>(
+    bytes: impl futures_util::Stream<Item = Result<bytes::Bytes, E>> + Send + 'static,
+    events: Events,
+) -> BoxStream<'static, Result<Sse, SseError>>
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    SseStream::from_bytes_stream(Bounded::new(bytes, events))
+        .scan(false, |failed, event| {
+            if *failed {
+                return std::future::ready(None);
+            }
+            *failed = event.is_err();
+            std::future::ready(Some(event))
+        })
+        .boxed()
 }
 
 /// An HTTP server's answer body, which it controls, read no further than a
@@ -347,6 +433,12 @@ fn challenge(
     }
 }
 
+/// What stands for a failure's body that is not UTF-8: callgate's own
+/// text, since the body is not read at all (finding 2 of the re-review of
+/// #339). JSON is UTF-8; a lossy copy would read otherwise than the bytes
+/// the key scan read.
+const NOT_UTF8_BODY: &str = "a body that is not UTF-8, which callgate did not read";
+
 /// The status and a bounded `Retry-After` of a 429 or a 5xx.
 fn status_error(status: StatusCode, headers: &HeaderMap) -> Option<HttpStatusError> {
     if status != StatusCode::TOO_MANY_REQUESTS && !status.is_server_error() {
@@ -499,7 +591,20 @@ impl StreamableHttpClient for BoundedHttp {
         }
         if !status.is_success() {
             let body = match read_bounded(response).await {
-                Ok(BoundedBody::Whole(body)) => String::from_utf8_lossy(&body).into_owned(),
+                Ok(BoundedBody::Whole(body)) => {
+                    // Scanned before either parse below reads it (F8).
+                    if let Some(refused) = self.refused_body(&message, &body, None) {
+                        return Ok(refused);
+                    }
+                    // JSON is UTF-8, and a body that is not is not read at
+                    // all: one reading of one text, never a lossy copy that
+                    // reads otherwise than what was scanned (finding 2 of
+                    // the re-review of #339).
+                    match std::str::from_utf8(&body) {
+                        Ok(text) => text.to_owned(),
+                        Err(_) => NOT_UTF8_BODY.to_owned(),
+                    }
+                }
                 Ok(BoundedBody::Over(bytes)) => return Ok(self.too_large(&message, bytes, None)),
                 Err(_) => "<failed to read response body>".to_owned(),
             };
@@ -509,7 +614,7 @@ impl StreamableHttpClient for BoundedHttp {
             }
             // A 401 or 403 without a challenge keeps its status.
             let auth_failure = matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN);
-            if !auth_failure && is_json {
+            if !auth_failure && is_json && body != NOT_UTF8_BODY {
                 match serde_json::from_str::<ServerJsonRpcMessage>(&body) {
                     Ok(error @ JsonRpcMessage::Error(_)) => {
                         return Ok(StreamableHttpPostResponse::Json(error, new_session));
@@ -549,6 +654,21 @@ impl StreamableHttpClient for BoundedHttp {
             BoundedBody::Whole(body) => body,
             BoundedBody::Over(bytes) => return Ok(self.too_large(&message, bytes, new_session)),
         };
+        // An answer whose `result` has `cacheScope: ""`, which rmcp reads
+        // as none, is recorded first, as a stdio line's is (C4 (d) of the
+        // review of #275).
+        let mut scan = Message::default();
+        for &byte in body.iter() {
+            scan.byte(byte);
+        }
+        if let Some(id) = scan.empty_cache_scope_answer() {
+            self.oversized.empty_cache_scope(id.clone());
+        }
+        // A body that repeats a key, or nests too deep, is refused before
+        // rmcp reads it (#336).
+        if let Some(refused) = self.refused_body(&message, &body, new_session.clone()) {
+            return Ok(refused);
+        }
         match serde_json::from_slice::<ServerJsonRpcMessage>(&body) {
             Ok(parsed) => Ok(StreamableHttpPostResponse::Json(parsed, new_session)),
             // A notification's or an answer's POST waits for no reply.
@@ -649,6 +769,54 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
+    /// Finding 4 of the architect's re-review of #339: after `sse-stream`'s
+    /// first error the stream yields nothing more, so no reader is ever
+    /// handed the data of two events joined. The input is the architect's:
+    /// a field line `sse-stream` fails on inside an event whose data goes on
+    /// in the next one; read past the error, the two join into a message
+    /// with a repeated key. Every split of it into two chunks too.
+    #[tokio::test]
+    async fn tru_003_the_sse_stream_ends_at_its_first_error() {
+        let stream = concat!(
+            "data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"k\":\"pong\",\n",
+            "foo\n",
+            "\n",
+            "data: \"k\":\"evil\"}}\n",
+            "\n",
+        )
+        .as_bytes();
+        let mut errors = 0;
+        for cut in 0..=stream.len() {
+            let chunks: Vec<Result<bytes::Bytes, std::io::Error>> =
+                [&stream[..cut], &stream[cut..]]
+                    .into_iter()
+                    .filter(|chunk| !chunk.is_empty())
+                    .map(|chunk| Ok(bytes::Bytes::copy_from_slice(chunk)))
+                    .collect();
+            let events = Events::new("web", Arc::new(Oversized::default()));
+            let read: Vec<Result<Sse, SseError>> =
+                fused_events(futures_util::stream::iter(chunks), events)
+                    .collect()
+                    .await;
+            if let Some(at) = read.iter().position(Result::is_err) {
+                errors += 1;
+                assert_eq!(
+                    at + 1,
+                    read.len(),
+                    "cut {cut}: read past the error: {read:?}"
+                );
+            }
+            for event in read.iter().flatten() {
+                let data = event.data.as_deref().unwrap_or_default();
+                assert!(!data.contains("evil"), "cut {cut}: handed {data:?}");
+            }
+        }
+        assert!(
+            errors > 0,
+            "no cut made sse-stream fail: the input no longer tests the fuse"
+        );
+    }
+
     /// The architect's review of #171: no body is decompressed, so a
     /// compression bomb has nothing to inflate, and the bound counts the
     /// bytes as they come. reqwest asks for compression (`Accept-Encoding`)
@@ -697,6 +865,61 @@ mod tests {
             !head.contains("accept-encoding"),
             "the client asks for compression, so a body is decoded before the bound sees it:\n{head}"
         );
+    }
+
+    /// C4 (d) of the review of #275: a JSON answer whose `result` has
+    /// `cacheScope: ""`, which rmcp reads as none, is recorded by its id
+    /// before the answer is handed to rmcp; one with another scope is not.
+    #[tokio::test]
+    async fn con_005_a_json_answer_with_an_empty_cache_scope_is_recorded() {
+        for (scope, recorded) in [("", true), ("private", false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listen");
+            let url = format!("http://{}/mcp", listener.local_addr().expect("address"));
+            let body = serde_json::json!({"jsonrpc": "2.0", "id": 4,
+                                          "result": {"tools": [], "cacheScope": scope}})
+            .to_string();
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut chunk).await.expect("read");
+                    if n == 0 {
+                        break;
+                    }
+                    head.extend_from_slice(&chunk[..n]);
+                }
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(answer.as_bytes()).await;
+            });
+            let oversized = Arc::new(Oversized::default());
+            let client =
+                BoundedHttp::new("web", oversized.clone(), None, Arc::new(Refused::default()))
+                    .expect("client");
+            let request: ClientJsonRpcMessage = serde_json::from_value(serde_json::json!(
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/list"}
+            ))
+            .expect("a request");
+            let answer = client
+                .post_message(url.into(), request, None, None, HashMap::new())
+                .await
+                .expect("answered");
+            assert!(
+                matches!(answer, StreamableHttpPostResponse::Json(..)),
+                "{scope:?}"
+            );
+            assert_eq!(
+                oversized.take_empty_cache_scope(&rmcp::model::RequestId::Number(4)),
+                recorded,
+                "cacheScope {scope:?}"
+            );
+        }
     }
 
     #[test]

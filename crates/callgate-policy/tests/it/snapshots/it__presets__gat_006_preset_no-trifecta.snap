@@ -1,0 +1,7 @@
+---
+source: crates/callgate-policy/tests/it/presets.rs
+expression: pinned
+---
+no-trifecta/base Allow tools=["*"] when=None reason=None
+no-trifecta/exfiltration Ask tools=["*"] when=Some("(run.seen(\"untrusted\") || conv.seen(\"untrusted\")) && ((run.seen(\"private\") || conv.seen(\"private\")) || \"private\" in tool.sources) && (\"egress\" in tool.sinks || \"public\" in tool.sinks)") reason=Some("This conversation has read untrusted content and private data, and this call sends data out.")
+no-trifecta/destructive Ask tools=["*"] when=Some("\"destructive\" in tool.sinks") reason=None

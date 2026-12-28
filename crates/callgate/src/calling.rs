@@ -63,6 +63,10 @@ impl CallingMode {
         Some(Note {
             sentence: sentence.to_owned(),
             tag: tag.to_owned(),
+            observed: None,
+            // The stub's mark, which the worker's hint reads (B2 of the
+            // architect's review of #251).
+            direct_only: matches!(self, CallingMode::DirectOnly),
         })
     }
 }

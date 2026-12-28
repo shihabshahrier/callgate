@@ -18,57 +18,21 @@ use std::time::{Duration, Instant};
 use callgate_testkit::stdio::{Scenario, StdioMock};
 use serde_json::json;
 
-use crate::support::callgate_with_env;
+use crate::support::{callgate_with_env, left_after, runs_within};
 
 /// A marker for `sleep` that no other process uses.
 fn marker(n: u32) -> String {
     format!("{}", 3_100_000 + std::process::id() * 10 + n)
 }
 
-/// The pids of processes whose command line holds `pattern`, after they
-/// had `within` to go; then any left are killed, so a failure leaves none.
-fn left_after(pattern: &str, within: Duration) -> Vec<String> {
-    let deadline = Instant::now() + within;
-    loop {
-        let out = std::process::Command::new("pgrep")
-            .args(["-f", pattern])
-            .output()
-            .expect("pgrep");
-        let pids: Vec<String> = String::from_utf8_lossy(&out.stdout)
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect();
-        if pids.is_empty() || Instant::now() > deadline {
-            for pid in &pids {
-                let _ = std::process::Command::new("kill")
-                    .args(["-9", pid])
-                    .status();
-            }
-            return pids;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
 /// Waits until a process whose command line holds `pattern` runs, at most
 /// 30 s, and fails the test if none does: a signal sent before then would
 /// test nothing (#157: no fixed sleep stands in for a server's start).
 fn wait_running(pattern: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let found = std::process::Command::new("pgrep")
-            .args(["-f", pattern])
-            .status()
-            .expect("pgrep");
-        if found.success() {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "no process with `{pattern}` within 30 s"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    assert!(
+        runs_within(pattern, Duration::from_secs(30)),
+        "no process with `{pattern}` within 30 s"
+    );
 }
 
 fn executable(path: &Path, text: &str) {
@@ -209,6 +173,7 @@ async fn con_003_a_wrapper_servers_children_end_with_serve() {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", project.path())
+        .env("TMPDIR", project.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -276,6 +241,7 @@ fn con_003_ctrl_c_to_doctor_ends_a_server_that_ignores_it() {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", home.path())
+        .env("TMPDIR", home.path())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0)
@@ -365,6 +331,7 @@ async fn con_003_sigterm_to_serve_stdio_ends_its_servers() {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", project.path())
+        .env("TMPDIR", project.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -461,6 +428,7 @@ fn con_003_sigterm_to_doctor_json_is_an_interrupted_error() {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", home.path())
+        .env("TMPDIR", home.path())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -532,6 +500,7 @@ async fn con_003_serve_logs_what_its_servers_write_as_they_exit() {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", project.path())
+        .env("TMPDIR", project.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -619,6 +588,7 @@ async fn con_003_serve_exits_when_a_process_outside_the_group_holds_a_servers_st
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", project.path())
+        .env("TMPDIR", project.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -645,6 +615,8 @@ async fn con_003_serve_exits_when_a_process_outside_the_group_holds_a_servers_st
         .await
         .expect("svc__ping");
     assert_ne!(answer.is_error, Some(true), "{answer:?}");
+    // The server may answer before the process it left outside runs (#489).
+    wait_running(&format!("sleep {mark}"));
     let started = Instant::now();
     drop(client);
     let status = tokio::time::timeout(Duration::from_secs(20), child.wait()).await;
@@ -703,6 +675,7 @@ async fn con_003_sigterm_answers_a_call_in_flight() {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", project.path())
+        .env("TMPDIR", project.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -808,6 +781,7 @@ fn con_003_ctrl_c_to_tools_list_ends_a_server_that_ignores_it() {
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", home.path())
+            .env("TMPDIR", home.path())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .process_group(0)
@@ -816,20 +790,7 @@ fn con_003_ctrl_c_to_tools_list_ends_a_server_that_ignores_it() {
         let group = tools.id();
         // The server has started once its `sleep` is there; without it, the
         // test would prove nothing.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let started = loop {
-            let found = std::process::Command::new("pgrep")
-                .args(["-f", &format!("sleep {mark}")])
-                .status()
-                .expect("pgrep");
-            if found.success() {
-                break true;
-            }
-            if Instant::now() > deadline {
-                break false;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        };
+        let started = runs_within(&format!("sleep {mark}"), Duration::from_secs(10));
         if !started {
             let _ = std::process::Command::new("kill")
                 .args(["-KILL", "--", &format!("-{group}")])
@@ -897,6 +858,7 @@ fn con_003_a_signal_while_tools_stops_its_servers_prints_no_second_document() {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", home.path())
+        .env("TMPDIR", home.path())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()

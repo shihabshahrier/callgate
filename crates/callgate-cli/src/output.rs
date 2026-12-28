@@ -38,6 +38,11 @@ pub(crate) fn stderr(args: fmt::Arguments<'_>) {
 /// fails the command.
 fn failed(stream: &str, error: &io::Error) -> ! {
     stop_servers();
+    // No destructor runs after `exit`: the children `serve` keeps
+    // registered (its workers, schema workers and type checkers) are killed
+    // first, as on the panic exit (#385; point 2 of the architect's read of
+    // #610).
+    callgate::kill_children();
     if error.kind() == io::ErrorKind::BrokenPipe {
         std::process::exit(CLOSED_OUTPUT_STATUS);
     }

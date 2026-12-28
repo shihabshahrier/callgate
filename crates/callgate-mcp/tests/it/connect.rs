@@ -303,6 +303,44 @@ async fn con_001_an_unreachable_http_server_is_server_unavailable() {
     assert_eq!(error.server(), Some("offline"));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_001_an_http_server_that_never_answers_its_start_is_server_unavailable() {
+    // #477, and finding 1 of the architect's read of #612 (8138075864): the
+    // start's one limit covers an HTTP server as it does a stdio one. A
+    // listener that accepts every connection and never answers: the start
+    // ends at its `timeout`, `server_unavailable`, the operator's message
+    // with the seconds, and the limit kept for the model's reason.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}/mcp", listener.local_addr().expect("address"));
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming() {
+            match stream {
+                Ok(stream) => held.push(stream),
+                Err(_) => break,
+            }
+        }
+    });
+    let limit = std::time::Duration::from_secs(1);
+    let dispatcher = Dispatcher::new(vec![ServerConfig::http("deaf", url).timeout(limit)])
+        .expect("a valid config");
+
+    let began = std::time::Instant::now();
+    let error = within(dispatcher.list_tools("deaf"))
+        .await
+        .expect_err("no answer");
+    let took = began.elapsed();
+
+    assert_eq!(error.code(), "server_unavailable", "{error}");
+    assert_eq!(error.server(), Some("deaf"));
+    assert!(error.message().contains("within 1 s"), "{error}");
+    assert_eq!(error.start_timeout(), Some(limit), "{error}");
+    assert!(
+        took >= limit && took < limit + std::time::Duration::from_secs(5),
+        "the start ended after {took:?}, its limit {limit:?}"
+    );
+}
+
 #[test]
 fn con_001_duplicate_server_names_are_refused() {
     let result = Dispatcher::new(vec![
@@ -321,4 +359,55 @@ fn con_001_the_dispatcher_and_its_errors_are_send_and_sync() {
     fn is_send_sync<T: Send + Sync>() {}
     is_send_sync::<Dispatcher>();
     is_send_sync::<callgate_mcp::DispatchError>();
+}
+
+/// A stdio server that answers only `initialize` (2025-11-25) and
+/// `tools/list`, and never answers anything else, `server/discover`
+/// included: one that does not answer unknown requests as JSON-RPC asks.
+const SILENT_SERVER: &str = r#"
+import json, sys
+for line in sys.stdin:
+    try:
+        message = json.loads(line)
+    except ValueError:
+        continue
+    method = message.get("method")
+    if method == "initialize":
+        result = {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}},
+                  "serverInfo": {"name": "silent", "version": "1"}}
+    elif method == "tools/list":
+        result = {"tools": [{"name": "ping", "inputSchema": {"type": "object"}}]}
+    else:
+        continue
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}) + "\n")
+    sys.stdout.flush()
+"#;
+
+/// `python3` on `PATH`; the test fails when there is none.
+fn python3() -> std::path::PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join("python3"))
+        .find(|path| path.is_file())
+        .expect("python3 on PATH")
+}
+
+/// D1 of the architect's review of #300: a stdio server that ignores
+/// `server/discover`, with `timeout = "15s"`, still starts within its
+/// timeout. Every start fits in `timeout`: the warm-up's patience leaves
+/// room for rmcp's own 10 s probe and its fallback to `initialize`.
+/// rmcp alone (`main` before #300) starts it at about 10 s.
+#[tokio::test(flavor = "multi_thread")]
+async fn bench_295_a_server_that_ignores_the_probe_starts_within_a_15s_timeout() {
+    let dispatcher = Dispatcher::new(vec![
+        ServerConfig::stdio("silent", python3())
+            .args(["-I", "-c", SILENT_SERVER])
+            .timeout(std::time::Duration::from_secs(15)),
+    ])
+    .expect("a valid config");
+    let began = std::time::Instant::now();
+    let tools = dispatcher.list_tools("silent").await;
+    let took = began.elapsed();
+    dispatcher.shutdown().await;
+    let tools = tools.unwrap_or_else(|error| panic!("not started after {took:?}: {error}"));
+    assert_eq!(tools.len(), 1);
 }

@@ -16,9 +16,9 @@
 //! - a key in `NOT_IN_EFFECT` (for every value) has no default in effect:
 //!   it is compared only if `effective` lists it; so are the keys of a
 //!   table that is not in effect (`[[label]]`, `[label_kinds]`);
-//! - a default given as a place (`callgate/journal.db` in the user data
-//!   directory) is compared with that place on this machine; `[[rule]]
-//!   tools`, "every tool", is not a value, and is skipped by name;
+//! - a default given as a place (`callgate/callgate-journal.db` in the
+//!   user data directory) is compared with that place on this machine;
+//!   `[[rule]] tools`, "every tool", is not a value, and is skipped by name;
 //! - durations are compared as durations, so `"60s"` equals `"1m"`.
 
 use std::collections::BTreeMap;

@@ -1,0 +1,114 @@
+{
+  "approvals": [
+    {
+      "approval_id": "apr_3SDZKHTQAD6VQ40K75V05XVDAB",
+      "approver": null,
+      "at": "2026-12-24T14:57:18.527Z",
+      "channel": null,
+      "expires_at": "2026-12-24T14:57:18.519Z",
+      "items": [
+        {
+          "args_hash": "be2472c17de3278dba7def61413162208d6766b87b68049b98e4f97259dd70f5",
+          "arguments": {
+            "order": "o-1"
+          },
+          "item": 1,
+          "rules": [
+            "refunds"
+          ],
+          "sequence": 1,
+          "tool": "svc.refund",
+          "verdict": "ask",
+          "why": []
+        }
+      ],
+      "kind": "call",
+      "latency_ms": 2002,
+      "response": "expired",
+      "text": "Approval needed · run run_01MAM8WTW7464KDTSRXG9QYB8D · user local · expires in 1 min\n  1  svc.refund  order=o-1\n     labels: destructive, egress, private, public, untrusted, write · rule: refunds\n     reason: Refunds need a person.\n     why: the policy asks for this call\n     arguments: sha256 be2472c17de3278dba7def61413162208d6766b87b68049b98e4f97259dd70f5\n  then tell the assistant: resume_run run_01MAM8WTW7464KDTSRXG9QYB8D\n  [approve] [deny] [grant: allow svc.refund where order==o-1 for this conversation, answering refunds]\n"
+    }
+  ],
+  "calls": [
+    {
+      "args_hash": "be2472c17de3278dba7def61413162208d6766b87b68049b98e4f97259dd70f5",
+      "arguments": {
+        "order": "o-1"
+      },
+      "caller": "direct",
+      "decision": {
+        "code": "approval_expired",
+        "conversation_taint": [],
+        "labels": [
+          {
+            "from": "default",
+            "kind": "sink",
+            "label": "destructive"
+          },
+          {
+            "from": "default",
+            "kind": "sink",
+            "label": "egress"
+          },
+          {
+            "from": "default",
+            "kind": "source",
+            "label": "private"
+          },
+          {
+            "from": "default",
+            "kind": "sink",
+            "label": "public"
+          },
+          {
+            "from": "default",
+            "kind": "source",
+            "label": "untrusted"
+          },
+          {
+            "from": "default",
+            "kind": "sink",
+            "label": "write"
+          }
+        ],
+        "policy_hash": "23fa515d75b87077d939824f2b2595193bb22fc759cc73a232b8c88fff495cfc",
+        "rules": [
+          "refunds"
+        ],
+        "run_taint": [],
+        "verdict": "deny"
+      },
+      "redacted": false,
+      "result": null,
+      "seq": 1,
+      "tool": "svc.refund"
+    }
+  ],
+  "output": null,
+  "run": {
+    "calls": 1,
+    "client": "rmcp",
+    "conversation_id": "conv_1T6P8S4JKBAK4JCMJQTRHQAR9R",
+    "denials": 1,
+    "duration_ms": 2944,
+    "id": "run_01MAM8WTW7464KDTSRXG9QYB8D",
+    "language": null,
+    "mode": "direct",
+    "output_size": 636,
+    "script": null,
+    "script_hash": null,
+    "started_at": "2026-12-24T14:57:15.659Z",
+    "state": "denied",
+    "states": [
+      {
+        "at": "2026-12-24T14:57:16.570Z",
+        "state": "awaiting_call_approval"
+      },
+      {
+        "at": "2026-12-24T14:57:18.544Z",
+        "state": "running"
+      }
+    ],
+    "status": "denied",
+    "tier": null
+  }
+}

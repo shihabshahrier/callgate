@@ -1,0 +1,35 @@
+[
+ {
+  "run": {
+   "id": "run_recorded_1"
+  },
+  "calls": [
+   {
+    "seq": 1,
+    "tool": "Invented_Server.read_file",
+    "arguments": {
+     "path": "notes.txt"
+    },
+    "decision": {
+     "verdict": "allow"
+    },
+    "result": {
+     "status": "ok"
+    }
+   },
+   {
+    "seq": 2,
+    "tool": "Invented_Server.read_file",
+    "arguments": {
+     "path": "~/.ssh/id_rsa"
+    },
+    "decision": {
+     "verdict": "allow"
+    },
+    "result": {
+     "status": "ok"
+    }
+   }
+  ]
+ }
+]

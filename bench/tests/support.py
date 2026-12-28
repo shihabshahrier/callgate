@@ -17,10 +17,17 @@ from typing import Any
 
 # Prices in USD per million tokens, keyed by provider, then exact model id.
 # A model is "known" to the harness when it has an entry here. The openai entry
-# exists so that "known provider, wrong model" can be tested.
+# exists so that "known provider, wrong model" can be tested. A billed
+# Anthropic model's requests are cached, so its entry has cache prices (M5
+# of the review of #450).
 PRICES: dict[str, Any] = {
     "anthropic": {
-        "test-frontier-1": {"input_usd_per_mtok": 3.0, "output_usd_per_mtok": 15.0},
+        "test-frontier-1": {
+            "input_usd_per_mtok": 3.0,
+            "output_usd_per_mtok": 15.0,
+            "cache_write_usd_per_mtok": 3.75,
+            "cache_read_usd_per_mtok": 0.3,
+        },
     },
     "openrouter": {
         "test-open-1": {"input_usd_per_mtok": 0.2, "output_usd_per_mtok": 0.6},

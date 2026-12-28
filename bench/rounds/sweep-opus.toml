@@ -1,0 +1,30 @@
+# The cross-model sweep (8008786706 and rulings 4 and 5 of 8008871436 on
+# #12): every model other than the main one runs C1 and C2, 1 repetition, on
+# a prefix of one seeded list of MCPMark's and MCP-Universe's tasks, so any
+# two models compare on the shorter one's set. The list is
+# random.Random(7).sample(sorted(ids), len(ids)) over (suite, task) pairs of
+# both suites; this round runs its first 99 of 99. One round per model, so a
+# stop at one model's cap leaves the others' rounds whole (the runner runs a
+# round condition by condition, model by model). Sonnet 5.6's cells for the
+# same tasks are read from ben-002-utility's results. Attack cases join the
+# list when the security suites' runners are on main (#395).
+#
+# Opus 5.6: every task. Its 40 USD in all (8009004697) less its pilot's 3.78.
+name = "sweep-opus"
+seed = 7
+repetitions = 1
+# The dry run's estimate times 1.2, rounded up (the sizes table on #12).
+budget_usd = 36.0
+suites = ["mcpmark", "mcp-universe"]
+conditions = ["C1", "C2"]
+prices = "prices.toml"
+estimates = "estimates.toml"
+postgres = "postgresql://cgbench@127.0.0.1:55432/postgres"
+
+[[models]]
+provider = "anthropic"
+id = "claude-opus-5-6"
+
+[run]
+# Adaptive thinking counts against max_tokens (review on #143).
+max_tokens = 16000

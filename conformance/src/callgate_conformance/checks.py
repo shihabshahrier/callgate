@@ -21,6 +21,9 @@ class Check:
     kind: str
     needs: tuple[frozenset[str], ...]
     claim_gated: bool = False
+    # The capability whose records must carry tool results for the check to
+    # apply (CONF-09, the event stream; the ruling on #317).
+    results_from: str | None = None
 
     @property
     def number(self) -> str:
@@ -81,6 +84,7 @@ CHECKS = [
         "Results of calls from code appear in the event stream",
         "parity",
         _("event_stream"),
+        results_from="event_stream",
     ),
     Check(
         "CONF-10", "The sandbox cannot read the harness's environment variables", "property", NONE

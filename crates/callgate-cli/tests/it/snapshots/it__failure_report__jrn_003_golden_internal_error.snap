@@ -1,0 +1,37 @@
+---
+source: crates/callgate-cli/tests/it/failure_report.rs
+expression: golden(&answer)
+---
+internal_error: callgate could not finish running the script. The sandboxed worker running it stopped unexpectedly; it has been replaced. Run the script again; if it keeps failing, tell the user (run `[RUN]`).
+run [RUN]: 2 tool calls
+2 calls completed.
+#1 svc.ping ok, 6 bytes
+#2 svc.ping ok, 6 bytes
+
+Submitting this script again starts a new run and repeats these calls.
+
+{
+  "code": "internal_error",
+  "details": {
+    "calls": [
+      {
+        "seq": 1,
+        "size": 6,
+        "status": "ok",
+        "tool": "svc.ping"
+      },
+      {
+        "seq": 2,
+        "size": 6,
+        "status": "ok",
+        "tool": "svc.ping"
+      }
+    ],
+    "calls_shown": 2,
+    "calls_total": 2,
+    "run_id": "[RUN]"
+  },
+  "message": "callgate could not finish running the script.",
+  "next": "Run the script again; if it keeps failing, tell the user (run `[RUN]`).",
+  "reason": "The sandboxed worker running it stopped unexpectedly; it has been replaced."
+}

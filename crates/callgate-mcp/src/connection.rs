@@ -4,6 +4,7 @@
 
 use std::ffi::OsString;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rmcp::model::{
@@ -26,6 +27,7 @@ use crate::dispatcher::invalid_config;
 use crate::error::{DispatchError, bounded, init_error, quoted, unavailable};
 use crate::group::ProcessGroup;
 use crate::line::Oversized;
+use crate::probe::Probe;
 use crate::progress::{Routes, Watched};
 use crate::server::{ServerConfig, Transport};
 use crate::stderr::LineRedactor;
@@ -92,6 +94,10 @@ pub(crate) struct Server {
     /// One permit per request in flight ([`ServerConfig::concurrency`]).
     slots: Semaphore,
     state: Mutex<State>,
+    /// Moves on each time the server's tool list may have changed (CON-005):
+    /// a new connection, or its `notifications/tools/list_changed`. A
+    /// listing taken at an older epoch is listed again.
+    epoch: Arc<AtomicU64>,
 }
 
 struct State {
@@ -109,6 +115,10 @@ struct State {
     held_until: Option<Instant>,
     /// Numbers connections, so a health check replaces only the one it checked.
     generation: u64,
+    /// The dispatcher's shutdown has begun ([`Server::take_for_shutdown`]):
+    /// from then on the server is never started and no request gets its
+    /// connection (#383, criterion 7).
+    shut_down: bool,
 }
 
 /// What starting a server needs: where its `secret:` references resolve,
@@ -167,6 +177,7 @@ impl Server {
     pub(crate) fn new(config: ServerConfig) -> Self {
         Self {
             slots: Semaphore::new(config.concurrency),
+            epoch: Arc::new(AtomicU64::new(0)),
             config,
             state: Mutex::new(State {
                 connection: None,
@@ -176,12 +187,18 @@ impl Server {
                 backoff: FIRST_BACKOFF,
                 held_until: None,
                 generation: 0,
+                shut_down: false,
             }),
         }
     }
 
     pub(crate) fn name(&self) -> &str {
         &self.config.name
+    }
+
+    /// The server's listing epoch now (see [`Server::epoch`]'s field).
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
     }
 
     pub(crate) fn timeout(&self) -> Duration {
@@ -212,6 +229,11 @@ impl Server {
     /// oversized answers, starting the server first if it is not running.
     async fn peer(&self, start: Start<'_>) -> Result<Handles, DispatchError> {
         let mut state = self.state.lock().await;
+        // Set under this lock before the shutdown takes the connection, so
+        // no start slips in between (A of the review of #388).
+        if state.shut_down {
+            return Err(DispatchError::stopping(self.name()));
+        }
         if let Some(connection) = &state.connection
             && !is_closed(&connection.client)
         {
@@ -240,24 +262,26 @@ impl Server {
         let limit = self.config.timeout;
         let routes = Arc::new(Routes::default());
         let oversized = Arc::new(Oversized::default());
+        oversized.redacting(start.stderr);
         let connecting = connect(
             &self.config,
             start,
             Arc::clone(&routes),
             Arc::clone(&oversized),
+            Arc::clone(&self.epoch),
         );
+        // Past it, the server is unavailable (#477): it did not answer within
+        // its `timeout`. The code `timeout` is a call's.
         let started = match tokio::time::timeout(limit, connecting).await {
             Ok(started) => started,
-            Err(_) => Err(DispatchError::new(
-                "timeout",
-                Some(self.name()),
-                format!("it did not finish starting within {} ms", limit.as_millis()),
-            )),
+            Err(_) => Err(DispatchError::start_timed_out(self.name(), limit)),
         };
         match started {
             Ok((client, group)) => {
                 let peer = client.peer().clone();
                 state.generation += 1;
+                // A new process, or a new session, may offer other tools.
+                self.epoch.fetch_add(1, Ordering::SeqCst);
                 state.connection = Some(Connection {
                     client,
                     group,
@@ -325,6 +349,22 @@ impl Server {
         Health::Unhealthy { reason }
     }
 
+    /// A health check that did not end with an answer (it panicked, #385
+    /// row 10b) counts as failed: the current connection stops, and the
+    /// next lease starts the server again.
+    pub(crate) async fn check_failed(&self, reason: &str) {
+        let generation = {
+            let state = self.state.lock().await;
+            state
+                .connection
+                .as_ref()
+                .map(|connection| connection.generation)
+        };
+        if let Some(generation) = generation {
+            self.stop_if(generation, reason).await;
+        }
+    }
+
     /// Closes connection `generation`, if it is still the current one.
     async fn stop_if(&self, generation: u64, reason: &str) {
         let mut state = self.state.lock().await;
@@ -340,9 +380,13 @@ impl Server {
         }
     }
 
-    /// Takes the connection out, for [`Dispatcher::shutdown`](crate::Dispatcher::shutdown).
+    /// Takes the connection out, for [`Dispatcher::shutdown`](crate::Dispatcher::shutdown),
+    /// and marks the server shut down first, under the same lock a start
+    /// takes: a start under way finishes before this, and its connection is
+    /// taken here; any later one is refused with `stopping`.
     pub(crate) async fn take_for_shutdown(&self) -> Option<Connection> {
         let mut state = self.state.lock().await;
+        state.shut_down = true;
         let connection = state.connection.take()?;
         state.stopped_because = Some("callgate shut it down".into());
         tracing::info!(server = %self.name(), "the server stopped: callgate shut it down");
@@ -425,6 +469,7 @@ async fn connect(
     start: Start<'_>,
     routes: Arc<Routes>,
     oversized: Arc<Oversized>,
+    epoch: Arc<AtomicU64>,
 ) -> Result<(Client, Option<ProcessGroup>), DispatchError> {
     let Start {
         secrets,
@@ -485,13 +530,18 @@ async fn connect(
             if let Some(pipe) = pipe {
                 drains.spawn(crate::stderr::drain(name.to_owned(), pipe, stderr.cloned()));
             }
-            let transport = Watched {
-                inner: transport,
-                routes,
-            };
-            client_config()
-                .serve_with_lifecycle(transport, lifecycle())
-                .await
+            // #295: the server answers a `server/discover` of callgate's
+            // before rmcp's 10 s probe starts, so a server slow to start is
+            // not lost to it. The patience leaves a server that ignores the
+            // probe its fallback within the timeout, which bounds the whole
+            // start (#300).
+            crate::probe::start(transport, config.timeout, |probe| Watched {
+                inner: probe,
+                routes: Arc::clone(&routes),
+                epoch: Arc::clone(&epoch),
+            })
+            .await
+            .map_err(|error| *error)
         }
         Transport::Http { url, auth, headers } => {
             let mut transport_config = StreamableHttpClientTransportConfig::with_uri(url.as_str());
@@ -525,9 +575,13 @@ async fn connect(
                 unavailable(name, format!("could not set up the HTTP client: {error}"))
             })?;
             let transport = StreamableHttpClientTransport::with_client(client, transport_config);
+            // A slow server's late answer to the `server/discover` probe
+            // is dropped once rmcp falls back to `initialize` (#295).
+            // A late answer to a given-up probe is dropped (#295).
             let transport = Watched {
-                inner: transport,
+                inner: Probe::new(transport),
                 routes,
+                epoch,
             };
             let served = client_config()
                 .serve_with_lifecycle(transport, lifecycle())
@@ -645,7 +699,7 @@ impl Revision {
 
 /// Probe with `server/discover` (2026-07-28); a server that refuses it gets
 /// a 2025-11-25 `initialize` session (data.md, "Downstream connections").
-fn lifecycle() -> ClientLifecycleMode {
+pub(crate) fn lifecycle() -> ClientLifecycleMode {
     ClientLifecycleMode::Auto {
         preferred_versions: vec![ProtocolVersion::V_2026_07_28],
         legacy_version: Some(ProtocolVersion::V_2025_11_25),
@@ -654,7 +708,7 @@ fn lifecycle() -> ClientLifecycleMode {
 
 /// callgate as an MCP client: no client capabilities (no sampling, roots or
 /// elicitation are offered to downstream servers).
-fn client_config() -> ClientConfig {
+pub(crate) fn client_config() -> ClientConfig {
     ClientConfig::new(
         ClientCapabilities::default(),
         Implementation::new("callgate", env!("CARGO_PKG_VERSION")),

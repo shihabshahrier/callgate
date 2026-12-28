@@ -101,6 +101,7 @@ async fn serve_stdio(dir: &Path) -> (Child, Client) {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", dir)
+        .env("TMPDIR", dir)
         .env("XDG_CONFIG_HOME", dir.join(".config"))
         .env("XDG_DATA_HOME", dir.join(".local/share"))
         .stdin(Stdio::piped())
@@ -173,7 +174,9 @@ async fn exp_003_tools_list_shows_every_downstream_tool_namespaced() {
     let names: BTreeSet<String> = tools.iter().map(|t| t.name.to_string()).collect();
     let expected: BTreeSet<String> = [
         "repo__list_issues",
+        "repo__get_issue",
         "repo__read_file",
+        "repo__get_file",
         "repo__create_pull_request",
         "crm__get_customer",
         "crm__update_customer",

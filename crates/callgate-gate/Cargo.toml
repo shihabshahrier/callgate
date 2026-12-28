@@ -9,7 +9,7 @@ rust-version.workspace = true
 # Published with the facade that depends on it (decisions.md: each release
 # publishes the dependency closure of `callgate` and `callgate-cli`).
 readme = "README.md"
-include = ["src/**/*", "README.md"]
+include = ["src/**/*", "README.md", "LICENSE", "NOTICE", "licenses/*"]
 
 [dependencies]
 async-trait.workspace = true
@@ -25,6 +25,9 @@ hmac.workspace = true
 # different ids collide (data.md, "Canonical arguments").
 serde_json = { workspace = true, features = ["arbitrary_precision"] }
 sha2.workspace = true
+# Protected paths compare NFKC-folded text, so a case or Unicode variant of a
+# protected name is refused on every platform (#297, the ruling on #309).
+unicode-normalization.workspace = true
 
 [dev-dependencies]
 insta.workspace = true
