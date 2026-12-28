@@ -31,7 +31,10 @@ pub use executor::{
 #[cfg(unix)]
 pub use pool::{MAX_IN_FLIGHT, MAX_RUNS, PoolMetrics, PoolOptions, PooledWorker, WorkerPool};
 #[cfg(unix)]
-pub use sandbox::{Probe, ProbeReport, ProbeResult, ProgramDir, Sandbox};
+pub use sandbox::{
+    Owned, Probe, ProbeReport, ProbeResult, ProgramDir, Sandbox,
+    kill_all_now as kill_all_children_now,
+};
 #[cfg(unix)]
 pub use schema_pool::{
     CHECK_CPU, CHECK_WALL, COMPILE_CPU, COMPILE_WALL, MAX_SCHEMA_WORKERS, SCHEMA_MEMORY_MIB,

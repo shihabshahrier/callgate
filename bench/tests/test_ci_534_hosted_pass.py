@@ -227,6 +227,10 @@ STEP_IFS: dict[str, set[str] | None] = {
     },
     "github.event_name == 'pull_request'": {
         "dco: Every commit has a matching Signed-off-by",
+        # On a pull request the checkout is the merge, and its first parent
+        # is the base the two jobs compare with (#625).
+        "advisories: The merge's first parent is the base",
+        "changelog: The merge's first parent is the base",
     },
     (
         "github.event_name == 'pull_request' && "

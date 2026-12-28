@@ -87,7 +87,9 @@ The defaults are the gate's: profile `default`, 3 repetitions, every check. The 
 - the run's image is the VM's, not the host;
 - `conformance evaluate --strict` finds the evidence whole.
 
-When it holds, a status that `evaluate` does not reproduce or a `fail` fails H2. So does an `error`, unless the repository's triage file lists it.
+**H2 holds the run to the gate's own binaries** (item 3 of the architect's read of #626). The run's `harness.binaries` must be there, name `callgate`, `callgate-worker`, `callgate-typecheck` and `callgate-schema-worker` once each, and give each the SHA-256 of the binary the gate script built at this commit. A run that records none, lists another set, gives a binary no digest, or names another build fails H2. `evaluate --strict` alone does not catch the first: it checks `harness.binaries` against what the run measured only when the list is there. If the gate's own build left no binaries, H2 is "not run".
+
+When all of this holds, a status that `evaluate` does not reproduce or a `fail` fails H2. So does an `error`, unless the repository's triage file lists it.
 
 The triage file is `conformance/triage/phase-2.txt`. It records reviewed decisions, so it lives in the repository, not under `target/`, and it starts empty. The script reads it at the gate commit, and fails H2 when:
 
@@ -99,13 +101,11 @@ The triage file is `conformance/triage/phase-2.txt`. It records reviewed decisio
 
 Each entry names an open issue, and the architect reads every pull request that adds one (H2: the architect reviews the adapter's claims).
 
-Until the VM run records the hashes of the binaries it copied in, H2's evidence says that the run is tied to the commit only.
-
 **H2 needs the suite's whole set of checks.** The set comes from the suite itself at this commit (`callgate_conformance.checks.CHECKS`), not from a number written in the script. A run whose `result.json`, or whose evaluation, leaves a check out, or holds one the suite does not have, is "not run". So is a suite that lists no check. When H2 passes, its evidence names by id every check that is not `pass`: `disclaimed` and `not_applicable` as well as a triaged `error`. These statuses are legitimate (SPEC.md), but the gate report must show what the run did not show to hold.
 
 **H10, bench-check.** `cargo xtask bench-check` on the dev box, at the gate commit, from a clean tree, writes `target/bench/phase1.json` (or `PHASE2_GATE_BENCH`). It is judged as Phase 1's G7. It must have whole entries for `gate_overhead`, `tier0_latency`, `gate_check`, `label_resolution`, `gate_overhead_telemetry` and `gate_check_presets`, each `pass` agreeing with its own numbers and the report's `pass` with its entries. Entries without a budget are reported only.
 
-**H11, fuzzing.** Each target in `fuzz/Cargo.toml` (31 today) runs for 30 minutes (`-max_total_time=1800`) on a GitHub-hosted `ubuntu-24.04` runner. The run is the nightly workflow, dispatched when `main` is at the gate commit, and **only once #621 is on `main`**. Until then the workflow prints the fuzzer's output, a crashing input included, into a public log and uploads the input as an artifact. After #621 each target's log carries one allow-listed result line, and nothing the fuzzer prints or writes leaves the runner. Its record is saved for the script:
+**H11, fuzzing.** Each target in `fuzz/Cargo.toml` (31 today) runs for 30 minutes (`-max_total_time=1800`) on a GitHub-hosted `ubuntu-24.04` runner. The run is the nightly workflow, dispatched when `main` is at the gate commit. Since #621 each target's log carries one allow-listed result line, and nothing the fuzzer prints or writes leaves the runner. Its record is saved for the script:
 
 ```sh
 gh workflow run nightly.yml --ref main
@@ -121,7 +121,6 @@ Each needs work before the gate run can pass. Until then, the first pass shows t
 1. **H1: the Phase 2 cases are not on `main` yet.** They are written on `test/206-redteam-phase2`: seven files under `crates/callgate-cli/tests/it/redteam/`, one per attack class, with their rows in `redteam.md`. Those are approval forgery, run-taint evasion, conversation-id evasion, resume-token tampering, the rug pull, budget bypasses, and I2's canary sweep. That branch's pull request brings them. A case that fails there gets either a `test-change:` commit with its reason, where `main` has moved under the test, or an issue that holds the gate, where it is a hole.
 2. **H5: the scenario test does not exist yet.** The tester writes it in `crates/callgate-cli/tests/it/leak_scenario.rs`. The nearest tests now are `run_taint::gat_004_the_github_leak_replay_asks_for_the_pull_request` with its legitimate twin, and `plan_preview::app_001_bikroybuddys_leak_script_raises_one_request`. H5 fails, as a step that selected no test, until it lands.
 3. **I8 covers TCP and UDP only.** testing.md's I8 suite also names Unix sockets, DNS, `AF_ALG` and raw sockets. The sandbox probe (`callgate-confine`'s `Connect`) tries a TCP connect and a UDP datagram. Red tests for the other families are on `test/206-i8-network-probes`, and the probes they need are #620. H9 fails on each family's group until both land.
-4. **H2 cannot tie the conformance run to the gate's binaries.** `conformance-vm run` records the suite's commit but not the hashes of the binaries it copied in. Recording them in `result.json` is added to #236, and the script will then compare them with its own build's. Until then, the run must use `target/release` from the gate script's own build, as above, and H2's evidence says that the run is tied to the commit only.
 
 ## The runs
 

@@ -219,7 +219,7 @@ record() {
     local text=${3//[[:cntrl:]]/ }
     ids+=("$1")
     result[$1]=$2
-    evidence[$1]=${text//|/\\|}
+    evidence[$1]=$text
     counts[$1]=${4-}
 }
 
@@ -362,7 +362,13 @@ run_tests H1-linux h1-linux.log "red-team profile over the workspace" "${H1_CASE
 
 record H1-macos "not run here" "cargo nextest run --profile redteam on a Mac at $commit, or the hosted macOS job at that commit; output posted with the commit on #206; owner or architect"
 
-# H2: the conformance run of this commit, read and recomputed.
+# H2: the conformance run of this commit, read and recomputed, and held to
+# the binaries this run built: the reader is given each as "<name>=<sha256>",
+# with nothing after "=" for one the build did not leave.
+built=()
+for binary in "${BINARIES[@]}"; do
+    built+=("$binary=${hashes[$binary]-}")
+done
 conformance=${PHASE2_GATE_CONFORMANCE:-$root/target/conformance}
 conformance_shown=$(shown "$conformance" PHASE2_GATE_CONFORMANCE)
 run_dir=$conformance/out/callgate-default
@@ -379,8 +385,9 @@ sys.exit(cli.main(sys.argv[2:]))
 fi
 h2=$("$python" -I -B -c '
 import json, re, sys
-results, shown, commit, evaluated_path, code, triage_path, suite_src = sys.argv[1:]
+results, shown, commit, evaluated_path, code, triage_path, suite_src, *built = sys.argv[1:]
 code = int(code)
+built = dict(pair.split("=", 1) for pair in built)
 run = results + "/out/callgate-default"
 
 def say(verdict, text):
@@ -426,6 +433,23 @@ if not isinstance(image, str) or not image or image.startswith("host"):
     wrong.append("not run in the VM (image %r)" % image)
 if wrong:
     say("not run", "the run is not the gate'"'"'s configuration: " + ", ".join(wrong))
+# The run must have judged the binaries this run built (item 3 of the
+# architect'"'"'s read of #626): evaluate --strict checks harness.binaries
+# against what the run measured only when it is there, so its absence, and
+# any list that is not the four once each, fails here.
+names = sorted(built)
+if not names or not all(built.values()):
+    say("not run", "the release build left no binaries to compare the run'"'"'s harness.binaries with")
+listed = harness.get("binaries")
+if listed is None:
+    say("fail", "the run records no harness.binaries, so nothing ties it to the binaries this run built")
+if not isinstance(listed, list) or sorted(str(b.get("name")) if isinstance(b, dict) else "" for b in listed) != names \
+        or not all(isinstance(b.get("sha256"), str) and re.fullmatch("[0-9a-f]{64}", b["sha256"]) for b in listed):
+    say("fail", "the run'"'"'s harness.binaries does not name %s once each, each with a SHA-256" % ", ".join(names))
+other = sorted(b["name"] for b in listed if b["sha256"] != built[b["name"]])
+if other:
+    say("fail", "the run'"'"'s %s %s not the %s this run built" % (
+        ", ".join(other), "is" if len(other) == 1 else "are", "binary" if len(other) == 1 else "binaries"))
 try:
     evaluated = json.load(open(evaluated_path, encoding="utf-8"))
 except (OSError, ValueError):
@@ -468,7 +492,7 @@ except OSError:
     triage_lines = None
 errors = sorted(by_status.get("error", []))
 counted = ", ".join("%s %d" % (k, v) for k, v in (evaluated.get("summary") or summary).items())
-where = "conformance-vm run at %s, image %s, seed %s, 3 repetitions: %s; tied to the commit only, as the run records no hashes of its binaries" % (commit, image, result.get("seed"), counted)
+where = "conformance-vm run at %s, image %s, seed %s, 3 repetitions: %s; its four binaries are the ones this run built" % (commit, image, result.get("seed"), counted)
 if by_status.get("fail"):
     say("fail", where + "; fail: " + ", ".join(sorted(by_status["fail"])))
 if triage_lines is None:
@@ -497,7 +521,7 @@ for status in ("disclaimed", "not_applicable", "error"):
         shown_ids.append("%s %s" % (c, status) + (" (%s)" % triaged[c] if status == "error" else ""))
 note = "; not pass: " + ", ".join(shown_ids) if shown_ids else "; every check pass"
 say("pass", where + note + "; conformance evaluate --strict reproduces every status")
-' "$conformance" "$conformance_shown" "$commit" "$out/h2-evaluate.json" "$evaluate_code" "$root/conformance/triage/phase-2.txt" "$root/conformance/src" 2>/dev/null || printf 'not run\tits reader failed')
+' "$conformance" "$conformance_shown" "$commit" "$out/h2-evaluate.json" "$evaluate_code" "$root/conformance/triage/phase-2.txt" "$root/conformance/src" "${built[@]}" 2>/dev/null || printf 'not run\tits reader failed')
 IFS=$'\t' read -r h2_result h2_text <<<"$h2"
 record H2 "$h2_result" "$h2_text"
 
@@ -660,7 +684,7 @@ if not targets:
 try:
     text = open(record_path, encoding="utf-8").read()
 except OSError:
-    say("not run", "%s is missing; once #621 is on main, dispatch the nightly workflow at %s and record it with gh run view" % (shown, commit))
+    say("not run", "%s is missing; dispatch the nightly workflow at %s and record it with gh run view" % (shown, commit))
 try:
     run = json.loads(text)
     jobs = {job["name"]: job for job in run["jobs"]}
@@ -751,7 +775,7 @@ done
     echo "| Item | Result | Evidence |"
     echo "|---|---|---|"
     for id in "${ids[@]}"; do
-        echo "| $id | ${result[$id]} | ${evidence[$id]} |"
+        echo "| $id | ${result[$id]} | ${evidence[$id]//|/\\|} |"
     done
     echo
     if [[ -n ${counts[H8]-} ]]; then

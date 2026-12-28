@@ -53,7 +53,7 @@ use callgate_proto::typecheck::{
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::time::Instant;
 
@@ -159,7 +159,9 @@ impl Cause {
 
 /// A started checker.
 struct Process {
-    child: Child,
+    /// The checker's process: entered for the kill of an exit with no stop
+    /// (#385), and left before it is reaped.
+    child: callgate_exec::Owned,
     stdin: ChildStdin,
     stdout: ChildStdout,
     /// Its working directory, removed when it goes.
@@ -554,21 +556,20 @@ impl TypeChecks {
             .sandbox
             .start_program()
             .map_err(|error| error.to_string())?;
-        let (Some(stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let (Some(stdin), Some(mut stdout)) = (child.take_stdin(), child.take_stdout()) else {
             return Err("the type checker's pipes were not set up".into());
         };
         // Its stderr is its own: a confinement failure is all it writes.
         // It is read to its end, and its last bytes are kept, so a start
         // that fails says why (D1 of the architect's review of #251).
-        let tail = tokio::spawn(stderr_tail(child.stderr.take()));
+        let tail = tokio::spawn(stderr_tail(child.take_stderr()));
         let ready = match tokio::time::timeout(READY_LIMIT, read_message(&mut stdout)).await {
             Ok(Ok(ready)) => check_checker_ready(&ready).map_err(|error| error.to_string()),
             Ok(Err(error)) => Err(error),
             Err(_) => Err(format!("it was not ready within {READY_LIMIT:?}")),
         };
         if let Err(reason) = ready {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
+            child.kill().await;
             let said = tokio::time::timeout(Duration::from_secs(1), tail)
                 .await
                 .ok()
@@ -732,8 +733,7 @@ async fn stderr_tail(stderr: Option<ChildStderr>) -> Vec<u8> {
 }
 
 async fn stop(mut process: Process) {
-    let _ = process.child.start_kill();
-    let _ = process.child.wait().await;
+    process.child.kill().await;
 }
 
 /// Whether `process`'s resident memory is past [`MEMORY_MARK_BYTES`]
