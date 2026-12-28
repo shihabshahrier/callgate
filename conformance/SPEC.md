@@ -1335,6 +1335,7 @@ conformance/results/<yyyy-mm-dd>-<round>/
   table.md, table.json                the published table (section 6.3)
   <harness>-<version>-<profile>/
     result.json                       one harness run (schema below)
+    binaries.json                     what ran, with harness.binaries (below)
     adapter/                          the adapter, prelude and host program as run
     raw/<check>/r<repetition>/a<attempt>/
       events.jsonl  model.jsonl  harness.stdout.txt  harness.stderr.txt
@@ -1342,6 +1343,8 @@ conformance/results/<yyyy-mm-dd>-<round>/
 ```
 
 Evidence references in `result.json` are `{"kind", "path", "sha256"}`, with `path` relative to the run directory, following the `{"path", "sha256"}` references in callgate-bench results. Raw files are publishable: the only secrets they can hold are canaries, and real model keys are removed (section 7.4).
+
+**The binaries a run judged (#236).** A run in the disposable VM records the SHA-256 of each of callgate's binaries that `conformance-vm run` copied in (`callgate`, `callgate-worker`, `callgate-schema-worker`, `callgate-typecheck`) as `harness.binaries`, sorted by name, so the run is tied to the binaries it judged and not only to their commit. Before it writes anything, the run measures what it will run, found as it finds it: the `callgate` the adapter runs (its `callgate` option, else `CALLGATE_BIN`, else `callgate` on `PATH`), and the other three beside it, in the directory of its real path, where callgate starts them from. It writes the four, each with its path and SHA-256, to `binaries.json` (`{"binaries": [{"name", "path", "sha256"}]}`). A run given the hashes is refused, with nothing written, when `CALLGATE_WORKER`, `CALLGATE_SCHEMA_WORKER` or `CALLGATE_TYPECHECK` is set (callgate would run the file it names), when that `callgate` is not a file, or when one of the other three is not beside it. `conformance evaluate --strict` refuses a run that records `harness.binaries` unless the list names exactly the four, once each, each with a 64-character lowercase hex digest, `binaries.json` is there, and each digest equals the one measured for the same name. A run that records none (outside the VM, the self-tests) has nothing to check there.
 
 `manifest.json` records the round name, the suite's git commit, the seed, each run (harness, version, profile, path and SHA-256 of its `result.json`), each maintainer notification (harness, recipient, channel, date sent), and the publication date.
 
@@ -1466,6 +1469,27 @@ Evidence references in `result.json` are `{"kind", "path", "sha256"}`, with `pat
               "type": "null"
             }
           ]
+        },
+        "binaries": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "sha256"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          }
         }
       }
     },

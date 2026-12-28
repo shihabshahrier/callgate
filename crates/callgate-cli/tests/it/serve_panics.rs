@@ -780,3 +780,239 @@ async fn dx_001_a_health_check_that_panics_stops_its_server_and_says_so() {
     let _ = child.wait().await;
     reading.abort();
 }
+
+// ---- the executor's children (#385, criterion 4; the children PR) ----------------------
+
+/// `pid`'s parent and the CPU time it has used, in clock ticks (user and
+/// system), from `/proc/<pid>/stat`.
+fn parent_and_cpu(pid: u32) -> Option<(u32, u64)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after: Vec<&str> = stat[stat.rfind(')')? + 1..].split_whitespace().collect();
+    // After the name: state, parent, ..., utime (field 14, 11th here) and
+    // stime (field 15).
+    let user: u64 = after.get(11)?.parse().ok()?;
+    let system: u64 = after.get(12)?.parse().ok()?;
+    Some((after.get(1)?.parse().ok()?, user + system))
+}
+
+/// Waits until a `callgate-worker` whose parent runs in `dir` (the `serve`
+/// started there) has used 0.3 s of CPU time, at most 60 s, then writes its
+/// pid to `file`, which the panic waits for (`CALLGATE_TEST_PANIC_AFTER`).
+/// Its pid, or `None` if no worker got that busy.
+async fn busy_worker(dir: std::path::PathBuf, file: std::path::PathBuf) -> Option<u32> {
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(60) {
+        for entry in std::fs::read_dir("/proc").expect("/proc").flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let named = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                .is_ok_and(|name| name.trim() == "callgate-worker");
+            if !named {
+                continue;
+            }
+            let Some((parent, ticks)) = parent_and_cpu(pid) else {
+                continue;
+            };
+            let ours =
+                std::fs::read_link(format!("/proc/{parent}/cwd")).is_ok_and(|cwd| cwd == dir);
+            if ours && ticks >= 30 {
+                std::fs::write(&file, pid.to_string()).expect("write the busy worker's pid");
+                return Some(pid);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    None
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dx_001_a_worker_mid_run_ends_with_a_panic_on_main() {
+    // Criterion 4 for the executor (#385, the design note 8109879593): a
+    // worker in a long computation reads nothing, so it does not see its
+    // input close when `serve` exits; it would run on to its run's limits.
+    // The client's script loops; once a worker has used 0.3 s of CPU on it,
+    // the test lets the panic come (`CALLGATE_TEST_PANIC_AFTER`). The hook
+    // kills every registered child before it exits: the busy worker is not
+    // running 2 s after `serve` ended.
+    let dir = tempfile::tempdir().expect("dir");
+    config(dir.path(), "code", "");
+    let busy = dir.path().join("busy.pid");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+    command.args(["serve", "--stdio"]);
+    serve(&mut command, dir.path());
+    command
+        .env("CALLGATE_TEST_PANIC", "serving")
+        .env("CALLGATE_TEST_PANIC_AFTER", &busy);
+    let watching = tokio::spawn(busy_worker(
+        dir.path().canonicalize().expect("the dir's path"),
+        busy.clone(),
+    ));
+    let messages = calling("execute_code", json!({"code": "while True:\n    pass\n"}));
+    let ended = run_with(command, Duration::from_secs(90), &messages).await;
+    let worker = watching.await.expect("the watcher");
+    // A failure leaves nothing behind.
+    for pid in &ended.left {
+        let _ = std::process::Command::new("kill")
+            .args(["-s", "KILL", "--", &pid.to_string()])
+            .status();
+    }
+    assert_eq!(ended.status.code(), Some(101), "{}", ended.stderr());
+    let worker = worker.unwrap_or_else(|| {
+        panic!(
+            "no worker ran the script for 0.3 s of CPU within 60 s\n{}",
+            ended.stderr()
+        )
+    });
+    assert!(
+        ended.started.contains_key(&worker),
+        "the busy worker {worker} was not seen running: {:?}",
+        ended.started
+    );
+    assert!(
+        ended.left.is_empty(),
+        "still running 2 s after serve ended: {:?} (the busy worker: {worker})\n{}",
+        ended.left,
+        ended.stderr()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dx_001_a_worker_that_ignores_sigterm_ends_with_a_panic_on_main() {
+    // The exit's kill is SIGKILL, which a child cannot ignore. A stand-in
+    // script worker (`CALLGATE_WORKER`) ignores SIGTERM, reads nothing and
+    // never becomes ready; the pool starts it with `serve`, and the panic
+    // waits until it runs. It is not running 2 s after `serve` ended.
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().expect("dir");
+    config(dir.path(), "code", "[execute]\npool_size = 1\n");
+    let worker = dir.path().join("worker.sh");
+    let started = dir.path().join("worker.pid");
+    std::fs::write(
+        &worker,
+        format!(
+            "#!/bin/sh\ntrap '' TERM\necho $$ > '{}'\nexec sleep 30\n",
+            started.display()
+        ),
+    )
+    .expect("write the stand-in worker");
+    std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+    command.args(["serve", "--stdio"]);
+    serve(&mut command, dir.path());
+    command
+        .env("CALLGATE_WORKER", &worker)
+        .env("CALLGATE_TEST_PANIC", "serving")
+        .env("CALLGATE_TEST_PANIC_AFTER", &started);
+    let ended = run(command, Duration::from_secs(30)).await;
+    // A failure leaves nothing behind.
+    for pid in &ended.left {
+        let _ = std::process::Command::new("kill")
+            .args(["-s", "KILL", "--", &pid.to_string()])
+            .status();
+    }
+    assert_eq!(ended.status.code(), Some(101), "{}", ended.stderr());
+    let pid: u32 = std::fs::read_to_string(&started)
+        .expect("the stand-in's pid")
+        .trim()
+        .parse()
+        .expect("a pid");
+    assert!(
+        ended.started.contains_key(&pid),
+        "the stand-in worker {pid} was not seen running: {:?}",
+        ended.started
+    );
+    assert!(
+        ended.left.is_empty(),
+        "still running 2 s after serve ended: {:?} (the stand-in worker: {pid})\n{}",
+        ended.left,
+        ended.stderr()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dx_001_a_worker_mid_run_ends_when_serve_exits_on_a_closed_stderr() {
+    // Point 2 of the architect's read of #610 (8128678772): a write to a
+    // closed stdout or stderr is a third exit that runs no stop
+    // (`output::failed`, exit 141). The client's stderr is closed from the
+    // start, which `serve`'s logs survive (#161); the client's script loops;
+    // once a worker is busy, the sweep's loop panics (it waits for the file
+    // `CALLGATE_TEST_PANIC_AFTER` names), and `serve` writes its line on the
+    // closed stderr and exits 141. The busy worker is not running 2 s later.
+    let dir = tempfile::tempdir().expect("dir");
+    keyed_with(dir.path(), "");
+    let busy = dir.path().join("busy.pid");
+    let (reader, writer) = std::io::pipe().expect("a pipe");
+    drop(reader);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+    command.args(["serve", "--stdio"]);
+    serve(&mut command, dir.path());
+    command
+        .envs(KEYS)
+        .env("CALLGATE_TEST_STORE", "panic:sweep-loop")
+        .env("CALLGATE_TEST_PANIC_AFTER", &busy);
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(writer))
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start serve");
+    let pid = child.id().expect("serve's pid");
+    let mut stdin = child.stdin.take().expect("stdin");
+    for message in calling("execute_code", json!({"code": "while True:\n    pass\n"})) {
+        tokio::io::AsyncWriteExt::write_all(&mut stdin, format!("{message}\n").as_bytes())
+            .await
+            .expect("write a message");
+    }
+    let watching = tokio::spawn(busy_worker(
+        dir.path().canonicalize().expect("the dir's path"),
+        busy.clone(),
+    ));
+    let began = Instant::now();
+    let mut started = BTreeMap::new();
+    let status = loop {
+        started.extend(descendants(pid));
+        match tokio::time::timeout(Duration::from_millis(20), child.wait()).await {
+            Ok(status) => break status.expect("wait"),
+            Err(_) => assert!(
+                began.elapsed() < Duration::from_secs(90),
+                "serve did not end within 90 s"
+            ),
+        }
+    };
+    let worker = watching.await.expect("the watcher");
+    let at = Instant::now();
+    let mut left: Vec<u32> = started.keys().copied().collect();
+    while !left.is_empty() && at.elapsed() < Duration::from_secs(2) {
+        left.retain(|pid| stat(*pid).is_some_and(|(_, since)| since == started[pid]));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    left.retain(|pid| stat(*pid).is_some_and(|(_, since)| since == started[pid]));
+    // A failure leaves nothing behind.
+    for pid in &left {
+        let _ = std::process::Command::new("kill")
+            .args(["-s", "KILL", "--", &pid.to_string()])
+            .status();
+    }
+    drop(stdin);
+    assert_eq!(
+        status.code(),
+        Some(141),
+        "serve did not exit on its closed stderr"
+    );
+    let worker = worker.expect("no worker ran the script for 0.3 s of CPU within 60 s");
+    assert!(
+        started.contains_key(&worker),
+        "the busy worker {worker} was not seen running: {started:?}"
+    );
+    assert!(
+        left.is_empty(),
+        "still running 2 s after serve ended: {left:?} (the busy worker: {worker})"
+    );
+}
