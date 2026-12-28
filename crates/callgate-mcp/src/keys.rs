@@ -581,7 +581,7 @@ impl<R> RefusingLines<R> {
 /// What a client's refused line becomes.
 #[derive(Debug, PartialEq, Eq)]
 enum Becomes {
-    /// It is answered with this id, or `null`, and rmcp gets nothing.
+    /// It is answered with this id, or without one, and rmcp gets nothing.
     Answered(Option<RequestId>),
     /// rmcp gets this line in its place.
     Line(Vec<u8>),
@@ -593,9 +593,9 @@ enum Becomes {
 /// of it (#336; F6 and F7 of the architect's review of #339; #588). The
 /// whole line is read first, so its top-level `id`s are counted to its end:
 /// - a request (a top-level `method` and an `id`): answered with its one
-///   `id`, or with `null` when that cannot be told
+///   `id`, or without one when that cannot be told
 ///   ([`KeyScan::top_level_id`]);
-/// - a batch: answered with `null`, as rmcp answers any batch;
+/// - a batch: answered without an `id`, as rmcp answers any batch;
 /// - a notification (a `method` and no `id`): dropped;
 /// - an answer (no `method`), to one of callgate's own requests: never
 ///   answered, which would be into the client's id space. With one `id` that

@@ -1333,7 +1333,9 @@ async fn refuse_repeated_keys(
     .await
 }
 
-/// A JSON-RPC error for request `id`, with `status`.
+/// A JSON-RPC error for request `id`, with `status`. An id that cannot be
+/// told is left out: MCP's schema has `id?: string | number`, so `null` is
+/// no id there.
 fn refusal(
     status: axum::http::StatusCode,
     id: Option<rmcp::model::RequestId>,
@@ -1341,11 +1343,13 @@ fn refusal(
     message: String,
 ) -> axum::response::Response {
     use axum::response::IntoResponse as _;
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "jsonrpc": "2.0",
-        "id": id,
         "error": {"code": code, "message": message},
     });
+    if let Some(id) = id {
+        body["id"] = serde_json::json!(id);
+    }
     (
         status,
         [(axum::http::header::CONTENT_TYPE, "application/json")],
