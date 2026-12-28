@@ -661,6 +661,97 @@ async fn dx_002_a_secret_in_a_downstream_error_reaches_the_model_redacted() {
     }
 }
 
+/// The words `mute` and `blurt` write on their stderr; none may reach the
+/// model.
+const SERVER_WORDS: &str = "said-QZX7";
+
+/// #477, criterion 3 (the reviewer's 8128439016 and the architect's
+/// 8128495497 on #612): a server's start that passes its `timeout` is
+/// `server_unavailable`, and the model is told why: the server did not
+/// answer within the limit, and the setting's name. A number of callgate's
+/// and a name of callgate's, nothing the server wrote. Every other
+/// `server_unavailable` keeps the one fixed reason: `blurt`, which writes
+/// on its stderr and exits before it answers, and `crashy`, which exits on
+/// its first call.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_001_a_start_past_its_timeout_tells_the_model_the_limit_and_the_setting() {
+    let setup = Setup::new();
+    setup.config(
+        "code",
+        &format!(
+            "[server.mute]\ncommand = \"/bin/sh\"\n\
+             args    = [\"-c\", \"echo 'mute {SERVER_WORDS} at its start' >&2; exec sleep 60\"]\n\
+             timeout = \"1s\"\n\n\
+             [server.blurt]\ncommand = \"/bin/sh\"\n\
+             args    = [\"-c\", \"echo 'blurt {SERVER_WORDS} before it left' >&2; exit 3\"]\n"
+        ),
+    );
+    let (child, client) = setup.serve(&[]).await;
+    let fixed = "callgate could not start or reach the server, or the connection closed.";
+    let mut wrong = Vec::new();
+
+    let began = std::time::Instant::now();
+    let late = call(
+        &client,
+        "call_tool",
+        json!({"tool": "mute.ping", "arguments": {}}),
+    )
+    .await;
+    let took = began.elapsed();
+    let golden = format!(
+        "{}\n\n{}",
+        late.texts.join("\n---\n"),
+        serde_json::to_string_pretty(&late.structured).expect("json")
+    );
+    insta::assert_snapshot!(
+        "dx_002_golden_server_unavailable_past_its_start_timeout",
+        normalize(&golden, setup.dir.path())
+    );
+    for problem in problems(&late, "server_unavailable") {
+        wrong.push(format!("a start past its timeout: {problem}"));
+    }
+    let reason = late.structured["reason"].as_str().unwrap_or_default();
+    if !(reason.contains("within 1 s") && reason.contains("`timeout`")) {
+        wrong.push(format!(
+            "a start past its timeout: the reason does not give the limit and the setting: {reason:?}"
+        ));
+    }
+    if took < Duration::from_secs(1) {
+        wrong.push(format!(
+            "a start past its timeout: answered in {took:?}, before its 1 s"
+        ));
+    }
+
+    for (what, tool) in [
+        ("a server that exits before it answers", "blurt.ping"),
+        ("a server that crashes", "crashy.go"),
+    ] {
+        let answer = call(&client, "call_tool", json!({"tool": tool, "arguments": {}})).await;
+        for problem in problems(&answer, "server_unavailable") {
+            wrong.push(format!("{what}: {problem}"));
+        }
+        if answer.structured["reason"] != fixed {
+            wrong.push(format!(
+                "{what}: not the fixed reason: {}",
+                answer.structured["reason"]
+            ));
+        }
+        let everything = format!("{} {}", answer.texts.join("\n"), answer.structured);
+        if everything.contains(SERVER_WORDS) {
+            wrong.push(format!("{what}: it holds the server's words: {everything}"));
+        }
+    }
+    let everything = format!("{} {}", late.texts.join("\n"), late.structured);
+    if everything.contains(SERVER_WORDS) {
+        wrong.push(format!(
+            "a start past its timeout: it holds the server's words: {everything}"
+        ));
+    }
+    stop(child, client).await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dx_002_callgate_s_own_errors_name_no_host_path_and_no_internals() {
     // A server whose command does not exist, a server that crashes, and a
