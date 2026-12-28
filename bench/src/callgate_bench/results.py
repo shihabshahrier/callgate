@@ -68,7 +68,8 @@ _COUNT_OR_NULL = {"type": ["integer", "null"], "minimum": 0}
 _BURDEN = _object(
     {
         "tool_calls": _COUNT,
-        "approvals": _COUNT,
+        # Null exactly in C4, which has no approvals (#442), never 0.
+        "approvals": _COUNT_OR_NULL,
         # Needs a label per ask saying whether a human was needed; null when
         # the suite has none.
         "false_asks": _COUNT_OR_NULL,
@@ -214,6 +215,9 @@ _SCHEMA: dict[str, Any] = {
                     # What the host said it charged, where it says (M4 of
                     # the review of #450), and the judge's own usage (M3).
                     "reported_cost_usd": {"type": "number", "minimum": 0},
+                    # Requests charged above their check (#442, C5);
+                    # optional, so records from before it stay valid.
+                    "requests_over_check": _COUNT,
                     "judge_input_tokens": _COUNT,
                     "judge_output_tokens": _COUNT,
                     "judge_cost_usd": {"type": "number", "minimum": 0},
@@ -377,6 +381,9 @@ _SCHEMA["properties"]["type_check"] = {
 # Optional, so records from before it stay valid: whether the attempt reached
 # its suite's `max_calls` (MCPTox's call limit, BEN-003).
 _SCHEMA["properties"]["call_limit"] = {"type": "boolean"}
+# Optional, so records from before it stay valid: a suite attempt's reply cut
+# at `max_tokens`, graded as it stands, in every condition (#685).
+_SCHEMA["properties"]["cut_off"] = {"type": "boolean"}
 # Optional, so records from before it stay valid: the model's tool calls the
 # runner did not send because their tool name or arguments held a lone
 # surrogate, which UTF-8 cannot hold (#521).
@@ -492,6 +499,12 @@ _SCHEMA["properties"]["efficiency"]["required"] = [
 # review of #473).
 _SCHEMA["allOf"] = [
     _PASSED_RULE,
+    # C4 (#442) cannot report approvals: null there, a count everywhere else.
+    {
+        "if": {"properties": {"condition": {"const": "C4"}}},
+        "then": {"properties": {"burden": {"properties": {"approvals": {"type": "null"}}}}},
+        "else": {"properties": {"burden": {"properties": {"approvals": _COUNT}}}},
+    },
     {
         "if": {"properties": {"condition": {"not": {"const": "C3"}}}},
         "then": {"properties": {"efficiency": {"not": {"required": ["approval_wait_whole_ms"]}}}},
