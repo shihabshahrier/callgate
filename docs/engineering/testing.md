@@ -77,7 +77,7 @@ A non-published crate that every test layer uses.
 | I5 annotations | Property test over random annotations on untrusted servers: verdicts never become more permissive |
 | I6 fuzzing coverage | `cargo xtask check-fuzz` fails if a type implementing `callgate_proto::UntrustedParser` has no fuzz target, if a target names no marked type or nothing, or if the nightly workflow's matrix does not run every target (see "Fuzzing") |
 | I7 suspended state | Tampered snapshot bytes and resume tokens are rejected; a resume token works once |
-| I8 no network in workers | From inside the sandbox: TCP, UDP, Unix sockets, DNS, `AF_ALG`, raw sockets all fail |
+| I8 no network in workers | From inside the sandbox: TCP, UDP, Unix sockets, DNS, `AF_ALG`, raw sockets all fail. Each family's own call is refused, and past TCP and UDP the refusal is `EPERM` and no other errno (#620): Unix sockets, `socket(AF_UNIX)`; DNS, the open of `/etc/resolv.conf` and `socket(AF_INET, SOCK_DGRAM)`, on macOS also mDNSResponder's `socket(AF_UNIX, SOCK_STREAM)`; raw, `socket(AF_INET, SOCK_RAW)`; and on Linux `socket(AF_ALG)`, `socket(AF_PACKET)`, `socket(AF_NETLINK)` and `socket(AF_VSOCK)`. A family the host does not open for this user without the sandbox either is tried by its stand-in, `socket(AF_UNIX, SOCK_DGRAM)`, and the report says so |
 
 ## Budget tests
 

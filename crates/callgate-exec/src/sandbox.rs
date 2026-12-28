@@ -14,6 +14,7 @@ use std::process::{ExitStatus, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use callgate_confine::probe::Unconfined;
 use callgate_proto::Language;
 use callgate_proto::slots::{SLOTS, Slots};
 use callgate_proto::text::Redact;
@@ -100,13 +101,25 @@ impl Sandbox {
     pub async fn probe(&self, probe: Probe) -> Result<ProbeReport, ExecError> {
         let scratch = self.scratch()?;
         let mut command = self.command(scratch.path())?;
-        command.arg("probe").args(probe.args()).stdin(Stdio::null());
+        let args = probe.args();
+        command.arg("probe").args(&args).stdin(Stdio::null());
+        // macOS: a worker there is confined from its first instruction, so
+        // a network probe's calls with no sandbox are made here, right
+        // before it starts (ruling on #620). Nothing of them is passed on.
+        let unconfined = if cfg!(target_os = "macos") {
+            Unconfined::call(&args).map_err(ExecError::ProbeOutput)?
+        } else {
+            None
+        };
         let child = Owned::spawn(&mut command)?;
-        let output = tokio::time::timeout(PROBE_LIMIT, child.output())
+        let mut output = tokio::time::timeout(PROBE_LIMIT, child.output())
             .await
             .map_err(|_| {
                 ExecError::ProbeOutput(format!("the probe did not finish in {PROBE_LIMIT:?}"))
             })??;
+        if let Some(unconfined) = unconfined {
+            settle(&unconfined, &mut output)?;
+        }
         report(probe, &output)
     }
 
@@ -1128,6 +1141,27 @@ pub enum Probe {
     Exec,
     /// Use a descriptor above stderr inherited from the host.
     InheritedFd,
+    /// Open Unix sockets (#620). On Linux also connect and send to the
+    /// abstract name `callgate-probe-<token>`, and bind
+    /// `callgate-probe-<token>-w`.
+    UnixSocket {
+        /// What the abstract names end in, from 1.
+        token: u16,
+    },
+    /// Make the resolver's own calls: open `/etc/resolv.conf` and the
+    /// sockets a name is resolved over.
+    Dns,
+    /// Open a raw IPv4 socket.
+    RawSocket,
+    /// Open an `AF_ALG` socket, the kernel's crypto interface (Linux only,
+    /// as are the three below: a macOS worker refuses their names).
+    AfAlg,
+    /// Open an `AF_PACKET` socket.
+    PacketSocket,
+    /// Open an `AF_NETLINK` socket.
+    NetlinkSocket,
+    /// Open an `AF_VSOCK` socket.
+    VsockSocket,
 }
 
 impl Probe {
@@ -1142,13 +1176,20 @@ impl Probe {
             Self::Ptrace => "ptrace",
             Self::Exec => "exec",
             Self::InheritedFd => "inherited_fd",
+            Self::UnixSocket { .. } => "unix",
+            Self::Dns => "dns",
+            Self::RawSocket => "raw",
+            Self::AfAlg => "af_alg",
+            Self::PacketSocket => "packet",
+            Self::NetlinkSocket => "netlink",
+            Self::VsockSocket => "vsock",
         }
     }
 
     fn args(self) -> Vec<String> {
         let mut args = vec![self.name().to_owned()];
-        if let Self::Connect { port } = self {
-            args.push(port.to_string());
+        if let Self::Connect { port: number } | Self::UnixSocket { token: number } = self {
+            args.push(number.to_string());
         }
         args
     }
@@ -1161,6 +1202,14 @@ pub struct ProbeReport {
     pub result: ProbeResult,
     /// The error the operation failed with, if it failed.
     pub errno: Option<i32>,
+    /// `None` when the probe's own call was tried for real. Otherwise its
+    /// family does not open for this user with no sandbox either, for this
+    /// errno, and a socket the sandbox refuses by the same rule was tried in
+    /// its place (#620, condition 3).
+    pub stand_in: Option<i32>,
+    /// The errno [`Probe::Dns`] left its open of `/etc/resolv.conf` out for:
+    /// this host has no such file (#620, condition 4).
+    pub left_out: Option<i32>,
 }
 
 /// Whether the sandbox refused a probe's operation.
@@ -1172,8 +1221,21 @@ pub enum ProbeResult {
     Allowed,
 }
 
-/// The report in a probe's output: one line, `{"probe", "result", "errno"}`,
-/// or no output and death by `SIGSYS` (a seccomp kill, which is a refusal).
+/// Puts the report in the place of what a network probe on macOS printed,
+/// the results of its calls. The output of a probe that did not succeed is
+/// left as it is, for [`report`] to refuse.
+fn settle(unconfined: &Unconfined, output: &mut Output) -> Result<(), ExecError> {
+    if output.status.success() {
+        let settled = unconfined
+            .settle(&String::from_utf8_lossy(&output.stdout))
+            .map_err(ExecError::ProbeOutput)?;
+        output.stdout = settled.into_bytes();
+    }
+    Ok(())
+}
+
+/// The report in a probe's output: one line, `{"probe", "result", "errno",
+/// "stand_in", "left_out"}`, or no output and death by `SIGSYS` (a seccomp kill, which is a refusal).
 fn report(probe: Probe, output: &Output) -> Result<ProbeReport, ExecError> {
     use std::os::unix::process::ExitStatusExt as _;
 
@@ -1182,6 +1244,8 @@ fn report(probe: Probe, output: &Output) -> Result<ProbeReport, ExecError> {
         return Ok(ProbeReport {
             result: ProbeResult::Blocked,
             errno: None,
+            stand_in: None,
+            left_out: None,
         });
     }
     if output.status.code() == Some(EXIT_CONFINE) {
@@ -1211,8 +1275,10 @@ fn report(probe: Probe, output: &Output) -> Result<ProbeReport, ExecError> {
         serde_json::from_str(line).map_err(|e| bad(format!("the output is not JSON: {e}")))?;
     let object = value
         .as_object()
-        .filter(|object| object.len() == 3)
-        .ok_or_else(|| bad("the report is not {probe, result, errno}".into()))?;
+        .filter(|object| object.len() == 5)
+        .ok_or_else(|| {
+            bad("the report is not {probe, result, errno, stand_in, left_out}".into())
+        })?;
     if object.get("probe").and_then(Value::as_str) != Some(probe.name()) {
         return Err(bad("the report names another probe".into()));
     }
@@ -1221,17 +1287,21 @@ fn report(probe: Probe, output: &Output) -> Result<ProbeReport, ExecError> {
         Some("allowed") => ProbeResult::Allowed,
         _ => return Err(bad("`result` is neither `blocked` nor `allowed`".into())),
     };
-    let errno = match object.get("errno") {
-        Some(Value::Null) => None,
-        Some(errno) => Some(
-            errno
-                .as_i64()
-                .and_then(|n| i32::try_from(n).ok())
-                .ok_or_else(|| bad("`errno` is not an error number".into()))?,
-        ),
-        None => return Err(bad("the report has no `errno`".into())),
+    let error_number = |key: &str| match object.get(key) {
+        Some(Value::Null) => Ok(None),
+        Some(errno) => errno
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| bad(format!("`{key}` is not an error number"))),
+        None => Err(bad(format!("the report has no `{key}`"))),
     };
-    Ok(ProbeReport { result, errno })
+    Ok(ProbeReport {
+        result,
+        errno: error_number("errno")?,
+        stand_in: error_number("stand_in")?,
+        left_out: error_number("left_out")?,
+    })
 }
 
 #[cfg(test)]

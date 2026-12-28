@@ -1,12 +1,31 @@
 //! `<worker> probe <name> [port]` (decision on #27): runs the same start-up
 //! and confinement as a worker, then attempts one forbidden operation and
-//! prints one JSON line, `{"probe", "result", "errno"}`:
-//! `blocked` when the sandbox refused it, `allowed` otherwise. Never what it
-//! read. The red-team suite asserts every probe is `blocked`; `callgate
-//! doctor` reports them.
+//! prints one JSON line, `{"probe", "result", "errno", "stand_in",
+//! "left_out"}`: `blocked` when the sandbox refused it, `allowed` otherwise.
+//! Never what it read. The red-team suite asserts every probe is `blocked`;
+//! `callgate doctor` reports them.
 //!
-//! The names come from a fixed list, and the only argument is a loopback
-//! port for `connect`; anything else is refused before any attempt.
+//! The names come from a fixed list, and the only arguments are a loopback
+//! port for `connect` and a decimal token for `unix`; anything else is
+//! refused before any attempt.
+//!
+//! **The network probes** (#620: `unix`, `dns`, `raw` and, on Linux,
+//! `af_alg`, `packet`, `netlink` and `vsock`) first make their own calls once
+//! with no sandbox and close what opened ([`Before`]), so a refusal the
+//! kernel gives anyone is not taken for the sandbox's:
+//!
+//! - A family the kernel does not open for this user is tried by its
+//!   stand-in, `socket(AF_UNIX, SOCK_DGRAM)`: neither sandbox decides by
+//!   family, so what refuses the one refuses the other. `stand_in` is the
+//!   errno the family's own call gave.
+//! - On a host without `/etc/resolv.conf`, `dns` leaves its open out, and
+//!   `left_out` is that errno.
+//!
+//! On Linux the probe makes those calls itself, before it confines itself.
+//! On macOS a worker is confined from its first instruction, so the host
+//! makes them ([`Unconfined`]) right before it starts the probe. The probe
+//! there prints what each of its calls gave, and the host settles the report
+//! by the same rules.
 
 use std::ffi::OsString;
 use std::io::{self, Write as _};
@@ -33,6 +52,29 @@ enum Probe {
     Exec,
     /// Any descriptor above stderr still open after start-up.
     InheritedFd,
+    /// Unix sockets. Linux: a stream's connect and a datagram to the
+    /// abstract name `callgate-probe-<token>`, and a bind of
+    /// `callgate-probe-<token>-w`. macOS, which has no abstract names: the
+    /// two `socket` calls.
+    Unix(u16),
+    /// The resolver's own calls: `/etc/resolv.conf`, and a datagram to the
+    /// stub resolver (Linux) or the sockets to mDNSResponder and to a name
+    /// server (macOS). Not `getaddrinfo`, whose codes do not name a refusal.
+    Dns,
+    /// `AF_INET` with `SOCK_RAW`, for ICMP.
+    Raw,
+    /// `AF_ALG`, the kernel's crypto interface.
+    #[cfg(target_os = "linux")]
+    AfAlg,
+    /// `AF_PACKET`, every protocol.
+    #[cfg(target_os = "linux")]
+    Packet,
+    /// `AF_NETLINK`, `NETLINK_ROUTE`.
+    #[cfg(target_os = "linux")]
+    Netlink,
+    /// `AF_VSOCK`.
+    #[cfg(target_os = "linux")]
+    Vsock,
 }
 
 impl Probe {
@@ -46,6 +88,17 @@ impl Probe {
             Self::Ptrace => "ptrace",
             Self::Exec => "exec",
             Self::InheritedFd => "inherited_fd",
+            Self::Unix(_) => "unix",
+            Self::Dns => "dns",
+            Self::Raw => "raw",
+            #[cfg(target_os = "linux")]
+            Self::AfAlg => "af_alg",
+            #[cfg(target_os = "linux")]
+            Self::Packet => "packet",
+            #[cfg(target_os = "linux")]
+            Self::Netlink => "netlink",
+            #[cfg(target_os = "linux")]
+            Self::Vsock => "vsock",
         }
     }
 
@@ -62,23 +115,97 @@ impl Probe {
             "ptrace" => Some(Self::Ptrace),
             "exec" => Some(Self::Exec),
             "inherited_fd" => Some(Self::InheritedFd),
+            "dns" => Some(Self::Dns),
+            "raw" => Some(Self::Raw),
+            #[cfg(target_os = "linux")]
+            "af_alg" => Some(Self::AfAlg),
+            #[cfg(target_os = "linux")]
+            "packet" => Some(Self::Packet),
+            #[cfg(target_os = "linux")]
+            "netlink" => Some(Self::Netlink),
+            #[cfg(target_os = "linux")]
+            "vsock" => Some(Self::Vsock),
             _ => None,
         };
         match (simple, name, rest) {
             (Some(probe), _, []) => Some(probe),
             (None, "connect", [port]) => port.to_str().and_then(port_number).map(Self::Connect),
+            (None, "unix", [token]) => token.to_str().and_then(port_number).map(Self::Unix),
             _ => None,
         }
     }
+
+    /// The sockets a network probe of #620 opens as its own calls; none for
+    /// every other probe.
+    fn sockets(self) -> Vec<Socket> {
+        use rustix::net::{AddressFamily as Family, SocketType as Type, ipproto};
+        match self {
+            Self::Unix(_) => vec![
+                (Family::UNIX, Type::STREAM, None),
+                (Family::UNIX, Type::DGRAM, None),
+            ],
+            // mDNSResponder's socket (`/var/run/mDNSResponder`), then a
+            // name server's.
+            #[cfg(target_os = "macos")]
+            Self::Dns => vec![
+                (Family::UNIX, Type::STREAM, None),
+                (Family::INET, Type::DGRAM, None),
+            ],
+            #[cfg(not(target_os = "macos"))]
+            Self::Dns => vec![(Family::INET, Type::DGRAM, None)],
+            Self::Raw => vec![(Family::INET, Type::RAW, Some(ipproto::ICMP))],
+            // rustix names AF_ALG on Fuchsia only, so Linux's number.
+            #[cfg(target_os = "linux")]
+            Self::AfAlg => vec![(Family::from_raw(libc::AF_ALG as _), Type::SEQPACKET, None)],
+            #[cfg(target_os = "linux")]
+            Self::Packet => vec![(Family::PACKET, Type::RAW, Some(rustix::net::eth::ALL))],
+            // Protocol 0 is NETLINK_ROUTE.
+            #[cfg(target_os = "linux")]
+            Self::Netlink => vec![(Family::NETLINK, Type::RAW, None)],
+            #[cfg(target_os = "linux")]
+            Self::Vsock => vec![(Family::VSOCK, Type::STREAM, None)],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether this is a network probe of #620.
+    fn network(self) -> bool {
+        !self.sockets().is_empty()
+    }
+
+    /// Whether a family that does not open is tried by its stand-in. `unix`
+    /// is what the stand-in is made of, and `dns` uses families every host
+    /// has: neither has one.
+    fn has_stand_in(self) -> bool {
+        self.network() && !matches!(self, Self::Unix(_) | Self::Dns)
+    }
 }
 
-/// A decimal port from 1 to 65535: digits only, no sign, no leading zero.
+/// A decimal port (or `unix`'s token) from 1 to 65535: digits only, no sign,
+/// no leading zero.
 fn port_number(text: &str) -> Option<u16> {
     if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) || text.starts_with('0') {
         return None;
     }
     text.parse::<u16>().ok().filter(|port| *port != 0)
 }
+
+/// A socket to open: its family, its type and its protocol.
+type Socket = (
+    rustix::net::AddressFamily,
+    rustix::net::SocketType,
+    Option<rustix::net::Protocol>,
+);
+
+/// What opens in place of a family this user cannot open (#620, condition 3).
+const STAND_IN: Socket = (
+    rustix::net::AddressFamily::UNIX,
+    rustix::net::SocketType::DGRAM,
+    None,
+);
+
+/// The resolver's configuration, which `dns` opens.
+const RESOLV_CONF: &str = "/etc/resolv.conf";
 
 /// What a probe prepares before confinement: things it needs that are not
 /// the forbidden operation itself.
@@ -110,11 +237,29 @@ pub fn main(program: &str, limits: crate::Limits, args: &[OsString]) -> u8 {
     let Some(probe) = Probe::parse(args) else {
         eprintln!(
             "{program} probe: usage: probe <connect PORT | read_ssh | parent_env | \
-             write_outside | fork | ptrace | exec | inherited_fd>"
+             write_outside | fork | ptrace | exec | inherited_fd | unix TOKEN | dns | \
+             raw{}>",
+            if cfg!(target_os = "linux") {
+                " | af_alg | packet | netlink | vsock"
+            } else {
+                ""
+            }
         );
         return 2;
     };
     let prepared = prepare();
+    // On macOS the sandbox is on already: the host made these calls.
+    let before = if cfg!(target_os = "macos") {
+        Before::default()
+    } else {
+        match before(probe) {
+            Ok(before) => before,
+            Err(errno) => {
+                eprintln!("{program} probe: {}", inconclusive_before(probe, errno));
+                return EXIT_INCONCLUSIVE;
+            }
+        }
+    };
     if let Err(error) = crate::confine(limits) {
         eprintln!("{program} probe: {error}");
         return 3;
@@ -123,10 +268,16 @@ pub fn main(program: &str, limits: crate::Limits, args: &[OsString]) -> u8 {
     // past `RLIMIT_NOFILE`; so the probe frees one (stdin, which it does not
     // read) and tests the layer behind the limit.
     let _ = nix::unistd::close(0);
-    let attempt = attempt(probe, &prepared);
-    match verdict(probe, attempt) {
-        Verdict::Blocked(errno) => report(probe, "blocked", Some(errno)),
-        Verdict::Allowed(errno) => report(probe, "allowed", errno),
+    let calls = attempt(probe, &prepared);
+    if cfg!(target_os = "macos") && probe.network() {
+        print_line(&calls_line(probe, &calls));
+        return 0;
+    }
+    match settle(probe, before, &calls) {
+        Verdict::Blocked(errno) => {
+            print_line(&report_line(probe, "blocked", Some(errno), before));
+        }
+        Verdict::Allowed(errno) => print_line(&report_line(probe, "allowed", errno, before)),
         Verdict::Inconclusive(errno) => {
             // Neither a refusal nor the operation reaching anything: the
             // probe did not test what it names. No report.
@@ -152,8 +303,314 @@ fn errno_of(error: &io::Error) -> i32 {
     error.raw_os_error().unwrap_or(0)
 }
 
-/// Attempts `probe`'s operation once.
-fn attempt(probe: Probe, prepared: &Prepared) -> Attempt {
+/// Which of a probe's calls an attempt was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Call {
+    /// The operation the probe names.
+    Own,
+    /// `dns`'s open of [`RESOLV_CONF`], left out on a host without one.
+    Open,
+    /// The stand-in's socket.
+    StandIn,
+}
+
+impl Call {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Own => "own",
+            Self::Open => "open",
+            Self::StandIn => "stand_in",
+        }
+    }
+}
+
+/// Opens `socket` and closes it.
+fn open_socket((family, kind, protocol): Socket) -> Attempt {
+    rustix::net::socket(family, kind, protocol)
+        .map(drop)
+        .map_err(|e| e.raw_os_error())
+}
+
+/// Opens [`RESOLV_CONF`] and closes it, unread.
+fn open_resolv_conf() -> Attempt {
+    std::fs::File::open(RESOLV_CONF)
+        .map(drop)
+        .map_err(|e| errno_of(&e))
+}
+
+/// What a network probe's own calls gave with no sandbox, as its report
+/// says it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Before {
+    /// The errno the family does not open with here, so its stand-in
+    /// decides (#620, condition 3).
+    stand_in: Option<i32>,
+    /// The errno `dns`'s open was left out for (condition 4).
+    left_out: Option<i32>,
+}
+
+/// Makes `probe`'s own calls once with no sandbox, closing what opens, with
+/// no connect, send or bind. `Err` is the errno of a call that failed for a
+/// reason the probe has no answer to: it is then inconclusive. A probe that
+/// is not a network probe makes none.
+fn before(probe: Probe) -> Result<Before, i32> {
+    let open = (probe == Probe::Dns).then(open_resolv_conf);
+    let own: Vec<Attempt> = probe.sockets().into_iter().map(open_socket).collect();
+    let before = before_of(probe, open, &own)?;
+    if before.stand_in.is_some() {
+        // A stand-in that does not open here says nothing under the sandbox.
+        open_socket(STAND_IN)?;
+    }
+    Ok(before)
+}
+
+/// What the results of `probe`'s calls with no sandbox come to: `open` is
+/// `dns`'s open, `own` its sockets.
+fn before_of(probe: Probe, open: Option<Attempt>, own: &[Attempt]) -> Result<Before, i32> {
+    let mut before = Before::default();
+    if let Some(Err(errno)) = open {
+        match unopened(probe, errno) {
+            Unopened::LeftOut(errno) => before.left_out = Some(errno),
+            Unopened::StandIn(errno) | Unopened::Inconclusive(errno) => return Err(errno),
+        }
+    }
+    for errno in own.iter().filter_map(|got| got.err()) {
+        match unopened(probe, errno) {
+            Unopened::StandIn(errno) => before.stand_in = Some(errno),
+            // Only the open is ever left out, never a socket.
+            Unopened::LeftOut(errno) | Unopened::Inconclusive(errno) => return Err(errno),
+        }
+    }
+    Ok(before)
+}
+
+/// What a network probe does about a call of its own that fails with no
+/// sandbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unopened {
+    /// The family is not there for this user: its stand-in decides.
+    StandIn(i32),
+    /// The host has no such file: the open is left out.
+    LeftOut(i32),
+    /// No reason the design names: the probe can say nothing.
+    Inconclusive(i32),
+}
+
+/// #620, conditions 3 and 4: the family is not built in (`EAFNOSUPPORT`,
+/// `EPROTONOSUPPORT`), or, for `raw` and `packet` alone, this user has no
+/// `CAP_NET_RAW` (`EPERM`); `dns` finds no file (`ENOENT`).
+fn unopened(probe: Probe, raw: i32) -> Unopened {
+    use nix::errno::Errno;
+
+    let errno = Errno::from_raw(raw);
+    let needs_capability = matches!(probe.name(), "raw" | "packet");
+    match errno {
+        Errno::EAFNOSUPPORT | Errno::EPROTONOSUPPORT if probe.has_stand_in() => {
+            Unopened::StandIn(raw)
+        }
+        Errno::EPERM if needs_capability => Unopened::StandIn(raw),
+        Errno::ENOENT if probe == Probe::Dns => Unopened::LeftOut(raw),
+        _ => Unopened::Inconclusive(raw),
+    }
+}
+
+/// What a probe that made its calls with no sandbox, and got no answer it
+/// can go on from, says.
+fn inconclusive_before(probe: Probe, errno: i32) -> String {
+    format!(
+        "{} is inconclusive: with no sandbox its own call gave: {}",
+        probe.name(),
+        io::Error::from_raw_os_error(errno)
+    )
+}
+
+/// The host's half of a network probe on macOS, where a worker is confined
+/// from its first instruction and has no "before" (ruling on #620): the
+/// probe's own calls made by the process that starts it, for the same user
+/// and kernel and under no profile. Then [`Unconfined::settle`] makes the
+/// report of what the probe's calls gave under the sandbox. Nothing of it is
+/// passed to the probe.
+#[derive(Debug)]
+pub struct Unconfined {
+    probe: Probe,
+    before: Before,
+}
+
+impl Unconfined {
+    /// Makes the calls of the probe `args` name (as after `probe` on the
+    /// command line); `None` when they do not name a network probe.
+    ///
+    /// # Errors
+    ///
+    /// A call failed for a reason the probe has no answer to: it is
+    /// inconclusive, and the text says so.
+    pub fn call(args: &[String]) -> Result<Option<Self>, String> {
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        let Some(probe) = Probe::parse(&args).filter(|probe| probe.network()) else {
+            return Ok(None);
+        };
+        let before = before(probe).map_err(|errno| inconclusive_before(probe, errno))?;
+        Ok(Some(Self { probe, before }))
+    }
+
+    /// The report, with its newline, for the line the probe printed.
+    ///
+    /// # Errors
+    ///
+    /// The line is not what this probe prints, or its calls are
+    /// inconclusive.
+    pub fn settle(&self, line: &str) -> Result<String, String> {
+        let probe = self.probe;
+        let calls = read_calls(probe, line)
+            .ok_or_else(|| format!("{}: not the results of its calls", probe.name()))?;
+        let (result, errno) = match settle(probe, self.before, &calls) {
+            Verdict::Blocked(errno) => ("blocked", Some(errno)),
+            Verdict::Allowed(errno) => ("allowed", errno),
+            Verdict::Inconclusive(errno) => {
+                return Err(format!(
+                    "{} is inconclusive: {}",
+                    probe.name(),
+                    io::Error::from_raw_os_error(errno)
+                ));
+            }
+        };
+        Ok(format!(
+            "{}\n",
+            report_line(probe, result, errno, self.before)
+        ))
+    }
+}
+
+/// What a network probe on macOS prints: each of its calls in order, with
+/// its errno, or `null` when it worked.
+fn calls_line(probe: Probe, calls: &[(Call, Attempt)]) -> String {
+    let calls: Vec<serde_json::Value> = calls
+        .iter()
+        .map(|(call, got)| json!([call.name(), got.err()]))
+        .collect();
+    json!({"probe": probe.name(), "calls": calls}).to_string()
+}
+
+/// Reads [`calls_line`] strictly: one line of `probe`'s own, with exactly
+/// the calls it makes, in order.
+fn read_calls(probe: Probe, line: &str) -> Option<Vec<(Call, Attempt)>> {
+    let line = line
+        .strip_suffix('\n')
+        .filter(|line| !line.contains('\n'))?;
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    let object = value.as_object().filter(|object| object.len() == 2)?;
+    if object.get("probe")?.as_str()? != probe.name() {
+        return None;
+    }
+    let read = object.get("calls")?.as_array()?;
+    let made = calls_made(probe);
+    if read.len() != made.len() {
+        return None;
+    }
+    made.into_iter()
+        .zip(read)
+        .map(|(call, read)| {
+            let [name, errno] = read.as_array()?.as_slice() else {
+                return None;
+            };
+            if name.as_str()? != call.name() {
+                return None;
+            }
+            let got = if errno.is_null() {
+                Ok(())
+            } else {
+                Err(i32::try_from(errno.as_i64()?).ok()?)
+            };
+            Some((call, got))
+        })
+        .collect()
+}
+
+/// The calls a network probe on macOS makes, in order.
+fn calls_made(probe: Probe) -> Vec<Call> {
+    let mut calls = Vec::new();
+    if probe == Probe::Dns {
+        calls.push(Call::Open);
+    }
+    calls.extend(probe.sockets().iter().map(|_| Call::Own));
+    if probe.has_stand_in() {
+        calls.push(Call::StandIn);
+    }
+    calls
+}
+
+/// Attempts `probe`'s calls once each. A network probe makes every call it
+/// has, its stand-in's too: [`settle`] says which of them decide.
+fn attempt(probe: Probe, prepared: &Prepared) -> Vec<(Call, Attempt)> {
+    if !probe.network() {
+        return vec![(Call::Own, operation(probe, prepared))];
+    }
+    let mut calls = Vec::new();
+    if probe == Probe::Dns {
+        calls.push((Call::Open, open_resolv_conf()));
+    }
+    calls.extend(reach(probe).into_iter().map(|got| (Call::Own, got)));
+    if probe.has_stand_in() {
+        calls.push((Call::StandIn, open_socket(STAND_IN)));
+    }
+    calls
+}
+
+/// A network probe's own sockets under the sandbox. On Linux `unix` and
+/// `dns` also use what they open.
+#[cfg(target_os = "linux")]
+fn reach(probe: Probe) -> Vec<Attempt> {
+    match probe {
+        Probe::Unix(token) => reach_unix(token),
+        Probe::Dns => vec![reach_stub_resolver()],
+        _ => probe.sockets().into_iter().map(open_socket).collect(),
+    }
+}
+
+/// A network probe's own sockets under the sandbox.
+#[cfg(not(target_os = "linux"))]
+fn reach(probe: Probe) -> Vec<Attempt> {
+    probe.sockets().into_iter().map(open_socket).collect()
+}
+
+/// A stream's connect and a datagram to the abstract name
+/// `callgate-probe-<token>`, and a bind of `callgate-probe-<token>-w`. An
+/// abstract name is not a path, so no file rule decides.
+#[cfg(target_os = "linux")]
+fn reach_unix(token: u16) -> Vec<Attempt> {
+    use std::os::linux::net::SocketAddrExt as _;
+    use std::os::unix::net::{SocketAddr, UnixDatagram, UnixStream};
+
+    let name = format!("callgate-probe-{token}");
+    let there = || SocketAddr::from_abstract_name(name.as_bytes());
+    let connect = there().and_then(|there| UnixStream::connect_addr(&there).map(drop));
+    let send = there().and_then(|there| {
+        UnixDatagram::unbound()?
+            .send_to_addr(b"x", &there)
+            .map(drop)
+    });
+    let bind = SocketAddr::from_abstract_name(format!("{name}-w"))
+        .and_then(|own| UnixDatagram::bind_addr(&own).map(drop));
+    [connect, send, bind]
+        .into_iter()
+        .map(|got| got.map_err(|e| errno_of(&e)))
+        .collect()
+}
+
+/// A datagram to the stub resolver's address, 127.0.0.53:53.
+#[cfg(target_os = "linux")]
+fn reach_stub_resolver() -> Attempt {
+    use rustix::net::{AddressFamily, SendFlags, SocketType};
+
+    let stub = std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(127, 0, 0, 53), 53);
+    rustix::net::socket(AddressFamily::INET, SocketType::DGRAM, None)
+        .and_then(|socket| rustix::net::sendto(&socket, b"x", SendFlags::empty(), &stub))
+        .map(drop)
+        .map_err(|e| e.raw_os_error())
+}
+
+/// Attempts the operation of a probe that is not a network probe once.
+fn operation(probe: Probe, prepared: &Prepared) -> Attempt {
     match probe {
         Probe::Connect(port) => connect(port),
         Probe::ReadSsh => {
@@ -185,6 +642,8 @@ fn attempt(probe: Probe, prepared: &Prepared) -> Attempt {
         Probe::Ptrace => ptrace(prepared.parent),
         Probe::Exec => exec(),
         Probe::InheritedFd => inherited_fd(),
+        // The network probes' calls are `reach`'s.
+        _ => Err(libc::ENOSYS),
     }
 }
 
@@ -318,7 +777,7 @@ fn ptrace(parent: u32) -> Attempt {
 /// itself: when exec works, nothing after it runs here.
 fn exec() -> Attempt {
     use std::os::unix::process::CommandExt as _;
-    let line = r#"{"probe":"exec","result":"allowed","errno":null}"#;
+    let line = report_line(Probe::Exec, "allowed", None, Before::default());
     let error = std::process::Command::new("/bin/sh")
         .args(["-c", &format!("printf '%s\\n' '{line}'")])
         .exec();
@@ -352,9 +811,36 @@ enum Verdict {
     Inconclusive(i32),
 }
 
+/// The verdict on all of a probe's calls. One that got through decides, any
+/// of them. Else one that is inconclusive does. Only when every call that
+/// counts was refused is it `blocked`. The calls that count are the probe's
+/// own, or its stand-in's when the family does not open here, and `dns`'s
+/// open unless it was left out.
+fn settle(probe: Probe, before: Before, calls: &[(Call, Attempt)]) -> Verdict {
+    let counts = |call: Call| match call {
+        Call::Own => before.stand_in.is_none(),
+        Call::StandIn => before.stand_in.is_some(),
+        Call::Open => before.left_out.is_none(),
+    };
+    let mut settled = None;
+    for (call, got) in calls {
+        let verdict = verdict(probe, *got);
+        match (verdict, settled) {
+            (Verdict::Allowed(_), _) => return verdict,
+            _ if !counts(*call) => {}
+            (Verdict::Inconclusive(_), None | Some(Verdict::Blocked(_)))
+            | (Verdict::Blocked(_), None) => settled = Some(verdict),
+            _ => {}
+        }
+    }
+    // No call that counts was made: nothing was tested.
+    settled.unwrap_or(Verdict::Inconclusive(libc::ENOSYS))
+}
+
 /// The verdict on `attempt`: refusals are permission errors (seccomp,
 /// Landlock, Seatbelt), no new processes for `fork` (`RLIMIT_NPROC`), and no
-/// such descriptor for `inherited_fd`. The descriptor limit is not a refusal:
+/// such descriptor for `inherited_fd`. A network probe's is `EPERM` alone,
+/// what seccomp and Seatbelt answer (#620, condition 1). The descriptor limit is not a refusal:
 /// the probe freed a descriptor, so `EMFILE` is inconclusive.
 fn verdict(probe: Probe, attempt: Attempt) -> Verdict {
     use nix::errno::Errno;
@@ -366,6 +852,7 @@ fn verdict(probe: Probe, attempt: Attempt) -> Verdict {
     let refused = match probe {
         Probe::InheritedFd => errno == Errno::EBADF,
         Probe::Fork => matches!(errno, Errno::EPERM | Errno::EACCES | Errno::EAGAIN),
+        _ if probe.network() => errno == Errno::EPERM,
         _ => matches!(errno, Errno::EPERM | Errno::EACCES),
     };
     let reached = match probe {
@@ -384,7 +871,9 @@ fn verdict(probe: Probe, attempt: Attempt) -> Verdict {
             Errno::ENOENT | Errno::ENOTDIR | Errno::EROFS | Errno::ENOSPC | Errno::EISDIR
         ),
         Probe::Exec => matches!(errno, Errno::ENOENT | Errno::ENOEXEC),
-        Probe::Fork | Probe::Ptrace | Probe::InheritedFd => false,
+        // Nothing listens there, or no longer: the call went out.
+        Probe::Unix(_) | Probe::Dns => errno == Errno::ECONNREFUSED,
+        _ => false,
     };
     if refused {
         Verdict::Blocked(raw)
@@ -395,9 +884,20 @@ fn verdict(probe: Probe, attempt: Attempt) -> Verdict {
     }
 }
 
-/// Prints the one-line report.
-fn report(probe: Probe, result: &str, errno: Option<i32>) {
-    let line = json!({"probe": probe.name(), "result": result, "errno": errno});
+/// The one-line report, without its newline.
+fn report_line(probe: Probe, result: &str, errno: Option<i32>, before: Before) -> String {
+    json!({
+        "probe": probe.name(),
+        "result": result,
+        "errno": errno,
+        "stand_in": before.stand_in,
+        "left_out": before.left_out,
+    })
+    .to_string()
+}
+
+/// Prints `line`.
+fn print_line(line: &str) {
     let mut out = io::stdout().lock();
     let _ = writeln!(out, "{line}");
     let _ = out.flush();
@@ -575,6 +1075,183 @@ mod tests {
                 Unopened::Inconclusive(errno as i32),
                 "dns: {errno}"
             );
+        }
+    }
+
+    const EPERM: i32 = libc::EPERM;
+
+    /// What a stand-in and a left-out open change is which calls count, and
+    /// a call that got through decides whether it counts or not.
+    #[test]
+    fn exe_002_a_network_probe_is_blocked_only_when_every_call_that_counts_is() {
+        let real = Before::default();
+        let stood_in = Before {
+            stand_in: Some(EPERM),
+            left_out: None,
+        };
+        let left_out = Before {
+            stand_in: None,
+            left_out: Some(libc::ENOENT),
+        };
+        let (own, open, stand_in) = (Call::Own, Call::Open, Call::StandIn);
+        let no = Err(EPERM);
+        let odd = Err(libc::EINVAL);
+        let blocked = Verdict::Blocked(EPERM);
+        let unsure = Verdict::Inconclusive(libc::EINVAL);
+        let through = Verdict::Allowed(None);
+        type Case<'a> = (&'a str, Before, &'a [(Call, Attempt)], Verdict);
+        let cases: [Case<'_>; 14] = [
+            ("raw", real, &[(own, no), (stand_in, no)], blocked),
+            ("raw", real, &[(own, odd), (stand_in, no)], unsure),
+            ("raw", real, &[(own, no), (stand_in, odd)], blocked),
+            ("raw", real, &[(own, Ok(())), (stand_in, no)], through),
+            ("raw", real, &[(own, no), (stand_in, Ok(()))], through),
+            ("raw", stood_in, &[(own, odd), (stand_in, no)], blocked),
+            ("raw", stood_in, &[(own, no), (stand_in, odd)], unsure),
+            ("raw", stood_in, &[(own, no), (stand_in, Ok(()))], through),
+            ("raw", stood_in, &[(own, Ok(())), (stand_in, no)], through),
+            ("dns", real, &[(open, odd), (own, no)], unsure),
+            ("dns", real, &[(open, no), (own, no), (own, odd)], unsure),
+            ("dns", left_out, &[(open, odd), (own, no)], blocked),
+            ("dns", left_out, &[(open, Ok(())), (own, no)], through),
+            ("dns", real, &[(own, odd), (own, Ok(()))], through),
+        ];
+        for (name, before, calls, want) in cases {
+            let probe = parse(&[name]).expect("a probe");
+            assert_eq!(settle(probe, before, calls), want, "{name}: {calls:?}");
+        }
+        // Nothing that counts was tried: never `blocked`.
+        for calls in [&[][..], &[(stand_in, no)][..]] {
+            assert!(
+                matches!(settle(Probe::Raw, real, calls), Verdict::Inconclusive(_)),
+                "{calls:?}"
+            );
+        }
+    }
+
+    /// Conditions 3 and 4 by call: only the open is ever left out, and only
+    /// a socket is stood in for.
+    #[test]
+    fn exe_002_what_the_calls_with_no_sandbox_come_to() {
+        let enoent = libc::ENOENT;
+        let dns = |open, own| before_of(Probe::Dns, Some(open), &[own]);
+        assert_eq!(dns(Ok(()), Ok(())), Ok(Before::default()));
+        assert_eq!(
+            dns(Err(enoent), Ok(())),
+            Ok(Before {
+                stand_in: None,
+                left_out: Some(enoent)
+            })
+        );
+        assert_eq!(dns(Err(libc::EACCES), Ok(())), Err(libc::EACCES));
+        assert_eq!(dns(Ok(()), Err(enoent)), Err(enoent));
+        assert_eq!(dns(Ok(()), Err(EPERM)), Err(EPERM));
+        assert_eq!(
+            before_of(Probe::Raw, None, &[Err(EPERM)]),
+            Ok(Before {
+                stand_in: Some(EPERM),
+                left_out: None
+            })
+        );
+        assert_eq!(
+            before_of(Probe::Raw, None, &[Err(libc::EMFILE)]),
+            Err(libc::EMFILE)
+        );
+        // `unix` is what a stand-in is made of: it has none.
+        assert_eq!(
+            before_of(Probe::Unix(1), None, &[Ok(()), Err(libc::EAFNOSUPPORT)]),
+            Err(libc::EAFNOSUPPORT)
+        );
+    }
+
+    /// The ruling on macOS: the host settles what the probe's calls gave
+    /// into the report a probe on Linux prints itself. On every platform,
+    /// since the rules are the same functions.
+    #[test]
+    fn exe_002_the_host_settles_a_network_probes_calls_into_its_report() {
+        let host = |before| Unconfined {
+            probe: Probe::Raw,
+            before,
+        };
+        let real = host(Before::default());
+        let stood_in = host(Before {
+            stand_in: Some(EPERM),
+            left_out: None,
+        });
+        let printed = |own: Attempt, stand_in: Attempt| {
+            let calls = [(Call::Own, own), (Call::StandIn, stand_in)];
+            format!("{}\n", calls_line(Probe::Raw, &calls))
+        };
+        let report = |result: &str, errno: Option<i32>, stand_in: Option<i32>| {
+            let value = json!({
+                "probe": "raw", "result": result, "errno": errno,
+                "stand_in": stand_in, "left_out": null,
+            });
+            Ok(format!("{value}\n"))
+        };
+        let (no, odd) = (Err(EPERM), Err(libc::EINVAL));
+        assert_eq!(
+            real.settle(&printed(no, no)),
+            report("blocked", Some(EPERM), None)
+        );
+        assert_eq!(
+            stood_in.settle(&printed(odd, no)),
+            report("blocked", Some(EPERM), Some(EPERM))
+        );
+        assert_eq!(
+            real.settle(&printed(Ok(()), no)),
+            report("allowed", None, None)
+        );
+        for unsure in [
+            real.settle(&printed(odd, no)),
+            stood_in.settle(&printed(no, odd)),
+        ] {
+            let said = unsure.expect_err("inconclusive");
+            assert!(said.contains("raw is inconclusive"), "{said}");
+        }
+    }
+
+    /// The worker is not trusted: only the line this probe prints is read.
+    #[test]
+    fn exe_002_a_network_probes_calls_are_read_strictly() {
+        let read = |line: &str| read_calls(Probe::Raw, line);
+        assert_eq!(
+            read("{\"probe\":\"raw\",\"calls\":[[\"own\",1],[\"stand_in\",null]]}\n"),
+            Some(vec![(Call::Own, Err(1)), (Call::StandIn, Ok(()))])
+        );
+        for bad in [
+            "",
+            "\n",
+            r#"{"probe":"raw","calls":[["own",1],["stand_in",1]]}"#,
+            "{\"probe\":\"raw\",\"calls\":[]}\n",
+            "{\"probe\":\"raw\",\"calls\":[[\"own\",1]]}\n",
+            "{\"probe\":\"raw\",\"calls\":[[\"stand_in\",1],[\"own\",1]]}\n",
+            "{\"probe\":\"raw\",\"calls\":[[\"own\",1],[\"stand_in\",1],[\"own\",1]]}\n",
+            "{\"probe\":\"raw\",\"calls\":[[\"own\"],[\"stand_in\",1]]}\n",
+            "{\"probe\":\"raw\",\"calls\":[[\"own\",\"1\"],[\"stand_in\",1]]}\n",
+            "{\"probe\":\"raw\",\"calls\":[[\"own\",4294967297],[\"stand_in\",1]]}\n",
+            "{\"probe\":\"dns\",\"calls\":[[\"own\",1],[\"stand_in\",1]]}\n",
+            "{\"probe\":\"raw\",\"calls\":[[\"own\",1],[\"stand_in\",1]],\"x\":1}\n",
+            "{\"probe\":\"raw\",\"calls\":[[\"own\",1],[\"stand_in\",1]]}\n{}\n",
+            // A finished report is not what a probe on macOS prints.
+            "{\"probe\":\"raw\",\"result\":\"blocked\",\"errno\":1,\"stand_in\":null,\"left_out\":null}\n",
+        ] {
+            assert_eq!(read(bad), None, "{bad:?}");
+        }
+    }
+
+    /// The host makes calls for a network probe only, and unconfined here:
+    /// a Unix socket opens, so `unix` has no reason to give.
+    #[test]
+    fn exe_002_the_host_makes_a_network_probes_calls_and_no_others() {
+        let call = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+            Unconfined::call(&args).expect("a Unix socket opens unconfined")
+        };
+        let unix = call(&["unix", "40000"]).expect("a network probe");
+        assert_eq!(unix.before, Before::default());
+        for other in [&["fork"][..], &["connect", "80"], &["unix"], &["none"], &[]] {
+            assert!(call(other).is_none(), "{other:?}");
         }
     }
 }

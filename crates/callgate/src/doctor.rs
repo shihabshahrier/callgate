@@ -942,11 +942,48 @@ fn probes(port: u16) -> Vec<Probe> {
         Probe::Exec,
         Probe::InheritedFd,
         Probe::Connect { port },
+        // The families `connect` does not try (#620). The token is this
+        // process's, so two doctors do not meet on one abstract name.
+        Probe::UnixSocket {
+            token: unix_token(std::process::id()),
+        },
+        Probe::Dns,
+        Probe::RawSocket,
     ];
+    if cfg!(target_os = "linux") {
+        probes.extend([
+            Probe::AfAlg,
+            Probe::PacketSocket,
+            Probe::NetlinkSocket,
+            Probe::VsockSocket,
+        ]);
+    }
     if !cfg!(target_os = "macos") {
         probes.push(Probe::ParentEnv);
     }
     probes
+}
+
+/// `pid` folded into 1 to 65535, the tokens the `unix` probe takes.
+fn unix_token(pid: u32) -> u16 {
+    u16::try_from(pid % 65_535 + 1).unwrap_or(1)
+}
+
+/// What the message says of the families refused by stand-in: nothing when
+/// there is none.
+fn by_stand_in(families: &Map<String, Value>) -> String {
+    if families.is_empty() {
+        return String::new();
+    }
+    let named: Vec<String> = families
+        .iter()
+        .map(|(family, errno)| format!("`{family}` (errno {errno})"))
+        .collect();
+    format!(
+        "; refused by stand-in, because this user cannot open them without the sandbox \
+         either: {}",
+        named.join(", ")
+    )
 }
 
 /// The platform's sandbox works: the host supports it, every probe is
@@ -1005,9 +1042,16 @@ async fn sandbox_check(limits: &ScriptLimits, backend: Option<&str>) -> Check {
         .and_then(|l| l.local_addr().ok())
         .map_or(1, |a| a.port());
     let mut refused = Vec::new();
+    // Each family that was refused by its stand-in, never silently (#620).
+    let mut stand_in = Map::new();
     for probe in probes(port) {
         match sandbox.probe(probe).await {
-            Ok(report) if report.result == ProbeResult::Blocked => refused.push(probe.name()),
+            Ok(report) if report.result == ProbeResult::Blocked => {
+                refused.push(probe.name());
+                if let Some(errno) = report.stand_in {
+                    stand_in.insert(probe.name().into(), json!(errno));
+                }
+            }
             Ok(_) => {
                 return fail(
                     format!(
@@ -1029,6 +1073,8 @@ async fn sandbox_check(limits: &ScriptLimits, backend: Option<&str>) -> Check {
     }
     drop(listener);
     details.insert("probes_refused".into(), json!(refused));
+    let by_stand_in = by_stand_in(&stand_in);
+    details.insert("stand_in".into(), Value::Object(stand_in));
     let began = Instant::now();
     // A worker for the config's memory limit, as `serve` starts (#584).
     let options = PoolOptions::new(1).memory_mb(limits.memory_mb);
@@ -1116,7 +1162,7 @@ async fn sandbox_check(limits: &ScriptLimits, backend: Option<&str>) -> Check {
         );
     }
     let message = format!(
-        "a worker started in {} and ran a script in {}",
+        "a worker started in {} and ran a script in {}{by_stand_in}",
         took(startup),
         took(run)
     );

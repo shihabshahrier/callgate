@@ -24,6 +24,10 @@ nix = { workspace = true, features = ["fs", "mman", "ptrace", "process", "resour
 # sysctl of the parent_env probe (macOS).
 libc.workspace = true
 
+# The network probes' sockets, of families std does not open, without unsafe
+# code (#620).
+rustix = { workspace = true, features = ["net"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # Self-confinement before any input (ADR-007): Landlock deny-all and a seccomp
 # allowlist.

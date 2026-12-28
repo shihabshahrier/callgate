@@ -120,7 +120,7 @@ Each needs work before the gate run can pass. Until then, the first pass shows t
 
 1. **H1: the Phase 2 cases are not on `main` yet.** They are written on `test/206-redteam-phase2`: seven files under `crates/callgate-cli/tests/it/redteam/`, one per attack class, with their rows in `redteam.md`. Those are approval forgery, run-taint evasion, conversation-id evasion, resume-token tampering, the rug pull, budget bypasses, and I2's canary sweep. That branch's pull request brings them. A case that fails there gets either a `test-change:` commit with its reason, where `main` has moved under the test, or an issue that holds the gate, where it is a hole.
 2. **H5: the scenario test does not exist yet.** The tester writes it in `crates/callgate-cli/tests/it/leak_scenario.rs`. The nearest tests now are `run_taint::gat_004_the_github_leak_replay_asks_for_the_pull_request` with its legitimate twin, and `plan_preview::app_001_bikroybuddys_leak_script_raises_one_request`. H5 fails, as a step that selected no test, until it lands.
-3. **I8 covers TCP and UDP only.** testing.md's I8 suite also names Unix sockets, DNS, `AF_ALG` and raw sockets. The sandbox probe (`callgate-confine`'s `Connect`) tries a TCP connect and a UDP datagram. Red tests for the other families are on `test/206-i8-network-probes`, and the probes they need are #620. H9 fails on each family's group until both land.
+3. **I8 covered TCP and UDP only; closed by #620.** testing.md's I8 suite also names Unix sockets, DNS, `AF_ALG` and raw sockets, and the sandbox probe (`callgate-confine`'s `Connect`) tries a TCP connect and a UDP datagram. The other families have their own probes and tests since #620.
 
 ## The runs
 
