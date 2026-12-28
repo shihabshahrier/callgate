@@ -315,6 +315,9 @@ Re-runs a recorded script against its recorded results and compares its output w
 | `config_invalid` | 1 | No config is found, or it is not valid |
 | `io_error` | 1 | The journal or the secrets backend cannot be read, or the sandbox cannot start |
 | `store_newer` | 1 | As in "Shared conventions" |
+| `interrupted` | 130 or 143 | Ctrl-C (130) or SIGTERM (143) stopped the replay; its worker was ended |
+
+**Ctrl-C and SIGTERM** (#629). The worker replay starts leads a process group of its own, so a terminal's Ctrl-C reaches replay only. Replay then ends its worker and exits `130` (`143` on SIGTERM), with the shared `interrupted` error: on stderr, and as the `--json` document. What it printed before stays, and it prints no result for the replay it did not finish; it never writes to the journal.
 
 ## `callgate approvals`
 
