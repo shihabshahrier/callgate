@@ -20,6 +20,7 @@ use std::fmt;
 use std::time::Duration;
 
 use callgate_journal::ApprovalRow;
+use callgate_proto::private_key::private_key;
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
@@ -138,6 +139,12 @@ impl AnswerForm {
             )));
         }
         let not_json = || AnswerRefused::new("the answer is not a JSON object");
+        // It can read as another value, or not at all (#588).
+        if let Some(name) = private_key(bytes) {
+            return Err(AnswerRefused::new(format!(
+                "the answer has a key serde_json keeps for itself, `{name}`"
+            )));
+        }
         // A repeated key would otherwise read as its last value.
         serde_json::from_slice::<NoRepeatedKey>(bytes).map_err(|error| {
             if error.is_data() {
@@ -851,6 +858,29 @@ mod tests {
                 String::from_utf8_lossy(bytes)
             );
         }
+    }
+
+    /// #588, criterion 3: an answer whose constraints hold serde_json's own
+    /// key for a number is refused, wherever the key is and however it is
+    /// escaped, never read as a number.
+    #[test]
+    fn app_005_an_answer_with_the_number_key_is_refused() {
+        for constraints in [
+            r#"{"$serde_json::private::Number":"12"}"#,
+            r#"{"order":"o-1","$serde_json::private::Number":"x"}"#,
+            r#"{"order":{"$serde_json::private::Number":"12"}}"#,
+            r#"{"order":{"\u0024serde_json::private::Number":"12"}}"#,
+        ] {
+            let bytes = format!(
+                r#"{{"id":"apr_1","answer":"grant","item":1,"scope":"run","constraints":{constraints}}}"#
+            );
+            let refused = AnswerForm::parse(bytes.as_bytes()).expect_err(constraints);
+            // Its own reason, and nothing of the answer.
+            assert!(refused.to_string().contains("a key"), "{refused}");
+            assert!(!refused.to_string().contains("o-1"), "{refused}");
+        }
+        let fine = br#"{"id":"apr_1","answer":"grant","item":1,"scope":"run","constraints":{"order":"$serde_json::private::Number","amount":12}}"#;
+        AnswerForm::parse(fine).expect("a value is no key");
     }
 
     /// #403, criterion 4: a plan's item from before #403 has no
