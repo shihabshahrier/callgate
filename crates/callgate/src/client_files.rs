@@ -1,6 +1,6 @@
 //! Where the server entries are in an MCP client's config file, for
 //! `callgate init` (CON-002, #17): the byte spans of the entries in JSON,
-//! JSONC and TOML, and the edits that take imported entries out and put one
+//! JSONC, TOML and goose's YAML ([`yaml`]), and the edits that take imported entries out and put one
 //! callgate entry in their place, or put them back for `--undo`.
 //!
 //! An entry is its key (JSON) or its header (TOML) through the last line of
@@ -13,7 +13,8 @@
 //! file strictly, and checks that the edited text reads as it means to
 //! (8109468138, point 1). Client files are untrusted input. Every function
 //! takes any text without panicking, in time linear in its length, and the
-//! fuzz targets `init_jsonc_spans` and `init_toml_spans` check the edits.
+//! fuzz targets `init_jsonc_spans`, `init_toml_spans` and `init_yaml_spans`
+//! check the edits.
 
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -21,6 +22,25 @@ use std::ops::Range;
 use serde_json::Value;
 use toml_parser::parser::{Event, EventKind, RecursionGuard, parse_document};
 use toml_parser::{ParseError, Raw, Source};
+
+pub mod yaml;
+
+/// goose's system file, `/etc/goose/config.yaml` on a Unix-like system,
+/// which a test cannot write: in a build for tests (`test-hooks`) only,
+/// `CALLGATE_TEST_GOOSE_SYSTEM_CONFIG` names it instead, as goose's own
+/// tests do with `GOOSE_TEST_SYSTEM_CONFIG_PATH` (8115030105). `None` in
+/// every other build, and when the variable is unset.
+#[must_use]
+pub fn test_goose_system_config() -> Option<std::path::PathBuf> {
+    #[cfg(feature = "test-hooks")]
+    {
+        std::env::var_os("CALLGATE_TEST_GOOSE_SYSTEM_CONFIG").map(std::path::PathBuf::from)
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    {
+        None
+    }
+}
 
 // --- JSONC ---------------------------------------------------------------------------
 

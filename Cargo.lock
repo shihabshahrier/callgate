@@ -665,6 +665,7 @@ dependencies = [
  "reqwest",
  "rmcp",
  "rustix",
+ "saphyr-parser",
  "serde",
  "serde_json",
  "sha2 0.11.1",
