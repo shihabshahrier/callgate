@@ -1043,6 +1043,27 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
     let loaded_config = load_rendered(&files, &servers, options.store, &config_path, &config_text)?;
     let planned_config = entry_config(&config_path)?;
     let rewirings = plan_rewiring(&files, &planned_config)?;
+    // The two checks that only read, before the dry run's branch too
+    // (8161570990). The config is still created new, so a file that appears
+    // meanwhile is not replaced.
+    if config_path.exists() {
+        return Err(Failure::new(
+            codes::CONFIG_EXISTS,
+            format!(
+                "{} exists; callgate init writes a new config and never merges into one; move \
+                 it away or pass --config <another file>",
+                config_path.display()
+            ),
+        ));
+    }
+    check_secrets(
+        options.store,
+        &config_path,
+        &config_text,
+        &secrets,
+        &inputs,
+        &again(options),
+    )?;
     if options.dry_run {
         if !secrets.is_empty() {
             report.line(format_args!(
@@ -1089,16 +1110,6 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
         return Ok(());
     }
 
-    if config_path.exists() {
-        return Err(Failure::new(
-            codes::CONFIG_EXISTS,
-            format!(
-                "{} exists; callgate init writes a new config and never merges into one; move \
-                 it away or pass --config <another file>",
-                config_path.display()
-            ),
-        ));
-    }
     // Removed again if the config is not written (#183).
     let directories = NewDirectories::create(&config_path)?;
     let entry_config = entry_config(&config_path)?;
@@ -1109,14 +1120,7 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
     } else {
         plan_rewiring(&files, &entry_config)?
     };
-    let stored = store_secrets(
-        options.store,
-        &config_path,
-        &config_text,
-        &secrets,
-        &inputs,
-        &again(options),
-    )?;
+    let stored = store_secrets(options.store, &config_text, &secrets)?;
     if let Err(error) = write_new(&config_path, config_text.as_bytes(), None) {
         forget(&stored);
         return Err(Failure::io(format!(
@@ -1509,8 +1513,9 @@ fn print_skipped(skipped: &[Skipped], report: &mut Report) {
     }
 }
 
-/// Makes sure every secret is in `store`: stores them in the keychain, or,
-/// for `env` and `file`, says what to add and stops when one is missing,
+/// The checks of the secrets that only read, made before anything is
+/// written, by the dry run too (8161570990): for `env` and `file`, every
+/// secret must be in `store` already, or this says what to add and stops,
 /// then to run `again`. Those two cannot create the keys `serve` needs for
 /// the config at `config_path` (`config_text`): the journal MAC key once it
 /// refers to a secret, and the approval, resume and result keys once it
@@ -1519,15 +1524,15 @@ fn print_skipped(skipped: &[Skipped], report: &mut Report) {
 /// writes them to itself.
 /// A VS Code input (`inputs`) has no value to store: the store must hold it
 /// already, or `init` says how to add it and stops (answer 2 of 8109468138).
-/// The names stored, so a later failure can remove them.
-fn store_secrets(
+/// The keychain is read only for those.
+fn check_secrets(
     store: Store,
     config_path: &Path,
     config_text: &str,
     secrets: &[&Setting],
     inputs: &[&SecretName],
     again: &str,
-) -> Result<Vec<SecretName>, Failure> {
+) -> Result<(), Failure> {
     let settings = config::secrets_settings(config_text.as_bytes());
     let wanted: Vec<(&SecretName, &SecretString)> = secrets
         .iter()
@@ -1544,7 +1549,7 @@ fn store_secrets(
         Err(_) => vec![JOURNAL_MAC],
     };
     if wanted.is_empty() && inputs.is_empty() && keys.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     match store {
         Store::Env => {
@@ -1565,7 +1570,7 @@ fn store_secrets(
                     .filter_map(|key| key_line(Store::Env, Some(&env), *key)),
             );
             if lines.is_empty() {
-                return Ok(Vec::new());
+                return Ok(());
             }
             let mut message = format!(
                 "the `env` store needs these variables; export them (each secret with its \
@@ -1611,7 +1616,7 @@ fn store_secrets(
                     .filter_map(|key| key_line(Store::File, reader, *key)),
             );
             if lines.is_empty() {
-                return Ok(Vec::new());
+                return Ok(());
             }
             let mut message = format!(
                 "the `file` store needs these lines in {} (each secret with its value from your \
@@ -1625,39 +1630,66 @@ fn store_secrets(
             Err(Failure::new(codes::SECRET_MISSING, message))
         }
         Store::Keychain => {
+            if inputs.is_empty() {
+                return Ok(());
+            }
             let backend = callgate::secrets::open(&settings)
                 .map_err(|error| Failure::new(error.code(), error.to_string()))?;
             let keychain = backend.store();
-            // Checked before anything is stored, so a stop stores nothing.
             let absent: Vec<String> = inputs
                 .iter()
                 .filter(|name| block_on(keychain.get(name, None)).is_err())
                 .map(|name| format!("callgate secrets set {name}  # {INPUT_NOTE}"))
                 .collect();
-            if !absent.is_empty() {
-                let mut message = format!(
-                    "the keychain needs these secrets, which a client file holds no value for; \
-                     set each, then run `{again}` again:"
-                );
-                for line in absent {
-                    let _ = write!(message, "\n  {line}");
-                }
-                return Err(Failure::new(codes::SECRET_MISSING, message));
+            if absent.is_empty() {
+                return Ok(());
             }
-            let mut stored = Vec::new();
-            for (name, value) in wanted {
-                let value = SecretString::from(value.expose_secret().to_owned());
-                if let Err(error) = block_on(keychain.put(name, None, value)) {
-                    for name in &stored {
-                        let _ = block_on(keychain.delete(name, None));
-                    }
-                    return Err(Failure::new(error.code(), error.to_string()));
-                }
-                stored.push(name.clone());
+            let mut message = format!(
+                "the keychain needs these secrets, which a client file holds no value for; \
+                 set each, then run `{again}` again:"
+            );
+            for line in absent {
+                let _ = write!(message, "\n  {line}");
             }
-            Ok(stored)
+            Err(Failure::new(codes::SECRET_MISSING, message))
         }
     }
+}
+
+/// Stores the secrets in the keychain, once [`check_secrets`] has passed;
+/// the `env` and `file` stores hold them already. The names stored, so a
+/// later failure can remove them.
+fn store_secrets(
+    store: Store,
+    config_text: &str,
+    secrets: &[&Setting],
+) -> Result<Vec<SecretName>, Failure> {
+    let wanted: Vec<(&SecretName, &SecretString)> = secrets
+        .iter()
+        .filter_map(|setting| match setting {
+            Setting::Secret { name, value } => Some((name, value)),
+            _ => None,
+        })
+        .collect();
+    if store != Store::Keychain || wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let settings = config::secrets_settings(config_text.as_bytes());
+    let backend = callgate::secrets::open(&settings)
+        .map_err(|error| Failure::new(error.code(), error.to_string()))?;
+    let keychain = backend.store();
+    let mut stored = Vec::new();
+    for (name, value) in wanted {
+        let value = SecretString::from(value.expose_secret().to_owned());
+        if let Err(error) = block_on(keychain.put(name, None, value)) {
+            for name in &stored {
+                let _ = block_on(keychain.delete(name, None));
+            }
+            return Err(Failure::new(error.code(), error.to_string()));
+        }
+        stored.push(name.clone());
+    }
+    Ok(stored)
 }
 
 /// What a VS Code input's line says it is.
