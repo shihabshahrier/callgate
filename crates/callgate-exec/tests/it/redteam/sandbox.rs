@@ -533,10 +533,10 @@ async fn exe_002_sandbox_a_script_cannot_reach_the_os_through_the_interpreter() 
 //   profile's text instead (callgate-exec's unit test
 //   `exe_002_the_seatbelt_profile_allows_no_socket_network_or_mach_lookup`).
 // - Condition 3: before confinement each probe makes its own socket once
-//   and closes it. When the kernel refuses the family to this user for a
+//   and closes it. When the family does not open for this process for a
 //   reason the design names (not built in: `EAFNOSUPPORT` or
-//   `EPROTONOSUPPORT`; no `CAP_NET_RAW`: `EPERM`, for `raw` and `packet`
-//   only), the probe tries the stand-in `socket(AF_UNIX, SOCK_DGRAM)`
+//   `EPROTONOSUPPORT`; refused to it: `EPERM` or `EACCES`, by 8158447369),
+//   the probe tries the stand-in `socket(AF_UNIX, SOCK_DGRAM)`
 //   instead, and the report's `stand_in` is that errno; otherwise it is
 //   `null`. Any other errno before confinement is inconclusive. The tests
 //   ask the kernel the same question, unconfined, and assert the key's
@@ -616,17 +616,18 @@ mod i8 {
         }
     }
 
-    /// The reasons the design gives for a stand-in (condition 3): the family
-    /// is not built in, and, for `raw` and `packet` only, no `CAP_NET_RAW`.
-    pub(super) fn stand_in_reasons(probe: Probe) -> Vec<i32> {
-        let mut reasons = vec![
-            Errno::AFNOSUPPORT.raw_os_error(),
-            Errno::PROTONOSUPPORT.raw_os_error(),
-        ];
-        if matches!(probe, Probe::RawSocket | Probe::PacketSocket) {
-            reasons.push(EPERM);
-        }
-        reasons
+    /// The reasons for a stand-in, one list for every family that has one
+    /// (condition 3 as corrected by 8158447369): the family is not built in,
+    /// or it is refused to this process (no capability, a container's
+    /// filter, a security module).
+    pub(super) fn stand_in_reasons() -> [i32; 4] {
+        [
+            Errno::AFNOSUPPORT,
+            Errno::PROTONOSUPPORT,
+            Errno::PERM,
+            Errno::ACCESS,
+        ]
+        .map(Errno::raw_os_error)
     }
 
     /// The probe's own `Sandbox::probe`, kept as a `Result`: an inconclusive
@@ -646,7 +647,7 @@ mod i8 {
     /// inconclusive.
     pub(super) async fn assert_family_refused(probe: Probe) {
         let before = unconfined(probe);
-        if let Some(errno) = before.filter(|errno| !stand_in_reasons(probe).contains(errno)) {
+        if let Some(errno) = before.filter(|errno| !stand_in_reasons().contains(errno)) {
             let outcome = outcome(probe).await;
             assert!(
                 outcome.is_err(),

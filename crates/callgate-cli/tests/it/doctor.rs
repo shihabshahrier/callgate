@@ -2757,18 +2757,20 @@ async fn exe_002_doctor_runs_the_network_probes_and_names_each_stand_in() {
         );
     }
 
-    let not_built_in = [
-        rustix::io::Errno::AFNOSUPPORT.raw_os_error(),
-        rustix::io::Errno::PROTONOSUPPORT.raw_os_error(),
-    ];
-    let no_cap_net_raw = rustix::io::Errno::PERM.raw_os_error();
+    // Condition 3 as corrected by 8158447369: not built in, or refused to
+    // this process.
+    let reasons = [
+        rustix::io::Errno::AFNOSUPPORT,
+        rustix::io::Errno::PROTONOSUPPORT,
+        rustix::io::Errno::PERM,
+        rustix::io::Errno::ACCESS,
+    ]
+    .map(rustix::io::Errno::raw_os_error);
     let mut want = serde_json::Map::new();
     for (name, before) in families_unconfined() {
         let Some(errno) = before else { continue };
-        let reason = not_built_in.contains(&errno)
-            || (errno == no_cap_net_raw && matches!(name, "raw" | "packet"));
         assert!(
-            reason,
+            reasons.contains(&errno),
             "`{name}`'s own call gives errno {errno} here, no reason for a stand-in: its probe \
              is inconclusive on this host (redteam/sandbox.rs holds that case)"
         );

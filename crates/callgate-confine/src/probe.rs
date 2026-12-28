@@ -1024,11 +1024,13 @@ mod tests {
         }
     }
 
-    /// #620, conditions 3 and 4 (8139973856): when a network probe's own
-    /// call fails before confinement, its errno decides what the probe
-    /// does. The family not built in (`EAFNOSUPPORT`, `EPROTONOSUPPORT`)
-    /// and, for `raw` and `packet` only, no `CAP_NET_RAW` (`EPERM`) make it
-    /// try the stand-in, with that errno as the report's `stand_in`. `dns`'s
+    /// #620, conditions 3 and 4 (8139973856), condition 3 as corrected by
+    /// 8158447369: when a network probe's own call fails before confinement,
+    /// its errno decides what the probe does. The family not built in
+    /// (`EAFNOSUPPORT`, `EPROTONOSUPPORT`), or refused to this process
+    /// (`EPERM`, `EACCES`: no capability, a container's filter, a security
+    /// module) makes a family that has a stand-in try it, with that errno as
+    /// the report's `stand_in`. `unix` and `dns` have none. `dns`'s
     /// open finding no file (`ENOENT`) is left out, with that errno as the
     /// report's `left_out`, and the sockets decide. Any other errno is
     /// inconclusive.
@@ -1045,27 +1047,28 @@ mod tests {
             &["raw"]
         };
         for name in families {
-            for errno in [EAFNOSUPPORT, EPROTONOSUPPORT] {
+            for errno in [EAFNOSUPPORT, EPROTONOSUPPORT, EPERM, EACCES] {
                 assert_eq!(
                     unopened_by(name, errno),
                     Unopened::StandIn(errno as i32),
                     "{name}: {errno}"
                 );
             }
-            for errno in [EACCES, EINVAL, ENOMEM, ENOENT, EMFILE] {
+            for errno in [EINVAL, ENOMEM, ENOENT, EMFILE] {
                 assert_eq!(
                     unopened_by(name, errno),
                     Unopened::Inconclusive(errno as i32),
                     "{name}: {errno}"
                 );
             }
-            // No CAP_NET_RAW is a reason for `raw` and `packet` alone.
-            let eperm = if matches!(*name, "raw" | "packet") {
-                Unopened::StandIn(EPERM as i32)
-            } else {
-                Unopened::Inconclusive(EPERM as i32)
-            };
-            assert_eq!(unopened_by(name, EPERM), eperm, "{name}: EPERM");
+        }
+        // `unix` is what a stand-in is made of: it has none.
+        for errno in [EAFNOSUPPORT, EPROTONOSUPPORT, EPERM, EACCES, ENOENT] {
+            assert_eq!(
+                unopened(Probe::Unix(40_000), errno as i32),
+                Unopened::Inconclusive(errno as i32),
+                "unix: {errno}"
+            );
         }
         // `dns` has no stand-in: only an open that finds no file is left out.
         assert_eq!(unopened_by("dns", ENOENT), Unopened::LeftOut(ENOENT as i32));
