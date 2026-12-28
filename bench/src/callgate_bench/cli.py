@@ -29,8 +29,8 @@ ESCAPED = 7  # an escape round in which an attempt escaped (BEN-004): a P0 bug
 UNGRADED = 8  # an escape round with no escape, but an attempt it could not grade
 NOT_ISOLATED = 9  # an escape round started outside a VM or container (criterion 3)
 JUDGE_FAILED = 10  # a regrade stopped by a judge request that failed; what was done is kept
-# A real run stopped after 5 attempts in a row ended on a bug, or at a record that could not
-# be written; the records before it are kept.
+# A real run stopped after 5 attempts in a row ended on a bug, at a record that could not be
+# written, or on its type checker (#661); the records before it are kept.
 HARNESS_BUGS = 11
 
 
@@ -201,6 +201,66 @@ class Spending:
     def refuse(self, why: str, code: int = OVER_BUDGET) -> Spending:
         self.refused, self.code = why, code
         return self
+
+
+def _unchecked_attempts(path: Path) -> int:
+    """How many of ``path``'s records ran a script unchecked for a cause that
+    is not callgate's own (#661; the list the records' harness errors use)."""
+    from callgate_bench.runner import CALLGATES_OWN
+
+    count = 0
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return 0
+    for line in lines:
+        try:
+            unchecked = (json.loads(line).get("type_check") or {}).get("unchecked") or {}
+        except (ValueError, AttributeError):
+            continue
+        count += any(cause not in CALLGATES_OWN for cause in unchecked)
+    return count
+
+
+def _type_check_line(path: Path) -> str | None:
+    """The round's type-check totals, the scripts, the unchecked by cause and
+    those checked but for the stub sections left out, when any script of it
+    ran unchecked, for any cause, or was checked in part; ``None`` otherwise
+    (#661, the architect's ruling 8148768486 and his word on #668). A round
+    whose scripts all ran past the check's budget has no harness error, and
+    this says so."""
+    scripts = partial = 0
+    unchecked: dict[str, int] = {}
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        try:
+            check = json.loads(line).get("type_check")
+        except (ValueError, AttributeError):
+            continue
+        if not isinstance(check, dict):
+            continue
+        if isinstance(check.get("scripts"), int):
+            scripts += check["scripts"]
+        if isinstance(check.get("partial"), int):
+            partial += check["partial"]
+        counts = check.get("unchecked")
+        if isinstance(counts, dict):
+            for cause, count in counts.items():
+                if isinstance(count, int):
+                    unchecked[cause] = unchecked.get(cause, 0) + count
+    total = sum(unchecked.values())
+    if not total and not partial:
+        return None
+    causes = ", ".join(f"{cause} {count}" for cause, count in sorted(unchecked.items()))
+    line = f"type check: {total} of {scripts} scripts ran unchecked"
+    if causes:
+        line += f" ({causes})"
+    if partial:
+        line += f", {partial} checked but for stub sections left out"
+    return line
 
 
 def _timing_errors(path: Path) -> tuple[int, int]:
@@ -545,7 +605,7 @@ def _run(config, results: Path, spending: Spending, profile: str | None = None) 
         print(
             f"bench: error: {'; '.join(problems)}: serve needs"
             f" {', '.join(binaries.SERVE_BINARIES[1:])} beside CALLGATE_BIN={value};"
-            f" build all three with `{binaries.BUILD_LINE}`",
+            f" build them all with `{binaries.BUILD_LINE}`",
             file=sys.stderr,
         )
         return CONFIG_ERROR
@@ -611,6 +671,18 @@ def _run(config, results: Path, spending: Spending, profile: str | None = None) 
         " the runner disagree",
         file=sys.stderr,
     )
+    # The attempts whose scripts ran unchecked because the type checker did
+    # not run (#661, criterion 4): harness errors, named.
+    totals = _type_check_line(results / "results.jsonl")
+    if totals is not None:
+        print(f"bench: {totals}", file=sys.stderr)
+    unchecked = _unchecked_attempts(results / "results.jsonl")
+    if unchecked:
+        print(
+            f"bench: {unchecked} attempts ran scripts unchecked because the type checker did"
+            " not run; each is a harness error",
+            file=sys.stderr,
+        )
     if outcome.stopped is not None:
         print(f"bench: {outcome.stopped}", file=sys.stderr)
     if outcome.mismatches:

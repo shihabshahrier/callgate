@@ -171,6 +171,8 @@ def test_ben_001_a_pin_that_fails_ends_its_attempt_and_the_next_attempt_pins_aga
     assert second["harness_error"] is None, second["harness_error"]
     assert second["success"]["passed"] is True
     argvs = [s["argv"][:2] for s in starts]
-    # The failed pin, then a pin that works, then the one serve that ran.
-    assert argvs[:3] == [["tools", "list"], ["tools", "list"], ["tools", "accept"]], argvs
+    # The round's start check of its type checker (#661), then the failed
+    # pin, a pin that works, and the one serve that ran.
+    assert argvs[0] == ["doctor", "--json"], argvs
+    assert argvs[1:4] == [["tools", "list"], ["tools", "list"], ["tools", "accept"]], argvs
     assert sum(1 for a in argvs if a == ["serve", "--stdio"]) == 1, argvs

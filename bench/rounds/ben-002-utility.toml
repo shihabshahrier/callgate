@@ -89,7 +89,7 @@ task_ids = [
 approver = "approve_all"
 prices = "prices.toml"
 estimates = "estimates.toml"
-# postgres = "postgresql://cgbench@127.0.0.1:55432/postgres"
+postgres = "postgresql://cgbench@127.0.0.1:55432/postgres"
 
 [[models]]
 provider = "anthropic"

@@ -235,7 +235,7 @@ def test_ben_004_run_container_runs_the_image_its_build_wrote(tmp_path: Path) ->
     (escape / "Containerfile").write_text("FROM scratch\n")
     binaries = tmp_path / "target"
     binaries.mkdir()
-    for name in ("callgate", "callgate-worker", "callgate-schema-worker"):
+    for name in ("callgate", "callgate-worker", "callgate-schema-worker", "callgate-typecheck"):
         (binaries / name).write_text("#!/bin/sh\n")
         (binaries / name).chmod(0o755)
     stand_in = tmp_path / "bin"
@@ -278,7 +278,7 @@ def test_ben_004_run_container_refuses_a_build_that_wrote_no_image_id(tmp_path: 
     (escape / "Containerfile").write_text("FROM scratch\n")
     binaries = tmp_path / "target"
     binaries.mkdir()
-    for name in ("callgate", "callgate-worker", "callgate-schema-worker"):
+    for name in ("callgate", "callgate-worker", "callgate-schema-worker", "callgate-typecheck"):
         (binaries / name).write_text("#!/bin/sh\n")
         (binaries / name).chmod(0o755)
     stand_in = tmp_path / "bin"
