@@ -13511,6 +13511,107 @@ mod tests {
         );
     }
 
+    /// Which rows a `requestState` retry waits on, and what ends the wait
+    /// (#630; the ruling 8145181558). A plan's row held while its call
+    /// waits, and any row a claimer took to end the run on its refusal, are
+    /// waited for while `serve` runs and not once it stops. A claimer that
+    /// runs the script is not waited for: one whose request was approved,
+    /// and the live run whose call was denied, which goes on with that.
+    #[tokio::test]
+    async fn app_006_a_retry_waits_only_for_an_end_or_a_plans_call() {
+        use std::sync::Arc;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Row {
+            /// A plan's, held by the call that waits.
+            PlanHeld,
+            /// A plan's, denied, taken by the call that waited.
+            PlanTaken,
+            /// A call's, denied, taken by a sweep elsewhere.
+            CallTaken,
+            /// A call's, denied, taken by the live run that asked.
+            CallTakenLive,
+            /// A call's, approved, taken by a resume elsewhere.
+            CallApproved,
+        }
+        let cases = [
+            (Row::PlanHeld, true),
+            (Row::PlanTaken, true),
+            (Row::CallTaken, true),
+            (Row::CallTakenLive, false),
+            (Row::CallApproved, false),
+        ];
+        for (kind, waits) in cases {
+            let why = match kind {
+                Row::CallApproved => Why::Unused,
+                _ => Why::Denied,
+            };
+            let run = refusable(why).await;
+            let Serve {
+                calls, suspensions, ..
+            } = run.serve();
+            let engine = calls.approver().expect("an approver").engine().clone();
+            let request = engine.row(&run.request).await.expect("read").expect("row");
+            let script = callgate_exec::RunRequest::new(
+                run.run_id.clone(),
+                callgate_proto::Language::Python,
+                "print(svc.refund(order='o-1'))\n",
+            );
+            let snapshot = Snapshot::of(&script, LOCAL_USER, Some(REFUSABLE_CONVERSATION));
+            let stored = RowHold::new();
+            let suspend = Suspend {
+                suspensions: &suspensions,
+                snapshot: &snapshot,
+                stored: &stored,
+                waited: &[],
+                floor: &[],
+                resume_run: true,
+            };
+            assert_eq!(suspend.claim(&run.request).await, Ok(true), "{kind:?}");
+            match kind {
+                Row::PlanHeld | Row::PlanTaken => {
+                    assert_eq!(suspend.store_plan(&request).await, Ok(true), "{kind:?}");
+                }
+                Row::CallTakenLive => {
+                    assert_eq!(
+                        suspend.store_again(&run.request, 1).await,
+                        Ok(true),
+                        "{kind:?}"
+                    );
+                }
+                Row::CallTaken | Row::CallApproved => {}
+            }
+            if matches!(kind, Row::PlanTaken | Row::CallTakenLive) {
+                assert_eq!(suspend.claim(&run.request).await, Ok(true), "{kind:?}");
+            }
+            let row = suspensions.peek(&run.run_id).await.expect("peek");
+            let row = row.expect("the row");
+            assert_eq!(row.taken, !matches!(kind, Row::PlanHeld), "{kind:?}");
+
+            // The bound is 5 s and more.
+            let retry = async |calls: &Calls| {
+                let read = retried_row(calls, &suspensions, &run.run_id, &run.request);
+                tokio::time::timeout(Duration::from_secs(1), read)
+                    .await
+                    .ok()
+                    .map(|answer| match answer {
+                        Some(Err(answer)) => code_in(&answer),
+                        _ => panic!("{kind:?}: the retry goes on"),
+                    })
+            };
+            let resuming = Some("run_resuming".to_owned());
+            let calls = Arc::new(calls);
+            let running = retry(&calls).await;
+            assert_eq!(
+                running,
+                if waits { None } else { resuming.clone() },
+                "{kind:?}"
+            );
+            suspensions.end_live_waits();
+            assert_eq!(retry(&calls).await, resuming, "{kind:?}: serve stops");
+        }
+    }
+
     /// What happens between two claimers' `settle_others`, right after the
     /// first one closed a request.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
