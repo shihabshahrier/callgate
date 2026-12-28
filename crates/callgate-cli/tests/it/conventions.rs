@@ -14,7 +14,7 @@ use crate::support::{Run, callgate, callgate_with_env};
 /// `tools list|search|show`, `runs list|show`, `secrets set|list|rm` and
 /// `check`; each feature's own tests check that its command exists. Each
 /// entry is the command's words and whether it has subcommands.
-fn commands() -> Vec<(Vec<String>, bool)> {
+pub(crate) fn commands() -> Vec<(Vec<String>, bool)> {
     let dir = tempfile::tempdir().expect("dir");
     let mut found = Vec::new();
     let mut queue: Vec<Vec<String>> = vec![Vec::new()];

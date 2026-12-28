@@ -1224,10 +1224,7 @@ fn write_first_lock(config_path: &Path, loaded: callgate::config::Loaded, report
         ));
         return;
     }
-    let first = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    let first = match crate::runtime::multi_thread() {
         Ok(runtime) => {
             let first = runtime.block_on(callgate::tools::first_lock(loaded));
             runtime.shutdown_background();
