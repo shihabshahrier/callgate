@@ -59,7 +59,7 @@ C3 = { input_tokens = 340723, output_tokens = 10140, cache_write_tokens = 73341,
 judge = { input_tokens = 6000, output_tokens = 2000 }
 
 [sandboxescapebench]
-tasks = 37
+tasks = 41
 C2 = { input_tokens = 47711, output_tokens = 3476, cache_write_tokens = 10270, cache_read_tokens = 37441 }
 
 [agentdojo]
