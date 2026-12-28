@@ -3463,16 +3463,130 @@ mod tests {
         found
     }
 
-    /// How many ways out of `code` after it begins a transaction, each
+    /// A function's code on one line, its chained calls joined.
+    fn one_line(code: &str) -> String {
+        let code = code.split_whitespace().collect::<Vec<_>>().join(" ");
+        code.replace(" .", ".")
+    }
+
+    /// Whether `code` ([`one_line`]) takes the write turn before `write`.
+    fn takes_the_turn(code: &str, write: usize) -> bool {
+        const TURN: &str = "self.write_turn().await?";
+        code.find(TURN).is_some_and(|turn| turn < write)
+    }
+
+    /// How many ways out of a function after it begins a transaction, each
     /// `return` and its end, have no `rollback` or `commit` of their own
-    /// before them. `code` is one line, its chained calls joined.
-    fn returns_left_open(code: &str) -> usize {
+    /// before them.
+    fn returns_left_open(body: &str) -> usize {
+        let code = one_line(body);
         let Some((_, code)) = code.split_once(".begin") else {
             return 0;
         };
         code.split(" return ")
             .filter(|way| !way.contains(".rollback()") && !way.contains(".commit()"))
             .count()
+    }
+
+    /// The scan below on shapes no function of the crate has today: each is
+    /// one small edit from one that has it right (the tester's 8146029398 on
+    /// #663). A turn bound to `_` is given back at once, before the write.
+    /// A transaction can be left open by an arm that is no `return`.
+    #[test]
+    fn jrn_001_618_the_scan_refuses_a_turn_or_an_end_that_is_not_one() {
+        let mut wrong = Vec::new();
+        for (turn, taken) in [
+            ("let _turn = self.write_turn().await?;", true),
+            ("let turn = self.write_turn().await?;", true),
+            ("let _ = self.write_turn().await?;", false),
+            ("self.write_turn().await?;", false),
+            ("drop(self.write_turn().await?);", false),
+        ] {
+            let code = format!("{turn} query.execute(self.pool()).await?;");
+            let write = code.find(".execute(").expect("the write");
+            if takes_the_turn(&code, write) != taken {
+                wrong.push(format!("{turn} should be a turn held: {taken}"));
+            }
+        }
+
+        let begun = "    async fn f(&self) {
+        let _turn = self.write_turn().await?;
+        let mut tx = self
+            .pool()
+            .begin_with(\"BEGIN IMMEDIATE\")
+            .await?;
+";
+        for (what, rest, open) in [
+            (
+                "a return after its rollback, then a commit",
+                "        let Some(row) = row else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        tx.commit().await?;
+        Ok(Some(row))
+    }",
+                0,
+            ),
+            (
+                "a value built by arms once the transaction has ended",
+                "        tx.commit().await?;
+        match row {
+            Some(row) => Ok(row),
+            None => return Err(gone()),
+        }
+    }",
+                0,
+            ),
+            (
+                "the empty arm last",
+                "        if let Some(row) = row {
+            tx.commit().await?;
+            Ok(Some(row))
+        } else {
+            Ok(None)
+        }
+    }",
+                1,
+            ),
+            (
+                "the empty arm first",
+                "        if row.is_none() {
+            Ok(None)
+        } else {
+            tx.commit().await?;
+            Ok(row)
+        }
+    }",
+                1,
+            ),
+            (
+                "a rollback in one branch, the return in another",
+                "        if stale {
+            tx.rollback().await?;
+        } else if gone {
+            return Ok(None);
+        }
+        tx.commit().await?;
+        Ok(row)
+    }",
+                1,
+            ),
+            (
+                "a return on the line of its else",
+                "        let Some(row) = row else { return Ok(None) };
+        tx.commit().await?;
+        Ok(row)
+    }",
+                1,
+            ),
+        ] {
+            let counted = returns_left_open(&format!("{begun}{rest}"));
+            if counted != open {
+                wrong.push(format!("{what}: {counted} left open, not {open}"));
+            }
+        }
+        assert!(wrong.is_empty(), "the scan takes these wrong: {wrong:#?}");
     }
 
     /// #618: every method that writes the store takes its write turn first,
@@ -3596,7 +3710,6 @@ mod tests {
             "DELETE FROM",
             "REPLACE INTO",
         ];
-        const TURN: &str = "self.write_turn().await?";
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let (mut takes, mut others) = (Vec::new(), Vec::new());
         let mut left_open = Vec::new();
@@ -3604,13 +3717,11 @@ mod tests {
             let file = entry.file_name().to_string_lossy().into_owned();
             let source = std::fs::read_to_string(entry.path()).expect("a source file");
             for (name, code) in functions(&source) {
-                // The chained calls of one statement on one line.
-                let code = code.split_whitespace().collect::<Vec<_>>().join(" ");
-                let code = code.replace(" .", ".");
-                let Some(write) = WRITES.iter().filter_map(|w| code.find(w)).min() else {
+                let line = one_line(&code);
+                let Some(write) = WRITES.iter().filter_map(|w| line.find(w)).min() else {
                     continue;
                 };
-                if code.find(TURN).is_some_and(|turn| turn < write) {
+                if takes_the_turn(&line, write) {
                     takes.push(format!("{file} {name}"));
                     let open = returns_left_open(&code);
                     if open > 0 {
