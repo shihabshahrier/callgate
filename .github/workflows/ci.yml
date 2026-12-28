@@ -690,13 +690,14 @@ jobs:
   # dispatch, after the pass so it never adds to its jobs at once. A platform
   # that fails shows as a failed job. Windows comes after v0.1 (#617).
   platforms:
-    needs: [pass]
     if: ${{ !cancelled() && github.event_name != 'pull_request' }}
-    name: test (${{ matrix.os }})
+    name: test (${{ matrix.os }}, ${{ matrix.part }})
     strategy:
       fail-fast: false
       matrix:
         os: [macos-15]
+        # #673, this branch only (it is not merged): three jobs side by side.
+        part: [rows, rows under load, probes]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     permissions:
@@ -711,25 +712,172 @@ jobs:
         with:
           tool: cargo-nextest@0.9.149,cargo-insta@1.49.0
           fallback: none
-      # One pass: `cargo insta test` runs nextest (ci profile, from NEXTEST_PROFILE),
-      # then the doctests, and fails on a changed, new or unreferenced snapshot.
-      - name: Tests, doctests and snapshots
-        run: cargo insta test --workspace --test-runner nextest --check --unreferenced=reject
-        env:
-          NEXTEST_PROFILE: ci
-      - name: Upload the JUnit report
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: junit-${{ matrix.os }}
-          path: target/nextest/ci/junit.xml
-          if-no-files-found: warn
-          retention-days: 14
-      # The keychain backend against the real macOS login keychain (CRD-001, #32);
-      # every other run uses the mock keychain.
-      - name: The real OS keychain (macOS)
-        if: runner.os == 'macOS'
-        run: cargo nextest run -p callgate-secrets --run-ignored only -E 'test(real_keychain)'
+      # The prints and the probe tests are put into the checkout here, so the
+      # branch itself changes no source.
+      - name: "#673: print the kill, add the probe tests"
+        run: |
+          cat > "$RUNNER_TEMP/patch673.py" <<'END_PATCH'
+          # Diagnosis only (#673): prints the kill and adds two probe tests to group.rs.
+          import pathlib
+          p = pathlib.Path("crates/callgate-mcp/src/group.rs"); s = p.read_text()
+          def once(old, new):
+              global s
+              assert s.count(old) == 1, (s.count(old), old)
+              s = s.replace(old, new)
+          once("""        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+              }
+              forget(handle);
+          """, """        let before = members(handle.id);
+                  let sent = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+                  #[cfg(test)]
+                  eprintln!("#673 {:?} SIGKILL to {}: {sent:?}, {before:?} live before", tests::now(), handle.id);
+                  #[cfg(not(test))]
+                  let _ = (before, sent);
+              }
+              forget(handle);
+          """)
+          once("""        // The stop is dropped while it waits for the server's input to close.
+          """, """        eprintln!("#673 {:?} the stop starts, cut after 100 ms", now());
+          """)
+          once("""        while alive(id) && Instant::now() < deadline {
+                      tokio::time::sleep(POLL).await;
+                  }
+                  assert!(!alive(id), "the group outlived a cut-short stop");
+          """, """        while alive(id) && Instant::now() < deadline {
+                      tokio::time::sleep(POLL).await;
+                  }
+                  eprintln!("#673 {:?} the loop ended, alive: {}", now(), alive(id));
+                  if alive(id) {
+                      table(&[id]);
+                  }
+                  assert!(!alive(id), "the group outlived a cut-short stop");
+          """)
+          end = s.rstrip(); assert end.endswith("}"); s = end[:-1] + r'''
+              pub(super) fn now() -> Duration {
+                  static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+                  START.get_or_init(Instant::now).elapsed()
+              }
+
+              /// The members of `ids`' groups, as `ps` sees them.
+              fn table(ids: &[i32]) {
+                  let ps = Command::new("ps").args(["-axo", "pid,ppid,pgid,stat,etime,command"]).output().expect("ps");
+                  for line in String::from_utf8_lossy(&ps.stdout).lines() {
+                      let group = line.split_whitespace().nth(2).and_then(|g| g.parse::<i32>().ok());
+                      if group.is_some_and(|g| ids.contains(&g)) {
+                          eprintln!("#673 {:?} left: {line}", now());
+                      }
+                  }
+              }
+
+              /// Drops or stops `n` groups of `script` at once; how many are alive
+              /// `after` their SIGKILL was due. What is left is killed at the end.
+              async fn left_after(script: &str, n: usize, stop: bool, after: Duration) -> usize {
+                  let ids: Vec<i32> = (0..n).map(|_| wrapper(script)).collect();
+                  let mut stops = Vec::new();
+                  for id in &ids {
+                      let group = group(*id, owner());
+                      tokio::time::sleep(Duration::from_millis(7)).await;
+                      if stop {
+                          stops.push(tokio::spawn(group.stop(std::future::ready(()))));
+                      } else {
+                          drop(group);
+                      }
+                  }
+                  for stop in stops {
+                      stop.await.unwrap();
+                  }
+                  if !stop {
+                      tokio::time::sleep(GRACE + after).await;
+                  }
+                  let left: Vec<i32> = ids.iter().copied().filter(|id| alive(*id)).collect();
+                  table(&left);
+                  for id in &left {
+                      let _ = rustix::process::kill_process_group(pid(*id).unwrap(), rustix::process::Signal::KILL);
+                  }
+                  left.len()
+              }
+
+              /// The row's own script: its `sleep 1` is forked once a second.
+              #[tokio::test]
+              async fn probe_673_the_rows_script() {
+                  let mut left = 0;
+                  for _ in 0..12 {
+                      left += left_after("trap '' TERM; echo ready; while :; do sleep 1; done", 60, false, Duration::from_millis(300)).await;
+                  }
+                  eprintln!("#673 RESULT the row's script, dropped: {left} of 720 groups alive 0.3 s after the SIGKILL");
+              }
+
+              /// A server that starts children all the time, dropped and stopped.
+              #[tokio::test]
+              async fn probe_673_a_group_that_forks() {
+                  let script = "trap '' TERM; echo ready; while :; do sleep 300 & kill -9 $!; wait $!; done 2>/dev/null";
+                  for stop in [false, true] {
+                      let mut left = 0;
+                      for _ in 0..8 {
+                          left += left_after(script, 12, stop, Duration::from_secs(1)).await;
+                      }
+                      eprintln!("#673 RESULT a forking group, {}: {left} of 96 alive at the end", if stop { "stopped" } else { "dropped" });
+                  }
+              }
+          }
+          '''
+          p.write_text(s)
+          END_PATCH
+          python3 "$RUNNER_TEMP/patch673.py"
+          sw_vers; uname -v; sysctl -n hw.ncpu
+          cargo nextest run -p callgate-mcp --lib --no-run
+      - name: "#673: the two rows, 50 times"
+        if: matrix.part == 'rows'
+        run: cargo nextest run -p callgate-mcp --lib --no-fail-fast --success-output immediate -E 'test(/^group::tests::con_003_(a_stop_cut_short_still_ends_the_group|dropping_a_group_ends_it_without_a_stop)$/)' --stress-count 50
+      - name: "#673: the two rows, 50 times, with two busy processes per core"
+        if: matrix.part == 'rows under load'
+        run: |
+          for _ in $(seq $(( 2 * $(sysctl -n hw.ncpu) ))); do yes > /dev/null & done
+          cargo nextest run -p callgate-mcp --lib --no-fail-fast --success-output immediate -E 'test(/^group::tests::con_003_(a_stop_cut_short_still_ends_the_group|dropping_a_group_ends_it_without_a_stop)$/)' --stress-count 50
+      - name: "#673: one killpg to a group that forks, without callgate"
+        if: matrix.part == 'probes'
+        run: |
+          cat > "$RUNNER_TEMP/forkrace.c" <<'END_C'
+          /* One killpg(SIGKILL) to a group whose leader forks all the time: how often is a member left alive? */
+          #include <errno.h>
+          #include <signal.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <sys/wait.h>
+          #include <unistd.h>
+          /* Members of group g that are not zombies, by ps; prints them. */
+          static int live(pid_t g) {
+            FILE *f = popen("ps -axo pid,ppid,pgid,stat,command", "r"); char l[512]; int n = 0;
+            while (f && fgets(l, sizeof l, f)) { int p, pp, pg; char st[16];
+              if (sscanf(l, "%d %d %d %15s", &p, &pp, &pg, st) == 4 && pg == g && st[0] != 'Z') { n++; if (n == 1) printf("  left: %s", l); } }
+            if (f) pclose(f);
+            return n; }
+          int main(int c, char **v) {
+            int rounds = c > 1 ? atoi(v[1]) : 2000, left = 0, seen = 0, second = 0;
+            srandom(673);
+            for (int i = 0; i < rounds; i++) {
+              int ready[2]; if (pipe(ready)) return 2;
+              pid_t g = fork();
+              if (g < 0) return 2;
+              if (!g) {
+                setpgid(0, 0); (void)!write(ready[1], "r", 1);
+                for (;;) { pid_t k = fork(); if (!k) { sleep(20); _exit(0); } if (k > 0) { kill(k, SIGKILL); waitpid(k, 0, 0); } }
+              }
+              char b; (void)!read(ready[0], &b, 1); close(ready[0]); close(ready[1]);
+              usleep(2000 + random() % 3000);
+              if (killpg(g, SIGKILL)) { perror("killpg"); return 2; }
+              usleep(30000); /* the leader is still an unreaped zombie: the number is ours */
+              waitpid(g, 0, 0); usleep(5000);
+              if (!killpg(g, 0)) { seen++; usleep(500000); if (!killpg(g, 0) && live(g)) { left++; killpg(g, SIGKILL); usleep(30000); if (live(g)) second++; } }
+            }
+            printf("rounds %d: killpg(0) answers 35 ms after the one SIGKILL: %d; of those with a live member 0.5 s later: %d; still after a second SIGKILL: %d\n", rounds, seen, left, second);
+          }
+          END_C
+          cc -O2 -o "$RUNNER_TEMP/forkrace" "$RUNNER_TEMP/forkrace.c"
+          "$RUNNER_TEMP/forkrace" 2000
+      - name: "#673: the row's script and a forking group, through callgate"
+        if: ${{ !cancelled() && matrix.part == 'probes' }}
+        run: cargo nextest run -p callgate-mcp --lib --no-fail-fast --success-output immediate -E 'test(/^group::tests::probe_673_/)'
 
   # #567, criterion 5: the plan's and the worker's depth and token tests in a
   # release build, whose stack for a parse differs from debug's (the pass
