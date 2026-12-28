@@ -43,7 +43,7 @@ cargo xtask ci                                           # every check CI runs o
 5. **A changelog fragment.** A change to `crates/`, other than one confined to a crate's `tests/`, adds `changelog.d/<issue>-<slug>.md` ([changelog.d/README.md](changelog.d/README.md)). Do not edit `CHANGELOG.md`.
 6. **Signed-off commits.** Every commit ends with a `Signed-off-by` line (`git commit -s`) whose name and address are the commit author's. It certifies the [Developer Certificate of Origin](https://developercertificate.org). There is no contributor license agreement.
 7. **Commit messages.** `<REQ-ID>: <what changed>` where a requirement applies (`GAT-004: run taint`), conventional style otherwise (`fix:`, `docs:`, `test:`).
-8. **Green CI.** A pull request from a fork runs CI once a maintainer has approved the run.
+8. **Green CI.** The `pass` check is green: it needs every job of the pass. A pull request from a fork runs CI once a maintainer has approved the run. The run executes the pull request's code (its build scripts, its tests, its changes under `.github/`), so a maintainer reads the change first. It runs on GitHub's hosted runners, with a read-only token and no secrets.
 
 ## Review and merge
 
