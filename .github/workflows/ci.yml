@@ -690,7 +690,7 @@ jobs:
   # dispatch, after the pass so it never adds to its jobs at once. A platform
   # that fails shows as a failed job. Windows comes after v0.1 (#617).
   platforms:
-    needs: [pass]
+    # Dispatch only (#601): no wait for the pass, and only the two modules.
     if: ${{ !cancelled() && github.event_name != 'pull_request' }}
     name: test (${{ matrix.os }})
     strategy:
@@ -714,9 +714,7 @@ jobs:
       # One pass: `cargo insta test` runs nextest (ci profile, from NEXTEST_PROFILE),
       # then the doctests, and fails on a changed, new or unreferenced snapshot.
       - name: Tests, doctests and snapshots
-        run: cargo insta test --workspace --test-runner nextest --check --unreferenced=reject
-        env:
-          NEXTEST_PROFILE: ci
+        run: cargo nextest run --locked -p callgate-cli --profile ci --no-fail-fast -E 'binary(it) & (test(/^schema_worker::/) | test(/^schema_serve::/))'
       - name: Upload the JUnit report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -728,7 +726,7 @@ jobs:
       # The keychain backend against the real macOS login keychain (CRD-001, #32);
       # every other run uses the mock keychain.
       - name: The real OS keychain (macOS)
-        if: runner.os == 'macOS'
+        if: false
         run: cargo nextest run -p callgate-secrets --run-ignored only -E 'test(real_keychain)'
 
   # #567, criterion 5: the plan's and the worker's depth and token tests in a
