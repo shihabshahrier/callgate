@@ -824,6 +824,54 @@ mod tests {
         assert_eq!(refused(&input), format!("{clean}\n{clean}"));
     }
 
+    /// rmcp drops `receive` whenever another branch of its loop is ready. An
+    /// answer that waits then for the writer, behind another message, is
+    /// still sent by the next `receive`, whole and once (#588).
+    #[tokio::test]
+    async fn tru_003_a_refusal_that_waits_for_the_writer_outlives_a_dropped_receive() {
+        use futures_util::FutureExt as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (mut client_input, input) = tokio::io::duplex(1024);
+        // A pipe so small that the first message fills it.
+        let (output, mut client_output) = tokio::io::duplex(16);
+        let mut transport = stdio(input, output);
+        let text = "a message longer than the pipe holds";
+        let mut first = Box::pin(transport.send(TxJsonRpcMessage::<RoleServer>::error(
+            ErrorData::internal_error(text, None),
+            Some(RequestId::Number(1)),
+        )));
+        assert!(
+            first.as_mut().now_or_never().is_none(),
+            "the write is in flight"
+        );
+
+        let refused = br#"{"jsonrpc":"2.0","id":7,"method":"a","method":"b"}"#;
+        client_input.write_all(refused).await.unwrap();
+        client_input.write_all(b"\n").await.unwrap();
+        assert!(
+            transport.receive().now_or_never().is_none(),
+            "the answer waits for the writer"
+        );
+        drop(client_input);
+
+        let mut written = String::new();
+        let (read, ()) = tokio::join!(client_output.read_to_string(&mut written), async move {
+            first.await.unwrap();
+            assert!(transport.receive().await.is_none(), "the input has ended");
+        });
+        read.unwrap();
+        let lines: Vec<serde_json::Value> = written
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2, "{written}");
+        assert_eq!(lines[0]["id"], 1);
+        assert_eq!(lines[0]["error"]["message"], text);
+        assert_eq!(lines[1]["id"], 7);
+        assert_eq!(lines[1]["error"]["code"], -32600);
+    }
+
     #[test]
     fn tru_003_keys_compare_after_unescaping_and_utf8() {
         assert_eq!(repeated_key(br#"{"a":1,"\u0061":2}"#), Some("a".to_owned()));
