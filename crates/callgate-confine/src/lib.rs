@@ -621,4 +621,31 @@ mod tests {
             }
         }
     }
+
+    /// #620, condition 3 (8139973856): a stand-in rests on the seccomp allow
+    /// list allowing no socket call at all: no `socket`, no `socketpair`
+    /// (nor the `socketcall` multiplexer), so the stand-in's
+    /// `socket(AF_UNIX, SOCK_DGRAM)` meets the filter's default action,
+    /// `EPERM`, as any family's `socket` would. Read from the list's text,
+    /// which is in this file.
+    #[test]
+    fn exe_002_the_seccomp_allow_list_has_no_socket_call() {
+        let source = include_str!("lib.rs");
+        let start = source
+            .find("fn seccomp() -> Result<(), ConfineError> {")
+            .expect("the seccomp allow list in lib.rs");
+        let body = &source[start..];
+        let body = &body[..body.find("\n    }\n").expect("the end of `seccomp`")];
+        assert!(body.contains("rules.insert("), "not the allow list: {body}");
+        assert!(
+            body.contains("SeccompAction::Errno(libc::EPERM as u32)"),
+            "a call off the list is not refused with EPERM: {body}"
+        );
+        for (number, line) in body.lines().enumerate() {
+            assert!(
+                !line.contains("SYS_socket"),
+                "the seccomp allow list has a socket call, line {number} of `seccomp`: {line}"
+            );
+        }
+    }
 }

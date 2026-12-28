@@ -43,6 +43,12 @@ prost.workspace = true
 # Reading the `[server.*]` entries of a config a test writes (`home`).
 toml.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# `refuse-sockets`: a seccomp filter set without unsafe code, and the numbers
+# it names (#620).
+libc.workspace = true
+seccompiler.workspace = true
+
 [dev-dependencies]
 insta.workspace = true
 proptest.workspace = true
