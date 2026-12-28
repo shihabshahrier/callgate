@@ -620,7 +620,13 @@ pub enum TomlShape {
 }
 
 /// The server entries of `text`, in the order their first pieces stand.
+/// Text that `toml` itself refuses is `NotToml`: the scan reads syntax
+/// only, and would read a string with no closing quote, or a table given
+/// twice, its own way.
 pub fn toml_entries(text: &str) -> Result<Vec<TomlEntry>, TomlShape> {
+    if toml::de::DeTable::parse(text).is_err() {
+        return Err(TomlShape::NotToml);
+    }
     let source = Source::new(text);
     let tokens = source.lex().into_vec();
     let mut events: Vec<Event> = Vec::new();
