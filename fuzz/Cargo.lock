@@ -610,6 +610,7 @@ dependencies = [
  "landlock",
  "libc",
  "nix",
+ "rustix",
  "seccompiler",
  "serde_json",
 ]
