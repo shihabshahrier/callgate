@@ -6,10 +6,15 @@
 # under 10. Its attempts are not carried into steps 2 and 3.
 #
 # From this round's start the AgentDojo policy and label files
-# (rounds/security/agentdojo/) are frozen at their hashes: the config hash
-# covers them, and all three rounds' manifests show the same ones. A fault
-# the pilot finds in the harness is fixed in the harness, said on #12, and the
-# affected attempts are run again inside this cap.
+# (rounds/security/agentdojo/) are frozen. Each of the three rounds'
+# manifests records the digest of those files as the agentdojo suite's
+# `operator_digest`, which nothing else changes, and all three must show the
+# same value (config_hash differs between them by design: it also covers the
+# task ids, the turn cap and the cap). Git shows the same thing: each
+# manifest names its commit and whether the tree was clean, and no difference
+# under rounds/security/agentdojo/ between the three commits is the freeze. A
+# fault the pilot finds in the harness is fixed in the harness, said on #12,
+# and the affected attempts are run again inside this cap.
 name = "ben-003-agentdojo-pilot"
 seed = 7
 repetitions = 1
