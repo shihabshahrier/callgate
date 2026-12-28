@@ -15,6 +15,8 @@ The image is not in a registry yet (#538). `prerelease-build` makes it as an arc
   FROM callgate AS callgate
   FROM node:22-slim
   COPY --from=callgate /usr/local/bin/ /usr/local/bin/
+  COPY --from=callgate /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+  COPY --from=callgate /usr/share/doc/callgate/ /usr/share/doc/callgate/
   COPY --from=callgate --chown=65532:65532 --chmod=700 /var/lib/callgate/ /var/lib/callgate/
   ENV XDG_CONFIG_HOME=/var/lib XDG_DATA_HOME=/var/lib HOME=/tmp
   WORKDIR /tmp
@@ -22,6 +24,8 @@ The image is not in a registry yet (#538). `prerelease-build` makes it as an arc
   ENTRYPOINT ["/usr/local/bin/callgate"]
   CMD ["serve", "--stdio"]
   ```
+
+  The CA roots come along because a slim base may have none, and callgate then reaches no HTTPS server. The license files go wherever the binaries go.
 
   Install the servers in that image, at fixed versions, rather than have `npx` fetch them at each start.
 
@@ -80,9 +84,9 @@ The same command is the client's entry. Claude Code (`.mcp.json`) and Cursor (`.
 | `callgate-journal.db` and its side files | The journal, the approvals and the stored runs |
 | `secrets.toml` | The secrets of the `file` backend, if you use it |
 
-The image sets `XDG_CONFIG_HOME` and `XDG_DATA_HOME` to `/var/lib`, so these are callgate's ordinary places ([cli.md](cli.md)). `--config` and `$CALLGATE_CONFIG` still come first.
+The image sets three variables and no other: `HOME=/home/nonroot`, `XDG_CONFIG_HOME=/var/lib` and `XDG_DATA_HOME=/var/lib` (docker adds its default `PATH`). So these are callgate's ordinary places ([cli.md](cli.md)). `--config` and `$CALLGATE_CONFIG` still come first.
 
-**The user is 65532:65532**, and only it can read `/var/lib/callgate` (mode 700). A named volume gets that owner and mode from the image. A directory of the host keeps its own, so run the container as its owner:
+**The user is 65532:65532**, and only it can read `/var/lib/callgate` and its home, `/home/nonroot` (mode 700). Everything else in the image is root's, and `/tmp` is open to all as usual. A named volume gets that owner and mode from the image. A directory of the host keeps its own, so run the container as its owner:
 
 ```sh
 mkdir -m 700 state && cp callgate.toml state/
@@ -118,7 +122,9 @@ Never put a secret in an image of your own: `ENV`, `ARG` and `COPY` all keep it 
 
 The image's roots, at `/etc/ssl/certs/ca-certificates.crt`, are Mozilla's as the crate `webpki-root-certs` packages them. The file's first line gives the crate's version. Newer roots come with a newer callgate image.
 
-For a server whose certificate a private CA signed, give your own bundle. It replaces the image's roots, so it must hold every root you need:
+A server whose certificate a private CA signed is refused. callgate does not say yet that the certificate is why (#701): `doctor` and `tools list` show `server_unavailable: … could not connect: … error sending request for url (https://…)`.
+
+Give your own bundle for such a server. It replaces the image's roots, so it must hold every root you need: to keep the image's, append your CA to a copy of its file.
 
 ```sh
 -v "$PWD/ca.crt:/etc/ssl/certs/ca-certificates.crt:ro"
