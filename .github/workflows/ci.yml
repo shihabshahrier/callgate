@@ -691,13 +691,14 @@ jobs:
   # dispatch, after the pass so it never adds to its jobs at once. A platform
   # that fails shows as a failed job. Windows comes after v0.1 (#617).
   platforms:
-    needs: [pass]
     if: ${{ !cancelled() && github.event_name != 'pull_request' }}
-    name: test (${{ matrix.os }})
+    name: test (${{ matrix.os }}, ${{ matrix.part }})
     strategy:
       fail-fast: false
       matrix:
         os: [macos-15]
+        # #673, this branch only (it is not merged): four jobs side by side.
+        part: [exit before the source, exit without the repeat, exit, exit under load]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     permissions:
@@ -706,31 +707,48 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-nextest@0.9.149,cargo-insta@1.49.0
           fallback: none
-      # One pass: `cargo insta test` runs nextest (ci profile, from NEXTEST_PROFILE),
-      # then the doctests, and fails on a changed, new or unreferenced snapshot.
-      - name: Tests, doctests and snapshots
-        run: cargo insta test --workspace --test-runner nextest --check --unreferenced=reject
-        env:
-          NEXTEST_PROFILE: ci
-      - name: Upload the JUnit report
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: junit-${{ matrix.os }}
-          path: target/nextest/ci/junit.xml
-          if-no-files-found: warn
-          retention-days: 14
-      # The keychain backend against the real macOS login keychain (CRD-001, #32);
-      # every other run uses the mock keychain.
-      - name: The real OS keychain (macOS)
-        if: runner.os == 'macOS'
-        run: cargo nextest run -p callgate-secrets --run-ignored only -E 'test(real_keychain)'
+      # Expected to fail: the exit's row against `main`'s source.
+      - name: "#673: the exit's row without the source, 20 times"
+        if: matrix.part == 'exit before the source'
+        run: |
+          git checkout 9d0157977 -- crates/callgate-mcp/src/group.rs
+          cargo nextest run -p callgate-cli --test it --no-fail-fast -E 'test(/^forking_servers::/)' --stress-count 20
+      # Expected to fail: the exit's kill sent once on macOS, as elsewhere.
+      - name: "#673: the exit's row without the repeat on macOS, 20 times"
+        if: matrix.part == 'exit without the repeat'
+        run: |
+          python3 - <<'END'
+          import pathlib
+          path = pathlib.Path("crates/callgate-mcp/src/group.rs")
+          text = path.read_text()
+          old = 'cfg!(any(target_os = "macos", test))'
+          assert text.count(old) == 1
+          path.write_text(text.replace(old, "cfg!(test)"))
+          END
+          cargo nextest run -p callgate-cli --test it --no-fail-fast -E 'test(/^forking_servers::/)' --stress-count 20
+      - name: "#673: every group row 10 times, the kernel's answer among them"
+        if: matrix.part == 'exit'
+        run: cargo nextest run -p callgate-mcp --lib --no-fail-fast -E 'test(/^group::/)' --stress-count 10
+      - name: "#673: the exit's row, 50 times"
+        if: ${{ !cancelled() && matrix.part == 'exit' }}
+        run: cargo nextest run -p callgate-cli --test it --no-fail-fast -E 'test(/^forking_servers::/)' --stress-count 50
+      - name: "#673: both, with two busy processes per core"
+        if: matrix.part == 'exit under load'
+        run: |
+          cargo nextest run -p callgate-cli --test it --no-run
+          cargo nextest run -p callgate-mcp --lib --no-run
+          for _ in $(seq $(( 2 * $(sysctl -n hw.ncpu) ))); do yes > /dev/null & done
+          failed=0
+          cargo nextest run -p callgate-mcp --lib --no-fail-fast -E 'test(/^group::/)' --stress-count 10 || failed=1
+          cargo nextest run -p callgate-cli --test it --no-fail-fast -E 'test(/^forking_servers::/)' --stress-count 50 || failed=1
+          exit $failed
 
   # #567, criterion 5: the plan's and the worker's depth and token tests in a
   # release build, whose stack for a parse differs from debug's (the pass
