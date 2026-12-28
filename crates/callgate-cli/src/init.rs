@@ -677,8 +677,16 @@ fn read_clients(options: &Options, home: &Path, project: &Path) -> Result<Client
             }
             let mut removed = BTreeSet::new();
             let mut any = false;
+            // A disabled server named as `init` names its entry, or that is
+            // callgate's own under any name: its name, and whether it is
+            // callgate's own (8158499372).
+            let mut disabled_entry = None;
             for (original, entry) in map {
                 if source.dialect == Dialect::Codex && fields::codex_disabled(original, entry)? {
+                    let own = is_callgate_entry(entry);
+                    if (own || original == formats::ENTRY) && disabled_entry.is_none() {
+                        disabled_entry = Some((original.clone(), own));
+                    }
                     clients.skipped.push(Skipped {
                         name: original.clone(),
                         client: source.readers[0].flag(),
@@ -724,6 +732,23 @@ fn read_clients(options: &Options, home: &Path, project: &Path) -> Result<Client
                     name,
                     transport: read.transport,
                 });
+            }
+            // `init` would put its entry next to the disabled one, which it
+            // neither turns on nor removes (second read of #678, finding 1;
+            // 8158499372).
+            if any && let Some((name, own)) = disabled_entry {
+                let why = if own {
+                    "is callgate's own entry from an earlier `callgate init`, disabled \
+                     (`enabled = false`), and callgate init does not add a second one"
+                } else {
+                    "is disabled (`enabled = false`), and callgate init writes its entry under \
+                     that name"
+                };
+                return Err(Failure::client_file(format!(
+                    "{}: server `{name}` {why}, so it left the file as it is; remove that entry, \
+                     or turn it on, and run callgate init again",
+                    source.path.display()
+                )));
             }
             if any {
                 cuts.push(Cut {
@@ -922,8 +947,16 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
         report.warn(warning);
     }
     if servers.is_empty() {
+        // Skipped servers are listed, with their reasons, as in a plan
+        // (second read of #678, finding 2).
+        print_skipped(&skipped, report);
         // The files name their clients; the message names none (#17).
-        let mut message = "nothing to import: no server outside callgate in ".to_owned();
+        let mut message = if skipped.is_empty() {
+            "nothing to import: no server outside callgate in "
+        } else {
+            "nothing to import: no server outside callgate that can be imported in "
+        }
+        .to_owned();
         message.push_str(
             &looked_at
                 .iter()
@@ -931,6 +964,16 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
                 .collect::<Vec<_>>()
                 .join(", "),
         );
+        if !skipped.is_empty() {
+            message.push_str("; skipped: ");
+            message.push_str(
+                &skipped
+                    .iter()
+                    .map(|skip| format!("`{}`", skip.name))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+        }
         return Err(Failure::new(codes::NOTHING_TO_IMPORT, message));
     }
     let config_path = options
@@ -985,6 +1028,12 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
             ));
         }
     }
+    // Every client file's edit is worked out and checked now, so a file
+    // `init` cannot edit exactly stops it before it creates, stores or
+    // writes anything, and the dry run stops the same way (second read of
+    // #678, finding 1).
+    let planned_config = entry_config(&config_path)?;
+    let rewirings = plan_rewiring(&files, &planned_config)?;
     if options.dry_run {
         if !secrets.is_empty() {
             report.line(format_args!(
@@ -1044,6 +1093,13 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
     // Removed again if the config is not written (#183).
     let directories = NewDirectories::create(&config_path)?;
     let entry_config = entry_config(&config_path)?;
+    // The same edits, unless the directories just created resolve the
+    // config's path to another name than the one planned with.
+    let rewirings = if entry_config == planned_config {
+        rewirings
+    } else {
+        plan_rewiring(&files, &entry_config)?
+    };
     let stored = store_secrets(
         options.store,
         &config_path,
@@ -1080,7 +1136,7 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
         }
     }
     write_first_lock(&config_path, &config_text, report);
-    rewire(&files, &entry_config, report)
+    rewire(&files, &rewirings, report)
 }
 
 /// `callgate.lock`, next to the config at `config`.
@@ -1158,7 +1214,9 @@ fn write_first_lock(config_path: &Path, config_text: &str, report: &mut Report) 
 
 /// The config file as the client entry names it (#178): its canonical
 /// path, once written. A client starts callgate in whatever directory it
-/// runs in, so the entry never depends on one.
+/// runs in, so the entry never depends on one. Directories `init` has yet
+/// to create ([`missing_directories`]) are named under the canonical path
+/// of the one they go in.
 fn entry_config(path: &Path) -> Result<String, Failure> {
     let shown = path.display();
     let Some(name) = path.file_name() else {
@@ -1168,15 +1226,26 @@ fn entry_config(path: &Path) -> Result<String, Failure> {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    let directory = fs::canonicalize(directory)
+    let missing = missing_directories(path);
+    let existing = match missing.first().and_then(|first| first.parent()) {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        Some(_) => Path::new("."),
+        None => directory,
+    };
+    let existing = fs::canonicalize(existing)
         .map_err(|error| Failure::io(format!("cannot write {shown}: {error}")))?;
-    if !directory.is_dir() {
+    if !existing.is_dir() {
         return Err(Failure::io(format!(
             "cannot write {shown}: {} is not a directory",
-            directory.display()
+            existing.display()
         )));
     }
-    let canonical = directory.join(name);
+    let mut canonical = existing;
+    if let Some(first) = missing.first() {
+        let base = first.parent().unwrap_or(Path::new(""));
+        canonical.push(directory.strip_prefix(base).unwrap_or(directory));
+    }
+    let canonical = canonical.join(name);
     canonical.to_str().map(str::to_owned).ok_or_else(|| {
         Failure::io(format!(
             "{} is not valid UTF-8, so a client config cannot name it; pass --config <another file>",
@@ -1374,6 +1443,11 @@ fn print_plan(files: &[ClientFile], servers: &[Server], skipped: &[Skipped], rep
             }
         }
     }
+    print_skipped(skipped, report);
+}
+
+/// The servers skipped, and why: a line each, and the document's `skipped`.
+fn print_skipped(skipped: &[Skipped], report: &mut Report) {
     for skip in skipped {
         report.line(format_args!(
             "  {}: skipped, {} ({})",
@@ -1783,10 +1857,14 @@ fn callgate_entry_for(source: &Source, command: &str, config: &str) -> Value {
 }
 
 /// Backs up every client file, records the backups for `--undo`, then takes
-/// the imported entries out of each and puts one callgate entry, serving
-/// `config`, in their place.
-fn rewire(files: &[ClientFile], config: &str, report: &mut Report) -> Result<(), Failure> {
-    rewire_with(files, config, &mut || {}, report)
+/// the imported entries out of each and puts its callgate entry in their
+/// place, as [`plan_rewiring`] worked out.
+fn rewire(
+    files: &[ClientFile],
+    rewirings: &[Rewiring],
+    report: &mut Report,
+) -> Result<(), Failure> {
+    rewire_with(files, rewirings, &mut || {}, report)
 }
 
 /// One file's edit, worked out before anything is written.
@@ -1798,19 +1876,13 @@ struct Rewiring {
     sections: Vec<Section>,
 }
 
-/// [`rewire`], running `between` after each edit is computed and before the
-/// file is compared and replaced: where another program's write would land.
-fn rewire_with(
-    files: &[ClientFile],
-    config: &str,
-    between: &mut dyn FnMut(),
-    report: &mut Report,
-) -> Result<(), Failure> {
+/// Each file's edit, with one callgate entry serving `config`, worked out
+/// and checked on the files as read, so a file the splice cannot edit
+/// exactly stops `init` before it writes anything.
+fn plan_rewiring(files: &[ClientFile], config: &str) -> Result<Vec<Rewiring>, Failure> {
     let exe = std::env::current_exe()
         .map_err(|error| Failure::io(format!("cannot find this callgate binary: {error}")))?;
     let command = exe.display().to_string();
-    // Each edit is worked out and checked on the files as read, so a file
-    // the splice cannot edit exactly stops `init` before any backup.
     let mut rewirings = Vec::new();
     for file in files {
         let (path, format) = (&file.source.path, file.source.format);
@@ -1842,9 +1914,20 @@ fn rewire_with(
             sections,
         });
     }
+    Ok(rewirings)
+}
+
+/// [`rewire`], running `between` after each edit is computed and before the
+/// file is compared and replaced: where another program's write would land.
+fn rewire_with(
+    files: &[ClientFile],
+    rewirings: &[Rewiring],
+    between: &mut dyn FnMut(),
+    report: &mut Report,
+) -> Result<(), Failure> {
     let stamp = utc_stamp(SystemTime::now());
     let mut changed = Vec::new();
-    for (file, rewiring) in files.iter().zip(&rewirings) {
+    for (file, rewiring) in files.iter().zip(rewirings) {
         let backup = backup_path(&file.source.path, &stamp);
         write_new(&backup, &file.bytes, Some(0o600)).map_err(|error| {
             Failure::file(format!(
@@ -1863,7 +1946,7 @@ fn rewire_with(
         });
     }
     save_undo(&changed)?;
-    for (file, rewiring) in files.iter().zip(&rewirings) {
+    for (file, rewiring) in files.iter().zip(rewirings) {
         rewire_file(
             &file.source.path,
             file.source.format,
