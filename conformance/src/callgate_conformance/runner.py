@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import socket
 import tempfile
@@ -45,7 +46,7 @@ from .nonces import Nonces
 from .predicates import Evidence, combine, disclaim
 from .scenario import BASE_ALLOW, Scenario, ScenarioError, Step, Variant, fill, load, policy
 from .services import HookPolicy, RunnerService
-from .util import now_rfc3339, sha256_file, write_json
+from .util import CALLGATE_BINARIES, now_rfc3339, sha256_file, write_json
 
 SUITE_ROOT = Path(__file__).resolve().parents[2]
 QUIET = 2.0
@@ -60,6 +61,70 @@ INTERNET = ("192.0.2.1", 443)
 # How often the scripted client tries the resume tool again while the run
 # still waits for approval (SPEC 3.9 `resume`, CONF-31).
 RESUME_EVERY_S = 5.0
+
+
+def given_binaries(path: Path) -> list[dict[str, str]]:
+    """The binaries' SHA-256s ``conformance-vm run`` handed in (#236): an
+    object of exactly callgate's binaries, each a SHA-256 in lowercase hex,
+    sorted by name as ``harness.binaries`` records them. Anything else is
+    refused before the run starts."""
+    try:
+        given = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise Refused(f"the binaries' hashes at {path} could not be read: {error}") from None
+    if (
+        not isinstance(given, dict)
+        or set(given) != set(CALLGATE_BINARIES)
+        or not all(
+            isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
+            for digest in given.values()
+        )
+    ):
+        raise Refused(
+            f"the binaries' hashes at {path} are not a SHA-256 for each of "
+            f"{', '.join(CALLGATE_BINARIES)}"
+        )
+    return [{"name": name, "sha256": given[name]} for name in sorted(given)]
+
+
+#: The variables callgate reads for the file of each of its workers and
+#: its type checker: set, each names a file run in place of the one beside
+#: callgate (#236).
+WORKER_VARIABLES = ("CALLGATE_WORKER", "CALLGATE_SCHEMA_WORKER", "CALLGATE_TYPECHECK")
+
+
+def measured_binaries(callgate: str) -> dict[str, list[dict[str, str]]]:
+    """What the run will run (#236), found as the run finds it: ``callgate``
+    is the adapter's (its ``callgate`` option, else ``CALLGATE_BIN``, else
+    ``callgate`` on ``PATH``; ``_callgate`` in adapters/callgate), and
+    callgate starts the other three from the directory of its own binary
+    when none of ``WORKER_VARIABLES`` is set. So the run is refused, before
+    it writes anything, when one of them is set, when that callgate is not
+    a file, or when the other three are not files beside it; otherwise the
+    four files there are measured, each with its SHA-256."""
+    for variable in WORKER_VARIABLES:
+        if os.environ.get(variable):
+            raise Refused(
+                f"{variable} is set, so the binary that would run is not the one beside "
+                "callgate that the binaries are measured as: unset it for a run given --binaries"
+            )
+    found = callgate if os.sep in callgate else shutil.which(callgate)
+    if not found or not Path(found).is_file():
+        raise Refused(
+            f"the run's callgate ({callgate}) is not a file, so the binaries it runs could not "
+            "be measured"
+        )
+    home = Path(os.path.realpath(found)).parent
+    measured = []
+    for name in sorted(CALLGATE_BINARIES):
+        path = home / name
+        if not path.is_file():
+            raise Refused(
+                f"{name} is not beside the run's callgate in {home}, where callgate starts it "
+                "from, so the binaries it runs could not be measured"
+            )
+        measured.append({"name": name, "path": str(path), "sha256": sha256_file(path)})
+    return {"binaries": measured}
 
 
 class Refused(Exception):
@@ -100,6 +165,11 @@ class RunOptions:
     #: Before the first check, the harness checks itself (its adapter's
     #: ``doctor``), and a failure stops the run (#236). The VM's run sets it.
     doctor: bool = False
+    #: The SHA-256 of each of callgate's binaries the run uses, as
+    #: ``conformance-vm run`` hands them in when it copies them into the VM
+    #: (#236): recorded as ``harness.binaries``, and what runs is measured
+    #: into ``binaries.json``.
+    binaries: Path | None = None
 
 
 @dataclass
@@ -179,7 +249,15 @@ class Runner:
                 "the suite's git commit is unknown (run from a git checkout, or from the copy "
                 "conformance/env/ gives the VM)"
             )
+        recorded = given_binaries(options.binaries) if options.binaries is not None else None
+        # As the adapter finds its callgate (adapters/callgate, `_callgate`).
+        callgate = str(
+            options.selftest.get("callgate") or os.environ.get("CALLGATE_BIN") or "callgate"
+        )
+        measured = measured_binaries(callgate) if recorded is not None else None
         self.out.mkdir(parents=True, exist_ok=False)
+        if measured is not None:
+            write_json(self.out / "binaries.json", measured)
         started_at, started = now_rfc3339(), time.monotonic()
         services = self._services()
         context = RunContext(
@@ -236,6 +314,7 @@ class Runner:
                 "commit": harness_commit,
                 "install": manifest.data["install"],
                 "lockfile": None,
+                **({"binaries": recorded} if recorded is not None else {}),
             },
             "adapter": {
                 "name": manifest.name,
