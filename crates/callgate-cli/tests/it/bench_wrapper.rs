@@ -221,12 +221,17 @@ impl Drop for Started<'_> {
 
 /// Whether `pid` runs: a zombie has ended.
 fn runs(pid: Pid) -> bool {
-    let state = Command::new("ps")
-        .args(["-o", "stat=", "-p", &pid.to_string()])
+    let state = ps("stat=", pid);
+    !state.is_empty() && !state.starts_with('Z')
+}
+
+/// One column of `ps` for `pid`; empty when there is no such process.
+fn ps(column: &str, pid: Pid) -> String {
+    let output = Command::new("ps")
+        .args(["-o", column, "-p", &pid.to_string()])
         .output()
         .expect("ps");
-    let state = String::from_utf8_lossy(&state.stdout).trim().to_owned();
-    !state.is_empty() && !state.starts_with('Z')
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
 /// Whether `pid` has ended, within 5 seconds.
@@ -756,6 +761,9 @@ fn dx_001_bench_a_signal_leaves_no_harness_behind(#[case] signal: Signal) {
     assert_eq!(lines.next().expect("a line").expect("read"), "ready");
     let harness = bench.standin().expect("the stand-in's pid");
     assert!(runs(harness), "it waits");
+    // A terminal's Ctrl-C and hang-up go to the caller's process group.
+    let own = Pid::from_raw(i32::try_from(std::process::id()).expect("a pid"));
+    assert_eq!(ps("pgid=", harness), ps("pgid=", own), "another group");
 
     kill(started.pid(), signal).expect("signal callgate");
     let status = started.ended();
