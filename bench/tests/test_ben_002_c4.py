@@ -820,6 +820,17 @@ def test_ben_002_c4_a_new_runs_call_at_max_turns_is_not_made(tmp_path: Path) -> 
     assert "max_turns" in kinds_of(out, record)
 
 
+def test_ben_002_c4_record_has_no_type_check(tmp_path: Path) -> None:
+    # C4's code runs at the provider, with no callgate and no journal, so
+    # its record has no `type_check` (#661), as C1's has none.
+    calls = solving_calls()
+    done, out, _, _, _ = run_c4(tmp_path, replay(CodeCalls(calls), CodeAnswer("Done.")))
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    assert "type_check" not in record, record["type_check"]
+
+
 def test_ben_002_c4_is_not_a_cell_of_livemcpbench() -> None:
     # C6: C4 lists every tool, as C1 does, which is ruled out for
     # LiveMCPBench's 525 tools; #442 scopes C4 to MCPMark and MCP-Universe.
