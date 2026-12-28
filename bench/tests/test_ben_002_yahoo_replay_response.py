@@ -290,8 +290,11 @@ def test_ben_002_a_holders_task_graded_live_and_then_from_its_recording_gets_the
 # ---- row 4: a read the stand-in cannot answer is a grading error -------------------------
 
 
+# A name with one leading underscore is a read like any other; only Python's
+# own dunder probes are left out (8168008394).
+@pytest.mark.parametrize("name", [MADE_UP, f"_{MADE_UP}"], ids=["plain", "one_underscore"])
 def test_ben_002_a_read_the_replayed_response_does_not_have_is_a_grading_error_naming_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, network_guard
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, network_guard, name: str
 ) -> None:
     from yfinance.data import YfData
 
@@ -315,17 +318,17 @@ def test_ben_002_a_read_the_replayed_response_does_not_have_is_a_grading_error_n
         # reads what no response it was ever given has.
         response = YfData()._make_request(url, get, params={})
         try:
-            getattr(response, MADE_UP)
+            getattr(response, name)
         except Exception:
             return False, None
         return True, None
 
     monkeypatch.setattr(type(universe()), "_evaluate", grader)
-    with pytest.raises(GradeError, match=MADE_UP):
+    with pytest.raises(GradeError, match=name):
         universe().graded(HOLDERS_TASK, directory)
     passed, error, cause = graded(universe(), HOLDERS_TASK, directory)
     assert passed is False and cause is None, (passed, error, cause)
-    assert error is not None and error.startswith("grading:") and MADE_UP in error, error
+    assert error is not None and error.startswith("grading:") and name in error, error
 
 
 # ---- row 5: raise_for_status raises the live library's own error -------------------------
