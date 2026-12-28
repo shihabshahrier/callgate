@@ -13637,6 +13637,8 @@ mod tests {
             CallApproved,
             /// A call's, its approval expired unused, taken elsewhere.
             CallUnused,
+            /// A call's, expired with no answer, taken by a sweep elsewhere.
+            CallExpired,
         }
         let cases = [
             (Row::PlanHeld, true),
@@ -13645,14 +13647,16 @@ mod tests {
             (Row::CallTakenLive, false),
             (Row::CallApproved, false),
             (Row::CallUnused, false),
+            (Row::CallExpired, true),
         ];
         for (kind, waited_for) in cases {
             let why = match kind {
                 Row::CallApproved | Row::CallUnused => Why::Unused,
+                Row::CallExpired => Why::Expired,
                 _ => Why::Denied,
             };
             let run = refusable(why).await;
-            if matches!(kind, Row::CallUnused) {
+            if matches!(kind, Row::CallUnused | Row::CallExpired) {
                 run.expires();
             }
             let Serve {
@@ -13687,7 +13691,7 @@ mod tests {
                         "{kind:?}"
                     );
                 }
-                Row::CallTaken | Row::CallApproved | Row::CallUnused => {}
+                Row::CallTaken | Row::CallApproved | Row::CallUnused | Row::CallExpired => {}
             }
             if matches!(kind, Row::PlanTaken | Row::CallTakenLive) {
                 assert_eq!(suspend.claim(&run.request).await, Ok(true), "{kind:?}");
@@ -13702,8 +13706,9 @@ mod tests {
             let as_named = match stands.expect("read") {
                 Standing::Answered => matches!(kind, Row::CallApproved),
                 Standing::Refused(_, Refusal::Unused) => matches!(kind, Row::CallUnused),
+                Standing::Refused(_, Refusal::Expired) => matches!(kind, Row::CallExpired),
                 Standing::Refused(_, Refusal::Denied) => {
-                    !matches!(kind, Row::CallApproved | Row::CallUnused)
+                    !matches!(kind, Row::CallApproved | Row::CallUnused | Row::CallExpired)
                 }
                 _ => false,
             };
