@@ -101,9 +101,23 @@ pub fn fixture_with(
     )
     .expect("write the lock");
     let loaded = load();
+    let typecheck = typecheck();
     let bench = runtime
-        .block_on(Bench::open(loaded, worker(), schema_worker(), typecheck()))
+        .block_on(Bench::open(
+            loaded,
+            worker(),
+            schema_worker(),
+            typecheck.clone(),
+        ))
         .expect("callgate's calls");
+    // A bench whose checker does not answer would time its scripts
+    // unchecked: it stops here instead (#661).
+    if let Err(why) = runtime.block_on(bench.type_check_runs()) {
+        panic!(
+            "the type checker {} does not run: {why}",
+            typecheck.display()
+        );
+    }
     Fixture {
         bench,
         url: http.url().to_owned(),

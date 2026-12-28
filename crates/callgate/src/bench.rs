@@ -35,6 +35,8 @@ pub struct Bench {
     parts: Parts,
     passthrough: Passthrough,
     code: CodeMode,
+    /// The type checker each script is checked with (#661).
+    checks: Arc<crate::typecheck::TypeChecks>,
 }
 
 impl std::fmt::Debug for Bench {
@@ -46,15 +48,15 @@ impl std::fmt::Debug for Bench {
 impl Bench {
     /// Opens `loaded` as `serve` does (journal, dispatcher, gate, and the
     /// schema workers of `schema_worker`, #347); scripts run in one `worker`
-    /// process.
+    /// process, each checked first by the type checker `typecheck` (EXE-005),
+    /// as `serve` checks it, so a script's timed latency is the one a user
+    /// gets (#661).
     pub async fn open(
         loaded: Loaded,
         worker: PathBuf,
         schema_worker: PathBuf,
         typecheck: PathBuf,
     ) -> Result<Self, String> {
-        // A stub until #661's source, which checks each script with it.
-        let _ = typecheck;
         let resolved = crate::config::resolve(&loaded);
         let limits = resolved.script;
         let outputs = Outputs::from_mb(resolved.output_store_mb);
@@ -69,16 +71,23 @@ impl Bench {
             .seed_conversation(&bench_conversation(), &["bench-seed".to_owned()])
             .await
             .map_err(|error| format!("cannot seed the bench's conversation: {error}"))?;
+        // One checker, started now as `serve` starts its first, so no timed
+        // script pays the checker's start.
+        let checks = Arc::new(crate::typecheck::TypeChecks::new(typecheck, 1));
+        checks.warm().await;
         Ok(Self {
             passthrough: Passthrough::new(calls.clone()),
             code: CodeMode::new(
                 calls.clone(),
                 Arc::new(
-                    Scripts::new(worker, 1, limits, outputs).redacting(calls.shared_secrets()),
+                    Scripts::new(worker, 1, limits, outputs)
+                        .redacting(calls.shared_secrets())
+                        .type_checking(Arc::clone(&checks)),
                 ),
             ),
             calls,
             parts,
+            checks,
         })
     }
 
@@ -194,10 +203,12 @@ impl Bench {
         answered("execute_code", &answer)
     }
 
-    /// Whether the type checker [`Bench::open`] was given answers: a stub
-    /// until #661's source.
+    /// Whether the type checker [`Bench::open`] was given starts and checks
+    /// a trivial script, as `callgate doctor` asks it (EXE-005): the
+    /// benches ask before their first row, so no `execute_code` row is timed
+    /// with its script unchecked (#661). `Err` says why not.
     pub async fn type_check_runs(&self) -> Result<(), String> {
-        Ok(())
+        self.checks.probe().await
     }
 
     /// Stops the downstream servers, sends the spans queued (with

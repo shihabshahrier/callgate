@@ -68,7 +68,7 @@ cargo install --locked --path crates/callgate-cli
 cargo install --locked --path crates/callgate-schema
 ```
 
-This installs `callgate`, `callgate-worker` and `callgate-schema-worker` side by side: `serve` runs scripts in `callgate-worker`, and compiles and checks every tool schema in `callgate-schema-worker` (ADR-019), both found next to it. `serve` does not start without the schema worker, nor with one of another version.
+This installs `callgate`, `callgate-worker`, `callgate-schema-worker` and `callgate-typecheck` side by side: `serve` runs scripts in `callgate-worker`, compiles and checks every tool schema in `callgate-schema-worker` (ADR-019), and type-checks each script with `callgate-typecheck` before it runs (EXE-005), each found next to it. `serve` does not start without the schema worker, nor with one of another version; without the type checker it runs scripts unchecked.
 
 **1. Import your servers.** `callgate init` reads Claude Code's and Cursor's MCP configs, moves each literal token into your secret store, writes a config, and points each client at callgate, keeping a backup of every file it changes. Write the config to your user config directory (`~/.config/callgate/` on Linux, `~/Library/Application Support/callgate/` on macOS). `init` creates the directory if it is missing. The client entry it writes names the config by its path, so the client finds it from every project it opens, and `check` and `doctor` find it there without `--config`. The commands below use the Linux directory; on macOS, write `"$HOME/Library/Application Support/callgate"` (quoted, for the space) where they say `~/.config/callgate`:
 

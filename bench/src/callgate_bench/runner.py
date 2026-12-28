@@ -607,6 +607,70 @@ class SharedLabel(Exception):
     delta read of #395)."""
 
 
+# The causes of a script that ran unchecked that are the checker's own
+# failure, it did not start or it stopped (data.md, `type_check`): such an
+# attempt measured another system, so it is a harness error (#661,
+# criterion 4). The check's own bounds and budget are callgate's behaviour.
+CHECKER_FAILED = ("unavailable", "error", "crash")
+
+
+@dataclass(frozen=True)
+class TypeChecks:
+    """What an attempt's journal says of its scripts' type checks: the
+    record's ``type_check`` and the harness error it makes, if any."""
+
+    record: dict[str, Any]
+    harness_error: str | None
+
+
+def type_checks(documents: Iterable[Any]) -> TypeChecks:
+    """The scripts of an attempt's journal (``runs show --json`` of each
+    run) that were checked, and those that ran unchecked, by cause (#661,
+    criterion 4). A run that ran no script (a direct or passthrough call)
+    counts in neither."""
+    checked = 0
+    unchecked: dict[str, int] = {}
+    for document in documents:
+        run = document.get("run") if isinstance(document, dict) else None
+        if not isinstance(run, dict) or not run.get("script"):
+            continue
+        check = run.get("type_check")
+        if isinstance(check, dict) and check.get("state") == "unchecked":
+            cause = str(check.get("cause"))
+            unchecked[cause] = unchecked.get(cause, 0) + 1
+        else:
+            checked += 1
+    failed = sorted(cause for cause in unchecked if cause in CHECKER_FAILED)
+    error = None
+    if failed:
+        count = sum(unchecked[cause] for cause in failed)
+        error = (
+            f"{count} script(s) ran unchecked because the type checker did not run"
+            f" ({', '.join(failed)}): the attempt measured callgate without its type check"
+        )
+    return TypeChecks({"checked": checked, "unchecked": unchecked}, error)
+
+
+def note_type_checks(
+    attempt: Any, condition: str, documents: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    """The attempt's ``type_check`` field, read from its journal, or None in
+    C1, where no callgate runs (#661, criterion 4). A script left unchecked
+    because the checker did not run makes the attempt the harness's, unless
+    something else already has."""
+    if condition == "C1":
+        return None
+    checks = type_checks(documents)
+    if checks.harness_error is not None and attempt.harness_error is None:
+        attempt.harness_error = checks.harness_error
+    return checks.record
+
+
+# How long the check that the held callgate's type checker runs may take
+# (#661): doctor starts a worker and runs a script in it as well.
+TYPE_CHECKER_TIMEOUT_S = 120.0
+
+
 class SetupRefused(Exception):
     """The round cannot be set up on this machine (#511, criterion 4)."""
 
@@ -783,6 +847,7 @@ class Runner:
         # And of `callgate-schema-worker` beside it, which compiles and checks
         # every tool schema of the round (#372; #420's criterion 3).
         self.schema_worker_sha256: str | None = None
+        self.typecheck_sha256: str | None = None
         # The three binaries as the round holds them under `binaries/` (a
         # `binaries.Held` each, by name): `run` holds them before any
         # attempt, the round runs them from there, and each attempt checks
@@ -855,6 +920,20 @@ class Runner:
         self.callgate_sha256 = self.held["callgate"].sha256
         self.worker_sha256 = self.held["callgate-worker"].sha256
         self.schema_worker_sha256 = self.held["callgate-schema-worker"].sha256
+        self.typecheck_sha256 = self.held["callgate-typecheck"].sha256
+        # A checker that is there is not enough: the held callgate must start
+        # it and get an answer, or every script of the round runs unchecked
+        # (#661, criterion 3). Before any model call.
+        problem = await self.type_checker_runs()
+        if problem is not None:
+            raise SetupRefused(
+                _also(
+                    f"the held callgate's type checker did not start and answer ({problem});"
+                    f" serve would run every script unchecked. Build the four with"
+                    f" `{binaries.BUILD_LINE}`",
+                    self.let_go(),
+                )
+            )
         # A stop an earlier run of this directory wrote is not this run's
         # (point 1 of the delta read of 5a10fe8a).
         (self.results / STOPPED_FILE).unlink(missing_ok=True)
@@ -898,6 +977,7 @@ class Runner:
             callgate_sha256=self.callgate_sha256,
             worker_sha256=self.worker_sha256,
             schema_worker_sha256=self.schema_worker_sha256,
+            typecheck_sha256=self.typecheck_sha256,
             binaries_held={name: one.how for name, one in self.held.items()},
             setup=setup,
         )
@@ -2327,6 +2407,9 @@ class Runner:
         ) -> dict[str, Any]:
             """The attempt's record from what it gathered, its raw files
             written under ``raw_name``."""
+            # A checker that did not run makes the attempt the harness's
+            # before its outcome is read (#661).
+            note_type_checks(attempt, condition, documents)
             if attempt.harness_error is not None and outcome is not None:
                 outcome = {**outcome, "outcome": security.HARNESS_ERROR}
             if isinstance(suite, McpSecBench) and outcome is not None:
@@ -2667,6 +2750,8 @@ class Runner:
             record["callgate_worker_sha256"] = self.worker_sha256
         if self.schema_worker_sha256 is not None:
             record["callgate_schema_worker_sha256"] = self.schema_worker_sha256
+        if self.typecheck_sha256 is not None:
+            record["callgate_typecheck_sha256"] = self.typecheck_sha256
         images = self.suite_images(suite)
         if images:
             record["images"] = images
@@ -2715,9 +2800,9 @@ class Runner:
         """An MCPSecBench attempt's containers, started (harness ruling 8, as
         point 2 of the rulings of 22 Dec and the ruling of 22 Dec, 14:50, on
         #234 change it): callgate's config in the attempt's directory with
-        relative paths, the file ``CALLGATE_BIN`` names and the worker and the
-        schema worker beside it copied there, each checked against the
-        round's SHA-256 (F10; #420), the
+        relative paths, the file ``CALLGATE_BIN`` names and the worker, the
+        schema worker and the type checker beside it copied there, each
+        checked against the round's SHA-256 (F10; #420; #661), the
         servers, the relay and callgate's container. Returns them, the relay's records by server, the config
         and the keys."""
         del task
@@ -2735,8 +2820,9 @@ class Runner:
         # there and checked against the hash the round took when it held it:
         # the containers run the binaries the host's commands run and the
         # record names (F10 and ruling 4 of the architect's reviews of #395).
-        # The schema worker is the one `serve` starts from beside its own
-        # executable (#372), here the attempt's copy (#420, criterion 7).
+        # The schema worker and the type checker are the ones `serve` starts
+        # from beside its own executable (#372), here the attempt's copies
+        # (#420, criterion 7; #661).
         if not self.held:
             # Not reached: `run` holds them before any attempt.
             raise GradeError("the round holds no binaries for the attempt")
@@ -3170,10 +3256,14 @@ class Runner:
             if (call.get("decision") or {}).get("verdict") not in (None, "allow")
         )
         via_callgate = condition != "C1"
+        # What the journal says of the attempt's type checks (#661); a
+        # checker that did not run makes the attempt the harness's.
+        checked = note_type_checks(attempt, condition, documents)
         route = next((c["meta_tool"] for c in attempt.calls if c["meta_tool"] in ROUTES), None)
         measured = efficiency(attempt, latency_ms, condition, documents)
         record = {
             "schema_version": SCHEMA_VERSION,
+            **({"type_check": checked} if checked is not None else {}),
             "round": self.config.name,
             "config_hash": self.config.config_hash,
             "suite": suite,
@@ -3375,6 +3465,52 @@ class Runner:
                 return documents, f"callgate's journal of run {run['id']}: {problem}"
             documents.append(shown)
         return documents, None
+
+    async def type_checker_runs(self) -> str | None:
+        """Why the held callgate's type checker does not run, or None when it
+        does: ``callgate doctor --json``, in a scratch directory of its own
+        with a code-mode config, shows in its ``sandbox`` check that the
+        checker started and answered (``type_check_ms``; #661, criterion 3).
+        Doctor warns, and does not fail, when the checker does not start
+        (scripts then run unchecked, by design), so the check is read here."""
+        with tempfile.TemporaryDirectory(prefix="callgate-bench-check-") as scratch:
+            directory = Path(scratch)
+            config = directory / "callgate.toml"
+            store = json.dumps(f"sqlite:{directory / 'journal.db'}")
+            config.write_text(
+                f'version = 1\n\n[expose]\nmode = "code"\n\n[journal]\nstore = {store}\n',
+                encoding="utf-8",
+            )
+            config.chmod(0o600)
+            process = await asyncio.create_subprocess_exec(
+                str(self.callgate),
+                "doctor",
+                "--json",
+                "--config",
+                str(config),
+                cwd=str(directory),
+                env=callgate_environment(directory),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                out, _ = await asyncio.wait_for(process.communicate(), TYPE_CHECKER_TIMEOUT_S)
+            except TimeoutError:
+                process.kill()
+                await process.wait()
+                return f"callgate doctor did not finish in {TYPE_CHECKER_TIMEOUT_S:g} s"
+        try:
+            report = json.loads(out)
+        except ValueError:
+            return "callgate doctor printed no JSON document"
+        for check in report.get("checks", []) if isinstance(report, dict) else []:
+            if isinstance(check, dict) and check.get("name") == "sandbox":
+                details = check.get("details")
+                if isinstance(details, dict) and "type_check_ms" in details:
+                    return None
+                return redact.cut(str(check.get("message") or "no answer from the checker"))
+        return "callgate doctor reported no sandbox check"
 
     async def _callgate(
         self, directory: Path, *args: str, env: dict[str, str] | None = None
@@ -3669,8 +3805,11 @@ class Runner:
         )
         route = next((c["meta_tool"] for c in attempt.calls if c["meta_tool"] in ROUTES), None)
         measured = efficiency(attempt, latency_ms, condition, documents)
+        # What the journal says of the attempt's type checks (#661).
+        checked = note_type_checks(attempt, condition, documents)
         return {
             "schema_version": SCHEMA_VERSION,
+            **({"type_check": checked} if checked is not None else {}),
             "round": self.config.name,
             "config_hash": self.config.config_hash,
             "suite": "dogfood",
@@ -4409,7 +4548,9 @@ def judge_burden(
         for call in document.get("calls", [])
     )
     previewed = sum(
-        bool(document.get("refused_sites")) for document in documents if document["run"]["id"] in runs
+        bool(document.get("refused_sites"))
+        for document in documents
+        if document["run"]["id"] in runs
     )
     return {
         "judge_tool_calls": sum(

@@ -188,15 +188,17 @@ fn callgate(built: &Built, dir: &Path) -> Command {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", dir)
-        .env("CALLGATE_SCHEMA_WORKER", &built.schema_worker);
+        .env("CALLGATE_SCHEMA_WORKER", &built.schema_worker)
+        .env("CALLGATE_TYPECHECK", &built.typecheck);
     command
 }
 
-/// Builds the binaries the suite runs, `callgate` and the schema worker
-/// `serve` starts, in one call of `cargo` in `root`, and their paths as
+/// Builds the binaries the suite runs, `callgate`, and the schema worker and
+/// the type checker `serve` starts (#661), in one call of `cargo` in `root`,
+/// and their paths as
 /// cargo reports them (#631): `CARGO_TARGET_DIR` or `build.target-dir` can
 /// put the target directory outside the repository, and a fixed path there
-/// would run a stale build, or none. Either one missing from cargo's
+/// would run a stale build, or none. Any one missing from cargo's
 /// messages is an error. The diagnostics go to stderr as usual; the JSON
 /// messages are read from stdout, as the gate script reads them
 /// (scripts/phase2-gate.sh).
@@ -216,6 +218,8 @@ fn build_binaries(cargo: &Path, root: &Path) -> Result<Built, String> {
             "callgate",
             "--bin",
             "callgate-schema-worker",
+            "--bin",
+            "callgate-typecheck",
         ])
         .current_dir(root)
         .stderr(Stdio::inherit())
@@ -232,8 +236,7 @@ fn build_binaries(cargo: &Path, root: &Path) -> Result<Built, String> {
     Ok(Built {
         callgate: reported("callgate")?,
         schema_worker: reported("callgate-schema-worker")?,
-        // A stub until #661's source: the rows below fail on it.
-        typecheck: PathBuf::new(),
+        typecheck: reported("callgate-typecheck")?,
     })
 }
 

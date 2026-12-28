@@ -203,6 +203,25 @@ class Spending:
         return self
 
 
+def _unchecked_attempts(path: Path) -> int:
+    """How many of ``path``'s records ran a script unchecked because the type
+    checker did not run (#661)."""
+    from callgate_bench.runner import CHECKER_FAILED
+
+    count = 0
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return 0
+    for line in lines:
+        try:
+            unchecked = (json.loads(line).get("type_check") or {}).get("unchecked") or {}
+        except (ValueError, AttributeError):
+            continue
+        count += any(cause in CHECKER_FAILED for cause in unchecked)
+    return count
+
+
 def _timing_errors(path: Path) -> tuple[int, int]:
     """How many of ``path``'s records have a ``timing_error``, and how many
     records there are."""
@@ -545,7 +564,7 @@ def _run(config, results: Path, spending: Spending, profile: str | None = None) 
         print(
             f"bench: error: {'; '.join(problems)}: serve needs"
             f" {', '.join(binaries.SERVE_BINARIES[1:])} beside CALLGATE_BIN={value};"
-            f" build all three with `{binaries.BUILD_LINE}`",
+            f" build them all with `{binaries.BUILD_LINE}`",
             file=sys.stderr,
         )
         return CONFIG_ERROR
@@ -611,6 +630,15 @@ def _run(config, results: Path, spending: Spending, profile: str | None = None) 
         " the runner disagree",
         file=sys.stderr,
     )
+    # The attempts whose scripts ran unchecked because the type checker did
+    # not run (#661, criterion 4): harness errors, named.
+    unchecked = _unchecked_attempts(results / "results.jsonl")
+    if unchecked:
+        print(
+            f"bench: {unchecked} attempts ran scripts unchecked because the type checker did"
+            " not run; each is a harness error",
+            file=sys.stderr,
+        )
     if outcome.stopped is not None:
         print(f"bench: {outcome.stopped}", file=sys.stderr)
     if outcome.mismatches:

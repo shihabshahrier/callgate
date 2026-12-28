@@ -1,12 +1,15 @@
 """The binaries ``callgate serve`` needs, in one place (#420).
 
-``serve`` runs scripts in ``callgate-worker`` and, since #372, compiles and
-checks every tool schema in ``callgate-schema-worker``; it does not start
-without them. It finds each beside the ``callgate`` executable (or at
-``CALLGATE_WORKER`` and ``CALLGATE_SCHEMA_WORKER``, which the harnesses never
-pass on: they give ``serve`` an environment of their own). So a harness
-that runs ``CALLGATE_BIN`` needs the other two beside it, and the runner,
-the escape suite and the security suites' attempts take them from here.
+``serve`` runs scripts in ``callgate-worker``; since #372 it compiles and
+checks every tool schema in ``callgate-schema-worker``, and it does not start
+without them; since EXE-005 (#251) it checks each script with
+``callgate-typecheck``, and without it scripts run unchecked (fail open). It
+finds each beside the ``callgate`` executable (or at ``CALLGATE_WORKER``,
+``CALLGATE_SCHEMA_WORKER`` and ``CALLGATE_TYPECHECK``, which the harnesses
+never pass on: they give ``serve`` an environment of their own). So a
+harness that runs ``CALLGATE_BIN`` needs the other three beside it, and the
+runner, the escape suite and the security suites' attempts take them from
+here: a round that ran three would measure another system (#661).
 """
 
 from __future__ import annotations
@@ -19,12 +22,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 # `callgate` first: the one `CALLGATE_BIN` names.
-SERVE_BINARIES = ("callgate", "callgate-worker", "callgate-schema-worker")
+# The same four as `xtask/src/package.rs`'s `BINARIES`, which a test holds.
+SERVE_BINARIES = ("callgate", "callgate-worker", "callgate-schema-worker", "callgate-typecheck")
 
-# What builds all three, from the repository's root.
+# What builds all four, from the repository's root.
 BUILD_LINE = (
     "cargo build --release --locked -p callgate-cli -p callgate-schema"
     " --bin callgate --bin callgate-worker --bin callgate-schema-worker"
+    " --bin callgate-typecheck"
 )
 
 
