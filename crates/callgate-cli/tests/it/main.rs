@@ -38,6 +38,9 @@ mod downstream_revisions;
 mod durability;
 mod durable_resume;
 mod failure_report;
+// Servers that start children all the time, at an exit with no stop (#673).
+#[cfg(unix)]
+mod forking_servers;
 mod headers;
 mod idempotency;
 mod init;

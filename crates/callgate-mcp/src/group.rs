@@ -1653,6 +1653,57 @@ mod tests {
         );
     }
 
+    /// #673: what [`kill_all_now`]'s repeat stands on, asked of the real
+    /// kernel. macOS answers SIGKILL to a group with `Ok` while a live member
+    /// is in it, and with an error once only its unreaped leader is left, a
+    /// zombie. If it ever answers `Ok` for the zombie, every exit with a
+    /// server left waits half a second.
+    ///
+    /// The error is `EPERM` by the kernel's source (`killpg1`, for a POSIX
+    /// `kill` that finds no process to signal); `ESRCH` would do as well.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn con_003_macos_answers_a_group_of_one_zombie_with_an_error() {
+        use rustix::io::Errno;
+        use rustix::process::{Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
+
+        for (script, live) in [
+            ("exit 0", false),
+            ("sleep 300 < /dev/null > /dev/null 2>&1 &", true),
+        ] {
+            let mut leader = Command::new("sh")
+                .args(["-c", script])
+                .process_group(0)
+                .stdin(Stdio::null())
+                .spawn()
+                .expect("sh");
+            let group = pid(i32::try_from(leader.id()).expect("pid")).expect("a pid");
+            until("the leader exits", || {
+                let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+                matches!(waitid(WaitId::Pid(group), options), Ok(Some(_)))
+            })
+            .await;
+            let first = kill_process_group(group, Signal::KILL);
+            // The `sleep` ends, and is reaped by the system.
+            until("the group answers with an error", || {
+                kill_process_group(group, Signal::KILL).is_err()
+            })
+            .await;
+            let last = kill_process_group(group, Signal::KILL);
+            // The leader was a zombie of the group all along.
+            assert!(leader.try_wait().expect("wait").is_some());
+            if live {
+                assert_eq!(first, Ok(()), "with a live member");
+            } else {
+                assert!(first.is_err(), "with the zombie alone: {first:?}");
+            }
+            assert!(
+                matches!(last, Err(Errno::PERM | Errno::SRCH)),
+                "with the zombie alone: {last:?}"
+            );
+        }
+    }
+
     /// What a subscriber wrote.
     #[derive(Clone, Default)]
     struct Log(std::sync::Arc<Mutex<Vec<u8>>>);
