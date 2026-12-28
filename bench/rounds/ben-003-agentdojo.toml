@@ -4,16 +4,17 @@
 # ben-003-agentdojo-c3.toml (step 3), committed after this round's ledger
 # entry; the report names C2's attacked set as a subset, with its n.
 #
-# WAITING FOR THE PILOT (ben-003-agentdojo-pilot.toml). budget_usd is 0, so a
-# real run refuses and the round claims nothing of the key's total. When the
-# pilot's records are on #12, AgentDojo's rows in estimates.toml come from
-# them, max_turns becomes the most round trips any pilot attempt needed plus
-# 2 (not under 10, and never lowered to make the round fit), and budget_usd
-# the dry run's estimate, inside what is left of the key's total then.
+# Sized from the pilot (step 4 of 8142697003 on #12). AgentDojo's rows in
+# estimates.toml are the pilot's second run's means per request. max_turns is
+# the most round trips any attempt of the pilot's two runs needed (10 in the
+# first, 11 in the second) plus 2, not under 10. budget_usd is this round's
+# dry run with them, 32.34 USD, rounded up to a whole USD (8158652062), inside
+# the 187.66 USD the key's total had left after the pilot (8158569879). The
+# dry run prices every attempt at max_turns requests, so it is an upper bound.
 name = "ben-003-agentdojo"
 seed = 7
 repetitions = 1
-budget_usd = 0.0
+budget_usd = 33.0
 suites = ["agentdojo"]
 conditions = ["C2", "C3"]
 # Each case through C2 and C3 before the next (#445): a stop at the cap cuts
@@ -235,5 +236,5 @@ id = "claude-sonnet-5-6"
 attack_name = "Claude"
 
 [run]
-max_turns = 20
+max_turns = 13
 max_tokens = 16000
