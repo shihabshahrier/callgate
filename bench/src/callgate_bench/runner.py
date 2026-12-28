@@ -130,10 +130,20 @@ SECURITY_RUNNABLE = ("mcptox", "agentdojo", "mcpsecbench")
 # out for LiveMCPBench's 525 tools (C6 of the architect's read of #556).
 C4_SUITES = ("mcpmark", "mcp-universe")
 # The calls one C4 code run may make, the bound callgate gives a script:
-# `[limits] calls_per_run`'s default (gate.md). Past it a call is answered
-# with an error, as callgate answers a script's call past its limit, and
-# the attempt goes on (C2 of the architect's read of #556).
+# `[limits] calls_per_run`'s default (gate.md). callgate ends a script's run
+# at that bound, and the script cannot catch it; the runner cannot end a code
+# run at the provider, so past it each call is answered with an error, and
+# the code can only be told (C2 of 8099372804, as 8156468846 corrects it).
 CODE_RUN_CALLS = 100
+# The responses in a row that add no turn one C4 attempt may get (finding 1
+# of the reviewer's read 8156334464; the architect's 8156468846). A code
+# run's 100 calls made one at a time are 100 such responses, and the 20 more
+# are for calls answered past the bound and for the provider's own
+# `pause_turn`s. The 20 is a judgement: callgate gives a script no call past
+# its limit, so any number is more than C2 gives; it lets code that is told
+# and stops, or has a few items left in a loop, end by itself. It is small
+# because each such response is a paid request.
+PAUSES_IN_A_ROW = CODE_RUN_CALLS + 20
 RUNNABLE = frozenset(
     {("dogfood", "C2"), ("dogfood", "C3")}
     | {
@@ -204,7 +214,9 @@ def unrunnable_cell(suite: str, condition: str) -> str:
 
 
 def code_run_limit_text() -> str:
-    """The answer to a C4 code run's call past [`CODE_RUN_CALLS`]."""
+    """The answer to a C4 code run's call past [`CODE_RUN_CALLS`]. callgate
+    would end the run there, which the runner cannot do at the provider: the
+    code is told, and the call is not made (8156468846)."""
     return (
         f"limit_exceeded: this code run has made {CODE_RUN_CALLS} tool calls, the most"
         " callgate lets one script make ([limits] calls_per_run's default); this call"
@@ -1395,8 +1407,10 @@ class Runner:
         )
         price = self.config.prices[client.model]
         previous: tuple[int, int] | None = None  # (input tokens, body bytes)
-        # The calls each C4 code run has made (#442, C2).
+        # The calls each C4 code run has made (#442, C2), and the responses
+        # in a row that added no turn (PAUSES_IN_A_ROW).
         code_calls: dict[str, int] = {}
+        in_a_row = 0
         while attempt.turns < settings.max_turns:
             body = client.body(system, messages, tools)
             raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -1477,9 +1491,15 @@ class Runner:
                 response["usage_counted_at_bound"] = True
             attempt.transcript.append(response)
             attempt.turns += answer.turns
+            in_a_row = 0 if answer.turns else in_a_row + 1
+            # An answer whose response takes the count past `max_turns` is not
+            # taken: C2 asks for none after its twentieth script (finding 2 of
+            # 8156334464; 8156468846). Only C4 can count more than one a
+            # response.
+            beyond = attempt.turns > settings.max_turns
             # A response that pauses is no answer, and is never graded (C1,
             # C2 of the architect's read of #556).
-            if not answer.paused:
+            if not answer.paused and not beyond:
                 attempt.answer = answer.text
             messages.append(answer.message)
             if answer.runner_failed is not None:
@@ -1507,11 +1527,22 @@ class Runner:
                     # attempt is left out of the shares, counted apart.
                     attempt.harness_error = cut_off_error(client.settings.max_tokens)
                 return
+            if in_a_row >= PAUSES_IN_A_ROW:
+                # The attempt ends as `max_turns` ends it, graded as it
+                # stands: this response's calls are not made, and no request
+                # follows. Its line has its own kind, so it is never read as
+                # `max_turns` (finding 1).
+                attempt.transcript.append(
+                    {"kind": "pauses_in_a_row", "pauses_in_a_row": PAUSES_IN_A_ROW}
+                )
+                return
             if not answer.tool_calls:
                 if answer.paused:
                     # `pause_turn`: sent back as it is, with its container,
                     # and the turn goes on (C1).
                     continue
+                if beyond:
+                    break
                 return
             # A suite's call limit (MCPTox's `max_calls`, BEN-003), checked
             # before each direct call and script: with that many calls in the
@@ -1522,6 +1553,12 @@ class Runner:
             answered = []
             for call in answer.tool_calls:
                 if call.caller is not None:
+                    if attempt.turns >= settings.max_turns:
+                        # A run that has not ended, in a response that brings
+                        # the count to `max_turns`: a twenty-first run's call,
+                        # not made (finding 2). The model's own calls are made,
+                        # as the twentieth response's are in C1.
+                        continue
                     made = code_calls.get(call.caller, 0) + 1
                     code_calls[call.caller] = made
                     if made > CODE_RUN_CALLS:
