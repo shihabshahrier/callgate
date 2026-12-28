@@ -160,6 +160,8 @@ class CodeAnswer:
     text: str = "Done."
     container: str = "container_fake442"
     narration: str | None = None
+    # The response reached `max_tokens` (#685): `stop_reason: max_tokens`.
+    cut_off: bool = False
 
 
 @dataclass(frozen=True)
@@ -469,7 +471,7 @@ def _code_body(
         if step.narration is not None:
             content += [{"type": "text", "text": step.narration}, code(run)]
         content += [ran(run), {"type": "text", "text": step.text}]
-        stop = "end_turn"
+        stop = "max_tokens" if step.cut_off else "end_turn"
     body: dict[str, Any] = {
         "id": f"msg_fake{next(_ids):06d}",
         "type": "message",
