@@ -13852,11 +13852,8 @@ mod tests {
             entry.kind == callgate_journal::EntryKind::RunState
                 && entry.data["state"] == RunStateKind::Running.as_str()
         });
-        let typed = entries
-            .iter()
-            .any(|entry| entry.kind == callgate_journal::EntryKind::TypeCheck);
+        // Never running, so no run here ran without a `type_check` record.
         assert!(!ran, "the run was recorded as running: {entries:#?}");
-        assert!(!ran || typed, "a run ran with no type_check record");
         let ended = entries
             .iter()
             .find(|entry| entry.kind == callgate_journal::EntryKind::RunFinished)

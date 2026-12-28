@@ -1514,7 +1514,17 @@ mod tests {
         assert_eq!(checks.state(), State::Up);
         callgate_exec::release_scratch();
         let (checked, _) = check_within(&checks, budget, Duration::from_secs(10)).await;
-        assert!(matches!(checked, Checked::Unchecked(_)), "{checked:?}");
+        // Not a checker that failed, and nothing a script goes on with (the
+        // note 8133899485, its condition 8133929228 and the ruling
+        // 8137438344): not `Unchecked`, nor `Clean`, `Partly` or `Paused`.
+        assert!(
+            !matches!(
+                checked,
+                Checked::Unchecked(_) | Checked::Clean | Checked::Partly(_) | Checked::Paused(_)
+            ),
+            "a start refused as serve ends was answered with a variant a script goes on with: \
+             {checked:?}"
+        );
         assert_eq!(
             checks.state(),
             State::Up,
