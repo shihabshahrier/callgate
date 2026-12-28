@@ -155,7 +155,14 @@ async fn con_003_a_server_that_ends_on_a_cancellation_fails_the_calls_out_and_st
     }
 
     assert_eq!(a["structuredContent"]["code"], "limit_exceeded", "{a}");
-    let abandoned = |n| (n, "abandoned".to_owned(), "run_wall_time".to_owned(), String::new());
+    let abandoned = |n| {
+        (
+            n,
+            "abandoned".to_owned(),
+            "run_wall_time".to_owned(),
+            String::new(),
+        )
+    };
     assert_eq!(
         results(dir.path(), &run_id(&a)).await,
         [abandoned(1), abandoned(2)]
@@ -165,13 +172,21 @@ async fn con_003_a_server_that_ends_on_a_cancellation_fails_the_calls_out_and_st
         .into_iter()
         .filter(|r| r.method == "notifications/cancelled")
         .count();
-    assert_eq!(cancelled, 2, "the server was not told of both abandoned calls");
+    assert_eq!(
+        cancelled, 2,
+        "the server was not told of both abandoned calls"
+    );
 
     assert_eq!(b["isError"], json!(true), "{b}");
     let failed = results(dir.path(), &run_id(&b)).await;
     assert_eq!(
         failed,
-        [(1, "failed".to_owned(), String::new(), "server_unavailable".to_owned())],
+        [(
+            1,
+            "failed".to_owned(),
+            String::new(),
+            "server_unavailable".to_owned()
+        )],
         "{b}"
     );
 

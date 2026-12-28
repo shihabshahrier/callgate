@@ -60,6 +60,11 @@ pub struct Scenario {
     /// server's can (#691), which the next call finds gone. Over stdio only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crash_after_cancel: Option<i32>,
+    /// A line written to stdout before each `tools/call` result, over stdio
+    /// only: a server that prints what is not JSON on its stdio transport,
+    /// as MCP-Universe's `yfinance` server does on an error (#691).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout_before_results: Option<String>,
     /// Environment variables whose SHA-256 (or absence) is recorded at start.
     #[serde(default)]
     pub record_env: Vec<String>,
@@ -440,15 +445,16 @@ pub async fn run_mock_process(args: Vec<String>) -> ExitCode {
     if http.is_some()
         && (scenario.crash.is_some()
             || scenario.crash_after_cancel.is_some()
+            || scenario.stdout_before_results.is_some()
             || scenario.freeze_after_calls.is_some()
             || scenario.list_result.is_some()
             || scenario.list_result_last_page.is_some()
             || scenario.list_changed_with_each_listing)
     {
         return usage(
-            "`crash`, `crash_after_cancel`, `freeze_after_calls`, `list_result`, \
-             `list_result_last_page` and `list_changed_with_each_listing` work over stdio \
-             only, not with --http",
+            "`crash`, `crash_after_cancel`, `stdout_before_results`, `freeze_after_calls`, \
+             `list_result`, `list_result_last_page` and `list_changed_with_each_listing` work \
+             over stdio only, not with --http",
         );
     }
     exit_when_orphaned();
@@ -527,6 +533,7 @@ pub async fn run_mock_process(args: Vec<String>) -> ExitCode {
         fields: scenario.list_result.clone().unwrap_or_default(),
         last_page: scenario.list_result_last_page.clone(),
         notify: scenario.list_changed_with_each_listing,
+        before_results: scenario.stdout_before_results.clone(),
     };
     if !rewrite.applies() {
         let transport = rmcp::transport::IntoTransport::<
@@ -576,11 +583,17 @@ struct ListRewrite {
     /// A `list_changed` notification before each result
     /// ([`Scenario::list_changed_with_each_listing`]).
     notify: bool,
+    /// Written before each `tools/call` result
+    /// ([`Scenario::stdout_before_results`]).
+    before_results: Option<String>,
 }
 
 impl ListRewrite {
     fn applies(&self) -> bool {
-        !self.fields.is_empty() || self.last_page.is_some() || self.notify
+        !self.fields.is_empty()
+            || self.last_page.is_some()
+            || self.notify
+            || self.before_results.is_some()
     }
 
     /// `line`, a JSON-RPC message: a `tools/list` result (a result with a
@@ -593,6 +606,12 @@ impl ListRewrite {
         let Some(result) = message.get_mut("result").and_then(Value::as_object_mut) else {
             return line.to_owned();
         };
+        // A `tools/call` result: its `content` (#691).
+        if let Some(before) = &self.before_results
+            && result.contains_key("content")
+        {
+            return format!("{before}\n{line}");
+        }
         if !result.get("tools").is_some_and(Value::is_array) {
             return line.to_owned();
         }
