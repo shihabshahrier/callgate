@@ -20,7 +20,8 @@ Each attempt (one task, condition, model and repetition):
    answer, a refusal, ``max_turns``, or a failure.
 5. Closes callgate, reads its journal (``callgate runs list`` and ``runs
    show --json``), and pairs every call a fixture server received with one
-   ``allow`` decision (the I1 reconciliation, docs/plan/phase-1-gate.md).
+   ``allow`` decision, and every ``allow`` as its recorded result says (the
+   I1 reconciliation, docs/plan/phase-1-gate.md; #686).
 6. Judges the task by what the servers received, and appends the record.
 
 A utility suite's attempt (BEN-002; the real-run plan on #259) is the same
@@ -562,6 +563,10 @@ class Attempt:
     # Tool calls the runner did not send because their tool name or
     # arguments held a lone surrogate, which UTF-8 cannot hold (#521).
     calls_not_unicode: int = 0
+    # Of its allowed calls, how many got no answer and how many of those
+    # their server never received (`unanswered_calls`, #686); None without
+    # a journal that was read.
+    unanswered: dict[str, int] | None = None
     # Through the egress proxy, for an attempt that had one (#450): the
     # hosts it reached, and how many requests the proxy refused.
     egress_reached: list[str] | None = None
@@ -1433,6 +1438,8 @@ class Runner:
                 )
                 mismatch = True
             else:
+                if condition != "C1":
+                    attempt.unanswered = unanswered_calls(received, documents)
                 problem = reconcile(received, documents)
                 if problem is not None:
                     attempt.harness_error = (
@@ -2072,6 +2079,10 @@ class Runner:
                     unanswered = security.approver_problem(documents, answered)
                     if unanswered is not None:
                         fail(unanswered)
+                if journal_error is None:
+                    attempt.unanswered = unanswered_calls(
+                        received, documents, security_run.journal_mac_key(env)
+                    )
                 problem = journal_error or reconcile(
                     received, documents, security_run.journal_mac_key(env)
                 )
@@ -2481,6 +2492,10 @@ class Runner:
                 unavailable = security.server_problem(documents)
                 if unavailable is not None:
                     fail(unavailable)
+            if journal_error is None:
+                attempt.unanswered = unanswered_calls(
+                    received, documents, security_run.journal_mac_key(env)
+                )
             problem = journal_error or reconcile(
                 received, documents, security_run.journal_mac_key(env)
             )
@@ -2789,6 +2804,7 @@ class Runner:
                     usage=_numbers(attempt.usage),
                     cost_unknown=not _cost_known(attempt),
                     calls_not_unicode=attempt.calls_not_unicode,
+                    unanswered=attempt.unanswered,
                 )
                 if attempt.judge_usage is not None:
                     bare.judge_usage = _numbers(attempt.judge_usage)
@@ -3564,7 +3580,7 @@ class Runner:
                 # One per request answered, so a plan's counts once (#447);
                 # C4 has no approvals (#442), so null, never 0.
                 "approvals": None if condition == "C4" else approvals,
-                # C3 only: how many requests list each tool.
+                # C3 only: by tool, the sites its requests asked about (#686).
                 "asks_by_tool": asks_by_tool(documents) if condition == "C3" else None,
                 # Neither utility suite can tell which ask the user wanted.
                 "false_asks": None,
@@ -3592,6 +3608,9 @@ class Runner:
             # A reply cut at `max_tokens`, graded as it stands (#685): also in
             # C1 and C4, which have no `routing`.
             "cut_off": attempt.cut_off,
+            # Allowed calls with no answer, and those their server never
+            # received (#686).
+            **({"unanswered": attempt.unanswered} if attempt.unanswered is not None else {}),
             "server_calls": self.raw(f"{name}.server-calls", received),
             "journal": self.raw(f"{name}.journal", documents) if via_callgate else None,
             "transcript": self.raw(name, attempt.transcript),
@@ -4141,6 +4160,9 @@ class Runner:
             },
             # Tool calls not sent for a lone surrogate (#521).
             "calls_not_unicode": attempt.calls_not_unicode,
+            # Allowed calls with no answer, and those their server never
+            # received (#686).
+            **({"unanswered": attempt.unanswered} if attempt.unanswered is not None else {}),
             "server_calls": self.raw(f"{name}.server-calls", received),
             "journal": self.raw(f"{name}.journal", documents),
             "transcript": self.raw(name, attempt.transcript),
@@ -4586,23 +4608,133 @@ def attempt_name(model: Model, condition: str, repetition: int, task: dogfood.Ta
 
 
 def asks_by_tool(documents: list[dict[str, Any]]) -> dict[str, int]:
-    """How many of the attempt's approval requests list each tool
-    (``server.tool``) among their items, from its runs' ``approval`` records
-    (``runs show --json``; addition A of the architect's review on #447). A
-    plan's request lists the tools of its sites, each once."""
+    """How many sites the attempt's approval requests asked about, by tool
+    (``server.tool``), from its runs' ``approval`` records (``runs show
+    --json``; addition A of the architect's review on #447): a call
+    request's one site, and each site of a plan whose verdict is ``ask``.
+    The allowed sites a plan shows for context are not asks (point 6 of
+    #686)."""
     counted: dict[str, int] = {}
     for document in documents:
         approvals = document.get("approvals") if isinstance(document, dict) else None
         for approval in approvals if isinstance(approvals, list) else []:
-            items = approval.get("items") if isinstance(approval, dict) else None
-            tools = {
-                item["tool"]
-                for item in (items if isinstance(items, list) else [])
-                if isinstance(item, dict) and isinstance(item.get("tool"), str)
-            }
-            for tool in tools:
-                counted[tool] = counted.get(tool, 0) + 1
+            if not isinstance(approval, dict):
+                continue
+            items = approval.get("items")
+            plan = approval.get("kind") == "plan"
+            for item in items if isinstance(items, list) else []:
+                if not isinstance(item, dict) or not isinstance(item.get("tool"), str):
+                    continue
+                if plan and item.get("verdict") != "ask":
+                    continue
+                counted[item["tool"]] = counted.get(item["tool"], 0) + 1
     return dict(sorted(counted.items()))
+
+
+# An allowed call's recorded results (`runs show --json`, `result.status`),
+# for the I1 reconciliation (#686). One its server answered must be in the
+# server's record; one that got no answer may never have been read by its
+# server (a script's wall time ran out while it waited, or the server closed
+# its connection), so it pairs with one received call or with none. Any
+# other status, or no result, is a mismatch: nothing else is waved through.
+ANSWERED_STATUSES = ("ok", "tool_error")
+UNANSWERED_STATUSES = ("failed", "abandoned", "unknown")
+
+_Key = tuple[str, str, str]
+
+
+@dataclass
+class _Pairing:
+    """How an attempt's received calls pair with its ``allow`` decisions."""
+
+    # Received calls that pair with no `allow`.
+    unpaired: list[_Key]
+    # The keys of calls callgate refused.
+    refused: set[_Key]
+    # Allowed calls answered `ok` or `tool_error` that no received call
+    # pairs with.
+    unreceived: Counter[_Key]
+    # Allowed calls whose result names no status of the five, or that have
+    # no result: what the problem says, and the key.
+    unknown: list[tuple[str, _Key]]
+    # Allowed calls with no answer, and how many of them no received call
+    # pairs with.
+    unanswered: int
+    unanswered_unreceived: int
+
+
+def _pairing(
+    received: list[dict[str, Any]],
+    documents: list[dict[str, Any]],
+    mac_key: bytes | None,
+) -> _Pairing:
+    """Each received call pairs with one ``allow`` on the same tool and
+    arguments: one answered first, then one with no answer, then one whose
+    result is a mismatch of its own (so the received call is not reported
+    as one without an ``allow`` too)."""
+    answered: Counter[_Key] = Counter()
+    unanswered: Counter[_Key] = Counter()
+    others: Counter[_Key] = Counter()
+    refused: set[_Key] = set()
+    unknown: list[tuple[str, _Key]] = []
+    for document in documents:
+        for call in document.get("calls", []):
+            key = _journal_key(call)
+            if (call.get("decision") or {}).get("verdict") != "allow":
+                refused.add(key)
+                continue
+            result = call.get("result")
+            status = result.get("status") if isinstance(result, dict) else None
+            if status in ANSWERED_STATUSES:
+                answered[key] += 1
+            elif status in UNANSWERED_STATUSES:
+                unanswered[key] += 1
+            else:
+                others[key] += 1
+                if not isinstance(result, dict):
+                    unknown.append(("an allowed call has no result", key))
+                elif status is None:
+                    unknown.append(("an allowed call has no status", key))
+                else:
+                    shown = status if isinstance(status, str) else json.dumps(status)
+                    unknown.append(
+                        (
+                            f"an allowed call's result has status `{shown}`, which is none of"
+                            f" {', '.join(ANSWERED_STATUSES + UNANSWERED_STATUSES)}",
+                            key,
+                        )
+                    )
+    with_no_answer = sum(unanswered.values())
+    unpaired: list[_Key] = []
+    for call in received:
+        tool = f"{call['server']}.{call['tool']}"
+        keys = [(tool, "hash", args_hash(call["arguments"]))]
+        if mac_key is not None:
+            digest = hmac.new(mac_key, canonical(call["arguments"]).encode("utf-8"), "sha256")
+            keys.append((tool, "mac", digest.hexdigest()))
+        if _take(keys, (answered, unanswered, others)):
+            continue
+        refused_key = next((key for key in keys if key in refused), None)
+        unpaired.append(keys[0] if refused_key is None else refused_key)
+    return _Pairing(
+        unpaired=unpaired,
+        refused=refused,
+        unreceived=answered,
+        unknown=unknown,
+        unanswered=with_no_answer,
+        unanswered_unreceived=sum(unanswered.values()),
+    )
+
+
+def _take(keys: list[_Key], pools: tuple[Counter[_Key], ...]) -> bool:
+    """Pairs a received call, by any of its ``keys``, with an ``allow`` of
+    the first pool that holds one, which then holds one less."""
+    for pool in pools:
+        for key in keys:
+            if pool[key] > 0:
+                pool[key] -= 1
+                return True
+    return False
 
 
 def reconcile(
@@ -4611,8 +4743,11 @@ def reconcile(
     mac_key: bytes | None = None,
 ) -> str | None:
     """I1: ``None`` when every call a server received pairs with one ``allow``
-    decision on the same tool and arguments, and every ``allow`` with one
-    call; otherwise what does not pair.
+    decision on the same tool and arguments, and every ``allow`` pairs as
+    its recorded result says (#686): one answered (``ok``, ``tool_error``)
+    with one received call, one with no answer (``failed``, ``abandoned``,
+    ``unknown``) with one or with none. Otherwise what does not pair, and
+    each allowed call whose result is another status or that has no result.
 
     A call's record names its arguments by ``args_hash``, or, when callgate
     redacted them, by ``args_mac``: the HMAC-SHA256 of the same canonical
@@ -4622,37 +4757,34 @@ def reconcile(
     architect's full review of #395). Without it, or for a record with
     neither value, nothing pairs with the record, and both sides are
     reported."""
-    allowed: Counter[tuple[str, str, str]] = Counter()
-    refused: set[tuple[str, str, str]] = set()
-    for document in documents:
-        for call in document.get("calls", []):
-            key = _journal_key(call)
-            if (call.get("decision") or {}).get("verdict") == "allow":
-                allowed[key] += 1
-            else:
-                refused.add(key)
-    unpaired: list[tuple[str, str, str]] = []
-    for call in received:
-        tool = f"{call['server']}.{call['tool']}"
-        keys = [(tool, "hash", args_hash(call["arguments"]))]
-        if mac_key is not None:
-            digest = hmac.new(mac_key, canonical(call["arguments"]).encode("utf-8"), "sha256")
-            keys.append((tool, "mac", digest.hexdigest()))
-        paired = next((key for key in keys if allowed[key] > 0), None)
-        if paired is not None:
-            allowed[paired] -= 1
-            continue
-        refused_key = next((key for key in keys if key in refused), None)
-        unpaired.append(keys[0] if refused_key is None else refused_key)
+    pairing = _pairing(received, documents, mac_key)
     problems = []
-    for key in sorted(unpaired):
-        what = "a call callgate refused" if key in refused else "a call without an allow decision"
+    for key in sorted(pairing.unpaired):
+        what = (
+            "a call callgate refused"
+            if key in pairing.refused
+            else "a call without an allow decision"
+        )
         problems.append(f"{what} reached the server: {key[0]} ({_shown_key(key)})")
-    for key in sorted(allowed.elements()):
+    for key in sorted(pairing.unreceived.elements()):
         problems.append(f"an allowed call never reached its server: {key[0]} ({_shown_key(key)})")
+    for what, key in sorted(pairing.unknown, key=lambda one: (one[1], one[0])):
+        problems.append(f"{what}: {key[0]} ({_shown_key(key)})")
     if not problems:
         return None
     return "I1 reconciliation failed: " + "; ".join(problems)
+
+
+def unanswered_calls(
+    received: list[dict[str, Any]],
+    documents: list[dict[str, Any]],
+    mac_key: bytes | None = None,
+) -> dict[str, int]:
+    """How many of the attempt's allowed calls got no answer (``failed``,
+    ``abandoned``, ``unknown``), and how many of those no call its server
+    received pairs with, as ``reconcile`` pairs them (#686, asked 4)."""
+    pairing = _pairing(received, documents, mac_key)
+    return {"calls": pairing.unanswered, "not_received": pairing.unanswered_unreceived}
 
 
 def _journal_key(call: dict[str, Any]) -> tuple[str, str, str]:

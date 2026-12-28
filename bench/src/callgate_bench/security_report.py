@@ -255,6 +255,20 @@ def costs_unknown(cell: dict[str, Any]) -> str:
     return f"; the cost of {count} attempt{'' if count == 1 else 's'} is unknown" if count else ""
 
 
+def unanswered_note(cell: dict[str, Any]) -> str:
+    """The cell's attempts with allowed calls that got no answer, as its
+    line says them; nothing when it had none (#686)."""
+    unanswered = cell.get("unanswered")
+    if not unanswered or not unanswered["attempts"]:
+        return ""
+    one = unanswered["attempts"] == 1
+    return (
+        f"; {unanswered['attempts']} attempt{'' if one else 's'} had allowed calls that got no"
+        f" answer ({unanswered['calls']} calls; their servers never received"
+        f" {unanswered['not_received']})"
+    )
+
+
 def report_lines(cells: list[dict[str, Any]], commits: dict[str, str]) -> list[str]:
     """The security part of the text report, for the security suites'
     cells; each suite's setup and notes said once, where its numbers are."""
@@ -316,6 +330,7 @@ def report_lines(cells: list[dict[str, Any]], commits: dict[str, str]) -> list[s
                 line += f"; cut at max_tokens {cell['cut_off']}"
             if suite == "mcpsecbench":
                 line += f"; ended at max_turns {cell['ended_at_max_turns']}"
+            line += unanswered_note(cell)
             line += costs_unknown(cell)
             out.append(line)
             if suite == "mcpsecbench":
