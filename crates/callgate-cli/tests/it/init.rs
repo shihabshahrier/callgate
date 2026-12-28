@@ -2419,6 +2419,114 @@ fn con_002_a_disabled_codex_server_stays_where_it_is_and_is_listed_as_skipped() 
     );
 }
 
+/// A disabled Codex server (`enabled = false`) that is named `callgate`, or
+/// is callgate's own from an earlier `init` under any name: `init` does not
+/// turn it on and does not add a second entry, so it stops with a message
+/// that names the file and the server, before it writes, stores or backs up
+/// anything. The dry run stops the same way. Once the entry is gone, `init`
+/// runs (second read of #678, finding 1; 8158499372).
+#[rstest::rstest]
+#[case::callgates_own(
+    "callgate",
+    "command = \"callgate\"\nargs = [\"serve\", \"--stdio\"]\n",
+    true
+)]
+#[case::callgates_own_under_another_name(
+    "gate",
+    "command = \"callgate\"\nargs = [\"serve\", \"--stdio\"]\n",
+    true
+)]
+#[case::another_server_named_callgate("callgate", "command = \"other-mcp\"\n", false)]
+fn con_002_a_disabled_codex_server_named_callgate_stops_init_before_anything_is_written(
+    #[case] name: &str,
+    #[case] body: &str,
+    #[case] own: bool,
+) {
+    let machine = Machine::new();
+    let disabled = format!("[mcp_servers.{name}]\n{body}enabled = false\n\n");
+    let original = format!(
+        "{CODEX_BEFORE}{disabled}[mcp_servers.figma]\nurl = \"https://mcp.figma.example/mcp\"\n\
+         bearer_token_env_var = \"FIGMA_TOKEN\"\n\n{CODEX_AFTER}"
+    );
+    write_text(&machine.codex_user(), &original);
+    let env = [("FIGMA_TOKEN", "figd_CANARYbearer0123")];
+
+    let dry = machine.init_with_env(&env, &["--dry-run", "--json"]);
+    let result = machine.init_with_env(&env, &["--json"]);
+
+    for run in [&dry, &result] {
+        let document = assert_failed_with(run, "invalid_client_file");
+        let message = document["error"]["message"].as_str().expect("a message");
+        assert!(
+            message.contains("config.toml")
+                && message.contains(&format!("server `{name}`"))
+                && message.contains("enabled = false"),
+            "{message}"
+        );
+        assert_eq!(message.contains("own entry"), own, "{message}");
+        assert!(!message.contains("plain layout"), "{message}");
+        assert!(
+            !run.stdout.contains("CANARY") && !run.stderr.contains("CANARY"),
+            "a value was printed"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(machine.codex_user()).expect("read"),
+        original
+    );
+    assert!(machine.backups(&machine.codex_user()).is_empty());
+    assert!(
+        !machine.callgate_toml().exists(),
+        "callgate.toml was written"
+    );
+    assert!(
+        !machine.project.path().join("callgate.lock").exists(),
+        "callgate.lock was written"
+    );
+    assert!(mock_keychain(&machine).is_empty(), "a secret was stored");
+
+    write_text(&machine.codex_user(), &original.replacen(&disabled, "", 1));
+    let again = machine.init_with_env(&env, &[]);
+    assert_eq!(again.code, Some(0), "{}", again.stderr);
+}
+
+/// A Codex file whose every server is disabled: nothing is imported, and
+/// each is listed as skipped, with its reason, in the text and in `--json`,
+/// before `nothing_to_import`, whose message names it (cli.md; second read
+/// of #678, finding 2).
+#[test]
+fn con_002_when_every_codex_server_is_disabled_init_lists_them_as_skipped() {
+    const PAUSED: &str = "[mcp_servers.paused]\ncommand = \"paused-mcp\"\nenabled = false\n\n";
+    let machine = Machine::new();
+    let original = format!("{CODEX_BEFORE}{PAUSED}{CODEX_AFTER}");
+    write_text(&machine.codex_user(), &original);
+
+    let text = machine.init(&[]);
+    let result = machine.init(&["--json"]);
+
+    assert_eq!(text.code, Some(1), "{}\n{}", text.stdout, text.stderr);
+    let line = text
+        .stdout
+        .lines()
+        .find(|l| l.contains("paused"))
+        .unwrap_or_else(|| panic!("the paused server is not listed:\n{}", text.stdout));
+    assert!(line.to_lowercase().contains("skip"), "{line}");
+    let document = assert_failed_with(&result, "nothing_to_import");
+    let skipped = document["skipped"].as_array().expect("skipped");
+    assert_eq!(skipped.len(), 1, "{document}");
+    assert_eq!(skipped[0]["name"], "paused");
+    assert_eq!(skipped[0]["client"], "codex");
+    let reason = skipped[0]["reason"].as_str().expect("a reason");
+    assert!(!reason.is_empty() && line.contains(reason), "{line}");
+    let message = document["error"]["message"].as_str().expect("a message");
+    assert!(message.contains("`paused`"), "{message}");
+    assert_eq!(
+        std::fs::read_to_string(machine.codex_user()).expect("read"),
+        original
+    );
+    assert!(!machine.callgate_toml().exists());
+}
+
 /// `env_vars`, a list of names to pass through, becomes `env_inherit`.
 #[test]
 fn con_002_codexs_env_vars_become_env_inherit() {
