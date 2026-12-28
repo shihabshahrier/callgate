@@ -608,9 +608,10 @@ pub(crate) enum Back {
 }
 
 /// A refused message of a client, by its `id` (the ruling 8133303546 on
-/// #588, item 2): the message, what the answer says and the `id` it has. An `id` is given back only when there is exactly one at
-/// the top, a string or a whole number that JSON-RPC can carry; what cannot
-/// be told is `null`, never a guess.
+/// #588, item 2): the message, what the answer says and the `id` it has. An
+/// `id` is given back only when there is exactly one at the top, a string or
+/// a whole number that JSON-RPC can carry; what cannot be told is left out,
+/// never a guess.
 pub(crate) fn refused_by_id() -> Vec<(&'static str, String, &'static str, Back)> {
     let message = |id: &str| {
         format!(
