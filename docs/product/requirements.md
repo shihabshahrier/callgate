@@ -143,7 +143,7 @@ Every feature has an ID. Tests name the ID they cover (for example `gat_001_ever
 - GAT-007: The 11th call in a run with a limit of 10 fails with `budget_exceeded`.
 - GAT-008: `policy test` exits non-zero on any mismatch; `policy explain` names the matching rule and the labels it used.
 - GAT-009: Editing the policy file changes decisions for new calls within 1 s without dropping in-flight runs.
-- Performance (all GAT): `Gate::check` p99 < 100 µs for a policy with 200 rules (benchmark in CI).
+- Performance (all GAT): `Gate::check` p99 < 100 µs for a policy with 200 rules (the `gate_check` benchmark, held to the budget by `cargo xtask bench-check`; CI does not run it: overview.md, "Performance budgets").
 
 ## APP: approvals
 

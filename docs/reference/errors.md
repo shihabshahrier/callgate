@@ -312,7 +312,7 @@ approval_unreadable: The approval request cannot be read from callgate's store, 
 
 ### invalid_arguments
 
-A call's arguments do not match its tool's input schema, or a meta-tool's arguments do not match its own: an unknown key, a wrong type, a missing required argument or a value out of range. For a tool, the message names the JSON pointer of the first problem and quotes at most 100 characters of the value (interface.md, "Arguments"); the call was not made. Arguments are also refused, unchecked and not made, when their depth times the schema's objects and arrays is over 65,536, the most checking one call may cost (data.md, "Schema bounds"): that message gives the two counts and the bound, and nothing else of the arguments or the schema.
+A call's arguments do not match its tool's input schema, or a meta-tool's arguments do not match its own: an unknown key, a wrong type, a missing required argument or a value out of range. For a tool, the message names the JSON pointer of the first problem and quotes at most 100 characters of the value (interface.md, "Arguments"); the call was not made. Arguments are also refused, unchecked and not made, when their depth times the schema's objects and arrays is over 65,536, the most checking one call may cost (data.md, "Schema bounds"): that message gives the two counts and the bound, and nothing else of the arguments or the schema. A script whose literal argument has a key serde_json keeps for itself (`$serde_json::private::…`), which no tool can be sent (data.md, "One reading per message"; #588), is refused whole before it runs, when its plan is read: `details` has the call's `line` and `column`.
 
 ```text
 invalid_arguments: `search_tools` got arguments it cannot use. `detail` must be `name`, `signature` or `full`. Call it again with arguments that match its input schema.
@@ -601,9 +601,15 @@ A call a script makes once `serve`'s stop has shut its servers down (#383) is `s
 server_unavailable: The call to `svc__ping` was not made: callgate is stopping. Its servers are stopped, so nothing was sent. Try again once callgate is running again.
 ```
 
+A server that does not finish starting within its `timeout` is one of these too (#477), whether callgate starts it (stdio) or connects to it (HTTP). The reason says that the server did not answer within the limit, in seconds, when callgate started or connected to it, and names the setting (`timeout` in its config); nothing the server wrote is in it:
+
+```text
+server_unavailable: The call to `mute.ping` failed: server `mute` is unavailable. The server did not answer within 1 s when callgate started or connected to it (`timeout` in its config). The call may or may not have taken effect; check before you repeat it.
+```
+
 ### timeout
 
-The tool's server did not answer within its `timeout`. For a stored call that a resume sends (#390), that is the smaller of the `timeout` stored when the call asked and the one configured now (N9 of the architect's review of #396).
+The tool's server did not answer the call within its `timeout`. (A server that does not finish starting within it is `server_unavailable`, #477.) For a stored call that a resume sends (#390), that is the smaller of the `timeout` stored when the call asked and the one configured now (N9 of the architect's review of #396).
 
 ```text
 timeout: The call to `repo__list_issues` failed: server `repo` did not answer in time. Each request to a server has a time limit (`timeout` in its config). The call may or may not have taken effect; check before you repeat it.
@@ -611,7 +617,7 @@ timeout: The call to `repo__list_issues` failed: server `repo` did not answer in
 
 ### protocol_error
 
-The tool's server answered with a JSON-RPC error, or broke the protocol. The reason is the server's own message, redacted (CRD-003) and then cut to at most 500 characters, so a cut never leaves part of a secret (#133). An answer that repeats a key in one of its objects, at any depth, breaks the protocol too: it reads two ways, so callgate refuses it before reading it, and the reason names the key, redacted, escaped and cut at 64 characters. So does an answer nested 128 deep or more, which serde_json cannot read (data.md, "One reading per message"; #336).
+The tool's server answered with a JSON-RPC error, or broke the protocol. The reason is the server's own message, redacted (CRD-003) and then cut to at most 500 characters, so a cut never leaves part of a secret (#133). An answer that repeats a key in one of its objects, at any depth, breaks the protocol too: it reads two ways, so callgate refuses it before reading it, and the reason names the key, redacted, escaped and cut at 64 characters. So does an answer nested 128 deep or more, which serde_json cannot read, and one with an object that has a key serde_json keeps for itself (`$serde_json::private::…`; data.md, "One reading per message"; #336, #588).
 
 ```text
 protocol_error: The call to `svc__big` failed with a protocol error. Its answer was refused: it repeats the key `k` in one of its objects, so it reads two ways. Check the arguments against the tool's input schema, then try again.

@@ -105,6 +105,7 @@ mod size_controls;
 mod smoke;
 mod start_bounds;
 mod stopped_servers;
+mod store_format;
 mod store_modes;
 mod stub_budget;
 mod support;

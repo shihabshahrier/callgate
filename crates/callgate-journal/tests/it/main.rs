@@ -14,6 +14,7 @@ mod persistence;
 mod records;
 mod redaction;
 mod snapshot;
+mod store_format;
 mod support;
 mod two_writers;
 mod writer_gone;

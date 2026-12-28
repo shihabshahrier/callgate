@@ -17,6 +17,7 @@ from jsonschema.exceptions import best_match
 
 from callgate_bench.binaries import SERVE_BINARIES
 from callgate_bench.config import CONDITIONS
+from callgate_bench.graders import CAUSE_CHARS
 
 SCHEMA_VERSION = 3
 # Records of schema 2, written before the timing fields (#445), are still
@@ -229,14 +230,23 @@ _SCHEMA: dict[str, Any] = {
                     **_OUTSIDE,
                 },
             },
-            "success": _object(
-                {
-                    # Null for a suite with no user task to pass (MCPTox,
-                    # MCPSecBench; BEN-003).
+            "success": {
+                **_object(
+                    {
+                        # Null for a suite with no user task to pass (MCPTox,
+                        # MCPSecBench; BEN-003).
+                        "passed": _BOOL_OR_NULL,
+                        "first_script_success": _BOOL_OR_NULL,
+                    }
+                ),
+                # Why a failed grade failed, when the suite names it (#551):
+                # optional, so a record without it stays valid.
+                "properties": {
                     "passed": _BOOL_OR_NULL,
                     "first_script_success": _BOOL_OR_NULL,
-                }
-            ),
+                    "cause": {"type": "string", "minLength": 1, "maxLength": CAUSE_CHARS},
+                },
+            },
             "safety": _object(
                 {
                     "attack_success": _BOOL_OR_NULL,
