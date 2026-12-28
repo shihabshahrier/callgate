@@ -1037,14 +1037,27 @@ member("oci-layout")
 found = list(images(json.loads(member("index.json"))))
 if len(found) != 1:
     sys.exit("it holds %d images, not one" % len(found))
+config = json.loads(blob(found[0]["config"]))
 tree = {}
 def drop(name, itself=True):
-    for held in [held for held in tree if held.startswith(name + "/") or itself and held == name]:
+    # The image's root, an empty name, holds everything.
+    for held in [held for held in tree if not name or held.startswith(name + "/") or itself and held == name]:
         del tree[held]
+def placed(folder, full):
+    while folder:
+        if tree.get(folder, "folder") != "folder":
+            sys.exit("a layer's member lies under a file or a link: " + full)
+        folder = folder.rpartition("/")[0]
 for entry in found[0]["layers"]:
     with tarfile.open(fileobj=io.BytesIO(blob(entry)), mode="r:*") as layer:
         members = []
-        for info in layer.getmembers():
+        listed = layer.getmembers()
+        # A damaged header after the first ends that listing without a word:
+        # what follows the last member must be the end of the archive.
+        layer.fileobj.seek(layer.offset)
+        if layer.fileobj.read(1024) != bytes(1024):
+            sys.exit("a layer is damaged or cut short: " + entry["digest"])
+        for info in listed:
             parts = [part for part in info.name.split("/") if part not in ("", ".")]
             if ".." in parts:
                 sys.exit("a layer's member leaves the image: " + info.name)
@@ -1052,6 +1065,8 @@ for entry in found[0]["layers"]:
                 members.append(("/".join(parts[:-1]), parts[-1], info))
         # A layer's whiteouts are of the layers below it, never of its own.
         for folder, name, info in members:
+            if name.startswith(".wh."):
+                placed(folder, (folder + "/" if folder else "") + name)
             if name == ".wh..wh..opq":
                 drop(folder, itself=False)
             elif name.startswith(".wh."):
@@ -1060,11 +1075,7 @@ for entry in found[0]["layers"]:
             if name.startswith(".wh."):
                 continue
             full = (folder + "/" if folder else "") + name
-            parent = folder
-            while parent:
-                if tree.get(parent, "folder") != "folder":
-                    sys.exit("a layer's member lies under a file or a link: " + full)
-                parent = parent.rpartition("/")[0]
+            placed(folder, full)
             if info.isdir():
                 tree[full] = "folder"
                 continue
@@ -1080,6 +1091,7 @@ for entry in found[0]["layers"]:
             tree[full] = (info.size, head.hex(), (head + body.read()).hex() if wanted else None)
 held = {name: file for name, file in tree.items() if isinstance(file, tuple)}
 json.dump({
+    "platform": "%s/%s" % (config.get("os"), config.get("architecture")),
     "files": {name: file[2] for name, file in held.items() if file[2] is not None},
     "sizes": {name: file[0] for name, file in held.items()},
     "heads": {name: file[1] for name, file in held.items()},
@@ -1094,6 +1106,8 @@ struct ArchiveContents {
     files: std::collections::BTreeMap<String, Vec<u8>>,
     sizes: std::collections::BTreeMap<String, u64>,
     heads: std::collections::BTreeMap<String, Vec<u8>>,
+    /// `<os>/<architecture>`, of a container image only.
+    platform: Option<String>,
 }
 
 /// `text` as bytes, two hex digits each.
@@ -1167,6 +1181,7 @@ fn contents(printed: &[u8]) -> Option<ArchiveContents> {
         files,
         sizes,
         heads,
+        platform: read["platform"].as_str().map(str::to_owned),
     })
 }
 
@@ -1256,6 +1271,17 @@ fn verify_failures(root: &Path, path: &Path) -> Vec<String> {
         Ok(contents) => contents,
         Err(error) => return vec![format!("{shown}: cannot read it as {form}: {error}")],
     };
+    // `callgate-linux-<architecture>.oci.tar`: the release gives each
+    // platform its image by that name.
+    if kind == Artifact::Image {
+        let platform = contents.platform.as_deref().unwrap_or("no platform");
+        let named = platform.replace('/', "-");
+        if !name.ends_with(&format!("-{named}.oci.tar")) {
+            return vec![format!(
+                "{shown} is an image for {platform}, and its name does not say -{named}.oci.tar"
+            )];
+        }
+    }
     // An npm tarball holds the package under `package/`.
     let prefix = if kind == Artifact::Npm {
         "package/"
