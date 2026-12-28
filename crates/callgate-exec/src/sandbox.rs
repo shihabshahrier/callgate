@@ -110,18 +110,10 @@ impl Sandbox {
         // macOS: a worker there is confined from its first instruction, so
         // a network probe's calls with no sandbox are made here, right
         // before it starts (ruling on #620). Nothing of them is passed on.
-        // Dropped after `unconfined`, which removes what it bound through it.
-        let link;
-        let unconfined = if cfg!(target_os = "macos") {
-            link = ShortLink::to(scratch.path())
-                .map_err(|e| start_error(&format!("no link to the scratch directory: {e}")))?;
-            Unconfined::call(&args, &link.path).map_err(|reason| ExecError::ProbeInconclusive {
-                probe: probe.name(),
-                confined: false,
-                reason,
-            })?
+        let host = if cfg!(target_os = "macos") {
+            HostHalf::of(probe, scratch.path())?
         } else {
-            None
+            HostHalf::default()
         };
         let child = Owned::spawn(&mut command)?;
         let output = tokio::time::timeout(PROBE_LIMIT, child.output())
@@ -130,8 +122,8 @@ impl Sandbox {
                 ExecError::ProbeOutput(format!("the probe did not finish in {PROBE_LIMIT:?}"))
             })
             .and_then(|output| Ok(output?));
-        match unconfined {
-            Some(unconfined) => settled(probe, &unconfined, output),
+        match &host.unconfined {
+            Some(unconfined) => settled(probe, unconfined, output),
             None => report(probe, &output?),
         }
     }
@@ -1234,6 +1226,9 @@ pub enum ProbeResult {
     Allowed,
 }
 
+/// Where a [`ShortLink`] is made.
+const LINKS: &str = "/tmp";
+
 /// A link to a directory by a short path, in an owner-only directory of its
 /// own. A Unix socket's address holds 103 bytes on macOS, and a scratch
 /// directory under the user's temporary directory there takes about as many.
@@ -1247,10 +1242,45 @@ impl ShortLink {
         let dir = tempfile::Builder::new()
             .prefix("callgate-")
             .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
-            .tempdir_in("/tmp")?;
+            .tempdir_in(LINKS)?;
         let path = dir.path().join("d");
         std::os::unix::fs::symlink(target, &path)?;
         Ok(Self { path, _dir: dir })
+    }
+}
+
+/// What the host does for a network probe on macOS, before it starts. In the
+/// order they are dropped: what was bound is removed through the link.
+#[derive(Default)]
+struct HostHalf {
+    /// `None` for a probe that is not a network probe.
+    unconfined: Option<Unconfined>,
+    /// For `unix`, the only probe the host binds anything for: the others
+    /// need nothing outside the scratch root.
+    _link: Option<ShortLink>,
+}
+
+impl HostHalf {
+    fn of(probe: Probe, scratch: &Path) -> Result<Self, ExecError> {
+        let inconclusive = |reason| ExecError::ProbeInconclusive {
+            probe: probe.name(),
+            confined: false,
+            reason,
+        };
+        let link = match probe {
+            Probe::UnixSocket { .. } => Some(ShortLink::to(scratch).map_err(|error| {
+                inconclusive(format!(
+                    "unix is inconclusive: no link under {LINKS} to its scratch directory: {error}"
+                ))
+            })?),
+            _ => None,
+        };
+        let dir = link.as_ref().map_or(scratch, |link| &link.path);
+        let unconfined = Unconfined::call(&probe.args(), dir).map_err(inconclusive)?;
+        Ok(Self {
+            unconfined,
+            _link: link,
+        })
     }
 }
 
@@ -1809,6 +1839,29 @@ exit 3
                 (None, None, None)
             );
         }
+    }
+
+    /// #677's read 8163248285: only `unix` needs a link outside the scratch
+    /// root. What it bound and the link are both gone afterwards.
+    #[cfg(unix)]
+    #[test]
+    fn exe_002_only_the_unix_probe_makes_a_link_outside_the_scratch_root() {
+        let scratch = tempfile::tempdir().expect("a directory");
+        let left = || std::fs::read_dir(scratch.path()).expect("listed").count();
+        for probe in [Probe::Dns, Probe::RawSocket, Probe::Fork] {
+            let host = HostHalf::of(probe, scratch.path()).expect("the host's half");
+            assert!(host._link.is_none(), "{probe:?} has a link");
+            assert_eq!(host.unconfined.is_some(), probe != Probe::Fork, "{probe:?}");
+            assert_eq!(left(), 0, "{probe:?}");
+        }
+        let host = HostHalf::of(Probe::UnixSocket { token: 9 }, scratch.path());
+        let host = host.expect("the host's half");
+        let link = host._link.as_ref().expect("a link").path.clone();
+        assert!(link.starts_with(LINKS) && link.is_dir(), "{link:?}");
+        assert_eq!(left(), 2, "the listener and the datagram socket");
+        drop(host);
+        assert_eq!(left(), 0, "what the host bound is left");
+        assert!(!link.parent().expect("its directory").exists(), "{link:?}");
     }
 
     /// The longest scratch directory a Mac gives by default is too long for
