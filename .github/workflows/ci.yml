@@ -546,10 +546,10 @@ jobs:
       # Extracted where the build job built it, so the paths compiled into
       # the tests (CARGO_MANIFEST_DIR, CARGO_BIN_EXE_*) hold.
       # #615, this branch only (it is not merged): the gate's row and its
-      # siblings in redteam::protocol, 50 times, all at once in each
-      # iteration. The ci profile retries nothing and stops at no failure.
-      - name: "#615: the gate's row and its redteam::protocol siblings, 50 times"
-        run: cargo-nextest nextest run --archive-file nextest-archive.tar.zst --workspace-remap . --extract-to . --extract-overwrite --config-file "$RUNNER_TEMP/nextest-shard.toml" --profile ci -E 'binary_id(callgate-cli::it) & test(/^redteam::protocol::/)' --stress-count 50
+      # siblings in redteam, 50 times, all at once in each iteration. The
+      # ci profile retries nothing and stops at no failure.
+      - name: "#615: the gate's row and the rest of redteam, 50 times"
+        run: cargo-nextest nextest run --archive-file nextest-archive.tar.zst --workspace-remap . --extract-to . --extract-overwrite --config-file "$RUNNER_TEMP/nextest-shard.toml" --profile ci -E 'binary_id(callgate-cli::it) & test(/^redteam::/)' --stress-count 50
         env:
           INSTA_UPDATE: "no"
           INSTA_SNAPSHOT_REFERENCES_FILE: ${{ runner.temp }}/insta-references
