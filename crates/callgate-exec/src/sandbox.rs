@@ -1666,6 +1666,95 @@ exit 3
         assert!(ok(&output(0, swapped, "")).is_err());
     }
 
+    /// Step 1 of ruling 8160092850 on #677, never merged: what each socket
+    /// call gives the real worker (`CALLGATE_WORKER`), under the profile it
+    /// always starts with and without one, and what reached the host.
+    #[test]
+    #[ignore = "a question to a hosted macOS runner"]
+    fn facts_677_what_a_socket_call_gives_a_worker() {
+        use std::os::unix::net::{UnixDatagram, UnixListener};
+
+        let worker = std::env::var_os("CALLGATE_WORKER").expect("CALLGATE_WORKER");
+        // Short, since a Unix socket's path holds 104 bytes on macOS.
+        let root = tempfile::Builder::new()
+            .prefix("cg")
+            .tempdir_in("/tmp")
+            .expect("a directory");
+        let root = root.path().canonicalize().expect("canonical");
+        for (place, profiled) in [
+            ("outside", false),
+            ("outside", true),
+            ("scratch", false),
+            ("scratch", true),
+        ] {
+            let name = format!("{place}-{profiled}");
+            let scratch = root.join(format!("{name}-s"));
+            std::fs::create_dir(&scratch).expect("scratch");
+            let dir = if place == "scratch" {
+                scratch.clone()
+            } else {
+                root.join(&name)
+            };
+            std::fs::create_dir_all(&dir).expect("the sockets' directory");
+            let stream = UnixListener::bind(dir.join("listen")).expect("listen");
+            let bound = UnixDatagram::bind(dir.join("bound")).expect("bound");
+            let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("udp");
+            let tcp = std::net::TcpListener::bind("127.0.0.1:0").expect("tcp");
+            stream.set_nonblocking(true).expect("non-blocking");
+            bound.set_nonblocking(true).expect("non-blocking");
+            tcp.set_nonblocking(true).expect("non-blocking");
+            udp.set_read_timeout(Some(Duration::from_millis(500)))
+                .expect("a timeout");
+
+            let mut command = if profiled {
+                let command = Sandbox::new(&worker).command(&scratch).expect("a command");
+                let command = command.as_std();
+                let mut same = std::process::Command::new(command.get_program());
+                same.args(command.get_args());
+                same
+            } else {
+                std::process::Command::new(&worker)
+            };
+            let ports = [udp.local_addr(), tcp.local_addr()]
+                .map(|address| address.expect("an address").port().to_string());
+            let output = command
+                .args(["probe", "facts"])
+                .arg(&dir)
+                .args(ports)
+                .env_clear()
+                .current_dir(&scratch)
+                .stdin(Stdio::null())
+                .output()
+                .expect("the worker");
+            let with = if profiled {
+                "under the worker's profile"
+            } else {
+                "with no profile"
+            };
+            println!("== {with}, sockets in {place} directory: {}", output.status);
+            print!("{}", String::from_utf8_lossy(&output.stdout));
+            print!("{}", String::from_utf8_lossy(&output.stderr));
+            let mut byte = [0u8; 8];
+            println!(
+                "reached the host: unix stream {}, unix datagram {}, udp {}, tcp {}; \
+                 new paths: stream {}, datagram {}",
+                stream.accept().is_ok(),
+                bound.recv(&mut byte).is_ok(),
+                udp.recv(&mut byte).is_ok(),
+                tcp.accept().is_ok(),
+                dir.join("new-s").exists(),
+                dir.join("new-d").exists(),
+            );
+        }
+        println!("profile:");
+        if cfg!(target_os = "macos") {
+            println!(
+                "{}",
+                seatbelt_profile(Path::new(&worker), &root).expect("a profile")
+            );
+        }
+    }
+
     /// 8158447369: a probe that could not look is its own kind of error, and
     /// says whether the sandbox was on. A probe that did not report is
     /// another.

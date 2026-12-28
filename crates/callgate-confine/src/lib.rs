@@ -30,6 +30,8 @@ use std::fmt;
 /// `<worker> probe <name> [port]`: the sandbox's own check (decision on
 /// #27), shared by both workers.
 #[cfg(unix)]
+mod facts;
+#[cfg(unix)]
 pub mod probe;
 
 /// Whether a mapping fits in the address space, and an exit that skips

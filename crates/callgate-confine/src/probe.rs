@@ -234,6 +234,9 @@ fn prepare() -> Prepared {
 /// `program` is: the script worker and the schema worker (#347, criterion
 /// 7) answer the same probes. Returns the exit code.
 pub fn main(program: &str, limits: crate::Limits, args: &[OsString]) -> u8 {
+    if args.first().is_some_and(|name| name == "facts") {
+        return crate::facts::main(limits, &args[1..]);
+    }
     let Some(probe) = Probe::parse(args) else {
         eprintln!(
             "{program} probe: usage: probe <connect PORT | read_ssh | parent_env | \
