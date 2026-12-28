@@ -2502,8 +2502,9 @@ async fn exe_003_doctor_warns_once_on_a_macos_that_cannot_bound_a_worker() {
 /// no address-space limit on any release, so `doctor`'s sandbox check
 /// warns once with that reason, its fix, and `"reason": "architecture"` in
 /// its details: on 24.4.0, and on 24.3.0, where the release would be a
-/// reason too and only the build's is given. Off macOS (no kernel release)
-/// it says nothing of it.
+/// reason too and only the build's is given. With the architecture alone
+/// set, the release is the host's: on macOS it warns with that release,
+/// and off macOS (no kernel release) it says nothing of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exe_003_doctor_warns_once_on_an_x86_64_macos_build() {
     let setup = Setup::new().await;
@@ -2540,14 +2541,31 @@ async fn exe_003_doctor_warns_once_on_an_x86_64_macos_build() {
         }
     }
 
+    // With only the architecture set, the kernel release is the host's. On
+    // macOS that is a real one, so the x86_64 build is warned of with it
+    // (the architect's results 8138249586 on #584). Off macOS there is
+    // none: no macOS, no warning.
     let (_, checks) = setup.report(&[("CALLGATE_TEST_ARCH", "x86_64")]);
     let sandbox = check(&checks, "sandbox");
-    assert!(sandbox["details"]["address_space"].is_null(), "{sandbox}");
-    for each in &checks {
-        assert!(
-            !each.to_string().contains("Rosetta"),
-            "no macOS, no warning: {each}"
-        );
+    if cfg!(target_os = "macos") {
+        let details = &sandbox["details"];
+        let release = details["kernel_release"].as_str().unwrap_or_default();
+        assert!(!release.is_empty(), "the host's release: {sandbox}");
+        assert_eq!(sandbox["status"], "warn", "{sandbox}");
+        assert_eq!(details["address_space"], "unbounded", "{sandbox}");
+        assert_eq!(details["reason"], "architecture", "{sandbox}");
+        assert_eq!(details["architecture"], "x86_64", "{sandbox}");
+        let golden = UNBOUNDED_X86_64.replace("24.4.0", release);
+        let message = sandbox["message"].as_str().unwrap_or_default();
+        assert_eq!(message.matches(&golden).count(), 1, "{sandbox}");
+    } else {
+        assert!(sandbox["details"]["address_space"].is_null(), "{sandbox}");
+        for each in &checks {
+            assert!(
+                !each.to_string().contains("Rosetta"),
+                "no macOS, no warning: {each}"
+            );
+        }
     }
 }
 
