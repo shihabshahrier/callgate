@@ -3445,6 +3445,24 @@ mod tests {
         assert_eq!(errors, [json!(NOT_ASKED), json!(WENT_AWAY)]);
     }
 
+    /// How long a retry waits at most, with the default config, as data.md
+    /// ("Plan waits") and interface.md give it: `[journal] write_timeout`,
+    /// 30 s, and 5 s (the ruling 8140711848 on #630).
+    #[tokio::test]
+    async fn app_006_a_retry_waits_35_s_at_most_by_default() {
+        let (approver, _) = approver(60_000);
+        let bound = approver.suspending_wait();
+        assert_eq!(bound, std::time::Duration::from_secs(35));
+        for doc in ["data.md", "interface.md"] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../docs/architecture")
+                .join(doc);
+            let text = std::fs::read_to_string(&path).expect(doc);
+            let said = format!("plus 5 seconds, {} seconds by default", bound.as_secs());
+            assert!(text.contains(&said), "{doc} does not say it");
+        }
+    }
+
     /// Item 2 of the architect's review of #469 (8031831718): a retry's
     /// bound runs from the call's mark, not from the retry's drive. On a
     /// paused clock: a call marked `suspending_wait` less 5 s before the

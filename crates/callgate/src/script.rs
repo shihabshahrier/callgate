@@ -553,6 +553,9 @@ impl Scripts {
             stored.set_claim(claim);
         }
         let plan = if previewing {
+            // It runs here while its plan waits too (#630), so no sweep or
+            // resume of this process takes it, however late its wait ends.
+            let running = self.suspensions.as_deref().map(|s| s.running_here(&run_id));
             match self
                 .preview(
                     calls,
@@ -565,8 +568,18 @@ impl Scripts {
                 )
                 .await
             {
-                Ok(plan) => plan,
-                Err(answer) => return answer,
+                // Its plan's row, when it has one, is claimed: the claim's
+                // lease keeps the others off it from here.
+                Ok(plan) => {
+                    drop(running);
+                    plan
+                }
+                // A run it leaves stored is given back before its client is
+                // told: the next continuation takes it at once.
+                Err(answer) => {
+                    self.release_run(calls, &run_id, &stored, running).await;
+                    return answer;
+                }
             }
         } else {
             // With no plan preview, checked before any worker runs it, in
@@ -794,15 +807,30 @@ impl Scripts {
         stored: &RowHold,
         running: Option<crate::suspend::Running<'_>>,
     ) {
+        if self.suspensions.is_some() && stored.stored_here().is_some() {
+            // The test stage `run_teardown`: the run's worker has come back,
+            // and its row is not yet marked as run by no process (#405).
+            hold_if_asked("run_teardown").await;
+        }
+        self.release_run(calls, run_id, stored, running).await;
+    }
+
+    /// Releases run `run_id`, which stopped running here
+    /// ([`stopped_running`](Self::stopped_running)), or whose call gave up
+    /// the wait for its plan before any worker ran it (#630).
+    async fn release_run(
+        &self,
+        calls: &Calls,
+        run_id: &str,
+        stored: &RowHold,
+        running: Option<crate::suspend::Running<'_>>,
+    ) {
         let Some(suspensions) = self.suspensions.as_deref() else {
             return;
         };
         let Some(stored) = stored.stored_here() else {
             return;
         };
-        // The test stage `run_teardown`: the run's worker has come back,
-        // and its row is not yet marked as run by no process (#405).
-        hold_if_asked("run_teardown").await;
         match calls.journal().flush_run(run_id).await {
             Ok(()) => suspensions.not_running(run_id, &stored).await,
             Err(error) => tracing::warn!(
@@ -3669,6 +3697,13 @@ pub(crate) async fn retried_row(
             return Some(Err(error_result(&store_unavailable(run_id))));
         }
     };
+    let row = match given_back(calls, suspensions, row).await {
+        Ok(row) => row?,
+        Err(error) => {
+            tracing::warn!(run_id, error = %error, "a stored run cannot be read");
+            return Some(Err(error_result(&store_unavailable(run_id))));
+        }
+    };
     let mut waits = retried(suspensions, &row, approval_id)?;
     // Claimed with no answer: this process's sweep may be ending it on the
     // refusal this retry carries, and the retry waits for that end (F3 of
@@ -3767,6 +3802,52 @@ pub(crate) async fn retried_row(
         Err(_) => RowKind::Unreadable,
     };
     Some(Ok((row, kind)))
+}
+
+/// How often [`given_back`] reads the row again.
+const GIVEN_BACK_EVERY: Duration = Duration::from_millis(100);
+
+/// Row `row` once the call whose plan waits on it has given it back (#630).
+///
+/// A retry carries its plan's answer to a `serve` that does not hold the
+/// wait. The call that waits reads that answer in the store and leaves the
+/// run to the retry, so the retry waits for it, for `suspending_wait` at
+/// most and not past the stop of this `serve`. The row is read again: `None`
+/// when the run ended meanwhile, and still held when the wait passed, which
+/// its caller answers with `run_resuming`. Any other row is returned as it
+/// is: a run with a worker is never waited for. That holds for every read:
+/// the call that waited may claim its run and store it again, waiting on a
+/// call. The row is still the plan's while it waits on the request it had
+/// when the wait began, since a plan's row has only that one.
+async fn given_back(
+    calls: &Calls,
+    suspensions: &Suspensions,
+    mut row: SuspendedRow,
+) -> Result<Option<SuspendedRow>, callgate_journal::StoreError> {
+    let held = |row: &SuspendedRow| {
+        !row.taken && row.answer.is_none() && suspensions.may_run(row, suspensions.now_ms())
+    };
+    if !held(&row) || !suspensions.open(&row).is_ok_and(|stored| stored.plan) {
+        return Ok(Some(row));
+    }
+    let Some(approver) = calls.approver() else {
+        return Ok(Some(row));
+    };
+    let plan = row.approval_id.clone();
+    let its_row = |row: &SuspendedRow| row.approval_id == plan && held(row);
+    let until = Instant::now() + approver.suspending_wait();
+    let wait = suspensions.live_wait(until);
+    while its_row(&row) && !wait.stopped() && Instant::now() < until {
+        tokio::select! {
+            () = tokio::time::sleep(GIVEN_BACK_EVERY) => {}
+            () = wait.stop() => {}
+        }
+        match suspensions.peek(&row.run_id).await? {
+            Some(read) => row = read,
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(row))
 }
 
 /// Claims `row`, read by [`retried_row`], for a `requestState` retry
@@ -13440,6 +13521,9 @@ mod tests {
         assert_eq!(suspend.claim(&run.request).await, Ok(true));
         assert_eq!(suspend.store_plan(&request).await, Ok(true));
         assert_eq!(engine.claim_plan(&run.request).await, Ok(true), "elsewhere");
+        // Its call gave up its wait (#630).
+        let as_stored = stored.stored_here().expect("stored here");
+        serve.suspensions.not_running(&run.run_id, &as_stored).await;
         let before = run.chain.stored(&run.run_id).await;
 
         for (says, stays) in [("journal_error", true), ("approval_decided", false)] {
@@ -13468,6 +13552,72 @@ mod tests {
         serve.calls.journal().flush().await.expect("flushed");
         let after = run.chain.stored(&run.run_id).await;
         assert_eq!(after.len(), before.len(), "the run was ended: {after:?}");
+    }
+
+    /// The reviewer's finding on #659 (8141966579): a retry waits for a
+    /// plan's row alone. Between two of its reads the call that waited claims
+    /// the run, and the run's first call asks, so the row is held again, for
+    /// a run with a worker and on another request. The retry goes on with
+    /// the row as it is now, which does not wait on its request, so it is
+    /// told how that was decided, at its next read.
+    #[tokio::test(start_paused = true)]
+    async fn app_006_a_retry_leaves_a_plans_row_that_became_a_calls() {
+        use std::sync::Arc;
+
+        let run = refusable(Why::Denied).await;
+        let Serve {
+            calls, suspensions, ..
+        } = run.serve();
+        let engine = calls.approver().expect("an approver").engine().clone();
+        let request = engine.row(&run.request).await.expect("read").expect("row");
+        let writes =
+            callgate_journal::JournalConfig::default().write_timeout(Duration::from_secs(2));
+        let journal = Arc::new(callgate_journal::Journal::new(run.chain.clone(), writes));
+        let calls = calls.with_approver(Arc::new(Approver::new(engine, journal)));
+        let script = callgate_exec::RunRequest::new(
+            run.run_id.clone(),
+            callgate_proto::Language::Python,
+            "print(svc.refund(order='o-1'))\n",
+        );
+        let snapshot = Snapshot::of(&script, LOCAL_USER, Some(REFUSABLE_CONVERSATION));
+        let stored = RowHold::new();
+        let suspend = Suspend {
+            suspensions: &suspensions,
+            snapshot: &snapshot,
+            stored: &stored,
+            waited: &[],
+            floor: &[],
+            resume_run: true,
+        };
+        assert_eq!(suspend.claim(&run.request).await, Ok(true));
+        assert_eq!(suspend.store_plan(&request).await, Ok(true));
+        let held =
+            |row: &SuspendedRow| !row.taken && suspensions.may_run(row, suspensions.now_ms());
+        let plans = suspensions.peek(&run.run_id).await.expect("peek");
+        assert!(held(&plans.expect("the plan's row")), "not held");
+
+        let began = tokio::time::Instant::now();
+        // The retry reads the plan's row first, then sleeps. The clock is
+        // paused, so it moves only once the other side is done: that runs
+        // whole within the one pause, however slow the machine is.
+        let (answer, ()) = tokio::join!(
+            retried_row(&calls, &suspensions, &run.run_id, &run.request),
+            async {
+                assert_eq!(suspend.claim(&run.request).await, Ok(true));
+                assert_eq!(suspend.store_again("apr_the_call", 1).await, Ok(true));
+                assert!(began.elapsed() < GIVEN_BACK_EVERY, "not within one pause");
+            }
+        );
+        let took = began.elapsed();
+        assert!(answer.is_none(), "the retry acts on a row not its own");
+        let calls_row = suspensions.peek(&run.run_id).await.expect("peek");
+        let calls_row = calls_row.expect("the call's row");
+        assert_eq!(calls_row.approval_id, "apr_the_call");
+        assert!(held(&calls_row), "the call's row is not held");
+        assert!(
+            (GIVEN_BACK_EVERY..2 * GIVEN_BACK_EVERY).contains(&took),
+            "it waited {took:?} by the paused clock, not the one pause: the run has a worker"
+        );
     }
 
     /// What happens between two claimers' `settle_others`, right after the
