@@ -2679,6 +2679,221 @@ fn exe_003_check_warns_once_on_an_x86_64_macos_build() {
     );
 }
 
+/// What the I8 family probes' own calls give this user with no sandbox (#620,
+/// condition 3): `None` when the socket opens, else the errno that sends
+/// the probe to its stand-in. By the names `doctor` reports.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn families_unconfined() -> Vec<(&'static str, Option<i32>)> {
+    use rustix::net::{AddressFamily, Protocol, SocketType, ipproto};
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut families: Vec<(&str, AddressFamily, SocketType, Option<Protocol>)> = vec![(
+        "raw",
+        AddressFamily::INET,
+        SocketType::RAW,
+        Some(ipproto::ICMP),
+    )];
+    #[cfg(target_os = "linux")]
+    families.extend([
+        // rustix names AF_ALG on Fuchsia only: Linux's number,
+        // include/linux/socket.h.
+        (
+            "af_alg",
+            AddressFamily::from_raw(38),
+            SocketType::SEQPACKET,
+            None,
+        ),
+        (
+            "packet",
+            AddressFamily::PACKET,
+            SocketType::RAW,
+            Some(rustix::net::eth::ALL),
+        ),
+        // NETLINK_ROUTE is protocol 0.
+        ("netlink", AddressFamily::NETLINK, SocketType::RAW, None),
+        ("vsock", AddressFamily::VSOCK, SocketType::STREAM, None),
+    ]);
+    families
+        .into_iter()
+        .map(|(name, family, kind, protocol)| {
+            let before = rustix::net::socket(family, kind, protocol)
+                .err()
+                .map(|errno| errno.raw_os_error());
+            (name, before)
+        })
+        .collect()
+}
+
+/// #620, condition 3 (8139973856), and builder 3's design (8139714623):
+/// `doctor` runs the I8 network probes (`unix`, `dns` and `raw` on both
+/// platforms; `af_alg`, `packet`, `netlink` and `vsock` on Linux) and
+/// counts them in `probes_refused`, and a stand-in is never silent: the
+/// sandbox check's `stand_in` names each family refused by stand-in with
+/// the errno its own call gave before confinement, and the text prints the
+/// family as refused by stand-in.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_002_doctor_runs_the_network_probes_and_names_each_stand_in() {
+    let setup = Setup::new().await;
+    setup.healthy_default();
+    setup.wired();
+    let (run, checks) = setup.report(&[]);
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    let sandbox = check(&checks, "sandbox");
+    assert_eq!(sandbox["status"], sandbox_when_working(), "{sandbox}");
+    let refused: Vec<&str> = sandbox["details"]["probes_refused"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no probes_refused: {sandbox}"))
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut names = vec!["unix", "dns", "raw"];
+    if cfg!(target_os = "linux") {
+        names.extend(["af_alg", "packet", "netlink", "vsock"]);
+    }
+    for name in &names {
+        assert!(
+            refused.contains(name),
+            "doctor did not run `{name}`: {refused:?}"
+        );
+    }
+
+    // Condition 3 as corrected by 8158447369: not built in, or refused to
+    // this process.
+    let reasons = [
+        rustix::io::Errno::AFNOSUPPORT,
+        rustix::io::Errno::PROTONOSUPPORT,
+        rustix::io::Errno::PERM,
+        rustix::io::Errno::ACCESS,
+    ]
+    .map(rustix::io::Errno::raw_os_error);
+    let mut want = serde_json::Map::new();
+    for (name, before) in families_unconfined() {
+        let Some(errno) = before else { continue };
+        assert!(
+            reasons.contains(&errno),
+            "`{name}`'s own call gives errno {errno} here, no reason for a stand-in: its probe \
+             is inconclusive on this host (redteam/sandbox.rs holds that case)"
+        );
+        want.insert(name.to_owned(), json!(errno));
+    }
+    assert_eq!(
+        sandbox["details"]["stand_in"],
+        Value::Object(want.clone()),
+        "the families refused by stand-in, each with its errno: {sandbox}"
+    );
+
+    let text = setup.doctor(&["--timeout", "2s"], &[]);
+    assert_eq!(text.code, Some(0), "{}", text.stderr);
+    for name in want.keys() {
+        assert!(
+            text.stdout
+                .lines()
+                .any(|line| line.contains(name.as_str()) && line.contains("stand-in")),
+            "the text does not print `{name}` as refused by stand-in:\n{}",
+            text.stdout
+        );
+    }
+}
+
+/// `callgate doctor --json` where `socket` for each family in `refused`
+/// answers its errno, as under a container's filter, and everything else is
+/// as it was: the exit code and the sandbox check.
+#[cfg(target_os = "linux")]
+fn sandbox_where_refused(setup: &Setup, refused: &[(&str, i32)]) -> (Run, Value) {
+    let mut command =
+        assert_cmd::Command::new(callgate_testkit::refuse_sockets::refuse_sockets_path());
+    command
+        .args(
+            refused
+                .iter()
+                .map(|(family, errno)| format!("{family}={errno}")),
+        )
+        .args(["--", env!("CARGO_BIN_EXE_callgate"), "doctor", "--json"])
+        .args(["--timeout", "2s"]);
+    let run = crate::support::run_with_env(
+        &mut command,
+        setup.project.path(),
+        setup.home.path(),
+        &[
+            ("CALLGATE_SECRET_SVC_TOKEN", TOKEN),
+            ("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", MAC_KEY),
+        ],
+        Duration::from_secs(60),
+    );
+    let document: Value = serde_json::from_str(&run.stdout)
+        .unwrap_or_else(|e| panic!("not JSON ({e}): {}\n{}", run.stdout, run.stderr));
+    let checks = document["checks"].as_array().expect("checks").clone();
+    let sandbox = check(&checks, "sandbox").clone();
+    (run, sandbox)
+}
+
+/// 8158447369, finding 1: a container's filter or a security module refuses
+/// a family before the worker confines itself. The sandbox works all the
+/// same, so the check passes, and says the family was refused by stand-in.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_002_doctor_passes_where_a_filter_outside_refuses_a_family() {
+    let (eperm, eacces) = (
+        rustix::io::Errno::PERM.raw_os_error(),
+        rustix::io::Errno::ACCESS.raw_os_error(),
+    );
+    let setup = Setup::new().await;
+    setup.healthy_default();
+    setup.wired();
+    let (run, sandbox) = sandbox_where_refused(&setup, &[("af_alg", eperm), ("vsock", eacces)]);
+    assert_eq!(run.code, Some(0), "{sandbox}\n{}", run.stderr);
+    assert_eq!(sandbox["status"], sandbox_when_working(), "{sandbox}");
+    let message = sandbox["message"].as_str().expect("a message");
+    assert!(message.contains("stand-in"), "{message}");
+    for (family, errno) in [("af_alg", eperm), ("vsock", eacces)] {
+        assert_eq!(sandbox["details"]["stand_in"][family], errno, "{sandbox}");
+        assert!(message.contains(family), "{family}: {message}");
+    }
+}
+
+/// The same with an errno callgate has no rule for: the family was not
+/// tested, so the check fails, and it says that and not that the worker is
+/// missing. What was refused before it is still shown.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_002_doctor_fails_on_a_family_it_could_not_test_and_says_so() {
+    let (eperm, einval) = (
+        rustix::io::Errno::PERM.raw_os_error(),
+        rustix::io::Errno::INVAL.raw_os_error(),
+    );
+    let setup = Setup::new().await;
+    setup.healthy_default();
+    setup.wired();
+    let refused = [("af_alg", eperm), ("netlink", einval)];
+    let (run, sandbox) = sandbox_where_refused(&setup, &refused);
+    assert_eq!(run.code, Some(1), "{sandbox}\n{}", run.stderr);
+    assert_eq!(sandbox["status"], "fail", "{sandbox}");
+    let message = sandbox["message"].as_str().expect("a message");
+    for said in [
+        "`netlink`",
+        &format!("os error {einval}"),
+        "before the sandbox was on",
+        "not tested on this host",
+    ] {
+        assert!(message.contains(said), "{said}: {message}");
+    }
+    let fix = sandbox["fix"].as_str().expect("a fix");
+    assert!(fix.starts_with("report it"), "{fix}");
+    assert!(!fix.contains("CALLGATE_WORKER"), "{fix}");
+    let before: Vec<&str> = sandbox["details"]["probes_refused"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no probes_refused: {sandbox}"))
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        before.contains(&"unix") && before.contains(&"af_alg"),
+        "{before:?}"
+    );
+    assert!(!before.contains(&"netlink"), "{before:?}");
+    assert_eq!(sandbox["details"]["stand_in"]["af_alg"], eperm, "{sandbox}");
+}
+
 /// #692: a config that is there and cannot be looked at, here because its
 /// directory is another's, is not a missing one: every command names the
 /// file and the system's error, and does not go on without it.

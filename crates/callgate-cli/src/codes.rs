@@ -95,6 +95,11 @@ pub(crate) const FIXTURES_FAILED: &str = "fixtures_failed";
 /// parsed, or names a label the policy does not have (GAT-008).
 pub(crate) const FIXTURE_INVALID: &str = "fixture_invalid";
 
+/// `bench`: the benchmark harness is not where it was looked for (#40).
+pub(crate) const HARNESS_NOT_FOUND: &str = "harness_not_found";
+/// `bench`: `uv`, which runs the harness, is not on `PATH` (#40).
+pub(crate) const UV_NOT_FOUND: &str = "uv_not_found";
+
 /// `secrets`: a value was given on the command line.
 pub(crate) const VALUE_ON_COMMAND_LINE: &str = "value_on_command_line";
 /// `secrets set`: the value read is empty.
@@ -147,6 +152,8 @@ pub(crate) const ALL: &[&str] = &[
     HOLDS_SECRET,
     FIXTURES_FAILED,
     FIXTURE_INVALID,
+    HARNESS_NOT_FOUND,
+    UV_NOT_FOUND,
     NOT_A_SCRIPT_RUN,
     SCRIPT_TRUNCATED,
     SCRIPT_REDACTED,

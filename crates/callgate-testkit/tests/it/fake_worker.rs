@@ -101,7 +101,10 @@ fn the_allowed_probes_fake_worker_reports_every_probe_allowed() {
             serde_json::from_slice(&output.stdout).expect("one JSON line");
         assert_eq!(
             report,
-            serde_json::json!({"probe": args[1], "result": "allowed", "errno": null}),
+            serde_json::json!({
+                "probe": args[1], "result": "allowed", "errno": null,
+                "stand_in": null, "left_out": null,
+            }),
             "{args:?}"
         );
     }

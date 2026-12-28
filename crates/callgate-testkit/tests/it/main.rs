@@ -9,6 +9,8 @@ mod model;
 mod otlp;
 mod outside_group;
 mod property;
+#[cfg(target_os = "linux")]
+mod refuse_sockets;
 mod scenarios;
 mod snapshot;
 mod stdio;

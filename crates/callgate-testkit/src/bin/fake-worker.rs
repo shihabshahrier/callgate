@@ -33,8 +33,8 @@
 //!   own code as the output.
 //! - `allowed-probes`: a worker whose sandbox lets everything through. Run
 //!   as `callgate-worker probe <name> [port]`, it reports
-//!   `{"probe": <name>, "result": "allowed", "errno": null}` for every probe
-//!   (runtime.md's probe report). As a worker, each script gets `done` with
+//!   `{"probe": <name>, "result": "allowed", "errno": null, "stand_in": null,
+//!   "left_out": null}` for every probe (runtime.md's probe report). As a worker, each script gets `done` with
 //!   its own code as the output.
 
 use std::fs::File;
@@ -63,7 +63,10 @@ fn main() -> ExitCode {
         let name = args.get(1).cloned().unwrap_or_default();
         println!(
             "{}",
-            json!({"probe": name, "result": "allowed", "errno": null})
+            json!({
+                "probe": name, "result": "allowed", "errno": null,
+                "stand_in": null, "left_out": null,
+            })
         );
         return ExitCode::SUCCESS;
     }
