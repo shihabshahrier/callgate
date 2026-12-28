@@ -2620,6 +2620,74 @@ fn con_002_a_codex_file_that_starts_with_a_byte_order_mark_is_refused_naming_the
     assert!(!machine.callgate_toml().exists());
 }
 
+/// The dry run makes every check `init` makes before its first write
+/// (8161570990): over a config that is already there, both stop with
+/// `config_exists` and the same message, and nothing is created, stored or
+/// changed.
+#[test]
+fn con_002_a_dry_run_over_an_existing_config_stops_as_init_does() {
+    let machine = Machine::new();
+    with_literal_tokens(&machine);
+    write_text(&machine.callgate_toml(), "# mine\nversion = 1\n");
+    let before = machine.client_files();
+
+    let dry = machine.init(&["--dry-run", "--json"]);
+    let result = machine.init(&["--json"]);
+
+    let said: Vec<Value> = [&dry, &result]
+        .into_iter()
+        .map(|run| assert_failed_with(run, "config_exists")["error"]["message"].clone())
+        .collect();
+    assert_eq!(
+        said[0], said[1],
+        "the dry run and init say different things"
+    );
+    assert_eq!(
+        std::fs::read_to_string(machine.callgate_toml()).expect("read"),
+        "# mine\nversion = 1\n"
+    );
+    assert_eq!(machine.client_files(), before, "a client file changed");
+    assert!(machine.backups(&machine.claude_project()).is_empty());
+    assert!(!machine.project.path().join("callgate.lock").exists());
+    assert!(mock_keychain(&machine).is_empty(), "a secret was stored");
+}
+
+/// The dry run makes every check `init` makes before its first write
+/// (8161570990): with `--secrets env` or `file` and a secret the store does
+/// not hold, both stop with `secret_missing` and the same message, and
+/// nothing is created or changed.
+#[rstest::rstest]
+#[case::env("env")]
+#[case::file("file")]
+fn con_002_a_dry_run_with_a_secret_the_store_lacks_stops_as_init_does(#[case] store: &str) {
+    let machine = Machine::new();
+    with_literal_tokens(&machine);
+    let before = machine.client_files();
+
+    let dry = machine.init(&["--secrets", store, "--dry-run", "--json"]);
+    let result = machine.init(&["--secrets", store, "--json"]);
+
+    let said: Vec<Value> = [&dry, &result]
+        .into_iter()
+        .map(|run| assert_failed_with(run, "secret_missing")["error"]["message"].clone())
+        .collect();
+    assert_eq!(
+        said[0], said[1],
+        "the dry run and init say different things"
+    );
+    assert!(
+        !said[0].to_string().contains("CANARY"),
+        "a value was printed"
+    );
+    assert!(
+        !machine.callgate_toml().exists(),
+        "callgate.toml was written"
+    );
+    assert_eq!(machine.client_files(), before, "a client file changed");
+    assert!(machine.backups(&machine.claude_project()).is_empty());
+    assert!(!machine.project.path().join("callgate.lock").exists());
+}
+
 /// `env_vars`, a list of names to pass through, becomes `env_inherit`.
 #[test]
 fn con_002_codexs_env_vars_become_env_inherit() {
