@@ -616,7 +616,7 @@ enum Lands {
 #[case::after_a_kill(Lands::AfterAKill)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_006_a_plans_retry_gets_the_result_at_once(#[case] lands: Lands) {
-    // `suspending_wait` is the journal's write timeout (10 s) and 5 s.
+    // `suspending_wait` is the journal's write timeout (30 s) and 5 s.
     const AT_ONCE: Duration = Duration::from_secs(8);
     let setup = Setup::new(WITH_MCP, "");
     let (mut child_a, client_a) = setup
@@ -647,6 +647,43 @@ async fn app_006_a_plans_retry_gets_the_result_at_once(#[case] lands: Lands) {
     assert!(took < AT_ONCE, "{lands:?}: it took {took:?}");
     stop(child_b, client_b).await;
     stop(child_a, client_a).await;
+    ran_once(&setup, &run).await;
+}
+
+/// Two retries that carry the same answer, at once, to the `serve` whose
+/// call waits (the architect's note in 8141920227): the script runs once. One
+/// gets its result; the other gets it too, or is told that the run goes on or
+/// went on in another call, and does not wait on past the first one's end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_two_retries_at_once_run_a_plans_script_once() {
+    let setup = Setup::new(WITH_MCP, "");
+    let (child, client) = setup
+        .serve_with(answering_client(), Revision::V2026_07_28)
+        .await;
+    let again = asked(&client, approve()).await;
+    let run = setup.one_pending().await["run_id"]
+        .as_str()
+        .expect("a run id")
+        .to_owned();
+    let ended = |params| async {
+        let answer = complete(once(&client, params).await);
+        (answer, Instant::now())
+    };
+    let ((one, one_at), (two, two_at)) = tokio::join!(ended(again.clone()), ended(again));
+    // A read is every 100 ms; the wait's bound is 35 s.
+    let apart = one_at.max(two_at) - one_at.min(two_at);
+    assert!(apart < Duration::from_secs(3), "one waited on: {apart:?}");
+    let answers = [one, two];
+    let ran = answers.iter().filter(|a| a.is_error != Some(true)).count();
+    assert!(ran >= 1, "neither got the result: {answers:?}");
+    for answer in answers.iter().filter(|a| a.is_error == Some(true)) {
+        let code = code(answer);
+        assert!(
+            matches!(code.as_deref(), Some("run_resuming" | "approval_decided")),
+            "{answer:?}"
+        );
+    }
+    stop(child, client).await;
     ran_once(&setup, &run).await;
 }
 
