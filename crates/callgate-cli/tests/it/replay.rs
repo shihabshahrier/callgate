@@ -593,6 +593,150 @@ async fn jrn_005_a_direct_or_passthrough_run_is_refused() {
 
 // --- criterion 6: cli.md ----------------------------------------------------------------------
 
+// --- #629 (the architect's ruling 8139799145 on #651): replay takes a stop ---
+
+/// A script that computes for seconds and calls nothing, so its replay is
+/// still in its worker when the test sends its signal.
+#[cfg(unix)]
+const COMPUTES: &str = "x = 0\nfor i in range(10000000):\n    x = (x + i) % 1000003\nprint(x)\n";
+
+/// The `callgate-worker` processes whose parent is `parent` (`ps`).
+#[cfg(unix)]
+fn workers_of(parent: u32) -> Vec<u32> {
+    let out = std::process::Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid=,args="])
+        .output()
+        .expect("ps");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pid: u32 = fields.next()?.parse().ok()?;
+            let ppid: u32 = fields.next()?.parse().ok()?;
+            let program = fields.next()?.rsplit('/').next()?;
+            (ppid == parent && program == "callgate-worker").then_some(pid)
+        })
+        .collect()
+}
+
+/// Whether process `pid` is still there (`kill -0`).
+#[cfg(unix)]
+fn exists(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Replays a run of [`COMPUTES`] and sends `signal` (`INT`, `TERM`) to
+/// `replay`'s pid alone, not its group, once its worker runs: `replay`
+/// exits with `status` within 5 s, says it was stopped, and no worker it
+/// started is there 5 s later. Sent to the pid alone, the row does not
+/// depend on which process group the worker is in.
+#[cfg(unix)]
+async fn replay_stopped_by(signal: &str, status: i32, name: &str) {
+    let setup = Setup::new("code", true, "wall_ms = 120000\ncpu_ms = 120000", "");
+    let (run_id, output) = record(&setup, COMPUTES).await;
+    assert!(!output.is_empty(), "the recorded run printed nothing");
+    let home = setup.path();
+    let mut replay = std::process::Command::new(env!("CARGO_BIN_EXE_callgate"))
+        .args(["replay", &run_id])
+        .current_dir(home)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("NO_COLOR", "1")
+        .env("HOME", home)
+        .env("TMPDIR", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("CALLGATE_SECRET_CALLGATE_RESULT_KEY", RESULT_KEY)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start callgate replay");
+    let pid = replay.id();
+    let began = std::time::Instant::now();
+    let mut workers = Vec::new();
+    while workers.is_empty() && began.elapsed() < LIMIT {
+        workers = workers_of(pid);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !workers.is_empty(),
+        "replay ({pid}) started no worker within {LIMIT:?}"
+    );
+    // The worker is up and computing the replayed script.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        replay.try_wait().expect("try_wait").is_none(),
+        "the replay ended before the signal: make COMPUTES longer"
+    );
+    let sent = std::process::Command::new("kill")
+        .args([&format!("-{signal}"), &pid.to_string()])
+        .status()
+        .expect("kill");
+    assert!(sent.success(), "kill -{signal} {pid}");
+    let signalled = std::time::Instant::now();
+    let ended = loop {
+        if let Some(ended) = replay.try_wait().expect("try_wait") {
+            break Some(ended);
+        }
+        if signalled.elapsed() > Duration::from_secs(5) {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let Some(ended) = ended else {
+        let _ = replay.kill();
+        let _ = replay.wait();
+        for worker in &workers {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &worker.to_string()])
+                .status();
+        }
+        panic!("replay did not exit within 5 s of SIG{signal}");
+    };
+    let mut stderr = String::new();
+    if let Some(mut pipe) = replay.stderr.take() {
+        use std::io::Read as _;
+        let _ = pipe.read_to_string(&mut stderr);
+    }
+    std::thread::sleep(Duration::from_secs(5));
+    let left: Vec<u32> = workers.iter().copied().filter(|w| exists(*w)).collect();
+    for worker in &left {
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &worker.to_string()])
+            .status();
+    }
+    assert_eq!(
+        ended.code(),
+        Some(status),
+        "SIG{signal}: {ended:?}\n{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("stopped by {name}")),
+        "SIG{signal}: replay did not say it was stopped:\n{stderr}"
+    );
+    assert!(
+        left.is_empty(),
+        "SIG{signal}: still there 5 s after replay exited: {left:?} (of {workers:?})"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_001_629_replay_stopped_by_ctrl_c_ends_its_worker_and_exits_130() {
+    replay_stopped_by("INT", 130, "Ctrl-C").await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_001_629_replay_stopped_by_sigterm_ends_its_worker_and_exits_143() {
+    replay_stopped_by("TERM", 143, "SIGTERM").await;
+}
+
 #[test]
 fn jrn_005_cli_md_documents_replay() {
     let cli = std::fs::read_to_string(
