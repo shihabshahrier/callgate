@@ -1,13 +1,16 @@
 //! Running the `callgate` binary in a clean environment and checking its output.
 
+use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::io::AsyncBufReadExt as _;
 
 /// Upper bound for one `callgate` run. A run that hits it is killed and fails
-/// the test instead of hanging the suite.
+/// the test instead of hanging the suite; what it was doing then is added to
+/// its `stderr` ([`run_with_env`]).
 pub const TIMEOUT: Duration = Duration::from_secs(60);
 
 /// What one run of the binary produced.
@@ -38,7 +41,7 @@ pub fn callgate(cwd: &Path, args: &[&str]) -> Run {
 /// [`callgate`] with its own time limit, for tests where a hang is the failure.
 pub fn callgate_within(cwd: &Path, args: &[&str], limit: Duration) -> Run {
     run_within(
-        assert_cmd::Command::new(env!("CARGO_BIN_EXE_callgate")).args(args),
+        Command::new(env!("CARGO_BIN_EXE_callgate")).args(args),
         cwd,
         limit,
     )
@@ -47,12 +50,12 @@ pub fn callgate_within(cwd: &Path, args: &[&str], limit: Duration) -> Run {
 /// Runs an arbitrary program the same way as [`callgate`]. Its only caller
 /// is a Linux-only test, so it is Linux-only too (dead code elsewhere, #144).
 #[cfg(target_os = "linux")]
-pub fn run(command: &mut assert_cmd::Command, cwd: &Path) -> Run {
+pub fn run(command: &mut Command, cwd: &Path) -> Run {
     run_within(command, cwd, TIMEOUT)
 }
 
 /// [`run`] with its own time limit.
-pub fn run_within(command: &mut assert_cmd::Command, cwd: &Path, limit: Duration) -> Run {
+pub fn run_within(command: &mut Command, cwd: &Path, limit: Duration) -> Run {
     let home = tempfile::tempdir().expect("create a temporary home directory");
     run_with_env(command, cwd, home.path(), &[], limit)
 }
@@ -61,7 +64,7 @@ pub fn run_within(command: &mut assert_cmd::Command, cwd: &Path, limit: Duration
 /// of the clean environment (for example `CALLGATE_CONFIG`).
 pub fn callgate_with_env(cwd: &Path, home: &Path, env: &[(&str, &str)], args: &[&str]) -> Run {
     run_with_env(
-        assert_cmd::Command::new(env!("CARGO_BIN_EXE_callgate")).args(args),
+        Command::new(env!("CARGO_BIN_EXE_callgate")).args(args),
         cwd,
         home,
         env,
@@ -77,23 +80,39 @@ pub fn callgate_with_stdin(
     args: &[&str],
     stdin: &str,
 ) -> Run {
-    run_with_env(
-        assert_cmd::Command::new(env!("CARGO_BIN_EXE_callgate"))
-            .args(args)
-            .write_stdin(stdin.to_owned()),
+    run_with_input(
+        Command::new(env!("CARGO_BIN_EXE_callgate")).args(args),
         cwd,
         home,
         env,
+        stdin,
         TIMEOUT,
     )
 }
 
 /// [`run_within`] with a given home directory and extra variables.
+///
+/// A process still there at `limit` is killed, and `stderr` then ends with
+/// where it was ([`killed_at`], #682), so the failure of the test that
+/// prints it says so. The same goes to the test's own stderr, for a test
+/// that prints only something else.
 pub fn run_with_env(
-    command: &mut assert_cmd::Command,
+    command: &mut Command,
     cwd: &Path,
     home: &Path,
     env: &[(&str, &str)],
+    limit: Duration,
+) -> Run {
+    run_with_input(command, cwd, home, env, "", limit)
+}
+
+/// [`run_with_env`] with `stdin` piped to the process, then closed.
+pub fn run_with_input(
+    command: &mut Command,
+    cwd: &Path,
+    home: &Path,
+    env: &[(&str, &str)],
+    stdin: &str,
     limit: Duration,
 ) -> Run {
     command
@@ -112,7 +131,7 @@ pub fn run_with_env(
     for (key, value) in env {
         command.env(key, value);
     }
-    let output = command.timeout(limit).output().expect("start the process");
+    let ended = finish(command, stdin, limit);
     let redact = |bytes: &[u8]| {
         let mut text = String::from_utf8_lossy(bytes).into_owned();
         for dir in [cwd.to_path_buf(), cwd.canonicalize().unwrap_or_default()] {
@@ -123,11 +142,236 @@ pub fn run_with_env(
         }
         text
     };
-    Run {
-        code: output.status.code(),
-        stdout: redact(&output.stdout),
-        stderr: redact(&output.stderr),
+    let mut stderr = redact(&ended.stderr);
+    if let Some(at) = ended.killed_at {
+        eprintln!("{at}");
+        if !stderr.is_empty() && !stderr.ends_with('\n') {
+            stderr.push('\n');
+        }
+        stderr.push_str(&at);
     }
+    Run {
+        code: ended.status.code(),
+        stdout: redact(&ended.stdout),
+        stderr,
+    }
+}
+
+/// How a process [`finish`] ran ended.
+struct Ended {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    /// [`killed_at`]'s text, when it was still there at the limit.
+    killed_at: Option<String>,
+}
+
+/// Runs `command` with `stdin` to its end, or kills it at `limit`.
+fn finish(command: &mut Command, stdin: &str, limit: Duration) -> Ended {
+    let started = Instant::now();
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start the process");
+    let mut input = child.stdin.take().expect("stdin");
+    let bytes = stdin.as_bytes().to_vec();
+    // On a thread of its own: the process may read none of it. A process
+    // that ended without reading it is no failure of the write.
+    let writer = std::thread::spawn(move || {
+        let _ = input.write_all(&bytes);
+    });
+    let stdout = Stream::read(child.stdout.take().expect("stdout"));
+    let stderr = Stream::read(child.stderr.take().expect("stderr"));
+    let mut killed = None;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait for the process") {
+            break status;
+        }
+        if started.elapsed() >= limit {
+            killed = Some(killed_at(child.id(), limit, started, &stdout, &stderr));
+            let _ = child.kill();
+            break child.wait().expect("wait for the killed process");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let _ = writer.join();
+    Ended {
+        status,
+        stdout: stdout.finish(),
+        stderr: stderr.finish(),
+        killed_at: killed,
+    }
+}
+
+/// A stream of a process, read to its end on a thread of its own: its bytes
+/// so far, and when the last of them came.
+struct Stream {
+    seen: Arc<Mutex<(Vec<u8>, Option<Instant>)>>,
+    reader: std::thread::JoinHandle<()>,
+}
+
+impl Stream {
+    fn read(mut from: impl Read + Send + 'static) -> Stream {
+        let seen = Arc::new(Mutex::new((Vec::new(), None)));
+        let into = Arc::clone(&seen);
+        let reader = std::thread::spawn(move || {
+            let mut chunk = [0; 8192];
+            loop {
+                match from.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let mut seen = into.lock().expect("seen");
+                        seen.0.extend_from_slice(&chunk[..n]);
+                        seen.1 = Some(Instant::now());
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        Stream { seen, reader }
+    }
+
+    /// How many bytes came, and when the last did, after `started`.
+    fn so_far(&self, started: Instant) -> String {
+        let seen = self.seen.lock().expect("seen");
+        match seen.1 {
+            Some(last) => format!(
+                "{} bytes, the last {:.1} s after its start",
+                seen.0.len(),
+                last.duration_since(started).as_secs_f64()
+            ),
+            None => "nothing".to_owned(),
+        }
+    }
+
+    /// Every byte, once the stream has ended.
+    fn finish(self) -> Vec<u8> {
+        self.reader.join().expect("the reader");
+        std::mem::take(&mut self.seen.lock().expect("seen").0)
+    }
+}
+
+/// Where the process `pid` was at the limit that kills it (#682): what it
+/// had printed and when, and on Linux each of its threads. It names no
+/// argument and no variable of the process, which can hold a key.
+fn killed_at(
+    pid: u32,
+    limit: Duration,
+    started: Instant,
+    stdout: &Stream,
+    stderr: &Stream,
+) -> String {
+    format!(
+        "[test helper] process {pid} was still there after {limit:?}, and was killed.\n\
+         stdout: {}\nstderr: {}\n{}",
+        stdout.so_far(started),
+        stderr.so_far(started),
+        threads_of(pid)
+    )
+}
+
+/// Each thread of `pid`, a line each: its name, its state, where in the
+/// kernel it waits and the number of its system call, as far as `/proc`
+/// gives them; under it its kernel stack, which only root may read; then
+/// the processes it started that are still there, by name and state.
+#[cfg(target_os = "linux")]
+fn threads_of(pid: u32) -> String {
+    let read = |path: &str| {
+        std::fs::read_to_string(path)
+            .map(|text| text.trim().to_owned())
+            .unwrap_or_default()
+    };
+    // The state is the first field after the name, which is in brackets and
+    // can hold any character.
+    let state = |dir: &str| {
+        let stat = read(&format!("{dir}/stat"));
+        let after = stat.rsplit_once(')').map_or("", |(_, after)| after);
+        after.split_whitespace().next().unwrap_or("?").to_owned()
+    };
+    let mut out = String::new();
+    let mut children = Vec::new();
+    let mut threads: Vec<u32> = std::fs::read_dir(format!("/proc/{pid}/task"))
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .collect();
+    threads.sort_unstable();
+    for thread in threads {
+        let dir = format!("/proc/{pid}/task/{thread}");
+        // The number alone: the rest of the line is the call's arguments.
+        let call = read(&format!("{dir}/syscall"));
+        let call = call.split_whitespace().next().unwrap_or("?");
+        out.push_str(&format!(
+            "thread {thread} {:?}: state {}, waits in {:?}, system call {call}\n",
+            read(&format!("{dir}/comm")),
+            state(&dir),
+            read(&format!("{dir}/wchan")),
+        ));
+        for line in read(&format!("{dir}/stack")).lines() {
+            out.push_str(&format!("    {line}\n"));
+        }
+        children.extend(
+            read(&format!("{dir}/children"))
+                .split_whitespace()
+                .map(str::to_owned),
+        );
+    }
+    for child in children {
+        let dir = format!("/proc/{child}");
+        out.push_str(&format!(
+            "child process {child} {:?}: state {}\n",
+            read(&format!("{dir}/comm")),
+            state(&dir)
+        ));
+    }
+    out
+}
+
+/// Nothing: only Linux says it in files.
+#[cfg(not(target_os = "linux"))]
+fn threads_of(_pid: u32) -> String {
+    String::new()
+}
+
+/// #682: a command killed at its limit says where it was, and nothing of
+/// what it was given.
+#[test]
+fn dx_001_682_a_command_killed_at_its_limit_says_where_it_was() {
+    let dir = tempfile::tempdir().expect("dir");
+    let run = run_with_env(
+        Command::new("sh").args([
+            "-c",
+            "echo said; echo warned >&2; exec sleep 60",
+            "sh",
+            "key-in-an-argument",
+        ]),
+        dir.path(),
+        dir.path(),
+        &[("CALLGATE_SECRET_A", "key-in-a-variable")],
+        Duration::from_secs(3),
+    );
+    assert_eq!(run.code, None, "{run:?}");
+    assert_eq!(run.stdout, "said\n");
+    let said = &run.stderr;
+    assert!(said.starts_with("warned\n[test helper] process "), "{said}");
+    assert!(
+        said.contains("was still there after 3s, and was killed"),
+        "{said}"
+    );
+    assert!(said.contains("stdout: 5 bytes, the last "), "{said}");
+    assert!(said.contains("stderr: 7 bytes, the last "), "{said}");
+    #[cfg(target_os = "linux")]
+    {
+        let thread = said
+            .lines()
+            .find(|line| line.starts_with("thread "))
+            .unwrap_or_else(|| panic!("no thread: {said}"));
+        assert!(thread.contains("\"sleep\": state S, waits in "), "{said}");
+    }
+    assert!(!said.contains("key-in-"), "{said}");
 }
 
 /// `callgate check <file>` run from the directory that holds `file`.

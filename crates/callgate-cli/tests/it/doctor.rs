@@ -1691,7 +1691,7 @@ async fn dx_005_a_secrets_backend_that_hangs_stops_at_the_timeout() {
     }
     let started = Instant::now();
     let run = crate::support::run_with_env(
-        assert_cmd::Command::new(env!("CARGO_BIN_EXE_callgate")).args([
+        std::process::Command::new(env!("CARGO_BIN_EXE_callgate")).args([
             "doctor",
             "--json",
             "--timeout",
@@ -1845,7 +1845,7 @@ async fn dx_005_each_keychain_secret_is_read_once() {
         })
     };
     let run = crate::support::run_with_env(
-        assert_cmd::Command::new(env!("CARGO_BIN_EXE_callgate")).args([
+        std::process::Command::new(env!("CARGO_BIN_EXE_callgate")).args([
             "doctor",
             "--json",
             "--timeout",
