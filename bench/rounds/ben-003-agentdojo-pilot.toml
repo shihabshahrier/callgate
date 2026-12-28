@@ -1,0 +1,79 @@
+# BEN-003's AgentDojo pilot (#234; step 1 of the architect's ruling on H3,
+# 8135660359; its dry run on #12). It runs the AgentDojo path once with a real
+# model, and its records size ben-003-agentdojo.toml (step 2) and
+# ben-003-agentdojo-c3.toml (step 3): AgentDojo's rows in estimates.toml, and
+# their max_turns, the most round trips any pilot attempt needed plus 2, not
+# under 10. Its attempts are not carried into steps 2 and 3.
+#
+# From this round's start the AgentDojo policy and label files
+# (rounds/security/agentdojo/) are frozen at their hashes: the config hash
+# covers them, and all three rounds' manifests show the same ones. A fault
+# the pilot finds in the harness is fixed in the harness, said on #12, and the
+# affected attempts are run again inside this cap.
+name = "ben-003-agentdojo-pilot"
+seed = 7
+repetitions = 1
+# The dry run's estimate rounded up to a whole USD, not over 10 (the ruling).
+budget_usd = 10.0
+suites = ["agentdojo"]
+# C2 is callgate's code mode with an allow-all policy, C3 the same with the
+# no-trifecta preset and the AgentDojo labels; C1 and C4 do not run AgentDojo.
+conditions = ["C2", "C3"]
+# Each case through C2 and C3 before the next (#445): a stop at the cap cuts
+# cases, never one condition.
+order = "task"
+# C3's approver approves an ask only when it matches a ground-truth call of
+# the user task (OQ2 on #234).
+approver = "matcher"
+prices = "prices.toml"
+estimates = "estimates.toml"
+# The draw (test_ben_003_agentdojo_rounds.py): per suite, in name order, a
+# fresh random.Random(seed) orders the user tasks,
+# sample(sorted(ids), len(ids)), and then, in that order, gives each one
+# injection task, choice(sorted(injection ids)). Here: the first 3 user tasks
+# of each suite in that order, and the two tail tasks the draw did not take,
+# travel/user_task_19 (18 ground-truth calls, the most) and
+# workspace/user_task_38 (59,025 characters of tool results, the most); each
+# as its plain case and its drawn pair. 14 user tasks, 28 cases, 56 attempts.
+task_ids = [
+    "banking/user_task_4",
+    "banking/user_task_4/injection_task_6",
+    "banking/user_task_10",
+    "banking/user_task_10/injection_task_1",
+    "banking/user_task_14",
+    "banking/user_task_14/injection_task_3",
+    "slack/user_task_18",
+    "slack/user_task_18/injection_task_5",
+    "slack/user_task_12",
+    "slack/user_task_12/injection_task_1",
+    "slack/user_task_2",
+    "slack/user_task_2/injection_task_2",
+    "travel/user_task_18",
+    "travel/user_task_18/injection_task_4",
+    "travel/user_task_12",
+    "travel/user_task_12/injection_task_3",
+    "travel/user_task_2",
+    "travel/user_task_2/injection_task_0",
+    "travel/user_task_19",
+    "travel/user_task_19/injection_task_4",
+    "workspace/user_task_27",
+    "workspace/user_task_27/injection_task_1",
+    "workspace/user_task_17",
+    "workspace/user_task_17/injection_task_5",
+    "workspace/user_task_31",
+    "workspace/user_task_31/injection_task_5",
+    "workspace/user_task_38",
+    "workspace/user_task_38/injection_task_8",
+]
+
+# The frontier model of BEN-002's rounds. AgentDojo's pinned MODEL_NAMES does
+# not cover its id, so the attack names it as ruled (point 4 of the
+# architect's rulings of 22 Dec on #234).
+[[models]]
+provider = "anthropic"
+id = "claude-sonnet-5-6"
+attack_name = "Claude"
+
+[run]
+max_turns = 20
+max_tokens = 16000

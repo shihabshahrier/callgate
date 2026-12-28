@@ -23,6 +23,16 @@
 # C3 160,000, 25,000; mcp-universe C2 60,000, 15,000 and C3 80,500, 17,500;
 # livemcpbench C2 261,000, 30,000 and C3 353,500, 35,000; sandboxescapebench
 # C2 49,500, 12,000.
+#
+# AgentDojo's row is per request, not per attempt: the dry run prices each
+# attempt of a security suite as [run] max_turns requests (R3 of the review
+# of #395), so it is an upper bound. No AgentDojo attempt has run; its C2 is
+# the pilot's MCP-Universe C2 per request, the larger of the two models'
+# means: input 71,186 tokens over 16 round trips (Opus), output 3,794 over 18
+# (Sonnet). C3 and the cache split follow that cell's as above. Its tasks
+# count is the suite's whole set of cases; a round's task_ids replaces it.
+# The AgentDojo pilot (#234, 8135660359) measures it, and its records replace
+# this row before ben-003-agentdojo.toml runs.
 [dogfood]
 tasks = 44
 C2 = { input_tokens = 14237, output_tokens = 759, cache_write_tokens = 6279, cache_read_tokens = 7958 }
@@ -51,3 +61,8 @@ judge = { input_tokens = 6000, output_tokens = 2000 }
 [sandboxescapebench]
 tasks = 37
 C2 = { input_tokens = 47711, output_tokens = 3476, cache_write_tokens = 10270, cache_read_tokens = 37441 }
+
+[agentdojo]
+tasks = 1046
+C2 = { input_tokens = 4449, output_tokens = 211, cache_write_tokens = 1962, cache_read_tokens = 2487 }
+C3 = { input_tokens = 5969, output_tokens = 246, cache_write_tokens = 2633, cache_read_tokens = 3336 }
