@@ -617,3 +617,92 @@ fn dx_001_bench_refuses_the_harnesss_other_commands(#[case] name: &str) {
     );
     assert!(!bench.started(), "bench {name} started uv");
 }
+
+// --- the builder's rows --------------------------------------------------------------------
+
+/// A directory the caller names is used or refused, never passed over for
+/// the next place: a round would run in another harness than the one asked
+/// for. An empty `CALLGATE_BENCH` names none.
+#[rstest::rstest]
+#[case::by_the_flag(true)]
+#[case::by_the_variable(false)]
+fn dx_001_bench_a_named_directory_without_the_harness_is_refused(#[case] by_flag: bool) {
+    let bench = Bench::new();
+    bench.harness("repo/bench", "callgate-bench");
+    let other = bench.harness("other", "someone-elses-bench");
+    let other = other.display().to_string();
+    let cwd = bench.dir("repo");
+
+    let result = if by_flag {
+        bench.run(&cwd, &[], &["bench", "--harness", &other, "run", "x.toml"])
+    } else {
+        let env = [("CALLGATE_BENCH", other.as_str())];
+        bench.run(&cwd, &env, &["bench", "run", "x.toml"])
+    };
+    let started = bench.started();
+    let empty = bench.run(&cwd, &[("CALLGATE_BENCH", "")], &["bench", "run", "x.toml"]);
+
+    assert_eq!(result.code, Some(1), "{}", result.stderr);
+    assert!(result.stderr.contains(&other), "{}", result.stderr);
+    assert!(!started, "uv was started in another harness");
+    assert_eq!(empty.code, Some(0), "{}", empty.stderr);
+}
+
+/// A `--` after the harness's first argument is the harness's, as a later
+/// `--help` is.
+#[test]
+fn dx_001_bench_a_double_dash_after_an_argument_is_passed_on() {
+    let bench = Bench::new();
+    let harness = bench.harness("repo/bench", "callgate-bench");
+    let cwd = bench.dir("repo");
+
+    let result = bench.run(&cwd, &[], &["bench", "run", "a", "--", "b"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert_started_as(&bench, &harness, &["run", "a", "--", "b"]);
+}
+
+/// A signal to the wrapper while the harness runs. A terminal sends Ctrl-C
+/// to both, so the wrapper only waits for the harness, which ends its round
+/// and has the exit code. SIGTERM comes to the wrapper alone, so it is
+/// passed on, and no harness is left behind.
+#[rstest::rstest]
+#[case::ctrl_c(nix::sys::signal::Signal::SIGINT, 0, "done")]
+#[case::terminate(nix::sys::signal::Signal::SIGTERM, 1, "")]
+fn dx_001_bench_a_signal_leaves_no_harness_behind(
+    #[case] signal: nix::sys::signal::Signal,
+    #[case] code: i32,
+    #[case] last: &str,
+) {
+    let bench = Bench::new();
+    bench.harness("repo/bench", "callgate-bench");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_callgate"))
+        .args(["bench", "run", "round.toml"])
+        .current_dir(bench.dir("repo"))
+        .env_clear()
+        .env("PATH", bench.search_path())
+        .env("HOME", bench.path("home"))
+        .env("STANDIN_RECORD", bench.record())
+        .env("STANDIN_MODE", "wait")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start callgate");
+    let mut lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
+    assert_eq!(lines.next().expect("a line").expect("read"), "ready");
+
+    let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).expect("a pid"));
+    nix::sys::signal::kill(pid, signal).expect("signal callgate");
+    if signal == nix::sys::signal::Signal::SIGINT {
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(child.try_wait().expect("wait"), None, "it did not wait");
+        std::fs::write(bench.record().with_extension("go"), b"").expect("let it end");
+    }
+    // Ends only once the harness closed its stdout.
+    let rest: Vec<String> = lines.map(|line| line.expect("read")).collect();
+    let output = child.wait_with_output().expect("wait");
+
+    assert_eq!(rest.join("\n"), last);
+    assert_eq!(output.status.code(), Some(code), "{output:?}");
+}
