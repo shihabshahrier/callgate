@@ -223,11 +223,13 @@ def _unchecked_attempts(path: Path) -> int:
 
 
 def _type_check_line(path: Path) -> str | None:
-    """The round's type-check totals, the scripts and the unchecked by cause,
-    when any script of it ran unchecked, for any cause; ``None`` otherwise
-    (#661, the architect's ruling 8148768486). A round whose scripts all ran
-    past the check's budget has no harness error, and this says so."""
-    scripts = 0
+    """The round's type-check totals, the scripts, the unchecked by cause and
+    those checked but for the stub sections left out, when any script of it
+    ran unchecked, for any cause, or was checked in part; ``None`` otherwise
+    (#661, the architect's ruling 8148768486 and his word on #668). A round
+    whose scripts all ran past the check's budget has no harness error, and
+    this says so."""
+    scripts = partial = 0
     unchecked: dict[str, int] = {}
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
@@ -242,16 +244,23 @@ def _type_check_line(path: Path) -> str | None:
             continue
         if isinstance(check.get("scripts"), int):
             scripts += check["scripts"]
+        if isinstance(check.get("partial"), int):
+            partial += check["partial"]
         counts = check.get("unchecked")
         if isinstance(counts, dict):
             for cause, count in counts.items():
                 if isinstance(count, int):
                     unchecked[cause] = unchecked.get(cause, 0) + count
     total = sum(unchecked.values())
-    if not total:
+    if not total and not partial:
         return None
     causes = ", ".join(f"{cause} {count}" for cause, count in sorted(unchecked.items()))
-    return f"type check: {total} of {scripts} scripts ran unchecked ({causes})"
+    line = f"type check: {total} of {scripts} scripts ran unchecked"
+    if causes:
+        line += f" ({causes})"
+    if partial:
+        line += f", {partial} checked but for stub sections left out"
+    return line
 
 
 def _timing_errors(path: Path) -> tuple[int, int]:
