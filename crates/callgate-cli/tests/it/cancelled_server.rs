@@ -90,6 +90,14 @@ async fn run(client: &Client, code: &str) -> Value {
     serde_json::to_value(answer).expect("json")
 }
 
+/// How many `notifications/cancelled` the server's record holds.
+fn cancellations(svc: &StdioMock) -> usize {
+    svc.requests()
+        .into_iter()
+        .filter(|r| r.method == "notifications/cancelled")
+        .count()
+}
+
 fn run_id(answer: &Value) -> String {
     answer["structuredContent"]["run_id"]
         .as_str()
@@ -143,8 +151,20 @@ async fn con_003_a_server_that_ends_on_a_cancellation_fails_the_calls_out_and_st
         "import asyncio\nawait asyncio.gather(svc.hang(), svc.hang())\n",
     )
     .await;
-    // Run B: its call reaches a server that has been told of the
-    // cancellations, which then ends.
+    // Run B: its call reaches a server that has been told of both
+    // cancellations, which then ends. Wait, with a bound, until the server's
+    // record holds both: a new run starting after the notifications arrive is
+    // no promise on a loaded runner.
+    let told = tokio::time::timeout(LIMIT, async {
+        while cancellations(&svc) < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        told.is_ok(),
+        "the server was not told of both abandoned calls within {LIMIT:?}"
+    );
     let b = run(&client, "print(svc.probe())\n").await;
     // Run C: the next request starts the server again.
     let c = run(&client, "print(svc.probe())\n").await;
@@ -167,13 +187,9 @@ async fn con_003_a_server_that_ends_on_a_cancellation_fails_the_calls_out_and_st
         results(dir.path(), &run_id(&a)).await,
         [abandoned(1), abandoned(2)]
     );
-    let cancelled = svc
-        .requests()
-        .into_iter()
-        .filter(|r| r.method == "notifications/cancelled")
-        .count();
     assert_eq!(
-        cancelled, 2,
+        cancellations(&svc),
+        2,
         "the server was not told of both abandoned calls"
     );
 
