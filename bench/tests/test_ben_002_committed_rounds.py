@@ -10,10 +10,13 @@ that gains or loses a task changes the estimate the owner confirmed.
 from __future__ import annotations
 
 import json
+import shutil
 import tomllib
 from pathlib import Path
+from typing import Any
 
 import pytest
+from support import dump_toml
 
 from callgate_bench.config import load_config, suite_task_ids
 from callgate_bench.plan import build_plan
@@ -236,3 +239,36 @@ def test_ben_002_a_round_with_postgres_tasks_names_the_benchs_server(path: Path)
     assert not [p for p in unrunnable(config) if "no postgres URL" in p], path.name
     if postgres_tasks(config):
         assert config.postgres == POSTGRES, (path.name, config.postgres)
+
+
+def _refused_c4_cells(config: Any) -> list[str]:
+    """What a real run would refuse in ``config`` for C4 with a model that is
+    not Anthropic's (`runner.unrunnable`)."""
+    from callgate_bench.runner import unrunnable
+
+    return [problem for problem in unrunnable(config) if problem.startswith("C4 x")]
+
+
+@pytest.mark.parametrize("path", COMMITTED, ids=lambda p: p.stem)
+def test_ben_002_no_committed_round_holds_a_c4_cell_a_real_run_refuses(path: Path) -> None:
+    """C4 runs on Anthropic's models only (#442). A round with C4 and another
+    provider's model loads and a dry run plans it, but a real run refuses it
+    before any key or request (the architect's 8159894871). So no committed
+    round holds such a cell: one that did fails here when it is committed."""
+    assert _refused_c4_cells(load_config(path)) == [], path.name
+
+
+def test_ben_002_the_c4_check_names_a_round_that_holds_the_cell(tmp_path: Path) -> None:
+    """The row above can fail: a committed round of an open model, its
+    conditions set to C4, beside the committed tables, is named."""
+    for table in TABLES:
+        if (ROUNDS / table).exists():
+            shutil.copy(ROUNDS / table, tmp_path / table)
+    source = ROUNDS / "sweep-open-deepseek-flash.toml"
+    config = tomllib.loads(source.read_text())
+    config["conditions"] = ["C4"]
+    held = tmp_path / source.name
+    held.write_text(dump_toml(config))
+    named = _refused_c4_cells(load_config(held))
+    assert named, "the round holds C4 with an open model and nothing names it"
+    assert all("openai-compatible/" in problem for problem in named), named
