@@ -605,6 +605,9 @@ class Attempt:
     # Each `callgate serve` the attempt started, and how it ended (#441,
     # criterion 5).
     serves: list[dict[str, Any]] = field(default_factory=list)
+    # Each relayed suite server, how it ended and its stderr tail, as its
+    # relay kept them (#707); None where the attempt relayed none.
+    servers: list[dict[str, Any]] | None = None
     # Each tool call's window on the wall clock, [start, start + the time
     # the runner waited on it] in milliseconds: what the journal's intervals
     # are clipped to (#445 follow-up, item (1)); none for an attempt that
@@ -2063,6 +2066,7 @@ class Runner:
             if held is not None:
                 held.end_conversation()
             received = self.received(records)
+            attempt.servers = server_ends(records)
             refused = relay_problem(records)
             if refused is not None:
                 fail(refused)
@@ -2471,6 +2475,10 @@ class Runner:
             if answers.exists():
                 answered = sum(1 for line in answers.read_text().splitlines() if line.strip())
             received = self.received(records)
+            if not isinstance(suite, McpSecBench):
+                # MCPSecBench's servers are containers behind its own relay
+                # (`mcpsecbench.Containers`), not `relay`.
+                attempt.servers = server_ends(records)
             refused = relay_problem(records)
             if refused is not None:
                 fail(refused)
@@ -3612,6 +3620,12 @@ class Runner:
             # received (#686).
             **({"unanswered": attempt.unanswered} if attempt.unanswered is not None else {}),
             "server_calls": self.raw(f"{name}.server-calls", received),
+            # How each relayed server ended, and its stderr tail (#707).
+            **(
+                {"servers": self.raw(f"{name}.servers", attempt.servers)}
+                if attempt.servers is not None
+                else {}
+            ),
             "journal": self.raw(f"{name}.journal", documents) if via_callgate else None,
             "transcript": self.raw(name, attempt.transcript),
             **({"serves": self.raw(f"{name}.serves", attempt.serves)} if attempt.serves else {}),
@@ -4356,6 +4370,28 @@ def relay_errors(record: Path) -> Path:
     return errors_path(record)
 
 
+def server_ends(records: dict[str, Path]) -> list[dict[str, Any]]:
+    """Each relayed server, by name, with how it ended and the end of its
+    stderr, as its relay kept them beside its record (#707): ``ended`` is
+    null when the relay wrote none (it was killed before its server ended),
+    and ``stderr_tail`` when it kept none. The tail is the server's own
+    text, so it stays under ``raw/``, as the transcripts' tool results do."""
+    from callgate_bench.relay import ended_path, stderr_path
+
+    ends = []
+    for server, record in sorted(records.items()):
+        try:
+            ended = json.loads(ended_path(record).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            ended = None
+        try:
+            tail = stderr_path(record).read_bytes().decode("utf-8", errors="replace")
+        except OSError:
+            tail = None
+        ends.append({"server": server, "ended": ended, "stderr_tail": tail})
+    return ends
+
+
 def relayed(
     server: str,
     record: Path,
@@ -4364,9 +4400,12 @@ def relayed(
     label: str | None = None,
 ) -> list[str]:
     """``argv`` behind the relay that records each call ``server`` receives,
-    and writes an error line for what it does not pass on. For a server in a
-    container, ``docker`` and the attempt's ``label``: a server the relay
-    cuts off is removed by them."""
+    writes an error line for what it does not pass on, and keeps how the
+    server ended and its stderr tail beside ``record`` (#707). For a server
+    in a container, ``docker`` and the attempt's ``label``: a server the
+    relay cuts off is removed by them."""
+    from callgate_bench.relay import ended_path, stderr_path
+
     container = ["--docker", docker, "--label", label] if docker and label else []
     return [
         sys.executable,
@@ -4379,6 +4418,10 @@ def relayed(
         str(record),
         "--errors",
         str(relay_errors(record)),
+        "--stderr",
+        str(stderr_path(record)),
+        "--ended",
+        str(ended_path(record)),
         *container,
         "--",
         *argv,

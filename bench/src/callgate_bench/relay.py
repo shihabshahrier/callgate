@@ -28,6 +28,31 @@ server stops the server and closes callgate's side, and the relay exits 1.
 Killing ``docker run`` leaves its container running, so with ``--docker`` and
 ``--label`` the relay then removes what carries that label: the attempt's
 containers, since the attempt is a harness error by then.
+
+How the server ended is kept (#707). With ``--stderr FILE`` the relay passes
+the server's stderr on to its own, every byte, and keeps the last
+``STDERR_TAIL_BYTES`` of it in FILE. With ``--ended FILE`` it writes, once the
+server has ended, ``{"server", "pid", "exit_code", "signal", "stopped_by",
+"stderr_bytes"}``: the server's exit code, or the signal that ended it, and
+what stopped it when that was not the server itself (``stopped_by``):
+
+- ``input_closed``: callgate, or the harness's own client, closed the
+  relay's input, which the relay passes on by closing the server's;
+- ``SIGTERM``, ``SIGINT`` or ``SIGHUP``: the relay was sent that signal,
+  which it passes on to the server (the server has it too when it was sent
+  to the process group, as callgate sends it);
+- ``relay``: the relay cut the server off, for a line over its bound;
+- ``null``: none of these came before the server's output ended, so the
+  server ended by itself.
+
+The relay exits with the server's status, or ``128 + n`` for a server ended
+by signal ``n``, and ``1`` when it cut the server off. It ends by
+``os._exit`` once its files are written and its output flushed: its input
+pump is a thread that may still be blocked reading, and an interpreter that
+shuts down around it can abort (``SIGABRT``, "_enter_buffered_busy", #691).
+It keeps its own output open until the server has exited, so callgate sees
+the connection close only then, and does not stop a ``docker run`` that is
+still removing its container.
 """
 
 from __future__ import annotations
@@ -35,21 +60,42 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, BinaryIO
 
 # callgate takes a stdio message of up to 16 MiB from a server; the relay
 # cuts nothing callgate would take, either way.
 MAX_LINE_BYTES = 16 * 1024 * 1024
+# How much of the end of a server's stderr the relay keeps (#707).
+STDERR_TAIL_BYTES = 64 * 1024
+# The signals by which the relay is stopped, and passes on to the server.
+STOPS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+# How long the relay waits, once the server has exited, for the rest of its
+# stderr: a child of the server can hold the pipe open.
+STDERR_DRAIN_S = 5.0
 
 
 def errors_path(record: Path) -> Path:
     """Where the relay that keeps ``record`` writes its error lines by
     default, beside it."""
     return record.with_name(record.stem + ".errors.jsonl")
+
+
+def stderr_path(record: Path) -> Path:
+    """Where the harness has the relay that keeps ``record`` keep its
+    server's stderr tail, beside it (#707)."""
+    return record.with_name(record.stem + ".stderr.txt")
+
+
+def ended_path(record: Path) -> Path:
+    """Where the harness has the relay that keeps ``record`` write how its
+    server ended, beside it (#707)."""
+    return record.with_name(record.stem + ".ended.json")
 
 
 def _calls(message: Any) -> list[dict[str, Any]]:
@@ -80,14 +126,20 @@ def _pump(
     *,
     bound: int = MAX_LINE_BYTES,
     over: Any = None,
+    at_end: Callable[[], None] | None = None,
+    close: bool = True,
 ) -> bool:
     """Passes ``source``'s lines to ``sink``; with ``seen``, only the lines
     it returns true for. A line over ``bound`` bytes is not passed on: the
-    pump calls ``over`` and ends, and returns false."""
+    pump calls ``over`` and ends, and returns false. At the end of
+    ``source`` it calls ``at_end`` first; with ``close``, it closes ``sink``
+    whichever way it ends."""
     try:
         while True:
             line = source.readline(bound + 1)
             if not line:
+                if at_end is not None:
+                    at_end()
                 return True
             if len(line) > bound:
                 if over is not None:
@@ -100,10 +152,59 @@ def _pump(
     except (BrokenPipeError, ValueError, OSError):
         return True
     finally:
+        if close:
+            try:
+                sink.close()
+            except OSError:
+                pass
+
+
+class _Tail:
+    """The last ``limit`` bytes of a stream, and how many it carried."""
+
+    def __init__(self, limit: int = STDERR_TAIL_BYTES) -> None:
+        self.limit = limit
+        self.kept = bytearray()
+        self.total = 0
+
+    def add(self, chunk: bytes) -> None:
+        self.total += len(chunk)
+        self.kept += chunk
+        if len(self.kept) > self.limit:
+            del self.kept[: len(self.kept) - self.limit]
+
+
+def _pass_stderr(source: int, tail: _Tail) -> None:
+    """Passes everything read from ``source`` on to the relay's stderr, as
+    it comes, keeping its tail; until ``source`` ends. A stderr that can no
+    longer be written to stops the passing, not the keeping."""
+    passing = True
+    while True:
         try:
-            sink.close()
+            chunk = os.read(source, 65536)
         except OSError:
-            pass
+            return
+        if not chunk:
+            return
+        tail.add(chunk)
+        while passing and chunk:
+            try:
+                chunk = chunk[os.write(2, chunk) :]
+            except OSError:
+                passing = False
+
+
+def _write_atomically(path: str, data: bytes) -> None:
+    """``data`` as file ``path``, readable only by its owner, never half
+    written."""
+    part = f"{path}.part"
+    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        while data:
+            data = data[os.write(fd, data) :]
+    finally:
+        os.close(fd)
+    os.replace(part, path)
 
 
 def _remove(docker: str, label: str, server: str, errors: str) -> None:
@@ -127,6 +228,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--docker")
     parser.add_argument("--label")
     parser.add_argument("--max-line-bytes", type=int, default=MAX_LINE_BYTES)
+    parser.add_argument("--stderr")
+    parser.add_argument("--ended")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
@@ -167,23 +270,110 @@ def main(argv: list[str] | None = None) -> int:
 
         return say
 
-    child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    # What stopped the server, when something did before its output ended:
+    # the first of them, under `lock`.
+    lock = threading.Lock()
+    output_ended = threading.Event()
+    stopped_by: list[str] = []
+
+    def stop(by: str) -> None:
+        with lock:
+            if not stopped_by and not output_ended.is_set():
+                stopped_by.append(by)
+
+    def cut_off(side: str) -> Callable[[], None]:
+        said = over(side)
+
+        def say() -> None:
+            stop("relay")
+            said()
+
+        return say
+
+    tail = _Tail()
+    child = subprocess.Popen(
+        command,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE if args.stderr else None,
+    )
     assert child.stdin is not None and child.stdout is not None
+
+    def stopped(number: int, frame: Any) -> None:
+        del frame
+        stop(signal.Signals(number).name)
+        try:
+            child.send_signal(number)
+        except OSError:
+            pass
+
+    for number in STOPS:
+        signal.signal(number, stopped)
+    passer = None
+    if child.stderr is not None:
+        passer = threading.Thread(
+            target=_pass_stderr, args=(child.stderr.fileno(), tail), daemon=True
+        )
+        passer.start()
     inbound = threading.Thread(
         target=_pump,
         args=(sys.stdin.buffer, child.stdin, seen),
-        kwargs={"bound": bound, "over": over("callgate")},
+        kwargs={
+            "bound": bound,
+            "over": cut_off("callgate"),
+            "at_end": lambda: stop("input_closed"),
+        },
         daemon=True,
     )
     inbound.start()
-    if not _pump(child.stdout, sys.stdout.buffer, bound=bound, over=over("the server")):
+    whole = _pump(
+        child.stdout,
+        sys.stdout.buffer,
+        bound=bound,
+        over=cut_off("the server"),
+        at_end=output_ended.set,
+        close=False,
+    )
+    output_ended.set()
+    if not whole:
         child.kill()
-        child.wait()
-        if args.docker and args.label:
-            _remove(args.docker, args.label, args.server, errors)
-        return 1
-    return child.wait()
+    code = child.wait()
+    if passer is not None:
+        passer.join(timeout=STDERR_DRAIN_S)
+    if not whole and args.docker and args.label:
+        _remove(args.docker, args.label, args.server, errors)
+    if args.stderr:
+        _write_atomically(args.stderr, bytes(tail.kept))
+    if args.ended:
+        with lock:
+            by = stopped_by[0] if stopped_by else None
+        end = {
+            "server": args.server,
+            "pid": child.pid,
+            "exit_code": code if code >= 0 else None,
+            "signal": -code if code < 0 else None,
+            "stopped_by": by,
+            "stderr_bytes": tail.total if args.stderr else None,
+        }
+        _write_atomically(args.ended, (json.dumps(end, separators=(",", ":")) + "\n").encode())
+    return 1 if not whole else (code if code >= 0 else 128 - code)
+
+
+def _exit(status: int) -> None:
+    """Ends the relay with ``status`` once its output is flushed and closed,
+    without the interpreter's shutdown: the input pump may still be blocked
+    reading the relay's stdin (#691)."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except (OSError, ValueError):
+            pass
+    try:
+        sys.stdout.buffer.close()
+    except (OSError, ValueError):
+        pass
+    os._exit(status)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    _exit(main())

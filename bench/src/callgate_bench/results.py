@@ -473,6 +473,21 @@ _SCHEMA["properties"]["serves"] = {
 }
 
 
+# Optional, so records from before it stay valid: each relayed suite
+# server, how it ended (exit code or signal, and what stopped it) and the
+# last 64 KiB of its stderr, one line each under raw/ (#707). The tail is
+# the server's own text: it stays under raw/, which `bench export` leaves
+# on the box.
+_SCHEMA["properties"]["servers"] = {
+    "description": (
+        "Each relayed suite server: {server, ended, stderr_tail}, where ended is"
+        " {server, pid, exit_code, signal, stopped_by, stderr_bytes} or null, one line"
+        " each under raw/; absent or null where the attempt relayed none."
+    ),
+    "anyOf": [_RAW_FILE, {"type": "null"}],
+}
+
+
 # Optional: the outside text a harness error rests on (a stderr tail, a
 # provider's message), kept apart from the harness's own sentence, and cut
 # to size and hash by `bench export` (X1 of the review of #450).
