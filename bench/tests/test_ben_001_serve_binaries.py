@@ -35,7 +35,8 @@ from fakes import (
     starts,
 )
 
-SERVE = ("callgate", "callgate-worker", "callgate-schema-worker")
+# The four `serve` runs, the type checker since #661.
+SERVE = ("callgate", "callgate-worker", "callgate-schema-worker", "callgate-typecheck")
 
 
 def tasks() -> list[Any]:

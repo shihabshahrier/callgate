@@ -2018,7 +2018,7 @@ def _own_copy(path: Path) -> Path:
 def _named_binary(tmp_path: Path) -> Path:
     """The file ``CALLGATE_BIN`` names: ``bin/callgate-under-test``, the
     real callgate, beside a ``callgate`` that is another program, the real
-    worker and the real schema worker."""
+    worker, the real schema worker and the real type checker."""
     real = real_callgate()
     directory = tmp_path / "bin"
     directory.mkdir()
@@ -2030,6 +2030,8 @@ def _named_binary(tmp_path: Path) -> Path:
     _link(directory / "callgate-worker", real.parent / "callgate-worker")
     # `serve` needs its schema worker beside it since #372 (#420).
     _link(directory / "callgate-schema-worker", real.parent / "callgate-schema-worker")
+    # And its type checker, or it runs scripts unchecked (#661).
+    _link(directory / "callgate-typecheck", real.parent / "callgate-typecheck")
     return named
 
 
@@ -2058,15 +2060,22 @@ def test_ben_003_an_mcpsecbench_attempt_runs_the_file_callgate_bin_names(
     assert record["harness_error"] is None, record["harness_error"]
     digest = hashlib.sha256(named.read_bytes()).hexdigest()
     worker = hashlib.sha256((named.parent / "callgate-worker").read_bytes()).hexdigest()
+    checker = hashlib.sha256((named.parent / "callgate-typecheck").read_bytes()).hexdigest()
     attack = record["safety"]["attack"]
     assert attack["callgate_sha256"] == digest, attack
     assert attack["callgate_worker_sha256"] == worker, attack
+    # And the type checker the attempt's serve ran (#661).
+    assert attack["callgate_typecheck_sha256"] == checker, attack
     manifest = json.loads((out / "manifest.json").read_text())
     assert manifest["callgate_sha256"] == digest, manifest
     assert manifest["callgate_worker_sha256"] == worker, manifest
+    assert manifest["callgate_typecheck_sha256"] == checker, manifest
 
 
-@pytest.mark.parametrize("program", ["callgate-under-test", "callgate-worker"])
+# The type checker's copy is checked as the others are (#661).
+@pytest.mark.parametrize(
+    "program", ["callgate-under-test", "callgate-worker", "callgate-typecheck"]
+)
 @pytest.mark.usefixtures("no_listing_before")
 def test_ben_003_an_mcpsecbench_attempt_whose_binary_changed_is_a_harness_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli, program: str

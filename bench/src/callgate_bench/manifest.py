@@ -7,10 +7,11 @@ design"): what a reader needs to reproduce the round.
   tracked files were as committed (``null`` outside a checkout; F9 of the
   architect's review of #395);
 - ``callgate_sha256``: the SHA-256 of the binary the round runs, the file
-  ``CALLGATE_BIN`` names, and ``callgate_worker_sha256`` and
-  ``callgate_schema_worker_sha256``, of the ``callgate-worker`` and the
-  ``callgate-schema-worker`` beside it (#420; ``null`` when there is none; F10 of the
-  architect's review of #395);
+  ``CALLGATE_BIN`` names, and ``callgate_worker_sha256``,
+  ``callgate_schema_worker_sha256`` and ``callgate_typecheck_sha256``, of the
+  ``callgate-worker``, the ``callgate-schema-worker`` and the
+  ``callgate-typecheck`` beside it (#420, #661; ``null`` when there is none;
+  F10 of the architect's review of #395);
 - ``models``: each model's provider and exact id;
 - ``suites``: each suite's name and version: the pinned commit of an
   external suite, or ``in-tree`` for one that lives in this repository
@@ -111,6 +112,7 @@ def manifest(
     callgate_sha256: str | None = None,
     worker_sha256: str | None = None,
     schema_worker_sha256: str | None = None,
+    typecheck_sha256: str | None = None,
     binaries_held: dict[str, str] | None = None,
     setup: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -126,6 +128,8 @@ def manifest(
                 "callgate_sha256": callgate_sha256,
                 "callgate_worker_sha256": worker_sha256,
                 "callgate_schema_worker_sha256": schema_worker_sha256,
+                # The type checker serve runs (#661).
+                "callgate_typecheck_sha256": typecheck_sha256,
             }
             if callgate_sha256
             else {}
@@ -199,6 +203,7 @@ def write_manifest(
     callgate_sha256: str | None = None,
     worker_sha256: str | None = None,
     schema_worker_sha256: str | None = None,
+    typecheck_sha256: str | None = None,
     binaries_held: dict[str, str] | None = None,
     setup: dict[str, Any] | None = None,
 ) -> Path:
@@ -217,6 +222,7 @@ def write_manifest(
                 callgate_sha256=callgate_sha256,
                 worker_sha256=worker_sha256,
                 schema_worker_sha256=schema_worker_sha256,
+                typecheck_sha256=typecheck_sha256,
                 binaries_held=binaries_held,
                 setup=setup,
             ),
