@@ -5312,7 +5312,35 @@ pub(crate) fn dispatch_error(name: &str, error: &DispatchError) -> ModelError {
     if error.code() == "message_too_large" {
         return message_too_large(name, error.server().unwrap_or("?"));
     }
+    if error.code() == "server_unavailable"
+        && let Some(limit) = error.start_timeout()
+    {
+        return start_timed_out(name, error.server().unwrap_or("?"), limit);
+    }
     shown_error(name, error.code(), error.server(), error.message())
+}
+
+/// A call whose server did not answer within `limit` of its start (#477,
+/// criterion 3; the architect's 8128495497 on #612): the reason gives the
+/// limit and the setting's name, a number and a name of callgate's, and
+/// nothing the server wrote. The one limit covers a stdio server callgate
+/// starts and an HTTP one it connects to, so the reason is true of both
+/// (finding 1 of 8138075864). Every other `server_unavailable` keeps the
+/// one fixed reason ([`shown_error`]).
+fn start_timed_out(name: &str, server: &str, limit: Duration) -> ModelError {
+    ModelError::new(
+        ErrorCode::ServerUnavailable,
+        format!(
+            "{} failed: server `{server}` is unavailable.",
+            the_call(name)
+        ),
+        format!(
+            "The server did not answer within {} s when callgate started or \
+             connected to it (`timeout` in its config).",
+            limit.as_secs_f64()
+        ),
+        "The call may or may not have taken effect; check before you repeat it.",
+    )
 }
 
 /// The `details.cause` of `error` when it is a `server_unavailable` with a
@@ -5678,6 +5706,25 @@ mod tests {
         assert_eq!(
             error.details_value().expect("details"),
             &json!({"server": "svc", "cause": "not_sent_in_time"})
+        );
+    }
+
+    /// #477 (the architect's delta read of #612): a start past its
+    /// `timeout`, as errors.md's last `server_unavailable` example shows it,
+    /// the golden file's text. That block is the section's seventh, and the
+    /// last: no eighth follows it.
+    #[test]
+    fn con_001_a_start_past_its_timeout_is_errors_md_golden() {
+        let error = start_timed_out("mute.ping", "mute", Duration::from_secs(1));
+        assert_eq!(
+            error.text(),
+            crate::suspend::errors_md_example("server_unavailable", 7)
+        );
+        let last =
+            std::panic::catch_unwind(|| crate::suspend::errors_md_example("server_unavailable", 8));
+        assert!(
+            last.is_err(),
+            "errors.md's server_unavailable has an eighth example"
         );
     }
 
