@@ -379,9 +379,12 @@ async fn app_006_a_plan_wait_nothing_proves_gone_is_free_at_its_bound() {
     let (child, client) = setup
         .serve_env((), Revision::V2026_07_28, &[clock.env()])
         .await;
+    // The bound is the short wait (30 s) and the grace (30 s) from the
+    // store, at 07:08:09. A run's wall time is no part of it.
+    clock.at("07:09:08");
     tokio::time::sleep(PAST_A_SWEEP).await;
     let before = records(setup.path(), &run, EntryKind::RunFinished).await;
-    clock.at("07:28:09");
+    clock.at("07:09:10");
     let ends = ended(setup.path(), &run, PAST_A_SWEEP * 2).await;
     stop(child, client).await;
     assert!(before.is_empty(), "ended before its bound: {before:?}");
