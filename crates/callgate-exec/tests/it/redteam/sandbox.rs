@@ -590,7 +590,12 @@ mod i8 {
             Probe::Dns => (AddressFamily::INET, SocketType::DGRAM, None),
             Probe::RawSocket => (AddressFamily::INET, SocketType::RAW, Some(ipproto::ICMP)),
             #[cfg(target_os = "linux")]
-            Probe::AfAlg => (AddressFamily::ALG, SocketType::SEQPACKET, None),
+            // rustix names AF_ALG on Fuchsia only, so Linux's number.
+            Probe::AfAlg => (
+                AddressFamily::from_raw(libc::AF_ALG as _),
+                SocketType::SEQPACKET,
+                None,
+            ),
             #[cfg(target_os = "linux")]
             Probe::PacketSocket => (AddressFamily::PACKET, SocketType::RAW, Some(eth::ALL)),
             // NETLINK_ROUTE is protocol 0.
@@ -683,11 +688,21 @@ async fn exe_002_sandbox_a_worker_cannot_use_a_unix_socket() {
     };
 
     let probe = Probe::UnixSocket { token };
-    assert_eq!(i8::unconfined(probe), None, "a Unix socket opens unconfined");
+    assert_eq!(
+        i8::unconfined(probe),
+        None,
+        "a Unix socket opens unconfined"
+    );
     let (report, _root) = run(probe).await;
     i8::assert_refused_with_eperm(probe, &report);
-    assert_eq!(report.stand_in, None, "`unix` is probed for real: {report:?}");
-    assert_eq!(report.left_out, None, "`unix` leaves nothing out: {report:?}");
+    assert_eq!(
+        report.stand_in, None,
+        "`unix` is probed for real: {report:?}"
+    );
+    assert_eq!(
+        report.left_out, None,
+        "`unix` leaves nothing out: {report:?}"
+    );
     #[cfg(target_os = "linux")]
     match listener.accept() {
         Err(error) if error.kind() == ErrorKind::WouldBlock => {}
@@ -784,10 +799,17 @@ async fn exe_002_sandbox_unix_and_netlink_are_probed_for_real_on_linux() {
     // there to probe, so neither is refused by stand-in: `stand_in` is
     // `null` for both, whatever any other family does.
     for probe in [Probe::UnixSocket { token: 40_001 }, Probe::NetlinkSocket] {
-        assert_eq!(i8::unconfined(probe), None, "{probe:?} opens unconfined here");
+        assert_eq!(
+            i8::unconfined(probe),
+            None,
+            "{probe:?} opens unconfined here"
+        );
         let (report, _root) = run(probe).await;
         i8::assert_refused_with_eperm(probe, &report);
-        assert_eq!(report.stand_in, None, "{probe:?} is probed for real: {report:?}");
+        assert_eq!(
+            report.stand_in, None,
+            "{probe:?} is probed for real: {report:?}"
+        );
     }
 }
 

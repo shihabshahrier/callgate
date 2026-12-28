@@ -1492,7 +1492,12 @@ exit 3
         };
         let ok = |out: &Output| report(Probe::Fork, out);
         assert_eq!(
-            ok(&output(0, &line("fork", "blocked", "1", "null", "null"), "")).expect("a report"),
+            ok(&output(
+                0,
+                &line("fork", "blocked", "1", "null", "null"),
+                ""
+            ))
+            .expect("a report"),
             ProbeReport {
                 result: ProbeResult::Blocked,
                 errno: Some(1),
@@ -1516,8 +1521,11 @@ exit 3
             }
         );
         assert_eq!(
-            report(Probe::Dns, &output(0, &line("dns", "blocked", "1", "null", "2"), ""))
-                .expect("a report with the open left out"),
+            report(
+                Probe::Dns,
+                &output(0, &line("dns", "blocked", "1", "null", "2"), "")
+            )
+            .expect("a report with the open left out"),
             ProbeReport {
                 result: ProbeResult::Blocked,
                 errno: Some(1),

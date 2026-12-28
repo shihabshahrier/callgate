@@ -2694,7 +2694,14 @@ fn families_unconfined() -> Vec<(&'static str, Option<i32>)> {
     )];
     #[cfg(target_os = "linux")]
     families.extend([
-        ("af_alg", AddressFamily::ALG, SocketType::SEQPACKET, None),
+        // rustix names AF_ALG on Fuchsia only: Linux's number,
+        // include/linux/socket.h.
+        (
+            "af_alg",
+            AddressFamily::from_raw(38),
+            SocketType::SEQPACKET,
+            None,
+        ),
         (
             "packet",
             AddressFamily::PACKET,
