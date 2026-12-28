@@ -50,6 +50,7 @@ from fakes import (
     FakeProvider,
     PauseTurn,
     Request,
+    Status,
     callgate_wrapper,
     every_file_text,
     real_callgate,
@@ -575,6 +576,46 @@ def test_ben_002_c4_a_request_counts_over_its_check_only_when_its_charge_passes_
     (record,) = results(out)
     assert record["harness_error"] is None, record["harness_error"]
     assert record["efficiency"]["requests_over_check"] == counted, record["efficiency"]
+
+
+@pytest.mark.parametrize("way", ["budget", "failed_request", "runner_failure", "max_turns"])
+def test_ben_002_c4_a_paused_responses_text_is_never_the_answer(tmp_path: Path, way: str) -> None:
+    # The architect's answer on #556 (C3, its mutant C3-b): a paused response
+    # can end in text, and the attempt can end right after it with no
+    # answer, by each way out of the loop after a pause: the budget's stop
+    # before the continuation, a continuation that fails, the code runner's
+    # failure in the same response, or `max_turns`. The paused text is
+    # never written or graded as the answer.
+    paused = "PAUSED-TEXT-442"
+    calls = solving_calls()
+    options: dict[str, Any] = {}
+    if way == "budget":
+        steps: list[Any] = [PauseTurn(text_last=paused, input_tokens=1_000_000), CodeAnswer()]
+        options = {
+            "budget_usd": 100.0,
+            "prices": {ANTHROPIC: {MODEL_IDS[ANTHROPIC]: DEAR}},
+            "max_tokens": 100,
+        }
+    elif way == "failed_request":
+        steps = [PauseTurn(text_last=paused), Status("bad_request")]
+    elif way == "runner_failure":
+        steps = [PauseTurn(text_last=paused, runner_error="unavailable"), CodeAnswer()]
+    else:
+        # 19 code runs end, then the paused response ends the 20th.
+        steps = [
+            CodeCalls((calls[0],)),
+            *(CodeCalls((calls[0],), ended=True) for _ in range(19)),
+            PauseTurn(text_last=paused, ended=True),
+            CodeAnswer(),
+        ]
+    done, out, _, _, _ = run_c4(tmp_path, replay(*steps), **options)
+    assert "Traceback" not in done.err, done.err
+    (record,) = results(out)
+    assert record["success"]["passed"] is not True, record["success"]
+    answers = sorted(out.rglob("answer.txt"))
+    assert answers, sorted(str(p.relative_to(out)) for p in out.rglob("*"))
+    for path in answers:
+        assert path.read_text() == "", (path, path.read_text())
 
 
 def test_ben_002_c4_is_not_a_cell_of_livemcpbench() -> None:

@@ -166,9 +166,18 @@ class CodeAnswer:
 class PauseTurn:
     """The provider paused a long-running turn (``stop_reason:
     pause_turn``): the response is sent back as it is, with its
-    container, and the turn goes on (#442, C1)."""
+    container, and the turn goes on (#442, C1). With ``text_last``, the
+    response ends in that text; with ``ended``, a run of the model's code
+    ended earlier in it; with ``runner_error``, that run ended with the code
+    runner's error; ``input_tokens`` is the input the response reports (the
+    architect's answer on #556: a paused response's text is never the
+    answer)."""
 
     container: str = "container_fake442"
+    text_last: str | None = None
+    ended: bool = False
+    runner_error: str | None = None
+    input_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -416,11 +425,30 @@ def _code_body(
         if step.input_tokens is not None:
             input_tokens = step.input_tokens
     elif isinstance(step, PauseTurn):
-        content = [
+        if step.ended:
+            content.append(ran(f"srvtoolu_fake{next(_ids):06d}"))
+        if step.runner_error is not None:
+            failed = f"srvtoolu_fake{next(_ids):06d}"
+            content += [
+                code(failed),
+                {
+                    "type": "code_execution_tool_result",
+                    "tool_use_id": failed,
+                    "content": {
+                        "type": "code_execution_tool_result_error",
+                        "error_code": step.runner_error,
+                    },
+                },
+            ]
+        content += [
             {"type": "text", "text": "Still working."},
             code(f"srvtoolu_fake{next(_ids):06d}"),
         ]
+        if step.text_last is not None:
+            content.append({"type": "text", "text": step.text_last})
         stop = "pause_turn"
+        if step.input_tokens is not None:
+            input_tokens = step.input_tokens
     elif isinstance(step, CodeError):
         run = f"srvtoolu_fake{next(_ids):06d}"
         content = [
