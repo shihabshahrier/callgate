@@ -595,33 +595,47 @@ async fn jrn_005_a_direct_or_passthrough_run_is_refused() {
 
 // --- #629 (the architect's ruling 8139799145 on #651): replay takes a stop ---
 
-/// A script that computes for seconds and calls nothing, so its replay is
+/// A script that computes `count` steps and calls nothing, so its replay is
 /// still in its worker when the test sends its signal, and still would be
-/// when the row looks for the worker's end.
+/// when the row looks for the worker's end. How long a count takes depends
+/// on the machine (10.4 s for 20,000,000 on a hosted runner, up to 53.7 s
+/// here under load), so the row finds its own count ([`record_long_enough`];
+/// the architect's ruling 8143167035 on #651).
 #[cfg(unix)]
-const COMPUTES: &str = "x = 0\nfor i in range(20000000):\n    x = (x + i) % 1000003\nprint(x)\n";
+fn computes(count: u64) -> String {
+    format!("x = 0\nfor i in range({count}):\n    x = (x + i) % 1000003\nprint(x)\n")
+}
+
+/// The count the row records first.
+#[cfg(unix)]
+const FIRST_COUNT: u64 = 20_000_000;
+
+/// The most recordings the row makes to find its count.
+#[cfg(unix)]
+const RECORDINGS: usize = 3;
 
 /// The row's whole window after its worker is seen: 500 ms before the
 /// signal, 5 s for `replay`'s exit, then 2 s for the worker's end. The
-/// recorded run of [`COMPUTES`] must last longer than this, with room, or
+/// recorded run of [`computes`] must last longer than this, with room, or
 /// the row could not tell a killed worker from a script that ended by
 /// itself (the architect's read of #651, 8140722724).
 #[cfg(unix)]
 const WINDOW: Duration = Duration::from_millis(7_500);
 
-/// The `wall_ms` (and `cpu_ms`) the replay rows' run of [`COMPUTES`] has,
+/// The `wall_ms` (and `cpu_ms`) the replay rows' run of [`computes`] has,
 /// and how long its recording waits for the run's answer: one constant, so
 /// the two cannot drift apart (the reviewer's 8141458851 on #651). The
 /// slowest recording here lasted 53.7 s, close to [`LIMIT`].
 #[cfg(unix)]
 const COMPUTES_WALL_MS: u64 = 120_000;
 
-/// Records a run of [`COMPUTES`] in `setup`'s `serve`, waiting for it as
-/// long as its own `wall_ms`: its run id and the output shown.
+/// Records a run of [`computes`] of `count` in `setup`'s `serve`, waiting for
+/// it as long as its own `wall_ms`: its run id and the output shown. `tried`
+/// is what the row recorded before, named if this one has no answer in time.
 #[cfg(unix)]
-async fn record_computes(setup: &Setup) -> (String, String) {
+async fn record_computes(setup: &Setup, count: u64, tried: &[(u64, Duration)]) -> (String, String) {
     let (child, client) = setup.serve().await;
-    let Value::Object(arguments) = json!({"code": COMPUTES}) else {
+    let Value::Object(arguments) = json!({"code": computes(count)}) else {
         unreachable!("an object")
     };
     let wait = Duration::from_millis(COMPUTES_WALL_MS);
@@ -633,9 +647,12 @@ async fn record_computes(setup: &Setup) -> (String, String) {
     )
     .await
     .unwrap_or_else(|_| {
-        panic!("the recording of COMPUTES had no answer within its wall_ms, {wait:?}")
+        panic!(
+            "the recording of COMPUTES at {count} had no answer within its wall_ms, {wait:?};\
+             tried before: {tried:?}"
+        )
     })
-    .unwrap_or_else(|e| panic!("the recording of COMPUTES: {e}"));
+    .unwrap_or_else(|e| panic!("the recording of COMPUTES at {count}: {e}"));
     let answer = serde_json::to_value(answer).expect("json");
     stop(child, client).await;
     let structured = &answer["structuredContent"];
@@ -697,7 +714,32 @@ fn exists(pid: u32) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-/// Replays a run of [`COMPUTES`] and sends `signal` (`INT`, `TERM`) to
+/// Records [`computes`] until a run lasts twice [`WINDOW`], at most
+/// [`RECORDINGS`] times: first at [`FIRST_COUNT`], then at a count scaled by
+/// what was missing, never less than double. The last run's id and output,
+/// and every count tried with how long its run lasted. The caller still
+/// requires 1.5 times `WINDOW` of that run: fail loud, never pass.
+#[cfg(unix)]
+async fn record_long_enough(setup: &Setup) -> (String, String, Vec<(u64, Duration)>) {
+    let mut count = FIRST_COUNT;
+    let mut tried: Vec<(u64, Duration)> = Vec::new();
+    loop {
+        let (run_id, output) = record_computes(setup, count, &tried).await;
+        let lasted = recorded_duration(setup, &run_id);
+        eprintln!("#629: the recorded run of COMPUTES at {count} lasted {lasted:?}");
+        tried.push((count, lasted));
+        if lasted >= WINDOW * 2 || tried.len() == RECORDINGS {
+            return (run_id, output, tried);
+        }
+        let missing = (WINDOW * 2).as_secs_f64() / lasted.as_secs_f64().max(0.001);
+        // Rounded up, so the scaled count is never under what was missing.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let scaled = (count as f64 * missing).ceil() as u64;
+        count = scaled.max(count * 2);
+    }
+}
+
+/// Replays a run of [`computes`] and sends `signal` (`INT`, `TERM`) to
 /// `replay`'s pid alone, not its group, once its worker runs: `replay`
 /// exits with `status` within 5 s, says it was stopped, and no worker it
 /// started is there 2 s after it exited, while the recorded script would
@@ -711,16 +753,15 @@ async fn replay_stopped_by(signal: &str, status: i32, name: &str) {
         &format!("wall_ms = {COMPUTES_WALL_MS}\ncpu_ms = {COMPUTES_WALL_MS}"),
         "",
     );
-    let (run_id, output) = record_computes(&setup).await;
+    let (run_id, output, tried) = record_long_enough(&setup).await;
     assert!(!output.is_empty(), "the recorded run printed nothing");
     // The row can tell only while the script would still compute: it fails
-    // loud, never passes, when the script is too short on this machine.
-    let lasted = recorded_duration(&setup, &run_id);
-    eprintln!("#629: the recorded run of COMPUTES lasted {lasted:?}");
+    // loud, never passes, when no count tried was long enough here.
+    let (_, lasted) = *tried.last().expect("one recording at least");
     assert!(
         lasted >= WINDOW * 3 / 2,
-        "the recorded run lasted {lasted:?}, not 1.5 times the row's {WINDOW:?}: make COMPUTES \
-         longer"
+        "no recorded run of COMPUTES lasted 1.5 times the row's {WINDOW:?}; counts tried and how \
+         long each lasted: {tried:?}"
     );
     let home = setup.path();
     let mut replay = std::process::Command::new(env!("CARGO_BIN_EXE_callgate"))
