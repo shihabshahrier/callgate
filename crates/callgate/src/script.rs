@@ -396,12 +396,12 @@ impl Scripts {
 
     /// The pool: the running one, the one being started, or a new start
     /// when the last failed and its backoff is over.
-    async fn pool(&self) -> Result<WorkerPool, ModelError> {
+    async fn pool(&self) -> Result<WorkerPool, NoPool> {
         let mut state = self.state.lock().await;
         let retry = match &*state {
             PoolState::Ready(pool) => return Ok(pool.clone()),
             PoolState::Failed { at, retry } if at.elapsed() < *retry => {
-                return Err(unavailable());
+                return Err(NoPool::Unavailable);
             }
             PoolState::Failed { retry, .. } => Some(*retry),
             PoolState::Idle => None,
@@ -418,6 +418,14 @@ impl Scripts {
                 *state = PoolState::Ready(started.clone());
                 Ok(started)
             }
+            // `serve` is ending (#633): no failure of the sandbox. The call
+            // is told callgate stops, and the pool's state stays as it was,
+            // with no failed start and no backoff for it (finding 1 of the
+            // architect's read 8139929985).
+            Err(error) if error.is_stopping() => {
+                tracing::debug!(error = %error, "the script sandbox did not start");
+                Err(NoPool::Stopping)
+            }
             Err(error) => {
                 match retry {
                     // Said once; a later failure is the same news.
@@ -431,7 +439,7 @@ impl Scripts {
                     at: Instant::now(),
                     retry,
                 };
-                Err(unavailable())
+                Err(NoPool::Unavailable)
             }
         }
     }
@@ -485,7 +493,7 @@ impl Scripts {
             task.named(&run_id);
             let pool = match self.pool().await {
                 Ok(pool) => pool,
-                Err(error) => return error_result(&error),
+                Err(no_pool) => return error_result(&no_pool.answer(Stopped::Script)),
             };
             return self
                 .run_planned(calls, pool, &run_id, &approval_id, code, from)
@@ -521,7 +529,8 @@ impl Scripts {
         }
         let pool = match self.pool().await {
             Ok(pool) => pool,
-            Err(error) => {
+            Err(no_pool) => {
+                let error = no_pool.answer(Stopped::Script);
                 let answer = error_result(&error);
                 return calls
                     .finish_script(
@@ -1157,7 +1166,9 @@ impl Scripts {
     /// Type-checks run `run_id`'s script with `request` (EXE-005), before
     /// any worker runs it. `Err` with the `type_error` that refuses it. A
     /// script the checker could not check runs (fail open, the rulings on
-    /// #228), and its run's journal says why.
+    /// #228), and its run's journal says why; but not when no checker could
+    /// start because `serve` is ending: `Err` with `executor_unavailable`
+    /// then, and no worker is taken (#633).
     async fn type_check(
         &self,
         calls: &Calls,
@@ -1191,6 +1202,16 @@ impl Scripts {
                 calls.type_check_paused(run_id, pause).await;
                 checks.note_unchecked(&Scope::of(from), Cause::Unavailable);
                 Ok(())
+            }
+            // `serve` is ending (#633): no checker started, and that is no
+            // failure of one, so the script does not run unchecked: it
+            // ends before any worker is taken, as a run that could not get
+            // a worker ends (`executor_unavailable`; the architect's
+            // condition 8133929228). No record says a checker crashed, and
+            // the session's count of unchecked scripts does not count it.
+            Checked::Stopping => {
+                tracing::debug!(run_id, "the script is not checked: callgate is stopping");
+                Err(stopping(Stopped::Script))
             }
         }
     }
@@ -1562,7 +1583,11 @@ impl Scripts {
     ) -> Result<Result<WorkerPool, ModelError>, CallToolResult> {
         let error = match self.pool().await {
             Ok(pool) => return Ok(Ok(pool)),
-            Err(error) => error,
+            // `serve` is ending (#633): nothing is claimed or ended, and the
+            // stored run stays stored, as for any resume once the stop has
+            // begun.
+            Err(NoPool::Stopping) => return Err(error_result(&stopping(Stopped::Resume))),
+            Err(NoPool::Unavailable) => unavailable(),
         };
         let missing = match suspensions.open(row) {
             Ok(stored) => matches!(missing_request(calls, &stored.waits()).await, Ok(Some(_))),
@@ -2323,6 +2348,9 @@ impl Scripts {
         let scope = host.scope.clone();
         let suspend = host.suspend;
         let client = host.client;
+        // A stored run being resumed or continued, for the words of a stop
+        // that refused its worker and ended it (#633).
+        let resumed = host.replay.is_some();
         // Its runner's claim on what this process keeps for the run (C of
         // the architect's review of #396 at `d3c445c1`): a run with no way
         // to be stored has only its start's.
@@ -2842,6 +2870,38 @@ impl Scripts {
                     None,
                     None,
                 )
+            }
+            // `serve` is ending (#633): no worker starts. That is no failure
+            // of the run's to log at `warn`, and no worker stopped or was
+            // replaced. The run is ended as one the stop halts before its
+            // first call (the `Stop::Failed` arm above), with the stop's own
+            // error, `executor_unavailable` (finding 1 of the architect's
+            // read 8139929985).
+            Err(error) if error.is_stopping() => {
+                tracing::debug!(error = %error, run_id = %run_id, "the script did not run");
+                if let Some(suspend) = suspend
+                    && !suspend.ending().await
+                {
+                    return lost_claim(calls, suspend.suspensions, &run_id, claim, client).await;
+                }
+                // The words follow what happened to the run (the architect's
+                // 8140073614): a new run did not start; a stored one is ended
+                // here, so it is not told that a resume works later.
+                let error = if resumed {
+                    ended_by_the_stop()
+                } else {
+                    stopping(Stopped::Script)
+                };
+                let answer = error_result(&error);
+                let ended = calls
+                    .stop_script(&run_id, claim, &answer, error.code().as_str(), None)
+                    .await;
+                if let Some(suspend) = suspend
+                    && !suspend.answered(&ended.kept).await
+                {
+                    return lost_claim(calls, suspend.suspensions, &run_id, claim, client).await;
+                }
+                return ended.answer;
             }
             Err(error) => {
                 tracing::warn!(error = %error, run_id = %run_id, "the script could not run");
@@ -8324,6 +8384,40 @@ pub(crate) fn stopping(what: Stopped) -> ModelError {
     )
 }
 
+/// Why [`Scripts::pool`] has no pool to give.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoPool {
+    /// `serve` is ending, so no worker starts (#633): nothing failed.
+    Stopping,
+    /// It could not start, or the backoff after its last failed start is
+    /// not over.
+    Unavailable,
+}
+
+impl NoPool {
+    /// What a call that would start (`Stopped::Script`) or resume
+    /// (`Stopped::Resume`) a run is told.
+    fn answer(self, what: Stopped) -> ModelError {
+        match self {
+            Self::Stopping => stopping(what),
+            Self::Unavailable => unavailable(),
+        }
+    }
+}
+
+/// `executor_unavailable` for a stored run being resumed or continued
+/// whose worker the stop refused (#633, the architect's 8140073614): the
+/// run is ended as the stop ends one, before anything of this resume ran,
+/// so a resume does not work later and the script is to be run again.
+fn ended_by_the_stop() -> ModelError {
+    ModelError::new(
+        ErrorCode::ExecutorUnavailable,
+        "callgate is stopping, so the run ended before it went on.",
+        "Nothing more ran and nothing more was sent.",
+        "Run the script again once callgate is running again.",
+    )
+}
+
 fn unavailable() -> ModelError {
     ModelError::new(
         ErrorCode::ExecutorUnavailable,
@@ -13753,6 +13847,467 @@ mod tests {
         );
     }
 
+    /// The events at `warn` or above logged while it is the default
+    /// subscriber: level and message (#633).
+    #[derive(Clone, Default)]
+    struct Warned(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl Warned {
+        fn seen(&self) -> Vec<String> {
+            self.0.lock().expect("warned").clone()
+        }
+
+        fn clear(&self) {
+            self.0.lock().expect("warned").clear();
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warned {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Message(String);
+            impl tracing::field::Visit for Message {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" {
+                        self.0 = format!("{value:?}");
+                    }
+                }
+            }
+            let level = *event.metadata().level();
+            if level <= tracing::Level::WARN {
+                let mut message = Message(String::new());
+                event.record(&mut message);
+                self.0
+                    .lock()
+                    .expect("warned")
+                    .push(format!("{level}: {}", message.0));
+            }
+        }
+    }
+
+    /// [`Warned`], set as this thread's default subscriber for as long as
+    /// the guard lives. A `#[tokio::test]` runtime runs every task on the
+    /// test's thread, so the spawned ones are seen too.
+    fn warned() -> (Warned, tracing::subscriber::DefaultGuard) {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let warned = Warned::default();
+        let guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(warned.clone()));
+        (warned, guard)
+    }
+
+    /// #633 (ruling 8133805769, on the reviewer's finding on `6d04f360`,
+    /// 8133790758): the pool's first start, refused because `serve` is
+    /// ending (`release_scratch` has closed the scratch registry), fails
+    /// and logs nothing at `warn` or above: it is no failure of the
+    /// sandbox. Like the scratch tests, this needs a process of its own,
+    /// as nextest runs it: `release_scratch` is the process's.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn exe_003_the_pools_first_start_refused_as_serve_ends_logs_no_warning() {
+        let (warned, _logged) = warned();
+        let scripts = Scripts::new(
+            worker_path(),
+            1,
+            ScriptLimits::default(),
+            Outputs::default(),
+        );
+        callgate_exec::release_scratch();
+        assert!(
+            scripts.pool().await.is_err(),
+            "the pool started after the release"
+        );
+        assert_eq!(
+            warned.seen(),
+            Vec::<String>::new(),
+            "a pool start refused as serve ends was logged as a failure"
+        );
+    }
+
+    /// #633 (ruling 8133805769): a run whose worker is started in
+    /// `checkout` after the release gets no worker. Its start is refused as
+    /// `serve` ends, and nothing is logged at `warn` or above. The pool of
+    /// one is up before the release. A first run passes its wall limit, so
+    /// its worker is killed, and the replacement is refused too. The second
+    /// run then finds no idle worker and starts one: refused, and the
+    /// script does not run.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn exe_003_a_runs_worker_refused_as_serve_ends_logs_no_warning() {
+        let (warned, _logged) = warned();
+        let limits = ScriptLimits {
+            wall_ms: 300,
+            ..ScriptLimits::default()
+        };
+        let scripts = Scripts::new(worker_path(), 1, limits, Outputs::default());
+        assert!(scripts.pool().await.is_ok(), "the pool did not start");
+        callgate_exec::release_scratch();
+        let (calls, _journal) = calls();
+        let first = scripts
+            .run(
+                &calls,
+                "while True:\n    pass\n",
+                &CallContext::new(),
+                &Unshaped,
+            )
+            .await;
+        assert_eq!(first.is_error, Some(true), "{first:?}");
+        warned.clear();
+        let second = scripts
+            .run(&calls, "1 + 1", &CallContext::new(), &Unshaped)
+            .await;
+        assert_eq!(
+            second.is_error,
+            Some(true),
+            "a run started a worker after the release: {second:?}"
+        );
+        assert_eq!(
+            warned.seen(),
+            Vec::<String>::new(),
+            "a run whose worker was refused as serve ends was logged as a failure"
+        );
+    }
+
+    /// #633 (finding 1 of the architect's read 8139929985): the pool's first
+    /// start, refused because `serve` is ending, answers the call with the
+    /// stop's words (`executor_unavailable`, "callgate is stopping"), not
+    /// with the words for a sandbox that could not start on this machine.
+    /// And the pool is not left as a failed start with a backoff: nothing
+    /// failed. The set-up of the row above it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn exe_003_the_pools_first_start_refused_as_serve_ends_answers_the_stop() {
+        let scripts = Scripts::new(
+            worker_path(),
+            1,
+            ScriptLimits::default(),
+            Outputs::default(),
+        );
+        callgate_exec::release_scratch();
+        let (calls, _journal) = calls();
+        let answer = scripts
+            .run(&calls, "1 + 1", &CallContext::new(), &Unshaped)
+            .await;
+        assert_eq!(answer.is_error, Some(true), "{answer:?}");
+        let content = answer.structured_content.as_ref().expect("its details");
+        assert_eq!(content["code"], "executor_unavailable", "{answer:?}");
+        let shown = serde_json::to_string(&answer).expect("the answer as JSON");
+        assert!(
+            shown.contains("callgate is stopping, so the script did not start."),
+            "not the stop's words: {shown}"
+        );
+        assert!(
+            !shown.contains("could not start on this machine"),
+            "told the sandbox failed on this machine: {shown}"
+        );
+        assert!(
+            !matches!(&*scripts.state.lock().await, PoolState::Failed { .. }),
+            "a start refused as serve ends was kept as a failed start"
+        );
+    }
+
+    /// #633 (finding 1 of 8139929985): a run whose worker is refused as
+    /// `serve` ends is ended as a run that the stop halts before its first
+    /// call: `executor_unavailable`, the stop's words, and its end in the
+    /// journal with that code. No `internal_error`, which would say that a
+    /// worker stopped unexpectedly and was replaced. The set-up of the row
+    /// above it, over a journal that can be read back.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn exe_003_a_runs_worker_refused_as_serve_ends_is_ended_as_the_stop_ends_it() {
+        let limits = ScriptLimits {
+            wall_ms: 300,
+            ..ScriptLimits::default()
+        };
+        let scripts = Scripts::new(worker_path(), 1, limits, Outputs::default());
+        assert!(scripts.pool().await.is_ok(), "the pool did not start");
+        let dir = tempfile::tempdir().expect("dir");
+        let store = Arc::new(
+            callgate_journal::SqliteStore::open(dir.path().join("journal.db"))
+                .await
+                .expect("a SQLite store"),
+        );
+        let (calls, journal) = calls_over(store.clone());
+        callgate_exec::release_scratch();
+        let first = scripts
+            .run(
+                &calls,
+                "while True:\n    pass\n",
+                &CallContext::new(),
+                &Unshaped,
+            )
+            .await;
+        assert_eq!(first.is_error, Some(true), "{first:?}");
+        let second = scripts
+            .run(&calls, "1 + 1", &CallContext::new(), &Unshaped)
+            .await;
+        assert_eq!(second.is_error, Some(true), "{second:?}");
+        assert_eq!(code_of(&second), "executor_unavailable", "{second:?}");
+        // A new run: it did not start, and running it again is the next
+        // step (the architect's 8140073614).
+        assert_eq!(
+            text_of(&second),
+            "executor_unavailable: callgate is stopping, so the script did not start. Nothing \
+             ran and nothing was sent. Try again once callgate is running again.",
+            "not the stop's words for a new run"
+        );
+        journal.flush().await.expect("flush");
+        let reader = callgate_journal::JournalReader::open(dir.path().join("journal.db"))
+            .await
+            .expect("the journal, read-only");
+        let runs = reader
+            .runs(&callgate_journal::RunQuery {
+                now_ms: u64::MAX,
+                since_ms: None,
+                status: None,
+                run_id: None,
+                limit: 10,
+            })
+            .await
+            .expect("the runs");
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        let mut codes = Vec::new();
+        for run in &runs {
+            let entries = journal.entries(&run.run_id).await.expect("entries");
+            for entry in &entries {
+                if entry.kind == callgate_journal::EntryKind::RunFinished {
+                    codes.push(entry.data["code"].as_str().unwrap_or_default().to_owned());
+                }
+            }
+        }
+        assert!(
+            !codes.iter().any(|code| code == "internal_error"),
+            "a run the stop ended was journaled as an internal error: {codes:?}"
+        );
+        assert_eq!(
+            codes
+                .iter()
+                .filter(|code| *code == "executor_unavailable")
+                .count(),
+            1,
+            "the refused run's end does not carry the stop's code: {codes:?}"
+        );
+    }
+
+    /// The second row's other case (the architect's 8140073614 on #633): a
+    /// stored run, its request approved, resumed after the release on the
+    /// same set-up. Its own worker start is refused, and the run is ended as
+    /// the stop ends one. So it is not told that it was not resumed, which
+    /// would say that a resume works later: it is told that it ended before
+    /// it went on, and to run the script again. Its end in the journal has
+    /// `executor_unavailable`, and nothing has `internal_error`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn exe_003_a_runs_worker_refused_as_serve_ends_is_ended_as_the_stop_ends_it_when_stored()
+    {
+        let limits = ScriptLimits {
+            wall_ms: 300,
+            ..ScriptLimits::default()
+        };
+        let stored = stored_run(worker_path(), limits, false).await;
+        assert!(
+            stored.scripts.pool().await.is_ok(),
+            "the pool did not start"
+        );
+        callgate_exec::release_scratch();
+        let first = stored
+            .scripts
+            .run(
+                &stored.calls,
+                "while True:\n    pass\n",
+                &CallContext::new(),
+                &Unshaped,
+            )
+            .await;
+        assert_eq!(first.is_error, Some(true), "{first:?}");
+        let answer = stored
+            .scripts
+            .resume(
+                &stored.calls,
+                &stored.run_id,
+                &CallContext::new(),
+                &Unshaped,
+            )
+            .await;
+        assert_eq!(code_of(&answer), "executor_unavailable", "{answer:?}");
+        assert_eq!(
+            text_of(&answer),
+            "executor_unavailable: callgate is stopping, so the run ended before it went on. \
+             Nothing more ran and nothing more was sent. Run the script again once callgate is \
+             running again.",
+            "not the stop's words for a stored run it ended"
+        );
+        let journal = stored.calls.journal();
+        journal.flush().await.expect("flush");
+        let entries = journal.entries(&stored.run_id).await.expect("entries");
+        let ends = entries
+            .iter()
+            .filter(|entry| entry.kind == callgate_journal::EntryKind::RunFinished)
+            .map(|entry| entry.data["code"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ends,
+            vec![serde_json::json!("executor_unavailable")],
+            "not one end with the stop's code: {entries:#?}"
+        );
+    }
+
+    /// The text an answer shows, its text blocks joined.
+    fn text_of(answer: &CallToolResult) -> String {
+        answer
+            .content
+            .iter()
+            .filter_map(|block| block.as_text().map(|text| text.text.clone()))
+            .collect()
+    }
+
+    /// #633 (ruling 8133805769): a script whose type check gets no checker,
+    /// because `serve` is ending, is not counted toward the session's
+    /// scripts that the check was unavailable for. So it is never that
+    /// count's third, which warns that the type check is unavailable for
+    /// this session's scripts again and again. The checker here fails every
+    /// start it is given, so before the release each of these would be
+    /// counted. After the release no start is given, and nothing is logged
+    /// at `warn` or above: neither the session's warning nor the backoff's.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exe_005_a_sessions_unchecked_count_skips_starts_refused_as_serve_ends() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (warned, _logged) = warned();
+        let dir = tempfile::tempdir().expect("dir");
+        let program = dir.path().join("broken-checker");
+        std::fs::write(&program, "#!/bin/sh\nexit 1\n").expect("the checker");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("executable");
+        let checks = Arc::new(TypeChecks::with_limits(
+            program,
+            1,
+            crate::typecheck::CHECK_WALL,
+            Duration::from_secs(60),
+        ));
+        let scripts = Scripts::new(
+            PathBuf::from("/nonexistent/callgate-worker"),
+            1,
+            ScriptLimits::default(),
+            Outputs::default(),
+        )
+        .type_checking(checks);
+        let request = TypeCheck {
+            request: callgate_proto::typecheck::CheckRequest {
+                script: "x = 1\n".into(),
+                stubs: String::new(),
+                callable: Vec::new(),
+            },
+            functions: callgate_proto::typecheck::Functions::new(),
+        };
+        let (calls, _journal) = calls();
+        let from = CallContext::new();
+        callgate_exec::release_scratch();
+        // Each script's answer is left to the row below this one (a script
+        // whose check is refused as `serve` ends does not run); this row is
+        // about the count.
+        for n in 1..=3 {
+            let _ = scripts
+                .type_check(&calls, &format!("run-{n}"), Some(&request), &from)
+                .await;
+        }
+        assert_eq!(
+            warned.seen(),
+            Vec::<String>::new(),
+            "a type check refused as serve ends was counted as unavailable"
+        );
+    }
+
+    /// #633 (the architect's condition 8133929228 on the note 8133899485):
+    /// a script whose type check gets no checker, because `serve` is
+    /// ending, does not run. Failing open is for a checker that failed, not
+    /// for a process that is stopping: the run ends before any worker is
+    /// taken, as a run that could not get a worker ends
+    /// (`executor_unavailable`). The pool holds one idle worker, started
+    /// before the release. After the release the script's code must not run
+    /// there, and the journal must hold no run that ran without a
+    /// `type_check` record.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exe_005_a_script_whose_check_is_refused_as_serve_ends_does_not_run() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("dir");
+        let program = dir.path().join("broken-checker");
+        std::fs::write(&program, "#!/bin/sh\nexit 1\n").expect("the checker");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("executable");
+        let checks = Arc::new(TypeChecks::with_limits(
+            program,
+            1,
+            crate::typecheck::CHECK_WALL,
+            Duration::from_secs(60),
+        ));
+        let scripts = Scripts::new(
+            worker_path(),
+            1,
+            ScriptLimits::default(),
+            Outputs::default(),
+        )
+        .type_checking(checks);
+        let pool = scripts.pool().await.expect("the pool started");
+        let store = Arc::new(
+            callgate_journal::SqliteStore::open(dir.path().join("journal.db"))
+                .await
+                .expect("a SQLite store"),
+        );
+        let (calls, journal) = calls_over(store.clone());
+        callgate_exec::release_scratch();
+        let answer = scripts
+            .run(&calls, "print('ran')", &CallContext::new(), &Unshaped)
+            .await;
+        assert_eq!(answer.is_error, Some(true), "the script ran: {answer:?}");
+        let shown = serde_json::to_string(&answer).expect("the answer as JSON");
+        assert!(!shown.contains("ran\\n"), "the script's code ran: {shown}");
+        let metrics = pool.metrics();
+        assert_eq!(
+            (metrics.idle, metrics.busy),
+            (1, 0),
+            "the idle worker was taken: {metrics:?}"
+        );
+        journal.flush().await.expect("flush");
+        let reader = callgate_journal::JournalReader::open(dir.path().join("journal.db"))
+            .await
+            .expect("the journal, read-only");
+        let runs = reader
+            .runs(&callgate_journal::RunQuery {
+                now_ms: u64::MAX,
+                since_ms: None,
+                status: None,
+                run_id: None,
+                limit: 10,
+            })
+            .await
+            .expect("the runs");
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        let entries = journal.entries(&runs[0].run_id).await.expect("entries");
+        let ran = entries.iter().any(|entry| {
+            entry.kind == callgate_journal::EntryKind::RunState
+                && entry.data["state"] == RunStateKind::Running.as_str()
+        });
+        // Never running, so no run here ran without a `type_check` record.
+        assert!(!ran, "the run was recorded as running: {entries:#?}");
+        let ended = entries
+            .iter()
+            .find(|entry| entry.kind == callgate_journal::EntryKind::RunFinished)
+            .expect("the run's end");
+        assert_eq!(
+            ended.data["code"], "executor_unavailable",
+            "not the end of a run that could not get a worker: {ended:#?}"
+        );
+    }
+
     /// A pool that cannot start is tried again only after its backoff: calls
     /// meanwhile answer `executor_unavailable` at once.
     #[tokio::test]
@@ -14736,6 +15291,19 @@ mod tests {
     }
 
     async fn stopping_with_a_stored_run() -> Stopping {
+        stored_run(
+            PathBuf::from("/nonexistent/callgate-worker"),
+            ScriptLimits::default(),
+            true,
+        )
+        .await
+    }
+
+    /// [`stopping_with_a_stored_run`]'s run, its request approved, with the
+    /// scripts' worker `worker` and `limits`, and the stop begun (its run
+    /// tasks closed) when `stop_begun`; else the clock is past the row's
+    /// live hold, so a resume of it goes on (#633).
+    async fn stored_run(worker: PathBuf, limits: ScriptLimits, stop_begun: bool) -> Stopping {
         use std::sync::Arc;
         use std::sync::atomic::Ordering::Relaxed;
 
@@ -14777,13 +15345,7 @@ mod tests {
                 .with_approver(Arc::new(Approver::new(Arc::new(engine), journal.clone()))),
         );
         let scripts = Arc::new(
-            Scripts::new(
-                PathBuf::from("/nonexistent/callgate-worker"),
-                1,
-                ScriptLimits::default(),
-                Outputs::default(),
-            )
-            .suspending(suspensions.clone()),
+            Scripts::new(worker, 1, limits, Outputs::default()).suspending(suspensions.clone()),
         );
         let code = "print(svc.refund(n=1))\n";
         let mac = suspensions.script_mac(code).expect("a script MAC");
@@ -14843,7 +15405,20 @@ mod tests {
             })
             .await
             .expect("stored");
-        scripts.run_tasks().close();
+        if stop_begun {
+            scripts.run_tasks().close();
+        } else {
+            // Past the row's live hold: before it, the run may still run
+            // where it was stored, and a resume answers `run_resuming`
+            // (#589). From it on, a resume claims the run, as one from
+            // another process would.
+            let row = suspensions
+                .peek(&run_id)
+                .await
+                .expect("peek")
+                .expect("the stored row");
+            clock.0.store(row.live_until_ms.max(now), Relaxed);
+        }
         Stopping {
             calls,
             scripts,
