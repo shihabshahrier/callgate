@@ -133,9 +133,8 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
 }
 
 /// A runtime for the gate's `check`, which awaits nothing that blocks.
-fn runtime() -> Result<tokio::runtime::Runtime, Failure> {
-    tokio::runtime::Builder::new_current_thread()
-        .build()
+fn runtime() -> Result<crate::runtime::Runtime, Failure> {
+    crate::runtime::current_thread()
         .map_err(|error| Failure::new(code::IO_ERROR, format!("cannot start a runtime: {error}")))
 }
 

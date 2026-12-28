@@ -177,10 +177,7 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
         Ok(loaded) => loaded,
         Err(failure) => return fail(&what, &failure, output),
     };
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    let runtime = match crate::runtime::multi_thread() {
         Ok(runtime) => runtime,
         Err(error) => {
             return fail(

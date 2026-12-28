@@ -74,6 +74,7 @@ mod policy;
 mod reexec;
 mod replay;
 mod runs;
+mod runtime;
 mod tools;
 
 const INIT_HELP: &str = "\
@@ -695,10 +696,7 @@ fn serve(
     for warning in &loaded.warnings {
         err!("{}", render(&name, warning, "warning", output));
     }
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    let runtime = match crate::runtime::multi_thread() {
         Ok(runtime) => runtime,
         Err(err) => {
             errln!("callgate serve: {error}: cannot start the async runtime: {err}");
@@ -1132,8 +1130,7 @@ fn refuse_empty(name: &SecretName, value: SecretString) -> Result<SecretString, 
 
 /// Runs a store operation to completion on a small runtime.
 fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
-    tokio::runtime::Builder::new_current_thread()
-        .build()
+    runtime::current_thread()
         .expect("a current-thread runtime starts")
         .block_on(future)
 }

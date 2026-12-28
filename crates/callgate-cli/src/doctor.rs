@@ -148,10 +148,7 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
         .copied()
         .unwrap_or(doctor::DEFAULT_TIMEOUT);
     let flag = args.get_one::<PathBuf>("config").map(PathBuf::as_path);
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    let runtime = match crate::runtime::multi_thread() {
         Ok(runtime) => runtime,
         Err(err) => {
             errln!("callgate doctor: {error}: cannot start the async runtime: {err}");
