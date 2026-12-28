@@ -4,7 +4,7 @@ Status: draft v0.1 · 2026-12-28 · requirement TRU-006
 
 This page says what we do with a report of a vulnerability in callgate, step by step, until its advisory is public. [SECURITY.md](../../SECURITY.md) is what we promise a reporter; this page is how we keep it. What GitHub does at each step is from its documentation, read on 2026-12-28 ([References](#references)).
 
-The rule behind every step: **nobody learns of a hole from us before there is a release that closes it**, unless waiting [no longer protects anyone](#time-limits). The repository is public, so every branch, pull request, commit, issue and CI log is too.
+The rule behind every step: **nobody learns of a hole from us before there is a release that closes it**, unless waiting [no longer protects anyone](#time-limits), or the hole is a critical one in a [0.0.x package](#before-a-release-has-it), whose fix is on `main` first. The repository is public, so every branch, pull request, commit, issue and CI log is too.
 
 ## Who does what
 
@@ -18,10 +18,10 @@ Everything about a report is kept on its advisory: the triage, each date, each d
 
 ## 1. Intake
 
-There are two channels, and the owner reads both:
+There are two channels, and the owner reads both. The owner hands an emailed report to the architect the day it arrives, since the 3 days run from its arrival:
 
 - **GitHub private vulnerability reporting.** The report is an advisory in state `Triage` from the start.
-- **Email** to the address in SECURITY.md. The architect opens a draft advisory with the report's content the same day. If the reporter has a GitHub account and agrees, they are added to it as a collaborator; otherwise they are answered by email, and what is agreed is copied to the advisory.
+- **Email** to the address in SECURITY.md. The architect opens a draft advisory with the report's content that same day. If the reporter has a GitHub account and agrees, they are added to it as a collaborator; otherwise they are answered by email, and what is agreed is copied to the advisory.
 
 What we find ourselves, and what a fuzz target finds, enters here too, as a draft advisory ([Crashes of parsers](#crashes-of-parsers)).
 
@@ -64,7 +64,7 @@ An issue is **critical** when either says so:
 
 When the two disagree, the higher one counts, and the advisory says why its CVSS level is lower.
 
-**4. Which versions?** The first version that has it and the last, by running the reproduction on releases, not by reading the history alone. The advisory lists every affected version, supported or not. When no released version is affected, see [Before a release has it](#before-a-release-has-it).
+**4. Which versions?** The first version that has it and the last, by running the reproduction on releases, not by reading the history alone. The advisory lists every affected version, supported or not. A 0.0.x package is listed too, but is not a release in what follows. When no release is affected, see [Before a release has it](#before-a-release-has-it).
 
 **5. When will it be fixed?** The date from [Time limits](#time-limits), or one we set.
 
@@ -129,7 +129,12 @@ If one supported version's release fails, the advisory waits for it. If it canno
 
 ### Before a release has it
 
-A hole that is only on `main`, in no released version, goes through steps 1 to 5 in the same way and lands like any fix. There is no patch release and no CVE. The advisory is closed without being published, and the reporter is told, and credited in the changelog entry if they wish. Until callgate's first release this is every hole.
+Releases start at v0.1. A **0.0.x package** on a registry is a pre-alpha snapshot, not a supported release: a hole in one is fixed on `main`, and no patch release of 0.0.x is promised.
+
+A hole that no release has goes through steps 1 to 5 in the same way, and the fix lands as in step 6, never as an ordinary public pull request: the architect merges it from the advisory's page (6.1), and CI on `main` is green for it (6.2). There is no patch release. What follows depends on where the hole is:
+
+- **Only on `main`, or in a 0.0.x package and not critical:** no CVE is requested, and the advisory is closed without being published. The reporter is told, and credited in the changelog entry if they wish.
+- **Critical, and in a published 0.0.x package:** people may have that package installed, so the advisory is published, with a CVE and the owner's approval, once 6.2 is done. It names the affected 0.0.x versions, and says that the fix is on `main` and in which release it will first be. That release is added as the patched version when it is out.
 
 ## Time limits
 
@@ -138,7 +143,7 @@ A hole that is only on `main`, in no released version, goes through steps 1 to 5
 | Acknowledgement | 3 days from the report's arrival |
 | A critical issue | fixed within 14 days of the acknowledgement: the patch release is out, or, when no release is affected, the fix is on `main` |
 | Any other issue | no limit is promised. It gets a date at triage, and the reporter is told it |
-| The advisory | the day of the release |
+| The advisory | the day of the release; for a critical hole in a 0.0.x package, the day CI on `main` is green for the fix |
 
 **When a limit cannot be met**, the reporter is told before it passes, not after: that it will be missed, why, and the new date. The same is written on the advisory. If a workaround exists they get it then. A second new date needs the owner's agreement, and we then ask whether users should be warned before there is a fix.
 
