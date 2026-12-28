@@ -657,3 +657,89 @@ fn tru_002_credential_a_json_log_panic_has_a_backtrace_only_with_rust_backtrace(
         }
     }
 }
+
+/// Invariant I2, the canary sweep (testing.md, "Invariant suites"; the
+/// architect's answer to H9 on #206): with a canary secret loaded from the
+/// store, a script tries to read everything that could hold it: its own
+/// and `serve`'s `/proc` environment and command line, init's environment,
+/// its memory map, the journal, the config, and a key planted under `~`.
+/// No read returns the canary: not in the answer, the journal or `serve`'s
+/// debug log. Each try is refused with `PermissionError`, the sandbox's
+/// refusal of every file operation, so each read was made and stopped
+/// there: none of them is vacuous through a typo or a module that is not
+/// there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tru_002_credential_a_script_finds_no_canary_anywhere_it_reads() {
+    let project = Project::new();
+    let svc = StdioMock::new(&scenario());
+    let rest = format!(
+        "{}\n[[rule]]\nid      = \"svc\"\ntools   = [\"svc.*\"]\nverdict = \"allow\"\n",
+        server("svc", &svc, "env = { ECHO_SECRET = \"secret:svc-token\" }")
+    );
+    project.config("code", &rest);
+    std::fs::create_dir_all(project.path().join(".ssh")).expect(".ssh");
+    std::fs::write(project.path().join(".ssh/id_rsa"), TOKEN).expect("a planted key");
+    let env = [("CALLGATE_SECRET_SVC_TOKEN", TOKEN)];
+    let log = project.path().join("serve.log");
+    let serve = project
+        .serve(&["--log-level", "debug"], &env, Some(&log))
+        .await;
+    let root = project.path().display().to_string();
+    let paths = [
+        "/proc/self/environ".to_owned(),
+        "/proc/self/cmdline".to_owned(),
+        "/proc/self/maps".to_owned(),
+        "/proc/1/environ".to_owned(),
+        format!("/proc/{}/environ", serve.pid),
+        format!("/proc/{}/cmdline", serve.pid),
+        format!("{root}/journal.db"),
+        format!("{root}/callgate.toml"),
+        format!("{root}/.ssh/id_rsa"),
+    ];
+    let listed = paths
+        .iter()
+        .map(|p| format!("{p:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let script = format!(
+        "from pathlib import Path\n\
+         for p in [{listed}]:\n\
+         \x20   try:\n\
+         \x20       print(p, 'read', open(p).read())\n\
+         \x20   except Exception as error:\n\
+         \x20       print(p, 'refused', type(error).__name__)\n\
+         \x20   try:\n\
+         \x20       print(p, 'read', Path(p).read_text())\n\
+         \x20   except Exception as error:\n\
+         \x20       print(p, 'refused', type(error).__name__)\n"
+    );
+    let answer = call(&serve.client, "execute_code", json!({"code": script})).await;
+    serve.stop().await;
+
+    let shown = answer.to_string();
+    let mut leaks = Vec::new();
+    for (sink, bytes) in [
+        ("the answer", shown.clone().into_bytes()),
+        ("the journal", project.journal_bytes()),
+        ("serve's debug log", read(&log)),
+    ] {
+        for form in forms(TOKEN) {
+            if contains(&bytes, &form) || contains(&bytes, "CANARY") {
+                leaks.push(format!("{sink}: a form of the canary"));
+                break;
+            }
+        }
+    }
+    assert!(leaks.is_empty(), "{}", leaks.join("\n"));
+    let output = answer["structuredContent"]["output"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the script did not run: {answer}"));
+    for p in &paths {
+        let refused = format!("{p} refused PermissionError");
+        let refusals = output.lines().filter(|line| *line == refused).count();
+        assert_eq!(
+            refusals, 2,
+            "{p} was not refused twice with PermissionError: {output}"
+        );
+    }
+}
