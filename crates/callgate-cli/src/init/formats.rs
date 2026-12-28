@@ -1,0 +1,624 @@
+//! A client file read in its format, and the edits of its servers (CON-002,
+//! #17): the imported entries out and one callgate entry in, and for
+//! `--undo` the reverse. Each edit is a splice by span
+//! ([`callgate::client_files`]), so every byte outside the entries stays.
+//! Before anything is written, the edited text is parsed again and must
+//! read as exactly what the edit means: the servers part holds what `init`
+//! means to leave, and everything else reads equal to what it was
+//! (8109468138, point 1; 8151063400, point 1).
+
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::path::Path;
+
+use callgate::client_files::{self, JsonSection, TOML_SERVERS, TomlEntry, TomlShape};
+use serde_json::{Map, Value};
+use toml::de::{DeTable, DeValue};
+
+use super::paths::Format;
+use super::{Failure, hex_sha256, parse_json_as, section_hash, toml_string, value_at};
+
+/// The key of the entry `init` puts in a client file.
+pub(super) const ENTRY: &str = "callgate";
+
+/// A client file, read and parsed.
+pub(super) struct Loaded {
+    pub(super) text: String,
+    /// The text as JSON: JSONC's comments and trailing commas blanked to
+    /// spaces, so offsets are the text's. The text itself otherwise.
+    pub(super) blanked: String,
+    /// Its values as JSON, for reading entries (TOML's converted).
+    pub(super) json: Value,
+    /// TOML only: where its server entries are.
+    pub(super) entries: Vec<TomlEntry>,
+}
+
+/// `bytes`, the file at `path`, read as `format`. A file that is not
+/// strictly that format, or whose servers are written in a shape the
+/// scanner does not cover, is `invalid_client_file`; the message names a
+/// line and column, never a value.
+pub(super) fn load(path: &Path, format: Format, bytes: &[u8]) -> Result<Loaded, Failure> {
+    let shown = path.display();
+    let utf8 = || {
+        std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| Failure::client_file(format!("{shown} is not UTF-8")))
+    };
+    match format {
+        Format::Json => {
+            let json = parse_json_as(path, bytes, "JSON")?;
+            let text = utf8()?;
+            Ok(Loaded {
+                blanked: text.clone(),
+                text,
+                json,
+                entries: Vec::new(),
+            })
+        }
+        Format::Jsonc => {
+            let text = utf8()?;
+            let blanked = client_files::blank_jsonc(&text).ok_or_else(|| {
+                Failure::client_file(format!(
+                    "{shown} is not valid JSONC: a `/*` comment does not end"
+                ))
+            })?;
+            let json = parse_json_as(path, blanked.as_bytes(), "JSONC")?;
+            Ok(Loaded {
+                text,
+                blanked,
+                json,
+                entries: Vec::new(),
+            })
+        }
+        Format::Toml => {
+            let text = utf8()?;
+            let root = DeTable::parse(&text).map_err(|error| {
+                let (line, column) = error
+                    .span()
+                    .map_or((1, 1), |span| line_and_column(&text, span.start));
+                Failure::client_file(format!(
+                    "{shown} is not valid TOML (line {line}, column {column})"
+                ))
+            })?;
+            let json = table_json(root.get_ref());
+            let entries = client_files::toml_entries(&text).map_err(|shape| {
+                Failure::client_file(match shape {
+                    TomlShape::NotToml => format!("{shown} is not valid TOML"),
+                    TomlShape::NotTables => format!(
+                        "{shown} writes `{TOML_SERVERS}` or a server in it as an inline table or \
+                         as dotted keys; callgate init reads servers only as \
+                         `[{TOML_SERVERS}.<name>]` tables, so write them so and run it again"
+                    ),
+                    TomlShape::ArrayOfTables => format!(
+                        "{shown} writes `{TOML_SERVERS}` or a server in it as an array of tables \
+                         (`[[…]]`), which is not a server entry callgate init can read"
+                    ),
+                })
+            })?;
+            drop(root);
+            Ok(Loaded {
+                blanked: text.clone(),
+                text,
+                json,
+                entries,
+            })
+        }
+    }
+}
+
+/// The line and column of byte `at` of `text`, from 1.
+fn line_and_column(text: &str, at: usize) -> (usize, usize) {
+    let before = &text[..text.floor_char_boundary(at.min(text.len()))];
+    let line = before.matches('\n').count() + 1;
+    let column = before
+        .rsplit('\n')
+        .next()
+        .map_or(0, |last| last.chars().count())
+        + 1;
+    (line, column)
+}
+
+/// A TOML table as JSON, to read entries with the shared rules: strings,
+/// booleans, arrays and tables as they are; numbers where JSON has them;
+/// dates and times, and numbers JSON cannot hold, as their text.
+fn table_json(table: &DeTable<'_>) -> Value {
+    Value::Object(
+        table
+            .iter()
+            .map(|(key, value)| (key.get_ref().to_string(), toml_json(value.get_ref())))
+            .collect(),
+    )
+}
+
+fn toml_json(value: &DeValue<'_>) -> Value {
+    match value {
+        DeValue::String(text) => Value::String(text.to_string()),
+        DeValue::Boolean(flag) => Value::Bool(*flag),
+        DeValue::Integer(integer) => i64::from_str_radix(integer.as_str(), integer.radix())
+            .map_or_else(|_| Value::String(integer.to_string()), Value::from),
+        DeValue::Float(float) => float
+            .as_str()
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map_or_else(|| Value::String(float.to_string()), Value::Number),
+        DeValue::Datetime(datetime) => Value::String(datetime.to_string()),
+        DeValue::Array(items) => {
+            Value::Array(items.iter().map(|item| toml_json(item.get_ref())).collect())
+        }
+        DeValue::Table(table) => table_json(table),
+    }
+}
+
+/// The canonical text of a TOML value: tables with their keys in order,
+/// every scalar as its kind and its written form. Two values read equal
+/// exactly when their canonical texts are equal.
+fn canonical(value: &DeValue<'_>, out: &mut String) {
+    match value {
+        DeValue::String(text) => {
+            out.push('s');
+            out.push_str(&Value::String(text.to_string()).to_string());
+        }
+        // An integer by its value, whatever its base (`0x10` is `16`).
+        DeValue::Integer(integer) => {
+            match i128::from_str_radix(integer.as_str(), integer.radix()) {
+                Ok(value) => {
+                    let _ = write!(out, "i{value}");
+                }
+                Err(_) => {
+                    let _ = write!(out, "i{}:{}", integer.radix(), integer.as_str());
+                }
+            }
+        }
+        DeValue::Float(float) => {
+            let _ = write!(out, "f{}", float.as_str());
+        }
+        DeValue::Boolean(flag) => out.push(if *flag { 'T' } else { 'F' }),
+        DeValue::Datetime(datetime) => {
+            let _ = write!(out, "d{datetime}");
+        }
+        DeValue::Array(items) => {
+            out.push('[');
+            for (n, item) in items.iter().enumerate() {
+                if n > 0 {
+                    out.push(',');
+                }
+                canonical(item.get_ref(), out);
+            }
+            out.push(']');
+        }
+        DeValue::Table(table) => {
+            let entries = table
+                .iter()
+                .map(|(key, value)| {
+                    let mut text = String::new();
+                    canonical(value.get_ref(), &mut text);
+                    (key.get_ref().to_string(), text)
+                })
+                .collect();
+            write_table(out, entries);
+        }
+    }
+}
+
+fn write_table(out: &mut String, mut entries: Vec<(String, String)>) {
+    entries.sort();
+    out.push('{');
+    for (n, (key, value)) in entries.into_iter().enumerate() {
+        if n > 0 {
+            out.push(',');
+        }
+        out.push_str(&Value::String(key).to_string());
+        out.push(':');
+        out.push_str(&value);
+    }
+    out.push('}');
+}
+
+fn canonical_of(value: &DeValue<'_>) -> String {
+    let mut text = String::new();
+    canonical(value, &mut text);
+    text
+}
+
+/// The canonical text of the TOML document `root`, with the servers whose
+/// names are in `drop` taken out of its servers table and each of `add`
+/// (a name and a canonical text) put in.
+fn canonical_root(root: &DeTable<'_>, drop: &BTreeSet<String>, add: &[(String, String)]) -> String {
+    let mut entries = Vec::new();
+    let mut servers: Option<Vec<(String, String)>> = None;
+    for (key, value) in root.iter() {
+        let key = key.get_ref().to_string();
+        match value.get_ref() {
+            DeValue::Table(table) if key == TOML_SERVERS => {
+                servers = Some(
+                    table
+                        .iter()
+                        .map(|(name, entry)| {
+                            (name.get_ref().to_string(), canonical_of(entry.get_ref()))
+                        })
+                        .filter(|(name, _)| !drop.contains(name))
+                        .collect(),
+                );
+            }
+            other => entries.push((key, canonical_of(other))),
+        }
+    }
+    if servers.is_some() || !add.is_empty() {
+        let mut servers = servers.unwrap_or_default();
+        servers.retain(|(name, _)| !add.iter().any(|(added, _)| added == name));
+        servers.extend(add.iter().cloned());
+        let mut text = String::new();
+        write_table(&mut text, servers);
+        entries.push((TOML_SERVERS.to_owned(), text));
+    }
+    let mut text = String::new();
+    write_table(&mut text, entries);
+    text
+}
+
+/// The hash of the servers object at `keys` of `loaded`, by its values, or
+/// `None` when it is not there.
+pub(super) fn section_hash_of(loaded: &Loaded, format: Format, keys: &[String]) -> Option<String> {
+    match format {
+        Format::Json | Format::Jsonc => value_at(&loaded.json, keys).map(section_hash),
+        Format::Toml => {
+            let root = DeTable::parse(&loaded.text).ok()?;
+            let key = keys.first()?;
+            let value = root.get_ref().get(key.as_str())?;
+            Some(hex_sha256(&canonical_of(value.get_ref())))
+        }
+    }
+}
+
+/// The servers of one place of a file, its scope as the client calls it,
+/// and the entries that leave it.
+pub(super) struct Cut {
+    pub(super) keys: Vec<String>,
+    pub(super) scope: &'static str,
+    pub(super) removed: BTreeSet<String>,
+}
+
+/// A warning for the file at `path` (in `format`) when it holds servers at
+/// `keys` that no client of `init` reads from there, so they are not
+/// imported: naming the file and the count, and `why`. A file that cannot
+/// be read is one warning too, never a failure; one without servers there
+/// gives none.
+pub(super) fn unread_servers(
+    path: &Path,
+    format: Format,
+    keys: &[&str],
+    why: &str,
+) -> Option<String> {
+    let shown = path.display();
+    let loaded = match super::read_bytes(path) {
+        Ok(None) => return None,
+        Ok(Some(bytes)) => load_values(path, format, &bytes),
+        Err(failure) => Err(failure),
+    };
+    let json = match loaded {
+        Ok(json) => json,
+        Err(failure) => {
+            return Some(format!(
+                "{}; servers in it, if any, are not imported",
+                failure.message
+            ));
+        }
+    };
+    let keys: Vec<String> = keys.iter().map(|key| (*key).to_owned()).collect();
+    let count = value_at(&json, &keys)
+        .and_then(Value::as_object)
+        .map_or(0, Map::len);
+    (count > 0).then(|| format!("{shown} holds {count} server(s), which are not imported: {why}"))
+}
+
+/// The values of a file, without the spans [`load`] also finds: for a file
+/// only counted, whose servers may be written in any shape.
+fn load_values(path: &Path, format: Format, bytes: &[u8]) -> Result<Value, Failure> {
+    match format {
+        Format::Toml => {
+            let text = std::str::from_utf8(bytes)
+                .map_err(|_| Failure::client_file(format!("{} is not UTF-8", path.display())))?;
+            let root = DeTable::parse(text).map_err(|_| {
+                Failure::client_file(format!("{} is not valid TOML", path.display()))
+            })?;
+            Ok(table_json(root.get_ref()))
+        }
+        _ => load(path, format, bytes).map(|loaded| loaded.json),
+    }
+}
+
+/// The callgate entry as TOML: `[mcp_servers.callgate]` with its command
+/// and arguments, its strings written by [`toml_string`] (8114147416).
+pub(super) fn toml_entry(entry: &Value) -> String {
+    let command = entry["command"].as_str().unwrap_or_default();
+    let args: Vec<String> = entry["args"]
+        .as_array()
+        .map(|args| {
+            args.iter()
+                .filter_map(Value::as_str)
+                .map(toml_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    format!(
+        "[{TOML_SERVERS}.{ENTRY}]\ncommand = {}\nargs = [{}]\n",
+        toml_string(command),
+        args.join(", ")
+    )
+}
+
+/// The edited text could not be shown to read as the edit means: a shape
+/// of file the splice does not cover. Nothing is written.
+fn not_exact(path: &Path) -> Failure {
+    Failure::client_file(format!(
+        "{}: callgate init could not change its servers without changing something else in \
+         the file, so it left the file as it is; move the servers into a plain layout, or \
+         rewire it by hand",
+        path.display()
+    ))
+}
+
+/// `loaded` (the file at `path`) with each cut's entries taken out and
+/// `entry` put in at the place of the first, checked before it is returned.
+pub(super) fn rewired(
+    path: &Path,
+    format: Format,
+    loaded: &Loaded,
+    cuts: &[Cut],
+    entry: &Value,
+) -> Result<String, Failure> {
+    match format {
+        Format::Json | Format::Jsonc => {
+            let sections: Vec<JsonSection> = cuts
+                .iter()
+                .map(|cut| JsonSection {
+                    keys: cut.keys.clone(),
+                    removed: cut.removed.clone(),
+                })
+                .collect();
+            let spliced =
+                client_files::splice_json(&loaded.text, &loaded.blanked, &sections, ENTRY, entry)
+                    .ok_or_else(|| not_exact(path))?;
+            let mut expected = loaded.json.clone();
+            for cut in cuts {
+                let servers =
+                    object_at_mut(&mut expected, &cut.keys).ok_or_else(|| not_exact(path))?;
+                servers.retain(|name, _| !cut.removed.contains(name));
+                servers.insert(ENTRY.to_owned(), entry.clone());
+            }
+            check_json(path, format, &spliced.text, &expected)?;
+            Ok(spliced.text)
+        }
+        Format::Toml => {
+            let removed: BTreeSet<String> = cuts
+                .iter()
+                .flat_map(|cut| cut.removed.iter().cloned())
+                .collect();
+            let text = toml_entry(entry);
+            let spliced = client_files::splice_toml(&loaded.text, &loaded.entries, &removed, &text)
+                .ok_or_else(|| not_exact(path))?;
+            let parsed = DeTable::parse(&text).map_err(|_| not_exact(path))?;
+            let added = parsed
+                .get_ref()
+                .get(TOML_SERVERS)
+                .and_then(|servers| match servers.get_ref() {
+                    DeValue::Table(table) => table.get(ENTRY),
+                    _ => None,
+                })
+                .ok_or_else(|| not_exact(path))?;
+            let added = vec![(ENTRY.to_owned(), canonical_of(added.get_ref()))];
+            let original = DeTable::parse(&loaded.text).map_err(|_| not_exact(path))?;
+            let expected = canonical_root(original.get_ref(), &removed, &added);
+            check_toml(path, &spliced.text, &expected)?;
+            Ok(spliced.text)
+        }
+    }
+}
+
+/// `current` (the file at `path`), in which `init` put its entry, with that
+/// entry replaced by the entries `backup` held, checked before it is
+/// returned. `None` when `current` does not hold the entry as `init` left
+/// it (one entry, as one piece).
+pub(super) fn restored(
+    path: &Path,
+    format: Format,
+    current: &Loaded,
+    backup: &Loaded,
+    cuts: &[Cut],
+) -> Result<Option<String>, Failure> {
+    match format {
+        Format::Json | Format::Jsonc => {
+            let sections: Vec<JsonSection> = cuts
+                .iter()
+                .map(|cut| JsonSection {
+                    keys: cut.keys.clone(),
+                    removed: cut.removed.clone(),
+                })
+                .collect();
+            let Some(text) = client_files::unsplice_json(
+                &current.text,
+                &current.blanked,
+                &backup.text,
+                &backup.blanked,
+                &sections,
+                ENTRY,
+            ) else {
+                return Ok(None);
+            };
+            let mut expected = current.json.clone();
+            for cut in cuts {
+                let originals = value_at(&backup.json, &cut.keys)
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| not_exact(path))?;
+                let servers =
+                    object_at_mut(&mut expected, &cut.keys).ok_or_else(|| not_exact(path))?;
+                servers.remove(ENTRY);
+                for name in &cut.removed {
+                    if let Some(original) = originals.get(name) {
+                        servers.insert(name.clone(), original.clone());
+                    }
+                }
+            }
+            check_json(path, format, &text, &expected)?;
+            Ok(Some(text))
+        }
+        Format::Toml => {
+            let removed: BTreeSet<String> = cuts
+                .iter()
+                .flat_map(|cut| cut.removed.iter().cloned())
+                .collect();
+            let Some(text) = client_files::unsplice_toml(
+                &current.text,
+                &current.entries,
+                &backup.text,
+                &backup.entries,
+                &removed,
+                ENTRY,
+            ) else {
+                return Ok(None);
+            };
+            let original = DeTable::parse(&backup.text).map_err(|_| not_exact(path))?;
+            let added: Vec<(String, String)> =
+                match original.get_ref().get(TOML_SERVERS).map(|s| s.get_ref()) {
+                    Some(DeValue::Table(servers)) => servers
+                        .iter()
+                        .map(|(name, entry)| (name.get_ref().to_string(), entry))
+                        .filter(|(name, _)| removed.contains(name))
+                        .map(|(name, entry)| (name, canonical_of(entry.get_ref())))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+            let now = DeTable::parse(&current.text).map_err(|_| not_exact(path))?;
+            let drop: BTreeSet<String> = [ENTRY.to_owned()].into();
+            let expected = canonical_root(now.get_ref(), &drop, &added);
+            check_toml(path, &text, &expected)?;
+            Ok(Some(text))
+        }
+    }
+}
+
+/// The object at `keys` inside `json`, to change.
+fn object_at_mut<'a>(json: &'a mut Value, keys: &[String]) -> Option<&'a mut Map<String, Value>> {
+    keys.iter()
+        .try_fold(json, |value, key| value.get_mut(key))
+        .and_then(Value::as_object_mut)
+}
+
+fn check_json(path: &Path, format: Format, text: &str, expected: &Value) -> Result<(), Failure> {
+    let reread = load(path, format, text.as_bytes()).map_err(|_| not_exact(path))?;
+    if reread.json == *expected {
+        Ok(())
+    } else {
+        Err(not_exact(path))
+    }
+}
+
+fn check_toml(path: &Path, text: &str, expected: &str) -> Result<(), Failure> {
+    let reread = load(path, Format::Toml, text.as_bytes()).map_err(|_| not_exact(path))?;
+    let root = DeTable::parse(&reread.text).map_err(|_| not_exact(path))?;
+    if canonical_root(root.get_ref(), &BTreeSet::new(), &[]) == expected {
+        Ok(())
+    } else {
+        Err(not_exact(path))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn cut(keys: &[&str], removed: &[&str]) -> Cut {
+        Cut {
+            keys: keys.iter().map(|key| (*key).to_owned()).collect(),
+            scope: "user",
+            removed: removed.iter().map(|name| (*name).to_owned()).collect(),
+        }
+    }
+
+    fn entry() -> Value {
+        json!({"command": "/bin/callgate", "args": ["serve", "--stdio"]})
+    }
+
+    #[test]
+    fn con_002_a_toml_rewire_and_restore_read_as_they_mean() {
+        let path = Path::new("/c/config.toml");
+        let original = "x = 1 # kept\n\n[mcp_servers.a]\ncommand = \"a\"\n\n[mcp_servers.off]\ncommand = \"o\"\nenabled = false\n\n[mcp_servers.b]\ncommand = \"b\"\n";
+        let loaded = load(path, Format::Toml, original.as_bytes()).expect("loaded");
+        let cuts = [cut(&["mcp_servers"], &["a", "b"])];
+        let text = rewired(path, Format::Toml, &loaded, &cuts, &entry()).expect("rewired");
+        assert_eq!(
+            text,
+            "x = 1 # kept\n\n[mcp_servers.callgate]\ncommand = \"/bin/callgate\"\nargs = [\"serve\", \"--stdio\"]\n\n[mcp_servers.off]\ncommand = \"o\"\nenabled = false\n\n"
+        );
+        let edited = text.replace("x = 1", "x = 2");
+        let current = load(path, Format::Toml, edited.as_bytes()).expect("loaded");
+        let back = restored(path, Format::Toml, &current, &loaded, &cuts)
+            .expect("checked")
+            .expect("restored");
+        // The runs come back in their order at the entry's place; the kept
+        // entry that stood between them stays where init left it.
+        assert_eq!(
+            back,
+            "x = 2 # kept\n\n[mcp_servers.a]\ncommand = \"a\"\n\n[mcp_servers.b]\ncommand = \"b\"\n\n[mcp_servers.off]\ncommand = \"o\"\nenabled = false\n\n"
+        );
+    }
+
+    #[test]
+    fn con_002_a_json_rewire_is_checked_against_what_it_means() {
+        let path = Path::new("/c/mcp.json");
+        let original = "{\n  // servers\n  \"servers\": {\"a\": {\"command\": \"a\"},},\n  \"inputs\": []\n}\n";
+        let loaded = load(path, Format::Jsonc, original.as_bytes()).expect("loaded");
+        let cuts = [cut(&["servers"], &["a"])];
+        let text = rewired(path, Format::Jsonc, &loaded, &cuts, &entry()).expect("rewired");
+        assert!(
+            text.starts_with("{\n  // servers\n  \"servers\": {\"callgate\": "),
+            "{text}"
+        );
+        assert!(text.ends_with(",},\n  \"inputs\": []\n}\n"), "{text}");
+        let current = load(path, Format::Jsonc, text.as_bytes()).expect("loaded");
+        let back = restored(path, Format::Jsonc, &current, &loaded, &cuts)
+            .expect("checked")
+            .expect("restored");
+        assert_eq!(back, original);
+        assert!(
+            load(path, Format::Json, original.as_bytes()).is_err(),
+            "JSON has no comments"
+        );
+    }
+
+    #[test]
+    fn con_002_the_toml_canonical_text_tells_kinds_apart() {
+        let read = |text: &str| {
+            let root = DeTable::parse(text).expect("TOML");
+            canonical_root(root.get_ref(), &BTreeSet::new(), &[])
+        };
+        assert_ne!(read("a = 1"), read("a = \"1\""));
+        assert_ne!(read("a = 1"), read("a = 1.0"));
+        assert_eq!(read("a = 16"), read("a = 0x10"));
+        assert_ne!(read("a = 1979-05-27"), read("a = \"1979-05-27\""));
+        assert_eq!(read("b = 2\na = 1"), read("a = 1\nb = 2"));
+        assert_eq!(read("[t]\nx = 1"), read("t = { x = 1 }"));
+    }
+
+    #[test]
+    fn con_002_a_toml_file_with_servers_in_another_shape_is_refused_naming_it() {
+        let path = Path::new("/c/config.toml");
+        for text in [
+            "mcp_servers = { a = { command = \"a\" } }\n",
+            "[mcp_servers.a\n",
+        ] {
+            let Err(failure) = load(path, Format::Toml, text.as_bytes()) else {
+                panic!("{text} was read");
+            };
+            assert_eq!(failure.code, crate::codes::INVALID_CLIENT_FILE);
+            assert!(
+                failure.message.contains("config.toml"),
+                "{}",
+                failure.message
+            );
+        }
+    }
+}

@@ -77,20 +77,29 @@ mod runs;
 mod tools;
 
 const INIT_HELP: &str = "\
-Reads Claude Code (~/.claude.json and ./.mcp.json) and Cursor (~/.cursor/mcp.json
-and ./.cursor/mcp.json). Each literal value in a server's env, and every header
-value, becomes a secret named <server>-<key> in the --secrets store, referenced
-as secret:<name>: a bearer token in Authorization goes to the server's auth, and
-other headers to its headers. Values are never printed. Env values shorter than
-4 characters stay literal and are listed by name; a header value that short
-stops the import. Before a client file changes, it is copied to
-<file>.callgate-<time>.bak, readable only by you because it holds the original's
-tokens.
+Reads Claude Code (~/.claude.json and ./.mcp.json), Cursor (~/.cursor/mcp.json
+and ./.cursor/mcp.json), Claude Desktop (Claude/claude_desktop_config.json in
+the user config directory), Codex ($CODEX_HOME/config.toml, ~/.codex by
+default, and ./.codex/config.toml) and VS Code (./.vscode/mcp.json, the
+profile's Code/User/mcp.json, the Copilot file $COPILOT_HOME/mcp-config.json,
+~/.copilot by default, and ./.mcp.json). A file that several programs read is
+read and changed once.
 
-Only the mcpServers sections of a client file change, so what the client writes
-elsewhere in it meanwhile is kept. --undo puts the original servers back from the
-backups and leaves the rest of each file as it is now; if the servers changed
-since init, it changes nothing and names the backup.
+Each literal value in a server's env, and every header value, becomes a secret
+named <server>-<key> in the --secrets store, referenced as secret:<name>: a
+bearer token in Authorization goes to the server's auth, and other headers to
+its headers. Values are never printed. Env values shorter than 4 characters
+stay literal and are listed by name; a header value that short stops the
+import. A VS Code input (${input:<id>}) becomes a secret the store must hold
+before init goes on. Before a client file changes, it is copied to
+<file>.callgate-<time>.bak, readable only by you because it holds the
+original's tokens.
+
+Only the imported entries of a client file change: one callgate entry takes
+their place, and everything else in the file, comments included, keeps its
+bytes. --undo puts the original entries back from the backups, in their order
+at the callgate entry's place, and leaves the rest of each file as it is now;
+if the servers changed since init, it changes nothing and names the backup.
 
 Exit status:
   0  imported (with --dry-run: nothing changed; with --undo: restored)
@@ -181,8 +190,8 @@ fn cli() -> Command {
         .subcommand(
             Command::new("init")
                 .about(
-                    "Import the MCP servers of Claude Code and Cursor into a new callgate.toml, \
-                     and point the clients at callgate",
+                    "Import the MCP servers of your MCP clients into a new callgate.toml, and \
+                     point the clients at callgate",
                 )
                 .arg(
                     Arg::new("dry-run")
@@ -201,7 +210,7 @@ fn cli() -> Command {
                     Arg::new("client")
                         .long("client")
                         .value_name("CLIENT")
-                        .value_parser(["claude-code", "cursor"])
+                        .value_parser(["claude-code", "cursor", "claude-desktop", "codex", "vscode"])
                         .help("Import from this client only [default: every client with a config]"),
                 )
                 .arg(

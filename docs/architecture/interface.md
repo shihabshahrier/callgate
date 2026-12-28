@@ -367,7 +367,7 @@ The commands that exist today, with every flag, are in [cli.md](../reference/cli
 | Command | Does |
 |---|---|
 | `callgate check [FILE]` | Validate a `callgate.toml` (default `./callgate.toml`) without starting servers or resolving secrets; exit 0 valid, 1 invalid, 2 usage error |
-| `callgate init [--client <name>] [--secrets <store>] [--config <file>] [--dry-run] [--undo]` | Import servers from client configs, write `callgate.toml`, rewire the client, keep a backup |
+| `callgate init [--client <name>] [--secrets <store>] [--config <file>] [--dry-run] [--undo]` | Import servers from the configs of Claude Code, Cursor, Claude Desktop, Codex and VS Code, write `callgate.toml`, rewire each client file by taking out the imported entries and putting one callgate entry in their place, keep a backup |
 | `callgate serve [--stdio \| --http <addr>]` | Run the MCP front end ([above](#transports-and-protocol-versions)): stdio by default, or Streamable HTTP on a loopback address |
 | `callgate doctor [--timeout <duration>]` | Check the config, sandbox support, server health, secrets, policy validity and client wiring |
 | `callgate tools list \| search <q> \| show <tool>` | Inspect the catalog |
