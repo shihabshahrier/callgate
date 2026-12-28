@@ -392,8 +392,6 @@ fn dx_001_bench_finds_the_harness_in_order(
     assert_started_as(&bench, &bench.path(expected), &["run", "round.toml"]);
 }
 
-/// A nearer `bench/pyproject.toml` that names another project is not the
-/// harness; the search goes on upward.
 /// A checkout inside another: the round runs with the inner one's harness.
 #[test]
 fn dx_001_bench_takes_the_nearest_of_two_harnesses() {
@@ -408,6 +406,8 @@ fn dx_001_bench_takes_the_nearest_of_two_harnesses() {
     assert_started_as(&bench, &inner, &["run", "round.toml"]);
 }
 
+/// A nearer `bench/pyproject.toml` that names another project is not the
+/// harness; the search goes on upward.
 #[test]
 fn dx_001_bench_skips_a_bench_directory_of_another_project() {
     let bench = Bench::new();
