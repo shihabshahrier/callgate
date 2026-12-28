@@ -1484,10 +1484,10 @@ mod tests {
         let answer: serde_json::Value = refused.json().await.expect("json");
         assert_eq!(answer["id"], 7, "{answer}");
         assert_eq!(answer["error"]["code"], -32600, "{answer}");
-        assert!(
-            answer["error"]["message"]
-                .as_str()
-                .is_some_and(|m| m.contains("`to`")),
+        // callgate's own text, without the client's key (#588).
+        assert_eq!(
+            answer["error"]["message"],
+            "callgate refused the message: it repeats a key in one of its objects, so it reads two ways",
             "{answer}"
         );
         let clean = r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"a","arguments":{"to":"x"}}}"#;
