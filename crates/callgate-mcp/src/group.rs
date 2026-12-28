@@ -546,6 +546,10 @@ mod fake {
     /// Each signal the functions would have sent: the group and `TERM` or
     /// `KILL`.
     pub(super) static SENT: Mutex<Vec<(i32, &'static str)>> = Mutex::new(Vec::new());
+    /// How many more SIGKILLs of [`kill_all_now`](super::kill_all_now) leave
+    /// a member of a group alive, as one forked during the signal is on
+    /// macOS (#673); a group that is not here ends at the first.
+    pub(super) static MISSED: Mutex<BTreeMap<i32, usize>> = Mutex::new(BTreeMap::new());
 
     pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         mutex
@@ -1412,5 +1416,210 @@ mod tests {
             "a group registered while stop_all ran is left"
         );
         drop((slow_group, late_group));
+    }
+
+    /// A shell that ignores SIGTERM and starts children all the time, each
+    /// of which would live 300 s and is ended by the shell at once. So a
+    /// child that outlives the group's SIGKILL is one the signal missed.
+    const FORKS: &str = "trap '' TERM; echo ready; \
+        while :; do sleep 300 & kill -9 $!; wait $!; done 2>/dev/null";
+
+    /// How many groups of [`FORKS`] a row ends. One SIGKILL left a process
+    /// of about every second such group on a hosted macOS runner (#673:
+    /// 51 of 96 dropped, 46 of 96 stopped).
+    const FORKING: usize = 8;
+
+    /// Fails if a group of `ids` has a live member, after ending it: what is
+    /// left would run for 300 s.
+    async fn none_left(ids: &[i32], how: &str) {
+        let left: Vec<i32> = ids.iter().copied().filter(|id| alive(*id)).collect();
+        for id in &left {
+            until("what the test left ends", || {
+                let _ = rustix::process::kill_process_group(
+                    pid(*id).expect("a group's id"),
+                    rustix::process::Signal::KILL,
+                );
+                !alive(*id)
+            })
+            .await;
+        }
+        assert!(
+            left.is_empty(),
+            "{} of {} {how} groups left a process running",
+            left.len(),
+            ids.len()
+        );
+    }
+
+    /// #673: on macOS one SIGKILL to a group misses a child forked while the
+    /// kernel sends it (`killpg` copies the group's pids, then signals
+    /// each), and that child ran on. A stopped group has no live member once
+    /// its stop returns, whatever it was starting.
+    #[tokio::test]
+    async fn con_003_a_stopped_group_that_forks_leaves_no_process() {
+        let _serial = SERIAL.lock().await;
+        let ids: Vec<i32> = (0..FORKING).map(|_| wrapper(FORKS)).collect();
+        let stops: Vec<_> = ids
+            .iter()
+            .map(|id| tokio::spawn(group(*id, owner()).stop(std::future::ready(()))))
+            .collect();
+        for stop in stops {
+            stop.await.expect("stop");
+        }
+        none_left(&ids, "stopped").await;
+    }
+
+    /// #673, for a group that is dropped: `Drop`'s thread ends all of it.
+    /// The wait is only the row's patience: a missed child lives 300 s.
+    #[tokio::test]
+    async fn con_003_a_dropped_group_that_forks_leaves_no_process() {
+        let _serial = SERIAL.lock().await;
+        let ids: Vec<i32> = (0..FORKING).map(|_| wrapper(FORKS)).collect();
+        let groups: Vec<ProcessGroup> = ids.iter().map(|id| group(*id, owner())).collect();
+        drop(groups);
+        let deadline = Instant::now() + 4 * GRACE;
+        while ids.iter().any(|id| alive(*id)) && Instant::now() < deadline {
+            tokio::time::sleep(POLL).await;
+        }
+        none_left(&ids, "dropped").await;
+    }
+
+    /// #673, without the kernel's race: a group that still has a live member
+    /// after its SIGKILL gets another each [`POLL`], and none once it is
+    /// gone, stopped or dropped.
+    #[tokio::test]
+    async fn con_003_a_group_with_a_member_left_gets_sigkill_again() {
+        let _serial = SERIAL.lock().await;
+        for (id, stopped) in [(900_000_071, true), (900_000_072, false)] {
+            fake_set(id, true, Some(true));
+            let group = group(id, owner());
+            let handle = group.handle;
+            let stopping = if stopped {
+                Some(tokio::spawn(group.stop(std::future::ready(()))))
+            } else {
+                drop(group);
+                None
+            };
+            let kills = || fake_sent(id).iter().filter(|sent| **sent == "KILL").count();
+            // Not `until`: its patience is longer than the second grace.
+            let deadline = Instant::now() + 2 * GRACE;
+            while kills() < 3 && Instant::now() < deadline {
+                tokio::time::sleep(POLL).await;
+            }
+            let again = kills();
+            fake_set(id, false, None);
+            until("the group is unregistered", || !registered(handle)).await;
+            if let Some(stopping) = stopping {
+                stopping.await.expect("stop");
+            }
+            let by_then = kills();
+            // Its number is another group's now.
+            fake_set(id, true, Some(true));
+            tokio::time::sleep(5 * POLL).await;
+            let later = kills();
+            fake_clear(&[id]);
+            assert!(again >= 3, "stopped: {stopped}: {again} SIGKILL");
+            assert_eq!(later, by_then, "signalled after it was seen gone");
+        }
+    }
+
+    /// #673: a group that has a live member when the grace after its
+    /// SIGKILL ends is given up, and a warning names it.
+    #[tokio::test]
+    async fn con_003_a_group_left_alive_after_the_last_grace_is_warned_about() {
+        let _serial = SERIAL.lock().await;
+        let log = Log::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer({
+                let log = log.clone();
+                move || log.clone()
+            })
+            .finish();
+        let _default = tracing::subscriber::set_default(subscriber);
+        let (left, gone) = (900_000_081, 900_000_082);
+        fake_set(left, true, Some(true));
+        fake_set(gone, false, Some(true));
+        let groups = [group(left, owner()), group(gone, owner())];
+        let began = Instant::now();
+        stop_all().await;
+        let took = began.elapsed();
+        let still = registered_id(left);
+        fake_clear(&[left, gone]);
+        drop(groups);
+        let written = log.text();
+        assert!(!still, "a group that was given up is still registered");
+        assert!(took >= 2 * GRACE, "given up after {took:?}");
+        let warned: Vec<&str> = written.lines().collect();
+        assert_eq!(warned.len(), 1, "{written}");
+        assert!(
+            warned[0].contains("WARN") && warned[0].contains(&format!("group={left}")),
+            "{written}"
+        );
+    }
+
+    /// What a subscriber wrote.
+    #[derive(Clone, Default)]
+    struct Log(std::sync::Arc<Mutex<Vec<u8>>>);
+
+    impl Log {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&fake::lock(&self.0)).into_owned()
+        }
+    }
+
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            fake::lock(&self.0).extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// #673, for the exit that runs no stop ([`kill_all_now`]): a group the
+    /// kernel says still has a member gets SIGKILL again, one that has none
+    /// does not, and a member that stays does not hold the exit for more than
+    /// a second.
+    #[tokio::test]
+    async fn dx_001_the_kill_of_an_exit_is_sent_again_while_a_member_is_left() {
+        let _serial = SERIAL.lock().await;
+        let (gone, missed, stays) = (900_000_091, 900_000_092, 900_000_093);
+        for id in [gone, missed] {
+            fake_set(id, true, Some(true));
+        }
+        let groups = [group(gone, owner()), group(missed, owner())];
+        fake::lock(&fake::MISSED).insert(missed, 2);
+        kill_all_now();
+        let sent = [fake_sent(gone).len(), fake_sent(missed).len()];
+        for group in &groups {
+            forget(group.handle);
+        }
+        fake_clear(&[gone, missed]);
+        drop(groups);
+
+        fake_set(stays, true, Some(true));
+        let staying = group(stays, owner());
+        fake::lock(&fake::MISSED).insert(stays, usize::MAX);
+        kill_all_now();
+        let stayed = fake_sent(stays).len();
+        forget(staying.handle);
+        fake_clear(&[stays]);
+        fake::lock(&fake::MISSED).clear();
+        drop(staying);
+        // The group that ended got one more only while the other was sent
+        // its own: the exit reads the registry again each time.
+        assert_eq!(sent[1], 3, "the group with a member left");
+        assert!(sent[0] >= 1, "the group that ended");
+        // At most 1 s of them: the room `serve`'s early end has after its
+        // deadline (#385, #488).
+        let second = Duration::from_secs(1).as_millis() / POLL.as_millis();
+        assert!(
+            stayed > 3 && stayed as u128 <= second,
+            "{stayed} SIGKILL to a member that stays"
+        );
     }
 }
