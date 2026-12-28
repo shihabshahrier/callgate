@@ -43,7 +43,8 @@ install -m 644 "$stage/package/licenses/"* "$doc/licenses/"
 (cd "$repo" && cargo xtask package roots "$root/etc/ssl/certs/ca-certificates.crt")
 chmod 644 "$root/etc/ssl/certs/ca-certificates.crt"
 
-docker build --pull=false --tag "$tag" --file "$repo/packaging/docker/Dockerfile" "$stage/context"
+# No cache: BuildKit takes a directory whose mode alone changed as the same one.
+docker build --no-cache --pull=false --tag "$tag" --file "$repo/packaging/docker/Dockerfile" "$stage/context"
 docker save --output "$out" "$tag"
 
 # What `docker save` writes depends on docker's version and image store. This
