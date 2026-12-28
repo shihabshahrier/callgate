@@ -33,8 +33,8 @@ WORKFLOW = REPO / ".github/workflows/prerelease-build.yml"
 PACKAGE = REPO / "xtask/src/package.rs"
 RELEASE = REPO / "docs/engineering/release.md"
 MUSL_TARGETS = {"x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"}
-# The binaries the job builds: `callgate-cli`'s two and `callgate-schema`'s.
-BINARIES = ("callgate", "callgate-worker", "callgate-schema-worker")
+# The binaries the job builds: `callgate-cli`'s three and `callgate-schema`'s.
+BINARIES = ("callgate", "callgate-worker", "callgate-schema-worker", "callgate-typecheck")
 # Where a user reads how to install: the repository's README, the docs, each
 # crate's README (shipped inside its crate), the packages' own text and code,
 # and the changelog.
