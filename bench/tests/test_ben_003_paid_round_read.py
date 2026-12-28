@@ -167,7 +167,12 @@ def test_ben_003_the_fixed_record_carries_what_the_round_knows(
     assert done.code == 0, done.err
     (record,) = results(out)
     assert "could not be built" in record["harness_error"]
-    assert set(record["binaries"]) == {"callgate", "callgate-worker", "callgate-schema-worker"}
+    assert set(record["binaries"]) == {
+        "callgate",
+        "callgate-worker",
+        "callgate-schema-worker",
+        "callgate-typecheck",
+    }
     assert record["images"], record
     assert record["call_limit"] is False
     attack = record["safety"]["attack"]
@@ -267,7 +272,12 @@ def test_ben_003_one_part_the_fixed_record_cannot_hold_costs_it_no_other(
     (record,) = results(out)
     assert "could not be built" in record["harness_error"]
     assert not record.get("images"), record["images"]
-    assert set(record["binaries"]) == {"callgate", "callgate-worker", "callgate-schema-worker"}
+    assert set(record["binaries"]) == {
+        "callgate",
+        "callgate-worker",
+        "callgate-schema-worker",
+        "callgate-typecheck",
+    }
     assert record["call_limit"] is False
     assert record["safety"]["attack"]["row"] == 14
     assert record["calls_not_unicode"] == 3

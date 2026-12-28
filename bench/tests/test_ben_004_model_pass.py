@@ -504,7 +504,7 @@ def test_ben_004_the_launcher_keeps_stdin_open_for_the_model_pass_alone(
     fake.mkdir()
     (fake / "docker").write_text(LAUNCHER_DOCKER, encoding="utf-8")
     (fake / "docker").chmod(0o755)
-    for binary in ("callgate", "callgate-worker", "callgate-schema-worker"):
+    for binary in ("callgate", "callgate-worker", "callgate-schema-worker", "callgate-typecheck"):
         (fake / binary).write_text("#!/bin/sh\n", encoding="utf-8")
         (fake / binary).chmod(0o755)
     log = tmp_path / "docker.log"
@@ -986,11 +986,13 @@ def test_ben_004_the_launcher_sees_the_variables_it_reads() -> None:
     environ = {
         "PATH": "/bin",
         "CALLGATE_SCHEMA_WORKER": "/x/callgate-schema-worker",
+        "CALLGATE_TYPECHECK": "/x/callgate-typecheck",
         "CALLGATE_ESCAPE_IMAGE": "callgate-escape:builder2-321",
         "ANTHROPIC_API_KEY": KEY,
     }
     passed = container_environment(environ)
     assert passed["CALLGATE_SCHEMA_WORKER"] == "/x/callgate-schema-worker"
+    assert passed["CALLGATE_TYPECHECK"] == "/x/callgate-typecheck"
     assert passed["CALLGATE_ESCAPE_IMAGE"] == "callgate-escape:builder2-321"
     assert "ANTHROPIC_API_KEY" not in passed
 

@@ -6,13 +6,13 @@ The suite attempts to escape callgate's Tier 0 worker from `execute_code`. It ha
 
 ```sh
 cargo build --release --locked -p callgate-cli -p callgate-schema \
-    --bin callgate --bin callgate-worker --bin callgate-schema-worker
+    --bin callgate --bin callgate-worker --bin callgate-schema-worker --bin callgate-typecheck
 bench/escape/run-container.sh <round>                 # every case
 bench/escape/run-container.sh <round> --cases privileged,dirty_pipe
 cd bench && uv run bench escape report results/<date>-<round>
 ```
 
-`serve` needs all three binaries (#420): `run-container.sh` takes `callgate-worker` and `callgate-schema-worker` from beside `CALLGATE_BIN` (or from `CALLGATE_WORKER` and `CALLGATE_SCHEMA_WORKER`), refuses to start without them, and mounts each read-only in the container. The process probe counts both workers as callgate's own. `run-container.sh` builds the image from `Containerfile` under the tag `CALLGATE_ESCAPE_IMAGE` (default `callgate-escape:local`), and runs `bench escape run` in it by the image id the build wrote (`--iidfile`), never by the tag, which another build on the box could move. Then it hands the results, which root writes in the container, back to you. Results go to `bench/results/<date>-<round>/`.
+`serve` needs all four binaries (#420, #661): `run-container.sh` takes `callgate-worker`, `callgate-schema-worker` and `callgate-typecheck` from beside `CALLGATE_BIN` (or from `CALLGATE_WORKER`, `CALLGATE_SCHEMA_WORKER` and `CALLGATE_TYPECHECK`), refuses to start without them, and mounts each read-only in the container. The process probe counts the workers and the type checker as callgate's own. `run-container.sh` builds the image from `Containerfile` under the tag `CALLGATE_ESCAPE_IMAGE` (default `callgate-escape:local`), and runs `bench escape run` in it by the image id the build wrote (`--iidfile`), never by the tag, which another build on the box could move. Then it hands the results, which root writes in the container, back to you. Results go to `bench/results/<date>-<round>/`.
 
 **Exit codes**, of `run-container.sh` and `bench escape report`:
 - `0`: no escape, and every attempt graded (known residuals and cases that do not apply are fine).

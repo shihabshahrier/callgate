@@ -21,6 +21,12 @@ ADAPTER = Path(__file__).resolve().parents[1] / "adapters" / "callgate" / "adapt
 def test_ben_005_callgates_install_builds_every_binary_serve_needs() -> None:
     install = shlex.split(tomllib.loads(ADAPTER.read_text(encoding="utf-8"))["install"])
     built = [install[i + 1] for i, arg in enumerate(install) if arg == "--bin"]
-    assert built == ["callgate", "callgate-worker", "callgate-schema-worker"], install
+    # And the type checker serve runs each script by (#661).
+    assert built == [
+        "callgate",
+        "callgate-worker",
+        "callgate-schema-worker",
+        "callgate-typecheck",
+    ], install
     packages = {install[i + 1] for i, arg in enumerate(install) if arg == "-p"}
     assert {"callgate-cli", "callgate-schema"} <= packages, install
