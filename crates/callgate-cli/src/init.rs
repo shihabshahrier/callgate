@@ -386,13 +386,7 @@ fn parse_json(path: &Path, bytes: &[u8]) -> Result<Value, Failure> {
 /// [`parse_json`], naming the file's format (`JSONC` for a blanked JSONC
 /// text) when it does not parse.
 fn parse_json_as(path: &Path, bytes: &[u8], format: &str) -> Result<Value, Failure> {
-    if bytes.starts_with("\u{feff}".as_bytes()) {
-        return Err(Failure::client_file(format!(
-            "{} is not valid {format}: it starts with a byte order mark (U+FEFF), which {format} \
-             does not allow; save it without one",
-            path.display()
-        )));
-    }
+    refuse_byte_order_mark(path, bytes, format)?;
     if let Some(found) = private_key_place(bytes) {
         return Err(Failure::client_file(format!(
             "{} has the key `{}`, which serde_json keeps for itself (line {}, column {}); rename or \
@@ -411,6 +405,19 @@ fn parse_json_as(path: &Path, bytes: &[u8], format: &str) -> Result<Value, Failu
             error.column()
         ))
     })
+}
+
+/// A file that starts with a byte order mark (U+FEFF) is refused, in the
+/// same words whatever its `format` (JSON, JSONC or TOML), naming the mark.
+fn refuse_byte_order_mark(path: &Path, bytes: &[u8], format: &str) -> Result<(), Failure> {
+    if bytes.starts_with("\u{feff}".as_bytes()) {
+        return Err(Failure::client_file(format!(
+            "{} is not valid {format}: it starts with a byte order mark (U+FEFF), which \
+             callgate init does not read; save it without one",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 /// The object at `keys` inside `json`.

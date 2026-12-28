@@ -16,7 +16,9 @@ use serde_json::{Map, Value};
 use toml::de::{DeTable, DeValue};
 
 use super::paths::Format;
-use super::{Failure, hex_sha256, parse_json_as, section_hash, toml_string, value_at};
+use super::{
+    Failure, hex_sha256, parse_json_as, refuse_byte_order_mark, section_hash, toml_string, value_at,
+};
 
 /// The key of the entry `init` puts in a client file.
 pub(super) const ENTRY: &str = "callgate";
@@ -71,6 +73,7 @@ pub(super) fn load(path: &Path, format: Format, bytes: &[u8]) -> Result<Loaded, 
             })
         }
         Format::Toml => {
+            refuse_byte_order_mark(path, bytes, "TOML")?;
             let text = utf8()?;
             let root = DeTable::parse(&text).map_err(|error| {
                 let (line, column) = error
