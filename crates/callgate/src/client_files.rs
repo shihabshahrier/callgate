@@ -1116,6 +1116,23 @@ mod tests {
         assert!(entries.is_empty(), "{entries:?}");
     }
 
+    /// Found by `init_toml_spans` (second run): the scanner reads syntax
+    /// only, so text that `toml` refuses, such as a string with no closing
+    /// quote, was scanned, and a splice and its undo could read it another
+    /// way. Text that is not TOML is not scanned.
+    #[test]
+    fn con_002_toml_text_that_toml_refuses_is_not_scanned() {
+        for text in [
+            "[mcp_servers.a]\ncommand = \"a\n[mcp_servers.b]\ncommand = \"b\"\n",
+            "[mcp_servers.a]\ncommand = \"a\"\n[mcp_servers.a]\nargs = []\n",
+            "[mcp_servers.a]\ncommand = \"a\"\ncommand = \"b\"\n",
+            "[mcp_servers.a]\ncommand = \"\\q\"\n",
+            "[mcp_servers.a]\ncommand = \"a\" # \u{7}\n",
+        ] {
+            assert_eq!(toml_entries(text), Err(TomlShape::NotToml), "{text:?}");
+        }
+    }
+
     /// Found by `init_toml_spans`: a lone carriage return is no line break
     /// in TOML, yet a table header after one was read as a header, sharing
     /// its line with what stood before it. The pieces of two entries then
