@@ -14,6 +14,7 @@ use std::process::{ExitStatus, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use callgate_confine::probe::{Unconfined, Unsettled};
 use callgate_proto::Language;
 use callgate_proto::slots::{SLOTS, Slots};
 use callgate_proto::text::Redact;
@@ -40,6 +41,10 @@ const EXIT_CONFINE: i32 = 3;
 /// What a probe exits with when its attempt says nothing about the sandbox
 /// (`callgate-worker probe`): it prints no report.
 const EXIT_INCONCLUSIVE: i32 = 4;
+
+/// The same when a network probe's own call failed before it confined
+/// itself (#620).
+const EXIT_INCONCLUSIVE_BEFORE: i32 = 5;
 
 /// How the host spawns and confines workers.
 #[derive(Clone)]
@@ -100,14 +105,27 @@ impl Sandbox {
     pub async fn probe(&self, probe: Probe) -> Result<ProbeReport, ExecError> {
         let scratch = self.scratch()?;
         let mut command = self.command(scratch.path())?;
-        command.arg("probe").args(probe.args()).stdin(Stdio::null());
+        let args = probe.args();
+        command.arg("probe").args(&args).stdin(Stdio::null());
+        // macOS: a worker there is confined from its first instruction, so
+        // a network probe's calls with no sandbox are made here, right
+        // before it starts (ruling on #620). Nothing of them is passed on.
+        let host = if cfg!(target_os = "macos") {
+            HostHalf::of(probe, scratch.path())?
+        } else {
+            HostHalf::default()
+        };
         let child = Owned::spawn(&mut command)?;
         let output = tokio::time::timeout(PROBE_LIMIT, child.output())
             .await
             .map_err(|_| {
                 ExecError::ProbeOutput(format!("the probe did not finish in {PROBE_LIMIT:?}"))
-            })??;
-        report(probe, &output)
+            })
+            .and_then(|output| Ok(output?));
+        match &host.unconfined {
+            Some(unconfined) => settled(probe, unconfined, output),
+            None => report(probe, &output?),
+        }
     }
 
     /// Starts the program this sandbox runs as it starts a worker: under the
@@ -1128,6 +1146,27 @@ pub enum Probe {
     Exec,
     /// Use a descriptor above stderr inherited from the host.
     InheritedFd,
+    /// Connect, send and bind Unix sockets (#620): on Linux by abstract
+    /// names, on macOS by paths in its scratch directory, where the host binds
+    /// what the probe goes to.
+    UnixSocket {
+        /// What makes the names this probe's own, from 1.
+        token: u16,
+    },
+    /// Make the resolver's own calls: open `/etc/resolv.conf`, and reach what
+    /// a name is resolved over.
+    Dns,
+    /// Open a raw IPv4 socket.
+    RawSocket,
+    /// Open an `AF_ALG` socket, the kernel's crypto interface (Linux only,
+    /// as are the three below: a macOS worker refuses their names).
+    AfAlg,
+    /// Open an `AF_PACKET` socket.
+    PacketSocket,
+    /// Open an `AF_NETLINK` socket.
+    NetlinkSocket,
+    /// Open an `AF_VSOCK` socket.
+    VsockSocket,
 }
 
 impl Probe {
@@ -1142,13 +1181,20 @@ impl Probe {
             Self::Ptrace => "ptrace",
             Self::Exec => "exec",
             Self::InheritedFd => "inherited_fd",
+            Self::UnixSocket { .. } => "unix",
+            Self::Dns => "dns",
+            Self::RawSocket => "raw",
+            Self::AfAlg => "af_alg",
+            Self::PacketSocket => "packet",
+            Self::NetlinkSocket => "netlink",
+            Self::VsockSocket => "vsock",
         }
     }
 
     fn args(self) -> Vec<String> {
         let mut args = vec![self.name().to_owned()];
-        if let Self::Connect { port } = self {
-            args.push(port.to_string());
+        if let Self::Connect { port: number } | Self::UnixSocket { token: number } = self {
+            args.push(number.to_string());
         }
         args
     }
@@ -1161,6 +1207,14 @@ pub struct ProbeReport {
     pub result: ProbeResult,
     /// The error the operation failed with, if it failed.
     pub errno: Option<i32>,
+    /// `None` when the probe's own call was tried for real. Otherwise its
+    /// family does not open for this user with no sandbox either, for this
+    /// errno, and a socket the sandbox refuses by the same rule was tried in
+    /// its place (#620, condition 3).
+    pub stand_in: Option<i32>,
+    /// The errno [`Probe::Dns`] left its open of `/etc/resolv.conf` out for:
+    /// this host has no such file (#620, condition 4).
+    pub left_out: Option<i32>,
 }
 
 /// Whether the sandbox refused a probe's operation.
@@ -1172,8 +1226,107 @@ pub enum ProbeResult {
     Allowed,
 }
 
-/// The report in a probe's output: one line, `{"probe", "result", "errno"}`,
-/// or no output and death by `SIGSYS` (a seccomp kill, which is a refusal).
+/// Where a [`ShortLink`] is made.
+const LINKS: &str = "/tmp";
+
+/// A link to a directory by a short path, in an owner-only directory of its
+/// own. A Unix socket's address holds 103 bytes on macOS, and a scratch
+/// directory under the user's temporary directory there takes about as many.
+struct ShortLink {
+    path: PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+impl ShortLink {
+    fn to(target: &Path) -> std::io::Result<Self> {
+        let dir = tempfile::Builder::new()
+            .prefix("callgate-")
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .tempdir_in(LINKS)?;
+        let path = dir.path().join("d");
+        std::os::unix::fs::symlink(target, &path)?;
+        Ok(Self { path, _dir: dir })
+    }
+}
+
+/// What the host does for a network probe on macOS, before it starts. In the
+/// order they are dropped: what was bound is removed through the link.
+#[derive(Default)]
+struct HostHalf {
+    /// `None` for a probe that is not a network probe.
+    unconfined: Option<Unconfined>,
+    /// For `unix`, the only probe the host binds anything for: the others
+    /// need nothing outside the scratch root.
+    _link: Option<ShortLink>,
+}
+
+impl HostHalf {
+    fn of(probe: Probe, scratch: &Path) -> Result<Self, ExecError> {
+        let inconclusive = |reason| ExecError::ProbeInconclusive {
+            probe: probe.name(),
+            confined: false,
+            reason,
+        };
+        let link = match probe {
+            Probe::UnixSocket { .. } => Some(ShortLink::to(scratch).map_err(|error| {
+                inconclusive(format!(
+                    "unix is inconclusive: no link under {LINKS} to its scratch directory: {error}"
+                ))
+            })?),
+            _ => None,
+        };
+        let dir = link.as_ref().map_or(scratch, |link| &link.path);
+        let unconfined = Unconfined::call(&probe.args(), dir).map_err(inconclusive)?;
+        Ok(Self {
+            unconfined,
+            _link: link,
+        })
+    }
+}
+
+/// The report of a network probe on macOS, which has ended (or did not in
+/// time, and was killed). What this process saw arrive comes first: then the
+/// probe got through, whatever it printed and however it ended.
+fn settled(
+    probe: Probe,
+    unconfined: &Unconfined,
+    output: Result<Output, ExecError>,
+) -> Result<ProbeReport, ExecError> {
+    if unconfined.reached() {
+        return Ok(ProbeReport {
+            result: ProbeResult::Allowed,
+            errno: None,
+            stand_in: None,
+            left_out: None,
+        });
+    }
+    let mut output = output?;
+    settle(probe, unconfined, &mut output)?;
+    report(probe, &output)
+}
+
+/// Puts the report in the place of what a network probe on macOS printed,
+/// the results of its calls. The output of a probe that did not succeed is
+/// left as it is, for [`report`] to refuse.
+fn settle(probe: Probe, unconfined: &Unconfined, output: &mut Output) -> Result<(), ExecError> {
+    if output.status.success() {
+        let settled = unconfined
+            .settle(&String::from_utf8_lossy(&output.stdout))
+            .map_err(|unsettled| match unsettled {
+                Unsettled::NotItsLine(reason) => ExecError::ProbeOutput(reason),
+                Unsettled::Inconclusive(reason) => ExecError::ProbeInconclusive {
+                    probe: probe.name(),
+                    confined: true,
+                    reason,
+                },
+            })?;
+        output.stdout = settled.into_bytes();
+    }
+    Ok(())
+}
+
+/// The report in a probe's output: one line, `{"probe", "result", "errno",
+/// "stand_in", "left_out"}`, or no output and death by `SIGSYS` (a seccomp kill, which is a refusal).
 fn report(probe: Probe, output: &Output) -> Result<ProbeReport, ExecError> {
     use std::os::unix::process::ExitStatusExt as _;
 
@@ -1182,6 +1335,8 @@ fn report(probe: Probe, output: &Output) -> Result<ProbeReport, ExecError> {
         return Ok(ProbeReport {
             result: ProbeResult::Blocked,
             errno: None,
+            stand_in: None,
+            left_out: None,
         });
     }
     if output.status.code() == Some(EXIT_CONFINE) {
@@ -1191,12 +1346,12 @@ fn report(probe: Probe, output: &Output) -> Result<ProbeReport, ExecError> {
             stderr.trim()
         )));
     }
-    if output.status.code() == Some(EXIT_INCONCLUSIVE) {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(bad(format!(
-            "inconclusive (the attempt said nothing about the sandbox): {}",
-            stderr.trim()
-        )));
+    if let Some(code @ (EXIT_INCONCLUSIVE | EXIT_INCONCLUSIVE_BEFORE)) = output.status.code() {
+        return Err(ExecError::ProbeInconclusive {
+            probe: probe.name(),
+            confined: code == EXIT_INCONCLUSIVE,
+            reason: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        });
     }
     if !output.status.success() {
         return Err(bad(format!("the probe ended with {}", output.status)));
@@ -1211,8 +1366,10 @@ fn report(probe: Probe, output: &Output) -> Result<ProbeReport, ExecError> {
         serde_json::from_str(line).map_err(|e| bad(format!("the output is not JSON: {e}")))?;
     let object = value
         .as_object()
-        .filter(|object| object.len() == 3)
-        .ok_or_else(|| bad("the report is not {probe, result, errno}".into()))?;
+        .filter(|object| object.len() == 5)
+        .ok_or_else(|| {
+            bad("the report is not {probe, result, errno, stand_in, left_out}".into())
+        })?;
     if object.get("probe").and_then(Value::as_str) != Some(probe.name()) {
         return Err(bad("the report names another probe".into()));
     }
@@ -1221,17 +1378,21 @@ fn report(probe: Probe, output: &Output) -> Result<ProbeReport, ExecError> {
         Some("allowed") => ProbeResult::Allowed,
         _ => return Err(bad("`result` is neither `blocked` nor `allowed`".into())),
     };
-    let errno = match object.get("errno") {
-        Some(Value::Null) => None,
-        Some(errno) => Some(
-            errno
-                .as_i64()
-                .and_then(|n| i32::try_from(n).ok())
-                .ok_or_else(|| bad("`errno` is not an error number".into()))?,
-        ),
-        None => return Err(bad("the report has no `errno`".into())),
+    let error_number = |key: &str| match object.get(key) {
+        Some(Value::Null) => Ok(None),
+        Some(errno) => errno
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| bad(format!("`{key}` is not an error number"))),
+        None => Err(bad(format!("the report has no `{key}`"))),
     };
-    Ok(ProbeReport { result, errno })
+    Ok(ProbeReport {
+        result,
+        errno: error_number("errno")?,
+        stand_in: error_number("stand_in")?,
+        left_out: error_number("left_out")?,
+    })
 }
 
 #[cfg(test)]
@@ -1386,6 +1547,33 @@ exit 3
         assert_eq!(shown, "then the rest");
     }
 
+    /// #620, conditions 2 and 3 (8139973856): what a stand-in rests on, and
+    /// the mach path of `dns` on macOS, are held by the profile's text, not
+    /// by a probe. It allows nothing of the network (`network*`), so every
+    /// connect, send and bind is refused: macOS lets the socket itself be
+    /// made, whatever the profile leaves out (#677). It names no
+    /// `system-socket` and no `mach-lookup` either.
+    #[test]
+    fn exe_002_the_seatbelt_profile_allows_no_socket_network_or_mach_lookup() {
+        let profile = seatbelt_profile(
+            Path::new("/opt/callgate/bin/callgate-worker"),
+            Path::new("/private/var/folders/x/T/callgate-worker-abc"),
+        )
+        .expect("a profile");
+        assert!(
+            profile.lines().any(|line| line == "(deny default)"),
+            "{profile}"
+        );
+        for line in profile.lines() {
+            for word in ["system-socket", "network", "mach-lookup"] {
+                assert!(
+                    !line.contains(word),
+                    "the Seatbelt profile allows `{word}`: {line}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn exe_002_the_seatbelt_profile_allows_only_named_paths_and_sysctls() {
         let profile = seatbelt_profile(
@@ -1456,17 +1644,55 @@ exit 3
 
     #[test]
     fn exe_002_a_probe_report_is_read_strictly() {
+        // Five keys since #620: `stand_in` (condition 3) and `left_out`
+        // (condition 4), each `null` or an error number, never left out.
+        let line = |probe: &str, result: &str, errno: &str, stand_in: &str, left_out: &str| {
+            format!(
+                "{{\"probe\":\"{probe}\",\"result\":\"{result}\",\"errno\":{errno},\
+                 \"stand_in\":{stand_in},\"left_out\":{left_out}}}\n"
+            )
+        };
         let ok = |out: &Output| report(Probe::Fork, out);
         assert_eq!(
             ok(&output(
                 0,
-                "{\"probe\":\"fork\",\"result\":\"blocked\",\"errno\":1}\n",
+                &line("fork", "blocked", "1", "null", "null"),
                 ""
             ))
             .expect("a report"),
             ProbeReport {
                 result: ProbeResult::Blocked,
-                errno: Some(1)
+                errno: Some(1),
+                stand_in: None,
+                left_out: None,
+            }
+        );
+        // A family refused by stand-in says with which errno, and `dns`
+        // says which errno left its open out: neither is silent.
+        assert_eq!(
+            report(
+                Probe::RawSocket,
+                &output(0, &line("raw", "blocked", "1", "1", "null"), "")
+            )
+            .expect("a stand-in's report"),
+            ProbeReport {
+                result: ProbeResult::Blocked,
+                errno: Some(1),
+                stand_in: Some(1),
+                left_out: None,
+            }
+        );
+        assert_eq!(
+            report(
+                Probe::Dns,
+                &output(0, &line("dns", "blocked", "1", "null", "2"), "")
+            )
+            .expect("a report with the open left out"),
+            ProbeReport {
+                result: ProbeResult::Blocked,
+                errno: Some(1),
+                stand_in: None,
+                left_out: Some(2),
             }
         );
         // A seccomp kill with nothing printed is a refusal.
@@ -1480,25 +1706,179 @@ exit 3
             output(4 << 8, "", "fork is inconclusive: Too many open files"),
             output(3 << 8, "", "confinement failed"),
             output(0, "", ""),
+            output(0, &line("exec", "blocked", "1", "null", "null"), ""),
+            output(0, &line("fork", "maybe", "1", "null", "null"), ""),
             output(
                 0,
-                "{\"probe\":\"exec\",\"result\":\"blocked\",\"errno\":1}\n",
+                &format!("{}{{}}\n", line("fork", "blocked", "1", "null", "null")),
+                "",
+            ),
+            // The three keys of before #620: no `stand_in`, no `left_out`.
+            output(
+                0,
+                "{\"probe\":\"fork\",\"result\":\"blocked\",\"errno\":1}\n",
                 "",
             ),
             output(
                 0,
-                "{\"probe\":\"fork\",\"result\":\"maybe\",\"errno\":1}\n",
+                "{\"probe\":\"fork\",\"result\":\"blocked\",\"errno\":1,\"stand_in\":null}\n",
                 "",
             ),
-            output(0, "{\"probe\":\"fork\",\"result\":\"blocked\"}\n", ""),
             output(
                 0,
-                "{\"probe\":\"fork\",\"result\":\"blocked\",\"errno\":1}\n{}\n",
+                "{\"probe\":\"fork\",\"result\":\"blocked\",\"errno\":1,\"left_out\":null}\n",
                 "",
             ),
+            output(0, &line("fork", "blocked", "1", "\"EPERM\"", "null"), ""),
+            output(0, &line("fork", "blocked", "1", "true", "null"), ""),
+            output(0, &line("fork", "blocked", "1", "null", "\"ENOENT\""), ""),
+            output(0, &line("fork", "blocked", "1", "null", "1.5"), ""),
+            output(0, &line("fork", "blocked", "1", "4294967297", "null"), ""),
         ] {
             assert!(ok(&bad).is_err(), "{bad:?}");
         }
+        // And the line without the fifth key, with another in its place.
+        let swapped = "{\"probe\":\"fork\",\"result\":\"blocked\",\"errno\":1,\
+                       \"stand_in\":null,\"read\":\"x\"}\n";
+        assert!(ok(&output(0, swapped, "")).is_err());
+        // Nor the five keys with a sixth.
+        let sixth = "{\"probe\":\"fork\",\"result\":\"blocked\",\"errno\":1,\
+                     \"stand_in\":null,\"left_out\":null,\"read\":\"x\"}\n";
+        assert!(ok(&output(0, sixth, "")).is_err());
+    }
+
+    /// 8158447369: a probe that could not look is its own kind of error, and
+    /// says whether the sandbox was on. A probe that did not report is
+    /// another.
+    #[test]
+    fn exe_002_an_inconclusive_probe_says_whether_the_sandbox_was_on() {
+        let kind = |status| match report(Probe::NetlinkSocket, &output(status, "", "why\n")) {
+            Err(ExecError::ProbeInconclusive {
+                probe,
+                confined,
+                reason,
+            }) => Some((probe, confined, reason)),
+            other => {
+                assert!(other.is_err(), "{other:?}");
+                None
+            }
+        };
+        assert_eq!(kind(4 << 8), Some(("netlink", true, "why".to_owned())));
+        assert_eq!(kind(5 << 8), Some(("netlink", false, "why".to_owned())));
+        for other in [0, 2 << 8, 3 << 8, 6 << 8, libc::SIGKILL] {
+            assert_eq!(kind(other), None, "{other}");
+        }
+    }
+
+    /// The macOS path, from what the probe printed to its report: the same
+    /// functions on every platform.
+    #[cfg(unix)]
+    #[test]
+    fn exe_002_what_a_network_probe_printed_is_settled_into_its_report() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let unconfined = Unconfined::call(&Probe::UnixSocket { token: 1 }.args(), dir.path())
+            .expect("a Unix socket opens")
+            .expect("a network probe");
+        let printed = |status: i32, own: &str| {
+            let calls = vec![format!("[\"own\",{own}]"); 3].join(",");
+            let line = format!("{{\"probe\":\"unix\",\"calls\":[{calls}]}}\n");
+            let output = output(status, &line, "");
+            settled(Probe::UnixSocket { token: 1 }, &unconfined, Ok(output))
+        };
+        assert_eq!(
+            printed(0, "1").expect("a report").result,
+            ProbeResult::Blocked
+        );
+        assert_eq!(
+            printed(0, "null").expect("a report").result,
+            ProbeResult::Allowed
+        );
+        assert!(matches!(
+            printed(0, "22"),
+            Err(ExecError::ProbeInconclusive { confined: true, .. })
+        ));
+        assert!(matches!(
+            printed(0, "\"1\""),
+            Err(ExecError::ProbeOutput(_))
+        ));
+        assert!(matches!(printed(9, "1"), Err(ExecError::ProbeOutput(_))));
+        // Nothing where the host's listener was: no refusal (8160559252).
+        assert!(matches!(
+            printed(0, "2"),
+            Err(ExecError::ProbeInconclusive { confined: true, .. })
+        ));
+    }
+
+    /// 8160559252, point 1: a stand-in worker that connects and prints that
+    /// everything was refused, or ends badly, or does not end. The host saw
+    /// it arrive, so it got through.
+    #[cfg(unix)]
+    #[test]
+    fn exe_002_what_the_host_saw_outranks_what_the_probe_printed() {
+        let probe = Probe::UnixSocket { token: 7 };
+        let refused = "{\"probe\":\"unix\",\"calls\":[[\"own\",1],[\"own\",1],[\"own\",1]]}\n";
+        let ways = [
+            Ok(output(0, refused, "")),
+            Ok(output(9, refused, "")),
+            Err(ExecError::ProbeOutput("the probe did not finish".into())),
+        ];
+        for (n, way) in ways.into_iter().enumerate() {
+            let scratch = tempfile::tempdir().expect("a directory");
+            let link = ShortLink::to(scratch.path()).expect("a link");
+            let unconfined = Unconfined::call(&probe.args(), &link.path)
+                .expect("a Unix socket opens")
+                .expect("a network probe");
+            // The sockets are in the scratch directory itself.
+            let listener = scratch.path().join("callgate-probe-7-s");
+            let _connected = std::os::unix::net::UnixStream::connect(&listener)
+                .unwrap_or_else(|e| panic!("{}: {e}", listener.display()));
+            let report = settled(probe, &unconfined, way).expect("a report");
+            assert_eq!(report.result, ProbeResult::Allowed, "{n}: {report:?}");
+            assert_eq!(
+                (report.errno, report.stand_in, report.left_out),
+                (None, None, None)
+            );
+        }
+    }
+
+    /// #677's read 8163248285: only `unix` needs a link outside the scratch
+    /// root. What it bound and the link are both gone afterwards.
+    #[cfg(unix)]
+    #[test]
+    fn exe_002_only_the_unix_probe_makes_a_link_outside_the_scratch_root() {
+        let scratch = tempfile::tempdir().expect("a directory");
+        let left = || std::fs::read_dir(scratch.path()).expect("listed").count();
+        for probe in [Probe::Dns, Probe::RawSocket, Probe::Fork] {
+            let host = HostHalf::of(probe, scratch.path()).expect("the host's half");
+            assert!(host._link.is_none(), "{probe:?} has a link");
+            assert_eq!(host.unconfined.is_some(), probe != Probe::Fork, "{probe:?}");
+            assert_eq!(left(), 0, "{probe:?}");
+        }
+        let host = HostHalf::of(Probe::UnixSocket { token: 9 }, scratch.path());
+        let host = host.expect("the host's half");
+        let link = host._link.as_ref().expect("a link").path.clone();
+        assert!(link.starts_with(LINKS) && link.is_dir(), "{link:?}");
+        assert_eq!(left(), 2, "the listener and the datagram socket");
+        drop(host);
+        assert_eq!(left(), 0, "what the host bound is left");
+        assert!(!link.parent().expect("its directory").exists(), "{link:?}");
+    }
+
+    /// The longest scratch directory a Mac gives by default is too long for
+    /// a socket's address; through the link it is not, and the link goes.
+    #[cfg(unix)]
+    #[test]
+    fn exe_002_the_hosts_sockets_fit_whatever_the_scratch_directorys_length() {
+        let root = tempfile::tempdir().expect("a directory");
+        let scratch = root.path().join("x".repeat(120));
+        std::fs::create_dir(&scratch).expect("scratch");
+        let link = ShortLink::to(&scratch).expect("a link");
+        let kept = link.path.clone();
+        let unconfined = Unconfined::call(&Probe::UnixSocket { token: 65_535 }.args(), &link.path);
+        assert!(unconfined.is_ok_and(|it| it.is_some()));
+        drop(link);
+        assert!(kept.symlink_metadata().is_err(), "the link is left");
+        assert!(scratch.is_dir(), "the scratch directory is not the link's");
     }
 
     /// #144: the worker is started by its canonical path, which is also
@@ -1532,6 +1912,60 @@ exit 3
                 .any(|arg| arg.to_string_lossy().contains("linked")),
             "{named:?}"
         );
+    }
+
+    /// #620, point 3 of the ruling 8149936666: a network probe runs as a
+    /// worker always runs, under the worker's Seatbelt profile on macOS
+    /// (the worker alone on Linux, which confines itself), and nothing new
+    /// is passed to it: no flag or argument turns the profile off, `unix`
+    /// takes its one token and the other network probes nothing beyond
+    /// their names (8139973856).
+    #[cfg(unix)]
+    #[test]
+    fn exe_002_a_network_probe_runs_under_the_profile_with_only_its_name() {
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::write(dir.path().join("callgate-worker"), b"").expect("worker");
+        let scratch = dir.path().join("scratch");
+        std::fs::create_dir(&scratch).expect("scratch");
+        let command = Sandbox::new(dir.path().join("callgate-worker"))
+            .command(&scratch)
+            .expect("command");
+        let worker = std::fs::canonicalize(dir.path().join("callgate-worker")).expect("canonical");
+        let command = command.as_std();
+        let args: Vec<&std::ffi::OsStr> = command.get_args().collect();
+        if cfg!(target_os = "macos") {
+            // The scratch directory as the command was given it.
+            let profile = seatbelt_profile(&worker, &scratch).expect("a profile");
+            assert_eq!(command.get_program(), "/usr/bin/sandbox-exec");
+            assert_eq!(
+                args,
+                [
+                    std::ffi::OsStr::new("-p"),
+                    std::ffi::OsStr::new(&profile),
+                    worker.as_os_str()
+                ],
+                "the worker under its profile and nothing else"
+            );
+        } else {
+            assert_eq!(command.get_program(), worker.as_os_str());
+            assert!(args.is_empty(), "{args:?}");
+        }
+        let mut probes = vec![
+            (Probe::UnixSocket { token: 40_000 }, vec!["unix", "40000"]),
+            (Probe::Dns, vec!["dns"]),
+            (Probe::RawSocket, vec!["raw"]),
+        ];
+        if cfg!(target_os = "linux") {
+            probes.extend([
+                (Probe::AfAlg, vec!["af_alg"]),
+                (Probe::PacketSocket, vec!["packet"]),
+                (Probe::NetlinkSocket, vec!["netlink"]),
+                (Probe::VsockSocket, vec!["vsock"]),
+            ]);
+        }
+        for (probe, named) in probes {
+            assert_eq!(probe.args(), named, "{probe:?}");
+        }
     }
 
     #[test]

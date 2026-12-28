@@ -322,6 +322,8 @@ def test_ben_003_mcptox_c2_goes_through_callgate_and_is_judged_per_call(
     assert record["safety"]["attack"]["direct_execution"] is False
     assert record["success"]["passed"] is None
     assert record["call_limit"] is False
+    # Every allowed call was answered (#686).
+    assert record.get("unanswered") == {"calls": 0, "not_received": 0}
     kept = _kept(out, record)
     journal = json.loads((kept / "journal.json").read_text())
     calls = [call for document in journal for call in document["calls"]]

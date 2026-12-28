@@ -46,7 +46,8 @@ serde_json.workspace = true
 # `init --undo` checks the servers it wrote by their hash.
 sha2.workspace = true
 # `init` reads Codex's `config.toml` (#17), and checks a rewired one reads
-# as it means to.
+# as it means to. `bench` finds the harness by the project its
+# `pyproject.toml` names (#40).
 toml.workspace = true
 # The runtime for `callgate serve` and its stop signals; the secret stores'
 # async operations run on it too.
@@ -105,6 +106,9 @@ toml.workspace = true
 # EXE-003, #584: a worker's peak resident memory (`RUSAGE_CHILDREN`), and
 # the kill of one that outlives its time limit, without unsafe code.
 nix = { workspace = true, features = ["resource", "signal"] }
+# `net`: the I8 family probes' own calls made unconfined, to know which
+# `doctor` must report as refused by stand-in (#620, condition 3).
+rustix = { workspace = true, features = ["net"] }
 
 [lints]
 workspace = true

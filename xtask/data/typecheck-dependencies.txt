@@ -95,6 +95,7 @@ manyhow
 manyhow-macros
 matchit
 memchr
+memoffset
 monty-macros
 monty-type-checking
 monty-types
