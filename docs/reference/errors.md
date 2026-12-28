@@ -543,7 +543,7 @@ run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 was not resumed: its script cou
 
 ### server_unavailable
 
-The tool's server could not be started or reached, or its connection closed during the call. A server that does not finish starting within its `timeout` is one of these (#477): the reason says it "did not answer within <n> s (`timeout`)".
+The tool's server could not be started or reached, or its connection closed during the call.
 
 ```text
 server_unavailable: The call to `repo__list_issues` failed: server `repo` is unavailable. callgate could not start or reach the server, or the connection closed. The call may or may not have taken effect; check before you repeat it.
@@ -575,6 +575,12 @@ A call a script makes once `serve`'s stop has shut its servers down (#383) is `s
 
 ```text
 server_unavailable: The call to `svc__ping` was not made: callgate is stopping. Its servers are stopped, so nothing was sent. Try again once callgate is running again.
+```
+
+A server that does not finish starting within its `timeout` is one of these too (#477), whether callgate starts it (stdio) or connects to it (HTTP). The reason says that the server did not answer within the limit, in seconds, when callgate started or connected to it, and names the setting (`timeout` in its config); nothing the server wrote is in it:
+
+```text
+server_unavailable: The call to `mute.ping` failed: server `mute` is unavailable. The server did not answer within 1 s when callgate started or connected to it (`timeout` in its config). The call may or may not have taken effect; check before you repeat it.
 ```
 
 ### timeout

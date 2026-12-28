@@ -5285,7 +5285,9 @@ pub(crate) fn dispatch_error(name: &str, error: &DispatchError) -> ModelError {
 /// A call whose server did not answer within `limit` of its start (#477,
 /// criterion 3; the architect's 8128495497 on #612): the reason gives the
 /// limit and the setting's name, a number and a name of callgate's, and
-/// nothing the server wrote. Every other `server_unavailable` keeps the
+/// nothing the server wrote. The one limit covers a stdio server callgate
+/// starts and an HTTP one it connects to, so the reason is true of both
+/// (finding 1 of 8138075864). Every other `server_unavailable` keeps the
 /// one fixed reason ([`shown_error`]).
 fn start_timed_out(name: &str, server: &str, limit: Duration) -> ModelError {
     ModelError::new(
@@ -5295,8 +5297,8 @@ fn start_timed_out(name: &str, server: &str, limit: Duration) -> ModelError {
             the_call(name)
         ),
         format!(
-            "callgate started the server, and it did not answer within {} s \
-             (`timeout` in its config).",
+            "The server did not answer within {} s when callgate started or \
+             connected to it (`timeout` in its config).",
             limit.as_secs_f64()
         ),
         "The call may or may not have taken effect; check before you repeat it.",
