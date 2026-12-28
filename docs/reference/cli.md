@@ -616,6 +616,40 @@ Shows why the gate decides one call as it does: the verdict and its code, the de
 
 A missing `FIXTURES` or `CALL`, an unknown flag or subcommand, and `--config` with a fixture file that names its own policy are usage errors, exit 2.
 
+## `callgate bench`
+
+Starts the benchmark harness, callgate-bench (`bench/` in callgate's repository), against the callgate that was run (#40). `run` and `report` are the harness's own `bench run` and `bench report`; [bench/README.md](../../bench/README.md) says what they take and print. The harness's other commands are not offered here: any other name is a usage error.
+
+```sh
+callgate bench run bench/rounds/pilot.toml --dry-run --json
+callgate bench report results/round-1
+```
+
+- **Where the harness is.** First found wins: `--harness <DIR>`; `$CALLGATE_BENCH`, unless it is empty; `bench/` under the working directory or its nearest parent whose `bench/pyproject.toml` names the project `callgate-bench`. The installed package does not have the harness. A directory that `--harness` or `$CALLGATE_BENCH` names and that is not the harness is refused, and no other is looked for.
+- **How it runs.** `uv run --project <DIR> --locked bench run | report <arguments>`, in the caller's working directory, so a relative path means what it says. [uv](https://docs.astral.sh/uv/) must be on `PATH`; it makes the harness's environment from its lock file, which can download packages the first time.
+- **Arguments.** callgate's own flags (`--harness`, `--json`, `--quiet`, `--color`) come before `run` or `report`. Everything after it goes to the harness as given and in order, `--json` and `--dry-run` included. Two things that come first after `run` or `report` are callgate's: `--help` or `-h`, its own help, and `--`, which is dropped. So `callgate bench run -- --help` is the harness's help. Later ones are the harness's.
+- **The binary under test.** `CALLGATE_BIN` is set to this callgate's path. One that is set already is kept.
+- **Streams and exit status.** stdin, stdout and stderr are the harness's own, so `--quiet` changes nothing there. The exit status is the harness's, `0` to `11`, listed in [bench/README.md](../../bench/README.md). On Unix callgate replaces itself with uv, so there is no second process: a signal sent to it reaches the harness, uv ends the harness on Ctrl-C, SIGTERM and SIGHUP, and callgate leaves nothing running. A SIGKILL ends uv alone and leaves the harness's Python running, and a paid round with it: end a round with Ctrl-C or SIGTERM, and after a SIGKILL end the harness by its own process id.
+- **Keys and cost.** callgate reads no key here, prints no variable's value and reaches nothing itself. The harness gets the caller's environment, keys included, and decides as always whether a round is paid.
+
+### `callgate bench run <ARGUMENTS>`, as `callgate bench [--harness <DIR>] [--json] run <ARGUMENTS>`
+
+The harness's `bench run`: runs a round, or with `--dry-run` prints its plan and calls no model.
+
+### `callgate bench report <ARGUMENTS>`, as `callgate bench [--harness <DIR>] [--json] report <ARGUMENTS>`
+
+The harness's `bench report`: reports on the results of a round.
+
+### Failures
+
+callgate's own, before the harness starts, as text on stderr and, with `--json` before `run` or `report`, as the error document:
+
+| Code | Exit | Meaning |
+|---|---|---|
+| `harness_not_found` | 1 | The harness is in none of the places above, or the directory given is not the harness |
+| `uv_not_found` | 1 | `uv` is not on `PATH` |
+| `io_error` | 1 | `uv` cannot be started, or the working directory cannot be read |
+
 ## `callgate secrets`
 
 Manages secrets in the store that `[secrets] backend` names (CRD-001): `keychain` (the default), `env` or `file`. The config is found in the discovery order above. Without a config, the store is the keychain. `env` and `file` are read-only, so `set` and `rm` fail on them with `read_only`.

@@ -51,6 +51,8 @@ toml.workspace = true
 # The runtime for `callgate serve` and its stop signals; the secret stores'
 # async operations run on it too.
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "macros"] }
+# `bench` finds the harness by the project its `pyproject.toml` names (#40).
+toml.workspace = true
 # `callgate serve`'s logs on stderr (#103): the start line, and the
 # subscriber every crate's lines go through.
 tracing.workspace = true
