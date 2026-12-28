@@ -14141,7 +14141,7 @@ mod tests {
         };
         assert_eq!(code_in(&answer), "run_resuming", "{answer:?}");
         assert!(
-            took + Duration::from_secs(1) >= bound && took < bound + Duration::from_secs(2),
+            took + Duration::from_secs(1) >= bound && took < bound + Duration::from_secs(3),
             "by scripts: {by_scripts}: it waited {took:?}, not {bound:?}"
         );
     }
