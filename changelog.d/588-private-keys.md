@@ -14,3 +14,6 @@
   a client is told no longer names the repeated key, on stdio or over HTTP, and an
   HTTP refusal of a message whose `id` cannot be told leaves `id` out, as MCP's schema allows, where
   it was `null` (#588).
+- A call that needs an approval and whose request cannot be stored and read back has a result in the
+  journal: `failed`, with the code its caller got (`invalid_arguments`). It had none, so `callgate
+  runs show` could not say how it ended (#588).
