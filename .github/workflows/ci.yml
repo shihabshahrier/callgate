@@ -36,7 +36,7 @@ on:
     types: [opened, synchronize, reopened]
   push:
     branches: [main]
-  # A dispatch runs the whole pass and the macOS and Windows tests.
+  # A dispatch runs the whole pass and the macOS tests.
   workflow_dispatch:
 
 permissions: {}
@@ -686,9 +686,9 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
 
-  # macOS and Windows build and run the whole suite themselves, on pushes to
-  # main and on a dispatch, after the pass so they never add to its jobs at
-  # once. A platform that fails shows as a failed job.
+  # macOS builds and runs the whole suite itself, on pushes to main and on a
+  # dispatch, after the pass so it never adds to its jobs at once. A platform
+  # that fails shows as a failed job. Windows comes after v0.1 (#617).
   platforms:
     needs: [pass]
     if: ${{ !cancelled() && github.event_name != 'pull_request' }}
@@ -696,7 +696,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, windows-2025]
+        os: [macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     permissions:
