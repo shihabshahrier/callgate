@@ -1983,6 +1983,24 @@ fn warnings(document: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Whether `warning` is the first lock's, for a server that did not list its
+/// tools (CON-004, `write_first_lock`), matched by the product's own words.
+fn is_first_lock_warning(warning: &str) -> bool {
+    warning.starts_with("server `") && warning.contains("did not list its tools, so none is pinned")
+}
+
+/// `warnings`, less the first lock's entries for servers that did not list
+/// their tools. A fixture's servers never start, so each gets one; the
+/// tests that count warnings or expect none read this (8151063400 on #17).
+/// `con_002_the_first_lock_warns_once_for_each_imported_server_that_cannot_list_its_tools`
+/// keeps those entries in view.
+fn warnings_outside_first_lock(document: &Value) -> Vec<String> {
+    warnings(document)
+        .into_iter()
+        .filter(|w| !is_first_lock_warning(w))
+        .collect()
+}
+
 fn write_text(path: &Path, text: &str) {
     std::fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
     std::fs::write(path, text).expect("write");
@@ -2154,7 +2172,7 @@ fn con_002_imports_codex_servers_into_a_valid_callgate_toml() {
     // Codex's own timeouts are not imported, and silently (8111388586).
     for field in ["startup_timeout_sec", "tool_timeout_sec"] {
         assert!(servers["docs"].get(field).is_none() && servers["figma"].get(field).is_none());
-        let named: Vec<String> = warnings(&document(&result))
+        let named: Vec<String> = warnings_outside_first_lock(&document(&result))
             .into_iter()
             .filter(|w| w.contains(field))
             .collect();
@@ -2558,7 +2576,7 @@ fn con_002_a_codex_tool_limit_is_not_imported_and_is_named_in_warnings(
     let limited = &servers(&machine.callgate_toml())["limited"];
     assert_eq!(limited["command"], "limited-mcp");
     assert!(limited.get(field).is_none(), "{limited}");
-    let named: Vec<String> = warnings(&document(&result))
+    let named: Vec<String> = warnings_outside_first_lock(&document(&result))
         .into_iter()
         .filter(|w| w.contains("limited") && w.contains(field))
         .collect();
@@ -3145,7 +3163,10 @@ fn con_002_vscodes_dev_and_an_unset_sandbox_are_not_imported_silently() {
     let plain = &servers(&machine.callgate_toml())["plain"];
     assert_eq!(plain["command"], "plain-mcp");
     // Silently: the server has only silent fields, so no warning at all.
-    assert_eq!(warnings(&document(&result)), Vec::<String>::new());
+    assert_eq!(
+        warnings_outside_first_lock(&document(&result)),
+        Vec::<String>::new()
+    );
     for field in ["dev", "sandboxEnabled"] {
         assert!(plain.get(field).is_none(), "{plain}");
         assert!(!result.stderr.contains(field), "{field}: {}", result.stderr);
@@ -3166,7 +3187,7 @@ fn con_002_vscode_servers_left_in_settings_json_are_warned_about_and_not_importe
     let result = machine.init(&["--json"]);
 
     assert_eq!(result.code, Some(0), "{}", result.stderr);
-    let named: Vec<String> = warnings(&document(&result))
+    let named: Vec<String> = warnings_outside_first_lock(&document(&result))
         .into_iter()
         .filter(|w| w.contains("settings.json"))
         .collect();
@@ -3200,7 +3221,7 @@ fn con_002_an_unreadable_vscode_settings_json_is_one_warning_not_a_failure() {
     let result = machine.init(&["--json"]);
 
     assert_eq!(result.code, Some(0), "{}", result.stderr);
-    let named: Vec<String> = warnings(&document(&result))
+    let named: Vec<String> = warnings_outside_first_lock(&document(&result))
         .into_iter()
         .filter(|w| w.contains("settings.json"))
         .collect();
@@ -3358,7 +3379,7 @@ fn con_002_a_codex_server_with_two_tool_limits_gives_one_warning_for_each() {
     let result = machine.init(&["--json"]);
 
     assert_eq!(result.code, Some(0), "{}", result.stderr);
-    let named: Vec<String> = warnings(&document(&result))
+    let named: Vec<String> = warnings_outside_first_lock(&document(&result))
         .into_iter()
         .filter(|w| w.contains("limited"))
         .collect();
@@ -3396,7 +3417,7 @@ fn con_002_a_shared_files_warnings_are_given_once() {
         line.contains("Claude Code") && line.contains("VS Code"),
         "read for one client only: {line}"
     );
-    let named: Vec<String> = warnings(&document(&result))
+    let named: Vec<String> = warnings_outside_first_lock(&document(&result))
         .into_iter()
         .filter(|w| w.contains("old-events"))
         .collect();
@@ -3435,7 +3456,7 @@ fn con_002_the_copilot_files_tool_list_is_warned_about_unless_it_is_every_tool(
     let tracker = &servers(&machine.callgate_toml())["tracker"];
     assert_eq!(tracker["command"], "tracker-mcp");
     assert!(tracker.get("tools").is_none(), "{tracker}");
-    let named: Vec<String> = warnings(&document(&result))
+    let named: Vec<String> = warnings_outside_first_lock(&document(&result))
         .into_iter()
         .filter(|w| w.contains("tools"))
         .collect();
@@ -3479,7 +3500,7 @@ fn con_002_the_copilot_files_types_are_imported_as_its_page_maps_them() {
         "https://mcp.context7.example/mcp"
     );
     assert_eq!(servers["events"]["url"], "https://events.example/sse");
-    let named: Vec<String> = warnings(&document(&result))
+    let named: Vec<String> = warnings_outside_first_lock(&document(&result))
         .into_iter()
         .filter(|w| w.contains("events"))
         .collect();
@@ -3506,7 +3527,7 @@ fn con_002_a_vscode_sse_server_is_imported_by_todays_legacy_sse_rule() {
         servers(&machine.callgate_toml())["events"]["url"],
         "https://events.example/sse"
     );
-    let named: Vec<String> = warnings(&document(&result))
+    let named: Vec<String> = warnings_outside_first_lock(&document(&result))
         .into_iter()
         .filter(|w| w.contains("events"))
         .collect();
@@ -3796,7 +3817,10 @@ fn con_002_codexs_other_own_fields_are_not_imported_silently() {
     let plain = &servers(&machine.callgate_toml())["plain"];
     assert_eq!(plain["command"], "plain-mcp");
     // Silently: the server has only silent fields, so no warning at all.
-    assert_eq!(warnings(&document(&result)), Vec::<String>::new());
+    assert_eq!(
+        warnings_outside_first_lock(&document(&result)),
+        Vec::<String>::new()
+    );
     for field in FIELDS {
         assert!(plain.get(field).is_none(), "{plain}");
         assert!(!result.stderr.contains(field), "{field}: {}", result.stderr);
@@ -4069,7 +4093,7 @@ fn con_002_a_settings_json_without_mcp_servers_gives_no_warning(#[case] settings
     let result = machine.init(&["--json"]);
 
     assert_eq!(result.code, Some(0), "{}", result.stderr);
-    let named: Vec<String> = warnings(&document(&result))
+    let named: Vec<String> = warnings_outside_first_lock(&document(&result))
         .into_iter()
         .filter(|w| w.contains("settings.json"))
         .collect();
@@ -4267,7 +4291,7 @@ fn con_002_a_github_mcp_json_is_warned_about_on_a_vscode_run_and_not_imported() 
     );
     let before = std::fs::read(&github).expect("read");
     let about_it = |run: &Run| -> Vec<String> {
-        warnings(&document(run))
+        warnings_outside_first_lock(&document(run))
             .into_iter()
             .filter(|w| w.contains(".github"))
             .collect()
@@ -4343,7 +4367,7 @@ fn con_002_codex_profile_files_with_servers_are_warned_about_and_not_read() {
         servers.keys().map(String::as_str).collect::<Vec<_>>(),
         ["docs", "figma"]
     );
-    let all = warnings(&document(&result));
+    let all = warnings_outside_first_lock(&document(&result));
     let about = |name: &str| -> Vec<&String> { all.iter().filter(|w| w.contains(name)).collect() };
     let review_named = about("review.config.toml");
     assert_eq!(review_named.len(), 1, "{all:?}");
@@ -4398,5 +4422,48 @@ fn dx_001_a_client_file_with_the_number_key_is_refused_unchanged() {
         );
         assert_eq!(machine.client_files(), before, "{object}");
         assert!(!machine.callgate_toml().exists(), "{object}");
+    }
+}
+
+/// 8151063400 on #17: the first lock's warning has a row of its own, since
+/// the tests that count warnings leave it out. Two imported servers that
+/// cannot start: `warnings` holds exactly one first-lock entry for each,
+/// naming it and the three commands that pin its tools once it starts.
+#[test]
+fn con_002_the_first_lock_warns_once_for_each_imported_server_that_cannot_list_its_tools() {
+    let machine = Machine::new();
+    write_json(
+        &machine.claude_project(),
+        &json!({"mcpServers": {
+            "alpha": {"command": "callgate-test-no-such-alpha"},
+            "beta": {"command": "callgate-test-no-such-beta"}
+        }}),
+    );
+
+    let result = machine.init(&["--json"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let first_lock: Vec<String> = warnings(&document(&result))
+        .into_iter()
+        .filter(|w| is_first_lock_warning(w))
+        .collect();
+    assert_eq!(first_lock.len(), 2, "{first_lock:?}");
+    for name in ["alpha", "beta"] {
+        let about: Vec<&String> = first_lock
+            .iter()
+            .filter(|w| w.contains(&format!("`{name}`")))
+            .collect();
+        assert_eq!(about.len(), 1, "{name}: {first_lock:?}");
+        for command in [
+            "callgate tools list",
+            "callgate tools diff",
+            "callgate tools accept",
+        ] {
+            assert!(
+                about[0].contains(command),
+                "{name}, {command}: {}",
+                about[0]
+            );
+        }
     }
 }
