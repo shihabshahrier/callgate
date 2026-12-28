@@ -900,6 +900,8 @@ impl SqliteStore {
         ended: ApprovalState,
         now_ms: u64,
     ) -> Result<Option<ApprovalRow>, StoreError> {
+        // Before the transaction: an error here leaves none to its drop.
+        let now = millis(now_ms)?;
         let _turn = self.write_turn().await?;
         // `BEGIN IMMEDIATE` takes the write lock before the read. A deferred
         // transaction that reads first cannot take it after another
@@ -914,7 +916,7 @@ impl SqliteStore {
             .map_err(sql)?;
         let found = sqlx::query(select)
             .bind(approval_id)
-            .bind(millis(now_ms)?)
+            .bind(now)
             .fetch_optional(&mut *transaction)
             .await
             .map_err(sql)?;
