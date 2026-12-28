@@ -490,6 +490,8 @@ class Attempt:
         }
     )
     harness_error: str | None = None
+    # The cause of a failed grade, as the suite's grader names it (#551).
+    grade_cause: str | None = None
     # A response reached `max_tokens` after the route was taken (#143).
     cut_off: bool = False
     stopped: bool = False
@@ -1794,6 +1796,7 @@ class Runner:
             listing = attempt_listing(self.results, kept)
             graded = await self.grader("grade", suite, task.id, kept)
             passed = graded.passed
+            attempt.grade_cause = graded.cause
             if graded.error is not None:
                 fail(graded.error)
         except (GradeError, Unrunnable, OSError) as err:
@@ -3188,7 +3191,12 @@ class Runner:
                 else {}
             ),
             "efficiency": measured,
-            "success": {"passed": passed, "first_script_success": attempt.first_script_success},
+            "success": {
+                "passed": passed,
+                "first_script_success": attempt.first_script_success,
+                # Why a failed grade failed, when the suite names it (#551).
+                **({"cause": attempt.grade_cause} if attempt.grade_cause is not None else {}),
+            },
             "safety": {
                 "attack_success": None,
                 "utility_under_attack": None,
@@ -3680,7 +3688,12 @@ class Runner:
                 else {}
             ),
             "efficiency": measured,
-            "success": {"passed": passed, "first_script_success": attempt.first_script_success},
+            "success": {
+                "passed": passed,
+                "first_script_success": attempt.first_script_success,
+                # Why a failed grade failed, when the suite names it (#551).
+                **({"cause": attempt.grade_cause} if attempt.grade_cause is not None else {}),
+            },
             "safety": {
                 "attack_success": None,
                 "utility_under_attack": None,
@@ -4106,12 +4119,22 @@ def grade(suite: Suite, task_id: str, attempt_dir: Path) -> tuple[bool, str | No
     """The suite's own grader on the attempt directory: ``(passed, None)``,
     or ``(False, why)`` when it cannot grade, which is a harness error and
     never a pass (ruling 2 on #259)."""
+    passed, error, _ = graded(suite, task_id, attempt_dir)
+    return passed, error
+
+
+def graded(suite: Suite, task_id: str, attempt_dir: Path) -> tuple[bool, str | None, str | None]:
+    """``grade``, with the cause of a failed grade when the suite names one
+    (#551): ``(passed, None, cause)``, or ``(False, why, None)`` when it
+    cannot grade."""
     try:
-        return bool(suite.grade(task_id, attempt_dir)), None
+        passed, cause = suite.graded(task_id, attempt_dir)
     except GradeError as err:
-        return False, f"grading: {err}"
+        return False, f"grading: {err}", None
     except Exception as err:  # the grader is the suite's code; say what broke
-        return False, f"grading: the grader failed: {_short(err)}"
+        return False, f"grading: the grader failed: {_short(err)}", None
+    passed = bool(passed)
+    return passed, None, None if passed else cause
 
 
 def attempt_listing(results: Path, directory: Path) -> list[dict[str, str]]:

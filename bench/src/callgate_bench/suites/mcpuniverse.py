@@ -22,10 +22,12 @@ from typing import Any
 
 from callgate_bench.containers import ServerSpec
 from callgate_bench.suites.base import GradeError, Suite, SuiteTask
-from callgate_bench.suites.yahoo import RECORDING, yahoo
+from callgate_bench.suites.yahoo import RECORDING, Replay, yahoo
 
 ANSWER = "answer.txt"
 _IMPORT = threading.Lock()
+# The cause the last `grade` in this thread found, for `graded` (#551).
+_SAID = threading.local()
 
 
 # MCP-Universe's servers, run as its mcp/configs/server_list.json runs them at
@@ -115,10 +117,12 @@ class McpUniverse(Suite):
             functions.FunctionResult,
         )
 
-    def _evaluate(self, task: SuiteTask, answer: str) -> bool:
+    def _evaluate(self, task: SuiteTask, answer: str, requests: Replay) -> tuple[bool, str | None]:
+        """The task's evaluators on ``answer``: whether it passed, and the
+        cause of a fail when a comparison could not read the answer."""
         evaluation, comparison, result_type = self._functions()
 
-        async def run() -> bool:
+        async def run() -> tuple[bool, str | None]:
             for evaluator in task.meta["evaluators"]:
                 if evaluator.get("func") != "json":
                     raise GradeError(
@@ -130,13 +134,46 @@ class McpUniverse(Suite):
                 try:
                     decoded = await evaluation["json"](result_type(result=answer))
                 except (ValueError, AssertionError):
-                    return False
-                passed, _reason = await comparison[evaluator["op"]](
-                    decoded.result, evaluator.get("value"), evaluator.get("op_args")
-                )
+                    return False, None
+                op = evaluator["op"]
+                # A comparison MCP-Universe does not have, or one that gives
+                # no (passed, reason) pair, is the harness's: neither is the
+                # answer's (E2 of the architect's read of #560).
+                try:
+                    compare = comparison[op]
+                except KeyError:
+                    raise GradeError(
+                        f"mcp-universe: the task names a comparison MCP-Universe does not have:"
+                        f" {op!r}"
+                    ) from None
+                try:
+                    got = await compare(
+                        decoded.result, evaluator.get("value"), evaluator.get("op_args")
+                    )
+                except GradeError:
+                    raise
+                except Exception as error:
+                    # A request of the grader's own failed (live) or is not
+                    # in the recording (replay): the harness's, whatever the
+                    # comparison raised after it (#551, criterion 3).
+                    if requests.failed or requests.missing:
+                        raise
+                    # The comparison could not read the answer (a number, a
+                    # list, a string or null where it expects an object): the
+                    # model's failed answer. MCP-Universe's own evaluator
+                    # counts any exception as failed, "Execution error"
+                    # (`Evaluator.evaluate`, mcpuniverse/evaluator/
+                    # evaluator.py lines 131 to 151 at the pin); the adapter
+                    # follows it. The cause names the comparison and the
+                    # exception's class, never its text, which can hold the
+                    # answer or a market value (X1 of the review of #450).
+                    return False, f"{op} raised {type(error).__name__}"
+                if not (isinstance(got, tuple) and len(got) == 2):
+                    raise GradeError(f"mcp-universe: {op} gave no (passed, reason) pair")
+                passed, _reason = got
                 if not passed:
-                    return False
-            return True
+                    return False, None
+            return True, None
 
         return asyncio.run(run())
 
@@ -164,15 +201,38 @@ class McpUniverse(Suite):
                 f"mcp-universe: the graders' recording failed: {type(error).__name__}: {error}"
             ) from error
 
-    def record(self, task_id: str, attempt_dir: Path) -> bool:
+    def record(self, task_id: str, attempt_dir: Path) -> tuple[bool, str | None]:
         """Grades live, writing the graders' responses to the attempt's
-        recording (during a real run)."""
+        recording (during a real run): the grade and its cause, as
+        ``graded`` gives them on the recording."""
         task = self.task(task_id)
         answer = (Path(attempt_dir) / ANSWER).read_text(encoding="utf-8")
-        with yahoo("record", Path(attempt_dir) / RECORDING):
-            return self._evaluate(task, answer)
+        with yahoo("record", Path(attempt_dir) / RECORDING) as requests:
+            graded = self._evaluate(task, answer, requests)
+        # A request failed and the comparison said nothing of it: the grade
+        # rests on data the grader did not get, so it is the harness's, as
+        # a replay of the recording says (E3 of the architect's read of
+        # #560).
+        if requests.failed:
+            raise GradeError(
+                f"mcp-universe: {len(requests.failed)} of the grader's requests failed, the first"
+                f" {requests.failed[0]}"
+            )
+        return graded
+
+    def graded(self, task_id: str, attempt_dir: Path) -> tuple[bool, str | None]:
+        """``grade``, with the cause it found (#551). ``grade`` stays the
+        one entry point, so a stand-in for it is what the runner runs."""
+        _SAID.cause = None
+        passed = self.grade(task_id, attempt_dir)
+        return passed, None if passed else _SAID.cause
 
     def grade(self, task_id: str, attempt_dir: Path) -> bool:
+        passed, _SAID.cause = self._replayed(task_id, attempt_dir)
+        return passed
+
+    def _replayed(self, task_id: str, attempt_dir: Path) -> tuple[bool, str | None]:
+        """The grade and its cause on the attempt's recording, offline."""
         task = self.task(task_id)
         try:
             answer = (Path(attempt_dir) / ANSWER).read_text(encoding="utf-8")
@@ -180,7 +240,7 @@ class McpUniverse(Suite):
             raise GradeError(f"mcp-universe: the attempt has no {ANSWER}: {error}") from error
         with yahoo("replay", Path(attempt_dir) / RECORDING) as replay:
             try:
-                passed = self._evaluate(task, answer)
+                graded = self._evaluate(task, answer, replay)
             except GradeError:
                 raise
             except Exception as error:
@@ -192,4 +252,9 @@ class McpUniverse(Suite):
                 f"mcp-universe: the recording does not hold {len(replay.missing)} of the grader's"
                 f" requests, the first {replay.missing[0]}"
             )
-        return passed
+        if replay.failed:
+            raise GradeError(
+                f"mcp-universe: the recording holds {len(replay.failed)} of the grader's requests"
+                f" that failed, the first {replay.failed[0]}"
+            )
+        return graded
