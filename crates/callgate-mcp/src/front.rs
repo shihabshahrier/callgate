@@ -1267,9 +1267,9 @@ fn dns_rebinding_checked(
     }
 }
 
-/// A client's POST whose JSON repeats a key in one of its objects, or nests
-/// too deep, is refused as an invalid request (`-32600`, HTTP 400) before
-/// rmcp reads it, and nothing of it reaches a server (TRU-003, the ruling on
+/// A client's POST whose JSON repeats a key in one of its objects, has a key
+/// serde_json keeps for itself (#588), or nests too deep, is refused as an
+/// invalid request (`-32600`, HTTP 400) before rmcp reads it, and nothing of it reaches a server (TRU-003, the ruling on
 /// #336). The `Host` and `Origin` are checked first, as rmcp checks them, so
 /// no web page the Origin check stops reaches the scan, and the body is read
 /// only up to rmcp's 4 MiB bound (F5 of the architect's review of #339);
