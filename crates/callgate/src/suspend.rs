@@ -468,6 +468,8 @@ pub(crate) struct StoredAs {
     /// The `live_until_ms` it was stored with: what the live run's own
     /// claim of it carries (#589).
     pub(crate) live_until_ms: u64,
+    /// When it was stored: its live wait is counted from here (#630).
+    pub(crate) stored_at: std::time::Instant,
 }
 
 /// A stored run a claimer took ([`Suspensions::take_seen`]).
@@ -1663,18 +1665,18 @@ impl Suspensions {
         // is left of its wall time, plus the short wait, which does not
         // count against it (N2 of the re-check of #291), plus a claim's
         // grace for the run's own end, its last records (F3 of the re-check
-        // at `fc0021d5`). A script waiting for its plan runs in no worker:
-        // its row is stored free, as #419 stores it, until a plan wait is
-        // held to `live_until_ms` too (what is left of #397's criterion 7).
+        // at `fc0021d5`). A script waiting for its plan runs in no worker,
+        // so its row is held for its wait and the grace alone (#630): no
+        // sweep, resume or retry takes the run under the call that waits.
         let wait_ms = u64::try_from(self.short_wait.as_millis()).unwrap_or(u64::MAX);
-        let live_until_ms = if plan {
-            0
-        } else {
-            self.now_ms()
-                .saturating_add(snapshot.limits.duration_ms)
-                .saturating_add(wait_ms)
-                .saturating_add(callgate_journal::LEASE_GRACE_MS)
-        };
+        let run_ms = if plan { 0 } else { snapshot.limits.duration_ms };
+        // Both read here: the live wait ends before the hold does.
+        let stored_at = std::time::Instant::now();
+        let live_until_ms = self
+            .now_ms()
+            .saturating_add(run_ms)
+            .saturating_add(wait_ms)
+            .saturating_add(callgate_journal::LEASE_GRACE_MS);
         let row = SuspendedRow {
             run_id: snapshot.run_id.clone(),
             user: snapshot.user.clone(),
@@ -1744,6 +1746,7 @@ impl Suspensions {
         Ok(Some(StoredAs {
             mark: row.mark().to_vec(),
             live_until_ms: row.live_until_ms,
+            stored_at,
             approval_id: row.approval_id,
         }))
     }
@@ -2321,11 +2324,16 @@ impl<'a> Suspend<'a> {
         self.short_wait().is_zero()
     }
 
-    /// The run's live wait for a person, from now: its short wait, or
-    /// until `serve` stops (#383).
+    /// The run's live wait for a person: its short wait, or until `serve`
+    /// stops (#383). It is counted from when the run was stored, as the
+    /// row's `live_until_ms` is, so a request that is slow to go out never
+    /// makes the wait outlive that hold (#630).
     pub(crate) fn live_wait(&self) -> LiveWait {
-        self.suspensions
-            .live_wait(std::time::Instant::now() + self.short_wait())
+        let from = self
+            .stored
+            .stored_here()
+            .map_or_else(std::time::Instant::now, |stored| stored.stored_at);
+        self.suspensions.live_wait(from + self.short_wait())
     }
 }
 
