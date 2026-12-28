@@ -2392,4 +2392,142 @@ mod tests {
         assert_eq!(metrics.busy, 0, "{metrics:?}");
         assert!(metrics.last_start > Duration::ZERO, "{metrics:?}");
     }
+
+    // --- #653: a run dropped before it concluded leaves no worker to reuse ---
+
+    /// The pid of the pool's one idle worker, if one is idle.
+    fn idle_pid(pool: &WorkerPool) -> Option<u32> {
+        pool.inner.state().idle.front().and_then(Worker::pid)
+    }
+
+    /// Whether process `pid` is still there.
+    fn exists(pid: u32) -> bool {
+        i32::try_from(pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+            .is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok())
+    }
+
+    /// Never answers a call: the worker waits for its result.
+    struct NeverAnswers;
+
+    impl ToolHost for NeverAnswers {
+        async fn call(&self, _: u64, _: &str, _: Map<String, Value>, _: Position) -> ToolOutcome {
+            std::future::pending().await
+        }
+
+        fn output(&self, _: Stream, _: &str) {}
+    }
+
+    /// Panics in its side of a call, as a bug in the gate, the journal or
+    /// the dispatcher would, inside the task that drives the run.
+    struct Panics;
+
+    impl ToolHost for Panics {
+        async fn call(&self, _: u64, _: &str, _: Map<String, Value>, _: Position) -> ToolOutcome {
+            panic!("#653: the host's side of a call panicked");
+        }
+
+        fn output(&self, _: Stream, _: &str) {}
+    }
+
+    /// A script that computes for about two seconds, then prints; a run of
+    /// it dropped early leaves it computing in its worker.
+    const COMPUTES_THEN_PRINTS: &str =
+        "x = 0\nfor i in range(3000000):\n    x = (x + i) % 1000003\nprint(\"earlier\", x)\n";
+
+    /// #653: in a pool of one, `start` drives a run in a spawned task, and
+    /// `drop_it` ends that task before the run concluded (an abort, or a
+    /// panic inside it that tokio catches). After it the worker is not idle,
+    /// its pid is gone within 2 s, the kill is counted (`killed_stopped`),
+    /// and the next run is served by another pid and gets its own output
+    /// and nothing of the earlier script's.
+    async fn a_dropped_run_leaves_no_worker_to_reuse<H: ToolHost + Send + Sync + 'static>(
+        code: &str,
+        host: H,
+        abort: bool,
+    ) {
+        let (pool, _root) = pool(1).await;
+        let first = idle_pid(&pool).expect("the pool's one worker is idle");
+        let request = RunRequest::new("run-dropped", Language::Python, code)
+            .tools(STUBS, names())
+            .limits(Limits {
+                duration_ms: 60_000,
+                ..DEFAULT_LIMITS
+            });
+        let running = tokio::spawn({
+            let pool = pool.clone();
+            async move { pool.run(request, &host).await }
+        });
+        // The run has its worker and its script is under way.
+        let began = Instant::now();
+        while pool.metrics().busy == 0 {
+            assert!(
+                began.elapsed() < Duration::from_secs(10),
+                "the run never took its worker"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if abort {
+            running.abort();
+        }
+        let ended = tokio::time::timeout(Duration::from_secs(10), running)
+            .await
+            .expect("the run's task ended");
+        assert!(ended.is_err(), "the run concluded: {ended:?}");
+        assert_ne!(
+            idle_pid(&pool),
+            Some(first),
+            "the dropped run's worker went back to the idle list"
+        );
+        let gone = Instant::now();
+        while exists(first) && gone.elapsed() < Duration::from_secs(2) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !exists(first),
+            "the dropped run's worker ({first}) is still there 2 s after"
+        );
+        assert_eq!(pool.metrics().killed_stopped, 1, "{:?}", pool.metrics());
+
+        let host = Host::default();
+        let next = RunRequest::new("run-next", Language::Python, "print(\"own\")");
+        let outcome = tokio::time::timeout(Duration::from_secs(30), pool.run(next, &host))
+            .await
+            .expect("the next run ended")
+            .expect("the next run ran");
+        assert!(matches!(outcome, RunOutcome::Done { .. }), "{outcome:?}");
+        assert_eq!(*host.output.lock().expect("output"), "own\n");
+        let served = idle_pid(&pool).expect("the next run's worker is idle again");
+        assert_ne!(
+            served, first,
+            "the next run was served by the dropped run's worker"
+        );
+    }
+
+    #[tokio::test]
+    async fn exe_002_653_a_run_dropped_while_its_script_computes_leaves_no_worker_to_reuse() {
+        a_dropped_run_leaves_no_worker_to_reuse(COMPUTES_THEN_PRINTS, Host::default(), true).await;
+    }
+
+    #[tokio::test]
+    async fn exe_002_653_a_run_dropped_while_a_call_is_out_leaves_no_worker_to_reuse() {
+        a_dropped_run_leaves_no_worker_to_reuse(
+            "repo.list_issues(owner=\"a\")\nprint(\"earlier\")\n",
+            NeverAnswers,
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn exe_002_653_a_run_dropped_by_a_panic_in_its_host_leaves_no_worker_to_reuse() {
+        a_dropped_run_leaves_no_worker_to_reuse(
+            "repo.list_issues(owner=\"a\")\nprint(\"earlier\")\n",
+            Panics,
+            false,
+        )
+        .await;
+    }
 }

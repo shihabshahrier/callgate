@@ -808,6 +808,13 @@ impl fmt::Debug for Worker {
 }
 
 impl Worker {
+    /// Its process id, for tests that follow one worker through the pool
+    /// (#653).
+    #[cfg(test)]
+    pub(crate) fn pid(&self) -> Option<u32> {
+        self.child.id()
+    }
+
     /// Whether the process is still running.
     pub(crate) fn is_alive(&mut self) -> bool {
         self.child.is_alive()
