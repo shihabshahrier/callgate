@@ -752,6 +752,53 @@ async fn con_001_a_start_past_its_timeout_tells_the_model_the_limit_and_the_sett
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }
 
+/// The reason the model gets for a start past its `timeout`: true for a
+/// server callgate starts and for one it connects to (finding 1 of the
+/// architect's read of #612, 8138075864).
+const START_TIMED_OUT: &str = "The server did not answer within 1 s when callgate started or connected to it \
+     (`timeout` in its config).";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_001_an_http_start_past_its_timeout_tells_the_model_the_limit_and_the_setting() {
+    // #477, finding 1 of 8138075864: the start's one limit covers an HTTP
+    // server, which callgate does not start. `deaf` accepts every
+    // connection and never answers, with `timeout = "1s"`: `deaf.ping` is
+    // `server_unavailable`, and its reason, true for both transports, gives
+    // the limit and the setting's name.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}/mcp", listener.local_addr().expect("address"));
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming() {
+            match stream {
+                Ok(stream) => held.push(stream),
+                Err(_) => break,
+            }
+        }
+    });
+    let setup = Setup::new();
+    setup.config(
+        "code",
+        &format!("[server.deaf]\nurl     = {url:?}\ntimeout = \"1s\"\n"),
+    );
+    let (child, client) = setup.serve(&[]).await;
+    let answer = call(
+        &client,
+        "call_tool",
+        json!({"tool": "deaf.ping", "arguments": {}}),
+    )
+    .await;
+    stop(child, client).await;
+    let mut wrong = problems(&answer, "server_unavailable");
+    if answer.structured["reason"] != START_TIMED_OUT {
+        wrong.push(format!(
+            "the reason is {}, not {START_TIMED_OUT:?}",
+            answer.structured["reason"]
+        ));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dx_002_callgate_s_own_errors_name_no_host_path_and_no_internals() {
     // A server whose command does not exist, a server that crashes, and a
