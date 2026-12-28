@@ -8813,6 +8813,51 @@ async fn app_006_a_plans_unavailable_wait_that_cannot_claim_leaves_its_run_store
     stop(child, client).await;
 }
 
+/// The other half of the ruling 8129675489 on #588: a wait that cannot go on,
+/// since another process claimed its run first, leaves its client the
+/// request it handed out. The request is taken back only by the wait that
+/// won the claim.
+#[rstest::rstest]
+#[case::a_call(false)]
+#[case::a_plan(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_wait_whose_run_another_claimed_leaves_its_request(#[case] plan: bool) {
+    let setup = Setup::with_channels(MCP, "0s", false, "");
+    let asks = if plan {
+        execute(SEEDED)
+    } else {
+        // As above: the stage is for the call's request.
+        let (child, client) = setup.serve_as(answering_client(), &[]).await;
+        let past_plan = seeded_plan(&client).await;
+        stop(child, client).await;
+        past_plan
+    };
+    let (holds, hook) = hold_hook(&setup, "sent_out");
+    let (child, client) = setup
+        .serve_as(answering_client(), &[("CALLGATE_TEST_STORE", &hook)])
+        .await;
+    let mut asking = Box::pin(once(&client, asks));
+    unanswered_while_held(asking.as_mut(), &holds, "sent_out").await;
+    let (_, run_id) = setup.one_pending().await;
+    // Another process's claim, whose lease has not passed.
+    let claimed = "UPDATE suspended SET taken = 1, claimer = 'another', \
+                   lease_until_ms = 9000000000000 WHERE run_id = ?1";
+    edit_store(setup.path(), claimed, &[&run_id]).await;
+    setup.set_clock("2031-05-06T08:30:00Z");
+    release_stage(&holds, "sent_out");
+    let answer = asking.await;
+    let ends = entries_of(
+        setup.path(),
+        &run_id,
+        callgate_journal::EntryKind::RunFinished,
+    );
+    assert_eq!(ends.await, Vec::<Value>::new(), "the run's end: {answer:?}");
+    let (message, _) = the_request(&input_required(answer));
+    assert_eq!(message.contains("Plan approval needed"), plan, "{message}");
+    assert_eq!(setup.received("refund"), 0);
+    stop(child, client).await;
+}
+
 /// Runs `sql` on the store in `dir`, on a connection of the test's own.
 async fn edit_store(dir: &Path, sql: &'static str, binds: &[&str]) {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
