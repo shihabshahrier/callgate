@@ -248,6 +248,9 @@ enum StoreErrorKind {
     /// An approval request's row was not written, since it would not read
     /// back (#588).
     Unstorable,
+    /// The store's format is newer than this build reads
+    /// ([`newer`](StoreError::newer)).
+    Newer,
 }
 
 /// Why the store at `path` may not be opened (#299, as ruled): one of its
@@ -399,6 +402,28 @@ impl StoreError {
     /// taken ([`index_taken`](Self::index_taken)).
     pub fn is_index_taken(&self) -> bool {
         self.kind == StoreErrorKind::IndexTaken
+    }
+
+    /// The store at `path` refused at its open, because it has format
+    /// `found` and this build reads none past
+    /// [`STORE_FORMAT`](crate::STORE_FORMAT) (#531). Nothing in it was read
+    /// or changed.
+    pub(crate) fn newer(path: &Path, found: i64) -> Self {
+        Self::of(
+            format!(
+                "the store {} has format {found}, and this callgate reads formats up to {}: use \
+                 the callgate that wrote it, or a newer one",
+                path.display(),
+                crate::STORE_FORMAT
+            ),
+            StoreErrorKind::Newer,
+        )
+    }
+
+    /// Whether the store's format is newer than this build reads: the
+    /// CLI's `store_newer`.
+    pub fn is_newer(&self) -> bool {
+        self.kind == StoreErrorKind::Newer
     }
 }
 
@@ -625,7 +650,7 @@ pub struct SqliteStore {
 /// How long a write waits for the database's write lock: in SQLite's busy
 /// handler, and for this process's write turn (S3 of the design review of
 /// #376). It is sqlx's default, stated.
-const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// In tests, the most a write refused for want of the write turn may take:
 /// the busy time the tests open with (250 ms), with room for a loaded
@@ -849,6 +874,9 @@ impl SqliteStore {
     ) -> Result<SqliteStore, StoreError> {
         private_store(path)?;
         create_private(path)?;
+        // Before `journal_mode` and the schema: a newer store is refused as
+        // it is (#531).
+        crate::format::check(path, busy).await?;
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
@@ -885,18 +913,17 @@ impl SqliteStore {
             .connect_with(options.clone())
             .await
             .map_err(sql)?;
-        for statement in schema() {
-            sqlx::query(statement).execute(&pool).await.map_err(sql)?;
-        }
-        // A table made before a column was added gets it (APP-008).
-        crate::conversations::add_columns(&pool, "conversations", crate::conversations::ADDED)
-            .await?;
-        crate::conversations::add_columns(&pool, "suspended", crate::suspended::ADDED).await?;
-        crate::conversations::add_columns(&pool, "approval_spends", crate::approvals::ADDED)
-            .await?;
-        crate::conversations::add_columns(&pool, "approvals", crate::approvals::APPROVALS_ADDED)
-            .await?;
-        crate::conversations::add_columns(&pool, "wal_restart", crate::checkpoint::ADDED).await?;
+        let schema = crate::format::Schema {
+            create: &schema().collect::<Vec<_>>(),
+            added: &[
+                ("conversations", crate::conversations::ADDED),
+                ("suspended", crate::suspended::ADDED),
+                ("approval_spends", crate::approvals::ADDED),
+                ("approvals", crate::approvals::APPROVALS_ADDED),
+                ("wal_restart", crate::checkpoint::ADDED),
+            ],
+        };
+        crate::format::prepare(&pool, path, &schema).await?;
         let shared = if serving {
             Some(Arc::new(Shared::open(wal_path(path), &options).await?))
         } else {
@@ -1700,7 +1727,8 @@ impl Hidden {
 
 impl JournalReader {
     /// Opens the journal at `path` read-only. A file that does not exist is
-    /// an error, and is not created.
+    /// an error, and is not created; so is a store of a newer format
+    /// ([`StoreError::is_newer`]).
     pub async fn open(path: impl AsRef<Path>) -> Result<JournalReader, StoreError> {
         private_store(path.as_ref())?;
         let options = SqliteConnectOptions::new()
@@ -1712,6 +1740,9 @@ impl JournalReader {
             .connect_with(options)
             .await
             .map_err(sql)?;
+        // The first statement on the store: a newer one is not read, and an
+        // unstamped one stays so (#531).
+        crate::format::check_open(&pool, path.as_ref()).await?;
         Ok(JournalReader {
             pool,
             gone: "[]".to_owned(),

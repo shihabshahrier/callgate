@@ -131,7 +131,7 @@ async fn replay(args: &ArgMatches, output: Output) -> Result<Replayed, Refusal> 
     }
     let reader = runs::open(&journal, Some(&path))
         .await
-        .map_err(|error| Refusal::io(error.to_string()))?;
+        .map_err(|error| Refusal::coded(error.code(), error.to_string()))?;
     let prefix = args.get_one::<String>("run").expect("clap requires RUN");
     let run_id = match runs::find(&reader, prefix)
         .await
@@ -324,6 +324,7 @@ fn code_of(refusal: &Refusal) -> &'static str {
         "journal_missing" => code::JOURNAL_MISSING,
         "run_not_found" => code::RUN_NOT_FOUND,
         "ambiguous_run" => code::AMBIGUOUS_RUN,
+        "store_newer" => code::STORE_NEWER,
         _ => code::IO_ERROR,
     }
 }

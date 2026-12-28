@@ -312,6 +312,9 @@ async fn con_003_a_hung_call_times_out_naming_the_server_within_the_limit(#[case
 /// A server that never answers its handshake (a wrong command, a wrapper
 /// waiting on a prompt) must not hold its callers, or the next caller,
 /// beyond the server's timeout: the limit covers starting the server too.
+/// Past it, the server is unavailable, and the error says it did not
+/// answer within its `timeout` (#477, criterion 3); `timeout` is a call's
+/// code.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn con_003_a_server_that_never_answers_its_handshake_times_out() {
@@ -330,7 +333,17 @@ async fn con_003_a_server_that_never_answers_its_handshake_times_out() {
             .expect_err("no handshake");
         let took = started.elapsed();
 
-        assert_eq!(error.code(), "timeout", "attempt {attempt}: {error}");
+        assert_eq!(
+            error.code(),
+            "server_unavailable",
+            "attempt {attempt}: {error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("it did not answer within 0.5 s (`timeout`)"),
+            "attempt {attempt}: {error}"
+        );
         assert_eq!(error.server(), Some("mute"));
         // Within the timeout, with a margin that holds on a loaded box
         // (#267); `within`'s 20 s would catch a caller that waits forever.

@@ -27,6 +27,7 @@ mod approvals;
 mod chain;
 pub mod checkpoint;
 mod conversations;
+mod format;
 mod grants;
 pub mod hold;
 mod observed;
@@ -70,6 +71,7 @@ pub use conversations::{
     ConversationDenials, ConversationRead, Conversations, KEPT_REFUSED, PlanCount, alive_after,
     touch_margin_ms,
 };
+pub use format::STORE_FORMAT;
 pub use grants::{
     GrantRow, GrantStore, GrantsRead, MALFORMED_GRANT, Reseal, RevokeSeal, Revoked, Sealing,
 };

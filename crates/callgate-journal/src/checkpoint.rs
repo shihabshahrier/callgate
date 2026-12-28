@@ -567,7 +567,7 @@ async fn write_count(
 }
 
 /// Whether `error` is SQLite's `SQLITE_BUSY`, extended codes included.
-fn is_busy(error: &sqlx::Error) -> bool {
+pub(crate) fn is_busy(error: &sqlx::Error) -> bool {
     error
         .as_database_error()
         .and_then(|error| error.code())
