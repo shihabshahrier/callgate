@@ -53,7 +53,8 @@ pub use redaction::redact_panic_message;
 
 /// Kills every child callgate keeps registered, at once and without waiting
 /// (#385, criterion 4), for an exit that runs no destructor and no stop: a
-/// panic on `main`, or `serve`'s early-end deadline. These are the stdio
+/// panic on `main`, `serve`'s early-end deadline, or a write to a closed
+/// stdout or stderr (`callgate-cli`'s `output`). These are the stdio
 /// servers' process groups, then the executor's children (script workers,
 /// schema workers, type checkers). It takes no lock, allocates nothing and
 /// awaits nothing.
