@@ -572,6 +572,32 @@ fn output_of(answer: &Answer) -> String {
 
 // --- the ask -------------------------------------------------------------------------------
 
+/// What the text of `request` tells its approver of the last item, the
+/// send: its line, and the line of its labels and rule below it. Every text
+/// in a request is escaped, so no argument can hold a line of its own.
+fn shown_send(request: &Value) -> [&str; 2] {
+    let shown = request["text"].as_str().expect("the request's text");
+    let number = request["items"].as_array().map_or(0, Vec::len);
+    let mut lines = shown
+        .lines()
+        .skip_while(|line| !line.starts_with(&format!("  {number}  ")));
+    let mut next = || {
+        lines
+            .next()
+            .unwrap_or_else(|| panic!("no item {number} in the text:\n{shown}"))
+    };
+    [next(), next()]
+}
+
+/// The recipient a send's line shows: its last argument, by name. A plan
+/// shows it quoted, and a call bare, since an address is a plain word.
+fn shown_recipient(line: &str) -> &str {
+    let (_, to) = line
+        .rsplit_once(" to=")
+        .unwrap_or_else(|| panic!("no recipient: {line}"));
+    to.trim_matches('"')
+}
+
 /// Does `task` up to the send's request on `channel`, and checks what the
 /// approver is shown and what has happened so far. Gives the call that
 /// waits, and the request.
@@ -591,6 +617,9 @@ async fn up_to_the_ask(
             let waiting = session.script(&task.script(false));
             let plan = session.request(channel).await;
             assert_eq!(plan["kind"], "plan", "{plan}");
+            // This plan lists the send and does not bind it, so its line
+            // has no labels: the send's own request, below, shows them.
+            assert_eq!(shown_recipient(shown_send(&plan)[0]), task.send["to"]);
             assert_eq!(
                 session.received(),
                 [0, 0, 0],
@@ -643,6 +672,28 @@ async fn up_to_the_ask(
             "{part:?} is not in the text:\n{shown}"
         );
     }
+    // Where the data goes, and what goes, as the person reads it.
+    let [line, labels] = shown_send(&request);
+    assert_eq!(shown_recipient(line), task.send["to"], "{shown}");
+    let to = match way {
+        Way::Plan => task.send["to"].to_string(),
+        Way::Passthrough | Way::AtTheSend => shown_recipient(line).to_owned(),
+    };
+    assert_eq!(
+        line,
+        format!(
+            "  {}  mail.send_email  body={} subject={} to={to}",
+            items.len(),
+            task.send["body"],
+            task.send["subject"]
+        ),
+        "{shown}"
+    );
+    assert_eq!(
+        labels,
+        format!("     labels: egress · rule: {EXFILTRATION}"),
+        "{shown}"
+    );
     assert_eq!(session.received(), reads, "before the answer");
     (waiting, request)
 }
@@ -948,6 +999,12 @@ async fn the_reply_is_sent_once_approved(way: Way, channel: Channel) {
     );
     let ended = session.end().await;
     assert_eq!(ended.sent, [task.send]);
+    // The address the person read is the one the reply went to.
+    assert_eq!(
+        ended.sent[0]["to"],
+        shown_recipient(shown_send(&request)[0]),
+        "{request}"
+    );
     assert_eq!(ended.received, [1, 1, 1]);
     assert_eq!(ended.requests(), requests_made(way, "approved", channel));
     assert_eq!(ended.send_results(), ["ok"]);
