@@ -75,8 +75,12 @@ A run:
   on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny`),
   both checked with QEMU 8.2.2;
 - shares two directories with the VM, both over 9p:
-  - the run's inputs, read-only: copies of the four binaries, of the
-    suite (its tests and results left out), and of the script that runs it;
+  - the run's inputs, read-only: copies of the four binaries, with the
+    SHA-256 of each copy (`binaries.json`), of the suite (its tests and
+    results left out), and of the script that runs it. The run records
+    those hashes in `result.json` as `harness.binaries`, measures what it
+    runs into its own `binaries.json`, and `conformance evaluate --strict`
+    refuses a run where the two differ (#236; SPEC.md, section 6.1);
   - the results directory, the only writable share.
 - In the VM, the suite runs as the user `conformance`, in scripted mode,
   with callgate's adapter and the default profile, 3 repetitions

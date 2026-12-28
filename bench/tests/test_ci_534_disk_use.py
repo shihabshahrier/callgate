@@ -9,6 +9,7 @@ the run's logs. The platforms (macOS, Windows) are not part of the pass.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -22,6 +23,11 @@ CI = REPO / ".github/workflows/ci.yml"
 SCRIPT = REPO / ".github/scripts/disk-use.sh"
 START = "bash .github/scripts/disk-use.sh start"
 REPORT = "bash .github/scripts/disk-use.sh report"
+#: A checkout pinned to a commit of actions/checkout.
+CHECKOUT = re.compile(r"actions/checkout@[0-9a-f]{40}")
+#: The step that, on a pull request, makes the merge's first parent the
+#: base `changelog` and `advisories` compare with (#625).
+SET_BASE = 'echo "BASE_SHA=$(git rev-parse --verify \'HEAD^1\')" >> "$GITHUB_ENV"'
 
 # A stand-in df: `--output=avail` gives 777, and each other call gives the
 # next of DF_VALUES's lines (the last one again once they run out).
@@ -39,12 +45,6 @@ def jobs() -> dict[str, Any]:
     return yaml.safe_load(CI.read_text())["jobs"]
 
 
-def checks_out_the_head(job: dict[str, Any]) -> bool:
-    """A job whose checkout names a ref: the pull request's head, not its
-    merge with main, which is where the workflow comes from."""
-    return "ref" in job["steps"][0].get("with", {})
-
-
 def test_ci_534_every_job_of_the_pass_reports_its_peak_disk_use() -> None:
     for name, job in jobs().items():
         if name == "platforms":
@@ -52,40 +52,61 @@ def test_ci_534_every_job_of_the_pass_reports_its_peak_disk_use() -> None:
         steps = job["steps"]
         runs = [step.get("run") for step in steps]
         assert "actions/checkout@" in steps[0].get("uses", ""), name
-        # A head older than the script has no disk-use.sh, and its lines must
-        # not fail the job there (the reviewer's 8117846958).
-        tail = " || true" if checks_out_the_head(job) else ""
-        assert runs[1] == START + tail, (name, runs[1])
+        # Every checkout is the merge, which holds disk-use.sh (#625).
+        assert runs[1] == START, (name, runs[1])
         # `pass`'s last step is its rule, so it reports just before it.
         at = len(steps) - (2 if name == "pass" else 1)
-        assert runs[at] == REPORT + tail, (name, runs)
+        assert runs[at] == REPORT, (name, runs)
         assert steps[at].get("if") == "always()", (name, steps[at])
-        assert runs.count(START + tail) == 1 and runs.count(REPORT + tail) == 1, (name, runs)
+        assert runs.count(START) == 1 and runs.count(REPORT) == 1, (name, runs)
 
 
-def test_ci_534_a_job_that_checks_out_the_head_passes_without_the_script(
-    tmp_path: Path,
-) -> None:
-    # The reviewer's 8117846958: advisories, dco and changelog check out the
-    # pull request's head, and a branch made before #595 has no
-    # disk-use.sh, so `bash .github/scripts/disk-use.sh start` would exit 127
-    # and fail the job. Each of their disk-use lines, run as the runner runs
-    # a step, in a tree without the script, exits 0.
-    heads = {n: j for n, j in jobs().items() if n != "platforms" and checks_out_the_head(j)}
-    assert heads, "no job checks out the head"
-    for name, job in heads.items():
-        lines = [s["run"] for s in job["steps"] if "disk-use.sh" in s.get("run", "")]
-        assert len(lines) == 2, (name, lines)
-        for line in lines:
-            done = subprocess.run(
-                ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", line],
-                cwd=tmp_path,
-                env={"PATH": os.environ["PATH"]},
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            assert done.returncode == 0, (name, line, done.returncode, done.stderr)
+def test_ci_625_every_checkout_is_the_pinned_action_with_only_what_it_may_hold() -> None:
+    # #625: a job that checked out the pull request's head ran main's
+    # command lines (the workflow comes from the merge) against the head's
+    # files, so a head older than a script main lists failed (#622's
+    # hosted-fuzz.test.sh on #577). The rule is what a checkout may hold,
+    # not a list of what it may not (the architect's 8132535611): every
+    # checkout step of every job, the platforms included and at any
+    # position, is the pinned actions/checkout with `persist-credentials:
+    # false` and, where the job needs history, `fetch-depth: 0`. A `ref`, a
+    # `repository` or any other key fails without this test naming it.
+    seen = 0
+    for name, job in jobs().items():
+        for step in job["steps"]:
+            uses = step.get("uses", "")
+            if "actions/checkout" not in uses:
+                continue
+            seen += 1
+            assert CHECKOUT.fullmatch(uses), (name, uses)
+            held = step.get("with") or {}
+            assert set(held) <= {"persist-credentials", "fetch-depth"}, (name, held)
+            assert held.get("persist-credentials") is False, (name, held)
+            assert held.get("fetch-depth", 0) == 0, (name, held)
+    assert seen, "ci.yml has no checkout"
+    # The DCO check still reads the pull request's own commits, base..head.
+    dco = next(s for s in jobs()["dco"]["steps"] if "dco-check.sh" in s.get("run", ""))
+    assert dco["env"]["HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}", dco
+
+
+def test_ci_625_changelog_and_advisories_compare_with_the_merges_first_parent() -> None:
+    # Finding 1 of the architect's 8132494508: on a pull request the checkout
+    # is the merge, so the base `--base` names must be the merge's first
+    # parent. The event's base can be older than it (a pull request keeps
+    # the base of its last push), and main's commits in between would then
+    # count as the pull request's own change. A step on a pull request sets
+    # BASE_SHA from `HEAD^1` before the steps that read it, and none of
+    # those takes it from the event.
+    for name in ("changelog", "advisories"):
+        steps = jobs()[name]["steps"]
+        runs = [step.get("run") or "" for step in steps]
+        based = [at for at, line in enumerate(runs) if '--base "$BASE_SHA"' in line]
+        assert based, (name, runs)
+        sets = [at for at, line in enumerate(runs) if line == SET_BASE]
+        assert len(sets) == 1 and sets[0] < based[0], (name, runs)
+        assert steps[sets[0]].get("if") == "github.event_name == 'pull_request'", steps[sets[0]]
+        for at in based:
+            assert "BASE_SHA" not in (steps[at].get("env") or {}), (name, steps[at])
 
 
 def run(tmp_path: Path, *args: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
