@@ -2567,6 +2567,35 @@ fn con_002_a_server_the_written_config_would_not_accept_stops_init_before_anythi
     );
 }
 
+/// A client file that starts with a byte order mark is refused with a
+/// message that names the mark, and nothing changes (the second read of
+/// #678, its notes; 8158499372).
+#[rstest::rstest]
+#[case::claude_desktop_json("claude-desktop")]
+#[case::vscode_jsonc("vscode")]
+fn con_002_a_client_file_that_starts_with_a_byte_order_mark_is_refused_naming_the_mark(
+    #[case] client: &str,
+) {
+    let machine = Machine::new();
+    let (path, servers) = match client {
+        "claude-desktop" => (machine.claude_desktop(), "mcpServers"),
+        _ => (machine.vscode_workspace(), "servers"),
+    };
+    write_text(
+        &path,
+        &format!("\u{feff}{{\"{servers}\": {{\"notes\": {{\"command\": \"notes-mcp\"}}}}}}\n"),
+    );
+    let before = std::fs::read(&path).expect("read");
+
+    let result = machine.init(&["--client", client, "--json"]);
+
+    let document = assert_failed_with(&result, "invalid_client_file");
+    let message = document["error"]["message"].as_str().expect("a message");
+    assert!(message.contains("byte order mark"), "{message}");
+    assert_eq!(std::fs::read(&path).expect("read"), before);
+    assert!(!machine.callgate_toml().exists());
+}
+
 /// `env_vars`, a list of names to pass through, becomes `env_inherit`.
 #[test]
 fn con_002_codexs_env_vars_become_env_inherit() {
