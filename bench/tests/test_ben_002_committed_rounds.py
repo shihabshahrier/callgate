@@ -217,3 +217,22 @@ def test_ben_002_a_round_that_has_run_claims_its_recorded_cost() -> None:
     assert _claims(ROUNDS / "pilot-anthropic-opus.toml", opus) == pytest.approx(
         {"ANTHROPIC_API_KEY": 3.7754}, abs=1e-4
     )
+
+
+# The bench's Postgres server (README, "MCPMark's postgres tasks"): the URL
+# the pilots and the sweep rounds name.
+POSTGRES = "postgresql://cgbench@127.0.0.1:55432/postgres"
+
+
+@pytest.mark.parametrize("path", COMMITTED, ids=lambda p: p.stem)
+def test_ben_002_a_round_with_postgres_tasks_names_the_benchs_server(path: Path) -> None:
+    """A real run refuses a round with MCPMark's postgres tasks and no
+    `postgres` (`runner.unrunnable`, ruling 2 on #259), before any call. A
+    committed round that runs such a task names the bench's server, so it is
+    not refused for that."""
+    from callgate_bench.runner import postgres_tasks, unrunnable
+
+    config = load_config(path)
+    assert not [p for p in unrunnable(config) if "no postgres URL" in p], path.name
+    if postgres_tasks(config):
+        assert config.postgres == POSTGRES, (path.name, config.postgres)
