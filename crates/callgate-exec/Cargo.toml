@@ -55,7 +55,9 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "time"] }
 
 [target.'cfg(unix)'.dev-dependencies]
-rustix.workspace = true
+# `net`: the I8 network probes' own calls made unconfined, to know what the
+# kernel gives this user before any sandbox (#620, condition 3).
+rustix = { workspace = true, features = ["net"] }
 
 [lints]
 workspace = true
