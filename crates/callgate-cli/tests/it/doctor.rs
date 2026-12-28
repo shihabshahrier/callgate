@@ -2678,3 +2678,48 @@ fn exe_003_check_warns_once_on_an_x86_64_macos_build() {
         run.stderr
     );
 }
+
+/// #692: a config that is there and cannot be looked at, here because its
+/// directory is another's, is not a missing one: every command names the
+/// file and the system's error, and does not go on without it.
+#[cfg(target_os = "linux")]
+#[test]
+fn dx_001_a_config_that_cannot_be_read_is_not_a_missing_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = tempfile::tempdir().expect("project");
+    let home = tempfile::tempdir().expect("home");
+    let config = tempfile::tempdir().expect("config");
+    let own = config.path().join("callgate");
+    std::fs::create_dir(&own).expect("the config directory");
+    let file = own.join("callgate.toml");
+    std::fs::write(&file, "version = 1\n").expect("the config");
+    let mode = |mode| {
+        std::fs::set_permissions(&own, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    };
+    mode(0o000);
+    let shut = std::fs::metadata(&file).is_err();
+    let env = [("XDG_CONFIG_HOME", config.path().to_str().expect("UTF-8"))];
+    let runs = [
+        &["doctor"][..],
+        &["serve", "--stdio"],
+        &["tools", "list"],
+        &["approvals", "list"],
+    ]
+    .map(|args| {
+        (
+            args,
+            callgate_with_env(project.path(), home.path(), &env, args),
+        )
+    });
+    mode(0o700);
+    assert!(shut, "this user can read a directory of mode 000");
+    for (args, run) in runs {
+        let said = format!("{}{}", run.stdout, run.stderr);
+        assert_eq!(run.code, Some(1), "{args:?}: {said}");
+        assert!(
+            said.contains("callgate.toml") && said.contains("Permission denied"),
+            "{args:?}: {said}"
+        );
+        assert!(!said.contains("no config found"), "{args:?}: {said}");
+    }
+}
