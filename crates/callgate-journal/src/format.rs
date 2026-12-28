@@ -329,6 +329,47 @@ mod tests {
         }
     }
 
+    /// A store that says its format lacks a column, and another process
+    /// writes after the open read the version and before the open adds it.
+    /// SQLite then refuses the open's write as busy, at once: the open
+    /// starts again under the write lock, and is not refused.
+    #[tokio::test]
+    async fn jrn_001_an_open_that_adds_a_column_starts_again_after_anothers_write() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let store = crate::SqliteStore::open(&path).await.expect("a store");
+        crate::Store::close(&store).await;
+        let other = at_version(&path, i64::from(STORE_FORMAT)).await;
+        sqlx::query("ALTER TABLE wal_restart DROP COLUMN restart_writes")
+            .execute(&other)
+            .await
+            .expect("the table as it was");
+        let writer = other.clone();
+        let act: Act = Box::pin(async move {
+            sqlx::query("CREATE TABLE anothers (id INTEGER)")
+                .execute(&writer)
+                .await
+                .expect("another's write");
+        });
+        let opened = GAP
+            .scope(
+                std::cell::Cell::new(Some(act)),
+                crate::SqliteStore::open(&path),
+            )
+            .await;
+        let store = opened.expect("it opens");
+        let held: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM pragma_table_info('wal_restart')
+                      WHERE name = 'restart_writes')
+                  + (SELECT count(*) FROM sqlite_master WHERE name = 'anothers')",
+        )
+        .fetch_one(&other)
+        .await
+        .expect("the tables");
+        assert_eq!(held, 2, "the column added, and the other's write kept");
+        crate::Store::close(&store).await;
+    }
+
     /// A newer build raises the version after an older build's first check
     /// and before its schema: the read in that transaction refuses the store
     /// and leaves the version as it is.
