@@ -412,11 +412,13 @@ def test_ben_001_real_callgate_fails_rather_than_skips_in_ci(
 
 
 def journal_call(tool: str, arguments: dict, verdict: str) -> dict[str, Any]:
-    """A call as a `runs show --json` document holds it."""
+    """A call as a `runs show --json` document holds it: an allowed call
+    answered `ok`, and a refused one with no result."""
     return {
         "tool": tool,
         "args_hash": args_hash(arguments),
         "decision": {"verdict": verdict},
+        "result": {"status": "ok"} if verdict == "allow" else None,
     }
 
 
