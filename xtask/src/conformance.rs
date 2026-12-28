@@ -458,6 +458,28 @@ mod tests {
     }
 
     #[test]
+    fn ben_001_661_a_build_that_names_no_type_checker_runs_nothing() {
+        // #661: without its checker `serve` runs scripts unchecked, so a
+        // build whose messages name no `callgate-typecheck` is an error, as
+        // one that names no schema worker is.
+        let tmp = tempfile::tempdir().expect("dir");
+        let root = repository(tmp.path(), true);
+        let callgate = tmp.path().join("elsewhere/debug/callgate");
+        let worker = tmp.path().join("elsewhere/debug/callgate-schema-worker");
+        let cargo = fake_cargo(
+            tmp.path(),
+            &[
+                ("callgate", &callgate),
+                ("callgate-schema-worker", &worker),
+                ("callgate-typecheck", &checker(tmp.path())),
+            ],
+            &["callgate-typecheck"],
+        );
+        let error = build_binaries(&cargo, &root).expect_err("no checker named");
+        assert!(error.contains("callgate-typecheck"), "{error}");
+    }
+
+    #[test]
     fn ops_631_the_suites_commands_run_with_the_built_schema_worker() {
         // Both commands the suite runs (`tools list` and `tools accept` to
         // pin, then `serve`) get CALLGATE_SCHEMA_WORKER set to the worker

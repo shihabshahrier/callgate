@@ -194,6 +194,12 @@ impl Bench {
         answered("execute_code", &answer)
     }
 
+    /// Whether the type checker [`Bench::open`] was given answers: a stub
+    /// until #661's source.
+    pub async fn type_check_runs(&self) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Stops the downstream servers, sends the spans queued (with
     /// telemetry on), and waits for the journal.
     pub async fn close(self) -> Result<(), String> {
@@ -346,6 +352,90 @@ mod tests {
         }
         mock.recorder().assert_never_called("secret");
         mock.recorder().assert_never_called("ping");
+        bench.close().await.expect("closed");
+    }
+
+    /// `name`, one of the binaries the nextest setup script `worker` builds
+    /// beside this test.
+    fn built(name: &str) -> PathBuf {
+        std::env::current_exe()
+            .expect("the test executable")
+            .ancestors()
+            .skip(1)
+            .take(2)
+            .map(|dir| dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
+            .find(|path| path.is_file())
+            .unwrap_or_else(|| panic!("{name} is built (cargo nextest run)"))
+    }
+
+    /// A bench in `dir` over one mock server `svc`, whose code-only tool
+    /// `secret` takes no argument, with the built worker and `typecheck` as
+    /// its type checker. The server's handle comes back with it, to keep
+    /// the server up.
+    async fn checked_bench(
+        dir: &std::path::Path,
+        typecheck: PathBuf,
+    ) -> (Bench, callgate_testkit::HttpServer) {
+        let mock = MockServer::builder("svc")
+            .tool(
+                MockTool::new("secret")
+                    .input_schema(json!({"type": "object", "properties": {}}))
+                    .respond(Response::text("ok")),
+            )
+            .build();
+        let http = mock.serve_http().await.expect("svc on loopback");
+        let config = format!(
+            "version = 1\n\n[expose]\ncode_only = [\"svc.secret\"]\n\n\
+             [journal]\nstore = {store:?}\n\n[server.svc]\nurl = {url:?}\n\n\
+             [[rule]]\nid      = \"all\"\nverdict = \"allow\"\n",
+            store = format!("sqlite:{}", dir.join("journal.db").display()),
+            url = http.url(),
+        );
+        let path = dir.join("callgate.toml");
+        callgate_testkit::home::write_config_with(&path, &config, &[("svc", &mock)]);
+        let loaded = crate::config::load(&path, config.as_bytes())
+            .unwrap_or_else(|problems| panic!("the config: {problems:?}"));
+        let bench = Bench::open(
+            loaded,
+            built("callgate-worker"),
+            built("callgate-schema-worker"),
+            typecheck,
+        )
+        .await
+        .expect("callgate's calls");
+        (bench, http)
+    }
+
+    /// #661, criterion 6: a script through [`Bench::execute_code`] is
+    /// type-checked before it runs, as `serve` checks it, so each
+    /// `execute_code` row of the benches times the check. A mistake at a
+    /// call site is refused with the checker's diagnostic before the script
+    /// runs (unchecked, it would run, and `svc` would answer), and
+    /// [`Bench::type_check_runs`] says that the checker answers.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ben_001_661_a_bench_script_is_type_checked_before_it_runs() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let (bench, _http) = checked_bench(dir.path(), built("callgate-typecheck")).await;
+        bench.type_check_runs().await.expect("the checker answers");
+        let refused = bench.execute_code("svc.secret(nope=1)\n").await;
+        let error = refused.expect_err("the check refuses it");
+        assert!(
+            error.contains("svc.secret") && error.contains("nope"),
+            "not the checker's diagnostic: {error}"
+        );
+        bench.close().await.expect("closed");
+    }
+
+    /// #661, criterion 6: a bench whose type checker does not start is told
+    /// so before its first row, and the benches stop there, rather than
+    /// time their scripts unchecked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ben_001_661_a_bench_whose_checker_does_not_start_is_told_so() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let missing = dir.path().join("no-typecheck");
+        let (bench, _http) = checked_bench(dir.path(), missing).await;
+        let error = bench.type_check_runs().await.expect_err("no checker");
+        assert!(!error.is_empty(), "no reason given");
         bench.close().await.expect("closed");
     }
 }
