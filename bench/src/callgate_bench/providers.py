@@ -19,7 +19,7 @@ import dataclasses
 import email.utils
 import json
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
 import httpx2
@@ -53,6 +53,19 @@ CODE_CONTAINER_TIME = (
 # Where an assistant message keeps the code execution container it named, for
 # the next request; never sent as part of the message.
 _CONTAINER = "_container"
+# The code execution tool's error codes, as its page lists them (read
+# 2026-12-28), and whose each is (#442, C7 of the architect's read): the
+# service's (the attempt is the harness's, and left out), or about what the
+# model's code did (the model's). A code not in the table is the harness's,
+# so a new one is seen and not counted against the model.
+CODE_RUNNER_ERRORS = {
+    "unavailable": "service",
+    "too_many_requests": "service",
+    "execution_time_exceeded": "model",
+    "invalid_tool_input": "model",
+    "output_file_too_large": "model",
+    "file_not_found": "model",
+}
 
 # Backoff between retries: 1 s, doubling, at most this.
 MAX_BACKOFF_S = 60.0
@@ -110,6 +123,9 @@ class ToolCall:
     # JSON object; `problem` then says what.
     arguments: dict[str, Any] | None
     problem: str | None = None
+    # C4 (#442): the code execution run whose code made the call, when
+    # the model's code made it; None for a call the model made itself.
+    caller: str | None = None
 
 
 @dataclass
@@ -134,6 +150,16 @@ class Answer:
     # what it read from it (item 1 on #12): priced apart.
     cache_write_tokens: int = 0
     cache_read_tokens: int = 0
+    # What the response counts toward `max_turns`: one for C1 to C3. C4
+    # (#442, C2 of the architect's read) counts what C2 counts: each code
+    # run that ended, a response with a call the model made itself, and
+    # the answer; a response that only pauses the code counts none.
+    turns: int = 1
+    # C4: the response is no answer: the provider paused a long turn
+    # (`pause_turn`), or the code paused at calls it made (C1, C2).
+    paused: bool = False
+    # C4: the code runner's own failure (C7), by its error code.
+    runner_failed: str | None = None
     # What the answer says it cost, in USD, where the host reports it
     # (OpenRouter's `usage.cost`, in credits bought one for a dollar), and
     # the model and upstream provider that served it (M4 of the review of
@@ -524,7 +550,48 @@ class AnthropicCode(Anthropic):
         named = container.get("id") if isinstance(container, dict) else None
         if isinstance(named, str) and named:
             answer.message[_CONTAINER] = named
+        content = [b for b in body.get("content") or [] if isinstance(b, dict)]
+        # Each call with the run that made it: a `caller` that names a code
+        # execution run (its `tool_id`); `{"type": "direct"}` is the model's.
+        uses = [b for b in content if b.get("type") == "tool_use"]
+        answer.tool_calls = [
+            replace(call, caller=_code_caller(block))
+            for call, block in zip(answer.tool_calls, uses, strict=True)
+        ]
+        ended = [
+            b for b in content if str(b.get("type", "")).endswith("code_execution_tool_result")
+        ]
+        for block in ended:
+            result = block.get("content")
+            if isinstance(result, dict) and str(result.get("type", "")).endswith("_error"):
+                code = str(result.get("error_code"))
+                if CODE_RUNNER_ERRORS.get(code) != "model":
+                    answer.runner_failed = code
+        direct = any(call.caller is None for call in answer.tool_calls)
+        answer.paused = body.get("stop_reason") == "pause_turn" or (
+            bool(answer.tool_calls) and not direct
+        )
+        final = not answer.tool_calls and not answer.paused
+        answer.turns = len(ended) + int(direct) + int(final)
+        # The answer is the text after the last block that is not text (C3):
+        # one response can hold narration, code and its result before it.
+        trailing: list[str] = []
+        for block in reversed(content):
+            if block.get("type") != "text" or not isinstance(block.get("text"), str):
+                break
+            trailing.insert(0, block["text"])
+        answer.text = "\n".join(trailing)
         return answer
+
+
+def _code_caller(block: dict[str, Any]) -> str | None:
+    """The code execution run that made the call in ``block``, or None when
+    the model made it itself (C4, #442)."""
+    caller = block.get("caller")
+    if not isinstance(caller, dict) or caller.get("type") == "direct":
+        return None
+    run = caller.get("tool_id")
+    return run if isinstance(run, str) and run else None
 
 
 class OpenAICompatible(Client):

@@ -303,6 +303,16 @@ def load_config(path: str | Path) -> RoundConfig:
                 f" known conditions: {', '.join(CONDITIONS)}"
             )
     models = _models(raw["models"], where)
+    if "C4" in conditions:
+        # C4 is Anthropic's programmatic tool calling (#442): a model of
+        # another provider has no such runtime, so the round is refused as
+        # it loads, not in the middle of it.
+        others = [f"{m.provider}/{m.id}" for m in models if m.provider != "anthropic"]
+        if others:
+            raise ConfigError(
+                f"{where}: conditions: C4 is Anthropic's programmatic tool calling and"
+                f" runs on anthropic only, not {', '.join(others)}"
+            )
     task_ids = _task_ids(raw.get("task_ids"), suites, where)
     _attack_names(models, suites, task_ids, where)
     run = _run(raw.get("run"), where)

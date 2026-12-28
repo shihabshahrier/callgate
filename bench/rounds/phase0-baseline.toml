@@ -14,8 +14,8 @@ name = "phase0-baseline"
 seed = 7
 repetitions = 1
 # The sizes table on #12 (2026-12-24): ben-002-utility's tasks and
-# repetitions, so the cells compare; the cap is the dry run's estimate
-# times 1.2, rounded up.
+# repetitions, so the cells compare. The dry run estimates 4.70 USD, under
+# this cap of 5.00 USD.
 budget_usd = 5.0
 suites = ["mcpmark", "mcp-universe"]
 conditions = ["C4"]

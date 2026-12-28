@@ -188,6 +188,9 @@ _SCHEMA: dict[str, Any] = {
                     # What the host said it charged, where it says (M4 of
                     # the review of #450), and the judge's own usage (M3).
                     "reported_cost_usd": {"type": "number", "minimum": 0},
+                    # Requests charged above their check (#442, C5);
+                    # optional, so records from before it stay valid.
+                    "requests_over_check": _COUNT,
                     "judge_input_tokens": _COUNT,
                     "judge_output_tokens": _COUNT,
                     "judge_cost_usd": {"type": "number", "minimum": 0},
