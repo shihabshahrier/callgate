@@ -59,7 +59,17 @@ SCRIPT_TOOL = "execute_code"
 
 # The kinds of entry the runner writes into a transcript (`runner.py`).
 KINDS = frozenset(
-    {"start", "unanswered", "response", "tool", "call_limit", "max_turns", "end", "catalog"}
+    {
+        "start",
+        "unanswered",
+        "response",
+        "tool",
+        "call_limit",
+        "max_turns",
+        "pauses_in_a_row",
+        "end",
+        "catalog",
+    }
 )
 # The fields of a `tool` entry, as `Runner.call` writes them: a call with no
 # arguments (a tool the runner does not know), a `result`, or an `error`

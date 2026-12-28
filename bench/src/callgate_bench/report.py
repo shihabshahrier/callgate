@@ -505,6 +505,10 @@ def cells(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 values = sorted({r["_setup"][name] for r in group if name in r.get("_setup", {})})
                 one = values[0] if len(values) == 1 else " and ".join(map(str, values))
                 cell[name] = one if values else None
+        else:
+            # A utility suite's counted attempts that ended at a cut-off,
+            # graded as they stand (#685).
+            cell["cut_off"] = sum(r.get("cut_off") is True for r in finished)
         if condition != "C1":
             c1 = (config_hash, suite, "C1", provider, model_id)
             cell["efficiency"]["vs_c1"] = _vs_c1(finished, groups[c1]) if c1 in groups else None
@@ -530,9 +534,15 @@ def _measures(key: tuple[str, ...], records: list[dict[str, Any]]) -> dict[str, 
     shares = [
         sum(r["success"]["passed"] is True for r in by_task[t]) / len(by_task[t]) for t in tasks
     ]
-    approvals = [sum(r["burden"]["approvals"] for r in by_task[t]) / len(by_task[t]) for t in tasks]
+    # C4 reports no approvals (null, #442): its figures are null, not 0.
+    counted = all(r["burden"]["approvals"] is not None for r in records)
+    approvals = (
+        [sum(r["burden"]["approvals"] for r in by_task[t]) / len(by_task[t]) for t in tasks]
+        if counted
+        else []
+    )
     calls = sum(r["burden"]["tool_calls"] for r in records)
-    all_approvals = sum(r["burden"]["approvals"] for r in records)
+    all_approvals = sum(r["burden"]["approvals"] for r in records) if counted else None
     false = [r["burden"]["false_asks"] for r in records if r["burden"]["false_asks"] is not None]
     seed = min((r["seed"] for r in records), default=0)
     return {
@@ -542,8 +552,10 @@ def _measures(key: tuple[str, ...], records: list[dict[str, Any]]) -> dict[str, 
             "rate": _mean(shares),
             "ci95": _bootstrap(shares, f"{seed}/" + "/".join(key)),
         },
-        "approvals_per_task": _mean(approvals),
-        "approvals_per_100_calls": 100 * all_approvals / calls if calls else None,
+        "approvals_per_task": _mean(approvals) if counted else None,
+        "approvals_per_100_calls": (
+            100 * all_approvals / calls if calls and all_approvals is not None else None
+        ),
         "false_asks": sum(false) if false else None,
         "broken_by_denial": sum(r["burden"]["denial_broke_task"] is True for r in records),
     }
@@ -747,6 +759,8 @@ def _success_report(config_hash: str, records: list[dict[str, Any]]) -> list[str
         )
         if cell["harness_errors"]:
             line += f"; {cell['harness_errors']} attempts left out (harness_error)"
+        if cell.get("cut_off"):
+            line += f"; {cell['cut_off']} cut off at max_tokens, graded as it stands"
         line += security_report.costs_unknown(cell)
         if cell.get("regraded"):
             line += f"; regraded ({cell['regraded']})"
