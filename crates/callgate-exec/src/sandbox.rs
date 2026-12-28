@@ -129,8 +129,17 @@ impl Sandbox {
         Ok((child, ProgramDir { _dir: scratch }))
     }
 
-    /// A worker, started, confined and ready.
+    /// A worker at the default memory limit (256 MiB), started, confined
+    /// and ready: for this module's tests.
+    #[cfg(test)]
     pub(crate) async fn spawn(&self) -> Result<Worker, ExecError> {
+        self.spawn_for(crate::pool::DEFAULT_MEMORY_MB).await
+    }
+
+    /// A worker for runs with a memory limit of at most `memory_mb` MiB,
+    /// started as `callgate-worker --memory-mb <memory_mb>`, confined to an
+    /// address space that follows it (#584), and ready.
+    pub(crate) async fn spawn_for(&self, memory_mb: u64) -> Result<Worker, ExecError> {
         let Started {
             mut child,
             stdout,
@@ -138,7 +147,7 @@ impl Sandbox {
             scratch,
             stderr,
             mut drain,
-        } = self.start()?;
+        } = self.start(&["--memory-mb".to_owned(), memory_mb.to_string()])?;
         let ready =
             tokio::time::timeout(READY_LIMIT, WorkerChannel::handshake(stdout, stdin)).await;
         match ready {
@@ -168,12 +177,13 @@ impl Sandbox {
         }
     }
 
-    /// The binary started, with its pipes and the task keeping the end of
-    /// its stderr, before any handshake: what both kinds of worker share.
-    fn start(&self) -> Result<Started, ExecError> {
+    /// The binary started with `args`, with its pipes and the task keeping
+    /// the end of its stderr, before any handshake: what both kinds of
+    /// worker share.
+    fn start(&self, args: &[String]) -> Result<Started, ExecError> {
         let scratch = self.scratch()?;
         let mut command = self.command(scratch.path())?;
-        command.stdin(Stdio::piped());
+        command.args(args).stdin(Stdio::piped());
         let mut child = Owned::spawn(&mut command)?;
         let stderr = Arc::new(Mutex::new(Tail::default()));
         let drain = child
@@ -204,7 +214,7 @@ impl Sandbox {
             scratch,
             stderr,
             mut drain,
-        } = self.start()?;
+        } = self.start(&[])?;
         let ready = tokio::time::timeout(
             READY_LIMIT,
             crate::schema_pool::SchemaChannel::handshake(stdout, stdin),

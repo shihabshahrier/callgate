@@ -479,10 +479,16 @@ script_error: The script was not run: one of its statements chains more than 100
 
 ### limit_exceeded
 
-The script hit one of its run's limits (EXE-003) and callgate stopped it. The message names the limit and the configured value it passed (`wall_ms`, `cpu_ms`, `memory_mb`, `calls_per_run`, `recursion`, `run_results_mb`, the 16 MiB output cap, the 8 MiB message size, or for suspensions `calls_per_run` + 1000). For `run_results_mb` (DAT-002), it also names the call whose result passed the limit: that result never reached the script, and no later call was made. In an `asyncio.gather`, the calls gathered with it go out together, so some may have been made already and may have run: the message then says so instead (K5 of the review of #285). `details` and the second text block are as for `script_error`; the second block holds what the script printed, cut at `output_kb`. Every limit but `recursion` is final: catching its error in the script does not save the run. A script may catch `RecursionError`, as in CPython (#126), so a `recursion` answer says the error was not caught.
+The script hit one of its run's limits (EXE-003) and callgate stopped it. The message names the limit and the value it passed (`wall_ms`, `cpu_ms`, `memory_mb`, `calls_per_run`, `recursion`, `run_results_mb`, the 16 MiB output cap, the 8 MiB message size, or for suspensions `calls_per_run` + 1000). The value is the one enforced on that run. For a resumed run that is the limit it carries from its start, not the configuration of the `serve` that resumed it (config.md, `[execute.limits]`; #584). For `run_results_mb` (DAT-002), it also names the call whose result passed the limit: that result never reached the script, and no later call was made. In an `asyncio.gather`, the calls gathered with it go out together, so some may have been made already and may have run: the message then says so instead (K5 of the review of #285). `details` and the second text block are as for `script_error`; the second block holds what the script printed, cut at `output_kb`. Every limit but `recursion` is final: catching its error in the script does not save the run. A script may catch `RecursionError`, as in CPython (#126), so a `recursion` answer says the error was not caught.
 
 ```text
 limit_exceeded: The script was stopped: it used more than 64 MiB of memory (`memory_mb`). It hit one of its run's limits, so callgate stopped it; catching the error does not save a run. Do less in one script: fewer calls, smaller values, or print only what you need.
+```
+
+A script whose worker ran out of memory gets other words (#584): the worker's allocator was refused memory or passed its ceiling, or its address space, which follows `memory_mb`, refused the parser a stack segment for text the script handed to Python's parser while it ran (`eval`, `exec`, an annotation written as text). Then what the script itself held is not known, so the message does not say that it used more than `memory_mb`: it says that the worker ran out of memory, gives `memory_mb` and its value, and says that code the script parses while it runs takes room too. The limit is `memory`, as above, and the answer has no line. A script that the interpreter stops with `MemoryError` keeps the words above.
+
+```text
+limit_exceeded: The script was stopped: its worker ran out of memory. The worker has room for the script's 64 MiB (`memory_mb`), and code the script parses while it runs (`eval`, `exec`, annotations written as text) takes room too. It hit one of its run's limits, so callgate stopped it; catching the error does not save a run. Use less memory in one script, and parse less text while it runs.
 ```
 
 ```text
@@ -656,6 +662,8 @@ credentials_unavailable: The call to `repo__list_issues` failed: server `repo` h
 callgate failed in a way the call did not cause. The log has the details.
 
 For `execute_code`, it also covers a worker that stopped while running the script (it is replaced) or broke the sandbox protocol. `details` then holds `run_id`, `calls`, `calls_total` and `calls_shown`, and the answer has the partial-failure report as a text block of its own after the first, as for `script_error`, without a line.
+
+A worker stopped by a signal is one of these. That includes a parse of text the script built while it ran that runs into a guard page of the parser's stack before the worker's address space is full: the parser's red zone does not cover every frame, so such a parse can end its worker before its stack is refused (#584, ruling 8119509950). Its run ends once and the worker is replaced; a classified answer for it is #599.
 
 ```text
 internal_error: The call to `repo__list_issues` failed inside callgate. This is not caused by the call. Tell the user; callgate's log has the details.
