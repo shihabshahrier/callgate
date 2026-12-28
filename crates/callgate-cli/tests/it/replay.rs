@@ -609,6 +609,44 @@ const COMPUTES: &str = "x = 0\nfor i in range(20000000):\n    x = (x + i) % 1000
 #[cfg(unix)]
 const WINDOW: Duration = Duration::from_millis(7_500);
 
+/// The `wall_ms` (and `cpu_ms`) the replay rows' run of [`COMPUTES`] has,
+/// and how long its recording waits for the run's answer: one constant, so
+/// the two cannot drift apart (the reviewer's 8141458851 on #651). The
+/// slowest recording here lasted 53.7 s, close to [`LIMIT`].
+#[cfg(unix)]
+const COMPUTES_WALL_MS: u64 = 120_000;
+
+/// Records a run of [`COMPUTES`] in `setup`'s `serve`, waiting for it as
+/// long as its own `wall_ms`: its run id and the output shown.
+#[cfg(unix)]
+async fn record_computes(setup: &Setup) -> (String, String) {
+    let (child, client) = setup.serve().await;
+    let Value::Object(arguments) = json!({"code": COMPUTES}) else {
+        unreachable!("an object")
+    };
+    let wait = Duration::from_millis(COMPUTES_WALL_MS);
+    let answer = tokio::time::timeout(
+        wait,
+        client.call_tool(
+            CallToolRequestParams::new("execute_code".to_owned()).with_arguments(arguments),
+        ),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!("the recording of COMPUTES had no answer within its wall_ms, {wait:?}")
+    })
+    .unwrap_or_else(|e| panic!("the recording of COMPUTES: {e}"));
+    let answer = serde_json::to_value(answer).expect("json");
+    stop(child, client).await;
+    let structured = &answer["structuredContent"];
+    let run_id = structured["run_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no run_id: {answer}"))
+        .to_owned();
+    let output = structured["output"].as_str().unwrap_or_default().to_owned();
+    (run_id, output)
+}
+
 /// How long the run `run_id` lasted, as its own record says (`runs list
 /// --json`'s `duration_ms`).
 #[cfg(unix)]
@@ -667,8 +705,13 @@ fn exists(pid: u32) -> bool {
 /// depend on which process group the worker is in.
 #[cfg(unix)]
 async fn replay_stopped_by(signal: &str, status: i32, name: &str) {
-    let setup = Setup::new("code", true, "wall_ms = 120000\ncpu_ms = 120000", "");
-    let (run_id, output) = record(&setup, COMPUTES).await;
+    let setup = Setup::new(
+        "code",
+        true,
+        &format!("wall_ms = {COMPUTES_WALL_MS}\ncpu_ms = {COMPUTES_WALL_MS}"),
+        "",
+    );
+    let (run_id, output) = record_computes(&setup).await;
     assert!(!output.is_empty(), "the recorded run printed nothing");
     // The row can tell only while the script would still compute: it fails
     // loud, never passes, when the script is too short on this machine.
