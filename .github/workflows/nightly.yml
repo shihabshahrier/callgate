@@ -61,6 +61,8 @@ jobs:
           - request_state
           - typecheck_request
           - typecheck_answer
+          - init_jsonc_spans
+          - init_toml_spans
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     permissions:

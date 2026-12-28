@@ -1,0 +1,4 @@
+[mcp_servers."a.b"]
+command = "x"
+[mcp_servers.'c']
+args = ["[mcp_servers.d]"]
