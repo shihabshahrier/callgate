@@ -38,3 +38,11 @@
   address-space backstop can on macOS, now ends as its memory limit (exit status 7), not by
   abort: the compile is tried once more in a fresh worker, and a second limit refuses the
   schema, as on Linux.
+
+### Fixed
+
+- A resumed run that passed one of its limits was told the limit of the `serve` that resumed
+  it, not the one it was held to: a run stored under `memory_mb = 512` and resumed under 256
+  heard 256. A `limit_exceeded` answer now names the value enforced on that run, which for a
+  resumed run is the limit it carries from its start (`wall_ms`, `cpu_ms`, `memory_mb`,
+  `recursion`, `calls_per_run`).
