@@ -20,6 +20,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fakes import (
     ANTHROPIC,
     CANARY_KEYS,
@@ -106,6 +107,7 @@ def _condition(start: dict[str, Any]) -> str:
     return "C2" if any("*" in rule.get("tools", []) for rule in rules) else "C3"
 
 
+@pytest.mark.serial  # #532: measures time
 def test_ben_001_a_round_pins_each_dogfood_condition_once_and_each_attempt_starts_clean(
     tmp_path: Path,
 ) -> None:
@@ -169,6 +171,8 @@ def test_ben_001_a_pin_that_fails_ends_its_attempt_and_the_next_attempt_pins_aga
     assert second["harness_error"] is None, second["harness_error"]
     assert second["success"]["passed"] is True
     argvs = [s["argv"][:2] for s in starts]
-    # The failed pin, then a pin that works, then the one serve that ran.
-    assert argvs[:3] == [["tools", "list"], ["tools", "list"], ["tools", "accept"]], argvs
+    # The round's start check of its type checker (#661), then the failed
+    # pin, a pin that works, and the one serve that ran.
+    assert argvs[0] == ["doctor", "--json"], argvs
+    assert argvs[1:4] == [["tools", "list"], ["tools", "list"], ["tools", "accept"]], argvs
     assert sum(1 for a in argvs if a == ["serve", "--stdio"]) == 1, argvs

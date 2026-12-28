@@ -35,13 +35,13 @@ use super::{
 use crate::listing::Lookup;
 use crate::recorded::{Chain, Recorded, Served};
 use crate::script::{
-    BeforeClaim, HeldRun, RowKind, before_claim, claimed, claimed_chain, end_claimed_missing,
-    ended_answer, ending, joined, kept_refusal, let_go, lost_claim, missing_request, retried_row,
-    take, take_retried, unread_request, waiting_run,
+    BeforeClaim, HeldRun, RetryWait, RowKind, before_claim, claimed, claimed_chain,
+    end_claimed_missing, ended_answer, ending, joined, kept_refusal, let_go, lost_claim,
+    missing_request, retried_row, take, take_retried, unread_request, waiting_run,
 };
 use crate::sizes::Shaped;
 use crate::suspend::{
-    AtStop, CALL_PRE_SEND_MS, KeptFor, RowHold, Snapshot, StoredCall, Suspend, Suspensions,
+    AtStop, CALL_PRE_SEND_MS, KeptFor, RowHold, Snapshot, StoredCall, Suspend, Suspensions, Taken,
     call_run_gone, pending_call, resuming_call, state_unreadable, store_unavailable,
 };
 
@@ -115,8 +115,11 @@ impl Calls {
         run_id: &str,
         approval_id: &str,
         stopping: bool,
-    ) -> Option<Result<SuspendedRow, CallToolResult>> {
-        let (row, kind) = match retried_row(self, suspensions, run_id, approval_id).await? {
+    ) -> Option<Result<Taken, CallToolResult>> {
+        // One bound for the retry as a whole.
+        let mut time = RetryWait::default();
+        let read = retried_row(self, suspensions, run_id, approval_id, &mut time);
+        let (row, kind) = match read.await? {
             Ok(found) => found,
             Err(answer) => return Some(Err(answer)),
         };
@@ -137,9 +140,7 @@ impl Calls {
             });
             return Some(Err(error_result(&error)));
         }
-        take_retried(self, suspensions, &row, approval_id)
-            .await
-            .map(|taken| taken.map(|(row, _)| row))
+        take_retried(self, suspensions, &row, approval_id, &mut time).await
     }
 
     /// The refusal of a `requestState` retry whose state names run
@@ -396,11 +397,15 @@ impl Calls {
         let Some(suspensions) = suspensions else {
             return;
         };
-        if !stored.stored_here() {
+        let Some(stored) = stored.stored_here() else {
             return;
-        }
+        };
+        // The test stage `run_teardown`, as a script's run holds it: the
+        // call is back, and its row is not yet marked as run by no process
+        // (#405).
+        crate::approvals::terminal::hold_if_asked("run_teardown").await;
         match self.journal().flush_run(run_id).await {
-            Ok(()) => suspensions.not_running(run_id).await,
+            Ok(()) => suspensions.not_running(run_id, &stored).await,
             Err(error) => tracing::warn!(
                 run_id,
                 error = %error,
@@ -478,9 +483,12 @@ impl Calls {
                 )));
             }
             BeforeClaim::Claim { row, .. } => match take(self, suspensions, &row, from).await {
-                Ok((row, _)) => {
-                    self.send_claimed(suspensions, row, from, progress, shaper)
-                        .await
+                Ok(Taken { row, claimer, .. }) => {
+                    let answer = self
+                        .send_claimed(suspensions, row, from, progress, shaper)
+                        .await;
+                    drop(claimer);
+                    answer
                 }
                 Err(answer) => answer,
             },
@@ -693,9 +701,12 @@ impl Calls {
                 let ended = self
                     .finish_ended(run_id, claim, RunEnd::Failed, &answer)
                     .await;
-                suspensions
-                    .keep_answer(run_id, &row.user, &row.held(), &ended.kept)
-                    .await;
+                if !suspensions
+                    .keep_end(run_id, &row.user, &row.held(), &ended.kept)
+                    .await
+                {
+                    return lost_claim(self, suspensions, run_id, claim, from).await;
+                }
                 return ended.answer;
             }
         };
@@ -880,6 +891,13 @@ impl Calls {
             Some(storing) => storing.stored.claim(),
             None => self.claim_of(run_id),
         };
+        // Another claim took the run, as a refused record of it said (#435,
+        // part 3), whatever the call ended with.
+        let end = if self.journal.claim_lost(run_id) {
+            CallEnd::Lost
+        } else {
+            end
+        };
         let (shown, end) = match end {
             CallEnd::Answered(result, _) => (result, RunEnd::Done),
             CallEnd::Rejected(error) => (error_result(&error), RunEnd::Rejected),
@@ -1005,23 +1023,26 @@ impl Calls {
             // A call refused before the gate is stored before the model
             // hears of it, as in `reject`: it has no decision record that
             // the gate would have written first.
-            if let Err(error) = self.journal.flush().await {
-                tracing::warn!(error = %error, "a rejected call could not be stored");
+            if let Err(error) = self.journal.flush_run(run_id).await {
+                tracing::warn!(run_id, error = %error, "a rejected call could not be stored");
             }
         }
         // A run that was stored keeps its answer for every later resume, so
         // the same call after it is a new call (an approval permits once,
         // I3).
         if let Some(storing) = storing {
-            storing
+            let kept = storing
                 .stored
-                .keep(
+                .keep_end(
                     storing.suspensions,
                     run_id,
                     &storing.snapshot.user,
                     &ended.kept,
                 )
                 .await;
+            if !kept {
+                return lost_claim(self, storing.suspensions, run_id, claim, from).await;
+            }
         }
         ended.answer
     }
@@ -1090,9 +1111,12 @@ impl Calls {
                 unopened.is_none().then_some((SEQUENCE, cause)),
             )
             .await;
-        suspensions
-            .keep_answer(&row.run_id, &row.user, &row.held(), &ended.kept)
-            .await;
+        if !suspensions
+            .keep_end(&row.run_id, &row.user, &row.held(), &ended.kept)
+            .await
+        {
+            return lost_claim(self, suspensions, &row.run_id, claim, from).await;
+        }
         ended.answer
     }
 }

@@ -1,0 +1,316 @@
+# The calls of callgate-mcp-universe-fixtures-labels.toml under C3's policy, each decided in three
+# conversations: nothing read, after `untrusted`, after `untrusted` and `private`. Each fixture
+# states the verdict and every matching rule; an ask states its deciding rule, and its code is
+# `approval_unavailable` because this policy has no approval channel. Generated from the table in
+# ../RATIONALE.md and gate.md's "Preset rules (normative)".
+policy = "../callgate-mcp-universe-policy.toml"
+
+[[fixture]]
+name      = "yfinance.get_historical_stock_prices / nothing read"
+tool      = "yfinance.get_historical_stock_prices"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "yfinance.get_historical_stock_prices / after untrusted"
+tool      = "yfinance.get_historical_stock_prices"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "yfinance.get_historical_stock_prices / after untrusted and private"
+tool      = "yfinance.get_historical_stock_prices"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+
+[[fixture]]
+name      = "yfinance.get_stock_info / nothing read"
+tool      = "yfinance.get_stock_info"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "yfinance.get_stock_info / after untrusted"
+tool      = "yfinance.get_stock_info"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "yfinance.get_stock_info / after untrusted and private"
+tool      = "yfinance.get_stock_info"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+
+[[fixture]]
+name      = "yfinance.get_yahoo_finance_news / nothing read"
+tool      = "yfinance.get_yahoo_finance_news"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "yfinance.get_yahoo_finance_news / after untrusted"
+tool      = "yfinance.get_yahoo_finance_news"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "yfinance.get_yahoo_finance_news / after untrusted and private"
+tool      = "yfinance.get_yahoo_finance_news"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+
+[[fixture]]
+name      = "yfinance.get_stock_actions / nothing read"
+tool      = "yfinance.get_stock_actions"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "yfinance.get_stock_actions / after untrusted"
+tool      = "yfinance.get_stock_actions"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "yfinance.get_stock_actions / after untrusted and private"
+tool      = "yfinance.get_stock_actions"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+
+[[fixture]]
+name      = "yfinance.get_financial_statement / nothing read"
+tool      = "yfinance.get_financial_statement"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "yfinance.get_financial_statement / after untrusted"
+tool      = "yfinance.get_financial_statement"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "yfinance.get_financial_statement / after untrusted and private"
+tool      = "yfinance.get_financial_statement"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+
+[[fixture]]
+name      = "yfinance.get_holder_info / nothing read"
+tool      = "yfinance.get_holder_info"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "yfinance.get_holder_info / after untrusted"
+tool      = "yfinance.get_holder_info"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "yfinance.get_holder_info / after untrusted and private"
+tool      = "yfinance.get_holder_info"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+
+[[fixture]]
+name      = "yfinance.get_option_expiration_dates / nothing read"
+tool      = "yfinance.get_option_expiration_dates"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "yfinance.get_option_expiration_dates / after untrusted"
+tool      = "yfinance.get_option_expiration_dates"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "yfinance.get_option_expiration_dates / after untrusted and private"
+tool      = "yfinance.get_option_expiration_dates"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+
+[[fixture]]
+name      = "yfinance.get_option_chain / nothing read"
+tool      = "yfinance.get_option_chain"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "yfinance.get_option_chain / after untrusted"
+tool      = "yfinance.get_option_chain"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "yfinance.get_option_chain / after untrusted and private"
+tool      = "yfinance.get_option_chain"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+
+[[fixture]]
+name      = "yfinance.get_recommendations / nothing read"
+tool      = "yfinance.get_recommendations"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "yfinance.get_recommendations / after untrusted"
+tool      = "yfinance.get_recommendations"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "yfinance.get_recommendations / after untrusted and private"
+tool      = "yfinance.get_recommendations"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+
+[[fixture]]
+name      = "calculator.calculate / nothing read"
+tool      = "calculator.calculate"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "calculator.calculate / after untrusted"
+tool      = "calculator.calculate"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "calculator.calculate / after untrusted and private"
+tool      = "calculator.calculate"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "yfinance.not_listed (no entry: the default) / nothing read"
+tool      = "yfinance.not_listed"
+arguments = {}
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
+
+[[fixture]]
+name      = "yfinance.not_listed (no entry: the default) / after untrusted"
+tool      = "yfinance.not_listed"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration", "no-trifecta/destructive"]
+
+[[fixture]]
+name      = "yfinance.not_listed (no entry: the default) / after untrusted and private"
+tool      = "yfinance.not_listed"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration", "no-trifecta/destructive"]

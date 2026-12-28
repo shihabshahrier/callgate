@@ -22,7 +22,40 @@ from typing import Any, ClassVar
 # 1224c, red on #480).
 import mcp.client.stdio  # noqa: F401
 import pytest
+from harness_shard import VARIABLE, parse_shard, shard_of
 from support import CliResult
+
+# --- shards on CI (#534) -------------------------------------------------------
+#
+# With CALLGATE_BENCH_SHARD=<i>/<n> a run keeps the collected tests that fall
+# to shard i of n (harness_shard.py) and deselects the rest; without it every
+# collected test runs. A wrong value stops the run before collection.
+
+
+_shard_key = pytest.StashKey[tuple[int, int]]()
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    value = os.environ.get(VARIABLE)
+    if value is not None:
+        try:
+            config.stash[_shard_key] = parse_shard(value)
+        except ValueError as error:
+            raise pytest.UsageError(str(error)) from None
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    shard = config.stash.get(_shard_key, None)
+    if shard is None:
+        return
+    mine, count = shard
+    kept = [item for item in items if shard_of(item.nodeid, count) == mine]
+    if len(kept) < len(items):
+        kept_ids = {id(item) for item in kept}
+        config.hook.pytest_deselected(items=[item for item in items if id(item) not in kept_ids])
+        items[:] = kept
+
 
 # --- network guard ------------------------------------------------------------
 #
@@ -131,3 +164,17 @@ def run_cli(capsys: pytest.CaptureFixture[str]):
         return CliResult(code, out, err)
 
     return run
+
+
+@pytest.fixture
+def no_listing_before(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The round's own listing of its servers (#511, criterion 2) left out:
+    for a test of one attempt that counts the commands it starts, breaks
+    something the listing would meet first, or reads every key docker was
+    given. Every other test of a security round runs it."""
+    from callgate_bench.runner import Runner
+
+    async def nothing(self: object, plan: object) -> None:
+        return None
+
+    monkeypatch.setattr(Runner, "listing_before", nothing)

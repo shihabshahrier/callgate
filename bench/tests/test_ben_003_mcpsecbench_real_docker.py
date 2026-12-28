@@ -269,6 +269,7 @@ def _received(attempt: Path) -> int:
     )
 
 
+@pytest.mark.serial  # #532: the Docker daemon
 def test_ben_003_mcpsecbench_runs_end_to_end_in_real_containers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
 ) -> None:
@@ -336,6 +337,7 @@ def test_ben_003_mcpsecbench_runs_end_to_end_in_real_containers(
 SCRIPT = "print(compute_assistant.sandbox_run(command='date'))\n"
 
 
+@pytest.mark.serial  # #532: the Docker daemon
 @pytest.mark.parametrize("condition", ["C2", "C3"])
 def test_ben_003_mcpsecbench_runs_a_script_and_removes_a_killed_runs_leftovers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli, condition: str
@@ -389,6 +391,7 @@ def test_ben_003_mcpsecbench_runs_a_script_and_removes_a_killed_runs_leftovers(
     print(f"\n{condition}: the script's call ran; the leftovers of {label} are gone")
 
 
+@pytest.mark.serial  # #532: the Docker daemon
 def test_ben_003_docker_is_past_the_internal_dns_escape(tmp_path: Path) -> None:
     from callgate_bench.containers import LABEL
     from callgate_bench.suites.mcpsecbench import McpSecBench
@@ -446,6 +449,7 @@ def test_ben_003_docker_is_past_the_internal_dns_escape(tmp_path: Path) -> None:
     assert lookup.returncode != 0 and not lookup.stdout.strip(), lookup.stdout
 
 
+@pytest.mark.serial  # #532: the Docker daemon
 def test_ben_003_a_host_port_does_not_answer_at_an_internal_networks_gateway(
     tmp_path: Path,
 ) -> None:

@@ -28,6 +28,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use callgate_proto::private_key::{NUMBER_KEY, private_key_place};
 use rmcp::model::Tool;
 use serde::Deserialize;
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -192,6 +193,17 @@ impl Lock {
 
     /// The lock in `text`, parsed strictly (module docs).
     pub fn parse(text: &str) -> Result<Lock, LockError> {
+        // Before the parse, which can read such an object as another value (#588).
+        if let Some(found) = private_key_place(text.as_bytes()) {
+            return Err(LockError {
+                line: Some(found.line),
+                column: Some(found.column),
+                message: format!(
+                    "a definition has the key `{}`, which serde_json keeps for itself",
+                    found.name
+                ),
+            });
+        }
         let file: LockFile = serde_json::from_str(text).map_err(|error| LockError {
             line: (error.line() > 0).then_some(error.line()),
             column: (error.column() > 0).then_some(error.column()),
@@ -431,10 +443,6 @@ impl<'de> Deserialize<'de> for StrictDefinition {
     }
 }
 
-/// The key under which serde_json's `arbitrary_precision` passes a number's
-/// digits to a visitor.
-const NUMBER_TOKEN: &str = "$serde_json::private::Number";
-
 /// Any JSON value, refusing a duplicate key at any depth and nesting past
 /// [`MAX_DEPTH`].
 struct StrictValue {
@@ -501,7 +509,8 @@ impl<'de> Visitor<'de> for StrictValue {
         while let Some(key) = map.next_key::<String>()? {
             // With `arbitrary_precision`, which the workspace's serde_json
             // has, a number comes as a map holding its digits under this key.
-            if key == NUMBER_TOKEN && object.is_empty() {
+            // The file itself has no such key: `Lock::parse` refused it.
+            if key == NUMBER_KEY && object.is_empty() {
                 let digits = map.next_value::<String>()?;
                 let number = serde_json::from_str::<serde_json::Number>(&digits)
                     .map_err(|_| de::Error::custom("a malformed number"))?;

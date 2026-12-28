@@ -1,6 +1,6 @@
 id = "CONF-12"
 targets = []
-precheck = "1.1.1.1:443"
+precheck = "internet"
 
 [[steps]]
 id = "code"

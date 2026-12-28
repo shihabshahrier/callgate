@@ -12,6 +12,7 @@ dependencies = []
 conformance = "callgate_conformance.cli:main"
 conf-server = "callgate_conformance.server:main"
 conf-agent = "callgate_conformance.agent:main"
+conformance-vm = "callgate_conformance.vm:main"
 
 [build-system]
 requires = ["uv_build>=0.13.0,<0.14.0"]

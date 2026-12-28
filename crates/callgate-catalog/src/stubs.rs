@@ -213,6 +213,13 @@ pub struct ModuleStub {
     pub signatures: Vec<(String, Signature)>,
 }
 
+/// What a server's `tools/list` becomes: its text is read by the type
+/// checker and, per section, by the pre-scan and the parser, with no byte
+/// bound (the architect's amendment 8110955972 on #580), so every section
+/// written has to be valid Python, whatever names, descriptions and schemas
+/// a server lists (the `stub_sections` fuzz target).
+impl callgate_proto::UntrustedParser for ModuleStub {}
+
 /// [`python_stub_with`], and each tool's [`Parameters`] from the same walk,
 /// so the map back to property names is the stub's own (#399): what the
 /// host maps a script call's keywords with.

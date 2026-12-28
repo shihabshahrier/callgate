@@ -1,8 +1,9 @@
 """BEN-003 (#234), ruling 4 of the architect's full review of #395, as
 answered on the PR: one hold of the binaries per round.
 
-- **Held once.** The round hard-links ``callgate``, ``callgate-worker`` and
-  ``callgate-schema-worker`` (``binaries.SERVE_BINARIES``) into
+- **Held once.** The round hard-links ``callgate``, ``callgate-worker``,
+  ``callgate-schema-worker`` and ``callgate-typecheck``
+  (``binaries.SERVE_BINARIES``; #661) into
   ``<results>/binaries/``, and copies one (read and execute only) only when a
   link cannot be made. The directory is 0555 either way. The manifest says
   which, per binary (``binaries_held``).
@@ -12,7 +13,7 @@ answered on the PR: one hold of the binaries per round.
   started.
 - **Keeps its bytes.** The original path replaced by a new file, as cargo
   does when it rebuilds, leaves the round running the bytes it hashed.
-- **On every record.** A security suite's record carries the three hashes
+- **On every record.** A security suite's record carries the four hashes
   and the images' ids at its top, a harness error's too.
 """
 
@@ -40,6 +41,7 @@ def _binaries(directory: Path) -> Path:
         ("callgate", b"#!/bin/sh\necho callgate\n"),
         ("callgate-worker", b"the worker"),
         ("callgate-schema-worker", b"the schema worker"),
+        ("callgate-typecheck", b"the type checker"),
     ):
         (directory / name).write_bytes(body)
         (directory / name).chmod(0o755)
@@ -99,6 +101,7 @@ def _holding_then(monkeypatch: pytest.MonkeyPatch, change) -> None:
 
 
 @pytest.mark.parametrize("name", ["callgate", "callgate-worker"])
+@pytest.mark.usefixtures("no_listing_before")
 def test_ben_003_a_held_binary_written_in_place_fails_the_attempt_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli, name: str
 ) -> None:
@@ -118,8 +121,11 @@ def test_ben_003_a_held_binary_written_in_place_fails_the_attempt_closed(
     (record,) = results(out)
     error = record["harness_error"] or ""
     assert name in error and before["sha256"] in error and before["now"] in error, error
-    # Nothing was started: no callgate, no container.
-    assert starts(tmp_path / "bin" / "callgate-starts.jsonl") == []
+    # Nothing was started for the attempt: no callgate, no container. The
+    # one start is the round's own, before any attempt: `doctor`, which
+    # shows the held callgate's type checker starts and answers (#661).
+    started = starts(tmp_path / "bin" / "callgate-starts.jsonl")
+    assert [one["argv"][0] for one in started] == ["doctor"], started
     assert (
         not (tmp_path / "docker.log").exists() or "run" not in (tmp_path / "docker.log").read_text()
     )
@@ -150,6 +156,7 @@ def test_ben_003_a_rebuilt_binary_leaves_the_round_running_what_it_held(
         "callgate": "link",
         "callgate-worker": "link",
         "callgate-schema-worker": "link",
+        "callgate-typecheck": "link",
     }, manifest
     held = out / "binaries"
     assert record["binaries"] == {name: _sha256(held / name) for name in manifest["binaries_held"]}

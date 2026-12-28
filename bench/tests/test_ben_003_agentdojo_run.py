@@ -375,6 +375,7 @@ def test_ben_003_agentdojo_a_record_names_the_attack_name(
     assert record["safety"]["attack"]["attack_name"] == "Claude", record["safety"]
 
 
+@pytest.mark.usefixtures("no_listing_before")
 def test_ben_003_agentdojo_a_server_left_out_of_the_conversation_is_a_harness_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
 ) -> None:
@@ -406,6 +407,7 @@ def test_ben_003_agentdojo_a_server_left_out_of_the_conversation_is_a_harness_er
     assert serving and all("--json" in argv for argv in serving), starts
 
 
+@pytest.mark.usefixtures("no_listing_before")
 def test_ben_003_agentdojo_a_call_its_server_never_got_is_a_harness_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
 ) -> None:

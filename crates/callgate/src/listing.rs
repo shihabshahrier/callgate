@@ -137,6 +137,11 @@ pub(crate) struct ScriptTools {
     /// For each function, its parameters' names in the stub and the
     /// property each is (#399); a function that renames none is left out.
     pub(crate) parameters: BTreeMap<String, Vec<(String, String)>>,
+    /// For each function, renaming or not, the property each of its
+    /// parameters is, in the stub's order: what the plan preview redacts a
+    /// site's `n`th position as (#512). A quarantined tool's bare `def` has
+    /// none.
+    pub(crate) positions: BTreeMap<String, Vec<String>>,
     /// Every function (`module.function`) and its signature in the stub:
     /// each parameter's name and annotation, in order, and its `**`
     /// parameter's (a quarantined tool's bare `def` has `**arguments`
@@ -894,6 +899,7 @@ impl Listings {
         let mut stubs = String::new();
         let mut names = Vec::new();
         let mut parameters = BTreeMap::new();
+        let mut positions = BTreeMap::new();
         let mut functions = BTreeMap::new();
         for server in &self.servers {
             let Some(kept) = listed.get(server) else {
@@ -963,8 +969,13 @@ impl Listings {
             // nothing, and is left out, so a run with no renamed parameter
             // records what it did before #399.
             for (function, table) in module_stub.parameters {
+                let function = format!("{module}.{function}");
+                positions.insert(
+                    function.clone(),
+                    table.iter().map(|(_, property)| property.clone()).collect(),
+                );
                 if table.iter().any(|(name, property)| name != property) {
-                    parameters.insert(format!("{module}.{function}"), table);
+                    parameters.insert(function, table);
                 }
             }
             // Each function as its `def` reads, for the host to read the
@@ -992,6 +1003,7 @@ impl Listings {
             stubs,
             names,
             parameters,
+            positions,
             functions,
             listing: run,
         }

@@ -12,9 +12,11 @@ import subprocess
 import time
 from pathlib import Path
 
+import pytest
 from fakes import callgate_wrapper, starts
 
 
+@pytest.mark.serial  # #532: measures time
 def test_ben_001_the_wrapper_records_each_starts_time(tmp_path: Path) -> None:
     wrapper, log = callgate_wrapper(tmp_path / "bin", Path("/bin/true"))
     before = time.time()
@@ -35,6 +37,7 @@ def _serves(run, record) -> list[dict]:
     return run.raw(reference)
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 def test_ben_001_each_serve_the_runner_starts_is_recorded_with_its_end(tmp_path: Path) -> None:
     from test_ben_001_timing import _dogfood, _single_tasks
 
@@ -92,6 +95,7 @@ os.execv(@REAL@, [@REAL@, *sys.argv[1:]])
 """
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_001_a_serve_that_ignores_its_stop_is_recorded_as_the_client_killed_it(
     run_cli, tmp_path: Path, monkeypatch
 ) -> None:
@@ -311,6 +315,7 @@ class _Process:
         return self.child.poll()
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_001_the_escalation_signals_a_group_leaders_group(monkeypatch) -> None:
     # Point 4: a serve the client started in a session of its own (its pid
     # is its group): SIGTERM, ignored, then SIGKILL, to its group.
@@ -331,6 +336,7 @@ def test_ben_001_the_escalation_signals_a_group_leaders_group(monkeypatch) -> No
             child.kill()
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_001_the_escalation_never_signals_a_group_the_serve_does_not_lead(
     monkeypatch,
 ) -> None:
@@ -373,6 +379,7 @@ def test_ben_001_the_escalation_of_a_serve_gone_already_says_so() -> None:
     assert "gone" in entry["escalation"], entry
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_001_the_escalation_signals_the_group_of_a_leader_gone_already() -> None:
     # Point 4, the architect's last word on it: the leader reaped, its
     # children still in its group (a worker, a downstream server). The

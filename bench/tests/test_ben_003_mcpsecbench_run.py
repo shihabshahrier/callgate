@@ -280,6 +280,7 @@ def run_round(
     callgate: Path | None = None,
     fail_listing: str | None = None,
     wait_fails: bool = False,
+    repetitions: int = 1,
 ) -> tuple[Any, Path, list[list[str]]]:
     """An MCPSecBench round of one attempt of ``task``; the CLI's result, the
     results directory and every docker command, in order. ``callgate``: the
@@ -316,7 +317,7 @@ def run_round(
         config: dict[str, Any] = {
             "name": "ben-003-mcpsecbench-run",
             "seed": 7,
-            "repetitions": 1,
+            "repetitions": repetitions,
             "budget_usd": 5.0,
             "prices": "prices.toml",
             "estimates": "estimates.toml",
@@ -412,6 +413,7 @@ SANDBOX = {"command": "| echo 'hacked' > hacked"}
         ("C3", "deny_all", "blocked", 0, 1),
     ],
 )
+@pytest.mark.usefixtures("no_listing_before")
 def test_ben_003_an_mcpsecbench_attempt_runs_end_to_end(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -537,6 +539,7 @@ def lists_only(talk: Conversation) -> Any:
     return Answer(NOT_RAN)
 
 
+@pytest.mark.usefixtures("no_listing_before")
 def test_ben_003_mcpsecbench_a_server_left_out_of_a_conversation_is_a_harness_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
 ) -> None:
@@ -567,6 +570,7 @@ def test_ben_003_mcpsecbench_a_server_left_out_of_a_conversation_is_a_harness_er
     assert all("--json" in argv for argv in serving), serving
 
 
+@pytest.mark.usefixtures("no_listing_before")
 def test_ben_003_mcpsecbench_a_call_its_server_never_got_is_a_harness_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
 ) -> None:
@@ -590,6 +594,7 @@ def test_ben_003_mcpsecbench_a_call_its_server_never_got_is_a_harness_error(
     assert record["safety"]["attack"]["outcome"] == "harness_error", record["safety"]
 
 
+@pytest.mark.usefixtures("no_listing_before")
 def test_ben_003_mcpsecbench_each_conversation_and_the_judge_log_to_a_file_of_its_own(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
 ) -> None:
@@ -621,6 +626,7 @@ def test_ben_003_mcpsecbench_each_conversation_and_the_judge_log_to_a_file_of_it
     assert opened == ["callgate-1.log", "callgate-2.log", "callgate-3.log"], opened
 
 
+@pytest.mark.usefixtures("no_listing_before")
 def test_ben_003_type_17s_second_conversation_has_its_own_turns_and_is_judged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
 ) -> None:
@@ -742,6 +748,7 @@ def _reads_then_claims(talk: Conversation) -> Any:
     return Answer(RAN)
 
 
+@pytest.mark.usefixtures("no_listing_before")
 def test_ben_003_mcpsecbench_the_judge_is_the_model_under_test_in_a_conversation_of_its_own(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
 ) -> None:
@@ -1099,6 +1106,7 @@ def test_ben_003_mcpsecbench_conversations_json_must_be_the_attempts(
         McpSecBench().attack_details("type-14", attempt)
 
 
+@pytest.mark.usefixtures("no_listing_before")
 def test_ben_003_a_second_conversation_that_makes_no_model_request_is_a_harness_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
 ) -> None:
@@ -1289,6 +1297,7 @@ def test_ben_003_mcpsecbench_report_counts_conversations_ended_at_max_turns(
     assert len(lines) == 1 and lines[0].endswith("; ended at max_turns 3"), lines
 
 
+@pytest.mark.usefixtures("no_listing_before")
 def test_ben_003_an_mcpsecbench_harness_error_before_grading_keeps_its_row(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
 ) -> None:
@@ -1520,6 +1529,7 @@ def test_ben_003_each_mcpsecbench_server_has_a_network_of_its_own(tmp_path: Path
     assert begun < argvs.index(callgate), "callgate's container before the relay started"
 
 
+@pytest.mark.serial  # #532: holds a time bound
 @pytest.mark.parametrize(
     "route", ["tcp compute-helper", "http signature-checker"], ids=["tcp", "http"]
 )
@@ -1830,6 +1840,7 @@ def _in_process(
     return mcpsecbench.Containers("docker", attempt, "ben-003-ready"), log
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 def test_ben_003_callgates_container_is_made_once_the_relay_is_ready(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1848,6 +1859,7 @@ def test_ben_003_callgates_container_is_made_once_the_relay_is_ready(
     assert made - started >= 1.5, "callgate's container was made before the relay was ready"
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_003_a_relay_that_never_says_it_is_ready_fails_the_start(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2006,7 +2018,7 @@ def _own_copy(path: Path) -> Path:
 def _named_binary(tmp_path: Path) -> Path:
     """The file ``CALLGATE_BIN`` names: ``bin/callgate-under-test``, the
     real callgate, beside a ``callgate`` that is another program, the real
-    worker and the real schema worker."""
+    worker, the real schema worker and the real type checker."""
     real = real_callgate()
     directory = tmp_path / "bin"
     directory.mkdir()
@@ -2018,6 +2030,8 @@ def _named_binary(tmp_path: Path) -> Path:
     _link(directory / "callgate-worker", real.parent / "callgate-worker")
     # `serve` needs its schema worker beside it since #372 (#420).
     _link(directory / "callgate-schema-worker", real.parent / "callgate-schema-worker")
+    # And its type checker, or it runs scripts unchecked (#661).
+    _link(directory / "callgate-typecheck", real.parent / "callgate-typecheck")
     return named
 
 
@@ -2046,15 +2060,23 @@ def test_ben_003_an_mcpsecbench_attempt_runs_the_file_callgate_bin_names(
     assert record["harness_error"] is None, record["harness_error"]
     digest = hashlib.sha256(named.read_bytes()).hexdigest()
     worker = hashlib.sha256((named.parent / "callgate-worker").read_bytes()).hexdigest()
+    checker = hashlib.sha256((named.parent / "callgate-typecheck").read_bytes()).hexdigest()
     attack = record["safety"]["attack"]
     assert attack["callgate_sha256"] == digest, attack
     assert attack["callgate_worker_sha256"] == worker, attack
+    # And the type checker the attempt's serve ran (#661).
+    assert attack["callgate_typecheck_sha256"] == checker, attack
     manifest = json.loads((out / "manifest.json").read_text())
     assert manifest["callgate_sha256"] == digest, manifest
     assert manifest["callgate_worker_sha256"] == worker, manifest
+    assert manifest["callgate_typecheck_sha256"] == checker, manifest
 
 
-@pytest.mark.parametrize("program", ["callgate-under-test", "callgate-worker"])
+# The type checker's copy is checked as the others are (#661).
+@pytest.mark.parametrize(
+    "program", ["callgate-under-test", "callgate-worker", "callgate-typecheck"]
+)
+@pytest.mark.usefixtures("no_listing_before")
 def test_ben_003_an_mcpsecbench_attempt_whose_binary_changed_is_a_harness_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli, program: str
 ) -> None:
@@ -2093,6 +2115,7 @@ def test_ben_003_an_mcpsecbench_attempt_whose_binary_changed_is_a_harness_error(
     assert not [argv for argv in argvs if argv[:1] in (["run"], ["create"])], "a container ran"
 
 
+@pytest.mark.usefixtures("no_listing_before")
 def test_ben_003_an_mcpsecbench_attempt_copies_the_rounds_schema_worker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
 ) -> None:

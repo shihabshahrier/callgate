@@ -120,6 +120,7 @@ def _until(condition, seconds: float = 10.0) -> None:
 # ---- the network relay, TCP --------------------------------------------------------------
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_003_more_lines_from_callgate_than_the_bound_end_the_connection(
     tmp_path: Path,
 ) -> None:
@@ -153,6 +154,7 @@ def test_ben_003_more_lines_from_callgate_than_the_bound_end_the_connection(
     ]
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 def test_ben_003_callgate_silent_past_the_bound_while_the_server_talks_is_cut_off(
     tmp_path: Path,
 ) -> None:
@@ -195,6 +197,7 @@ def _head(length: str) -> bytes:
     )
 
 
+@pytest.mark.serial  # #532: holds a time bound
 @pytest.mark.parametrize("digits", [5000, 10_000])
 def test_ben_003_an_http_length_of_thousands_of_digits_is_over_the_bound(
     tmp_path: Path, digits: int
@@ -216,6 +219,7 @@ def test_ben_003_an_http_length_of_thousands_of_digits_is_over_the_bound(
     assert bodies == [json.dumps(CALL).encode()]
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_003_an_http_body_that_ends_before_its_length_is_refused(tmp_path: Path) -> None:
     relay = _relay()
     upstream, bodies = _http_upstream()
@@ -232,6 +236,7 @@ def test_ben_003_an_http_body_that_ends_before_its_length_is_refused(tmp_path: P
     ]
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 def test_ben_003_an_http_body_that_stops_coming_is_refused_after_the_silence_bound(
     tmp_path: Path,
 ) -> None:
@@ -294,6 +299,7 @@ def _ending_upstream(reset: bool) -> int:
     return listener.getsockname()[1]
 
 
+@pytest.mark.serial  # #532: holds a time bound
 @pytest.mark.parametrize("reset", [True, False], ids=["reset", "closed"])
 def test_ben_003_a_response_the_server_ends_early_is_cut_and_never_ends_for_callgate(
     tmp_path: Path, reset: bool

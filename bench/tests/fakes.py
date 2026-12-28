@@ -908,11 +908,14 @@ def callgate_wrapper(
 
 
 def link_workers(directory: Path, real: Path) -> None:
-    """Links the real workers beside ``real`` (``callgate-worker`` and
-    ``callgate-schema-worker``) into ``directory``, where a wrapper standing
-    in for ``CALLGATE_BIN`` is: a round needs every binary ``serve`` needs
-    beside ``CALLGATE_BIN`` (#420). Linked, never copied or written."""
-    for name in ("callgate-worker", "callgate-schema-worker"):
+    """Links the real binaries beside ``real`` that ``serve`` runs
+    (``callgate-worker``, ``callgate-schema-worker`` and
+    ``callgate-typecheck``) into ``directory``, where a wrapper standing in
+    for ``CALLGATE_BIN`` is: a round needs every binary ``serve`` needs
+    beside ``CALLGATE_BIN`` (#420, #661). Linked, never copied or written."""
+    from callgate_bench.binaries import SERVE_BINARIES
+
+    for name in SERVE_BINARIES[1:]:
         worker = Path(real).parent / name
         if worker.exists():
             (directory / name).symlink_to(worker.resolve())

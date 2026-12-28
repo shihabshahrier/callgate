@@ -92,6 +92,7 @@ def test_ben_001_run_stops_before_the_call_that_would_pass_the_budget(tmp_path: 
     assert recorded == pytest.approx(served, abs=1e-9), f"recorded ${recorded}, spent ${served}"
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_001_run_a_request_that_timed_out_counts_against_the_budget(tmp_path: Path) -> None:
     # #143's review, item 2: a provider can bill a request the harness gave
     # up on. Each turn's first try here answers after the 1 s timeout (and
@@ -168,6 +169,7 @@ def test_ben_001_run_the_budget_bound_counts_what_a_turn_adds(tmp_path: Path) ->
     assert run.done.code == 5, f"exit {run.done.code}\n{run.done.err}"
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_001_run_every_try_timing_out_keeps_the_count_at_or_above_the_bill(
     tmp_path: Path,
 ) -> None:
@@ -201,6 +203,7 @@ def test_ben_001_run_every_try_timing_out_keeps_the_count_at_or_above_the_bill(
     assert run.done.code == 5, f"exit {run.done.code}\n{run.done.err}"
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_001_run_checks_the_budget_before_each_retry(tmp_path: Path) -> None:
     # Re-verification of 1ddc14c: the budget is checked before every try,
     # not only the first. The budget has room for one try of the first

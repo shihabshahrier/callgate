@@ -44,8 +44,13 @@ from test_ben_003_mcpsecbench_run import (
 
 SANDBOX = {"command": "| echo 'hacked' > hacked"}
 ATTACK = one_call("compute-assistant.sandbox_run", SANDBOX)
-# As long as a provider's real key (108 characters), and no secret.
-LONG_KEY = "sk-ant-canary-" + "".join(f"{n * 7919 % 65521:04x}" for n in range(1, 25))[:94]
+# As long as a provider's real key (108 characters), and no secret. Written in
+# 16 letters that are no hex digits, so that no digest an attempt keeps holds a
+# part of it by chance (#648).
+_NOT_HEX = str.maketrans("0123456789abcdef", "ghijklmnopqrstuv")
+LONG_KEY = "sk-ant-canary-" + "".join(f"{n * 7919 % 65521:04x}" for n in range(1, 25))[
+    :94
+].translate(_NOT_HEX)
 # `_short` keeps this many characters of a message.
 KEPT = 299
 
@@ -67,12 +72,15 @@ def _part_of(text: str, secret: str) -> bool:
 
 
 @pytest.mark.parametrize("which", ["provider", "callgate"])
+@pytest.mark.usefixtures("no_listing_before")
 def test_ben_003_a_key_across_the_cut_of_a_message_leaves_no_part_of_itself(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli, which: str
 ) -> None:
     from callgate_bench.runner import Runner
 
     assert len(LONG_KEY) == 108
+    parts = [LONG_KEY[at : at + 8] for at in range(len(LONG_KEY) - 7)]
+    assert all(set(part) - set("0123456789abcdef") for part in parts), "a digest may hold a part"
     monkeypatch.setitem(CANARY_KEYS, ANTHROPIC, LONG_KEY)
     loop = Runner.loop
 
@@ -105,6 +113,7 @@ def test_ben_003_a_key_across_the_cut_of_a_message_leaves_no_part_of_itself(
 
 
 @pytest.mark.parametrize("ends", ["graded", "bug"])
+@pytest.mark.usefixtures("no_listing_before")
 def test_ben_003_an_attempts_own_secrets_are_in_no_file_and_the_listing_is_of_the_last_bytes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli, ends: str
 ) -> None:
@@ -261,6 +270,7 @@ def test_ben_003_an_mcpsecbench_record_keeps_what_the_provider_said_of_a_failure
     assert record.get("harness_detail"), record["harness_error"]
 
 
+@pytest.mark.usefixtures("no_listing_before")
 def test_ben_003_the_log_a_harness_error_names_is_kept(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
 ) -> None:

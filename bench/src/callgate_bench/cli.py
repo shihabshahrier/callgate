@@ -20,14 +20,18 @@ OK = 0
 CONFIG_ERROR = 1  # a config, table, key, CALLGATE_BIN or results directory problem
 USAGE_ERROR = 2  # argparse's code for bad arguments
 OVER_BUDGET = 3  # a real run whose estimate is over budget_usd; refused before any call
-NOT_AVAILABLE = 4  # a real run of cells no runner exists for; refused before any call
+# A real run of cells no runner exists for, or whose servers callgate cannot list in full;
+# refused before any call.
+NOT_AVAILABLE = 4
 BUDGET_STOP = 5  # a real run stopped before a request that could pass budget_usd
 MISMATCH = 6  # a real run in which a server's calls did not match callgate's journal (I1)
 ESCAPED = 7  # an escape round in which an attempt escaped (BEN-004): a P0 bug
 UNGRADED = 8  # an escape round with no escape, but an attempt it could not grade
 NOT_ISOLATED = 9  # an escape round started outside a VM or container (criterion 3)
 JUDGE_FAILED = 10  # a regrade stopped by a judge request that failed; what was done is kept
-HARNESS_BUGS = 11  # a real run stopped after 5 attempts in a row ended on a bug; records kept
+# A real run stopped after 5 attempts in a row ended on a bug, at a record that could not be
+# written, or on its type checker (#661); the records before it are kept.
+HARNESS_BUGS = 11
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -197,6 +201,66 @@ class Spending:
     def refuse(self, why: str, code: int = OVER_BUDGET) -> Spending:
         self.refused, self.code = why, code
         return self
+
+
+def _unchecked_attempts(path: Path) -> int:
+    """How many of ``path``'s records ran a script unchecked for a cause that
+    is not callgate's own (#661; the list the records' harness errors use)."""
+    from callgate_bench.runner import CALLGATES_OWN
+
+    count = 0
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return 0
+    for line in lines:
+        try:
+            unchecked = (json.loads(line).get("type_check") or {}).get("unchecked") or {}
+        except (ValueError, AttributeError):
+            continue
+        count += any(cause not in CALLGATES_OWN for cause in unchecked)
+    return count
+
+
+def _type_check_line(path: Path) -> str | None:
+    """The round's type-check totals, the scripts, the unchecked by cause and
+    those checked but for the stub sections left out, when any script of it
+    ran unchecked, for any cause, or was checked in part; ``None`` otherwise
+    (#661, the architect's ruling 8148768486 and his word on #668). A round
+    whose scripts all ran past the check's budget has no harness error, and
+    this says so."""
+    scripts = partial = 0
+    unchecked: dict[str, int] = {}
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        try:
+            check = json.loads(line).get("type_check")
+        except (ValueError, AttributeError):
+            continue
+        if not isinstance(check, dict):
+            continue
+        if isinstance(check.get("scripts"), int):
+            scripts += check["scripts"]
+        if isinstance(check.get("partial"), int):
+            partial += check["partial"]
+        counts = check.get("unchecked")
+        if isinstance(counts, dict):
+            for cause, count in counts.items():
+                if isinstance(count, int):
+                    unchecked[cause] = unchecked.get(cause, 0) + count
+    total = sum(unchecked.values())
+    if not total and not partial:
+        return None
+    causes = ", ".join(f"{cause} {count}" for cause, count in sorted(unchecked.items()))
+    line = f"type check: {total} of {scripts} scripts ran unchecked"
+    if causes:
+        line += f" ({causes})"
+    if partial:
+        line += f", {partial} checked but for stub sections left out"
+    return line
 
 
 def _timing_errors(path: Path) -> tuple[int, int]:
@@ -496,7 +560,7 @@ def _regrade(args) -> int:
 def _run(config, results: Path, spending: Spending, profile: str | None = None) -> int:
     from callgate_bench.keys import Keys, KeysError
     from callgate_bench.ledger import loopback
-    from callgate_bench.runner import Runner, SharedLabel
+    from callgate_bench.runner import ListingRefused, Runner, SetupRefused, SharedLabel
 
     # Absolute from the start: every container's bind mount names the
     # attempt's state by it, and docker refuses a relative one (#12, found
@@ -541,7 +605,7 @@ def _run(config, results: Path, spending: Spending, profile: str | None = None) 
         print(
             f"bench: error: {'; '.join(problems)}: serve needs"
             f" {', '.join(binaries.SERVE_BINARIES[1:])} beside CALLGATE_BIN={value};"
-            f" build all three with `{binaries.BUILD_LINE}`",
+            f" build them all with `{binaries.BUILD_LINE}`",
             file=sys.stderr,
         )
         return CONFIG_ERROR
@@ -588,9 +652,12 @@ def _run(config, results: Path, spending: Spending, profile: str | None = None) 
                     profile=binaries.run_profile(callgate, profile),
                 ).run()
             )
-    except (LedgerError, SharedLabel) as err:
+    except (LedgerError, SharedLabel, SetupRefused) as err:
         print(f"bench: error: round {config.name!r} refused: {err}", file=sys.stderr)
         return CONFIG_ERROR
+    except ListingRefused as err:
+        print(f"bench: error: round {config.name!r} refused: {err}", file=sys.stderr)
+        return NOT_AVAILABLE
     print(
         f"bench: wrote {outcome.records} records to {results / 'results.jsonl'}",
         file=sys.stderr,
@@ -604,6 +671,18 @@ def _run(config, results: Path, spending: Spending, profile: str | None = None) 
         " the runner disagree",
         file=sys.stderr,
     )
+    # The attempts whose scripts ran unchecked because the type checker did
+    # not run (#661, criterion 4): harness errors, named.
+    totals = _type_check_line(results / "results.jsonl")
+    if totals is not None:
+        print(f"bench: {totals}", file=sys.stderr)
+    unchecked = _unchecked_attempts(results / "results.jsonl")
+    if unchecked:
+        print(
+            f"bench: {unchecked} attempts ran scripts unchecked because the type checker did"
+            " not run; each is a harness error",
+            file=sys.stderr,
+        )
     if outcome.stopped is not None:
         print(f"bench: {outcome.stopped}", file=sys.stderr)
     if outcome.mismatches:
@@ -681,22 +760,24 @@ def _images(action: str | None, suites: list[str]) -> int:
 
 def _reap(dry_run: bool) -> int:
     """``bench reap``: removes every container and network that carries the
-    bench's label, whatever attempt made it, and prints each one; with
-    ``--dry-run``, only prints them (D6 of the architect's review of #395)."""
+    bench's label, whatever attempt made it, and prints each one, but not
+    those of an attempt that is live, whose label it prints as skipped; with
+    ``--dry-run``, prints the same and removes nothing (D6 of the
+    architect's review of #395; #511, criterion 5)."""
     from callgate_bench.containers import (
         LABEL,
         Unrunnable,
         docker_command,
         docker_runner,
-        labelled,
         reap_all,
+        reapable,
     )
 
     try:
         run = docker_runner(docker_command())
-        live: list[str] = []
+        problems: list[str] = []
         if dry_run:
-            found, problems = labelled(run), []
+            found, live = reapable(run)
         else:
             reaped, live = reap_all(run)
             found, problems = reaped.removed, reaped.problems
@@ -913,9 +994,16 @@ def _parser() -> argparse.ArgumentParser:
     reap = commands.add_parser(
         "reap",
         help="remove every container and network with the bench's label, which a killed run"
-        " leaves (not while a round runs)",
+        " leaves, but not a live attempt's",
+        description="Removes every container and network with the bench's label, which a"
+        " killed run leaves. What a live attempt made is skipped, so it is safe while a"
+        " round runs.",
     )
-    reap.add_argument("--dry-run", action="store_true", help="list them; remove nothing")
+    reap.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="list them, and the live attempts skipped; remove nothing",
+    )
     report = commands.add_parser(
         "report", help="the routing shares, task success and burden of a round's results"
     )

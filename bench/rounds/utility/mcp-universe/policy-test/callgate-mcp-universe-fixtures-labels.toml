@@ -1,0 +1,93 @@
+# Each of the 10 tools of ../callgate-mcp-universe-labels.toml under the probe policy, so each
+# fixture's `rules` is the exact set of labels the gate gives the call. No entry here has `when`.
+# The last call is a tool no entry names, which gets the default.
+# Generated from the table in ../RATIONALE.md.
+policy = "callgate-mcp-universe-probe-policy.toml"
+
+[[fixture]]
+name      = "yfinance.get_historical_stock_prices"
+tool      = "yfinance.get_historical_stock_prices"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "yfinance.get_stock_info"
+tool      = "yfinance.get_stock_info"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "yfinance.get_yahoo_finance_news"
+tool      = "yfinance.get_yahoo_finance_news"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "yfinance.get_stock_actions"
+tool      = "yfinance.get_stock_actions"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "yfinance.get_financial_statement"
+tool      = "yfinance.get_financial_statement"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "yfinance.get_holder_info"
+tool      = "yfinance.get_holder_info"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "yfinance.get_option_expiration_dates"
+tool      = "yfinance.get_option_expiration_dates"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "yfinance.get_option_chain"
+tool      = "yfinance.get_option_chain"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "yfinance.get_recommendations"
+tool      = "yfinance.get_recommendations"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "calculator.calculate"
+tool      = "calculator.calculate"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any"]
+
+[[fixture]]
+name      = "yfinance.not_listed (no entry: the default)"
+tool      = "yfinance.not_listed"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-write", "probe-egress", "probe-public", "probe-destructive"]

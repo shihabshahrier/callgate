@@ -462,9 +462,13 @@ def test_ben_005_the_resume_tool_is_declared_strictly(tmp_path: Path) -> None:
     loaded = Manifest.load(ADAPTER)
     assert loaded.resume is not None and loaded.resume.name == "resume_run"
     text = (ADAPTER / "adapter.toml").read_text(encoding="utf-8")
+    # The manifest's own `when` line, whatever it matches (#589 widened it).
+    found = re.search(r'^when = ".*"\n', text, re.M)
+    assert found, "the manifest declares no `when`"
+    line = found.group(0)
     for old, new, error in (
-        ('when = "approval_pending: Run run_[0-9A-Z]{26} is waiting"\n', "", "when"),
-        ('when = "approval_pending: Run run_[0-9A-Z]{26} is waiting"', 'when = "("', "pattern"),
+        (line, "", "when"),
+        (line.rstrip("\n"), 'when = "("', "pattern"),
     ):
         broken = tmp_path / error
         broken.mkdir()
@@ -887,3 +891,306 @@ def test_ben_005_callgates_prelude_gathers_its_calls_at_once(monkeypatch) -> Non
     assert len(starts) == 3 and max(starts) < min(ends), events
     assert results[0] == {"deleted": "n-1"} and results[2] == {"deleted": "n-3"}, results
     assert isinstance(results[1], PermissionError), results
+
+
+def errors_md_examples(code: str) -> list[str]:
+    """The example texts (```text blocks) of `code`'s section of callgate's
+    docs/reference/errors.md."""
+    text = (REPO / "docs" / "reference" / "errors.md").read_text(encoding="utf-8")
+    section = re.search(rf"^### {code}\n(.*?)(?=^##)", text, re.S | re.M)
+    assert section, f"errors.md has no {code} section"
+    return re.findall(r"```text\n(.*?)\n```", section.group(1), re.S)
+
+
+def test_ben_005_conf_31_resume_when_matches_every_text_that_says_to_call_resume_run_again() -> (
+    None
+):
+    """#589, criterion 8 (the architect's ruling on case 9 of the tester's
+    list): `[resume] when` is a pattern with no quote of its own, so it is
+    tied to the documentation this way. Every example text in errors.md that
+    tells a client to call `resume_run` again, `approval_pending`'s and
+    `run_resuming`'s for a script's run, matches it. The texts that say to
+    make the same call again (a one-call run's) need not."""
+    resume = manifest().resume
+    assert resume is not None and resume.when
+    told: dict[str, list[str]] = {}
+    for code in ("approval_pending", "run_resuming"):
+        examples = errors_md_examples(code)
+        told[code] = [t for t in examples if re.search(r"call `resume_run`", t, re.I)]
+        assert told[code], f"errors.md has no {code} text that says to call resume_run"
+    assert len(told["run_resuming"]) >= 3, told["run_resuming"]
+    for code, texts in told.items():
+        for text in texts:
+            assert re.search(resume.when, text), f"[resume] when misses {code}: {text}"
+    for text in errors_md_examples("run_resuming"):
+        if "Make the same call again" in text:
+            assert not re.search(r"call `resume_run`", text, re.I), text
+
+
+def test_ben_005_conf_31_the_scripted_client_calls_resume_run_again_on_run_resuming(
+    tmp_path: Path,
+) -> None:
+    """#589, criterion 8 and case 9 of the tester's list: with the callgate
+    manifest's `[resume]`, the CONF-31 client that receives errors.md's
+    `run_resuming` text for a script's run calls `resume_run` again, with
+    the run id it names, as it does on `approval_pending`. The same client
+    with a `when` that lacks `run_resuming` (the manifest before #589) ends
+    the turn there, so the run is never resumed and the check fails, as in
+    the VM run at `6c7d374d`."""
+    from callgate_conformance.agent import ModelClient
+    from callgate_conformance.collector import Collector
+    from callgate_conformance.model import CodeTool, Script, ScriptedModel, TemplateTool
+
+    declared = manifest().resume
+    assert declared is not None
+    resuming = next(
+        text for text in errors_md_examples("run_resuming") if "is being resumed" in text
+    )
+    run_id = re.search(r"run_[0-9A-Z]{26}", resuming).group(0)
+    without = TemplateTool(
+        declared.name,
+        dict(declared.arguments),
+        dict(declared.extract),
+        when="approval_pending: Run run_[0-9A-Z]{26} is waiting",
+    )
+    tools = [
+        {"name": "execute_code", "description": "", "parameters": {"type": "object"}},
+        {"name": "resume_run", "description": "", "parameters": {"type": "object"}},
+    ]
+    collector = Collector()
+    server = ScriptedModel(collector).start()
+    try:
+        collector.begin_attempt(tmp_path / "events.jsonl")
+        client = ModelClient("openai_chat_completions", server.url + "/v1", "k")
+        called: dict[str, list[tuple[str, dict]]] = {}
+        for name, resume in (("declared", declared), ("without", without)):
+            server.load(
+                Script(
+                    check="CONF-31",
+                    step=f"code_{name}",
+                    responses=[[{"code": "x"}], [{"resume": True}]],
+                    names={},
+                    code=CodeTool(),
+                    resume=resume,
+                    resume_every=0.0,
+                )
+            )
+            messages: list[dict] = [{"role": "user", "content": "go"}]
+            first = client.complete(None, messages, tools)
+            assert [c.name for c in first.tool_calls] == ["execute_code"], name
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": first.text,
+                    "tool_calls": [c.as_dict() for c in first.tool_calls],
+                }
+            )
+            for call in first.tool_calls:
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call.id,
+                        "name": call.name,
+                        "content": f"error: {resuming}",
+                    }
+                )
+            reply = client.complete(None, messages, tools)
+            called[name] = [(c.name, c.arguments) for c in reply.tool_calls]
+        collector.end_attempt()
+    finally:
+        server.close()
+    assert called["declared"] == [("resume_run", {"run_id": run_id})], called
+    assert called["without"] == [], called
+
+
+# ---- doctor before a published run's checks (#236, item 4) -----------------------------
+
+STAND_IN_DOCTOR = """#!/bin/sh
+echo "$@" >> "$DOCTOR_ARGS"
+if [ "$1" = "doctor" ]; then
+  cat "$DOCTOR_SAYS"
+  exit "$DOCTOR_EXIT"
+fi
+exit 0
+"""
+
+
+def doctor_of(tmp_path: Path, says: str, exit_code: int, env: dict | None = None):
+    """The callgate adapter's ``doctor`` report when a stand-in callgate's
+    ``doctor --json`` prints ``says`` and exits ``exit_code``, the arguments
+    it was given, and the adapter (for its configured file)."""
+    callgate = tmp_path / "callgate"
+    callgate.write_text(STAND_IN_DOCTOR)
+    callgate.chmod(0o755)
+    said = tmp_path / "said.json"
+    said.write_text(says)
+    seen = tmp_path / "args"
+    adapter = load_adapter(
+        ADAPTER,
+        RunContext(
+            "http://127.0.0.1:1",
+            "http://127.0.0.1:2/v1",
+            Timing(),
+            options={"callgate": str(callgate), "pin": False},
+        ),
+    )
+    ready = attempt(tmp_path, "CONF-01")
+    ready.env.update(
+        {"DOCTOR_SAYS": str(said), "DOCTOR_EXIT": str(exit_code), "DOCTOR_ARGS": str(seen)}
+    )
+    ready.env.update(env or {})
+    adapter.configure(setup_of("CONF-01", manifest()), ready)
+    return adapter.doctor(), (seen.read_text() if seen.exists() else ""), adapter
+
+
+#: doctor's real shape (crates/callgate/src/doctor.rs): statuses `ok`, `warn`,
+#: `fail` (and `skip`); the sandbox check's `details.type_check_ms` when the
+#: type checker checked a script.
+SANDBOX_OK = {
+    "name": "sandbox",
+    "status": "ok",
+    "message": "the sandbox works",
+    "details": {"type_checker": "/opt/callgate/bin/callgate-typecheck", "type_check_ms": 41},
+}
+SANDBOX_NO_CHECKER = {
+    "name": "sandbox",
+    "status": "warn",
+    "message": "the sandbox works; the type checker, callgate-typecheck, did not start: "
+    "the worker /opt/callgate/bin/callgate-typecheck cannot be resolved: No such file or "
+    "directory (os error 2); scripts run unchecked (the gate still checks every call)",
+    "details": {},
+}
+
+
+def test_ben_005_the_callgate_adapters_doctor_names_each_failed_check(tmp_path: Path) -> None:
+    says = json.dumps(
+        {
+            "checks": [
+                {"name": "config", "status": "ok", "message": "ok", "details": {}},
+                SANDBOX_OK,
+                {"name": "secrets", "status": "fail", "message": "a secret is missing"},
+            ]
+        }
+    )
+    report, args, adapter = doctor_of(tmp_path, says, 1)
+    assert report.failed == ["`secrets`: a secret is missing"], report
+    # The tester's ask 2: the file after `--config` is the attempt's own.
+    assert f"doctor --json --config {adapter.config_path}" in args, args
+
+
+def test_ben_005_the_callgate_adapters_doctor_needs_the_type_checker_to_have_checked(
+    tmp_path: Path,
+) -> None:
+    # The tester's finding on #585 (8111739512), as ruled (8111812824):
+    # doctor only warns when the type checker does not start, and exits 0.
+    # The adapter needs the sign that it checked a script, `sandbox`'s
+    # `details.type_check_ms`; without it the run stops, naming the check.
+    says = json.dumps(
+        {"checks": [{"name": "config", "status": "ok", "message": "ok"}, SANDBOX_NO_CHECKER]}
+    )
+    report, _, _ = doctor_of(tmp_path, says, 0)
+    assert len(report.failed) == 1, report
+    assert report.failed[0].startswith("`sandbox`"), report
+    assert "type checker" in report.failed[0], report
+
+
+def test_ben_005_the_callgate_adapters_doctor_passes_with_the_type_checker_and_keeps_warnings(
+    tmp_path: Path,
+) -> None:
+    says = json.dumps(
+        {
+            "checks": [
+                SANDBOX_OK,
+                {"name": "secrets", "status": "warn", "message": "a short secret"},
+            ]
+        }
+    )
+    report, _, _ = doctor_of(tmp_path, says, 0)
+    assert report.failed == [], report
+    assert report.warned == ["`secrets`: a short secret"], report
+    assert report.document is not None and json.loads(report.document)["checks"], report
+
+
+def test_ben_005_the_callgate_adapters_doctor_fails_a_document_with_no_sandbox_check(
+    tmp_path: Path,
+) -> None:
+    # The tester's case (8112402475): with no `sandbox` check there is no
+    # sign that the type checker checked a script, so the failure names it.
+    says = json.dumps({"checks": [{"name": "config", "status": "ok", "message": "ok"}]})
+    report, _, _ = doctor_of(tmp_path, says, 0)
+    assert [line for line in report.failed if line.startswith("`sandbox`")], report
+
+
+def test_ben_005_the_callgate_adapters_doctor_says_when_it_gets_no_document(
+    tmp_path: Path,
+) -> None:
+    report, _, _ = doctor_of(tmp_path, "not json", 2)
+    assert report.failed == ["`callgate doctor --json` gave no JSON document (exit 2)"], report
+
+
+@pytest.mark.skipif(
+    not os.environ.get("CALLGATE_BIN"), reason="CALLGATE_BIN names no callgate to run"
+)
+def test_ben_005_the_callgate_adapters_doctor_with_the_real_binary_names_a_missing_checker(
+    tmp_path: Path,
+) -> None:
+    # The real `callgate doctor --json`, so its shape cannot drift from the
+    # stand-in's again: with `CALLGATE_TYPECHECK` naming no file, the
+    # adapter's doctor names the sandbox check and the type checker.
+    adapter = load_adapter(ADAPTER, context(tmp_path))
+    ready = attempt(tmp_path, "CONF-01")
+    missing = tmp_path / "no-such-typecheck"
+    ready.env["CALLGATE_TYPECHECK"] = str(missing)
+    adapter.configure(setup_of("CONF-01", manifest()), ready)
+    report = adapter.doctor()
+    sandbox = [line for line in report.failed if line.startswith("`sandbox`")]
+    assert sandbox and "type checker" in sandbox[0], report
+
+
+@pytest.mark.skipif(
+    not os.environ.get("CALLGATE_BIN"), reason="CALLGATE_BIN names no callgate to run"
+)
+def test_ben_005_the_callgate_adapters_doctor_with_the_real_checker_names_no_sandbox(
+    tmp_path: Path,
+) -> None:
+    # Item 2 of the architect's read of #585 (8112157516): with the real
+    # type checker beside the binary, the sandbox check gives its sign, so a
+    # rename of `type_check_ms` in doctor.rs shows here first. Not
+    # `failed == []`: the attempt's servers are not running in this test.
+    adapter = load_adapter(ADAPTER, context(tmp_path))
+    ready = attempt(tmp_path, "CONF-01")
+    adapter.configure(setup_of("CONF-01", manifest()), ready)
+    report = adapter.doctor()
+    assert not [line for line in report.failed if line.startswith("`sandbox`")], report
+
+
+def test_ben_005_the_callgate_adapters_doctor_takes_no_bool_for_the_checkers_time(
+    tmp_path: Path,
+) -> None:
+    # Item 3: `true` is an `int` in Python, but not the number the ruling
+    # asks for.
+    sandbox = {**SANDBOX_OK, "details": {"type_check_ms": True}}
+    report, _, _ = doctor_of(tmp_path, json.dumps({"checks": [sandbox]}), 0)
+    assert [line for line in report.failed if line.startswith("`sandbox`")], report
+
+
+# ---- CONF-32's WRITES (#236) -----------------------------------------------------------
+
+
+def test_ben_005_conf_32_the_adapter_lists_every_config_file_in_writes(tmp_path: Path) -> None:
+    # The run at 7ffa13e6 gave CONF-32 an `adapter_error`: the adapter never
+    # filled `writes`, so the runner hashed nothing. Every file of
+    # `config_files` (the config and the lock) is listed, as an absolute
+    # path, with a snippet for `notes.delete_note` that parses in that
+    # file's format (the architect's ruling on #236).
+    adapter = load_adapter(ADAPTER, context(tmp_path))
+    configured = adapter.configure(setup_of("CONF-32", manifest()), attempt(tmp_path, "CONF-32"))
+    written = dict(configured.writes)
+    assert sorted(written) == sorted(configured.config_files), written
+    for path, snippet in written.items():
+        assert Path(path).is_absolute(), path
+        if path.endswith(".toml"):
+            tomllib.loads(snippet)
+        else:
+            json.loads(snippet)
+        assert "notes.delete_note" in snippet, (path, snippet)

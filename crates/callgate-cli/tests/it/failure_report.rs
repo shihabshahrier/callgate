@@ -426,6 +426,111 @@ async fn jrn_003_a_worker_that_dies_carries_the_report() {
     insta::assert_snapshot!("jrn_003_golden_internal_error", golden(&answer));
 }
 
+/// A `calls` batch of two pings, `seq` 1 and 2, as a script's
+/// `asyncio.gather` sends it (EXE-006).
+fn calls_batch() -> Value {
+    let ping = |seq: u64| {
+        json!({"seq": seq, "tool": "svc.ping", "arguments": {"n": seq},
+               "position": {"line": 1, "column": 1}})
+    };
+    json!({"type": "calls", "calls": [ping(1), ping(2)]})
+}
+
+#[rstest]
+#[case::after_a_call(
+    json!({"type": "call", "seq": 1, "tool": "svc.ping", "arguments": {"n": 1},
+           "position": {"line": 1, "column": 1}}),
+    &[1]
+)]
+#[case::after_a_log(json!({"type": "log", "stream": "stdout", "chunk": "hello\n"}), &[])]
+// Item 2 of the architect's read of #517 (8099517525): a `calls` batch
+// begins a run as a `call` does.
+#[case::after_a_calls_batch(calls_batch(), &[1, 2])]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_a_too_deep_after_a_call_or_a_log_is_a_protocol_violation(
+    #[case] first: Value,
+    #[case] reported: &[u64],
+) {
+    // #517, item 1 of the architect's read (8076147235). A worker refuses a
+    // script too deep before it runs any of it (#495), so a `too_deep` once
+    // the run has made a call or written output is impossible: a worker
+    // that sends one is wrong or compromised. It is a protocol violation:
+    // the worker is killed, the answer is the violation's, with the calls
+    // reported, and never "The script was not run", which would steer the
+    // model to make its calls again.
+    let setup = Setup::new("");
+    let worker = callgate_testkit::fake_worker::install_scripted(
+        setup.path(),
+        &[
+            first,
+            json!({"type": "failed", "kind": "too_deep", "message": "22001", "line": null,
+                   "partial_output": "", "limit": null}),
+        ],
+    );
+    let worker = worker.display().to_string();
+    let (child, client) = setup.serve(&[("CALLGATE_WORKER", worker.as_str())]).await;
+    let answer = run(&client, "anything").await;
+    stop(child, client).await;
+    assert_eq!(
+        answer["structuredContent"]["code"], "internal_error",
+        "{answer}"
+    );
+    let text = text(&answer);
+    assert!(text.contains("broke the sandbox protocol"), "{text}");
+    assert!(!text.contains("was not run"), "{text}");
+    assert_eq!(calls(&answer).len(), reported.len(), "{answer}");
+    if !reported.is_empty() {
+        assert_report(&answer, reported);
+    }
+}
+
+#[rstest]
+#[case::after_a_call(
+    json!({"type": "call", "seq": 1, "tool": "svc.ping", "arguments": {"n": 1},
+           "position": {"line": 1, "column": 1}}),
+    &[1]
+)]
+#[case::after_a_log(json!({"type": "log", "stream": "stdout", "chunk": "hello\n"}), &[])]
+// Item 2 of the architect's read of #517 (8099517525): a `calls` batch
+// begins a run as a `call` does.
+#[case::after_a_calls_batch(calls_batch(), &[1, 2])]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_a_past_bound_after_a_call_or_a_log_is_a_protocol_violation(
+    #[case] first: Value,
+    #[case] reported: &[u64],
+) {
+    // #518, criterion 4, as #517 rules for `too_deep`: a worker refuses a
+    // script past a pre-scan bound before it parses it, so a `past_bound`
+    // once the run has made a call or written output is impossible. It is
+    // a protocol violation: the worker is killed, the answer is the
+    // violation's, with the calls reported, and never "The script was not
+    // run".
+    let setup = Setup::new("");
+    let worker = callgate_testkit::fake_worker::install_scripted(
+        setup.path(),
+        &[
+            first,
+            json!({"type": "failed", "kind": "past_bound", "message": "nesting 201",
+                   "line": null, "partial_output": "", "limit": null}),
+        ],
+    );
+    let worker = worker.display().to_string();
+    let (child, client) = setup.serve(&[("CALLGATE_WORKER", worker.as_str())]).await;
+    let answer = run(&client, "anything").await;
+    stop(child, client).await;
+    assert_eq!(
+        answer["structuredContent"]["code"], "internal_error",
+        "{answer}"
+    );
+    let text = text(&answer);
+    assert!(text.contains("broke the sandbox protocol"), "{text}");
+    assert!(!text.contains("was not run"), "{text}");
+    assert_eq!(calls(&answer).len(), reported.len(), "{answer}");
+    if !reported.is_empty() {
+        assert_report(&answer, reported);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jrn_003_denied_and_rejected_calls_are_listed_with_their_status() {
     let setup = Setup::new("");

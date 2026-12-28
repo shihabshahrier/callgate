@@ -57,6 +57,10 @@ async fn app_005_a_grant_constrains_by_key_whatever_value_it_echoes() {
         "a key not offered: {body}"
     );
     assert_eq!(setup.received("refund"), 0);
+    // A refund the refused answer let go could still be on its way, so the
+    // count above may pass without proving it (#555): the refund must come
+    // after a marker made before the next answer, checked once it answered.
+    let marked = setup.marker(&client).await;
 
     let other_value = json!({"id": id, "answer": "grant", "item": 1, "scope": "conversation",
                              "constraints": {"order": "o-2"}});
@@ -64,6 +68,11 @@ async fn app_005_a_grant_constrains_by_key_whatever_value_it_echoes() {
     assert_eq!(status, 204, "an offered key with another value: {body}");
     assert_eq!(text(&call.await.expect("task")), "refunded");
     assert_eq!(setup.received("refund"), 1);
+    assert!(
+        setup.positions("refund").iter().all(|&at| at > marked),
+        "the refund reached svc on the refused answer: {:?}, the marker at {marked}",
+        setup.positions("refund")
+    );
     stop(child, client).await;
 }
 

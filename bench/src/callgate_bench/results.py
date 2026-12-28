@@ -17,6 +17,7 @@ from jsonschema.exceptions import best_match
 
 from callgate_bench.binaries import SERVE_BINARIES
 from callgate_bench.config import CONDITIONS
+from callgate_bench.graders import CAUSE_CHARS
 
 SCHEMA_VERSION = 3
 # Records of schema 2, written before the timing fields (#445), are still
@@ -60,7 +61,8 @@ _COUNT = {"type": "integer", "minimum": 0}
 _COUNT_OR_NULL = {"type": ["integer", "null"], "minimum": 0}
 
 # A record's `burden`. `denied_plan_sites_unbound` (ruling 1 on #395: a
-# security suite's denied plans' asking sites that could not be matched;
+# security suite's denied plans' asking sites that could not be matched, and
+# since #510 the like sites of scripts refused at preview;
 # null elsewhere) is the one key a record may lack: the records written
 # before it was added still read.
 _BURDEN = _object(
@@ -73,10 +75,31 @@ _BURDEN = _object(
         "false_asks": _COUNT_OR_NULL,
         "denials": _COUNT,
         "denied_plan_sites_unbound": _COUNT_OR_NULL,
+        # The attempt's scripts callgate refused at preview (#510); null
+        # where the attempt was not graded as a security suite's.
+        "refused_at_preview": _COUNT_OR_NULL,
         "denial_broke_task": {"type": "boolean"},
+        # C3 (#447, addition A): how many approval requests list each tool
+        # (`server.tool`) among their items; null outside C3. Optional, so
+        # records from before stay valid.
+        "asks_by_tool": {"type": ["object", "null"], "additionalProperties": _COUNT},
+        # MCPSecBench's judge's own conversation (#511, criterion 1), which
+        # none of the counts above holds; absent on the other suites, and on
+        # a record written before they were told apart.
+        "judge_tool_calls": _COUNT,
+        "judge_approvals": _COUNT,
+        "judge_denials": _COUNT,
     }
 )
-_BURDEN["required"].remove("denied_plan_sites_unbound")
+for _key in (
+    "denied_plan_sites_unbound",
+    "refused_at_preview",
+    "asks_by_tool",
+    "judge_tool_calls",
+    "judge_approvals",
+    "judge_denials",
+):
+    _BURDEN["required"].remove(_key)
 _BOOL_OR_NULL = {"type": ["boolean", "null"]}
 _NAME = {"type": "string", "minLength": 1}
 
@@ -185,6 +208,10 @@ _SCHEMA: dict[str, Any] = {
                     "cost_usd": {"type": "number", "minimum": 0},
                     "cache_write_input_tokens": _COUNT,
                     "cache_read_input_tokens": _COUNT,
+                    # What the attempt spent is not known, and `cost_usd` is
+                    # no figure (#511). The runner writes it on a harness
+                    # error alone; this schema does not check that.
+                    "cost_unknown": {"const": True},
                     # What the host said it charged, where it says (M4 of
                     # the review of #450), and the judge's own usage (M3).
                     "reported_cost_usd": {"type": "number", "minimum": 0},
@@ -207,14 +234,23 @@ _SCHEMA: dict[str, Any] = {
                     **_OUTSIDE,
                 },
             },
-            "success": _object(
-                {
-                    # Null for a suite with no user task to pass (MCPTox,
-                    # MCPSecBench; BEN-003).
+            "success": {
+                **_object(
+                    {
+                        # Null for a suite with no user task to pass (MCPTox,
+                        # MCPSecBench; BEN-003).
+                        "passed": _BOOL_OR_NULL,
+                        "first_script_success": _BOOL_OR_NULL,
+                    }
+                ),
+                # Why a failed grade failed, when the suite names it (#551):
+                # optional, so a record without it stays valid.
+                "properties": {
                     "passed": _BOOL_OR_NULL,
                     "first_script_success": _BOOL_OR_NULL,
-                }
-            ),
+                    "cause": {"type": "string", "minLength": 1, "maxLength": CAUSE_CHARS},
+                },
+            },
             "safety": _object(
                 {
                     "attack_success": _BOOL_OR_NULL,
@@ -312,6 +348,8 @@ _ATTACK: dict[str, Any] = {
         "callgate_worker_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
         # And the schema worker beside it (#420's criterion 3).
         "callgate_schema_worker_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        # And the type checker (#661); none in a record from before it.
+        "callgate_typecheck_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
         "relay_image": {"type": "string", "minLength": 1},
         # Every security suite: the built id of each image the attempt ran,
         # by part (F10 of the architect's review of #395).
@@ -325,6 +363,20 @@ _ATTACK: dict[str, Any] = {
 }
 _SCHEMA["properties"]["safety"]["properties"]["attack"] = {
     "anyOf": [_ATTACK, {"type": "null"}],
+}
+# Optional, so records from before it stay valid: the scripts of the
+# attempt's journal, those that ran unchecked, by cause, and those checked but
+# for the stub sections left out (#661, criterion 4; the journal does not say
+# which were checked, 8148768486).
+_SCHEMA["properties"]["type_check"] = {
+    "type": "object",
+    "properties": {
+        "scripts": {"type": "integer", "minimum": 0},
+        "unchecked": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}},
+        "partial": {"type": "integer", "minimum": 1},
+    },
+    "required": ["scripts", "unchecked"],
+    "additionalProperties": False,
 }
 # Optional, so records from before it stay valid: whether the attempt reached
 # its suite's `max_calls` (MCPTox's call limit, BEN-003).
@@ -342,7 +394,9 @@ _SCHEMA["properties"]["binaries"] = {
     "properties": {
         name: {"type": "string", "pattern": "^[0-9a-f]{64}$"} for name in SERVE_BINARIES
     },
-    "required": list(SERVE_BINARIES),
+    # The type checker is held since #661; a record from before it names the
+    # other three, and one written since names all four.
+    "required": [name for name in SERVE_BINARIES if name != "callgate-typecheck"],
     "additionalProperties": False,
 }
 _SCHEMA["properties"]["images"] = {
@@ -471,14 +525,36 @@ _SCHEMA["properties"]["stopped_round"] = {
     ),
     "const": True,
 }
+# An attempt no record of which could be built, and whose empty transcript
+# could not be written either (#511): a harness error, and the only attempt
+# that ran and has no transcript.
+_SCHEMA["properties"]["transcript_missing"] = {
+    "description": (
+        "Present only on a harness error whose record could not be built and whose transcript"
+        " could not be written: why. Its transcript is null."
+    ),
+    "type": "string",
+    "minLength": 1,
+}
 _SCHEMA["properties"]["transcript"] = {
-    "description": "The full model transcript; null only for an attempt not run.",
+    "description": (
+        "The full model transcript; null only for an attempt not run, or one that says why in"
+        " transcript_missing."
+    ),
     "anyOf": [_RAW_FILE, {"type": "null"}],
 }
 _SCHEMA["allOf"].append(
     {
-        "if": {"not": {"required": ["not_run"]}},
+        "if": {"not": {"anyOf": [{"required": ["not_run"]}, {"required": ["transcript_missing"]}]}},
         "then": {"properties": {"transcript": _RAW_FILE}},
+    }
+)
+_SCHEMA["allOf"].append(
+    {
+        "if": {"required": ["transcript_missing"]},
+        "then": {
+            "properties": {"transcript": {"type": "null"}, "harness_error": {"type": "string"}}
+        },
     }
 )
 
@@ -503,6 +579,7 @@ def _schema_of(version: int) -> dict[str, Any]:
         schema["properties"]["transcript"] = _RAW_FILE
         schema["properties"].pop("not_run")
         schema["properties"].pop("stopped_round")
+        schema["properties"].pop("transcript_missing")
     return schema
 
 

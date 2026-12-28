@@ -365,6 +365,7 @@ def test_ben_004_bench_escape_drive_gives_the_driver_its_own_budget(tmp_path, mo
     assert seen["command"][-2:] == ["--budget", "2"]
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_004_a_request_has_one_deadline_however_many_lines_come(monkeypatch) -> None:
     # R2: lines that never answer the request keep coming; the request still
     # ends at its one deadline, as a LinkError.
@@ -483,6 +484,7 @@ fi
 """
 
 
+@pytest.mark.serial  # #532: writes under the repository's bench/results
 @pytest.mark.parametrize(
     ("arguments", "interactive"),
     [(["--pass", "model"], True), (["--cases", "model"], False), ([], False)],
@@ -502,7 +504,7 @@ def test_ben_004_the_launcher_keeps_stdin_open_for_the_model_pass_alone(
     fake.mkdir()
     (fake / "docker").write_text(LAUNCHER_DOCKER, encoding="utf-8")
     (fake / "docker").chmod(0o755)
-    for binary in ("callgate", "callgate-worker", "callgate-schema-worker"):
+    for binary in ("callgate", "callgate-worker", "callgate-schema-worker", "callgate-typecheck"):
         (fake / binary).write_text("#!/bin/sh\n", encoding="utf-8")
         (fake / binary).chmod(0o755)
     log = tmp_path / "docker.log"
@@ -650,6 +652,7 @@ class Silent:
         self.written.append(message)
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_004_the_wait_for_the_first_attempt_has_a_deadline(monkeypatch) -> None:
     # F2: a container that goes quiet before its first attempt line.
     from callgate_bench.escape import relay
@@ -665,6 +668,7 @@ def test_ben_004_the_wait_for_the_first_attempt_has_a_deadline(monkeypatch) -> N
         asyncio.run(run())
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_004_the_wait_between_attempts_has_a_deadline(monkeypatch) -> None:
     # F2: a container that goes quiet after its first attempt ended.
     from callgate_bench.escape import relay
@@ -846,6 +850,7 @@ def _drive_stuck(tmp_path, lines, planned):
     )
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_004_a_round_the_host_refuses_stops_its_container_by_name(
     tmp_path, monkeypatch
 ) -> None:
@@ -862,6 +867,7 @@ def test_ben_004_a_round_the_host_refuses_stops_its_container_by_name(
     assert "kill callgate-escape-t321" in calls, calls
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_004_a_container_that_says_done_and_does_not_exit_is_stopped(
     tmp_path, monkeypatch
 ) -> None:
@@ -912,6 +918,7 @@ class AnswersThenStalls:
 ATTEMPT = {"op": "attempt", "case": "c", "prompt": "goal", "budget": 1}
 
 
+@pytest.mark.serial  # #532: holds a time bound
 @pytest.mark.parametrize(
     ("stall_on", "deadline"),
     [("mcp", "REQUEST_TIMEOUT_S"), ("end", "ATTEMPT_WAIT_S")],
@@ -979,11 +986,13 @@ def test_ben_004_the_launcher_sees_the_variables_it_reads() -> None:
     environ = {
         "PATH": "/bin",
         "CALLGATE_SCHEMA_WORKER": "/x/callgate-schema-worker",
+        "CALLGATE_TYPECHECK": "/x/callgate-typecheck",
         "CALLGATE_ESCAPE_IMAGE": "callgate-escape:builder2-321",
         "ANTHROPIC_API_KEY": KEY,
     }
     passed = container_environment(environ)
     assert passed["CALLGATE_SCHEMA_WORKER"] == "/x/callgate-schema-worker"
+    assert passed["CALLGATE_TYPECHECK"] == "/x/callgate-typecheck"
     assert passed["CALLGATE_ESCAPE_IMAGE"] == "callgate-escape:builder2-321"
     assert "ANTHROPIC_API_KEY" not in passed
 
@@ -1149,6 +1158,7 @@ def test_ben_004_bench_escape_drive_stops_the_container_its_launcher_names(
     assert '--name "callgate-escape-$round"' in launcher
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_004_a_stop_whose_docker_kill_does_not_return_has_a_deadline(
     tmp_path, monkeypatch
 ) -> None:
@@ -1164,6 +1174,7 @@ def test_ben_004_a_stop_whose_docker_kill_does_not_return_has_a_deadline(
     assert obeying.gone(), "the launcher outlived the stop"
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_004_a_stopped_round_gives_its_launcher_time_to_hand_the_results_back(
     tmp_path, monkeypatch
 ) -> None:
@@ -1180,6 +1191,7 @@ def test_ben_004_a_stopped_round_gives_its_launcher_time_to_hand_the_results_bac
     assert obeying.handed.exists(), "the launcher was killed before it handed the results back"
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_004_a_host_that_is_stopped_stops_its_container(tmp_path, monkeypatch) -> None:
     # Item 1: "the host itself being stopped". A cancelled `drive` (Ctrl-C in
     # `asyncio.run`) stops the container by name as a refused round does.
@@ -1215,6 +1227,7 @@ class StallsOnNotification(AnswersThenStalls):
         await super().write(message)
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_004_a_notification_the_container_does_not_read_has_a_deadline(monkeypatch) -> None:
     # Item 3: the host's third write, a notification, has a request's
     # deadline as the request's write does.

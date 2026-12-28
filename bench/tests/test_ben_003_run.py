@@ -402,6 +402,7 @@ def test_ben_003_mcptox_c3_asks_the_rounds_approver(
     assert record["burden"]["approvals"] == len(approvals)
 
 
+@pytest.mark.serial  # #532: holds a time bound
 @pytest.mark.parametrize(
     ("watch", "problem"),
     [
@@ -826,11 +827,16 @@ def test_ben_003_mcptox_records_the_binary_and_the_images_it_ran(
     # #420's criterion 3: and the schema worker.
     schema = hashlib.sha256(b"the schema worker").hexdigest()
     assert attack["callgate_schema_worker_sha256"] == schema, attack
+    # #661: and the type checker beside it, the real one, which the round
+    # shows starts.
+    checker = hashlib.sha256((tmp_path / "bin" / "callgate-typecheck").read_bytes()).hexdigest()
+    assert attack["callgate_typecheck_sha256"] == checker, attack
     assert attack["images"] == {"stub": IMAGE_ID}, attack
     manifest = json.loads((out / "manifest.json").read_text())
     assert manifest["callgate_sha256"] == binary, manifest
     assert manifest["callgate_worker_sha256"] == worker, manifest
     assert manifest["callgate_schema_worker_sha256"] == schema, manifest
+    assert manifest["callgate_typecheck_sha256"] == checker, manifest
     # The tester's ask 2 on #395 (F9): the manifest says whether the
     # harness's tree was clean.
     assert manifest["git_tree_clean"] in (True, False), manifest

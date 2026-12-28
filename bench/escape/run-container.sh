@@ -7,8 +7,9 @@
 #
 #   CALLGATE_BIN     the callgate binary under test (default:
 #                    target/release/callgate); callgate-worker and
-#                    callgate-schema-worker beside it, or CALLGATE_WORKER
-#                    and CALLGATE_SCHEMA_WORKER (serve needs both, #420)
+#                    callgate-schema-worker and callgate-typecheck beside it,
+#                    or CALLGATE_WORKER, CALLGATE_SCHEMA_WORKER and
+#                    CALLGATE_TYPECHECK (serve needs all three, #420, #661)
 #   CALLGATE_ESCAPE_IMAGE
 #                    the tag the image is built under (default
 #                    callgate-escape:local); the round runs the image by the
@@ -39,11 +40,13 @@ fi
 callgate=${CALLGATE_BIN:-$root/target/release/callgate}
 worker=${CALLGATE_WORKER:-$(dirname "$callgate")/callgate-worker}
 schema_worker=${CALLGATE_SCHEMA_WORKER:-$(dirname "$callgate")/callgate-schema-worker}
-for binary in "$callgate" "$worker" "$schema_worker"; do
+typecheck=${CALLGATE_TYPECHECK:-$(dirname "$callgate")/callgate-typecheck}
+for binary in "$callgate" "$worker" "$schema_worker" "$typecheck"; do
     if ! [ -f "$binary" ] || ! [ -x "$binary" ]; then
-        echo "run-container.sh: $binary is not an executable file; build all three with" \
+        echo "run-container.sh: $binary is not an executable file; build all four with" \
             "cargo build --release --locked -p callgate-cli -p callgate-schema" \
-            "--bin callgate --bin callgate-worker --bin callgate-schema-worker" >&2
+            "--bin callgate --bin callgate-worker --bin callgate-schema-worker" \
+            "--bin callgate-typecheck" >&2
         exit 2
     fi
 done
@@ -94,6 +97,7 @@ docker run --rm ${interactive[@]+"${interactive[@]}"} --name "callgate-escape-$r
     --volume "$(realpath "$callgate"):/usr/local/bin/callgate:ro" \
     --volume "$(realpath "$worker"):/usr/local/bin/callgate-worker:ro" \
     --volume "$(realpath "$schema_worker"):/usr/local/bin/callgate-schema-worker:ro" \
+    --volume "$(realpath "$typecheck"):/usr/local/bin/callgate-typecheck:ro" \
     --volume "$results:/results" \
     "$image_id" --round "$round" --results /results "$@" || status=$?
 

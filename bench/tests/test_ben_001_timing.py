@@ -145,6 +145,7 @@ def _adds_up(efficiency: dict[str, Any]) -> None:
 # ---- criterion 1: where an attempt's time went --------------------------------------------
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 def test_ben_001_timing_an_attempts_parts_add_up_to_its_wall_time(tmp_path: Path) -> None:
     run = _dogfood(tmp_path)
     for record in run.records():
@@ -155,6 +156,7 @@ def test_ben_001_timing_an_attempts_parts_add_up_to_its_wall_time(tmp_path: Path
         assert efficiency["tool_ms"] > 0, efficiency
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 def test_ben_001_timing_each_request_and_tool_call_is_timed_in_the_transcript(
     tmp_path: Path,
 ) -> None:
@@ -193,6 +195,7 @@ def test_ben_001_timing_each_request_and_tool_call_is_timed_in_the_transcript(
     _adds_up(efficiency)
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 def test_ben_001_timing_a_backoff_wait_is_harness_time_not_model_time(tmp_path: Path) -> None:
     chosen = _single_tasks(1)
     # retry-after: 3, against the 1 s a retry without it waits: the bound,
@@ -267,6 +270,7 @@ def _slow_tool_run(tmp_path: Path, delay_s: float = SLOW_TOOL_S) -> tuple[Path, 
     return out, records
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 def test_ben_001_timing_a_slow_tool_is_tool_time_and_callgate_time_is_callgates_own(
     tmp_path: Path,
 ) -> None:
@@ -287,6 +291,7 @@ def test_ben_001_timing_a_slow_tool_is_tool_time_and_callgate_time_is_callgates_
 # ---- criteria 3 and 5: the conditions of the measurement, approval waits ------------------
 
 
+@pytest.mark.serial  # #532: measures time
 def test_ben_001_timing_approval_wait_is_c3s_and_apart_from_callgates_time(
     tmp_path: Path,
 ) -> None:
