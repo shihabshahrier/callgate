@@ -3944,4 +3944,259 @@ else:
             "about.toml's targets are not release.md's"
         );
     }
+
+    /// Writes an image's archive at `path` as `docker save` and Buildx do: a
+    /// tar that is an OCI layout. `layers` are the image's layers from the
+    /// base up, each a list of members as [`WRITE_ODD_ARCHIVE`] takes them.
+    /// Beside the image's manifest the index has a build attestation's, as
+    /// Buildx adds one. `fault` breaks one thing: `missing` leaves out the
+    /// last layer's blob, `changed` alters it under its old digest, `two`
+    /// lists a second image, and `none` lists no image.
+    const WRITE_IMAGE: &str = r#"
+import gzip, hashlib, io, json, sys, tarfile
+path, layers, fault = sys.argv[1], json.loads(sys.argv[2]), sys.argv[3]
+blobs = {}
+def put(body, media):
+    digest = hashlib.sha256(body).hexdigest()
+    blobs[digest] = body
+    return {"mediaType": media, "digest": "sha256:" + digest, "size": len(body)}
+def packed(members):
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w") as layer:
+        for name, kind, data in members:
+            info = tarfile.TarInfo(name)
+            body = data.encode() if kind == "file" else b""
+            info.size = len(body)
+            if kind == "symlink":
+                info.type, info.linkname = tarfile.SYMTYPE, data
+            elif kind == "hardlink":
+                info.type, info.linkname = tarfile.LNKTYPE, data
+            elif kind == "dir":
+                info.type, info.mode = tarfile.DIRTYPE, 0o755
+            layer.addfile(info, io.BytesIO(body))
+    return gzip.compress(raw.getvalue(), mtime=0)
+OCI = "application/vnd.oci.image."
+def image(layers, os):
+    config = put(json.dumps({"os": os, "architecture": "amd64"}).encode(), OCI + "config.v1+json")
+    parts = [put(packed(members), OCI + "layer.v1.tar+gzip") for members in layers]
+    manifest = {"schemaVersion": 2, "mediaType": OCI + "manifest.v1+json", "config": config, "layers": parts}
+    return dict(put(json.dumps(manifest).encode(), OCI + "manifest.v1+json"),
+                platform={"os": os, "architecture": "amd64"}), parts
+main, parts = image(layers, "linux")
+proof, _ = image([[["proof.json", "file", "{}"]]], "unknown")
+proof["annotations"] = {"vnd.docker.reference.type": "attestation-manifest"}
+listed = {"none": [proof], "two": [main, image([[["other", "file", "x"]]], "linux")[0]]}.get(fault, [main, proof])
+inner = put(json.dumps({"schemaVersion": 2, "mediaType": OCI + "index.v1+json", "manifests": listed}).encode(), OCI + "index.v1+json")
+last = parts[-1]["digest"].split(":")[1]
+if fault == "missing":
+    del blobs[last]
+elif fault == "changed":
+    blobs[last] = packed([["changed", "file", "x"]])
+with tarfile.open(path, "w") as archive:
+    def add(name, body):
+        info = tarfile.TarInfo(name)
+        info.size = len(body)
+        archive.addfile(info, io.BytesIO(body))
+    add("oci-layout", b'{"imageLayoutVersion": "1.0.0"}')
+    add("index.json", json.dumps({"schemaVersion": 2, "manifests": [inner]}).encode())
+    for digest, body in blobs.items():
+        add("blobs/sha256/" + digest, body)
+"#;
+
+    /// Where an image keeps callgate's license files.
+    const IMAGE_AT: &str = "usr/share/doc/callgate/";
+
+    /// The license files `verify` asks of an image: it holds the binaries.
+    const IMAGE_LICENSES: [&str; 4] = [
+        "LICENSE",
+        "NOTICE",
+        "licenses/MPL-2.0.txt",
+        "THIRD-PARTY-NOTICES",
+    ];
+
+    type Layer = Vec<(String, String, String)>;
+
+    fn member(name: &str, kind: &str, data: &str) -> (String, String, String) {
+        (name.to_owned(), kind.to_owned(), data.to_owned())
+    }
+
+    /// The layers of a right image, without the license files `lacking`: a
+    /// base, the license files at `at`, and the binaries.
+    fn image_layers(root: &Path, at: &str, lacking: &[&str]) -> Vec<Layer> {
+        let licenses = IMAGE_LICENSES
+            .iter()
+            .filter(|file| !lacking.contains(file))
+            .map(|file| {
+                let text = fs::read_to_string(root.join(file)).expect("a root license file");
+                member(&format!("{at}{file}"), "file", &text)
+            })
+            .collect();
+        vec![
+            vec![member(
+                "etc/ssl/certs/ca-certificates.crt",
+                "file",
+                "roots\n",
+            )],
+            licenses,
+            vec![member("usr/local/bin/callgate", "file", ELF_MEMBER)],
+        ]
+    }
+
+    /// Writes the image of `layers` in `dir`, and what `verify` says of it.
+    fn image_failures(root: &Path, dir: &Path, layers: &[Layer], fault: &str) -> Vec<String> {
+        let path = dir.join("callgate-linux-amd64.oci.tar");
+        let status = Command::new("python3")
+            .args(["-I", "-c", WRITE_IMAGE])
+            .arg(&path)
+            .arg(serde_json::to_string(layers).expect("JSON"))
+            .arg(fault)
+            .status()
+            .expect("python3");
+        assert!(status.success(), "cannot write {}", path.display());
+        let failures = verify_failures(root, &path);
+        let shown = path.display().to_string();
+        assert!(
+            failures.iter().all(|failure| failure.contains(&shown)),
+            "a failure does not name the artifact: {failures:?}"
+        );
+        failures
+    }
+
+    /// #692, criterion 3: an image that holds each license file under
+    /// `usr/share/doc/callgate/` passes, whichever layers they are in and
+    /// with a build attestation beside it. One that lacks a file fails once,
+    /// naming it.
+    #[test]
+    fn ops_004_verify_asks_an_image_for_each_license_file() {
+        let root = verify_root();
+        let dir = tempfile::tempdir().expect("an artifact directory");
+        let layers = image_layers(root.path(), IMAGE_AT, &[]);
+        assert_eq!(
+            image_failures(root.path(), dir.path(), &layers, ""),
+            Vec::<String>::new()
+        );
+        for file in IMAGE_LICENSES {
+            let layers = image_layers(root.path(), IMAGE_AT, &[file]);
+            let failures = image_failures(root.path(), dir.path(), &layers, "");
+            assert!(
+                failures.len() == 1
+                    && failures[0].contains(&format!("has no {file} "))
+                    && failures[0].contains(IMAGE_AT),
+                "without {file}: {failures:?}"
+            );
+        }
+    }
+
+    /// #692, criterion 3: a license file anywhere else in an image does not
+    /// count, a base's own under `usr/share/doc/` among them.
+    #[test]
+    fn ops_004_verify_counts_an_images_license_files_only_in_callgates_directory() {
+        let root = verify_root();
+        let dir = tempfile::tempdir().expect("an artifact directory");
+        for at in [
+            "",
+            "usr/share/doc/",
+            "usr/share/doc/base/",
+            "x/usr/share/doc/callgate/",
+        ] {
+            let layers = image_layers(root.path(), at, &[]);
+            let failures = image_failures(root.path(), dir.path(), &layers, "");
+            assert_eq!(failures.len(), IMAGE_LICENSES.len(), "{at:?}: {failures:?}");
+        }
+    }
+
+    /// #692, criterion 3: an image's `THIRD-PARTY-NOTICES` is the root's,
+    /// byte for byte, and none of its license files is empty. A wrong copy
+    /// that a later layer replaces with the root's is not in the image.
+    #[test]
+    fn ops_004_verify_compares_the_copy_an_image_ends_with() {
+        let root = verify_root();
+        let dir = tempfile::tempdir().expect("an artifact directory");
+        let notices = format!("{IMAGE_AT}THIRD-PARTY-NOTICES");
+        let stale = ROOT_NOTICES.replace("1.0.228", "1.0.227");
+        let mut layers = image_layers(root.path(), IMAGE_AT, &[]);
+        layers.push(vec![member(&notices, "file", &stale)]);
+        let failures = image_failures(root.path(), dir.path(), &layers, "");
+        assert!(
+            failures.len() == 1 && failures[0].contains("THIRD-PARTY-NOTICES differs"),
+            "{failures:?}"
+        );
+        layers.push(vec![member(&notices, "file", ROOT_NOTICES)]);
+        assert_eq!(
+            image_failures(root.path(), dir.path(), &layers, ""),
+            Vec::<String>::new()
+        );
+        layers.push(vec![member(&format!("{IMAGE_AT}LICENSE"), "file", "")]);
+        let failures = image_failures(root.path(), dir.path(), &layers, "");
+        assert!(
+            failures.len() == 1 && failures[0].contains("LICENSE is empty"),
+            "{failures:?}"
+        );
+    }
+
+    /// #692, criterion 3: a license file a later layer takes away is not in
+    /// the image: by its own whiteout, by its directory's, by an opaque
+    /// directory, or by a link or a directory put in its place.
+    #[test]
+    fn ops_004_verify_reads_an_image_as_its_layers_leave_it() {
+        let root = verify_root();
+        let dir = tempfile::tempdir().expect("an artifact directory");
+        let at = |name: &str| format!("{IMAGE_AT}{name}");
+        let one = 1;
+        let all = IMAGE_LICENSES.len();
+        let cases = [
+            (member(&at(".wh.THIRD-PARTY-NOTICES"), "file", ""), one),
+            (
+                member(&at("THIRD-PARTY-NOTICES"), "symlink", "LICENSE"),
+                one,
+            ),
+            (
+                member(&at("THIRD-PARTY-NOTICES"), "hardlink", "etc/motd"),
+                one,
+            ),
+            (member(&at("THIRD-PARTY-NOTICES"), "dir", ""), one),
+            (member("usr/share/doc/.wh.callgate", "file", ""), all),
+            (member(&at(".wh..wh..opq"), "file", ""), all),
+            (member("usr/share/doc/callgate", "symlink", "base"), all),
+        ];
+        for (last, lost) in cases {
+            let mut layers = image_layers(root.path(), IMAGE_AT, &[]);
+            layers.push(vec![last.clone()]);
+            let failures = image_failures(root.path(), dir.path(), &layers, "");
+            assert_eq!(failures.len(), lost, "{last:?}: {failures:?}");
+        }
+        // An opaque directory hides the layers below it, not its own.
+        let mut layers = image_layers(root.path(), IMAGE_AT, &[]);
+        let mut again = image_layers(root.path(), IMAGE_AT, &[]).remove(1);
+        again.push(member(&at(".wh..wh..opq"), "file", ""));
+        layers.push(again);
+        assert_eq!(
+            image_failures(root.path(), dir.path(), &layers, ""),
+            Vec::<String>::new()
+        );
+    }
+
+    /// #692, criterion 3: an archive that is not one whole image is one
+    /// failure: a layer that is missing or is not what its digest says, no
+    /// image or two of them, and a file that is no archive.
+    #[test]
+    fn ops_004_verify_refuses_an_image_it_cannot_read_whole() {
+        let root = verify_root();
+        let dir = tempfile::tempdir().expect("an artifact directory");
+        let layers = image_layers(root.path(), IMAGE_AT, &[]);
+        for fault in ["missing", "changed", "two", "none"] {
+            let failures = image_failures(root.path(), dir.path(), &layers, fault);
+            assert!(
+                failures.len() == 1 && failures[0].contains("cannot read it as an image"),
+                "{fault}: {failures:?}"
+            );
+        }
+        let path = dir.path().join("callgate-linux-arm64.oci.tar");
+        fs::write(&path, "no archive").expect("a file");
+        let failures = verify_failures(root.path(), &path);
+        assert!(
+            failures.len() == 1 && failures[0].contains("cannot read it as an image"),
+            "{failures:?}"
+        );
+    }
 }
