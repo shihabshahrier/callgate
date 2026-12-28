@@ -19,8 +19,32 @@
 //! server that ignores the probe still falls back after the patience and
 //! rmcp's 10 s, within its `timeout`. The answer to a probe given up
 //! (callgate's, past the patience; or rmcp's, once it sent `initialize`) is
-//! dropped: nobody waits for it, and it would break the session. Nothing is
-//! retried.
+//! dropped: nobody waits for it, and it would break the session.
+//!
+//! A 2026-07-28 server that starts later than the patience and rmcp's 10 s
+//! still meets rmcp's `initialize`, and refuses it: its first message, a
+//! probe, fixed its connection's era. That refusal is an answer (#477). When
+//! its `data.supported` names 2026-07-28, read strictly and bounded
+//! ([`serves_2026_07_28`]), [`start`] takes the transport back from rmcp,
+//! which dropped it with the pipes still open ([`Lent`]), and starts once
+//! more on it with `server/discover` only. At most once per start, so a
+//! server cannot make callgate loop; the caller's `timeout` bounds both
+//! starts, and rmcp's `Discover` mode adds no wait of its own. Any other
+//! refusal fails as before.
+//!
+//! After that take-back, what can still arrive besides the second start's
+//! answer:
+//! - the late answer to callgate's own probe, whose id is a string: it is
+//!   dropped, as before;
+//! - the late answer to the first start's `server/discover`, id 0, if the
+//!   server had not sent it before its refusal;
+//! - the answer to the second start's `server/discover`, id 0 too, since a
+//!   new rmcp start numbers its first request 0 again.
+//!
+//! Both id-0 requests are `server/discover` with the same parameters, so
+//! whichever answer comes first answers the second start's probe: exactly
+//! one answer to id 0 is let through, and any later one is dropped. The
+//! first start's `initialize` (id 1) was answered by the refusal itself.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -53,6 +77,184 @@ pub(crate) fn patience(timeout: Duration) -> Duration {
     (timeout / 2).min(timeout.saturating_sub(RMCP_DISCOVER + HANDSHAKE))
 }
 
+/// Starts a stdio server's session on `transport`, whose start `timeout`
+/// bounds (the caller holds that limit): callgate's warm-up ([`Probe::warm`],
+/// for the [`patience`] the timeout allows), then rmcp's `Auto` lifecycle on
+/// the transport `wrap` makes of the lent probe. A refusal of `initialize`
+/// that names 2026-07-28 gets one more start on the same transport, with
+/// `server/discover` only (#477, module docs). rmcp's error is boxed: it is
+/// large, and the caller only maps it.
+pub(crate) async fn start<T, W>(
+    transport: T,
+    timeout: Duration,
+    wrap: impl Fn(Lent<T>) -> W,
+) -> Result<
+    rmcp::service::RunningService<RoleClient, ClientConfig>,
+    Box<rmcp::service::ClientInitializeError>,
+>
+where
+    T: Transport<RoleClient>,
+    W: Transport<RoleClient> + 'static,
+    W::Error: std::error::Error + Send + Sync + 'static,
+{
+    use rmcp::ClientServiceExt as _;
+    use rmcp::service::ClientInitializeError;
+
+    let config = crate::connection::client_config();
+    let mut probe = Probe::new(transport);
+    probe.warm(&config, patience(timeout)).await;
+    let (lent, mut back) = Lent::new(probe);
+    let refusal = match config
+        .serve_with_lifecycle(wrap(lent), crate::connection::lifecycle())
+        .await
+    {
+        Ok(running) => return Ok(running),
+        Err(ClientInitializeError::JsonRpcError(refusal)) if serves_2026_07_28(&refusal) => refusal,
+        Err(error) => return Err(Box::new(error)),
+    };
+    // rmcp owned the transport by value, and dropped it before it returned
+    // its error, so the probe is back now; if it is not, no task of rmcp's
+    // can still hold it either way, and the refusal stands (the architect's
+    // condition 1 on #477).
+    let Ok(mut probe) = back.try_recv() else {
+        return Err(Box::new(ClientInitializeError::JsonRpcError(refusal)));
+    };
+    tracing::debug!(
+        "a server refused `initialize`, naming 2026-07-28; it is started once more with \
+         `server/discover`"
+    );
+    probe.restart();
+    crate::connection::client_config()
+        .serve_with_lifecycle(
+            wrap(Lent::last(probe)),
+            rmcp::service::ClientLifecycleMode::Discover {
+                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            },
+        )
+        .await
+        .map_err(Box::new)
+}
+
+/// Whether a refusal of `initialize` says the server serves 2026-07-28
+/// (#477, criterion 5): only `data.supported` is read, and only when it is
+/// an array of at most 8 strings of at most 32 bytes each. 2026-07-28 must
+/// be one of them as it is.
+fn serves_2026_07_28(refusal: &rmcp::model::ErrorData) -> bool {
+    let Some(supported) = refusal
+        .data
+        .as_ref()
+        .and_then(|data| data.get("supported"))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return false;
+    };
+    supported.len() <= 8
+        && supported
+            .iter()
+            .all(|entry| entry.as_str().is_some_and(|revision| revision.len() <= 32))
+        && supported
+            .iter()
+            .any(|entry| entry.as_str() == Some(ProtocolVersion::V_2026_07_28.as_str()))
+}
+
+/// The probe, lent to one rmcp start at a time (#477). When rmcp drops it
+/// after a failed start, it is given back through `back`, with the server's
+/// pipes still open, for one more start. One with nowhere to go back to (a
+/// start that succeeded and later ended, the last start, or a caller that
+/// has returned) is dropped, and the pipes close as they always did.
+pub(crate) struct Lent<T> {
+    /// `None` only once it has been given back, in `drop`.
+    probe: Option<Probe<T>>,
+    back: Option<tokio::sync::oneshot::Sender<Probe<T>>>,
+}
+
+impl<T> Lent<T> {
+    fn new(probe: Probe<T>) -> (Self, tokio::sync::oneshot::Receiver<Probe<T>>) {
+        let (back, given_back) = tokio::sync::oneshot::channel();
+        (
+            Self {
+                probe: Some(probe),
+                back: Some(back),
+            },
+            given_back,
+        )
+    }
+
+    /// Lent for the last start: it is never given back.
+    fn last(probe: Probe<T>) -> Self {
+        Self {
+            probe: Some(probe),
+            back: None,
+        }
+    }
+}
+
+impl<T> Drop for Lent<T> {
+    fn drop(&mut self) {
+        if let (Some(probe), Some(back)) = (self.probe.take(), self.back.take()) {
+            // No one waiting: the probe is dropped, and the pipes close.
+            let _ = back.send(probe);
+        }
+    }
+}
+
+/// A [`Lent`] transport's error: its transport's own, or a use after it was
+/// given back, which rmcp, having dropped it, cannot make.
+#[derive(Debug)]
+pub(crate) enum LentError<E> {
+    Inner(E),
+    GivenBack,
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for LentError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Inner(error) => error.fmt(f),
+            Self::GivenBack => f.write_str("the transport was given back"),
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for LentError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Inner(error) => Some(error),
+            Self::GivenBack => None,
+        }
+    }
+}
+
+impl<T: Transport<RoleClient>> Transport<RoleClient> for Lent<T> {
+    type Error = LentError<T::Error>;
+
+    fn send(
+        &mut self,
+        item: TxJsonRpcMessage<RoleClient>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        use futures_util::TryFutureExt as _;
+        use futures_util::future::Either;
+
+        match self.probe.as_mut() {
+            Some(probe) => Either::Left(probe.send(item).map_err(LentError::Inner)),
+            None => Either::Right(std::future::ready(Err(LentError::GivenBack))),
+        }
+    }
+
+    async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleClient>> {
+        self.probe.as_mut()?.receive().await
+    }
+
+    fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        use futures_util::TryFutureExt as _;
+        use futures_util::future::Either;
+
+        match self.probe.as_mut() {
+            Some(probe) => Either::Left(probe.close().map_err(LentError::Inner)),
+            None => Either::Right(std::future::ready(Ok(()))),
+        }
+    }
+}
+
 /// Whether a response with id `answer` answers request `asked`, as rmcp
 /// pairs them: the same id, or a number given back as its decimal string.
 fn answers(asked: &RequestId, answer: &RequestId) -> bool {
@@ -74,6 +276,9 @@ pub(crate) struct Probe<T> {
     given_up: Vec<RequestId>,
     /// What arrived while [`warm`](Self::warm) waited, for rmcp.
     held: VecDeque<RxJsonRpcMessage<RoleClient>>,
+    /// After a take-back (#477): the next answer to id 0 is let through,
+    /// and id 0 is given up after it, so a later one is dropped.
+    zero_once: bool,
 }
 
 impl<T> Probe<T> {
@@ -83,7 +288,18 @@ impl<T> Probe<T> {
             asked: None,
             given_up: Vec::new(),
             held: VecDeque::new(),
+            zero_once: false,
         }
+    }
+
+    /// Readies the probe for a second start (#477): the next answer to id
+    /// 0 is let through, whichever start's `server/discover` it answers,
+    /// and any later one dropped (module docs).
+    fn restart(&mut self) {
+        self.given_up
+            .retain(|id| !answers(id, &RequestId::Number(0)));
+        self.asked = None;
+        self.zero_once = true;
     }
 
     /// Whether `message` answers a given-up probe; it is then forgotten.
@@ -110,6 +326,10 @@ impl<T> Probe<T> {
         }
         if self.asked.as_ref().is_some_and(|asked| answers(asked, id)) {
             self.asked = None;
+        }
+        if self.zero_once && answers(&RequestId::Number(0), id) {
+            self.zero_once = false;
+            self.given_up.push(RequestId::Number(0));
         }
         false
     }
@@ -594,5 +814,259 @@ mod tests {
         assert!(answers(&text, &RequestId::String("7".into())));
         // rmcp pairs a string request id with that string only.
         assert!(!answers(&text, &RequestId::Number(7)));
+    }
+
+    // --- #477: a 2026-07-28 server that is slow to start --------------------------------------
+
+    /// The start `timeout` of #477's tests: its patience is 30 s.
+    const TIMEOUT: Duration = Duration::from_secs(60);
+    /// Past the patience and rmcp's 10 s: rmcp has sent `initialize` before
+    /// the server reads anything.
+    const LATE: Duration = Duration::from_secs(45);
+
+    /// A 2026-07-28 server that reads nothing for `start`, answers its first
+    /// `answered` `server/discover` requests and rejects the rest, and
+    /// refuses `initialize` with `refusal` as the error's `data` (none when
+    /// it is `Value::Null`). Returns the methods it received.
+    async fn modern_server(
+        server: DuplexStream,
+        start: Duration,
+        answered: usize,
+        refusal: Value,
+    ) -> Vec<String> {
+        tokio::time::sleep(start).await;
+        let (read, mut write) = tokio::io::split(server);
+        let mut lines = BufReader::new(read).lines();
+        let mut methods = Vec::new();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let message: Value = serde_json::from_str(&line).expect("JSON");
+            let method = message["method"].as_str().unwrap_or_default().to_owned();
+            methods.push(method.clone());
+            let discovers = methods.iter().filter(|m| *m == "server/discover").count();
+            let answer = match method.as_str() {
+                "server/discover" if discovers <= answered => discover_ok(&message["id"]),
+                "server/discover" => json!({"jsonrpc": "2.0", "id": message["id"], "error": {
+                    "code": -32603, "message": "not now"}}),
+                "initialize" => {
+                    let mut error = json!({"code": -32022, "message": "connection is serving \
+                        the 2026-07-28 protocol; the initialize handshake is not accepted"});
+                    if !refusal.is_null() {
+                        error["data"] = refusal.clone();
+                    }
+                    json!({"jsonrpc": "2.0", "id": message["id"], "error": error})
+                }
+                _ => continue,
+            };
+            send(&mut write, &answer).await;
+        }
+        methods
+    }
+
+    /// The refusal a 2026-07-28 server gives `initialize` (#477's report).
+    fn names_2026_07_28() -> Value {
+        json!({"requested": "2025-11-25", "supported": ["2026-07-28"]})
+    }
+
+    fn count(methods: &[String], method: &str) -> usize {
+        methods.iter().filter(|m| *m == method).count()
+    }
+
+    /// #477, criteria 1 and 2: a 2026-07-28 server that starts later than
+    /// the patience and rmcp's 10 s refuses rmcp's `initialize`, naming
+    /// 2026-07-28. That is an answer: callgate starts once more with
+    /// `server/discover`, the one extra probe, and the session is a
+    /// 2026-07-28 one, within the start's `timeout`.
+    #[tokio::test(start_paused = true)]
+    async fn con_001_a_modern_server_slower_than_rmcps_probe_starts_within_its_timeout() {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(modern_server(server, LATE, usize::MAX, names_2026_07_28()));
+        let began = tokio::time::Instant::now();
+        let running =
+            tokio::time::timeout(TIMEOUT, start(transport(client), TIMEOUT, |inner| inner))
+                .await
+                .expect("the start ends within its timeout")
+                .expect("the session starts");
+        assert!(began.elapsed() < TIMEOUT, "{:?}", began.elapsed());
+        let version = running
+            .peer()
+            .peer_info()
+            .map(|info| info.protocol_version.to_string());
+        assert_eq!(version.as_deref(), Some("2026-07-28"));
+        drop(running);
+        let methods = server.await.expect("the server");
+        assert_eq!(count(&methods, "initialize"), 1, "{methods:?}");
+        // callgate's warm-up, rmcp's probe, and the one more.
+        assert_eq!(count(&methods, "server/discover"), 3, "{methods:?}");
+    }
+
+    /// #477, criterion 1: at most one such step per start, so a server
+    /// cannot make callgate loop. This one names 2026-07-28 in its refusal,
+    /// then rejects the next `server/discover`: the start fails, with no
+    /// further probe.
+    #[tokio::test(start_paused = true)]
+    async fn con_001_a_server_that_names_2026_07_28_is_probed_once_more_at_most() {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(modern_server(server, LATE, 2, names_2026_07_28()));
+        let failed =
+            tokio::time::timeout(TIMEOUT, start(transport(client), TIMEOUT, |inner| inner))
+                .await
+                .expect("the start ends within its timeout");
+        assert!(failed.is_err(), "a server that rejects the probe started");
+        drop(failed);
+        let methods = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the server's input closed")
+            .expect("the server");
+        assert_eq!(count(&methods, "initialize"), 1, "{methods:?}");
+        assert_eq!(count(&methods, "server/discover"), 3, "{methods:?}");
+    }
+
+    /// #477, criterion 5 and the architect's condition 3: only `supported`
+    /// is read from a refusal, strictly and bounded (an array of at most
+    /// 8 strings, each at most 32 bytes), and 2026-07-28 must be in it as
+    /// it is. Anything else is today's failure, with no further probe.
+    #[tokio::test(start_paused = true)]
+    async fn con_001_a_refusal_past_its_bounds_or_without_2026_07_28_is_a_failure() {
+        let long = "2".repeat(33);
+        let nine: Vec<String> = (0..8)
+            .map(|n| format!("2025-0{n}-01"))
+            .chain(std::iter::once("2026-07-28".to_owned()))
+            .collect();
+        for (case, refusal) in [
+            ("nine entries", json!({"supported": nine})),
+            (
+                "a string of 33 bytes",
+                json!({"supported": ["2026-07-28", long]}),
+            ),
+            (
+                "a member that is not a string",
+                json!({"supported": ["2026-07-28", 20_260_728]}),
+            ),
+            (
+                "a value that is not an array",
+                json!({"supported": "2026-07-28"}),
+            ),
+            ("no `supported`", json!({"requested": "2025-11-25"})),
+            ("no data", Value::Null),
+            (
+                "not 2026-07-28 as it is",
+                json!({"supported": ["2026-07-28 ", "2026-07-28-x"]}),
+            ),
+            (
+                "only older revisions",
+                json!({"supported": ["2025-11-25", "2025-06-18"]}),
+            ),
+        ] {
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            let server = tokio::spawn(modern_server(server, LATE, usize::MAX, refusal));
+            let failed =
+                tokio::time::timeout(TIMEOUT, start(transport(client), TIMEOUT, |inner| inner))
+                    .await
+                    .expect("the start ends within its timeout");
+            assert!(failed.is_err(), "{case}: the session started");
+            drop(failed);
+            let methods = tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .expect("the server's input closed")
+                .expect("the server");
+            assert_eq!(count(&methods, "server/discover"), 2, "{case}: {methods:?}");
+        }
+    }
+
+    /// #477, criterion 4 and the architect's condition 2: a server that
+    /// refuses both (it rejects `server/discover`, and refuses `initialize`
+    /// without naming 2026-07-28) fails as it does today, and callgate
+    /// keeps nothing of it: its input closes once the start has failed.
+    #[tokio::test(start_paused = true)]
+    async fn con_001_a_server_that_refuses_both_fails_and_its_input_closes() {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(modern_server(
+            server,
+            Duration::ZERO,
+            0,
+            json!({"supported": ["2025-06-18"]}),
+        ));
+        let failed =
+            tokio::time::timeout(TIMEOUT, start(transport(client), TIMEOUT, |inner| inner))
+                .await
+                .expect("the start ends within its timeout");
+        assert!(failed.is_err(), "a server that refuses both started");
+        drop(failed);
+        let methods = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the server's input closed")
+            .expect("the server");
+        assert_eq!(count(&methods, "initialize"), 1, "{methods:?}");
+        assert_eq!(count(&methods, "server/discover"), 2, "{methods:?}");
+    }
+
+    /// #477, criterion 4: a 2025-era server is unchanged. It ignores
+    /// `server/discover` and takes `initialize` through `start`.
+    #[tokio::test(start_paused = true)]
+    async fn con_001_a_2025_era_server_still_falls_back_to_initialize() {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(silent_legacy_server(server));
+        let running =
+            tokio::time::timeout(TIMEOUT, start(transport(client), TIMEOUT, |inner| inner))
+                .await
+                .expect("the start ends within its timeout")
+                .expect("the session starts");
+        let version = running
+            .peer()
+            .peer_info()
+            .map(|info| info.protocol_version.to_string());
+        assert_eq!(version.as_deref(), Some("2025-11-25"));
+        drop(running);
+        let methods = server.await.expect("the server");
+        assert_eq!(count(&methods, "initialize"), 1, "{methods:?}");
+        assert_eq!(count(&methods, "server/discover"), 2, "{methods:?}");
+    }
+
+    /// #477, the architect's condition 4: after a take-back, exactly one
+    /// answer to id 0 is let through, whichever start's `server/discover`
+    /// it answers, and a later one is dropped. Here the first start's probe
+    /// (id 0) was given up when its `initialize` (id 1) went out, and its
+    /// late answer comes after the take-back, before the second start's.
+    #[tokio::test]
+    async fn con_001_after_a_take_back_one_answer_to_id_0_is_let_through() {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (_read, mut write) = tokio::io::split(server);
+        let mut probe = Probe::new(transport(client));
+        let discover = |id: i64| {
+            ClientJsonRpcMessage::request(
+                ClientRequest::DiscoverRequest(DiscoverRequest::new(DiscoverRequestParams {})),
+                RequestId::Number(id),
+            )
+        };
+        let initialize = ClientJsonRpcMessage::request(
+            ClientRequest::InitializeRequest(rmcp::model::InitializeRequest::new(client_config())),
+            RequestId::Number(1),
+        );
+        probe.send(discover(0)).await.expect("send");
+        probe.send(initialize).await.expect("send");
+        probe.restart();
+        probe.send(discover(0)).await.expect("send");
+        let answer = |marker: &str| {
+            let mut answer = discover_ok(&json!(0));
+            answer["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] = json!(marker);
+            answer
+        };
+        send(&mut write, &answer("late")).await;
+        send(&mut write, &answer("second")).await;
+        send(&mut write, &tools_ok(&json!(5))).await;
+        let shown = |message: Option<RxJsonRpcMessage<RoleClient>>| {
+            serde_json::to_value(message.expect("a message")).expect("JSON")
+        };
+        let first = shown(probe.receive().await);
+        assert_eq!(first["id"], 0, "{first}");
+        assert_eq!(
+            first["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "late",
+            "the first answer to id 0 was not let through: {first}"
+        );
+        let next = shown(probe.receive().await);
+        assert_eq!(
+            next["id"], 5,
+            "a second answer to id 0 was let through: {next}"
+        );
     }
 }

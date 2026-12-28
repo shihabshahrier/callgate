@@ -30,6 +30,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use callgate_proto::private_key::private_name;
 use callgate_proto::python::{
     DIRECT_ONLY_MARK, HOST_MODULE, QUARANTINE_MARK, READ_OUTPUT, READ_OUTPUT_HANDLE_BYTES,
     READ_OUTPUT_LIMIT, identifier,
@@ -110,6 +111,22 @@ pub(crate) fn run(
     // happens between the interpreter's checks.
     let _ = monty_alloc::set_hard_limit(memory_limit_with_headroom(Some(memory), false));
     let baseline = LIVE_MEMORY.load(Ordering::Relaxed);
+    // A script past one of the plan's pre-scan bounds is refused before it
+    // is parsed, naming the bound (#518); a tree deeper than the worker
+    // reads, before the interpreter sees it, naming its depth (#495).
+    let futures = FutureCalls::of(code);
+    if let Some(exceeded) = futures.past_bound() {
+        return Ok(Ended {
+            message: past_bound(exceeded),
+            unread: BTreeSet::new(),
+        });
+    }
+    if let Some(depth) = futures.too_deep() {
+        return Ok(Ended {
+            message: too_deep(depth),
+            unread: BTreeSet::new(),
+        });
+    }
     let mut script = Script {
         code,
         modules: Modules::parse(stubs),
@@ -119,7 +136,7 @@ pub(crate) fn run(
         max_suspensions: limits.suspensions,
         baseline,
         peak: 0,
-        futures: FutureCalls::of(code),
+        futures,
         unsent: Vec::new(),
         outstanding: BTreeMap::new(),
         buffered: Vec::new(),
@@ -129,6 +146,38 @@ pub(crate) fn run(
         message,
         unread: script.unread(),
     })
+}
+
+/// The answer to a script the pre-scan refused at the plan's bounds,
+/// before it was parsed (#518): `past_bound`, with the bound it passed
+/// ([`callgate_proto::prescan::refusal_text`]) and nothing else. The host
+/// words it as the plan's own refusal for that bound, so a script has one
+/// answer whichever process scanned it.
+fn past_bound(exceeded: callgate_proto::prescan::Exceeded) -> WorkerMessage {
+    WorkerMessage::Failed {
+        kind: FailureKind::PastBound,
+        message: callgate_proto::prescan::refusal_text(
+            exceeded,
+            &callgate_proto::prescan::Bounds::PLAN,
+        ),
+        line: None,
+        partial_output: String::new(),
+        limit: None,
+    }
+}
+
+/// The answer to a script whose syntax tree is `depth` levels deep, deeper
+/// than [`crate::MAX_DEPTH`] (#495): `too_deep`, with the depth in decimal
+/// and nothing else. The host words it as the plan's own refusal, so a
+/// script has one answer whichever process measured it.
+fn too_deep(depth: usize) -> WorkerMessage {
+    WorkerMessage::Failed {
+        kind: FailureKind::TooDeep,
+        message: depth.to_string(),
+        line: None,
+        partial_output: String::new(),
+        limit: None,
+    }
 }
 
 /// [`run`]'s script, from its compilation to its end.
@@ -674,6 +723,17 @@ fn keyword_arguments(name: &str, args: &CallArgs) -> Result<Map<String, Value>, 
                 Some(format!("{name}() keywords must be strings")),
             ));
         };
+        // The arguments are an object too: from `**{…}`, a keyword can be
+        // a key serde_json keeps for itself, which the host refuses (#588).
+        if let Some(private) = private_name(key) {
+            return Err(MontyException::new(
+                ExcType::TypeError,
+                Some(format!(
+                    "{name}() got a keyword argument '{private}', which serde_json keeps for \
+                     itself, so no tool can be sent it"
+                )),
+            ));
+        }
         let value = json_form(value).map_err(|what| {
             MontyException::new(
                 ExcType::TypeError,

@@ -32,12 +32,13 @@ Each decision records the context, the choice, the alternatives considered, and 
 
 ## ADR-004: policy = our TOML rule format with CEL conditions; most restrictive wins; default deny
 
-**Status:** Proposed (to be confirmed at decision D3, end of Phase 2)
+**Status:** Accepted (confirmed at decision D3 by the owner, 2026-12-28, for v0.1)
 
 - **Context:** rules must match tool patterns, arbitrary JSON arguments and run labels; be order-independent; be fast; be writable inside a config file.
-- **Decision:** rules in TOML (`tools` glob, `when` CEL expression, `verdict`); CEL evaluated with the `cel` crate 0.15 (MIT), behind a `ConditionEngine` trait; our own lint for unknown variables and functions (the crate has no type checker).
+- **Decision:** rules in TOML (`tools` glob, `when` CEL expression, `verdict`); CEL evaluated with the `cel` crate 0.15 (MIT), used directly in `callgate-policy`, the one crate that holds the evaluator; our own lint for unknown variables and functions (the crate has no type checker). There is no engine trait: another engine would mean rewriting that crate's evaluator, not swapping an implementation. What a condition may use is narrower and stricter than stock CEL, to keep decisions deterministic and fail-closed: [gate.md](gate.md#differences-from-stock-cel) lists every difference.
 - **Alternatives:** Cedar (formal analysis and schemas, but arbitrary tool arguments are awkward, no regex, no custom functions; possible later as an optional backend for organization-wide policy); Rego via regorus (most expressive, but no static types and hard to embed in TOML); a hand-written mini-language (more work, less familiar).
-- **Consequences:** CEL is familiar (Kubernetes, agentgateway, Envoy). agentgateway maintains a fork of an older `cel` version, so we may need to contribute fixes upstream.
+- **Consequences:** CEL is familiar (Kubernetes, agentgateway, Envoy). agentgateway maintains a fork of an older `cel` version, so we may need to contribute fixes upstream. The dialect is ours to document and test, and an upgrade of the `cel` crate is a deliberate change, with the preset and benchmark fixtures as its check.
+- **Confirmation (D3):** the four presets (11 rules), their fixtures (150 at the decision) and the five benchmark policies were written in it, and the rule format (`id`, `tools`, `when`, `verdict`, `reason`) did not change in Phase 2. The gaps found in what the presets let through were label gaps (#345, #346); none was something a condition could not say. Four things were awkward or could not be written (a shorthand for "seen in the run or the conversation", lower-casing, an optional argument, the conversation's identity): each is an addition that breaks no policy written today, and they come after v0.1 (#654). The evidence is on the Phase 2 gate's issue (#206).
 
 ## ADR-005: Tier 0 Python = Monty
 
@@ -92,9 +93,9 @@ Each decision records the context, the choice, the alternatives considered, and 
 
 **Status:** Proposed
 
-- **crates.io:** `callgate` (library facade) and `callgate-cli` (the binary, `cargo install callgate-cli`, following `sqlx-cli` and `wasm-bindgen-cli`); both free on 2026-11-01. crates.io requires every dependency to be published, so each release publishes the dependency closure of these two.
+- **crates.io:** `callgate` (library facade) and `callgate-cli` (the binary, following `sqlx-cli` and `wasm-bindgen-cli`; installed with the schema worker's crate at the same version, `cargo install callgate-cli callgate-schema`, ADR-019); both free on 2026-11-01. crates.io requires every dependency to be published, so each release publishes the dependency closure of these two.
 - **npm:** `callgate` (free) for the main package; platform packages under the `@shahriar-labs` scope.
-- **PyPI:** `callgate` is likely refused because the existing project `call-gate` normalizes to the same name. Try `callgate` once; otherwise publish as `callgate-mcp`. The import name is `callgate` either way.
+- **PyPI:** `callgate-mcp`. PyPI compares names with their separators removed, so it refuses `callgate` beside the existing project `call-gate`; the wheel is published as `callgate-mcp`, and the command it installs is still `callgate` (#451). The import name is `callgate` either way.
 - **Containers:** `ghcr.io/shahriar-labs/callgate`. **Homebrew:** `shahriar-labs/tap/callgate`.
 
 ## ADR-012: our own schema inference and stub generators
@@ -174,12 +175,15 @@ Each decision records the context, the choice, the alternatives considered, and 
   - **Python-2.0.1:** the PSF License Agreement and PSF's copyright line ("Copyright (c) 2001 Python Software Foundation; All Rights Reserved") stay with every copy, in source or binary form (clause 2), and a derivative work includes a brief summary of the changes made to Python (clause 3). `NOTICE` gives the copyright line, the three modules and what Monty changed in two of them, and the source. `licenses/Python-2.0.1.txt` is the agreement, as Monty ships it. The agreement grants no right to PSF's trademarks or name.
   - **BSD-2-Clause:** source copies keep the copyright notice, the two conditions and the disclaimer, and binary copies reproduce them in their documentation. Nothing callgate ships contains `zstd-sys`, so nothing is asked of our artifacts. A shipped binary that links it would need a `NOTICE` entry first.
   - **MPL-2.0:** whoever distributes `colored` in executable form must say how to get its Source Code Form, and modified MPL-2.0 files stay under the MPL-2.0. The rest of the binary keeps its own license, because the copyleft is per file. callgate uses `colored` unmodified. Its `NOTICE` entry names its version and where its source is, and `licenses/MPL-2.0.txt` is the license text. Both come with the type checker (#251), which brings `colored` into `Cargo.lock`.
-- **The rule:** every published artifact carries `NOTICE` and every license text `NOTICE` points to (`licenses/`), as copies of the repository's own, and `LICENSE` (O1; in the repository since 2026-12-26).
+- **The rule:** every published artifact carries `NOTICE` and every license text `NOTICE` points to (`licenses/`), as copies of the repository's own, and `LICENSE` (O1; in the repository since 2026-12-26). Every artifact that holds a binary (the wheels, the npm platform packages, the release archives and the image) also carries `THIRD-PARTY-NOTICES`. It lists each third-party crate in the shipped binaries with the license it is taken under and that license's text, as the crate ships it (#451; release.md, "License files: what ships where").
 - **How it stays true:**
   - `cargo deny check` fails on any license beyond these.
   - `exe_005_notice_names_each_crate_at_its_locked_version` (`xtask`) fails when `NOTICE` names a crate at another version than `Cargo.lock`, or leaves out `monty` or `colored` when the lock has them.
-  - `cargo xtask package --check` fails on a crate package, the wheel, the sdist or an npm package (the root one and this machine's platform one, as `npm pack --dry-run --json` lists them) that lacks `NOTICE` or a license text `NOTICE` names. It also fails on one without `LICENSE` once the repository root has that file (O1). Phase 3's archives and images take the same check when they are built.
+  - `cargo xtask package --check` fails on a crate package, the wheel or an npm package (the root one and this machine's platform one, as `npm pack --dry-run --json` lists them) that lacks `NOTICE` or a license text `NOTICE` names. It also fails on one without `LICENSE` once the repository root has that file (O1). Phase 3's archives and images take the same check when they are built.
   - `exe_005_each_published_crate_holds_the_root_license_files` keeps the copies in each published crate and in the root npm package equal to the root's files; `cargo xtask npm-platform` copies them into a platform package.
+  - `cargo xtask package notices --check` (CI's cargo-deny job) fails when `THIRD-PARTY-NOTICES` is not what `Cargo.lock` and `about.toml` make. It also fails when a crate's license text is in none of its own files, an `about.toml` clarification or an `[[upstream]]` entry, so no text is ever filled in. `about.toml`'s `accepted` list is `deny.toml`'s `allow`, and a test holds them equal.
+  - `cargo xtask package verify` runs in every release job, on each archive the job uploads (#451).
+- **Taken out (#451):** `Unicode-DFS-2016`, from `deny.toml`'s `allow` and `about.toml`'s `accepted`. The two crates that declared it, `unicode_names2` and `ruff_unicode_names2`, ship the Unicode License v3 (`Unicode-3.0`), byte for byte SPDX's text without its title line, and are clarified as that. `Unicode-3.0` was already allowed, so this takes a license out and adds none. `dunce` offers `CC0-1.0 OR MIT-0 OR Apache-2.0` and is taken under Apache-2.0, so `CC0-1.0` is in neither file.
 - **Not allowed without the owner:** a fourth license, or MPL-2.0 for another crate. Either is a new owner item, not an entry in `deny.toml`.
 
 ## Crate stack (2026-11-01)

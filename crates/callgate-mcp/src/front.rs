@@ -12,16 +12,16 @@ use async_trait::async_trait;
 use axum::response::IntoResponse;
 use callgate_proto::errors::{ErrorCode, ModelError};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    ListPromptsRequestMethod, ListPromptsResult, ListResourceTemplatesRequestMethod,
-    ListResourceTemplatesResult, ListResourcesRequestMethod, ListResourcesResult, ListToolsResult,
-    PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, CompleteRequestMethod,
+    CompleteRequestParams, CompleteResult, ContentBlock, Implementation, ListPromptsRequestMethod,
+    ListPromptsResult, ListResourceTemplatesRequestMethod, ListResourceTemplatesResult,
+    ListResourcesRequestMethod, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
+    ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::{NotificationContext, RequestContext, ServerInitializeError};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
-use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::progress::{ClientProgress, ProgressSink};
@@ -254,6 +254,11 @@ pub type InputSender = tokio::sync::watch::Sender<Option<rmcp::model::InputRequi
 /// run and ends. A retry that drives the call waits for that end for a
 /// bounded time from then on ([`StoredWaits::until_suspending`]): the bound
 /// runs from the mark, not from the retry (item 2 of the review of #469).
+///
+/// And it says which requests the call hands with no live wait (#405): its
+/// run is stored waiting on them at once, as with a short wait of 0 s, so
+/// the call's `input_required` tells its client the run waits, and goes out
+/// only once the call has ended, its row free to resume.
 #[derive(Clone, Debug, Default)]
 pub struct StoredWaits(Arc<Waits>);
 
@@ -262,6 +267,8 @@ pub struct StoredWaits(Arc<Waits>);
 struct Waits {
     /// The requests the call noted.
     noted: std::sync::Mutex<Vec<String>>,
+    /// The requests the call hands with no live wait (#405).
+    at_once: std::sync::Mutex<Vec<String>>,
     /// When the call became suspending, on tokio's clock: set once, by the
     /// first mark, and never cleared.
     suspending: std::sync::OnceLock<tokio::time::Instant>,
@@ -336,6 +343,27 @@ impl StoredWaits {
             }
             marked.await;
         }
+    }
+
+    /// The call hands request `approval_id` with no live wait: its run is
+    /// stored waiting on it at once (#405). Noted before the request is
+    /// handed.
+    pub fn at_once(&self, approval_id: &str) {
+        self.0
+            .at_once
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(approval_id.to_owned());
+    }
+
+    /// Whether the call hands request `approval_id` with no live wait.
+    pub fn stores_at_once(&self, approval_id: &str) -> bool {
+        self.0
+            .at_once
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|noted| noted == approval_id)
     }
 
     fn noted(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
@@ -816,10 +844,10 @@ impl FrontEnd {
             inner: tokio::io::stdout(),
             left: left.clone(),
         };
-        // A client's message that repeats a key is refused before rmcp reads
-        // it (#336).
-        let stdin = crate::keys::RefusingLines::new(tokio::io::stdin());
-        let session = self.serve((stdin, stdout));
+        // A client's message that repeats a key, or has one serde_json keeps
+        // for itself, is refused and answered before rmcp reads it (#336,
+        // #588).
+        let session = self.serve(crate::keys::stdio(tokio::io::stdin(), stdout));
         tokio::pin!(session, stop);
         let running = tokio::select! {
             started = &mut session => match started {
@@ -845,7 +873,14 @@ impl FrontEnd {
                 waiting.await
             }
         };
-        ended.map_err(|error| FrontEndError(format!("stdio session: {error}")))?;
+        // A `JoinError`'s own text carries a panicked task's payload, which
+        // the panic hook never redacts (#43, #385): only whether it panicked.
+        ended.map_err(|error| {
+            FrontEndError(format!(
+                "stdio session: {}",
+                callgate_proto::text::join_error_text(error.is_panic())
+            ))
+        })?;
         Ok(())
     }
 
@@ -899,14 +934,23 @@ impl FrontEnd {
             ));
         let stop = cancel.clone();
         let task = tokio::spawn(async move {
+            crate::test_hooks::panic_member_if_asked("http-listener");
             axum::serve(listener, router)
                 .with_graceful_shutdown(stop.cancelled_owned())
                 .await
         });
+        // Its end is watched, never awaited on the handle, so `serve`'s set
+        // learns it (#385, row 3) and `shutdown` still reports it.
+        let (sender, ended) = tokio::sync::watch::channel(None);
+        tokio::spawn(async move {
+            let joined = task.await;
+            let panicked = joined.as_ref().is_err_and(tokio::task::JoinError::is_panic);
+            sender.send_replace(Some((panicked, http_ended(joined))));
+        });
         Ok(HttpFrontEnd {
             url: format!("http://{bound}{HTTP_PATH}"),
             cancel,
-            task,
+            ended,
         })
     }
 }
@@ -919,36 +963,6 @@ impl ServerHandler for FrontEnd {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("callgate", env!("CARGO_PKG_VERSION")))
-    }
-
-    /// A client's message that repeated a key, replaced on its way in
-    /// ([`crate::keys::RefusingLines`]), is refused as an invalid request
-    /// (#336). Any other method this front end does not declare is not
-    /// found, as before.
-    async fn on_custom_request(
-        &self,
-        request: rmcp::model::CustomRequest,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<rmcp::model::CustomResult, ErrorData> {
-        if request.method == crate::keys::REFUSED_METHOD {
-            // The reason `RefusingLines` wrote, named and bounded there.
-            let reason = request
-                .params
-                .as_ref()
-                .and_then(|params| params.get("reason"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("it reads two ways")
-                .to_owned();
-            return Err(ErrorData::invalid_request(
-                format!("callgate refused the message: {reason}"),
-                None,
-            ));
-        }
-        Err(ErrorData::new(
-            rmcp::model::ErrorCode::METHOD_NOT_FOUND,
-            request.method,
-            None,
-        ))
     }
 
     /// `logging/setLevel` (2025-11-25) is accepted and changes nothing:
@@ -1001,6 +1015,20 @@ impl ServerHandler for FrontEnd {
         Err(ErrorData::method_not_found::<
             ListResourceTemplatesRequestMethod,
         >())
+    }
+
+    /// `completion/complete` is not a method `serve` has: it declares no
+    /// `completions` and passes on no server's, as with resources and
+    /// prompts (#381, the architect's ruling 8110163100). rmcp's default
+    /// answers an empty result, which would tell a client that a completion
+    /// was looked for.
+    async fn complete(
+        &self,
+        _request: CompleteRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CompleteResult, ErrorData> {
+        self.request(&context.meta.0, &context.extensions).await?;
+        Err(ErrorData::method_not_found::<CompleteRequestMethod>())
     }
 
     async fn list_tools(
@@ -1167,7 +1195,9 @@ const INPUT_REQUIRED_SINCE: &str = "2026-07-28";
 pub struct HttpFrontEnd {
     url: String,
     cancel: CancellationToken,
-    task: JoinHandle<io::Result<()>>,
+    /// The server task's end, once it has: whether it panicked, and how
+    /// `shutdown` reports it.
+    ended: tokio::sync::watch::Receiver<Option<(bool, Result<(), FrontEndError>)>>,
 }
 
 impl HttpFrontEnd {
@@ -1178,9 +1208,24 @@ impl HttpFrontEnd {
 
     /// Stops accepting requests, ends every session and waits for the
     /// server to finish.
-    pub async fn shutdown(self) -> Result<(), FrontEndError> {
+    pub async fn shutdown(mut self) -> Result<(), FrontEndError> {
         self.cancel.cancel();
-        http_ended(self.task.await)
+        match self.ended.wait_for(Option::is_some).await {
+            Ok(ended) => ended.as_ref().map_or(Ok(()), |(_, said)| said.clone()),
+            Err(_) => Err(FrontEndError("HTTP server task: it ended early".to_owned())),
+        }
+    }
+
+    /// The server task's end: `true` when it panicked. A member of
+    /// `serve`'s set (#385, row 3): its end before the stop ends `serve`.
+    pub fn ended(&self) -> impl Future<Output = bool> + Send + 'static {
+        let mut ended = self.ended.clone();
+        async move {
+            match ended.wait_for(Option::is_some).await {
+                Ok(ended) => ended.as_ref().is_some_and(|(panicked, _)| *panicked),
+                Err(_) => false,
+            }
+        }
     }
 }
 
@@ -1237,9 +1282,9 @@ fn dns_rebinding_checked(
     }
 }
 
-/// A client's POST whose JSON repeats a key in one of its objects, or nests
-/// too deep, is refused as an invalid request (`-32600`, HTTP 400) before
-/// rmcp reads it, and nothing of it reaches a server (TRU-003, the ruling on
+/// A client's POST whose JSON repeats a key in one of its objects, has a key
+/// serde_json keeps for itself (#588), or nests too deep, is refused as an
+/// invalid request (`-32600`, HTTP 400) before rmcp reads it, and nothing of it reaches a server (TRU-003, the ruling on
 /// #336). The `Host` and `Origin` are checked first, as rmcp checks them, so
 /// no web page the Origin check stops reaches the scan, and the body is read
 /// only up to rmcp's 4 MiB bound (F5 of the architect's review of #339);
@@ -1269,7 +1314,7 @@ async fn refuse_repeated_keys(
     let Ok(bytes) = axum::body::to_bytes(body, MAX_REQUEST_BODY_BYTES).await else {
         return refusal(
             axum::http::StatusCode::PAYLOAD_TOO_LARGE,
-            serde_json::Value::Null,
+            None,
             -32700,
             "callgate refused the message: it is over the 4 MiB bound on one request".to_owned(),
         );
@@ -1288,16 +1333,12 @@ async fn refuse_repeated_keys(
                 refused.reason(None)
             );
         }
-        let id = if scan.has_method() {
-            scan.top_level_id().unwrap_or(serde_json::Value::Null)
-        } else {
-            serde_json::Value::Null
-        };
+        let id = scan.has_method().then(|| scan.top_level_id()).flatten();
         return refusal(
             axum::http::StatusCode::BAD_REQUEST,
             id,
             -32600,
-            format!("callgate refused the message: {}", refused.reason(None)),
+            refused.told(),
         );
     }
     next.run(axum::extract::Request::from_parts(
@@ -1307,19 +1348,23 @@ async fn refuse_repeated_keys(
     .await
 }
 
-/// A JSON-RPC error for request `id`, with `status`.
+/// A JSON-RPC error for request `id`, with `status`. An id that cannot be
+/// told is left out: MCP's schema has `id?: string | number`, so `null` is
+/// no id there.
 fn refusal(
     status: axum::http::StatusCode,
-    id: serde_json::Value,
+    id: Option<rmcp::model::RequestId>,
     code: i64,
     message: String,
 ) -> axum::response::Response {
     use axum::response::IntoResponse as _;
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "jsonrpc": "2.0",
-        "id": id,
         "error": {"code": code, "message": message},
     });
+    if let Some(id) = id {
+        body["id"] = serde_json::json!(id);
+    }
     (
         status,
         [(axum::http::header::CONTENT_TYPE, "application/json")],
@@ -1458,10 +1503,10 @@ mod tests {
         let answer: serde_json::Value = refused.json().await.expect("json");
         assert_eq!(answer["id"], 7, "{answer}");
         assert_eq!(answer["error"]["code"], -32600, "{answer}");
-        assert!(
-            answer["error"]["message"]
-                .as_str()
-                .is_some_and(|m| m.contains("`to`")),
+        // callgate's own text, without the client's key (#588).
+        assert_eq!(
+            answer["error"]["message"],
+            "callgate refused the message: it repeats a key in one of its objects, so it reads two ways",
             "{answer}"
         );
         let clean = r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"a","arguments":{"to":"x"}}}"#;
@@ -1480,7 +1525,7 @@ mod tests {
                 .json()
                 .await
                 .expect("json");
-        assert_eq!(answer["id"], serde_json::Value::Null, "{answer}");
+        assert_eq!(answer.get("id"), None, "{answer}");
         // F5: a web page's POST is refused on its Origin before any scan,
         // repeated key or not, as rmcp refuses it.
         for body in [

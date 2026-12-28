@@ -74,6 +74,8 @@ pub enum ReviewError {
     Lock(String),
     /// The lock, or the store, cannot be read or written.
     Io(String),
+    /// The store's format is newer than this callgate reads (#531).
+    StoreNewer(String),
     /// No pending tool, and no pinned one, has that name.
     NoSuchTool(String),
     /// The tool is pinned as listed: there is nothing to accept.
@@ -91,6 +93,7 @@ impl ReviewError {
         match self {
             Self::Lock(_) => "lock_invalid",
             Self::Io(_) => "io_error",
+            Self::StoreNewer(_) => "store_newer",
             Self::NoSuchTool(_) => "no_such_tool",
             Self::NotQuarantined(_) => "not_quarantined",
             Self::StaleHash(_) => "stale_pin",
@@ -104,6 +107,7 @@ impl std::fmt::Display for ReviewError {
         match self {
             Self::Lock(message)
             | Self::Io(message)
+            | Self::StoreNewer(message)
             | Self::NoSuchTool(message)
             | Self::NotQuarantined(message)
             | Self::StaleHash(message)
@@ -197,10 +201,12 @@ impl Review {
         crate::protected::journal_access(path, Some(&self.config), &cwd)
             .map_err(ReviewError::Io)?;
         let store = PendingTools::open(path).await.map_err(|error| {
-            ReviewError::Io(format!(
-                "cannot open the journal at {}: {error}",
-                path.display()
-            ))
+            let message = format!("cannot open the journal at {}: {error}", path.display());
+            if error.is_newer() {
+                ReviewError::StoreNewer(message)
+            } else {
+                ReviewError::Io(message)
+            }
         })?;
         let pending = store.all().await.map_err(|error| {
             ReviewError::Io(format!(

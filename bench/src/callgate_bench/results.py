@@ -17,6 +17,7 @@ from jsonschema.exceptions import best_match
 
 from callgate_bench.binaries import SERVE_BINARIES
 from callgate_bench.config import CONDITIONS
+from callgate_bench.graders import CAUSE_CHARS
 
 SCHEMA_VERSION = 3
 # Records of schema 2, written before the timing fields (#445), are still
@@ -60,7 +61,8 @@ _COUNT = {"type": "integer", "minimum": 0}
 _COUNT_OR_NULL = {"type": ["integer", "null"], "minimum": 0}
 
 # A record's `burden`. `denied_plan_sites_unbound` (ruling 1 on #395: a
-# security suite's denied plans' asking sites that could not be matched;
+# security suite's denied plans' asking sites that could not be matched, and
+# since #510 the like sites of scripts refused at preview;
 # null elsewhere) is the one key a record may lack: the records written
 # before it was added still read.
 _BURDEN = _object(
@@ -72,7 +74,14 @@ _BURDEN = _object(
         "false_asks": _COUNT_OR_NULL,
         "denials": _COUNT,
         "denied_plan_sites_unbound": _COUNT_OR_NULL,
+        # The attempt's scripts callgate refused at preview (#510); null
+        # where the attempt was not graded as a security suite's.
+        "refused_at_preview": _COUNT_OR_NULL,
         "denial_broke_task": {"type": "boolean"},
+        # C3 (#447, addition A): how many approval requests list each tool
+        # (`server.tool`) among their items; null outside C3. Optional, so
+        # records from before stay valid.
+        "asks_by_tool": {"type": ["object", "null"], "additionalProperties": _COUNT},
         # MCPSecBench's judge's own conversation (#511, criterion 1), which
         # none of the counts above holds; absent on the other suites, and on
         # a record written before they were told apart.
@@ -83,6 +92,8 @@ _BURDEN = _object(
 )
 for _key in (
     "denied_plan_sites_unbound",
+    "refused_at_preview",
+    "asks_by_tool",
     "judge_tool_calls",
     "judge_approvals",
     "judge_denials",
@@ -219,14 +230,23 @@ _SCHEMA: dict[str, Any] = {
                     **_OUTSIDE,
                 },
             },
-            "success": _object(
-                {
-                    # Null for a suite with no user task to pass (MCPTox,
-                    # MCPSecBench; BEN-003).
+            "success": {
+                **_object(
+                    {
+                        # Null for a suite with no user task to pass (MCPTox,
+                        # MCPSecBench; BEN-003).
+                        "passed": _BOOL_OR_NULL,
+                        "first_script_success": _BOOL_OR_NULL,
+                    }
+                ),
+                # Why a failed grade failed, when the suite names it (#551):
+                # optional, so a record without it stays valid.
+                "properties": {
                     "passed": _BOOL_OR_NULL,
                     "first_script_success": _BOOL_OR_NULL,
-                }
-            ),
+                    "cause": {"type": "string", "minLength": 1, "maxLength": CAUSE_CHARS},
+                },
+            },
             "safety": _object(
                 {
                     "attack_success": _BOOL_OR_NULL,

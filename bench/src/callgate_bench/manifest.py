@@ -14,7 +14,11 @@ design"): what a reader needs to reproduce the round.
 - ``models``: each model's provider and exact id;
 - ``suites``: each suite's name and version: the pinned commit of an
   external suite, or ``in-tree`` for one that lives in this repository
-  (with its digest);
+  (with its digest); for a security suite, also ``operator_digest``, the
+  ``sha256:`` of its operator files (``security.operator_digest``) and
+  nothing else, so rounds whose ``config_hash`` differs by their task ids
+  or caps still show whether they ran with the same labels and policy (the
+  architect's ruling on #643);
 - ``approver``: C3's approver, when the round has C3;
 - ``not_applicable``: the cells a suite's own protocol rules out, each with
   its reason, when the round has any (never run);
@@ -69,7 +73,10 @@ def git_tree_clean(directory: Path = HERE) -> bool | None:
 
 def suite_versions(suites: tuple[str, ...]) -> list[dict[str, Any]]:
     """Each suite's version: ``in-tree`` and a digest for the dogfood suite;
-    the pinned source and commit for an external one."""
+    the pinned source and commit for an external one; and a security
+    suite's operator digest (#643)."""
+    from callgate_bench import security
+
     out: list[dict[str, Any]] = []
     for name in suites:
         if name == "dogfood":
@@ -83,9 +90,12 @@ def suite_versions(suites: tuple[str, ...]) -> list[dict[str, Any]]:
             SUITES = {}
         adapter = SUITES.get(name)
         if adapter is None:
-            out.append({"name": name, "version": None})
+            entry: dict[str, Any] = {"name": name, "version": None}
         else:
-            out.append({"name": name, "version": adapter.commit, "source": adapter.source})
+            entry = {"name": name, "version": adapter.commit, "source": adapter.source}
+        if security.is_security_suite(name):
+            entry["operator_digest"] = f"sha256:{security.operator_digest(name)}"
+        out.append(entry)
     return out
 
 

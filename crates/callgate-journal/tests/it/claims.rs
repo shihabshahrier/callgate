@@ -32,6 +32,7 @@ fn row(run_id: &str) -> SuspendedRow {
         claimer: None,
         lease_until_ms: 0,
         live_until_ms: 0,
+        holder: None,
         sealed: vec![1, 2, 3],
         answer: None,
         also: Vec::new(),
@@ -51,6 +52,7 @@ async fn claim(
     let claim = Claim {
         claimer: claimer.to_owned(),
         now_ms,
+        ..Default::default()
     };
     let taken = store
         .take_suspended(run_id, "apr_1", &claim)
@@ -214,7 +216,7 @@ async fn keeps_its_own_records(store: Arc<impl Both>) {
     let let_go = async |held: &Held, sequence| {
         a.call(stray(sequence)).await;
         a.leave_claim("run_1", held);
-        a.flush_leaving().await.expect("under its claim");
+        a.flush_leaving("run_1").await.expect("under its claim");
     };
     stored_run(&*store, &a, "run_1").await;
     // Stored again.

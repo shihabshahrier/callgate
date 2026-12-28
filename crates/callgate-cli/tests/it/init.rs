@@ -4372,3 +4372,31 @@ fn con_002_codex_profile_files_with_servers_are_warned_about_and_not_read() {
         assert!(machine.backups(path).is_empty(), "{}", path.display());
     }
 }
+
+/// #588, criterion 3: a client's config file that holds serde_json's own key
+/// for a number is refused at its place, and nothing is written: read, that
+/// object would be a number, and the client's file would be written back
+/// changed.
+#[test]
+fn dx_001_a_client_file_with_the_number_key_is_refused_unchanged() {
+    for object in [
+        r#"{"$serde_json::private::Number": "12"}"#,
+        r#"{"a": 1, "$serde_json::private::Number": "12"}"#,
+    ] {
+        let machine = Machine::new().with_claude_code();
+        let text = format!(
+            "{{\"mcpServers\": {{\"db\": {{\"command\": \"db-mcp\"}}}},\n \"mine\": {object}}}\n"
+        );
+        std::fs::write(machine.claude_project(), text).expect("write");
+        let before = machine.client_files();
+        let run = machine.init(&[]);
+        assert_ne!(run.code, Some(0), "{object}: {}", run.stdout);
+        assert!(
+            run.stderr.contains(".mcp.json") && run.stderr.contains("line 2"),
+            "{object}: no place: {}",
+            run.stderr
+        );
+        assert_eq!(machine.client_files(), before, "{object}");
+        assert!(!machine.callgate_toml().exists(), "{object}");
+    }
+}

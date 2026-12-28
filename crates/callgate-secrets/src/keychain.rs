@@ -100,6 +100,15 @@ impl KeychainStore {
 /// The store for this platform, or the mock that `CALLGATE_TEST_KEYCHAIN=mock`
 /// selects in a test build.
 fn platform_store(data_dir: &Path) -> Result<(Arc<CredentialStore>, &'static str), SecretError> {
+    // A keychain whose open never returns (`CALLGATE_TEST_KEYCHAIN=hang`), as
+    // a locked one waiting on its owner can: `serve`'s start holds it to the
+    // secrets step's limit (#441).
+    #[cfg(feature = "test-hooks")]
+    if std::env::var_os("CALLGATE_TEST_KEYCHAIN").is_some_and(|value| value == "hang") {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3600));
+        }
+    }
     #[cfg(feature = "test-hooks")]
     if std::env::var_os("CALLGATE_TEST_KEYCHAIN").is_some_and(|value| value == "mock") {
         let store: Arc<CredentialStore> = mock::Store::new(data_dir.join("callgate"));

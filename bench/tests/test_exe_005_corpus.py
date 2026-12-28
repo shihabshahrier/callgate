@@ -409,6 +409,22 @@ def test_exe_005_a_script_past_its_size_is_refused(
     refused(results, "script of 80 bytes, more than 64")
 
 
+def test_exe_005_a_script_callgate_refused_as_too_long_is_read(tmp_path: Path) -> None:
+    # The reviewer's note on #580 (8118924121), taken in 8118970469: the cap
+    # bounds what the harness reads of a transcript, not what callgate runs.
+    # callgate refuses a script past its 64 KiB with `limit_exceeded`, and the
+    # call's record shows it; one such script must not stop a round's corpus.
+    results = tmp_path / "results"
+    long = "x = 1\n" * 10_000 + "#" * 10_000
+    assert len(long.encode("utf-8")) == 70_000
+    one_round(results, [START, ran(long, failed("limit_exceeded")), ran(A), END])
+    got = corpus.extract(results)
+    assert [(s["call"], s["ended"], s["code"], s["script"]) for s in got.scripts] == [
+        (1, "error", "limit_exceeded", long),
+        (2, "completed", None, A),
+    ]
+
+
 def test_exe_005_a_round_past_its_count_of_scripts_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

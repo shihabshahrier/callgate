@@ -43,6 +43,11 @@ impl Telemetry {
         Self
     }
 
+    /// No exporter, so no member of `serve`'s set (#385).
+    pub(crate) fn ended(&self) -> Option<crate::lifetime::Ended> {
+        None
+    }
+
     pub(crate) fn run_started(
         &self,
         _run_id: &str,

@@ -5,10 +5,14 @@
 //! - **Bounds first.** The token pre-scan (`callgate_proto::prescan`)
 //!   refuses a script that nests or chains past [`Bounds::TYPE_CHECK`]
 //!   before anything recurses over it: the checker would overflow its stack
-//!   or run for minutes. It refuses one with more tokens than the bound
-//!   too, before the parse: the checker's memory grows with them, and past
-//!   the bound it would not fit its address space (the ruling on #251's
-//!   1 MiB finding). Such a script is not checked, and runs unchecked.
+//!   or run for minutes. A script longer than
+//!   [`callgate_proto::MAX_SCRIPT_BYTES`] is refused before that, before
+//!   any lexer runs: the checker's stack and memory rest on its length (the
+//!   architect's ruling 8110750378 on #580). Such a script is not checked,
+//!   and runs unchecked. The scan's token bound holds a stub section, which
+//!   has no byte bound: the checker's memory grows with tokens, and past
+//!   the bound a section would not fit its address space (the ruling on
+//!   #251's 1 MiB finding).
 //!   Each stub section passes the same scan, measure and teardown before
 //!   its signatures are read or ty sees it, since its text comes from
 //!   server schemas: one past them is left out, and the others are checked
@@ -32,7 +36,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use callgate_proto::prescan::{Bounds, prescan};
+use callgate_proto::prescan::{Bounds, prescan, within_bytes};
 use callgate_proto::python::{
     HOST_MODULE, READ_OUTPUT_LIMIT, StubSection, line_starts, stub_sections,
 };
@@ -75,7 +79,11 @@ impl std::fmt::Debug for Checker {
 }
 
 impl Checker {
-    /// The answer to `request`. The scan's bounds are a cheap first
+    /// The answer to `request`. A script longer than
+    /// [`callgate_proto::MAX_SCRIPT_BYTES`] is not checked, as `bounds`,
+    /// before any lexer runs, whatever the host checked: the checker's
+    /// stack and memory rest on that bound (the architect's ruling
+    /// 8110750378 on #580). The scan's bounds are then a cheap first
     /// refusal, not a guarantee: the parser builds a whole tree for a
     /// script with syntax errors too, as deep as its error recovery makes
     /// it (#486). So the tree is measured after the parse, without
@@ -84,7 +92,9 @@ impl Checker {
     /// deeper than the type check's depth bound is not checked. Every tree
     /// is taken apart without recursion (rules 1 and 2 of 8045485017).
     pub fn check(&mut self, request: &CheckRequest) -> CheckerMessage {
-        if prescan(&request.script, &Bounds::TYPE_CHECK).is_err() {
+        if within_bytes(&request.script).is_err()
+            || prescan(&request.script, &Bounds::TYPE_CHECK).is_err()
+        {
             return CheckerMessage::Unchecked {
                 cause: Unchecked::Bounds,
             };
@@ -1135,6 +1145,36 @@ mod tests {
         }
     }
 
+    /// #567, criterion 1: the checker's child parses a script the type
+    /// check's scan passes, so a script that ended the process parsing it
+    /// must not end the checker. A `yield` list nests through its commas,
+    /// which reset the scan's counts, past the parser's stack; then `f(`
+    /// takes a second list as its argument, which the parser drops at `= 1`
+    /// on one of its own 1 MiB segments. Under the type check's token bound,
+    /// on the checker's own stack, it is answered: not checked, by the
+    /// depth measured after the parse.
+    #[test]
+    fn exe_005_a_yield_list_around_an_argument_the_parser_drops_is_answered_on_the_checkers_stack()
+    {
+        let script = format!(
+            "x = {}f({}yield 1 = 1)\n",
+            "yield 1, ".repeat(20_000),
+            "yield 1, ".repeat(5_000)
+        );
+        assert_eq!(
+            prescan(&script, &Bounds::TYPE_CHECK),
+            Ok(()),
+            "the scan passes it"
+        );
+        let answer = on_the_checkers_stack(|| Checker::default().check(&request(&script, STUBS)));
+        assert_eq!(
+            answer,
+            CheckerMessage::Unchecked {
+                cause: Unchecked::Bounds
+            }
+        );
+    }
+
     /// Past [`MAX_FINDINGS`], the answer holds that many and counts all.
     #[test]
     fn exe_005_findings_past_the_bound_are_counted() {
@@ -1158,9 +1198,8 @@ mod tests {
     /// relative form of #541: the work per diagnostic does not grow with
     /// its column. A line of `a;` yields a diagnostic per statement, none
     /// at a call site; the control is the same statements one to a line.
-    /// Each script is sized to the type check's token bound, just under
-    /// 100 KiB: 99,998 tokens on one line and 99,997 over lines, within two
-    /// statements of the bound.
+    /// Each script fills the byte bound, 64 KiB (#580; before it, the type
+    /// check's token bound, just under 100 KiB), within a statement of it.
     ///
     /// Both are checked in this process, three times each and in turn, by a
     /// new checker each time, so no check is answered from an earlier one.
@@ -1171,14 +1210,14 @@ mod tests {
     /// `callgate`'s `exe_005_a_checker_that_hangs_on_every_script_costs_each_its_budget`.
     #[test]
     fn exe_005_a_diagnostic_on_one_long_line_costs_what_it_costs_on_a_line_of_its_own() {
-        // The head is 15 tokens, and each statement two; the last line's end
-        // is one more on one line, and a blank line counts none over lines.
+        // Each statement is two bytes, `a;` or `a` and its line break.
         let head = "x = repo.list_issues(owner=\"acme\", repo=\"docs\")\n";
         let bound = Bounds::TYPE_CHECK;
-        let script =
-            |statement: &str| format!("{head}{}\n", statement.repeat((bound.tokens - 17) / 2));
+        let statements = (callgate_proto::MAX_SCRIPT_BYTES - head.len() - 1) / 2;
+        let script = |statement: &str| format!("{head}{}\n", statement.repeat(statements));
         let (one_line, lines) = (script("a;"), script("a\n"));
         for script in [&one_line, &lines] {
+            assert!(script.len() <= callgate_proto::MAX_SCRIPT_BYTES);
             assert_eq!(prescan(script, &bound), Ok(()));
         }
         let check = |script: &str| {
@@ -1722,7 +1761,9 @@ mod tests {
     /// argument is found. On the checker's own stack, with no abort.
     #[test]
     fn exe_005_a_stub_section_past_the_bounds_is_left_out_and_the_others_checked() {
-        let mib = callgate_proto::MAX_SCRIPT_BYTES;
+        // A section is no script and has no byte bound (the architect's
+        // amendment 8110955972 on #580): its lines stay at 1 MiB.
+        let mib = 1 << 20;
         let union = (0..4_090)
             .map(|n| format!("Literal[\"v{n}\"]"))
             .collect::<Vec<_>>()
@@ -1933,9 +1974,10 @@ mod tests {
         })
     }
 
-    /// The depth of `source`'s tree, as the checker measures it.
+    /// The depth of `source`'s tree, as the checker measures it: a script
+    /// within the byte bound.
     fn depth(source: &str) -> usize {
-        callgate_proto::tree::depth_of(source)
+        callgate_proto::tree::depth_of(source).expect("within the byte bound")
     }
 
     /// What the checker answers `script` by its bounds: not checked when
@@ -1954,7 +1996,7 @@ mod tests {
     }
 
     /// The most `step`s after `head` the scan lets one line have, up to a
-    /// line of 1 MiB.
+    /// line at the byte bound.
     fn most_the_scan_passes(head: &str, step: &str) -> usize {
         let line = |n: usize| format!("{head}{}\n", step.repeat(n));
         let mut high = (callgate_proto::MAX_SCRIPT_BYTES - head.len() - 1) / step.len();
@@ -1999,23 +2041,23 @@ mod tests {
     /// Run in the debug and the release profile, under `timeout`.
     #[test]
     fn exe_005_the_four_shapes_are_answered_by_their_bounds_at_the_largest_script() {
-        let mib = callgate_proto::MAX_SCRIPT_BYTES;
+        let bound = callgate_proto::MAX_SCRIPT_BYTES;
         let mut wrong = Vec::new();
         for (shape, head, step) in SHAPES {
             let one_line = format!(
                 "{head}{}\n",
-                step.repeat((mib - head.len() - 1) / step.len())
+                step.repeat((bound - head.len() - 1) / step.len())
             );
             let short = format!("{head}{}\n", step.repeat(most_the_scan_passes(head, step)));
-            let lines = short.repeat(mib / short.len());
+            let lines = short.repeat(bound / short.len());
             let past = format!("{head}{}\n", step.repeat(past_the_bound(head, step)));
             for (size, script) in [
-                ("1 MiB, one line", one_line),
-                ("1 MiB of the longest lines the scan passes", lines),
+                ("the byte bound, one line", one_line),
+                ("the byte bound of the longest lines the scan passes", lines),
                 ("just past the depth bound", past),
             ] {
                 assert!(
-                    script.len() <= mib,
+                    script.len() <= bound,
                     "{shape}, {size}: {} bytes",
                     script.len()
                 );
@@ -2119,30 +2161,20 @@ mod tests {
 
     // --- the ruling on the 1 MiB finding: the type check's token bound ----------------------
 
-    /// `head`, of `head_tokens` tokens, then `pass` statements to `n`
-    /// tokens in all, two tokens each; an odd rest ends with `-a`, three.
-    fn filled(head: &str, head_tokens: usize, n: usize) -> String {
-        let rest = n - head_tokens;
-        let tail = if rest.is_multiple_of(2) {
-            "pass\n".repeat(rest / 2)
-        } else {
-            format!("{}-a\n", "pass\n".repeat((rest - 3) / 2))
-        };
-        format!("{head}{tail}")
-    }
-
-    /// A script at the token bound is checked: `repo`'s wrong argument on
-    /// its first line is found. One token more and it is not checked, as
-    /// `bounds`. On the checker's own stack.
+    /// A script at the byte bound is checked: `repo`'s wrong argument on
+    /// its first line is found. One byte more and it is not checked, as
+    /// `bounds`, before any lexer runs (#580; before it, the token bound,
+    /// which a server's stub section still has: a section past it is left
+    /// out, below). On the checker's own stack.
     #[test]
-    fn exe_005_a_script_at_the_token_bound_is_checked_and_one_token_more_is_not() {
-        use callgate_proto::prescan::Exceeded;
-        // `repo`, `.`, `count`, `(`, `limit`, `=`, `'7'`, `)` and the end.
+    fn exe_005_a_script_at_the_byte_bound_is_checked_and_one_byte_more_is_not() {
         let head = "repo.count(limit='7')\n";
-        let bound = Bounds::TYPE_CHECK.tokens;
-        let (at, past) = (filled(head, 9, bound), filled(head, 9, bound + 1));
-        assert_eq!(prescan(&at, &Bounds::TYPE_CHECK), Ok(()));
-        assert_eq!(prescan(&past, &Bounds::TYPE_CHECK), Err(Exceeded::Tokens));
+        let bound = callgate_proto::MAX_SCRIPT_BYTES;
+        let passes = (bound - head.len()) / "pass\n".len();
+        let rest = bound - head.len() - passes * "pass\n".len();
+        let at = format!("{head}{}{}", "pass\n".repeat(passes), "\n".repeat(rest));
+        assert_eq!(at.len(), bound);
+        let past = format!("{at}\n");
         let (at, past) = on_the_checkers_stack(|| {
             let mut checker = Checker::default();
             (
@@ -2203,11 +2235,13 @@ mod tests {
     }
 
     /// The named case of the ruling: 1 MiB of `a` statements, whose check
-    /// held about 2.3 GB, past the checker's 832 MiB, is not checked, as
-    /// `bounds`, and nothing parses it.
+    /// held about 2.3 GB, past the checker's address space, is not checked, as
+    /// `bounds`, and nothing parses it. Since #580 it is past the byte bound,
+    /// refused by its length before any lexer runs (the token bound refused
+    /// it before).
     #[test]
     fn exe_005_a_1_mib_script_of_short_statements_is_not_checked() {
-        let script = "a\n".repeat(callgate_proto::MAX_SCRIPT_BYTES / 2);
+        let script = "a\n".repeat(1 << 19);
         let answer = on_the_checkers_stack(|| Checker::default().check(&request(&script, STUBS)));
         assert!(
             matches!(
@@ -2252,5 +2286,177 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(1, FindingKind::ArgumentType, "repo.count")]
         );
+    }
+
+    /// The reviewer's prefix (8110535021 on #580): the scan reads the second
+    /// `"""` as a string that is never closed, one token to the end of the
+    /// text; the parser re-lexes it as the end of the f-string and parses
+    /// the rest as code. No bound of the scan holds for what follows it.
+    const HIDDEN: &str = "x = f\"\"\"{\"\"\"\n";
+
+    /// The byte bound of the architect's ruling 8110750378 on #580: 64 KiB.
+    const BYTES: usize = 64 * 1024;
+
+    /// The reviewer's repro behind [`HIDDEN`]: `brackets` brackets left
+    /// open, then `f(` takes a list of `yields` yields as its argument,
+    /// which the parser drops at `= 1`.
+    fn hidden_repro(brackets: usize, yields: usize) -> String {
+        format!(
+            "{HIDDEN}y = {}f({}yield 1 = 1)\n",
+            "(".repeat(brackets),
+            "yield 1, ".repeat(yields)
+        )
+    }
+
+    /// [`hidden_repro`] of exactly `bytes` bytes: `yields` yields, and as
+    /// many brackets as fill the rest.
+    fn hidden_repro_of(bytes: usize, yields: usize) -> String {
+        let rest = hidden_repro(0, yields).len();
+        let code = hidden_repro(bytes - rest, yields);
+        assert_eq!(code.len(), bytes);
+        code
+    }
+
+    /// Texts past the byte bound: one byte past it behind the reviewer's
+    /// prefix, with and without yields; brackets the scan refuses for their
+    /// nesting (the byte bound answers first); and the reviewer's two
+    /// scripts that ended the process at `67cb64c9`, in a debug build
+    /// (295,032 bytes) and in a release one (475,032 bytes).
+    fn past_the_byte_bound() -> [(&'static str, String); 5] {
+        [
+            (
+                "one byte past, behind the prefix",
+                hidden_repro_of(BYTES + 1, 0),
+            ),
+            (
+                "one byte past, with yields",
+                hidden_repro_of(BYTES + 1, 5_000),
+            ),
+            ("brackets the scan refuses", "(".repeat(BYTES + 1)),
+            ("the debug build's repro", hidden_repro(250_000, 5_000)),
+            ("the release build's repro", hidden_repro(250_000, 25_000)),
+        ]
+    }
+
+    /// The ruling 8110750378 on #580, finding 1: the checker's stack rests
+    /// on the byte bound, not on the scan. The reviewer's repro, sized to
+    /// fill the bound, from brackets left open to the end to the most
+    /// yields that fit: the type check's scan does not see past the prefix,
+    /// the checker parses all of it on its own stack and answers, in either
+    /// profile: not checked by its depth, or clean, since a script that
+    /// does not parse is the worker's to report.
+    #[test]
+    fn exe_005_the_reviewers_hidden_text_within_the_byte_bound_is_answered_on_the_checkers_stack() {
+        for yields in [0, 1_000, 5_000, 7_000] {
+            let script = hidden_repro_of(BYTES, yields);
+            assert_eq!(
+                prescan(&script, &Bounds::TYPE_CHECK),
+                Ok(()),
+                "{yields}: the scan does not see past the prefix"
+            );
+            let answer =
+                on_the_checkers_stack(|| Checker::default().check(&request(&script, STUBS)));
+            assert!(
+                answer == clean()
+                    || answer
+                        == CheckerMessage::Unchecked {
+                            cause: Unchecked::Bounds
+                        },
+                "{yields} yields: {answer:?}"
+            );
+        }
+    }
+
+    /// The ruling 8110750378 on #580, finding 1, point 3, as amended by
+    /// 8110955972: `Checker::check` refuses a script longer than the byte
+    /// bound itself, before any lexer runs, whatever its caller checked: it
+    /// is not checked, by the type check's bounds. (A stub section is no
+    /// script, and keeps the scan's token count.)
+    #[test]
+    fn exe_005_a_script_past_the_byte_bound_is_not_parsed_by_the_checker() {
+        for (name, text) in past_the_byte_bound() {
+            assert!(text.len() > BYTES, "{name}");
+            let answer = on_the_checkers_stack(|| Checker::default().check(&request(&text, STUBS)));
+            assert_eq!(
+                answer,
+                CheckerMessage::Unchecked {
+                    cause: Unchecked::Bounds
+                },
+                "{name}"
+            );
+        }
+    }
+
+    /// The architect's ruling 8110750378 on #580, point 5: the most the checker
+    /// holds while it checks a script, in a process of its own: its peak RSS
+    /// over the same process checking nothing. Behind the reviewer's prefix the
+    /// scan sees nothing, so what the parse holds is set by the byte bound
+    /// alone. The reviewer's repro filling 64 KiB, from brackets left open to
+    /// the end (the costliest) to 7,000 yields, through [`Checker::check`] on
+    /// the checker's stack, and an ordinary script beside them. Measured for
+    /// #580, the costliest: 282 MiB in a debug build and 127 MiB in a release
+    /// one (runtime.md, "Parsing stacks"). The bound is twice that or more
+    /// (#488's rule): 320 MiB in a release build, 704 MiB in a debug one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exe_005_a_script_within_the_byte_bound_holds_its_measured_memory_in_the_checker() {
+        const NAME: &str = "check::tests::exe_005_a_script_within_the_byte_bound_holds_its_measured_memory_in_the_checker";
+        const SHAPE: &str = "CALLGATE_TEST_CHECKER_PEAK_SHAPE";
+        let room_kb: u64 = if cfg!(debug_assertions) { 704 } else { 320 } * 1024;
+        if let Ok(shape) = std::env::var(SHAPE) {
+            let script = match shape.strip_prefix("hidden ") {
+                Some(yields) => Some(hidden_repro_of(BYTES, yields.parse().expect("a count"))),
+                None if shape == "ordinary" => Some("repo.count(limit='7')\n".to_owned()),
+                None => None,
+            };
+            if let Some(script) = script {
+                let answer =
+                    on_the_checkers_stack(|| Checker::default().check(&request(&script, STUBS)));
+                std::hint::black_box(answer);
+            }
+            let status = std::fs::read_to_string("/proc/self/status").expect("status");
+            let peak = status
+                .lines()
+                .find_map(|line| line.strip_prefix("VmHWM:"))
+                .expect("VmHWM")
+                .trim()
+                .trim_end_matches(" kB")
+                .to_owned();
+            println!("\nPEAK_KB {peak}");
+            return;
+        }
+        let peak_kb = |shape: &str| -> u64 {
+            let run = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+                .args(["--exact", NAME, "--nocapture", "--test-threads", "1"])
+                .env(SHAPE, shape)
+                .output()
+                .expect("the child");
+            let out = String::from_utf8_lossy(&run.stdout);
+            assert!(run.status.success(), "{shape}: {}\n{out}", run.status);
+            out.lines()
+                .find_map(|line| line.split_once("PEAK_KB ").map(|(_, kb)| kb))
+                .and_then(|kb| kb.split_whitespace().next()?.parse().ok())
+                .unwrap_or_else(|| panic!("{shape}: no peak in {out}"))
+        };
+        let none = peak_kb("none");
+        let mut figures = Vec::new();
+        for shape in [
+            "ordinary",
+            "hidden 0",
+            "hidden 1000",
+            "hidden 5000",
+            "hidden 7000",
+        ] {
+            let peak = peak_kb(shape);
+            figures.push((shape, peak.saturating_sub(none) / 1024));
+        }
+        println!("over {} MiB at rest, in MiB: {figures:?}", none / 1024);
+        for (shape, mib) in &figures {
+            assert!(
+                mib * 1024 < room_kb,
+                "{shape}: {mib} MiB, past {} MiB",
+                room_kb / 1024
+            );
+        }
     }
 }

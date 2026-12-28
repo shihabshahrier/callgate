@@ -37,7 +37,12 @@ fuzz_target!(|data: &[u8]| {
     // parse, so it runs on the stack the plan's thread parses on: the parser
     // grows its own stack for its calls, not for what it drops, and under
     // the sanitizer that overflowed libFuzzer's 8 MiB thread (#251).
-    let depth = stacker::grow(STACK_BYTES, || callgate_proto::tree::depth_of(source));
+    // A text past the byte bound is not parsed, by the oracle either: the
+    // extractor refuses it before any lexer runs.
+    let Some(depth) = stacker::grow(STACK_BYTES, || callgate_proto::tree::depth_of(source)) else {
+        assert_eq!(answer, Err(PlanError::TooManyBytes), "past the byte bound");
+        return;
+    };
     if depth > MAX_DEPTH {
         assert!(
             matches!(answer, Err(PlanError::TooDeep | PlanError::TooLong)),

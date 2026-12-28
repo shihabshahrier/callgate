@@ -29,6 +29,8 @@ callgate-catalog = { path = "../crates/callgate-catalog" }
 callgate-schema = { path = "../crates/callgate-schema" }
 # GAT-002 (#297): the protected paths read every string a call holds.
 callgate-gate = { path = "../crates/callgate-gate" }
+# JRN-001 (#425): an entry's stored text.
+callgate-journal = { path = "../crates/callgate-journal" }
 # The protected-path oracle's readers normalize as servers do (#309), and
 # the type check answers' oracle reads identifiers as Python's tokenizer
 # does (XID on the raw characters; item 1 of the architect's delta read of
@@ -44,6 +46,9 @@ callgate-typecheck = { path = "../crates/callgate-typecheck" }
 # `serve` runs the checker and the plan's thread parses (#251): libFuzzer's
 # thread has 8 MiB, and the sanitizer's frames are larger than a release's.
 stacker = "0.1.25"
+# The parser's own token list, for `plan_token_soup` (#567, ruling 8110750378 on #580).
+ruff_python_ast = "=0.0.21"
+ruff_python_parser = { version = "=0.0.21", features = ["stacker"] }
 # sse_events reads what callgate passes on as rmcp does, with sse-stream
 # (F1 of the review of #339).
 bytes = "1"
@@ -51,8 +56,9 @@ futures-util = "0.3"
 libfuzzer-sys = "0.4.13"
 rmcp = { version = "3.8.0", default-features = false }
 sse-stream = "0.2.6"
-# The repeated_keys target reads JSON with its own serde visitor (#336).
-serde = "1"
+# The repeated_keys target reads JSON with its own serde visitor (#336), and
+# stub_sections reads its servers with derived ones (#580).
+serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.154"
 
 # Its own workspace, so the main workspace does not try to include it.
@@ -172,6 +178,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "plan_token_soup"
+path = "fuzz_targets/plan_token_soup.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stub_sections"
+path = "fuzz_targets/stub_sections.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "protected_paths"
 path = "fuzz_targets/protected_paths.rs"
 test = false
@@ -202,6 +222,13 @@ bench = false
 [[bin]]
 name = "repeated_keys"
 path = "fuzz_targets/repeated_keys.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "journal_entry"
+path = "fuzz_targets/journal_entry.rs"
 test = false
 doc = false
 bench = false
