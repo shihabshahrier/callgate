@@ -433,6 +433,14 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         &[],
     ));
     steps.push(command(
+        "dco: test the macOS check",
+        minutes(5),
+        "scripts/check-macos.test.sh",
+        &[],
+        None,
+        &[],
+    ));
+    steps.push(command(
         "dco: every commit has a matching Signed-off-by",
         minutes(5),
         ".github/scripts/dco-check.sh",
