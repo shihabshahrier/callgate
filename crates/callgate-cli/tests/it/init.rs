@@ -2527,6 +2527,46 @@ fn con_002_when_every_codex_server_is_disabled_init_lists_them_as_skipped() {
     assert!(!machine.callgate_toml().exists());
 }
 
+/// #679: the config `init` would write is loaded before anything is
+/// written. One bad URL beside a good server stops `init` and its dry run,
+/// naming the server and its client file, and nothing changes: no
+/// `callgate.toml`, no lock, no backup, and the client file as it was.
+#[test]
+fn con_002_a_server_the_written_config_would_not_accept_stops_init_before_anything_is_written() {
+    let machine = Machine::new();
+    write_json(
+        &machine.claude_user(),
+        &json!({"mcpServers": {
+            "docs": {"type": "http", "url": "docs.example/mcp"},
+            "notes": {"command": "notes-mcp", "args": []}
+        }}),
+    );
+    let before = std::fs::read(machine.claude_user()).expect("read");
+
+    let dry = machine.init(&["--client", "claude-code", "--dry-run", "--json"]);
+    let result = machine.init(&["--client", "claude-code", "--json"]);
+
+    for run in [&dry, &result] {
+        let document = assert_failed_with(run, "invalid_server");
+        let message = document["error"]["message"].as_str().expect("a message");
+        assert!(
+            message.contains("`docs`") && message.contains(".claude.json"),
+            "{message}"
+        );
+        assert!(!message.contains("`notes`"), "{message}");
+    }
+    assert_eq!(std::fs::read(machine.claude_user()).expect("read"), before);
+    assert!(machine.backups(&machine.claude_user()).is_empty());
+    assert!(
+        !machine.callgate_toml().exists(),
+        "callgate.toml was written"
+    );
+    assert!(
+        !machine.project.path().join("callgate.lock").exists(),
+        "callgate.lock was written"
+    );
+}
+
 /// `env_vars`, a list of names to pass through, becomes `env_inherit`.
 #[test]
 fn con_002_codexs_env_vars_become_env_inherit() {
