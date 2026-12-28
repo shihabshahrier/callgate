@@ -217,11 +217,11 @@ fn keyed_config(dir: &Path, mode: &str, channels: &str) {
 /// While the `schema_worker` and `sweep` steps are held, `serve` holds one
 /// schema worker, `ready` before either hold begins. In code mode it also
 /// starts, beside the sweep, the script workers and the type checker;
-/// passthrough starts neither. The schema worker and the script workers
-/// write their pids down as they start ([`noting`]), so this test knows
-/// them however late it looks (#634): the step's limit counts its work and
-/// not its hold alone, and on a loaded machine `serve` can have ended them,
-/// and itself, before this test's first look.
+/// passthrough starts neither. Each of them writes its pid down as it
+/// starts ([`noting`]), so this test knows it however late it looks (#634,
+/// #658): the step's limit counts its work and not its hold alone, and on a
+/// loaded machine `serve` can have ended them, and itself, before this
+/// test's first look.
 async fn held_in(setup: Setup, hold: &str, named: &str) {
     let step = hold.split(':').next().unwrap_or(hold);
     let dir = tempfile::tempdir().expect("dir");
@@ -233,6 +233,7 @@ async fn held_in(setup: Setup, hold: &str, named: &str) {
     let held: PathBuf = dir.path().join("held");
     let schema_workers = dir.path().join("schema-workers");
     let script_workers = dir.path().join("script-workers");
+    let checkers = dir.path().join("checkers");
     let mut command = serve(dir.path());
     if !matches!(setup, Setup::Plain) {
         command.envs(KEYS);
@@ -248,6 +249,10 @@ async fn held_in(setup: Setup, hold: &str, named: &str) {
         .env(
             "CALLGATE_WORKER",
             noting(dir.path(), "callgate-worker", &script_workers),
+        )
+        .env(
+            "CALLGATE_TYPECHECK",
+            noting(dir.path(), "callgate-typecheck", &checkers),
         )
         .spawn()
         .expect("start serve");
@@ -302,9 +307,11 @@ async fn held_in(setup: Setup, hold: &str, named: &str) {
     if let Some((_, site)) = hold.split_once(':') {
         assert!(lines[0].contains(&format!("(at {site})")), "{hold}: {said}");
     }
-    // From the schema worker's start on, `serve` holds it: the check below
-    // must know it, or it shows nothing.
+    // The check below must know each kind `serve` had started by then, or
+    // it shows nothing for that kind.
     let schema_workers = noted(&schema_workers);
+    let script_workers = noted(&script_workers);
+    let checkers = noted(&checkers);
     if matches!(step, "schema_worker" | "sweep") {
         assert_eq!(
             schema_workers.len(),
@@ -312,16 +319,20 @@ async fn held_in(setup: Setup, hold: &str, named: &str) {
             "{step}: serve started other than one schema worker: {schema_workers:?}"
         );
     }
-    for pid in schema_workers.into_iter().chain(noted(&script_workers)) {
+    if sweep_checked {
+        assert!(
+            !script_workers.is_empty(),
+            "{step}: serve started no script worker"
+        );
+        assert!(
+            !checkers.is_empty(),
+            "{step}: serve started no type checker"
+        );
+    }
+    for pid in [schema_workers, script_workers, checkers].concat() {
         if !started.contains(&pid) {
             started.push(pid);
         }
-    }
-    if sweep_checked {
-        assert!(
-            started.len() > 1,
-            "{step}: serve held only {started:?}, not the warmed workers beside the schema worker"
-        );
     }
     // Nothing `serve` had started outlives it.
     let gone_by = Instant::now() + Duration::from_secs(10);
