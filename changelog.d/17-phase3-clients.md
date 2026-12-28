@@ -23,6 +23,18 @@
 - A client file whose servers key holds something other than an object is refused
   (`invalid_client_file`); `null` holds no servers.
 
+### Fixed
+
+- `init` loads the config it would write, and works out and checks the edit of every client
+  file, before it writes anything: a secret, the config, the lock, a backup or a client file.
+  A server the config does not accept, such as a URL without `http://`, now stops the import
+  (`invalid_server`, naming the server and its file) where `init` used to rewire the clients
+  to a callgate that could not start (#679). `--dry-run` stops the same way.
+- When nothing can be imported, the skipped servers are listed with their reasons. A Codex
+  file that holds a disabled server named `callgate`, or callgate's own entry disabled, is
+  refused with a message that names it. A JSON file that starts with a byte order mark is
+  refused with a message that says so.
+
 ### Security
 
 - Codex's `bearer_token_env_var` and `env_http_headers`, and VS Code's `${env:…}`, are read
