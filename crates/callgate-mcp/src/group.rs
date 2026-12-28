@@ -1035,7 +1035,8 @@ mod tests {
             tokio::time::sleep(POLL).await;
         }
         assert!(!alive(id), "the group outlived a cut-short stop");
-        assert!(!registered_id(id));
+        // `Drop`'s thread unregisters it at its next look (#673).
+        until("the group is unregistered", || !registered_id(id)).await;
     }
 
     /// A group seen gone is unregistered, and its id is never signalled
