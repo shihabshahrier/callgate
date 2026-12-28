@@ -542,8 +542,9 @@ static SENT: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 /// SIGKILL to every child the executor started that has not left, at once
 /// (#385): for an exit that runs no destructor and no stop. It reads
 /// [`CHILDREN`] and takes no lock, allocates nothing and awaits nothing, so
-/// it can run in a panic hook whatever lock another thread holds. The
-/// children share callgate's process group, so each is killed by its pid.
+/// it can run in a panic hook whatever lock another thread holds. Each
+/// child leads a process group of its own (#629), and is killed by its
+/// pid, as everywhere else (`kill_on_drop`), never through its group.
 ///
 /// Why a pid read here is safe to kill: a child leaves before it can be
 /// reaped ([`Owned`]), and until it is reaped its pid cannot go to another
@@ -584,8 +585,22 @@ pub struct Owned {
 }
 
 impl Owned {
-    /// Spawns `command` and enters the child, with no await between.
+    /// Spawns `command` and enters the child, with no await between. On
+    /// Unix the child leads a process group of its own, in this process's
+    /// session (#629).
     fn spawn(command: &mut Command) -> Result<Owned, ExecError> {
+        // Here, since every child of the executor is spawned and entered
+        // here, whatever built its command (the architect's ruling
+        // 8137189060 on #629). A child in its starter's group that outlives
+        // `serve` is adopted inside that group, the client's; on macOS the
+        // adopter (launchd) can be in the same session, and the child's
+        // exit then takes one off the group's count of members with a
+        // parent outside it, so a group with a stopped member is hung up,
+        // the client included. In a group of its own, an adopted child
+        // touches only its own group. A group, not a session: the child
+        // stays in `serve`'s session, and holds no terminal.
+        #[cfg(unix)]
+        command.process_group(0);
         let child = command
             .spawn()
             .map_err(|e| start_error(&format!("spawn: {e}")))?;
