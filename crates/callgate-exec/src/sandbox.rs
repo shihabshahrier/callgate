@@ -546,6 +546,116 @@ impl fmt::Debug for ProgramDir {
 /// process's.
 static CHILDREN: Slots = Slots::new();
 
+/// How many children the host has waited for itself, and so reaped, once
+/// it let them go (#615): what [`children_waited`] reads.
+static WAITED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many children of this process the host has waited for itself, and
+/// so reaped, after it let them go (#615): script workers, schema workers
+/// and type checkers, by any path that ends one. A child left to a drop is
+/// reaped by tokio's queue of orphans, if at all, and is not counted.
+#[must_use]
+pub fn children_waited() -> u64 {
+    WAITED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Counts a child the host reaped by its own wait, if it had not been
+/// reaped before (`had_pid`): a wait on a child already reaped answers its
+/// status again and counts nothing.
+fn waited(had_pid: bool) {
+    if had_pid {
+        WAITED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// How long the host waits for a child it let go, after `SIGKILL` (#615).
+/// A child still there past it is in an uninterruptible wait in the
+/// kernel; it is logged by pid and left to tokio's queue of orphans.
+const REAP_WITHIN: Duration = Duration::from_secs(5);
+
+/// The waits for children let go ([`let_go`]) that have not ended (#615).
+static OPEN_WAITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Woken each time one of [`OPEN_WAITS`] ends.
+static WAIT_ENDED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// One of [`OPEN_WAITS`], for as long as its task holds it: a task the
+/// runtime drops unfinished ends it too.
+struct OpenWait;
+
+impl OpenWait {
+    fn new() -> Self {
+        OPEN_WAITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        OpenWait
+    }
+}
+
+impl Drop for OpenWait {
+    fn drop(&mut self) {
+        OPEN_WAITS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        WAIT_ENDED.notify_waiters();
+    }
+}
+
+/// Waits until every child the host has let go and still waits for has
+/// ended, or until `deadline` (#615): `serve`'s stop calls it with its own
+/// deadline, so the waits still open end inside the stop's bound. Each
+/// wait has its own bound too (`REAP_WITHIN`, 5 s). Returns how many were
+/// still open at the deadline.
+pub async fn finish_child_waits(deadline: tokio::time::Instant) -> usize {
+    loop {
+        let mut ended = std::pin::pin!(WAIT_ENDED.notified());
+        // Registered before the count is read, so an end between the two
+        // still wakes this wait.
+        ended.as_mut().enable();
+        let open = OPEN_WAITS.load(std::sync::atomic::Ordering::SeqCst);
+        if open == 0 {
+            return 0;
+        }
+        if tokio::time::timeout_at(deadline, ended).await.is_err() {
+            return OPEN_WAITS.load(std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+/// Ends `child`, which has left the registry, and waits for it (#615). If
+/// it has not been reaped, it is sent `SIGKILL` by its pid, as every kill
+/// of the executor's children is, never through its group (#629): until
+/// the host reaps it, here, the pid is its own. Then the host itself waits
+/// for it, in a task of its own, beside whatever let it go: no lock is
+/// held, and nothing waits for it but [`finish_child_waits`]. The wait
+/// registers for `SIGCHLD` before it checks the child, which tokio's queue
+/// of orphans, where a dropped child goes, does not do.
+///
+/// With no runtime to spawn the task on, the child is dropped as before:
+/// killed, and left to that queue. That is a child let go while `serve`'s
+/// runtime is gone, so while the process is ending; its parent's exit
+/// hands it to the system's reaper.
+fn let_go(mut child: Child) {
+    let Some(pid) = child.id() else {
+        return;
+    };
+    let _ = child.start_kill();
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let open = OpenWait::new();
+    runtime.spawn(async move {
+        let _open = open;
+        match tokio::time::timeout(REAP_WITHIN, child.wait()).await {
+            Ok(Ok(_)) => waited(true),
+            Ok(Err(error)) => {
+                tracing::warn!(pid, error = %error, "the wait for a child the host let go failed");
+            }
+            Err(_) => tracing::warn!(
+                pid,
+                "a child the host let go was still there {}s after SIGKILL; it is left",
+                REAP_WITHIN.as_secs()
+            ),
+        }
+    });
+}
+
 /// What [`kill_all_now`] would have sent, in unit tests, which never signal
 /// a real child this way.
 #[cfg(test)]
@@ -587,10 +697,11 @@ fn kill_now(id: i32) {
 /// way to take its pipes, read its pid, probe it, wait on it or kill it.
 /// Each one that may reap it leaves first; `is_alive`, and a wait that
 /// times out, enter it again while it still runs. Dropping it leaves, then
-/// `kill_on_drop` ends and reaps it.
+/// kills it and waits for it, by the host's own wait (`let_go`, #615).
 #[derive(Debug)]
 pub struct Owned {
-    child: Child,
+    /// Present until it is dropped.
+    child: Option<Child>,
     /// The number it is entered with: `None` once it has left, or when it
     /// could not enter (a full registry).
     entered: Option<i32>,
@@ -618,7 +729,7 @@ impl Owned {
             .map_err(|e| start_error(&format!("spawn: {e}")))?;
         let entered = child.id().and_then(|id| i32::try_from(id).ok());
         let mut owned = Owned {
-            child,
+            child: Some(child),
             entered: None,
         };
         owned.enter(entered, None);
@@ -659,28 +770,36 @@ impl Owned {
     /// and the slot it left, for a caller that enters it again.
     fn reaping(&mut self) -> (&mut Child, (Option<i32>, Option<usize>)) {
         let left = self.leave();
-        (&mut self.child, left)
+        (self.child_mut(), left)
+    }
+
+    fn child(&self) -> &Child {
+        self.child.as_ref().expect("present until drop")
+    }
+
+    fn child_mut(&mut self) -> &mut Child {
+        self.child.as_mut().expect("present until drop")
     }
 
     /// Its pid, until it has been reaped.
     #[must_use]
     pub fn id(&self) -> Option<u32> {
-        self.child.id()
+        self.child().id()
     }
 
     /// Its stdin, once.
     pub fn take_stdin(&mut self) -> Option<ChildStdin> {
-        self.child.stdin.take()
+        self.child_mut().stdin.take()
     }
 
     /// Its stdout, once.
     pub fn take_stdout(&mut self) -> Option<ChildStdout> {
-        self.child.stdout.take()
+        self.child_mut().stdout.take()
     }
 
     /// Its stderr, once.
     pub fn take_stderr(&mut self) -> Option<tokio::process::ChildStderr> {
-        self.child.stderr.take()
+        self.child_mut().stderr.take()
     }
 
     /// Whether it still runs. It leaves first, since `try_wait` reaps a
@@ -688,7 +807,15 @@ impl Owned {
     /// can, if it still runs.
     pub(crate) fn is_alive(&mut self) -> bool {
         let (child, (id, slot)) = self.reaping();
-        let alive = matches!(child.try_wait(), Ok(None));
+        let had_pid = child.id().is_some();
+        let alive = match child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(_)) => {
+                waited(had_pid);
+                false
+            }
+            Err(_) => false,
+        };
         if alive {
             self.enter(id, slot);
         }
@@ -700,8 +827,12 @@ impl Owned {
     /// reaped, and it enters again; a wait that fails leaves it out.
     pub(crate) async fn exit_status(&mut self) -> Option<ExitStatus> {
         let (child, (id, slot)) = self.reaping();
+        let had_pid = child.id().is_some();
         match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
-            Ok(Ok(status)) => Some(status),
+            Ok(Ok(status)) => {
+                waited(had_pid);
+                Some(status)
+            }
             // A wait that failed does not say the child is still there, so
             // it stays out: a number in the registry is never another
             // process's (point 1 of 8128678772).
@@ -718,13 +849,32 @@ impl Owned {
     /// ready: it leaves first.
     async fn wait(&mut self) -> std::io::Result<ExitStatus> {
         let (child, _) = self.reaping();
-        child.wait().await
+        let had_pid = child.id().is_some();
+        let status = child.wait().await?;
+        waited(had_pid);
+        Ok(status)
     }
 
-    /// Ends it now and reaps it: it leaves first.
+    /// Ends it now, by its pid, and waits for it, for at most
+    /// `REAP_WITHIN`, 5 s (#615): it leaves first. One still there past the
+    /// bound is logged by pid; its drop kills it and waits once more.
     pub async fn kill(&mut self) {
         let (child, _) = self.reaping();
-        let _ = child.kill().await;
+        let Some(pid) = child.id() else {
+            return;
+        };
+        let _ = child.start_kill();
+        match tokio::time::timeout(REAP_WITHIN, child.wait()).await {
+            Ok(Ok(_)) => waited(true),
+            Ok(Err(error)) => {
+                tracing::warn!(pid, error = %error, "the wait for a killed child failed");
+            }
+            Err(_) => tracing::warn!(
+                pid,
+                "a killed child was still there {}s after SIGKILL",
+                REAP_WITHIN.as_secs()
+            ),
+        }
     }
 
     /// Its stdout and stderr, each read to its end, then its status: it
@@ -739,11 +889,13 @@ impl Owned {
             Ok(bytes)
         }
         let (stdout, stderr) = tokio::try_join!(
-            read_all(self.child.stdout.take()),
-            read_all(self.child.stderr.take())
+            read_all(self.child_mut().stdout.take()),
+            read_all(self.child_mut().stderr.take())
         )?;
         let (child, _) = self.reaping();
+        let had_pid = child.id().is_some();
         let status = child.wait().await?;
+        waited(had_pid);
         Ok(Output {
             status,
             stdout,
@@ -753,9 +905,13 @@ impl Owned {
 }
 
 impl Drop for Owned {
-    /// It leaves before its `Child` is dropped, which kills and reaps it.
+    /// It leaves first (#610), then is killed and waited for by the host
+    /// itself ([`let_go`], #615), not left to a drop of its `Child`.
     fn drop(&mut self) {
         let _ = self.leave();
+        if let Some(child) = self.child.take() {
+            let_go(child);
+        }
     }
 }
 
@@ -802,7 +958,7 @@ impl Process {
     /// Lets it use `budget` more CPU time, from now, as
     /// [`Worker::limit_cpu`] does a script's worker (Linux only).
     pub(crate) fn limit_cpu(&self, budget: Duration) -> std::io::Result<()> {
-        limit_cpu_of(&self.child.child, budget)
+        limit_cpu_of(&self.child, budget)
     }
 
     /// Whether the process is still running.
@@ -866,7 +1022,7 @@ impl Worker {
     /// sends `SIGXCPU`, which ends the worker. Linux only; elsewhere wall time
     /// bounds a run.
     pub(crate) fn limit_cpu(&self, budget: Duration) -> std::io::Result<()> {
-        limit_cpu_of(&self.child.child, budget)
+        limit_cpu_of(&self.child, budget)
     }
 }
 
@@ -875,7 +1031,7 @@ impl Worker {
 /// seconds (the limit's unit). Past it the kernel sends `SIGXCPU`, which
 /// ends it. Linux only; elsewhere wall time bounds the work.
 #[cfg(target_os = "linux")]
-fn limit_cpu_of(child: &Child, budget: Duration) -> std::io::Result<()> {
+fn limit_cpu_of(child: &Owned, budget: Duration) -> std::io::Result<()> {
     use rustix::process::{Pid, Resource, Rlimit, prlimit};
 
     let id = child
@@ -1817,6 +1973,44 @@ exit 3
             assert_eq!(
                 session, ours,
                 "a probe ({pid}) is in session {session}, not this process's ({ours})"
+            );
+        }
+    }
+
+    // --- #615: the host waits for every child it lets go ---
+
+    /// #615, point 3 of the ruling 8143242573: the waits for children let
+    /// go are finished inside the stop's bound. Three children are let go
+    /// at once, and `finish_child_waits` ends with none open, long before
+    /// its deadline, each child waited for by the host and its pid gone.
+    #[tokio::test]
+    async fn exe_002_the_stop_finishes_the_waits_for_children_let_go() {
+        let before = children_waited();
+        let mut children = Vec::new();
+        for _ in 0..3 {
+            let mut command = Command::new("sleep");
+            command.arg("60").stdin(Stdio::null());
+            children.push(Owned::spawn(&mut command).expect("sleep"));
+        }
+        let pids: Vec<u32> = children.iter().filter_map(Owned::id).collect();
+        assert_eq!(pids.len(), 3, "{pids:?}");
+        drop(children);
+        let began = tokio::time::Instant::now();
+        let open = finish_child_waits(began + Duration::from_secs(10)).await;
+        assert_eq!(open, 0, "waits still open at the deadline");
+        assert!(
+            began.elapsed() < REAP_WITHIN,
+            "the waits ended only after {:?}",
+            began.elapsed()
+        );
+        let waited = children_waited() - before;
+        assert!(waited >= 3, "the host waited itself for {waited} of 3");
+        for pid in pids {
+            let pid =
+                rustix::process::Pid::from_raw(i32::try_from(pid).expect("a pid")).expect("a pid");
+            assert!(
+                rustix::process::test_kill_process(pid).is_err(),
+                "child {pid:?} is still there, as a zombie, though it was waited for"
             );
         }
     }
