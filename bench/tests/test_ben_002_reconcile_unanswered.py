@@ -39,7 +39,10 @@ from fakes import (
     ANTHROPIC,
     CANARY_KEYS,
     KEY_VARIABLES,
+    Answer,
     Call,
+    CodeAnswer,
+    CodeCalls,
     FakeProvider,
     callgate_wrapper,
     real_callgate,
@@ -306,3 +309,25 @@ def test_ben_002_an_attempt_whose_unanswered_call_never_reached_its_server_is_gr
     (one,) = results(out)
     assert one["harness_error"] is None, one["harness_error"]
     assert one["unanswered"] == {"calls": 1, "not_received": 1}, one.get("unanswered")
+
+
+@pytest.mark.parametrize("condition", ["C1", "C4"])
+def test_ben_002_a_record_of_an_attempt_without_callgate_has_no_unanswered(
+    tmp_path: Path, condition: str
+) -> None:
+    # C1, and C4 (#442), run with no callgate: no journal and nothing to
+    # count, so the record has no `unanswered`.
+    from test_ben_002_c4 import run_c4, solving_calls
+    from test_ben_002_run import run_suite
+
+    if condition == "C4":
+        done, out, _, _, _ = run_c4(
+            tmp_path, replay(CodeCalls(solving_calls()), CodeAnswer("Done."))
+        )
+    else:
+        done, out, _, _ = run_suite(tmp_path, replay(Answer("I did nothing.")))
+    assert done.code == 0, done.err
+    (one,) = results(out)
+    assert one["condition"] == condition, one["condition"]
+    assert one["harness_error"] is None, one["harness_error"]
+    assert "unanswered" not in one, one["unanswered"]
