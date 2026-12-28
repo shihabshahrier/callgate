@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
 use crate::message_bound::{AT_ONCE, Project, Serve, SmallListing, text};
+use crate::repeated_keys::{Back, TOLD_REPEATED, refusal, refused_by_id};
 
 /// The project's directory and its home, from the command that serves it.
 fn paths(project: &Project) -> (PathBuf, PathBuf) {
@@ -853,24 +854,22 @@ async fn tru_003_serve_http_refuses_a_repeated_key() {
 /// The HTTP front end answers a refused message itself, before rmcp, so a
 /// 2026-07-28 client is told why there too (the ruling 8133303546 on #588,
 /// item 5): each row of the stdio test, the same answers, with HTTP 400. A
-/// message with no `id` has to get some HTTP answer: the refusal, with a
-/// `null` id.
+/// message with no `id` has to get some HTTP answer: the refusal, with no
+/// `id`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tru_003_serve_http_answers_a_refused_message_as_stdio_does() {
     let project = Project::http("passthrough", "http://127.0.0.1:9/mcp");
     let (mut child, authority) = serve_http(&project).await;
-    let told = "callgate refused the message: it repeats a key in one of its objects, so it \
-                reads two ways";
     let mut wrong = Vec::new();
     for headers in ["", "MCP-Protocol-Version: 2026-07-28\r\n"] {
-        for (row, message, id) in crate::repeated_keys::refused_by_id() {
+        for (row, message, id) in refused_by_id() {
             let (status, body) = post(&authority, headers, message.as_bytes()).await;
             let answer: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-            let expected = json!({
-                "jsonrpc": "2.0",
-                "id": id.unwrap_or(Value::Null),
-                "error": {"code": -32600, "message": told},
-            });
+            let id = match &id {
+                Back::Id(id) => Some(id),
+                Back::NoId | Back::Nothing => None,
+            };
+            let expected = refusal(id, TOLD_REPEATED);
             if (status, &answer) != (400, &expected) {
                 wrong.push(format!("{row}, {headers:?}: {status} {body}"));
             }
@@ -894,7 +893,7 @@ async fn tru_003_the_http_front_end_answers_a_repeated_id_with_no_id() {
         let (status, answer) = post(&authority, "", body.as_bytes()).await;
         println!("http F1: {status} {answer}");
         let answer: Value = serde_json::from_str(&answer).unwrap_or(Value::Null);
-        if !answer["id"].is_null() || answer["error"]["code"] != -32600 {
+        if answer.get("id").is_some() || answer["error"]["code"] != -32600 {
             wrong.push(format!("{body}\n  -> {answer}"));
         }
     }
@@ -1449,7 +1448,7 @@ async fn tru_003_a_clients_refused_answer_over_http_is_a_400_with_no_id_and_appr
     let (status, body) = refused.expect("callgate asked the client to approve");
     assert_eq!(status, 400, "the answer's POST: {body:?}");
     let body = body.expect("a JSON-RPC error");
-    assert_eq!(body["id"], Value::Null, "{body}");
+    assert_eq!(body.get("id"), None, "{body}");
     assert_eq!(body["error"]["code"], -32600, "{body}");
     let answered = answered.expect("the call was answered within 60 s");
     assert_eq!(

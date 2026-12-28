@@ -495,7 +495,7 @@ async fn tru_003_a_client_message_with_a_repeated_key_is_refused() {
 /// What a client is told of a refused message: callgate's own text, with no
 /// key or value of the message in it (the ruling 8133303546 on #588). The
 /// one key it names is serde_json's, from callgate's own list.
-const TOLD_REPEATED: &str = "callgate refused the message: it repeats a key in one of its objects, \
+pub(crate) const TOLD_REPEATED: &str = "callgate refused the message: it repeats a key in one of its objects, \
                              so it reads two ways";
 const TOLD_PRIVATE: &str = "callgate refused the message: one of its objects has the key \
                             `$serde_json::private::Number`, which serde_json keeps for itself";
@@ -533,7 +533,7 @@ async fn tru_003_a_refused_message_says_why_whatever_the_clients_revision() {
                 id += 1;
                 client.send(&call(id, arguments)).await;
                 let answer = client.answer(&json!(id)).await;
-                if answer != refusal(&json!(id), told) {
+                if answer != refusal(Some(&json!(id)), told) {
                     wrong.push(format!("{when}, initialize {then_initialize}: {answer}"));
                 }
             }
@@ -555,8 +555,12 @@ async fn tru_003_a_refused_message_says_why_whatever_the_clients_revision() {
 }
 
 /// The answer to a refused message, whole: nothing else is in it.
-fn refusal(id: &Value, told: &str) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32600, "message": told}})
+pub(crate) fn refusal(id: Option<&Value>, told: &str) -> Value {
+    let mut whole = json!({"jsonrpc": "2.0", "error": {"code": -32600, "message": told}});
+    if let Some(id) = id {
+        whole["id"] = id.clone();
+    }
+    whole
 }
 
 /// `svc`, which sends, behind `serve` in passthrough.
@@ -582,43 +586,50 @@ fn sends() -> (StdioMock, Project) {
     (mock, project)
 }
 
+/// What a refused message gets back.
+pub(crate) enum Back {
+    /// The refusal, with this `id`.
+    Id(Value),
+    /// The refusal, without the key `id`: MCP's schema has `id?: string |
+    /// number`, so it may be left out and is never `null`.
+    NoId,
+    /// Nothing: a notification's.
+    Nothing,
+}
+
 /// A refused message of a client, by its `id` (the ruling 8133303546 on
 /// #588, item 2): the message, and the `id` its answer has, `None` when it
 /// gets no answer. An `id` is given back only when there is exactly one at
 /// the top, a string or a whole number that JSON-RPC can carry; what cannot
 /// be told is `null`, never a guess.
-pub(crate) fn refused_by_id() -> Vec<(&'static str, String, Option<Value>)> {
+pub(crate) fn refused_by_id() -> Vec<(&'static str, String, Back)> {
     let message = |id: &str| {
         format!(
             r#"{{"jsonrpc":"2.0",{id}"method":"tools/call","params":{{"name":"svc__send","arguments":{{"canary-key":"canary-a","canary-key":"canary-b"}}}}}}"#
         )
     };
     vec![
-        ("a number", message(r#""id":41,"#), Some(json!(41))),
+        ("a number", message(r#""id":41,"#), Back::Id(json!(41))),
         (
             "a string",
             message(r#""id":"call-é","#),
-            Some(json!("call-é")),
+            Back::Id(json!("call-é")),
         ),
-        (
-            "repeated",
-            message(r#""id":42,"id":43,"#),
-            Some(Value::Null),
-        ),
-        ("a fraction", message(r#""id":4.5,"#), Some(Value::Null)),
+        ("repeated", message(r#""id":42,"id":43,"#), Back::NoId),
+        ("a fraction", message(r#""id":4.5,"#), Back::NoId),
         (
             "too large",
             message(r#""id":18446744073709551616,"#),
-            Some(Value::Null),
+            Back::NoId,
         ),
-        ("an object", message(r#""id":{"a":44},"#), Some(Value::Null)),
-        ("true", message(r#""id":true,"#), Some(Value::Null)),
-        ("null", message(r#""id":null,"#), Some(Value::Null)),
-        ("none", message(""), None),
+        ("an object", message(r#""id":{"a":44},"#), Back::NoId),
+        ("true", message(r#""id":true,"#), Back::NoId),
+        ("null", message(r#""id":null,"#), Back::NoId),
+        ("none", message(""), Back::Nothing),
         (
             "in a batch",
             format!("[{}]", message(r#""id":45,"#)),
-            Some(Value::Null),
+            Back::NoId,
         ),
     ]
 }
@@ -640,9 +651,13 @@ async fn tru_003_a_refused_message_gets_its_own_id_back_or_none(#[case] initiali
     let mut wrong = Vec::new();
     for (row, message, id) in refused_by_id() {
         client.send(&message).await;
-        let Some(id) = id else { continue };
+        let id = match &id {
+            Back::Id(id) => Some(id),
+            Back::NoId => None,
+            Back::Nothing => continue,
+        };
         let answer = client.next().await;
-        if answer != refusal(&id, TOLD_REPEATED) {
+        if answer != refusal(id, TOLD_REPEATED) {
             wrong.push(format!("{row}: {answer}"));
         }
     }
@@ -703,8 +718,8 @@ async fn tru_003_json_with_a_repeated_key_held_in_text_reads_as_its_last_key() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tru_003_a_repeated_id_or_a_refused_batch_is_answered_with_no_id() {
     // A client message that repeats its own `id` has no id to answer: it is
-    // refused with -32600 and `"id": null`, never answered to the last id
-    // (JSON-RPC 2.0, Invalid Request). A batch whose call repeats a key is
+    // refused with -32600 and no key `id`, never answered to the last id
+    // (MCP's schema: `id` is optional, and never `null`). A batch whose call repeats a key is
     // answered as a clean batch is, with -32600 and no id, not left
     // unanswered. Nothing reaches the server, and the next call works.
     let mock = StdioMock::new(
@@ -740,7 +755,7 @@ async fn tru_003_a_repeated_id_or_a_refused_batch_is_answered_with_no_id() {
     let next = client.answer(&json!(50)).await;
     client.stop().await;
     for (what, answer) in [("a repeated id", &repeated_id), ("a batch", &batch)] {
-        assert_eq!(answer["id"], Value::Null, "{what}: {answer}");
+        assert_eq!(answer.get("id"), None, "{what}: {answer}");
         assert_eq!(answer["error"]["code"], -32600, "{what}: {answer}");
     }
     assert!(next.get("result").is_some(), "the next call: {next}");

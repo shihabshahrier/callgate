@@ -1506,7 +1506,7 @@ mod tests {
                 .json()
                 .await
                 .expect("json");
-        assert_eq!(answer["id"], serde_json::Value::Null, "{answer}");
+        assert_eq!(answer.get("id"), None, "{answer}");
         // F5: a web page's POST is refused on its Origin before any scan,
         // repeated key or not, as rmcp refuses it.
         for body in [
