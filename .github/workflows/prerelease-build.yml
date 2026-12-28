@@ -70,7 +70,6 @@ jobs:
           - { platform: darwin-arm64, runner: macos-15, target: aarch64-apple-darwin, exe: callgate }
           # Built on Apple silicon; the smoke steps run it under Rosetta 2.
           - { platform: darwin-x64, runner: macos-15, target: x86_64-apple-darwin, exe: callgate }
-          - { platform: win32-x64, runner: windows-2025, target: x86_64-pc-windows-msvc, exe: callgate.exe }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     permissions:
@@ -112,7 +111,7 @@ jobs:
       - name: Each musl binary is static
         if: endsWith(matrix.target, '-linux-musl')
         run: |
-          for name in callgate callgate-worker callgate-schema-worker; do
+          for name in callgate callgate-worker callgate-schema-worker callgate-typecheck; do
             bin="target/$TARGET/release/$name"
             kind=$(file -b "$bin")
             echo "$name: $kind"
@@ -138,9 +137,7 @@ jobs:
           printf 'version = 2\n' > bad.toml
           status=0; "$bin" check bad.toml || status=$?
           test "$status" = 1
-      # The tests fake platforms and signals with Unix tools; Windows runs the smoke step.
       - name: Test the npm launcher
-        if: matrix.platform != 'win32-x64'
         run: node --test packaging/npm/callgate/test/launcher.test.js
       - name: Build and pack the npm packages
         run: |
@@ -198,7 +195,6 @@ jobs:
           # An x86_64 wheel only installs into an x86_64 Python: every Python
           # command runs under Rosetta 2 (the venv's python is a universal binary).
           - { platform: darwin-x64, runner: macos-15, target: x86_64-apple-darwin, python: /usr/bin/python3, run: "arch -x86_64" }
-          - { platform: win32-x64, runner: windows-2025, target: x86_64-pc-windows-msvc, python: python, run: "" }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     permissions:
@@ -244,8 +240,8 @@ jobs:
           if [ -d venv/Scripts ]; then bin=venv/Scripts; else bin=venv/bin; fi
           $RUN "$bin/python" -m pip install --no-index --find-links dist callgate-mcp
           $RUN "$bin/callgate" --version
-          # The three binaries, side by side (#112, #347).
-          for name in callgate-worker callgate-schema-worker; do
+          # The other three binaries, beside `callgate` (#112, #347).
+          for name in callgate-worker callgate-schema-worker callgate-typecheck; do
             test -f "$bin/$name" || test -f "$bin/$name.exe"
           done
           printf 'version = 1\n\n[server.echo]\ncommand = "echo-mcp-server"\n' > smoke.toml
