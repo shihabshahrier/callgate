@@ -371,6 +371,13 @@ pub struct PooledWorker {
     /// serves that run only, and the place gets an ordinary worker after it
     /// (condition 5 of the ruling 8130567338 on #584).
     own_limit: bool,
+    /// A run is in flight on it: from before its `start` is sent until its
+    /// exchange returns (#653). Dropped while it is, the run's future was
+    /// dropped before the run concluded (a panic in the task that drives
+    /// it, a timeout or select around it), so its script may still be
+    /// running in the worker: it is killed, as a halted run's is
+    /// (`Kill::Stopped`), never put back for the next run to read.
+    in_flight: bool,
 }
 
 impl PooledWorker {
@@ -380,6 +387,7 @@ impl PooledWorker {
             worker: Some(worker),
             kill: None,
             own_limit: false,
+            in_flight: false,
         }
     }
 
@@ -402,7 +410,10 @@ impl Drop for PooledWorker {
         let alive = worker.is_alive();
         let mut state = self.inner.state();
         state.metrics.busy -= 1;
-        let kill = self.kill.or((!alive).then_some(Kill::Crash));
+        let kill = self
+            .kill
+            .or(self.in_flight.then_some(Kill::Stopped))
+            .or((!alive).then_some(Kill::Crash));
         match kill {
             None if !self.own_limit && worker.runs < self.inner.options.max_runs => {
                 state.idle.push_back(worker);
@@ -774,7 +785,12 @@ fn stray(found: &Result<WorkerMessage, ExecError>, outside: Outside) -> Violatio
 impl Run<'_> {
     async fn drive<H: ToolHost>(&mut self, pooled: &mut PooledWorker, host: &H) -> RunOutcome {
         pooled.worker().runs += 1;
-        match self.exchange(pooled.worker(), host).await {
+        // In flight until the exchange returns: a drop in between kills the
+        // worker (#653).
+        pooled.in_flight = true;
+        let exchanged = self.exchange(pooled.worker(), host).await;
+        pooled.in_flight = false;
+        match exchanged {
             Ok(outcome) => outcome,
             Err(broken) => {
                 pooled.discard(match broken {
