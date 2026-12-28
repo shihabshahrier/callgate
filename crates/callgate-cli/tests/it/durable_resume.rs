@@ -2111,6 +2111,10 @@ fn owner_nothing(path: &Path) {
 /// lock, so the process is never stopped inside a write. A process stopped
 /// holding SQLite's write lock keeps every other writer out (`database is
 /// locked`), the approvals CLI included.
+///
+/// The lock is let go only once every thread has stopped (#632): `kill`
+/// returns when the signal is sent, so a thread still running could take
+/// the lock after the rollback and stop with it.
 #[cfg(unix)]
 async fn stop_between_writes(setup: &Setup, pid: u32) {
     use sqlx::Connection as _;
@@ -2126,11 +2130,60 @@ async fn stop_between_writes(setup: &Setup, pid: u32) {
         .await
         .expect("the write lock");
     signal(pid, "STOP");
+    let by = std::time::Instant::now() + Duration::from_secs(10);
+    while !every_thread_stopped(pid) {
+        assert!(
+            std::time::Instant::now() < by,
+            "a thread of serve {pid} still ran 10 s after SIGSTOP"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
     sqlx::query("ROLLBACK")
         .execute(&mut connection)
         .await
         .expect("let the write lock go");
     connection.close().await.expect("close the store");
+}
+
+/// Whether every thread of process `pid` is stopped (state `T`), by
+/// `/proc/<pid>/task`. The threads are listed again after their states are
+/// read: a thread that was made in between, by one that still ran, is in the
+/// second list only, and then the answer is no.
+#[cfg(target_os = "linux")]
+fn every_thread_stopped(pid: u32) -> bool {
+    let threads = || -> std::collections::BTreeSet<std::ffi::OsString> {
+        std::fs::read_dir(format!("/proc/{pid}/task"))
+            .expect("serve's threads")
+            .map(|entry| entry.expect("a thread").file_name())
+            .collect()
+    };
+    let stopped = |thread: &std::ffi::OsString| {
+        let stat = Path::new("/proc")
+            .join(pid.to_string())
+            .join("task")
+            .join(thread)
+            .join("stat");
+        // A thread that ended meanwhile has no `stat`: listed again, then.
+        std::fs::read_to_string(stat).is_ok_and(|stat| {
+            stat.rfind(')')
+                .and_then(|end| stat[end + 1..].split_whitespace().next())
+                == Some("T")
+        })
+    };
+    let listed = threads();
+    listed.iter().all(stopped) && threads() == listed
+}
+
+/// Whether every thread of process `pid` is stopped, by `ps`: off Linux
+/// (macOS), a process's state there is that of its most active thread, so
+/// `T` says that no thread runs or waits.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn every_thread_stopped(pid: u32) -> bool {
+    let out = std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "stat="])
+        .output()
+        .expect("ps");
+    String::from_utf8_lossy(&out.stdout).trim().starts_with('T')
 }
 
 /// Sends `signal` (`STOP`, `KILL`) to process `pid`.
