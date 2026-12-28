@@ -75,17 +75,18 @@ def get() -> None:
     its method's name."""
 
 
-def live_response(status: int, text: str) -> Any:
+def live_response(status: int, text: str, reason: str | None = None) -> Any:
     """The pinned yfinance's HTTP library's own response, as its session
     fills one in after a transfer (``curl_cffi``'s ``Session``:
     ``rsp.status_code`` from the transfer, ``rsp.ok = 200 <= rsp.status_code
-    < 400``), with no transfer."""
+    < 400``, ``rsp.reason`` from the status line, empty where the line has
+    none, as in HTTP/2), with no transfer."""
     from curl_cffi.requests import Response
 
     response = Response()
     response.status_code = status
     response.ok = 200 <= status < 400
-    response.reason = {200: "OK", 404: "Not Found"}.get(status, "")
+    response.reason = {200: "OK", 404: "Not Found"}.get(status, "") if reason is None else reason
     response.content = text.encode("utf-8")
     return response
 
@@ -129,10 +130,12 @@ def _holders_body(ticker: str) -> dict[str, Any]:
     }
 
 
-def _yahoo_stand_in(monkeypatch: pytest.MonkeyPatch, status: int = 200) -> list[str]:
+def _yahoo_stand_in(
+    monkeypatch: pytest.MonkeyPatch, status: int = 200, reason: str | None = None
+) -> list[str]:
     """Yahoo as a stand-in transport for the recording's live requests: each
-    ticker's holders, as the live library's own response with ``status``.
-    Returns the URLs asked for."""
+    ticker's holders, as the live library's own response with ``status``
+    (and ``reason``, when given). Returns the URLs asked for."""
     from yfinance.data import YfData
 
     made: list[str] = []
@@ -146,6 +149,7 @@ def _yahoo_stand_in(monkeypatch: pytest.MonkeyPatch, status: int = 200) -> list[
             return live_response(
                 status,
                 json.dumps({"quoteSummary": {"result": None, "error": {"code": "Not Found"}}}),
+                reason,
             )
         return live_response(200, json.dumps(_holders_body(ticker)))
 
@@ -205,6 +209,55 @@ def test_ben_002_a_recorded_404_reaches_yfinance_as_a_live_404_does(
     assert (replay.missing, replay.failed) == ([], [])
     assert type(replayed.value) is type(live.value), (type(replayed.value), type(live.value))
     assert str(replayed.value).startswith("HTTP Error 404"), replayed.value
+
+
+# ---- row 2, the reason phrase (8168008394): recorded, never guessed ----------------------
+#
+# curl_cffi takes a response's reason from its status line, and an HTTP/2
+# status line has none, so neither "Not Found" nor "" is right for every
+# answer. The recording keeps the reason beside the status and the replay
+# gives it back; an entry without one replays an empty reason.
+
+
+@pytest.mark.parametrize("reason", ["Not Found", ""], ids=["http1", "http2"])
+def test_ben_002_a_recorded_reason_comes_back_in_the_replayed_errors_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, network_guard, reason: str
+) -> None:
+    _yahoo_stand_in(monkeypatch, status=404, reason=reason)
+    recording = tmp_path / "grader-http.jsonl"
+    with yahoo_module.yahoo("record", recording):
+        with pytest.raises(Exception) as live:
+            _holders("MSFT")
+    assert str(live.value) == f"HTTP Error 404: {reason}", live.value
+    (entry,) = [json.loads(line) for line in recording.read_text().splitlines() if line]
+    assert entry.get("reason") == reason, entry
+    with yahoo_module.yahoo("replay", recording) as replay:
+        with pytest.raises(Exception) as replayed:
+            _holders("MSFT")
+    assert (replay.missing, replay.failed, replay.unread) == ([], [], [])
+    assert str(replayed.value) == str(live.value), (replayed.value, live.value)
+
+
+def test_ben_002_a_recorded_entry_without_a_reason_replays_an_empty_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, network_guard
+) -> None:
+    # Every recording so far: status and text, no reason.
+    from curl_cffi.requests.exceptions import HTTPError
+
+    _yahoo_stand_in(monkeypatch, status=404, reason="Not Found")
+    recording = tmp_path / "grader-http.jsonl"
+    with yahoo_module.yahoo("record", recording):
+        with pytest.raises(HTTPError):
+            _holders("MSFT")
+    entries = [json.loads(line) for line in recording.read_text().splitlines() if line]
+    for entry in entries:
+        entry.pop("reason", None)
+    recording.write_text("".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8")
+    with yahoo_module.yahoo("replay", recording) as replay:
+        with pytest.raises(Exception) as replayed:
+            _holders("MSFT")
+    assert (replay.missing, replay.failed, replay.unread) == ([], [], [])
+    assert str(replayed.value) == "HTTP Error 404: ", replayed.value
 
 
 # ---- row 3: record and replay grade alike ------------------------------------------------
