@@ -13440,6 +13440,72 @@ mod tests {
         assert_eq!(after.len(), before.len(), "the run was ended: {after:?}");
     }
 
+    /// The reviewer's finding on #659 (8141966579): a retry waits for a
+    /// plan's row alone. Between two of its reads the call that waited claims
+    /// the run, and the run's first call asks, so the row is held again, for
+    /// a run with a worker and on another request. The retry goes on with
+    /// the row as it is now, which does not wait on its request, so it is
+    /// told how that was decided, at its next read.
+    #[tokio::test(start_paused = true)]
+    async fn app_006_a_retry_leaves_a_plans_row_that_became_a_calls() {
+        use std::sync::Arc;
+
+        let run = refusable(Why::Denied).await;
+        let Serve {
+            calls, suspensions, ..
+        } = run.serve();
+        let engine = calls.approver().expect("an approver").engine().clone();
+        let request = engine.row(&run.request).await.expect("read").expect("row");
+        let writes =
+            callgate_journal::JournalConfig::default().write_timeout(Duration::from_secs(2));
+        let journal = Arc::new(callgate_journal::Journal::new(run.chain.clone(), writes));
+        let calls = calls.with_approver(Arc::new(Approver::new(engine, journal)));
+        let script = callgate_exec::RunRequest::new(
+            run.run_id.clone(),
+            callgate_proto::Language::Python,
+            "print(svc.refund(order='o-1'))\n",
+        );
+        let snapshot = Snapshot::of(&script, LOCAL_USER, Some(REFUSABLE_CONVERSATION));
+        let stored = RowHold::new();
+        let suspend = Suspend {
+            suspensions: &suspensions,
+            snapshot: &snapshot,
+            stored: &stored,
+            waited: &[],
+            floor: &[],
+            resume_run: true,
+        };
+        assert_eq!(suspend.claim(&run.request).await, Ok(true));
+        assert_eq!(suspend.store_plan(&request).await, Ok(true));
+        let held =
+            |row: &SuspendedRow| !row.taken && suspensions.may_run(row, suspensions.now_ms());
+        let plans = suspensions.peek(&run.run_id).await.expect("peek");
+        assert!(held(&plans.expect("the plan's row")), "not held");
+
+        let began = tokio::time::Instant::now();
+        // The retry reads the plan's row first, then sleeps. The clock is
+        // paused, so it moves only once the other side is done: that runs
+        // whole within the one pause, however slow the machine is.
+        let (answer, ()) = tokio::join!(
+            retried_row(&calls, &suspensions, &run.run_id, &run.request),
+            async {
+                assert_eq!(suspend.claim(&run.request).await, Ok(true));
+                assert_eq!(suspend.store_again("apr_the_call", 1).await, Ok(true));
+                assert!(began.elapsed() < GIVEN_BACK_EVERY, "not within one pause");
+            }
+        );
+        let took = began.elapsed();
+        assert!(answer.is_none(), "the retry acts on a row not its own");
+        let calls_row = suspensions.peek(&run.run_id).await.expect("peek");
+        let calls_row = calls_row.expect("the call's row");
+        assert_eq!(calls_row.approval_id, "apr_the_call");
+        assert!(held(&calls_row), "the call's row is not held");
+        assert!(
+            (GIVEN_BACK_EVERY..2 * GIVEN_BACK_EVERY).contains(&took),
+            "it waited {took:?} by the paused clock, not the one pause: the run has a worker"
+        );
+    }
+
     /// What happens between two claimers' `settle_others`, right after the
     /// first one closed a request.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
