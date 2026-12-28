@@ -179,7 +179,7 @@ A re-pin is its own pull request. Vendored code runs only in the harness, never 
 | Suite | Pin | Run in Phase 2 | Graded by |
 |---|---|---|---|
 | `mcpmark` | `cd45b7f` | `filesystem`, 33 tasks in 8 categories, from the vendored initial-state zips; `postgres`, 26 tasks on 5 databases, each attempt on a fresh database restored from the pinned backup | each task's `verify.py`, run in-process on the attempt's final state (`filesystem`) or its database (`postgres`) |
-| `mcp-universe` | `0df6c42` | `financial_analysis`, 40 tasks | the vendored `yfinance` evaluators, replaying the attempt's recorded Yahoo responses (`grader-http.jsonl`); a recording that is missing or does not hold a request is a `harness_error`, never a pass |
+| `mcp-universe` | `0df6c42` | `financial_analysis`, 40 tasks | the vendored `yfinance` evaluators, replaying the attempt's recorded Yahoo responses (`grader-http.jsonl`); a recording that is missing or does not hold a request is a `harness_error`, never a pass. A request is matched exactly, but for `history(period="max")`, whose two times come from the clock: it matches a recorded one by everything else, recorded no later (#687) |
 | `livemcpbench` | `36a51a1` | 86 of the 95 tasks: those whose tools are all on the 69 verified LiveMCPTool servers, which need no account, and whose fixture files are vendored | the vendored judge prompt; the runner records the judge's request and answer in `judge.json`, and grading reads only that. `bench regrade` is the only way to judge again |
 
 Not run, with the reason:
