@@ -25,11 +25,12 @@ import pytest
 
 BENCH = Path(__file__).resolve().parents[1]
 SCRIPT = BENCH / "escape" / "run-container.sh"
-SERVE = ("callgate", "callgate-worker", "callgate-schema-worker")
+# The four `serve` runs, the type checker since #661.
+SERVE = ("callgate", "callgate-worker", "callgate-schema-worker", "callgate-typecheck")
 
 
 def _binaries(directory: Path, *, missing: str | None = None, plain: str | None = None) -> Path:
-    """The three binaries as stand-ins in ``directory``: ``missing`` left
+    """The four binaries as stand-ins in ``directory``: ``missing`` left
     out, ``plain`` not executable. ``callgate``'s path."""
     directory.mkdir(parents=True, exist_ok=True)
     for name in SERVE:
