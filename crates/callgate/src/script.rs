@@ -396,12 +396,12 @@ impl Scripts {
 
     /// The pool: the running one, the one being started, or a new start
     /// when the last failed and its backoff is over.
-    async fn pool(&self) -> Result<WorkerPool, ModelError> {
+    async fn pool(&self) -> Result<WorkerPool, NoPool> {
         let mut state = self.state.lock().await;
         let retry = match &*state {
             PoolState::Ready(pool) => return Ok(pool.clone()),
             PoolState::Failed { at, retry } if at.elapsed() < *retry => {
-                return Err(unavailable());
+                return Err(NoPool::Unavailable);
             }
             PoolState::Failed { retry, .. } => Some(*retry),
             PoolState::Idle => None,
@@ -416,12 +416,16 @@ impl Scripts {
                 *state = PoolState::Ready(started.clone());
                 Ok(started)
             }
+            // `serve` is ending (#633): no failure of the sandbox. The call
+            // is told callgate stops, and the pool's state stays as it was,
+            // with no failed start and no backoff for it (finding 1 of the
+            // architect's read 8139929985).
+            Err(error) if error.is_stopping() => {
+                tracing::debug!(error = %error, "the script sandbox did not start");
+                Err(NoPool::Stopping)
+            }
             Err(error) => {
                 match retry {
-                    // `serve` is ending (#633): no failure of the sandbox.
-                    _ if error.is_stopping() => {
-                        tracing::debug!(error = %error, "the script sandbox did not start");
-                    }
                     // Said once; a later failure is the same news.
                     None => tracing::warn!(error = %error, "the script sandbox could not start"),
                     Some(_) => {
@@ -433,7 +437,7 @@ impl Scripts {
                     at: Instant::now(),
                     retry,
                 };
-                Err(unavailable())
+                Err(NoPool::Unavailable)
             }
         }
     }
@@ -487,7 +491,7 @@ impl Scripts {
             task.named(&run_id);
             let pool = match self.pool().await {
                 Ok(pool) => pool,
-                Err(error) => return error_result(&error),
+                Err(no_pool) => return error_result(&no_pool.answer(Stopped::Script)),
             };
             return self
                 .run_planned(calls, pool, &run_id, &approval_id, code, from)
@@ -523,7 +527,8 @@ impl Scripts {
         }
         let pool = match self.pool().await {
             Ok(pool) => pool,
-            Err(error) => {
+            Err(no_pool) => {
+                let error = no_pool.answer(Stopped::Script);
                 let answer = error_result(&error);
                 return calls
                     .finish_script(
@@ -1575,7 +1580,11 @@ impl Scripts {
     ) -> Result<Result<WorkerPool, ModelError>, CallToolResult> {
         let error = match self.pool().await {
             Ok(pool) => return Ok(Ok(pool)),
-            Err(error) => error,
+            // `serve` is ending (#633): nothing is claimed or ended, and the
+            // stored run stays stored, as for any resume once the stop has
+            // begun.
+            Err(NoPool::Stopping) => return Err(error_result(&stopping(Stopped::Resume))),
+            Err(NoPool::Unavailable) => unavailable(),
         };
         let missing = match suspensions.open(row) {
             Ok(stored) => matches!(missing_request(calls, &stored.waits()).await, Ok(Some(_))),
@@ -2328,6 +2337,9 @@ impl Scripts {
         let scope = host.scope.clone();
         let suspend = host.suspend;
         let client = host.client;
+        // A stored run being resumed or continued, for the words of a stop
+        // that refused its worker and ended it (#633).
+        let resumed = host.replay.is_some();
         // Its runner's claim on what this process keeps for the run (C of
         // the architect's review of #396 at `d3c445c1`): a run with no way
         // to be stored has only its start's.
@@ -2841,14 +2853,40 @@ impl Scripts {
                     None,
                 )
             }
-            Err(error) => {
-                // `serve` is ending (#633): no worker starts, and that is no
-                // failure of the run's to log at `warn`.
-                if error.is_stopping() {
-                    tracing::debug!(error = %error, run_id = %run_id, "the script did not run");
-                } else {
-                    tracing::warn!(error = %error, run_id = %run_id, "the script could not run");
+            // `serve` is ending (#633): no worker starts. That is no failure
+            // of the run's to log at `warn`, and no worker stopped or was
+            // replaced. The run is ended as one the stop halts before its
+            // first call (the `Stop::Failed` arm above), with the stop's own
+            // error, `executor_unavailable` (finding 1 of the architect's
+            // read 8139929985).
+            Err(error) if error.is_stopping() => {
+                tracing::debug!(error = %error, run_id = %run_id, "the script did not run");
+                if let Some(suspend) = suspend
+                    && !suspend.ending().await
+                {
+                    return lost_claim(calls, suspend.suspensions, &run_id, claim, client).await;
                 }
+                // The words follow what happened to the run (the architect's
+                // 8140073614): a new run did not start; a stored one is ended
+                // here, so it is not told that a resume works later.
+                let error = if resumed {
+                    ended_by_the_stop()
+                } else {
+                    stopping(Stopped::Script)
+                };
+                let answer = error_result(&error);
+                let ended = calls
+                    .stop_script(&run_id, claim, &answer, error.code().as_str(), None)
+                    .await;
+                if let Some(suspend) = suspend
+                    && !suspend.answered(&ended.kept).await
+                {
+                    return lost_claim(calls, suspend.suspensions, &run_id, claim, client).await;
+                }
+                return ended.answer;
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, run_id = %run_id, "the script could not run");
                 (
                     internal(&run_id, &summary, false),
                     RunEnd::Failed,
@@ -8325,6 +8363,40 @@ pub(crate) fn stopping(what: Stopped) -> ModelError {
         message,
         "Nothing ran and nothing was sent.",
         "Try again once callgate is running again.",
+    )
+}
+
+/// Why [`Scripts::pool`] has no pool to give.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoPool {
+    /// `serve` is ending, so no worker starts (#633): nothing failed.
+    Stopping,
+    /// It could not start, or the backoff after its last failed start is
+    /// not over.
+    Unavailable,
+}
+
+impl NoPool {
+    /// What a call that would start (`Stopped::Script`) or resume
+    /// (`Stopped::Resume`) a run is told.
+    fn answer(self, what: Stopped) -> ModelError {
+        match self {
+            Self::Stopping => stopping(what),
+            Self::Unavailable => unavailable(),
+        }
+    }
+}
+
+/// `executor_unavailable` for a stored run being resumed or continued
+/// whose worker the stop refused (#633, the architect's 8140073614): the
+/// run is ended as the stop ends one, before anything of this resume ran,
+/// so a resume does not work later and the script is to be run again.
+fn ended_by_the_stop() -> ModelError {
+    ModelError::new(
+        ErrorCode::ExecutorUnavailable,
+        "callgate is stopping, so the run ended before it went on.",
+        "Nothing more ran and nothing more was sent.",
+        "Run the script again once callgate is running again.",
     )
 }
 

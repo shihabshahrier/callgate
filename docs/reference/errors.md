@@ -420,6 +420,12 @@ It also answers a script, a `resume_run` or a `requestState` retry's replay that
 executor_unavailable: callgate is stopping, so the script did not start. Nothing ran and nothing was sent. Try again once callgate is running again.
 ```
 
+At the very end of a stop, `serve` removes its workers' scratch homes, and no worker starts after that (#633). A script whose pool, or whose own worker, is refused then gets the text above, not the sandbox's, and its run ends `failed` with this code. A resume refused at the pool is told that the run was not resumed, and the run stays stored. A stored run whose own worker is refused while it is resumed or continued is ended, as the stop ends a run it halts, so it is told so:
+
+```text
+executor_unavailable: callgate is stopping, so the run ended before it went on. Nothing more ran and nothing more was sent. Run the script again once callgate is running again.
+```
+
 It also answers a script whose tool calls could not be read before it runs (#567): `serve` reads only a few scripts' plans at once (runtime.md, "Parsing stacks"), and no slot was free, or the read did not end, within the type check's bound, the smaller of 10 s and `wall_ms`. Nothing ran and nothing was sent, and the run ends `failed`; the same script may be run again. A read that waits or reads when `serve` begins to stop gets the text above. `details` holds `run_id`.
 
 ```text
