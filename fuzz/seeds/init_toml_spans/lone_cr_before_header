@@ -1,0 +1,3 @@
+[mcp_servers.a]
+command = "a"[mcp_servers.b]
+command = "b"

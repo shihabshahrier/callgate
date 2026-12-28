@@ -1,0 +1,6 @@
+# top
+[mcp_servers.a] # a
+command = "x"
+
+[mcp_servers.callgate]
+command = "y"
