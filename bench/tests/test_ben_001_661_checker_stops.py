@@ -412,6 +412,31 @@ def test_ben_001_661_the_summary_gives_the_rounds_totals_when_any_script_ran_unc
     assert _type_check_line(clean) is None
 
 
+def test_ben_001_661_the_summary_says_the_partly_checked_scripts_too(tmp_path: Path) -> None:
+    # The architect on #668: the line also gives the scripts checked but
+    # for the stub sections the checker left out (`partial`), and is printed
+    # when either number is above zero; here a round that has only those.
+    from callgate_bench.cli import _type_check_line
+
+    def lines(*records: dict[str, Any]) -> Path:
+        path = tmp_path / f"results-{len(list(tmp_path.iterdir()))}.jsonl"
+        path.write_text("".join(json.dumps(record) + "\n" for record in records))
+        return path
+
+    only = lines(
+        {"type_check": {"scripts": 2, "unchecked": {}, "partial": 1}},
+        {"type_check": {"scripts": 1, "unchecked": {}, "partial": 1}},
+    )
+    assert _type_check_line(only) == (
+        "type check: 0 of 3 scripts ran unchecked, 2 checked but for stub sections left out"
+    ), _type_check_line(only)
+    both = lines({"type_check": {"scripts": 4, "unchecked": {"timeout": 1}, "partial": 2}})
+    assert _type_check_line(both) == (
+        "type check: 1 of 4 scripts ran unchecked (timeout 1),"
+        " 2 checked but for stub sections left out"
+    ), _type_check_line(both)
+
+
 def test_ben_001_661_a_round_whose_scripts_timed_out_says_so_and_runs_on(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
 ) -> None:
