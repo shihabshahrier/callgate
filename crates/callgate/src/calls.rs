@@ -5274,7 +5274,33 @@ pub(crate) fn dispatch_error(name: &str, error: &DispatchError) -> ModelError {
     if error.code() == "message_too_large" {
         return message_too_large(name, error.server().unwrap_or("?"));
     }
+    if error.code() == "server_unavailable"
+        && let Some(limit) = error.start_timeout()
+    {
+        return start_timed_out(name, error.server().unwrap_or("?"), limit);
+    }
     shown_error(name, error.code(), error.server(), error.message())
+}
+
+/// A call whose server did not answer within `limit` of its start (#477,
+/// criterion 3; the architect's 8128495497 on #612): the reason gives the
+/// limit and the setting's name, a number and a name of callgate's, and
+/// nothing the server wrote. Every other `server_unavailable` keeps the
+/// one fixed reason ([`shown_error`]).
+fn start_timed_out(name: &str, server: &str, limit: Duration) -> ModelError {
+    ModelError::new(
+        ErrorCode::ServerUnavailable,
+        format!(
+            "{} failed: server `{server}` is unavailable.",
+            the_call(name)
+        ),
+        format!(
+            "callgate started the server, and it did not answer within {} s \
+             (`timeout` in its config).",
+            limit.as_secs_f64()
+        ),
+        "The call may or may not have taken effect; check before you repeat it.",
+    )
 }
 
 /// The `details.cause` of `error` when it is a `server_unavailable` with a

@@ -274,14 +274,7 @@ impl Server {
         // its `timeout`. The code `timeout` is a call's.
         let started = match tokio::time::timeout(limit, connecting).await {
             Ok(started) => started,
-            Err(_) => Err(DispatchError::new(
-                "server_unavailable",
-                Some(self.name()),
-                format!(
-                    "it did not answer within {} s (`timeout`)",
-                    limit.as_secs_f64()
-                ),
-            )),
+            Err(_) => Err(DispatchError::start_timed_out(self.name(), limit)),
         };
         match started {
             Ok((client, group)) => {

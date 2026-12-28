@@ -10,4 +10,6 @@
 
 - A server that does not finish starting within its `timeout` is now
   `server_unavailable` ("it did not answer within <n> s (`timeout`)"), not
-  `timeout`, which is kept for a call's limit (CON-001, #477).
+  `timeout`, which is kept for a call's limit (CON-001, #477). The model
+  is told why: the server did not answer within the limit, in seconds,
+  and the setting's name, `timeout`; nothing the server wrote.
