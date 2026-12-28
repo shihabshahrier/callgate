@@ -28,6 +28,12 @@ For 2025-era sessions in stateless deployments, the session state is encrypted i
   - 2025-11-25 clients get a session. Today the session lives in the process; replicas for them wait on the encrypted session id above.
 - It finds its config in DX-001's order, and the first found wins: `--config <FILE>`, `CALLGATE_CONFIG`, `./callgate.toml`, then `callgate/callgate.toml` in the user's config directory (`$XDG_CONFIG_HOME` or `~/.config` on Linux, `~/Library/Application Support` on macOS, `%APPDATA%` on Windows). It refuses to start if `callgate check` would refuse the file.
 
+### Methods `serve` answers (#381)
+
+`serve` declares one capability, `tools`. It has no resource, prompt or completion method: `resources/list`, `resources/templates/list`, `resources/read`, `resources/subscribe`, `resources/unsubscribe`, `prompts/list`, `prompts/get` and `completion/complete` answer `-32601` (method not found), on stdio and over HTTP. Such a request sends nothing to a downstream server and writes nothing to the journal.
+
+A downstream server's resources, prompts and completions are not passed on in this version. What a server returns to a call reaches the model only as a tool result that passed the gate: decided, labelled, redacted and journaled (gate.md). Its tool definitions (names, descriptions and schemas) reach the model only through the listing, which the lock guards ("Pinning" below, CON-004). A resource read, a prompt or a completion would be a server's text reaching the model by a third path, guarded by neither. So a server's `notifications/resources/updated`, `notifications/resources/list_changed` and `notifications/prompts/list_changed` are dropped too, and nothing of them reaches the client. `callgate doctor`'s `servers` check names each server that declares `resources`, `prompts` or `completions`, so that an operator is not surprised that they are missing (cli.md). Passing resources through the gate with labels would be a feature of its own.
+
 ### Modes
 
 | Mode | What clients see | Use |
