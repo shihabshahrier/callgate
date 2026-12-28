@@ -96,7 +96,7 @@ class Smoke:
         self.image, self.binaries, self.roots, self.mock, self.work = image, binaries, roots, mock, work
         self.containers = []
         self.volume, self.network, self.mock_name = f"{NAME}-state", f"{NAME}-net", f"{NAME}-mock"
-        self.addresses = None
+        self.address = None
 
     def name(self):
         """A name for a container, so that `clean` can remove one that outlives its command."""
@@ -131,9 +131,9 @@ class Smoke:
 
     def servers(self):
         """The network with no route out and the mock server on it, made once:
-        the addresses there of this machine and of the mock."""
-        if self.addresses:
-            return self.addresses
+        the mock's address there."""
+        if self.address:
+            return self.address
         docker("network", "create", "--internal", self.network)
         scenario = self.work / "scenario.json"
         scenario.write_text(json.dumps(SCENARIO), encoding="utf-8")
@@ -155,10 +155,9 @@ class Smoke:
             time.sleep(0.2)
         else:
             raise AssertionError(f"the mock server did not start: {docker('logs', self.mock_name).stderr[-600:]}")
-        inspect = "{{range .NetworkSettings.Networks}}{{.Gateway}} {{.IPAddress}}{{end}}"
-        named = docker("network", "inspect", "--format={{(index .IPAM.Config 0).Gateway}}", self.network).stdout.split()
-        self.addresses = named[0], docker("inspect", f"--format={inspect}", self.mock_name).stdout.split()[-1]
-        return self.addresses
+        address = "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}"
+        self.address = docker("inspect", f"--format={address}", self.mock_name).stdout.strip()
+        return self.address
 
     # The rows.
 
@@ -239,19 +238,25 @@ class Smoke:
             assert details.get("landlock_abi") and details.get("seccomp") is True, f"{network}: {details}"
 
     def ops_004_a_private_ca_is_refused_until_its_bundle_is_mounted(self):
-        gateway, mock = self.servers()
-        front = TlsFront(self.work, gateway, (mock, 8080))
+        front = TlsFront(self.work, (self.servers(), 8080))
         config = self.config("tls.toml", f'[server.crm]\nurl = "https://mock:{front.port}/mcp"\n')
-        # Over TLS the mock's name is this machine's address on that network.
-        run = {"network": self.network, "extra": [f"--add-host=mock:{gateway}"]}
+        # The front is a process of this machine, on its loopback, so this row
+        # alone runs callgate on the machine's network: a firewall may drop
+        # what a container sends to its host. The mock stays where it is.
+        run = {"network": "host", "extra": ["--add-host=mock:127.0.0.1"]}
         try:
             check = self.doctor(config, **run)["servers"]
-            assert check["status"] == "fail" and "certificate" in json.dumps(check), check
+            # callgate's own message does not say why, so the refusal is read
+            # from the alert it sends the front.
+            refused = " ".join(front.refused).upper().replace(" ", "_")
+            assert check["status"] == "fail" and "UNKNOWN_CA" in refused, f"{check}; the front saw {front.refused}"
+            front.refused.clear()
             mounted = [f"--volume={front.ca}:{ROOTS}:ro"]
             named = [f"--volume={front.ca}:/ca.crt:ro", "--env=SSL_CERT_FILE=/ca.crt"]
             for bundle in (mounted, named):
-                check = self.doctor(config, network=self.network, extra=[*run["extra"], *bundle])["servers"]
-                assert check["status"] in ("ok", "warn") and "protocol" in json.dumps(check), check
+                check = self.doctor(config, network="host", extra=[*run["extra"], *bundle])["servers"]
+                assert [server["status"] for server in check["details"]["servers"]] == ["ok"], check
+                assert not front.refused, front.refused
         finally:
             front.close()
 
@@ -320,7 +325,7 @@ class TlsFront:
     """TLS in front of the mock, on this machine: a certificate for the name
     `mock`, signed by a private CA made here."""
 
-    def __init__(self, work, address, target):
+    def __init__(self, work, target):
         self.ca, key, leaf = work / "ca.crt", work / "ca.key", work / "leaf.pem"
         request, names = work / "leaf.csr", work / "names"
         names.write_text("subjectAltName=DNS:mock\n", encoding="utf-8")
@@ -335,8 +340,8 @@ class TlsFront:
         self.ca.chmod(0o644)
         self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.context.load_cert_chain(leaf, work / "leaf.key")
-        self.target = target
-        self.listener = socket.create_server((address, 0))
+        self.target, self.refused = target, []
+        self.listener = socket.create_server(("127.0.0.1", 0))
         self.port = self.listener.getsockname()[1]
         threading.Thread(target=self.accept, daemon=True).start()
 
@@ -364,6 +369,9 @@ class TlsFront:
                         if not data:
                             return
                         sink.sendall(data)
+        except ssl.SSLError as error:
+            self.refused.append(str(error))
+            client.close()
         except OSError:
             client.close()
 
@@ -408,8 +416,8 @@ class Session:
 
     def call(self, tool, arguments):
         result = self.ask("tools/call", {"name": tool, "arguments": arguments})
-        assert not result.get("isError") and len(result["content"]) == 1, result
-        return json.loads(result["content"][0]["text"])
+        assert not result.get("isError"), result
+        return result.get("structuredContent") or json.loads(result["content"][0]["text"])
 
     def __enter__(self):
         self.ask("initialize", {

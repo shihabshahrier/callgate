@@ -4201,6 +4201,14 @@ with tarfile.open(path, "w") as archive:
                 "without {file}: {failures:?}"
             );
         }
+        // An image whose binaries went missing owes its notices all the same.
+        let mut layers = image_layers(root.path(), IMAGE_AT, &["THIRD-PARTY-NOTICES"]);
+        layers.pop();
+        let failures = image_failures(root.path(), dir.path(), &layers, "");
+        assert!(
+            failures.len() == 1 && failures[0].contains("has no THIRD-PARTY-NOTICES "),
+            "{failures:?}"
+        );
     }
 
     /// #692, criterion 3: a license file anywhere else in an image does not
@@ -4300,10 +4308,16 @@ with tarfile.open(path, "w") as archive:
         let root = verify_root();
         let dir = tempfile::tempdir().expect("an artifact directory");
         let layers = image_layers(root.path(), IMAGE_AT, &[]);
-        for fault in ["missing", "changed", "two", "none"] {
+        for (fault, reason) in [
+            ("missing", "it has no blobs/sha256/"),
+            ("changed", "a blob is not what its digest says"),
+            ("two", "it holds 2 images, not one"),
+            ("none", "it holds 0 images, not one"),
+        ] {
             let failures = image_failures(root.path(), dir.path(), &layers, fault);
             assert!(
-                failures.len() == 1 && failures[0].contains("cannot read it as an image"),
+                failures.len() == 1
+                    && failures[0].contains(&format!("cannot read it as an image: {reason}")),
                 "{fault}: {failures:?}"
             );
         }
