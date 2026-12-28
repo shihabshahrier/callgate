@@ -737,6 +737,7 @@ dependencies = [
  "nix",
  "seccompiler",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

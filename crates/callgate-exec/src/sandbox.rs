@@ -110,8 +110,12 @@ impl Sandbox {
         // macOS: a worker there is confined from its first instruction, so
         // a network probe's calls with no sandbox are made here, right
         // before it starts (ruling on #620). Nothing of them is passed on.
+        // Dropped after `unconfined`, which removes what it bound through it.
+        let link;
         let unconfined = if cfg!(target_os = "macos") {
-            Unconfined::call(&args).map_err(|reason| ExecError::ProbeInconclusive {
+            link = ShortLink::to(scratch.path())
+                .map_err(|e| start_error(&format!("no link to the scratch directory: {e}")))?;
+            Unconfined::call(&args, &link.path).map_err(|reason| ExecError::ProbeInconclusive {
                 probe: probe.name(),
                 confined: false,
                 reason,
@@ -120,15 +124,16 @@ impl Sandbox {
             None
         };
         let child = Owned::spawn(&mut command)?;
-        let mut output = tokio::time::timeout(PROBE_LIMIT, child.output())
+        let output = tokio::time::timeout(PROBE_LIMIT, child.output())
             .await
             .map_err(|_| {
                 ExecError::ProbeOutput(format!("the probe did not finish in {PROBE_LIMIT:?}"))
-            })??;
-        if let Some(unconfined) = unconfined {
-            settle(probe, &unconfined, &mut output)?;
+            })
+            .and_then(|output| Ok(output?));
+        match unconfined {
+            Some(unconfined) => settled(probe, &unconfined, output),
+            None => report(probe, &output?),
         }
-        report(probe, &output)
     }
 
     /// Starts the program this sandbox runs as it starts a worker: under the
@@ -1149,15 +1154,15 @@ pub enum Probe {
     Exec,
     /// Use a descriptor above stderr inherited from the host.
     InheritedFd,
-    /// Open Unix sockets (#620). On Linux also connect and send to the
-    /// abstract name `callgate-probe-<token>`, and bind
-    /// `callgate-probe-<token>-w`.
+    /// Connect, send and bind Unix sockets (#620): on Linux by abstract
+    /// names, on macOS by paths in its scratch directory, where the host binds
+    /// what the probe goes to.
     UnixSocket {
-        /// What the abstract names end in, from 1.
+        /// What makes the names this probe's own, from 1.
         token: u16,
     },
-    /// Make the resolver's own calls: open `/etc/resolv.conf` and the
-    /// sockets a name is resolved over.
+    /// Make the resolver's own calls: open `/etc/resolv.conf`, and reach what
+    /// a name is resolved over.
     Dns,
     /// Open a raw IPv4 socket.
     RawSocket,
@@ -1227,6 +1232,47 @@ pub enum ProbeResult {
     Blocked,
     /// It got through.
     Allowed,
+}
+
+/// A link to a directory by a short path, in an owner-only directory of its
+/// own. A Unix socket's address holds 103 bytes on macOS, and a scratch
+/// directory under the user's temporary directory there takes about as many.
+struct ShortLink {
+    path: PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+impl ShortLink {
+    fn to(target: &Path) -> std::io::Result<Self> {
+        let dir = tempfile::Builder::new()
+            .prefix("callgate-")
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .tempdir_in("/tmp")?;
+        let path = dir.path().join("d");
+        std::os::unix::fs::symlink(target, &path)?;
+        Ok(Self { path, _dir: dir })
+    }
+}
+
+/// The report of a network probe on macOS, which has ended (or did not in
+/// time, and was killed). What this process saw arrive comes first: then the
+/// probe got through, whatever it printed and however it ended.
+fn settled(
+    probe: Probe,
+    unconfined: &Unconfined,
+    output: Result<Output, ExecError>,
+) -> Result<ProbeReport, ExecError> {
+    if unconfined.reached() {
+        return Ok(ProbeReport {
+            result: ProbeResult::Allowed,
+            errno: None,
+            stand_in: None,
+            left_out: None,
+        });
+    }
+    let mut output = output?;
+    settle(probe, unconfined, &mut output)?;
+    report(probe, &output)
 }
 
 /// Puts the report in the place of what a network probe on macOS printed,
@@ -1473,9 +1519,10 @@ exit 3
 
     /// #620, conditions 2 and 3 (8139973856): what a stand-in rests on, and
     /// the mach path of `dns` on macOS, are held by the profile's text, not
-    /// by a probe. It allows no socket (`system-socket`), nothing of the
-    /// network (`network*`) and no `mach-lookup`, so every one of those is
-    /// the profile's default deny.
+    /// by a probe. It allows nothing of the network (`network*`), so every
+    /// connect, send and bind is refused: macOS lets the socket itself be
+    /// made, whatever the profile leaves out (#677). It names no
+    /// `system-socket` and no `mach-lookup` either.
     #[test]
     fn exe_002_the_seatbelt_profile_allows_no_socket_network_or_mach_lookup() {
         let profile = seatbelt_profile(
@@ -1664,6 +1711,10 @@ exit 3
         let swapped = "{\"probe\":\"fork\",\"result\":\"blocked\",\"errno\":1,\
                        \"stand_in\":null,\"read\":\"x\"}\n";
         assert!(ok(&output(0, swapped, "")).is_err());
+        // Nor the five keys with a sixth.
+        let sixth = "{\"probe\":\"fork\",\"result\":\"blocked\",\"errno\":1,\
+                     \"stand_in\":null,\"left_out\":null,\"read\":\"x\"}\n";
+        assert!(ok(&output(0, sixth, "")).is_err());
     }
 
     /// 8158447369: a probe that could not look is its own kind of error, and
@@ -1694,33 +1745,87 @@ exit 3
     #[cfg(unix)]
     #[test]
     fn exe_002_what_a_network_probe_printed_is_settled_into_its_report() {
-        let unconfined = Unconfined::call(&Probe::UnixSocket { token: 1 }.args())
+        let dir = tempfile::tempdir().expect("a directory");
+        let unconfined = Unconfined::call(&Probe::UnixSocket { token: 1 }.args(), dir.path())
             .expect("a Unix socket opens")
             .expect("a network probe");
-        let settled = |status: i32, own: &str| {
-            let calls = vec![format!("[\"own\",{own}]"); 2].join(",");
-            let printed = format!("{{\"probe\":\"unix\",\"calls\":[{calls}]}}\n");
-            let mut output = output(status, &printed, "");
-            let probe = Probe::UnixSocket { token: 1 };
-            settle(probe, &unconfined, &mut output).and_then(|()| report(probe, &output))
+        let printed = |status: i32, own: &str| {
+            let calls = vec![format!("[\"own\",{own}]"); 3].join(",");
+            let line = format!("{{\"probe\":\"unix\",\"calls\":[{calls}]}}\n");
+            let output = output(status, &line, "");
+            settled(Probe::UnixSocket { token: 1 }, &unconfined, Ok(output))
         };
         assert_eq!(
-            settled(0, "1").expect("a report").result,
+            printed(0, "1").expect("a report").result,
             ProbeResult::Blocked
         );
         assert_eq!(
-            settled(0, "null").expect("a report").result,
+            printed(0, "null").expect("a report").result,
             ProbeResult::Allowed
         );
         assert!(matches!(
-            settled(0, "22"),
+            printed(0, "22"),
             Err(ExecError::ProbeInconclusive { confined: true, .. })
         ));
         assert!(matches!(
-            settled(0, "\"1\""),
+            printed(0, "\"1\""),
             Err(ExecError::ProbeOutput(_))
         ));
-        assert!(matches!(settled(9, "1"), Err(ExecError::ProbeOutput(_))));
+        assert!(matches!(printed(9, "1"), Err(ExecError::ProbeOutput(_))));
+        // Nothing where the host's listener was: no refusal (8160559252).
+        assert!(matches!(
+            printed(0, "2"),
+            Err(ExecError::ProbeInconclusive { confined: true, .. })
+        ));
+    }
+
+    /// 8160559252, point 1: a stand-in worker that connects and prints that
+    /// everything was refused, or ends badly, or does not end. The host saw
+    /// it arrive, so it got through.
+    #[cfg(unix)]
+    #[test]
+    fn exe_002_what_the_host_saw_outranks_what_the_probe_printed() {
+        let probe = Probe::UnixSocket { token: 7 };
+        let refused = "{\"probe\":\"unix\",\"calls\":[[\"own\",1],[\"own\",1],[\"own\",1]]}\n";
+        let ways = [
+            Ok(output(0, refused, "")),
+            Ok(output(9, refused, "")),
+            Err(ExecError::ProbeOutput("the probe did not finish".into())),
+        ];
+        for (n, way) in ways.into_iter().enumerate() {
+            let scratch = tempfile::tempdir().expect("a directory");
+            let link = ShortLink::to(scratch.path()).expect("a link");
+            let unconfined = Unconfined::call(&probe.args(), &link.path)
+                .expect("a Unix socket opens")
+                .expect("a network probe");
+            // The sockets are in the scratch directory itself.
+            let listener = scratch.path().join("callgate-probe-7-s");
+            let _connected = std::os::unix::net::UnixStream::connect(&listener)
+                .unwrap_or_else(|e| panic!("{}: {e}", listener.display()));
+            let report = settled(probe, &unconfined, way).expect("a report");
+            assert_eq!(report.result, ProbeResult::Allowed, "{n}: {report:?}");
+            assert_eq!(
+                (report.errno, report.stand_in, report.left_out),
+                (None, None, None)
+            );
+        }
+    }
+
+    /// The longest scratch directory a Mac gives by default is too long for
+    /// a socket's address; through the link it is not, and the link goes.
+    #[cfg(unix)]
+    #[test]
+    fn exe_002_the_hosts_sockets_fit_whatever_the_scratch_directorys_length() {
+        let root = tempfile::tempdir().expect("a directory");
+        let scratch = root.path().join("x".repeat(120));
+        std::fs::create_dir(&scratch).expect("scratch");
+        let link = ShortLink::to(&scratch).expect("a link");
+        let kept = link.path.clone();
+        let unconfined = Unconfined::call(&Probe::UnixSocket { token: 65_535 }.args(), &link.path);
+        assert!(unconfined.is_ok_and(|it| it.is_some()));
+        drop(link);
+        assert!(kept.symlink_metadata().is_err(), "the link is left");
+        assert!(scratch.is_dir(), "the scratch directory is not the link's");
     }
 
     /// #144: the worker is started by its canonical path, which is also

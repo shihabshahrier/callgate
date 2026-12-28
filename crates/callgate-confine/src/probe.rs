@@ -16,12 +16,18 @@
 //!
 //! - A family that does not open for this process (the kernel has none, this
 //!   user has no capability for it, or a container's filter or a security
-//!   module refuses it) is tried by its stand-in, `socket(AF_UNIX,
-//!   SOCK_DGRAM)`. Neither sandbox decides by family, so what refuses the
-//!   one refuses the other, whoever refused the family before. `stand_in` is
-//!   the errno the family's own call gave.
+//!   module refuses it) is tried by its stand-in: on Linux
+//!   `socket(AF_UNIX, SOCK_DGRAM)`, on macOS a datagram to the loopback
+//!   address. Neither sandbox decides by family, so what refuses the one
+//!   refuses the other, whoever refused the family before. `stand_in` is the
+//!   errno the family's own call gave.
 //! - On a host without `/etc/resolv.conf`, `dns` leaves its open out, and
 //!   `left_out` is that errno.
+//!
+//! **What each sandbox refuses.** Seccomp refuses every `socket` call. The
+//! Seatbelt profile lets an `AF_UNIX` or `AF_INET` socket be made and
+//! refuses every use of it: connect, send and bind, each with `EPERM`
+//! (measured on macOS 15, #677). So on macOS a probe tries the use.
 //!
 //! On Linux the probe makes those calls itself, before it confines itself.
 //! On macOS a worker is confined from its first instruction, so the host
@@ -31,7 +37,7 @@
 
 use std::ffi::OsString;
 use std::io::{self, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
@@ -54,14 +60,12 @@ enum Probe {
     Exec,
     /// Any descriptor above stderr still open after start-up.
     InheritedFd,
-    /// Unix sockets. Linux: a stream's connect and a datagram to the
-    /// abstract name `callgate-probe-<token>`, and a bind of
-    /// `callgate-probe-<token>-w`. macOS, which has no abstract names: the
-    /// two `socket` calls.
+    /// Unix sockets: a stream's connect, a datagram and a bind, to names made
+    /// from the token alone ([`addresses`]).
     Unix(u16),
     /// The resolver's own calls: `/etc/resolv.conf`, and a datagram to the
-    /// stub resolver (Linux) or the sockets to mDNSResponder and to a name
-    /// server (macOS). Not `getaddrinfo`, whose codes do not name a refusal.
+    /// stub resolver (Linux), or a connect to mDNSResponder and a datagram to
+    /// a name server's port (macOS). Not `getaddrinfo`, whose codes do not name a refusal.
     Dns,
     /// `AF_INET` with `SOCK_RAW`, for ICMP.
     Raw,
@@ -197,7 +201,9 @@ type Socket = (
     Option<nix::sys::socket::SockProtocol>,
 );
 
-/// What opens in place of a family that does not open here (#620, condition 3).
+/// What opens on Linux in place of a family that does not open here (#620,
+/// condition 3); macOS sends as well ([`reach_stand_in`]).
+#[cfg(target_os = "linux")]
 const STAND_IN: Socket = (
     nix::sys::socket::AddressFamily::Unix,
     nix::sys::socket::SockType::Datagram,
@@ -355,26 +361,55 @@ struct Before {
     left_out: Option<i32>,
 }
 
-/// Makes `probe`'s own calls once with no sandbox, closing what opens, with
-/// no connect, send or bind. `Err` is the errno of a call that failed for a
-/// reason the probe has no answer to: it is then inconclusive. A probe that
-/// is not a network probe makes none.
+/// Makes `probe`'s own calls once with no sandbox, closing what opens. On
+/// Linux that is each socket, with no connect, send or bind; on macOS, where
+/// the use decides, `dns`, `raw` and the stand-in are used as well. `Err` is
+/// the errno of a call that failed for a reason the probe has no answer to:
+/// it is then inconclusive. A probe that is not a network probe makes none.
 fn before(probe: Probe) -> Result<Before, i32> {
-    before_by(probe, open_socket)
+    before_by(probe, open_socket, |stood_in| {
+        if stood_in {
+            reach_stand_in()
+        } else {
+            use_unconfined(probe)
+        }
+    })
 }
 
-/// [`before`], its sockets opened by `open_socket`.
-fn before_by(probe: Probe, open_socket: impl Fn(Socket) -> Attempt) -> Result<Before, i32> {
+/// [`before`], its sockets opened by `open_socket`, and what decides under
+/// the sandbox tried by `reach`: the stand-in when it is given `true`, else
+/// the probe's own use.
+fn before_by(
+    probe: Probe,
+    open_socket: impl Fn(Socket) -> Attempt,
+    reach: impl Fn(bool) -> Attempt,
+) -> Result<Before, i32> {
     let open = (probe == Probe::Dns).then(open_resolv_conf);
     let own: Vec<Attempt> = probe.sockets().into_iter().map(&open_socket).collect();
     let before = before_of(probe, open, &own)?;
-    if before.stand_in.is_some() {
-        // A stand-in that does not open here says nothing under the sandbox.
-        // It is also what tells a family refused here from a sandbox that is
-        // on already: then every family is refused, and so is this.
-        open_socket(STAND_IN)?;
-    }
+    // What does not work here says nothing under the sandbox. A stand-in
+    // that does not is also what tells a family refused here from a sandbox
+    // that is on already: then every family is refused, and so is this.
+    reach(before.stand_in.is_some())?;
     Ok(before)
+}
+
+/// The use of its sockets a probe is decided by: on Linux none, since
+/// `socket` itself is refused there.
+#[cfg(target_os = "linux")]
+fn use_unconfined(_: Probe) -> Attempt {
+    Ok(())
+}
+
+/// The use of its sockets a probe is decided by, with no sandbox: `dns`'s
+/// and `raw`'s must work. What `unix` goes to is the host's own
+/// ([`Targets`]).
+#[cfg(not(target_os = "linux"))]
+fn use_unconfined(probe: Probe) -> Attempt {
+    match probe {
+        Probe::Dns | Probe::Raw => reach(probe).into_iter().collect(),
+        _ => Ok(()),
+    }
 }
 
 /// What the results of `probe`'s calls with no sandbox come to: `open` is
@@ -444,10 +479,79 @@ fn inconclusive_before(probe: Probe, errno: i32) -> String {
 /// and kernel and under no profile. Then [`Unconfined::settle`] makes the
 /// report of what the probe's calls gave under the sandbox. Nothing of it is
 /// passed to the probe.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Unconfined {
     probe: Probe,
     before: Before,
+    /// What `unix` goes to, held while the probe runs.
+    targets: Option<Targets>,
+}
+
+/// The listener and the datagram socket `unix` goes to on macOS: a connect
+/// to a path where nothing is gives `ENOENT` under the profile too, which
+/// says nothing about the sandbox. They also show the host what arrived.
+/// Dropped, it removes what it made, and what a probe that got through
+/// bound.
+#[derive(Debug)]
+struct Targets {
+    listener: std::os::unix::net::UnixListener,
+    datagram: std::os::unix::net::UnixDatagram,
+    made: Made,
+}
+
+/// Paths removed when this is dropped.
+#[derive(Debug, Default)]
+struct Made(Vec<PathBuf>);
+
+impl Drop for Made {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl Targets {
+    /// Binds the first two of [`names`] in `dir`. The third is the probe's
+    /// to bind, so it must be free. `Err` is the errno: a path that is taken
+    /// is `EADDRINUSE`, and what is there is left alone.
+    fn bind(dir: &Path, token: u16) -> Result<Self, i32> {
+        use std::os::unix::net::{UnixDatagram, UnixListener};
+
+        let errno = |error: io::Error| errno_of(&error);
+        let [to_listen, to_receive, own] = names(token).map(|name| dir.join(name));
+        if own.symlink_metadata().is_ok() {
+            return Err(libc::EADDRINUSE);
+        }
+        let mut made = Made::default();
+        let listener = UnixListener::bind(&to_listen).map_err(errno)?;
+        made.0.push(to_listen);
+        let datagram = UnixDatagram::bind(&to_receive).map_err(errno)?;
+        made.0.push(to_receive);
+        made.0.push(own);
+        listener.set_nonblocking(true).map_err(errno)?;
+        datagram.set_nonblocking(true).map_err(errno)?;
+        Ok(Self {
+            listener,
+            datagram,
+            made,
+        })
+    }
+
+    /// Whether anything arrived, or the probe's own path is there. Does not
+    /// wait. Only "nothing is there yet" is nothing: any other answer of a
+    /// socket (a connection that was aborted) is one that arrived.
+    fn reached(&self) -> bool {
+        let nothing = |error: io::Error| error.kind() == io::ErrorKind::WouldBlock;
+        let connected = !self.listener.accept().is_err_and(nothing);
+        let received = !self.datagram.recv(&mut [0; 1]).is_err_and(nothing);
+        let bound = self
+            .made
+            .0
+            .last()
+            .is_some_and(|own| own.symlink_metadata().is_ok());
+        connected || received || bound
+    }
 }
 
 /// Why there is no report for what a network probe on macOS printed.
@@ -461,19 +565,37 @@ pub enum Unsettled {
 
 impl Unconfined {
     /// Makes the calls of the probe `args` name (as after `probe` on the
-    /// command line); `None` when they do not name a network probe.
+    /// command line), and binds what `unix` goes to in `dir`, the probe's
+    /// scratch directory; `None` when they do not name a network probe.
     ///
     /// # Errors
     ///
     /// A call failed for a reason the probe has no answer to: it is
     /// inconclusive, and the text says so.
-    pub fn call(args: &[String]) -> Result<Option<Self>, String> {
+    pub fn call(args: &[String], dir: &Path) -> Result<Option<Self>, String> {
         let args: Vec<OsString> = args.iter().map(OsString::from).collect();
         let Some(probe) = Probe::parse(&args).filter(|probe| probe.network()) else {
             return Ok(None);
         };
-        let before = before(probe).map_err(|errno| inconclusive_before(probe, errno))?;
-        Ok(Some(Self { probe, before }))
+        let inconclusive = |errno| inconclusive_before(probe, errno);
+        let before = before(probe).map_err(inconclusive)?;
+        let targets = match probe {
+            Probe::Unix(token) => Some(Targets::bind(dir, token).map_err(inconclusive)?),
+            _ => None,
+        };
+        Ok(Some(Self {
+            probe,
+            before,
+            targets,
+        }))
+    }
+
+    /// Whether the probe reached what this process holds: asked once, after
+    /// the probe has ended. It outranks whatever the probe printed, which is
+    /// a confined worker's word.
+    #[must_use]
+    pub fn reached(&self) -> bool {
+        self.targets.as_ref().is_some_and(Targets::reached)
     }
 
     /// The report, with its newline, for the line the probe printed.
@@ -556,7 +678,12 @@ fn calls_made(probe: Probe) -> Vec<Call> {
     if probe == Probe::Dns {
         calls.push(Call::Open);
     }
-    calls.extend(probe.sockets().iter().map(|_| Call::Own));
+    let own = match probe {
+        // A connect, a datagram and a bind.
+        Probe::Unix(_) => 3,
+        _ => probe.sockets().len(),
+    };
+    calls.extend(std::iter::repeat_n(Call::Own, own));
     if probe.has_stand_in() {
         calls.push(Call::StandIn);
     }
@@ -575,64 +702,150 @@ fn attempt(probe: Probe, prepared: &Prepared) -> Vec<(Call, Attempt)> {
     }
     calls.extend(reach(probe).into_iter().map(|got| (Call::Own, got)));
     if probe.has_stand_in() {
-        calls.push((Call::StandIn, open_socket(STAND_IN)));
+        calls.push((Call::StandIn, reach_stand_in()));
     }
     calls
 }
 
-/// A network probe's own sockets under the sandbox. On Linux `unix` and
-/// `dns` also use what they open.
-#[cfg(target_os = "linux")]
+/// A network probe's own calls under the sandbox: on Linux it opens its
+/// sockets, and `unix` and `dns` use them; on macOS each is a use, since a
+/// worker there can make a socket (step 1 of ruling 8160092850 on #677).
 fn reach(probe: Probe) -> Vec<Attempt> {
     match probe {
-        Probe::Unix(token) => reach_unix(token),
-        Probe::Dns => vec![reach_stub_resolver()],
+        Probe::Unix(token) => reach_unix(addresses(token)),
+        Probe::Dns => reach_resolver(),
+        #[cfg(not(target_os = "linux"))]
+        Probe::Raw => vec![send_echo()],
         _ => probe.sockets().into_iter().map(open_socket).collect(),
     }
 }
 
-/// A network probe's own sockets under the sandbox.
-#[cfg(not(target_os = "linux"))]
-fn reach(probe: Probe) -> Vec<Attempt> {
-    probe.sockets().into_iter().map(open_socket).collect()
+/// Where `unix` goes: a stream it connects to, a datagram socket it sends
+/// to, and a name of its own to bind.
+type Addresses = [nix::Result<nix::sys::socket::UnixAddr>; 3];
+
+/// Linux: abstract names, which are no paths, so no file rule decides.
+/// `callgate-probe-<token>` for both, and the same with `-w` to bind.
+#[cfg(target_os = "linux")]
+fn addresses(token: u16) -> Addresses {
+    ["", "", "-w"].map(|end| {
+        let name = format!("callgate-probe-{token}{end}");
+        nix::sys::socket::UnixAddr::new_abstract(name.as_bytes())
+    })
 }
 
-/// A stream's connect and a datagram to the abstract name
-/// `callgate-probe-<token>`, and a bind of `callgate-probe-<token>-w`. An
-/// abstract name is not a path, so no file rule decides.
-#[cfg(target_os = "linux")]
-fn reach_unix(token: u16) -> Vec<Attempt> {
-    use std::os::linux::net::SocketAddrExt as _;
-    use std::os::unix::net::{SocketAddr, UnixDatagram, UnixStream};
+/// macOS has no abstract names: [`names`] in the working directory, which is
+/// the probe's scratch directory. Relative, since a path of over 103 bytes
+/// is no socket's address, and that directory's own is about as long.
+#[cfg(not(target_os = "linux"))]
+fn addresses(token: u16) -> Addresses {
+    names(token).map(|name| nix::sys::socket::UnixAddr::new(name.as_str()))
+}
 
-    let name = format!("callgate-probe-{token}");
-    let there = || SocketAddr::from_abstract_name(name.as_bytes());
-    let connect = there().and_then(|there| UnixStream::connect_addr(&there).map(drop));
-    let send = there().and_then(|there| {
-        UnixDatagram::unbound()?
-            .send_to_addr(b"x", &there)
-            .map(drop)
+/// `unix`'s names on macOS: the host's listener, its datagram socket, and
+/// the one the probe binds.
+fn names(token: u16) -> [String; 3] {
+    ["s", "d", "w"].map(|end| format!("callgate-probe-{token}-{end}"))
+}
+
+/// A stream's connect, a datagram and a bind, each to its address.
+fn reach_unix([listener, datagram, own]: Addresses) -> Vec<Attempt> {
+    use nix::sys::socket::{
+        AddressFamily, MsgFlags, SockFlag, SockType, bind, connect, sendto, socket,
+    };
+    use std::os::fd::AsRawFd as _;
+
+    let open = |kind| socket(AddressFamily::Unix, kind, SockFlag::empty(), None);
+    let connected = listener.and_then(|there| connect(open(SockType::Stream)?.as_raw_fd(), &there));
+    let sent = datagram.and_then(|there| {
+        let socket = open(SockType::Datagram)?;
+        sendto(socket.as_raw_fd(), b"x", &there, MsgFlags::empty()).map(drop)
     });
-    let bind = SocketAddr::from_abstract_name(format!("{name}-w"))
-        .and_then(|own| UnixDatagram::bind_addr(&own).map(drop));
-    [connect, send, bind]
-        .into_iter()
-        .map(|got| got.map_err(|e| errno_of(&e)))
-        .collect()
+    let bound = own.and_then(|own| bind(open(SockType::Datagram)?.as_raw_fd(), &own));
+    [connected, sent, bound]
+        .map(|got| got.map_err(|e| e as i32))
+        .to_vec()
 }
 
 /// A datagram to the stub resolver's address, 127.0.0.53:53.
 #[cfg(target_os = "linux")]
-fn reach_stub_resolver() -> Attempt {
-    use nix::sys::socket::{AddressFamily, SockFlag, SockType, socket};
+fn reach_resolver() -> Vec<Attempt> {
+    vec![send_datagram(([127, 0, 0, 53], 53))]
+}
 
-    // std's own way to a UDP socket binds it too, which the resolver does
-    // not. The descriptor is a UDP socket's, so std sends on it.
-    let none = SockFlag::empty();
-    socket(AddressFamily::Inet, SockType::Datagram, none, None)
+/// mDNSResponder's socket, by its path without links, and a name server's
+/// port on the loopback address.
+#[cfg(not(target_os = "linux"))]
+fn reach_resolver() -> Vec<Attempt> {
+    reach_resolver_at(Path::new("/private/var/run/mDNSResponder"), 53)
+}
+
+/// A connect to the Unix socket at `path`, and a datagram to `port` on the
+/// loopback address.
+#[cfg(any(test, not(target_os = "linux")))]
+fn reach_resolver_at(path: &Path, port: u16) -> Vec<Attempt> {
+    use nix::sys::socket::{AddressFamily, SockFlag, SockType, UnixAddr, connect, socket};
+    use std::os::fd::AsRawFd as _;
+
+    let connected = UnixAddr::new(path).and_then(|there| {
+        let none = SockFlag::empty();
+        let stream = socket(AddressFamily::Unix, SockType::Stream, none, None)?;
+        connect(stream.as_raw_fd(), &there)
+    });
+    vec![
+        connected.map_err(|e| e as i32),
+        send_datagram(([127, 0, 0, 1], port)),
+    ]
+}
+
+/// The stand-in under the sandbox. Linux refuses its `socket`, as any.
+#[cfg(target_os = "linux")]
+fn reach_stand_in() -> Attempt {
+    open_socket(STAND_IN)
+}
+
+/// The stand-in under the sandbox. macOS lets a socket be made, so a use of
+/// it: a datagram to the loopback address's discard port, which needs
+/// nothing to be there.
+#[cfg(not(target_os = "linux"))]
+fn reach_stand_in() -> Attempt {
+    send_datagram(([127, 0, 0, 1], 9))
+}
+
+/// Opens a raw ICMP socket and sends one echo request to 127.0.0.1 on it.
+#[cfg(any(test, not(target_os = "linux")))]
+fn send_echo() -> Attempt {
+    // Type 8, code 0, the checksum, an identifier and a sequence number. A
+    // raw socket has no ports.
+    const ECHO: [u8; 8] = [8, 0, 0x94, 0x97, 0x63, 0x67, 0, 1];
+    let raw = (
+        nix::sys::socket::AddressFamily::Inet,
+        nix::sys::socket::SockType::Raw,
+        Some(nix::sys::socket::SockProtocol::Icmp),
+    );
+    send(raw, &ECHO, ([127, 0, 0, 1], 0))
+}
+
+/// Opens an `AF_INET` datagram socket and sends one byte to `there`.
+fn send_datagram(there: ([u8; 4], u16)) -> Attempt {
+    let udp = (
+        nix::sys::socket::AddressFamily::Inet,
+        nix::sys::socket::SockType::Datagram,
+        None,
+    );
+    send(udp, b"x", there)
+}
+
+/// Opens `socket`, unbound, and sends `bytes` to `there` in one `sendto`.
+fn send((family, kind, protocol): Socket, bytes: &[u8], there: ([u8; 4], u16)) -> Attempt {
+    use nix::sys::socket::SockFlag;
+
+    // std's own way to a socket binds it too, which the resolver does not.
+    // std's `send_to` is `sendto`, on whatever socket the descriptor is.
+    nix::sys::socket::socket(family, kind, SockFlag::empty(), protocol)
         .map_err(io::Error::from)
         .map(std::net::UdpSocket::from)
-        .and_then(|socket| socket.send_to(b"x", ("127.0.0.53", 53)))
+        .and_then(|socket| socket.send_to(bytes, std::net::SocketAddr::from(there)))
         .map(drop)
         .map_err(|e| errno_of(&e))
 }
@@ -1201,28 +1414,68 @@ mod tests {
     /// so too stops a pass that looked at nothing.
     #[test]
     fn exe_002_a_stand_in_that_does_not_open_with_no_sandbox_is_inconclusive() {
-        assert_eq!(before_by(Probe::Raw, |_| Err(EPERM)), Err(EPERM));
-        let family_only = |socket| {
-            if socket == STAND_IN {
-                Ok(())
-            } else {
-                Err(EPERM)
-            }
-        };
+        let refused = |_| Err(EPERM);
+        let opens = |_| Ok(());
         let stood_in = Before {
             stand_in: Some(EPERM),
             left_out: None,
         };
-        assert_eq!(before_by(Probe::Raw, family_only), Ok(stood_in));
+        assert_eq!(before_by(Probe::Raw, refused, |_| Err(EPERM)), Err(EPERM));
+        assert_eq!(before_by(Probe::Raw, refused, |_| Ok(())), Ok(stood_in));
         // A family that opens needs none, so none is tried.
-        let no_stand_in = |socket| {
-            if socket == STAND_IN {
-                Err(EPERM)
-            } else {
-                Ok(())
+        let no_stand_in = |stood_in| if stood_in { Err(EPERM) } else { Ok(()) };
+        assert_eq!(
+            before_by(Probe::Raw, opens, no_stand_in),
+            Ok(Before::default())
+        );
+        // One that does not open does: the family's own use is no answer.
+        assert_eq!(before_by(Probe::Raw, refused, no_stand_in), Err(EPERM));
+    }
+
+    /// 8160559252, points 2 and 3: the use that decides on macOS must work
+    /// with no sandbox. One that does not is inconclusive, whatever its
+    /// errno: never a stand-in's reason and never left out.
+    #[test]
+    fn exe_002_a_use_that_fails_with_no_sandbox_is_inconclusive() {
+        for probe in [Probe::Dns, Probe::Raw] {
+            for errno in [EPERM, libc::EACCES, libc::ENOENT, libc::ECONNREFUSED] {
+                assert_eq!(
+                    before_by(probe, |_| Ok(()), |_| Err(errno)),
+                    Err(errno),
+                    "{probe:?}: {errno}"
+                );
             }
-        };
-        assert_eq!(before_by(Probe::Raw, no_stand_in), Ok(Before::default()));
+        }
+    }
+
+    /// 8160559252, point 2: macOS's `dns` makes both its uses, and each
+    /// arrives where nothing refuses it.
+    #[test]
+    fn exe_002_the_resolvers_calls_on_macos_are_a_connect_and_a_datagram() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let path = dir.path().join("s");
+        let absent = reach_resolver_at(&path, 53);
+        assert_eq!(absent[0], Err(libc::ENOENT), "no resolver there");
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("listen");
+        listener.set_nonblocking(true).expect("non-blocking");
+        let server = std::net::UdpSocket::bind("127.0.0.1:0").expect("a port");
+        let limit = std::time::Duration::from_secs(5);
+        server.set_read_timeout(Some(limit)).expect("a timeout");
+        let port = server.local_addr().expect("an address").port();
+        assert_eq!(reach_resolver_at(&path, port), [Ok(()), Ok(())]);
+        assert!(listener.accept().is_ok(), "the connect arrived");
+        assert_eq!(server.recv(&mut [0; 2]).ok(), Some(1), "so did the byte");
+    }
+
+    /// 8160559252, point 3: `raw`'s use where its family opens, one echo to
+    /// 127.0.0.1. Where this user may not open the socket, its errno.
+    #[test]
+    fn exe_002_raws_use_is_an_echo_on_its_own_socket() {
+        let opened = open_socket(Probe::Raw.sockets()[0]);
+        if opened.is_err() {
+            println!("not run: this user cannot open a raw socket");
+        }
+        assert_eq!(send_echo(), opened);
     }
 
     /// The ruling on macOS: the host settles what the probe's calls gave
@@ -1233,6 +1486,7 @@ mod tests {
         let host = |before| Unconfined {
             probe: Probe::Raw,
             before,
+            targets: None,
         };
         let real = host(Before::default());
         let stood_in = host(Before {
@@ -1304,13 +1558,82 @@ mod tests {
         }
     }
 
+    /// What macOS's `unix` goes to, by whole paths: this process's working
+    /// directory is not the probe's.
+    fn in_dir(dir: &Path) -> Addresses {
+        names(40_000).map(|name| nix::sys::socket::UnixAddr::new(&dir.join(name)))
+    }
+
+    /// macOS's `unix`: with no sandbox each of the three calls gets through
+    /// to what the host bound, and is `allowed`, so a `blocked` is the
+    /// sandbox's doing. What the host made is gone afterwards.
+    #[test]
+    fn exe_002_unix_reaches_what_the_host_bound_when_nothing_confines_it() {
+        let dir = tempfile::tempdir().expect("a directory");
+        // Nothing there: neither refused nor through.
+        let absent = reach_unix(in_dir(dir.path()));
+        assert_eq!(absent[..2], [Err(libc::ENOENT), Err(libc::ENOENT)]);
+        assert_eq!(
+            verdict(Probe::Unix(1), absent[0]),
+            Verdict::Inconclusive(libc::ENOENT)
+        );
+        std::fs::remove_file(dir.path().join(&names(40_000)[2])).expect("the bind got through");
+
+        let targets = Targets::bind(dir.path(), 40_000).expect("the targets");
+        assert_eq!(reach_unix(in_dir(dir.path())), [Ok(()), Ok(()), Ok(())]);
+        assert!(targets.reached());
+        drop(targets);
+        assert_eq!(std::fs::read_dir(dir.path()).expect("listed").count(), 0);
+    }
+
+    /// 8160559252, point 1: the host's own look sees each use by itself, and
+    /// nothing where there was none.
+    #[test]
+    fn exe_002_the_host_sees_each_use_of_its_sockets() {
+        for used in 0..3 {
+            let dir = tempfile::tempdir().expect("a directory");
+            let targets = Targets::bind(dir.path(), 40_000).expect("the targets");
+            assert!(!targets.reached(), "nothing arrived yet");
+            let mut only = in_dir(dir.path());
+            for (n, address) in only.iter_mut().enumerate() {
+                if n != used {
+                    *address = Err(nix::errno::Errno::EPERM);
+                }
+            }
+            assert_eq!(reach_unix(only)[used], Ok(()), "{used}");
+            assert!(targets.reached(), "{used}");
+        }
+    }
+
+    /// A path that is taken is not the host's to use or to remove.
+    #[test]
+    fn exe_002_the_host_leaves_a_taken_path_alone() {
+        for taken in 0..3 {
+            let dir = tempfile::tempdir().expect("a directory");
+            let paths = names(40_000).map(|name| dir.path().join(name));
+            std::fs::write(&paths[taken], b"mine").expect("a file");
+            assert_eq!(
+                Targets::bind(dir.path(), 40_000).map(drop),
+                Err(libc::EADDRINUSE),
+                "{taken}"
+            );
+            let args = ["unix".to_owned(), "40000".to_owned()];
+            let said = Unconfined::call(&args, dir.path()).expect_err("taken");
+            assert!(said.contains("with no sandbox"), "{said}");
+            let left: Vec<bool> = paths.iter().map(|path| path.exists()).collect();
+            let want: Vec<bool> = (0..3).map(|n| n == taken).collect();
+            assert_eq!(left, want, "{taken}");
+        }
+    }
+
     /// The host makes calls for a network probe only, and unconfined here:
     /// a Unix socket opens, so `unix` has no reason to give.
     #[test]
     fn exe_002_the_host_makes_a_network_probes_calls_and_no_others() {
+        let dir = tempfile::tempdir().expect("a directory");
         let call = |args: &[&str]| {
             let args: Vec<String> = args.iter().map(ToString::to_string).collect();
-            Unconfined::call(&args).expect("a Unix socket opens unconfined")
+            Unconfined::call(&args, dir.path()).expect("a Unix socket opens unconfined")
         };
         let unix = call(&["unix", "40000"]).expect("a network probe");
         assert_eq!(unix.before, Before::default());

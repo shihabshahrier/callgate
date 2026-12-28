@@ -1136,3 +1136,17 @@ async fn exe_002_sandbox_a_tool_functions_type_hints_are_empty_through_the_worke
         other => panic!("get_type_hints did not run: {other:?}"),
     }
 }
+
+/// 8160559252, point 3: where this user can open a raw socket on macOS,
+/// `raw` is that socket and one echo on it, never a stand-in.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn exe_002_sandbox_raw_is_probed_for_real_where_macos_lets_this_user() {
+    if let Some(errno) = i8::unconfined(Probe::RawSocket) {
+        println!("not run: this user cannot open a raw socket (errno {errno})");
+        return;
+    }
+    let (report, _root) = run(Probe::RawSocket).await;
+    i8::assert_refused_with_eperm(Probe::RawSocket, &report);
+    assert_eq!(report.stand_in, None, "{report:?}");
+}
