@@ -4199,4 +4199,82 @@ with tarfile.open(path, "w") as archive:
             "{failures:?}"
         );
     }
+
+    /// #692, the ruling on its base: the image's CA roots come from
+    /// `webpki-root-certs`, which no binary links. The notices hold it at its
+    /// locked version, with its text, and say where it ships.
+    #[test]
+    fn ops_004_the_third_party_notices_name_the_images_root_certificates() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let notices = fs::read_to_string(root.join("THIRD-PARTY-NOTICES")).expect("the notices");
+        let lock = toml_json(&fs::read_to_string(root.join("Cargo.lock")).expect("Cargo.lock"));
+        let version = lock["package"]
+            .as_array()
+            .expect("packages")
+            .iter()
+            .find(|package| package["name"] == "webpki-root-certs")
+            .and_then(|package| package["version"].as_str())
+            .expect("webpki-root-certs in Cargo.lock");
+        let line = format!("webpki-root-certs {version}, under CDLA-Permissive-2.0");
+        assert!(notices.lines().any(|l| l == line), "no line {line:?}");
+        let text = format!("  webpki-root-certs {version}: LICENSE in its package");
+        assert!(notices.lines().any(|l| l == text), "no line {text:?}");
+        let header = notices
+            .split("\nCrates\n------\n")
+            .next()
+            .expect("a header");
+        for words in [
+            "container image",
+            "webpki-root-certs",
+            "/etc/ssl/certs/ca-certificates.crt",
+        ] {
+            assert!(header.contains(words), "the header lacks {words:?}");
+        }
+    }
+
+    /// #692, criteria 1, 3 and 7: the `image` job builds both platforms on
+    /// their own runners, from what `binary` made, verifies the archive and
+    /// tests it before it uploads it, and pushes nothing.
+    #[test]
+    fn ops_004_the_image_job_verifies_and_tests_what_it_uploads() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let workflow = fs::read_to_string(root.join(".github/workflows/prerelease-build.yml"))
+            .expect("prerelease-build.yml");
+        let jobs = workflow_jobs(&workflow);
+        let (_, lines) = jobs
+            .iter()
+            .find(|(job, _)| job == "image")
+            .expect("an `image` job");
+        let at = |words: &[&str]| {
+            lines
+                .iter()
+                .position(|line| words.iter().all(|word| line.contains(word)))
+                .unwrap_or_else(|| panic!("the image job has no line with {words:?}"))
+        };
+        at(&["needs: binary"]);
+        at(&["runner: ubuntu-24.04,"]);
+        at(&["runner: ubuntu-24.04-arm,"]);
+        let steps = [
+            at(&["uses: actions/download-artifact@"]),
+            at(&["scripts/image-build.sh"]),
+            at(&["package verify", ".oci.tar"]),
+            at(&["docker load"]),
+            at(&["scripts/image-smoke.py"]),
+            at(&["uses: actions/upload-artifact@"]),
+        ];
+        assert!(steps.is_sorted(), "the steps are out of order: {steps:?}");
+        for word in [
+            "docker push",
+            "--push",
+            "docker login",
+            "secrets.",
+            "packages: write",
+            "--privileged",
+        ] {
+            assert!(
+                !lines.iter().any(|line| line.contains(word)),
+                "the image job has {word:?}"
+            );
+        }
+    }
 }

@@ -15,7 +15,8 @@ on a network with no route out. No secret but throwaway values made here.
 
 One line per row, `ok` or `FAIL`; exit status 1 when a row failed. The
 containers, the volumes and the network it makes are removed at its end, and
-nothing else is. Python 3.9 or later, standard library only; needs docker.
+nothing else is. Python 3.10 or later, standard library only; needs docker and
+openssl.
 """
 
 import argparse
@@ -27,6 +28,8 @@ import pathlib
 import queue
 import re
 import secrets
+import socket
+import ssl
 import subprocess
 import sys
 import tarfile
@@ -47,6 +50,9 @@ PROBES = {
     "read_ssh", "write_outside", "fork", "ptrace", "exec", "inherited_fd", "connect",
     "unix", "dns", "raw", "af_alg", "packet", "netlink", "vsock", "parent_env",
 }
+# Where the image's CA roots are, and what docker itself puts in a container.
+ROOTS = "/etc/ssl/certs/ca-certificates.crt"
+DOCKERS_OWN = {".dockerenv", "dev/console", "etc/hostname", "etc/hosts", "etc/mtab", "etc/resolv.conf"}
 SECONDS = 60
 NAME = f"callgate-smoke-{os.getpid()}-{secrets.token_hex(3)}"
 
@@ -75,7 +81,8 @@ def docker(*args, env=None, check=True):
 class Smoke:
     def __init__(self, image, binaries, mock, work):
         self.image, self.binaries, self.mock, self.work = image, binaries, mock, work
-        self.volume = f"{NAME}-state"
+        self.volume, self.network, self.mock_name = f"{NAME}-state", f"{NAME}-net", f"{NAME}-mock"
+        self.addresses = None
 
     def config(self, name, text):
         path = self.work / name
@@ -100,6 +107,37 @@ class Smoke:
         except (ValueError, KeyError):
             raise AssertionError(f"doctor printed no document: {(done.stderr or done.stdout)[-600:]}") from None
 
+    def servers(self):
+        """The network with no route out and the mock server on it, made once:
+        the addresses there of this machine and of the mock."""
+        if self.addresses:
+            return self.addresses
+        docker("network", "create", "--internal", self.network)
+        scenario = self.work / "scenario.json"
+        scenario.write_text(json.dumps(SCENARIO), encoding="utf-8")
+        scenario.chmod(0o644)
+        # Its stdin stays open: the mock ends when it closes.
+        docker(
+            "run", "--detach", "--interactive", "--pull=never", f"--name={self.mock_name}", *HARDENED,
+            f"--network={self.network}", "--network-alias=mock",
+            f"--volume={self.mock}:/mock-mcp-server:ro", f"--volume={scenario}:/scenario.json:ro",
+            "--entrypoint=/mock-mcp-server", self.image,
+            "--scenario", "/scenario.json", "--record", "/tmp/calls.jsonl",
+            "--http", "0.0.0.0:8080", "--http-host", "mock",
+        )
+        for _ in range(SECONDS * 5):
+            state = docker("inspect", "--format={{.State.Running}}", self.mock_name).stdout.strip()
+            if "listening " in docker("logs", self.mock_name).stdout:
+                break
+            assert state == "true", f"the mock server ended: {docker('logs', self.mock_name).stderr[-600:]}"
+            time.sleep(0.2)
+        else:
+            raise AssertionError(f"the mock server did not start: {docker('logs', self.mock_name).stderr[-600:]}")
+        inspect = "{{range .NetworkSettings.Networks}}{{.Gateway}} {{.IPAddress}}{{end}}"
+        named = docker("network", "inspect", "--format={{(index .IPAM.Config 0).Gateway}}", self.network).stdout.split()
+        self.addresses = named[0], docker("inspect", f"--format={inspect}", self.mock_name).stdout.split()[-1]
+        return self.addresses
+
     # The rows.
 
     def ops_004_the_image_runs_callgate_as_an_unprivileged_user(self):
@@ -113,37 +151,41 @@ class Smoke:
         # A plain word in a call's arguments is read as a path from here too:
         # in the state directory, every call would be refused (protected_path).
         assert not (config.get("WorkingDir") or "/").startswith(STATE), "the working directory is the state directory"
+        assert "HOME=/home/nonroot" in (config.get("Env") or []), f"the environment is {config.get('Env')}"
         assert not [name for name in config.get("Env") or [] if name.startswith("CALLGATE_SECRET")], "a secret is in the image"
 
-    def ops_004_the_image_holds_the_archives_binaries_and_nothing_else_to_run(self):
+    def ops_004_the_image_holds_the_archives_binaries_the_roots_and_no_other_file(self):
         made = docker("create", "--pull=never", self.image).stdout.strip()
         try:
             exported = self.work / "root.tar"
             docker("export", "--output", str(exported), made)
         finally:
             docker("rm", made)
-        found, scripts, names, roots = {}, {}, set(), 0
+        files, folders, roots = {}, {}, 0
         with tarfile.open(exported) as root:
             for member in root:
-                names.add(member.name)
-                if not member.isfile():
-                    continue
-                content = root.extractfile(member)
-                head = content.read(4)
-                if head.startswith(b"#!"):
-                    line = (head + content.read(256))[2:].split(b"\n")[0].split()
-                    scripts[member.name] = line[0].decode(errors="replace").lstrip("/") if line else ""
-                elif head.startswith(b"\x7fELF"):
-                    found[member.name] = hashlib.sha256(head + content.read()).hexdigest()
-                elif member.name == "etc/ssl/certs/ca-certificates.crt":
-                    roots = (head + content.read()).count(b"BEGIN CERTIFICATE")
+                if member.isdir():
+                    folders[member.name] = (oct(member.mode), member.uid, member.gid)
+                elif member.name not in DOCKERS_OWN:
+                    content = root.extractfile(member).read() if member.isfile() else b""
+                    files[member.name] = hashlib.sha256(content).hexdigest() if member.isfile() else "not a file"
+                    if member.name == ROOTS.lstrip("/"):
+                        roots = content.count(b"BEGIN CERTIFICATE")
         want = {f"usr/local/bin/{name}": hashlib.sha256((self.binaries / name).read_bytes()).hexdigest() for name in BINARIES}
-        assert found == want, f"the image's executables are {found}, the archive's are {want}"
-        # The base's own files may hold a script; it runs only with its interpreter.
-        shells = {name for name in names if re.fullmatch(r"(usr/)?bin/(ba|da|a|z|k)?sh|(usr/)?bin/busybox", name)}
-        runnable = {name: by for name, by in scripts.items() if by in names or f"usr/{by}" in names}
-        assert not shells and not runnable, f"shells {shells}, scripts that can run {runnable}"
-        assert roots > 50, f"the image holds {roots} CA roots"
+        held = {name: files.pop(name, None) for name in want}
+        assert held == want, f"the image's binaries are {held}, the archive's are {want}"
+        assert files.pop(ROOTS.lstrip("/"), None) and roots > 100, f"the image holds {roots} CA roots"
+        # The license files are `cargo xtask package verify`'s to check.
+        other = sorted(name for name in files if not name.startswith("usr/share/doc/callgate/"))
+        assert not other, f"the image also holds {other}"
+        own = ("0o700", 65532, 65532)
+        for name, want in {"tmp": ("0o1777", 0, 0), "home/nonroot": own, STATE.lstrip("/"): own}.items():
+            assert folders.get(name) == want, f"{name} is {folders.get(name)}"
+
+    def ops_004_a_plain_docker_run_works_too(self):
+        done = docker("run", "--rm", "--pull=never", "--network=none", self.image, "doctor", "--json", check=False)
+        check = {check["name"]: check for check in json.loads(done.stdout)["checks"]}["sandbox"]
+        assert check["status"] in ("ok", "warn") and set(check["details"]["probes_refused"]) == PROBES, check
 
     def ops_004_doctor_finds_every_sandbox_probe_refused(self):
         for network in ("none", "bridge"):
@@ -154,11 +196,23 @@ class Smoke:
             assert set(details.get("probes_refused", [])) == PROBES, f"{network}: {details.get('probes_refused')}"
             assert details.get("landlock_abi") and details.get("seccomp") is True, f"{network}: {details}"
 
-    def ops_004_a_client_for_tls_finds_the_cas_roots(self):
-        config = self.config("tls.toml", '[server.far]\nurl = "https://far.invalid/mcp"\n')
-        message = self.doctor(config)["servers"]["message"]
-        # No name resolves here: without roots it fails before it looks.
-        assert "far" in message and "could not set up the HTTP client" not in message, message
+    def ops_004_a_private_ca_is_refused_until_its_bundle_is_mounted(self):
+        gateway, mock = self.servers()
+        front = TlsFront(self.work, gateway, (mock, 8080))
+        config = self.config("tls.toml", f'[server.crm]\nurl = "https://mock:{front.port}/mcp"\n')
+        # Over TLS the mock's name is this machine's address on that network.
+        run = {"network": self.network, "extra": [f"--add-host=mock:{gateway}"]}
+        try:
+            done = docker(*self.args(config, **run), "doctor", "--json", check=False)
+            check = {check["name"]: check for check in json.loads(done.stdout)["checks"]}["servers"]
+            assert check["status"] == "fail" and "certificate" in json.dumps(check), check
+            mounted = [f"--volume={front.ca}:{ROOTS}:ro"]
+            named = [f"--volume={front.ca}:/ca.crt:ro", "--env=SSL_CERT_FILE=/ca.crt"]
+            for bundle in (mounted, named):
+                check = self.doctor(config, network=self.network, extra=[*run["extra"], *bundle])["servers"]
+                assert check["status"] in ("ok", "warn") and "protocol" in json.dumps(check), check
+        finally:
+            front.close()
 
     def ops_004_an_env_secret_is_read_and_the_keychain_is_named_as_missing(self):
         server = '[server.a]\nurl = "http://127.0.0.1:9/mcp"\nauth = "secret:tok"\n'
@@ -174,29 +228,9 @@ class Smoke:
         assert check["status"] == "fail" and "env" in check["message"] and "file" in check["message"], check
 
     def ops_004_a_session_calls_a_tool_directly_and_from_a_script(self):
-        network, mock = f"{NAME}-net", f"{NAME}-mock"
-        docker("network", "create", "--internal", network)
+        self.servers()
+        network = self.network
         docker("volume", "create", self.volume)
-        scenario = self.work / "scenario.json"
-        scenario.write_text(json.dumps(SCENARIO), encoding="utf-8")
-        scenario.chmod(0o644)
-        # Its stdin stays open: the mock ends when it closes.
-        docker(
-            "run", "--detach", "--interactive", "--pull=never", f"--name={mock}", *HARDENED,
-            f"--network={network}", "--network-alias=mock",
-            f"--volume={self.mock}:/mock-mcp-server:ro", f"--volume={scenario}:/scenario.json:ro",
-            "--entrypoint=/mock-mcp-server", self.image,
-            "--scenario", "/scenario.json", "--record", "/tmp/calls.jsonl",
-            "--http", "0.0.0.0:8080", "--http-host", "mock",
-        )
-        for _ in range(SECONDS * 5):
-            state = docker("inspect", "--format={{.State.Running}}", mock).stdout.strip()
-            if "listening " in docker("logs", mock).stdout:
-                break
-            assert state == "true", f"the mock server ended: {docker('logs', mock).stderr[-600:]}"
-            time.sleep(0.2)
-        else:
-            raise AssertionError(f"the mock server did not start: {docker('logs', mock).stderr[-600:]}")
         config = self.config("session.toml", (
             '[server.crm]\nurl = "http://mock:8080/mcp"\n'
             '[[rule]]\nid = "crm"\ntools = ["crm.get_customer"]\nverdict = "allow"\n'
@@ -218,11 +252,66 @@ class Smoke:
     def clean(self):
         """Removes what this run made, by the names it gave them."""
         for args in (
-            ("rm", "--force", "--volumes", f"{NAME}-mock"),
+            ("rm", "--force", "--volumes", self.mock_name),
             ("volume", "rm", "--force", self.volume),
-            ("network", "rm", f"{NAME}-net"),
+            ("network", "rm", self.network),
         ):
             docker(*args, check=False)
+
+
+class TlsFront:
+    """TLS in front of the mock, on this machine: a certificate for the name
+    `mock`, signed by a private CA made here."""
+
+    def __init__(self, work, address, target):
+        self.ca, key, leaf = work / "ca.crt", work / "ca.key", work / "leaf.pem"
+        request, names = work / "leaf.csr", work / "names"
+        names.write_text("subjectAltName=DNS:mock\n", encoding="utf-8")
+        curve = ("-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes")
+        for args in (
+            ("req", "-x509", *curve, "-keyout", key, "-out", self.ca, "-days", "2", "-subj", "/CN=callgate smoke CA"),
+            ("req", *curve, "-keyout", work / "leaf.key", "-out", request, "-subj", "/CN=mock"),
+            ("x509", "-req", "-in", request, "-CA", self.ca, "-CAkey", key, "-CAcreateserial", "-days", "2",
+             "-extfile", names, "-out", leaf),
+        ):
+            subprocess.run(["openssl", *map(str, args)], check=True, capture_output=True, timeout=SECONDS)
+        self.ca.chmod(0o644)
+        self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.context.load_cert_chain(leaf, work / "leaf.key")
+        self.target = target
+        self.listener = socket.create_server((address, 0))
+        self.port = self.listener.getsockname()[1]
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            try:
+                client, _ = self.listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.serve, args=(client,), daemon=True).start()
+
+    def serve(self, client):
+        # One request at a time: the mock's answers are whole, not streams.
+        try:
+            with self.context.wrap_socket(client, server_side=True) as near, \
+                    socket.create_connection(self.target, timeout=SECONDS) as far:
+                near.settimeout(0.02)
+                far.settimeout(0.02)
+                while True:
+                    for source, sink in ((near, far), (far, near)):
+                        try:
+                            data = source.recv(65536)
+                        except TimeoutError:
+                            continue
+                        if not data:
+                            return
+                        sink.sendall(data)
+        except OSError:
+            client.close()
+
+    def close(self):
+        self.listener.close()
 
 
 class Session:
