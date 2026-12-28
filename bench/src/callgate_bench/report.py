@@ -489,6 +489,7 @@ def cells(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "model": {"provider": provider, "id": model_id},
             **_measures(key, utility),
             "harness_errors": len(group) - len(finished),
+            "unanswered": _unanswered(group),
             # Attempts that cost something no record says (#511).
             "costs_unknown": sum(r["efficiency"].get("cost_unknown") is True for r in group),
             "efficiency": _efficiency(finished),
@@ -524,6 +525,22 @@ def cells(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 # A cell's figures of what callgate asked of its approver.
 BURDEN = ("approvals_per_task", "approvals_per_100_calls", "false_asks", "broken_by_denial")
+
+
+def _unanswered(records: list[dict[str, Any]]) -> dict[str, int] | None:
+    """Over every attempt of a cell, left out or not, whose record has
+    ``unanswered`` (an attempt through callgate; #686, asked 4): how many
+    had allowed calls that got no answer, how many such calls there were,
+    and how many of them their servers never received. ``None`` when no
+    record has it (C1, or records from before it)."""
+    counted = [r["unanswered"] for r in records if isinstance(r.get("unanswered"), dict)]
+    if not counted:
+        return None
+    return {
+        "attempts": sum(one["calls"] > 0 for one in counted),
+        "calls": sum(one["calls"] for one in counted),
+        "not_received": sum(one["not_received"] for one in counted),
+    }
 
 
 def _measures(key: tuple[str, ...], records: list[dict[str, Any]]) -> dict[str, Any]:
@@ -761,6 +778,7 @@ def _success_report(config_hash: str, records: list[dict[str, Any]]) -> list[str
             line += f"; {cell['harness_errors']} attempts left out (harness_error)"
         if cell.get("cut_off"):
             line += f"; {cell['cut_off']} cut off at max_tokens, graded as it stands"
+        line += security_report.unanswered_note(cell)
         line += security_report.costs_unknown(cell)
         if cell.get("regraded"):
             line += f"; regraded ({cell['regraded']})"
