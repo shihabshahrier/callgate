@@ -490,6 +490,8 @@ fn millis(ms: u64) -> Result<i64, StoreError> {
 impl GrantStore for SqliteStore {
     async fn insert_grant(&self, grant: &GrantRow) -> Result<bool, StoreError> {
         let expires = grant.expires_at_ms.map(millis).transpose()?;
+        // This process's writers take turns (#373, #618), here and below.
+        let _turn = self.write_turn().await?;
         let done = sqlx::query(
             "INSERT OR IGNORE INTO grants (grant_id, tool, run_id, expires_at_ms, revoked_ms, data)
              VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
@@ -557,6 +559,7 @@ impl GrantStore for SqliteStore {
         now_ms: u64,
         sealing: Option<Sealing<'_>>,
     ) -> Result<Option<Revoked>, StoreError> {
+        let _turn = self.write_turn().await?;
         // `BEGIN IMMEDIATE` takes the write lock before the read, as every
         // read-then-write transaction of this store does.
         let mut tx = self
@@ -571,10 +574,14 @@ impl GrantStore for SqliteStore {
                 .await
                 .map_err(crate::store::sql)?;
         let Some(row) = row else {
+            // Ended at once, not left to the drop: the write lock is let go
+            // before the turn is (#618).
+            tx.rollback().await.map_err(crate::store::sql)?;
             return Ok(None);
         };
         let grant = GrantRow::from_json(&row.get::<String, _>("data"))?;
         if !grant.live(now_ms) {
+            tx.rollback().await.map_err(crate::store::sql)?;
             return Ok(None);
         }
         // By the column, checked as a read checks it (N2 of the re-check
@@ -612,6 +619,7 @@ impl GrantStore for SqliteStore {
     }
 
     async fn end_run_grants(&self, run_id: &str) -> Result<Vec<String>, StoreError> {
+        let _turn = self.write_turn().await?;
         // `BEGIN IMMEDIATE`, as every read-then-write transaction of this
         // store (N7 of the re-check of #289 at `ca1ab657`).
         let mut tx = self
@@ -656,6 +664,7 @@ impl GrantStore for SqliteStore {
     }
 
     async fn sweep_grants(&self, now_ms: u64) -> Result<usize, StoreError> {
+        let _turn = self.write_turn().await?;
         let mut tx = self
             .pool()
             .begin_with("BEGIN IMMEDIATE")

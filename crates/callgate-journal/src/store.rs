@@ -968,7 +968,7 @@ impl SqliteStore {
 
     /// This process's turn to write, held for one write transaction
     /// ([`WriteTurn`], #373). Every method that writes takes it (the
-    /// journal's appends, the conversations, approvals, stored runs,
+    /// journal's appends, the conversations, approvals, grants, stored runs,
     /// counters and observed types), and so do the pending tools that
     /// `serve` opens on the same file ([`crate::PendingTools::taking_turns`]).
     /// `Err` when the busy timeout passed first.
