@@ -250,6 +250,19 @@ def unrunnable(config: RoundConfig) -> list[str]:
     for model in config.models:
         if model.provider not in CLIENTS:
             problems.append(f"{model} (no client for provider {model.provider!r})")
+    if "C4" in config.conditions:
+        # C4 is Anthropic's programmatic tool calling (#442): a model of
+        # another provider has no such runtime. A round with one loads and a
+        # dry run plans it; a real run is refused here, before any key is
+        # read and before any request, never in the middle of a round. No
+        # committed round holds such a cell (test_ben_002_committed_rounds;
+        # the architect's 8159894871).
+        for model in config.models:
+            if model.provider != "anthropic":
+                problems.append(
+                    f"C4 x {model.provider}/{model.id} (C4 is Anthropic's programmatic tool"
+                    " calling and runs on anthropic only)"
+                )
     for suite in run_suites(config):
         if suite in UTILITY and _judged(UTILITY[suite]) and config.judge is None:
             problems.append(
