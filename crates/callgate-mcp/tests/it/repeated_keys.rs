@@ -27,14 +27,16 @@ fn seeds() -> Vec<(String, Vec<u8>)> {
 #[test]
 fn tru_003_the_repeated_key_seeds_are_refused() {
     // The fuzz targets keep their round-trip invariant with no carve-out:
-    // every `repeated_key_*` seed is refused by the scan, and every other
-    // seed passes it.
+    // every `repeated_key_*` seed is refused by the scan, as is every
+    // `number_key_*` and `rawvalue_*` seed, which hold a key serde_json
+    // keeps for itself (#588), and every other seed passes it.
     let mut wrong = Vec::new();
     for (name, bytes) in seeds() {
-        let repeats = name
-            .rsplit('/')
-            .next()
-            .is_some_and(|f| f.starts_with("repeated_key"));
+        let repeats = name.rsplit('/').next().is_some_and(|f| {
+            ["repeated_key", "number_key", "rawvalue"]
+                .iter()
+                .any(|refused| f.starts_with(refused))
+        });
         match (repeats, repeated_key(&bytes)) {
             (true, None) => wrong.push(format!("{name}: not refused")),
             (false, Some(key)) => wrong.push(format!("{name}: refused for {key:?}")),
@@ -279,11 +281,13 @@ fn shape(what: &str) -> Vec<u8> {
 
 /// Starts this process's peak resident memory (`VmHWM`) again from what it
 /// holds now (building the input is not the scan's cost), and returns it.
+#[cfg(target_os = "linux")]
 fn reset_peak() -> u64 {
     std::fs::write("/proc/self/clear_refs", "5").expect("reset VmHWM");
     peak()
 }
 
+#[cfg(target_os = "linux")]
 fn peak() -> u64 {
     let status = std::fs::read_to_string("/proc/self/status").expect("status");
     let line = status
@@ -296,6 +300,41 @@ fn peak() -> u64 {
         .and_then(|n| n.parse().ok())
         .expect("kB");
     kib * 1_024
+}
+
+/// This process's memory on macOS, now and at its highest: the kernel's
+/// footprint, not the resident size, which still counts pages the allocator
+/// has freed and the kernel has not taken back yet (#601).
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn footprint() -> libc::rusage_info_v4 {
+    let pid = libc::pid_t::try_from(std::process::id()).expect("a pid");
+    // SAFETY: a plain C struct of integers, for which zeroes are valid.
+    let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    // SAFETY: the flavor names the struct that `info` is, which outlives the
+    // call.
+    let failed = unsafe {
+        libc::proc_pid_rusage(
+            pid,
+            libc::RUSAGE_INFO_V4,
+            std::ptr::from_mut(&mut info).cast(),
+        )
+    };
+    assert_eq!(failed, 0, "{}", std::io::Error::last_os_error());
+    info
+}
+
+/// macOS cannot start the peak again, so this is what the process holds now.
+/// The peak less this counts the building of the input too: it can say the
+/// scan took more than it did, never less.
+#[cfg(target_os = "macos")]
+fn reset_peak() -> u64 {
+    footprint().ri_phys_footprint
+}
+
+#[cfg(target_os = "macos")]
+fn peak() -> u64 {
+    footprint().ri_lifetime_max_phys_footprint
 }
 
 fn memory_of(what: &str) {

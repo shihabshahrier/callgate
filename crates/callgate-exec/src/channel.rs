@@ -34,6 +34,14 @@ pub enum ExecError {
     ProbeOutput(String),
     /// The pool was asked for no workers.
     EmptyPool,
+    /// A run asked for more memory than the pool's workers were started
+    /// for (#584).
+    MemoryAbovePool {
+        /// The run's memory limit, in bytes.
+        memory_bytes: u64,
+        /// The pool's, in MiB.
+        memory_mb: u64,
+    },
 }
 
 impl fmt::Display for ExecError {
@@ -49,6 +57,14 @@ impl fmt::Display for ExecError {
             Self::WorkerStart(reason) => write!(f, "the worker did not start: {reason}"),
             Self::ProbeOutput(reason) => write!(f, "sandbox probe {reason}"),
             Self::EmptyPool => f.write_str("a worker pool needs at least one worker"),
+            Self::MemoryAbovePool {
+                memory_bytes,
+                memory_mb,
+            } => write!(
+                f,
+                "a run with a memory limit of {memory_bytes} bytes, more than the {memory_mb} MiB \
+                 the pool's workers were started for"
+            ),
         }
     }
 }
@@ -62,7 +78,8 @@ impl std::error::Error for ExecError {
             | Self::Truncated { .. }
             | Self::WorkerStart(_)
             | Self::ProbeOutput(_)
-            | Self::EmptyPool => None,
+            | Self::EmptyPool
+            | Self::MemoryAbovePool { .. } => None,
         }
     }
 }

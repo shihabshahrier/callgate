@@ -53,7 +53,7 @@ use callgate_proto::typecheck::{
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::time::Instant;
 
@@ -85,7 +85,7 @@ pub(crate) const CHECKS_PER_PROCESS: u32 = 500;
 /// A checker whose resident memory passes this is replaced after its check
 /// (Linux; elsewhere only [`CHECKS_PER_PROCESS`] applies): half of the
 /// 768 MiB address space D2 of the architect's review of #251 ruled, which
-/// is its 832 MiB (`callgate_typecheck::LIMITS`) without its stack. An ordinary check holds about 80 MB, and
+/// is its address space (`callgate_typecheck::LIMITS`) without its stack. An ordinary check holds about 80 MB, and
 /// 1,200 tools' stubs about 200 MB.
 pub(crate) const MEMORY_MARK_BYTES: u64 = 384 * 1024 * 1024;
 
@@ -133,7 +133,10 @@ pub(crate) enum Cause {
     Timeout,
     /// The checker could not start, or stopped mid-check.
     Crash,
-    /// The checker failed on it, for a reason of its own.
+    /// The checker failed on it, for a reason of its own; or the host never
+    /// sent it, as its request (script and stubs) is over the frame's
+    /// 8 MiB (the architect's read 8081029932 on #251). Neither counts
+    /// toward the pause.
     Error,
     /// Checkers failed [`FAILED_STARTS`] times in a row: to start, within a
     /// check's budget, or by stopping mid-check or answering what their
@@ -156,7 +159,9 @@ impl Cause {
 
 /// A started checker.
 struct Process {
-    child: Child,
+    /// The checker's process: entered for the kill of an exit with no stop
+    /// (#385), and left before it is reaped.
+    child: callgate_exec::Owned,
     stdin: ChildStdin,
     stdout: ChildStdout,
     /// Its working directory, removed when it goes.
@@ -551,21 +556,20 @@ impl TypeChecks {
             .sandbox
             .start_program()
             .map_err(|error| error.to_string())?;
-        let (Some(stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let (Some(stdin), Some(mut stdout)) = (child.take_stdin(), child.take_stdout()) else {
             return Err("the type checker's pipes were not set up".into());
         };
         // Its stderr is its own: a confinement failure is all it writes.
         // It is read to its end, and its last bytes are kept, so a start
         // that fails says why (D1 of the architect's review of #251).
-        let tail = tokio::spawn(stderr_tail(child.stderr.take()));
+        let tail = tokio::spawn(stderr_tail(child.take_stderr()));
         let ready = match tokio::time::timeout(READY_LIMIT, read_message(&mut stdout)).await {
             Ok(Ok(ready)) => check_checker_ready(&ready).map_err(|error| error.to_string()),
             Ok(Err(error)) => Err(error),
             Err(_) => Err(format!("it was not ready within {READY_LIMIT:?}")),
         };
         if let Err(reason) = ready {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
+            child.kill().await;
             let said = tokio::time::timeout(Duration::from_secs(1), tail)
                 .await
                 .ok()
@@ -729,8 +733,7 @@ async fn stderr_tail(stderr: Option<ChildStderr>) -> Vec<u8> {
 }
 
 async fn stop(mut process: Process) {
-    let _ = process.child.start_kill();
-    let _ = process.child.wait().await;
+    process.child.kill().await;
 }
 
 /// Whether `process`'s resident memory is past [`MEMORY_MARK_BYTES`]
@@ -1255,6 +1258,67 @@ mod tests {
         (checked, began.elapsed())
     }
 
+    /// The architect's read 8081029932 on #251 and answer 8081081816,
+    /// carried to #517: a request over the frame's 8 MiB, script and stubs
+    /// together, is never sent. The script runs unchecked, `error`, and
+    /// that is no failure: three in a row, after two failed starts (one
+    /// more failure would pause checks), neither pause checks nor end the
+    /// row, and the next ordinary script is checked by the same checker.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exe_005_a_request_over_the_frame_runs_unchecked_and_is_no_failure() {
+        let dir = tempfile::tempdir().expect("dir");
+        let starts = dir.path().join("starts");
+        // Answers the first request it is sent, clean, and stays. Were a
+        // request over the frame sent, it would be answered clean too.
+        let clean = r#"{"type":"checked","findings":[],"findings_total":0,"left_out":[]}"#;
+        let program = fake_checker(
+            dir.path(),
+            "answers",
+            true,
+            &format!(
+                "echo started >> '{starts}'\nhead -c 4 >/dev/null\nprintf '\\000\\000\\000\\{len:03o}{clean}'\nsleep 60",
+                starts = starts.display(),
+                len = clean.len(),
+            ),
+        );
+        let checks = Arc::new(TypeChecks::new(program, 1));
+        let over = TypeCheck {
+            request: CheckRequest {
+                script: "x = 1\n".into(),
+                stubs: format!(
+                    "# server: big · 1 tool\n# {}\n",
+                    "x".repeat(callgate_proto::MAX_MESSAGE_BYTES)
+                ),
+                callable: Vec::new(),
+            },
+            functions: Functions::new(),
+        };
+        assert!(over.request.encode().is_err(), "the request fits the frame");
+        lock(&checks.starts).failed = 2;
+        for n in 1..=3 {
+            let checked = tokio::time::timeout(
+                Duration::from_secs(20),
+                checks.check(&over, Duration::from_secs(10)),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("check {n} was not answered in time"));
+            assert_eq!(checked, Checked::Unchecked(Cause::Error), "check {n}");
+            assert_eq!(
+                lock(&checks.starts).failed,
+                2,
+                "check {n}: the request over the frame counted as a failure, or ended the row"
+            );
+            assert_eq!(checks.state(), State::Up, "check {n}");
+        }
+        let (checked, _) =
+            check_within(&checks, Duration::from_secs(10), Duration::from_secs(20)).await;
+        assert_eq!(checked, Checked::Clean, "the next ordinary script");
+        assert_eq!(checks.state(), State::Up);
+        let started = std::fs::read_to_string(&starts).unwrap_or_default();
+        assert_eq!(started.lines().count(), 1, "the checker was replaced");
+    }
+
     /// A checker that never says `ready`: the script waits its budget at
     /// most, not the 30 s a start may take, and runs unchecked.
     #[cfg(target_os = "linux")]
@@ -1472,6 +1536,33 @@ mod tests {
         )
     }
 
+    /// Waits, no longer than a start may take, until a checker is idle, for a
+    /// check that has to end in its exchange with one. A check's budget also
+    /// covers the wait for a checker and its start, and a budget that ends
+    /// there is not counted as a failure, by design: on a loaded machine a
+    /// start can take longer than a test's short budget (#641).
+    #[cfg(target_os = "linux")]
+    async fn until_idle(checks: &TypeChecks) {
+        let by = std::time::Instant::now() + READY_LIMIT + Duration::from_secs(5);
+        while lock(&checks.idle).is_empty() {
+            assert!(
+                std::time::Instant::now() < by,
+                "no checker was idle in time"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// The budget of a check that starts its own checker and has to end in
+    /// the exchange with it: the one tried after a backoff's window, for
+    /// which no checker can be made idle first, since a start that succeeds
+    /// ends the backoff. It is longer than the longest start callgate waits
+    /// for, so no start it accepts can use it up: on a loaded machine a fake
+    /// checker's start took under 1 s in most runs, and 17 s in one of 60
+    /// (#641). The check ends only at its budget, so a test with it is slow.
+    #[cfg(target_os = "linux")]
+    const START_AND_CHECK: Duration = READY_LIMIT.saturating_add(Duration::from_secs(5));
+
     /// The lines in `starts`: one per checker started.
     #[cfg(target_os = "linux")]
     fn lines_in(starts: &std::path::Path) -> usize {
@@ -1495,11 +1586,13 @@ mod tests {
         let checks = Arc::new(TypeChecks::with_limits(
             hanging_checker(dir.path(), &starts),
             1,
-            CHECK_WALL,
+            START_AND_CHECK,
             Duration::from_millis(800),
         ));
         let budget = Duration::from_millis(300);
+        checks.warm().await;
         for n in 1..=3 {
+            until_idle(&checks).await;
             let (checked, _) = check_within(&checks, budget, Duration::from_secs(5)).await;
             assert_eq!(checked, Checked::Unchecked(Cause::Timeout), "check {n}");
         }
@@ -1521,7 +1614,9 @@ mod tests {
         assert!(took < Duration::from_millis(150), "{took:?}");
         tokio::time::sleep(Duration::from_millis(900)).await;
         let before = lines_in(&starts);
-        let (checked, _) = check_within(&checks, budget, Duration::from_secs(5)).await;
+        // Not `until_idle`: this check has to start its own checker, so its
+        // budget is long enough for the start too (`START_AND_CHECK`).
+        let (checked, _) = check_within(&checks, START_AND_CHECK, 2 * START_AND_CHECK).await;
         assert_eq!(checked, Checked::Unchecked(Cause::Timeout), "the one tried");
         assert_eq!(
             lines_in(&starts) - before,
@@ -1549,11 +1644,13 @@ mod tests {
         let checks = Arc::new(TypeChecks::with_limits(
             hanging_checker(dir.path(), &starts),
             4,
-            CHECK_WALL,
+            START_AND_CHECK,
             Duration::from_millis(400),
         ));
         let budget = Duration::from_millis(300);
+        checks.warm().await;
         for n in 1..=3 {
+            until_idle(&checks).await;
             let (checked, _) = check_within(&checks, budget, Duration::from_secs(5)).await;
             assert_eq!(checked, Checked::Unchecked(Cause::Timeout), "check {n}");
         }
@@ -1565,16 +1662,17 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let before = lines_in(&starts);
         let mut all = Vec::new();
+        // The one tried starts its own checker, as above.
         for _ in 0..4 {
             let checks = checks.clone();
             all.push(tokio::spawn(async move {
-                checks.check(&a_request(), budget).await
+                checks.check(&a_request(), START_AND_CHECK).await
             }));
         }
         let mut answers = Vec::new();
         for one in all {
             answers.push(
-                tokio::time::timeout(Duration::from_secs(5), one)
+                tokio::time::timeout(2 * START_AND_CHECK, one)
                     .await
                     .expect("a script waited past its budget")
                     .expect("task"),
@@ -1662,15 +1760,19 @@ mod tests {
             Duration::from_secs(5),
         ));
         let budget = Duration::from_millis(400);
+        checks.warm().await;
         for n in 1..=2 {
+            until_idle(&checks).await;
             let (checked, _) = check_within(&checks, budget, Duration::from_secs(5)).await;
             assert_eq!(checked, Checked::Unchecked(Cause::Timeout), "check {n}");
         }
         std::fs::write(&flag, "").expect("flag");
-        let (checked, _) = check_within(&checks, budget, Duration::from_secs(5)).await;
+        until_idle(&checks).await;
+        let (checked, _) = check_within(&checks, CHECK_WALL, Duration::from_secs(20)).await;
         assert_eq!(checked, Checked::Clean);
         std::fs::remove_file(&flag).expect("flag");
         for n in 4..=5 {
+            until_idle(&checks).await;
             let (checked, _) = check_within(&checks, budget, Duration::from_secs(5)).await;
             assert_eq!(checked, Checked::Unchecked(Cause::Timeout), "check {n}");
         }

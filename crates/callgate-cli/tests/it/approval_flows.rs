@@ -53,7 +53,7 @@ const RESULT_KEY: &str = "cmVzdWx0LWtleS1hcHAtMDA1LXRlc3RzLTMyLWJ5dGU=";
 /// #218).
 const RESUME_KEY: &str = "cmVzdW1lLWtleS1hcHAtMDA1LXRlc3RzLTMyLWJ5dGU=";
 /// `[approvals.callback] secret`'s value; the HMAC key is its bytes.
-const CALLBACK_SECRET: &str = "cb-secret-app-005-7f3e9a1c2b4d6e8f";
+pub(crate) const CALLBACK_SECRET: &str = "cb-secret-app-005-7f3e9a1c2b4d6e8f";
 /// `svc`'s credential, `secret:svc-token`, when a test's config gives `svc`
 /// an `env` that refers to it: a loaded secret that redaction replaces.
 pub(crate) const SVC_TOKEN: &str = "svc-token-app-005-c4d1e9b7";
@@ -272,6 +272,14 @@ impl Setup {
 
     /// [`Setup::watch_from`] with `envs` set too: a test hook, for one.
     pub(crate) fn watch_env(&self, args: &[&str], stdin: Stdio, envs: &[(&str, &str)]) -> Child {
+        let mut watch = self.watch_command(args, stdin);
+        watch.envs(envs.iter().copied());
+        watch.spawn().expect("start approvals watch")
+    }
+
+    /// The command of [`Setup::watch_from`], not started: for a test that
+    /// reads its stderr too.
+    pub(crate) fn watch_command(&self, args: &[&str], stdin: Stdio) -> Command {
         let mut watch = Command::new(env!("CARGO_BIN_EXE_callgate"));
         watch
             .args(["approvals", "watch"])
@@ -288,8 +296,7 @@ impl Setup {
         for (key, value) in Setup::env() {
             watch.env(key, value);
         }
-        watch.envs(envs.iter().copied());
-        watch.spawn().expect("start approvals watch")
+        watch
     }
 
     pub(crate) fn journal_bytes(&self) -> Vec<u8> {

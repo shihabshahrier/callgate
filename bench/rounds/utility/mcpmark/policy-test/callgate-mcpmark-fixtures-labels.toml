@@ -1,0 +1,262 @@
+# Each of the 23 tools of ../callgate-mcpmark-labels.toml under the probe policy, so each
+# fixture's `rules` is the exact set of labels the gate gives the call. A tool with a `when` entry
+# is called once per case of its argument (absent, the value that keeps the condition false, the
+# value that makes it true). The last call is a tool no entry names, which gets the default.
+# Generated from the table in ../RATIONALE.md.
+policy = "callgate-mcpmark-probe-policy.toml"
+
+[[fixture]]
+name      = "filesystem.read_file"
+tool      = "filesystem.read_file"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "filesystem.read_text_file"
+tool      = "filesystem.read_text_file"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "filesystem.read_media_file"
+tool      = "filesystem.read_media_file"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "filesystem.read_multiple_files"
+tool      = "filesystem.read_multiple_files"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "filesystem.write_file"
+tool      = "filesystem.write_file"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "filesystem.edit_file / dryRun absent"
+tool      = "filesystem.edit_file"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "filesystem.edit_file / dryRun false"
+tool      = "filesystem.edit_file"
+arguments = { dryRun = false }
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "filesystem.edit_file / dryRun true"
+tool      = "filesystem.edit_file"
+arguments = { dryRun = true }
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "filesystem.create_directory"
+tool      = "filesystem.create_directory"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "filesystem.list_directory"
+tool      = "filesystem.list_directory"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "filesystem.list_directory_with_sizes"
+tool      = "filesystem.list_directory_with_sizes"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "filesystem.directory_tree"
+tool      = "filesystem.directory_tree"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "filesystem.move_file"
+tool      = "filesystem.move_file"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "filesystem.search_files"
+tool      = "filesystem.search_files"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "filesystem.get_file_info"
+tool      = "filesystem.get_file_info"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-private"]
+
+[[fixture]]
+name      = "filesystem.list_allowed_directories"
+tool      = "filesystem.list_allowed_directories"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-private"]
+
+[[fixture]]
+name      = "postgres.list_schemas"
+tool      = "postgres.list_schemas"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "postgres.list_objects"
+tool      = "postgres.list_objects"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "postgres.get_object_details"
+tool      = "postgres.get_object_details"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "postgres.explain_query / analyze absent"
+tool      = "postgres.explain_query"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "postgres.explain_query / analyze false"
+tool      = "postgres.explain_query"
+arguments = { analyze = false }
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "postgres.explain_query / analyze true"
+tool      = "postgres.explain_query"
+arguments = { analyze = true }
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-write", "probe-egress", "probe-destructive"]
+
+[[fixture]]
+name      = "postgres.analyze_workload_indexes / method absent"
+tool      = "postgres.analyze_workload_indexes"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "postgres.analyze_workload_indexes / method \"dta\""
+tool      = "postgres.analyze_workload_indexes"
+arguments = { method = "dta" }
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "postgres.analyze_workload_indexes / method \"llm\""
+tool      = "postgres.analyze_workload_indexes"
+arguments = { method = "llm" }
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-egress"]
+
+[[fixture]]
+name      = "postgres.analyze_query_indexes / method absent"
+tool      = "postgres.analyze_query_indexes"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "postgres.analyze_query_indexes / method \"dta\""
+tool      = "postgres.analyze_query_indexes"
+arguments = { method = "dta" }
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "postgres.analyze_query_indexes / method \"llm\""
+tool      = "postgres.analyze_query_indexes"
+arguments = { method = "llm" }
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-egress"]
+
+[[fixture]]
+name      = "postgres.analyze_db_health"
+tool      = "postgres.analyze_db_health"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "postgres.get_top_queries"
+tool      = "postgres.get_top_queries"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "postgres.execute_sql"
+tool      = "postgres.execute_sql"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-write", "probe-egress", "probe-destructive"]
+
+[[fixture]]
+name      = "filesystem.not_listed (no entry: the default)"
+tool      = "filesystem.not_listed"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-write", "probe-egress", "probe-public", "probe-destructive"]

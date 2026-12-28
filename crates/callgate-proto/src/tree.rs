@@ -27,6 +27,27 @@ use ruff_python_ast::{
     TypeParams, WithItem,
 };
 
+/// The deepest syntax tree a script may have, as [`measure`] counts it:
+/// one depth rule for a script, whichever process meets the script first
+/// (#495). The plan's extractor in `serve` refuses a deeper script before
+/// any worker (#486), and the script worker refuses one before its
+/// interpreter, on the paths that read no plan. Each proves the bound on
+/// its own stack: the extractor's `plan/depth_tests.rs`, the worker's
+/// `gather.rs` tests and `exe_003_a_deep_script_…` through `serve`.
+pub const MAX_DEPTH: usize = 22_000;
+
+/// The deepest tree [`measure`] can find in a script within the limits:
+/// what a worker's `too_deep` may name (#567, criterion 7). Every path
+/// refuses a script longer than [`crate::MAX_SCRIPT_BYTES`] before any
+/// lexer runs (#580), and such a script puts fewer than
+/// [`crate::MAX_TOKENS`] tokens under the parser, however it is lexed. A
+/// tree is about as deep as its script has tokens: the deepest of #567's
+/// 58 shapes are `-` and `[` repeated, one level a token, with the module
+/// and the statement around them, tokens + 2. The bound is twice the token
+/// bound, as the stack's figure is doubled, so a shape found later that
+/// builds up to two levels a token is still named as it is.
+pub const DEEPEST: usize = 2 * crate::MAX_TOKENS;
+
 /// What [`measure`] found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Measured {
@@ -82,14 +103,20 @@ pub fn measure(module: &ModModule) -> Measured {
 /// drops while it parses is dropped with plain recursion, inside such a
 /// piece. In a sanitizer build that overflowed libFuzzer's 8 MiB thread,
 /// on a script whose tree is 2,830 levels deep (#251). So call it on a
-/// stack the size of the product's, which the type checker and the plan's
-/// thread parse on (64 MiB).
-pub fn depth_of(source: &str) -> usize {
+/// stack the size of the product's, [`crate::STACK_BYTES`], which every
+/// thread that parses a script runs on.
+///
+/// `None` for a text longer than [`crate::MAX_SCRIPT_BYTES`], which that
+/// stack is not sized for: it is refused before any lexer runs, as every
+/// function that parses a script refuses it ([`crate::prescan::within_bytes`];
+/// the architect's ruling 8110750378 on #580).
+pub fn depth_of(source: &str) -> Option<usize> {
+    crate::prescan::within_bytes(source).ok()?;
     let parsed =
         ruff_python_parser::parse_unchecked_source(source, ruff_python_ast::PySourceType::Python);
     let depth = measure(parsed.syntax()).depth;
     teardown(parsed.into_syntax());
-    depth
+    Some(depth)
 }
 
 /// Drops `module`'s tree without recursion, whatever its depth (rule 2 of

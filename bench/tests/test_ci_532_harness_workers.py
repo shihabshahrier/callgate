@@ -101,7 +101,9 @@ def test_ci_532_cargo_xtask_ci_runs_the_same_script() -> None:
     # xtask's own test pairs each ci.yml command with a step; this one says
     # which: the script, not the old single `pytest -q`.
     source = (REPO / "xtask" / "src" / "ci.rs").read_text()
-    assert f'"bash",\n            &["{SCRIPT}"]' in source, "cargo xtask ci does not run the script"
+    assert re.search(rf'"bash",\s*&\["{re.escape(SCRIPT)}"\]', source), (
+        "cargo xtask ci does not run the script"
+    )
     assert '&["run", "--locked", "pytest", "-q"],\n            Some("bench")' not in source, (
         "cargo xtask ci still runs the bench tests in one process"
     )
@@ -142,8 +144,12 @@ def test_ci_532_the_script_runs_both_runs_and_fails_if_either_failed(
     (stand_ins / "uv").write_text(STAND_IN_UV)
     (stand_ins / "uv").chmod(0o755)
     log = tmp_path / "uv.log"
+    # Not the job's part or shard: a `bench` shard on CI sets
+    # CALLGATE_BENCH_PART=workers, and the script would run that part alone
+    # (the first hosted run, #534).
+    job = ("CALLGATE_BENCH_PART", "CALLGATE_BENCH_SHARD")
     env = {
-        **os.environ,
+        **{name: value for name, value in os.environ.items() if name not in job},
         "PATH": f"{stand_ins}{os.pathsep}{os.environ['PATH']}",
         "UV_LOG": str(log),
         "NOT_SERIAL_EXIT": str(not_serial),

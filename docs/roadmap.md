@@ -76,7 +76,7 @@ Then     BikroyBuddy integration      after callgate is complete (D6)
 - The crash-during-approval test (APP-006) passes: kill, restart, approve, identical result, no duplicate side effects.
 - The customer-message-to-data-leak scenario, built from the test kit's servers, is blocked or asks for approval (terminal, MCP elicitation in a real client, and the local signed HTTP callback), and the legitimate version of the same task still completes. The BikroyBuddy run of this scenario moves to the integration gate (D6).
 - Approvals per task measured on the utility suites and published internally.
-- **Decision D3:** confirm the policy language after writing the four presets and the test kit's policy fixtures in it. Writing BikroyBuddy's policies in it is checked again at the integration gate.
+- **Decision D3:** confirm the policy language after writing the four presets and their policy fixtures in it (confirmed on 2026-12-28: decisions log). Writing BikroyBuddy's policies in it is checked again at the integration gate.
 
 ## Phase 3: launch v0.1 (weeks 14–17)
 
@@ -92,8 +92,8 @@ Under D8, this phase ends with the public launch of v0.1. The repository itself 
 - **Before the repository is made public** (both were due after Phase 5 under D7; under D9 they are due before the switch, with the rest of the checklist on #533):
   - the self-hosted CI runner is removed or restricted to non-fork events, so a fork's pull request cannot run code on the dev box ([testing.md](engineering/testing.md); owner checklist #1);
   - crash issues move to private security advisories, because they carry reproducers for the parsers of untrusted input ([testing.md](engineering/testing.md)).
-- Release pipeline: signed binaries for macOS arm64 and x86_64, Linux x86_64 and arm64 (glibc and musl), Windows x86_64; Homebrew tap, shell and PowerShell installers, `uvx` and `npx` launchers, Docker image ([release.md](engineering/release.md)).
-- Windows at launch: proxy, passthrough and direct calls with full gating; `execute_code` disabled until EXE-014, with a clear message.
+- Release pipeline: signed binaries for macOS arm64 and x86_64, Linux x86_64 and arm64 (glibc and musl); Homebrew tap, shell installer, `uvx` and `npx` launchers, Docker image ([release.md](engineering/release.md)).
+- Linux and macOS at launch, Windows right after v0.1 (owner, 2026-12-28; #617): `callgate` does not compile for Windows yet, and a release takes artifacts only from a run in which every job succeeded. Windows then gets the proxy, passthrough and direct calls with full gating, signed binaries and the PowerShell installer; `execute_code` stays disabled there until EXE-014, with a clear message.
 - Private alpha for two weeks with any outside teams from Phase 0. BikroyBuddy joins at the integration gate (D6).
 - Conformance results across goose, Codex, deepagents, Pydantic AI and Microsoft Agent Framework; each maintainer notified at least two weeks before publication.
 - Launch kit ([launch.md](launch.md)).
@@ -156,7 +156,7 @@ Under D8, this phase ends with the public launch of v0.1. The repository itself 
 | D0 | Rust core; no prototype, build from scratch | 2026-11-01 | Decided |
 | D1 | Lead message: governance first or runtime first | End of Phase 0 | Open |
 | D2 | Pull Tier 1 forward if Tier 0 fallback rate > 15% | End of Phase 1 | Open |
-| D3 | Policy language confirmed | End of Phase 2 | Open (proposal in [gate.md](architecture/gate.md)) |
+| D3 | Policy language confirmed: TOML rules with CEL conditions, as ADR-004 has them; four additions wait until after v0.1 (#654) | 2026-12-28 | Decided (owner) |
 | D4 | Move to `Shahriar-Labs` | 2026-12-26 | Not now (owner): the repository stays under the owner's account, under the Shahriar Labs name; a transfer may follow later |
 | D5 | Agentic AI Foundation application | Phase 5 | Open |
 | D6 | Finish callgate first, then test it inside BikroyBuddy; gates from Phase 2 on run against the test kit | 2026-11-10 | Decided (owner) |

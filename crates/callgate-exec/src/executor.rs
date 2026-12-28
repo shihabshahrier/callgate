@@ -419,6 +419,12 @@ pub enum RunOutcome {
         violation: Option<Violation>,
         /// The limit the run hit, for `kind: Limit`.
         limit: Option<LimitKind>,
+        /// Whether the worker ran out of memory and ended (#584): its
+        /// allocator was refused memory or passed its ceiling, or its
+        /// address space refused a stack segment. `limit` is then
+        /// [`LimitKind::Memory`]. `false` for a script the interpreter
+        /// stopped at its own memory limit, which reports it itself.
+        worker_out_of_memory: bool,
     },
     /// The host ended the run at a call ([`ToolOutcome::End`]), and the
     /// worker was stopped. Also a run that would have concluded otherwise
