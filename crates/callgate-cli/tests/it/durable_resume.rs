@@ -119,6 +119,9 @@ struct Setup {
     svc: StdioMock,
     /// `[approvals] channels`, as TOML; `None` writes no `channels` key.
     channels: Option<&'static str>,
+    /// #629, experiment 2 (a diagnosis, not to land): each `serve` in a
+    /// process group of its own.
+    own_group: bool,
 }
 
 impl Setup {
@@ -138,7 +141,12 @@ impl Setup {
     ) -> Setup {
         let dir = tempfile::tempdir().expect("dir");
         let svc = StdioMock::new(&scenario());
-        let setup = Setup { dir, svc, channels };
+        let setup = Setup {
+            dir,
+            svc,
+            channels,
+            own_group: false,
+        };
         setup.write_config(short_wait, ask_all, more, "ask");
         setup.set_clock(T1);
         setup
@@ -250,6 +258,10 @@ impl Setup {
             .kill_on_drop(true);
         for (key, value) in Setup::env().into_iter().chain(extra.iter().copied()) {
             command.env(key, value);
+        }
+        #[cfg(unix)]
+        if self.own_group {
+            command.process_group(0);
         }
         let mut child = command.spawn().expect("start callgate serve");
         let transport =
@@ -2256,6 +2268,97 @@ async fn app_006_589_a_stopped_serve_keeps_its_rows_held_until_the_bound() {
     assert_eq!(setup.received("refund"), 1, "the refund");
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_589_a_stopped_serve_in_a_group_of_its_own_keeps_its_rows_held_until_the_bound() {
+    // #629, experiment 2 (a diagnosis, not to land): the test above, each
+    // `serve` in a process group of its own (`process_group(0)`). If the
+    // drift of XNU's count of the test's group is the cause, this copy
+    // passes on macOS where the one above dies of SIGHUP.
+    // #589, criterion 3, and case 1 of the tester's list (a rule: the lock
+    // only ever shortens a hold). `serve` A is stopped (SIGSTOP) while the
+    // run waits live: it still holds its lock, so after the answer another
+    // `serve`'s `resume_run` answers `run_resuming` and sends nothing. Past
+    // the deadline the run is claimed as today, A's lock held or not: the
+    // uninterrupted output, the refund once.
+    let (expected, _) = uninterrupted(SEEDED, false).await;
+    let mut setup = Setup::new("5m", false, "");
+    setup.own_group = true;
+    let (mut a_child, a_client) = setup.serve(&[]).await;
+    let peer = a_client.peer().clone();
+    let started = tokio::spawn(async move { peer.call_tool(execute(SEEDED)).await });
+    setup.approve_plan().await;
+    let (approval, run_id) = setup.one_pending().await;
+    let pid = a_child.id().expect("A's pid");
+    stop_between_writes(&setup, pid).await;
+    ps_listing(&format!("experiment 2, after A ({pid}) is stopped"));
+
+    let (child, client) = setup.serve(&[]).await;
+    setup.approve(&approval);
+    let deadline = deadline_within_the_hour(&setup, &run_id).await;
+    let early = resume(&client, &run_id).await;
+    assert_still_running(&early, &run_id, deadline - T1_MS, "A stopped");
+    assert_eq!(setup.received("refund"), 0, "sent while A was stopped");
+
+    setup.set_clock(&past(deadline));
+    let late = resume(&client, &run_id).await;
+    let b = child.id().unwrap_or_default();
+    ps_listing(&format!(
+        "experiment 2, before B ({b}) is stopped; A is {pid}"
+    ));
+    stop(child, client).await;
+    ps_listing(&format!(
+        "experiment 2, before A ({pid}) is killed; B was {b}"
+    ));
+    signal(pid, "KILL");
+    let _ = a_child.wait().await;
+    drop(a_client);
+    started.abort();
+    assert_ne!(late["isError"], json!(true), "past the deadline: {late}");
+    assert_eq!(output(&late), expected, "the output");
+    assert_eq!(setup.received("refund"), 1, "the refund");
+}
+
+/// #629, experiment 1 (a diagnosis, not to land): the kernel alone, no
+/// callgate. A stopped `sleep 60` in the test's group, then a shell that
+/// starts `sleep 1` in the background and exits, so that `sleep 1` is
+/// adopted (by launchd on macOS, in this same session) while still in the
+/// test's group, and exits a second later. If XNU's count of the group
+/// drifts at that exit, the group is orphaned with a stopped member and
+/// this test dies of SIGHUP about a second in; on Linux it passes.
+#[cfg(unix)]
+#[test]
+fn diag_629_a_stopped_member_and_an_adopted_child_that_exits() {
+    use std::io::Write as _;
+
+    let mut stopped = std::process::Command::new("sleep")
+        .arg("60")
+        .stdin(Stdio::null())
+        .spawn()
+        .expect("start sleep 60");
+    let pid = stopped.id();
+    signal(pid, "STOP");
+    let shell = std::process::Command::new("/bin/sh")
+        .args(["-c", "sleep 1 </dev/null >/dev/null 2>&1 &"])
+        .status()
+        .expect("run the shell");
+    assert!(shell.success(), "the shell: {shell:?}");
+    ps_listing(&format!(
+        "experiment 1, after the shell exited; sleep 60 ({pid}) is stopped"
+    ));
+    std::thread::sleep(Duration::from_secs(3));
+    {
+        let mut stderr = std::io::stderr().lock();
+        let _ = writeln!(
+            stderr,
+            "#629 experiment 1: alive 3 s after the shell exited"
+        );
+        let _ = stderr.flush();
+    }
+    signal(pid, "KILL");
+    let _ = stopped.wait();
+}
+
 /// Makes `svc`'s command start, beside the mock, a process that outlives a
 /// killed `serve` by 30 s (`sleep 30`, its pid written to `outliver.pid`):
 /// a descendant of `serve` that would keep `serve`'s lock held, were the
@@ -4078,6 +4181,7 @@ impl Setup {
             dir,
             svc,
             channels: TERMINAL,
+            own_group: false,
         };
         setup.write_config(short_wait, false, "", "ask");
         setup.set_clock(T1);
@@ -4825,6 +4929,7 @@ async fn app_006_a_request_state_retry_within_the_lease_is_told_to_retry_later()
         dir,
         svc,
         channels: MCP,
+        own_group: false,
     };
     setup.write_config("0s", false, "", "ask");
     setup.set_clock(T1);
