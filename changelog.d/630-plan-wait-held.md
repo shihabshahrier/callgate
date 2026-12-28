@@ -5,3 +5,5 @@
   first, and the call was then told `approval_decided`, as if its run had gone on in another call.
   The stored run is now held while its call waits, so no sweep, `resume_run` or other `serve` takes
   it (#630).
+- A `requestState` retry that declines is told `approval_denied` also when another `serve` has just
+  claimed the run to end it. It was told `run_resuming`, to come back in up to two minutes (#630).
