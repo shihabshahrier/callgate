@@ -522,6 +522,19 @@ impl Service {
         if let Some(tasks) = &parts.run_tasks {
             tasks.wait_until(deadline).await;
         }
+        // The children let go so far (a worker discarded, a check
+        // cancelled) are waited for by the host itself, inside the same
+        // deadline (#615).
+        #[cfg(unix)]
+        {
+            let open = callgate_exec::finish_child_waits(deadline).await;
+            if open > 0 {
+                tracing::warn!(
+                    open,
+                    "children the host let go had not ended by the stop's deadline; they are left"
+                );
+            }
+        }
         // What is queued is sent within a bound, and never holds the exit.
         parts.telemetry.stop().await;
         // Samples queued before the stop are kept for the next start; a

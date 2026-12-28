@@ -1256,6 +1256,83 @@ mod tests {
         );
     }
 
+    /// #615, point 6 of the ruling 8143242573: a check whose future is
+    /// dropped while it holds its checker (a checker that is ready, then
+    /// never answers) lets that checker go. Within 5 s the host has waited
+    /// for it itself (`callgate_exec::children_waited`), and its pid is
+    /// gone, not even a zombie.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exe_002_the_type_checker_of_a_cancelled_check_is_waited_for_by_the_host() {
+        let dir = tempfile::tempdir().expect("dir");
+        let json = format!(
+            r#"{{"type":"ready","protocol":{}}}"#,
+            callgate_proto::PROTOCOL_VERSION
+        );
+        let ready = format!(r"printf '\000\000\000\{:03o}{json}'", json.len());
+        let path = dir.path().join("never-answers");
+        std::fs::write(&path, format!("#!/bin/sh\n{ready}\nexec sleep 60\n")).expect("script");
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let checks = Arc::new(TypeChecks::with_wall(path, 1, Duration::from_secs(60)));
+        checks.warm().await;
+        until_idle(&checks).await;
+        let pid = lock(&checks.idle)
+            .last()
+            .and_then(|process| process.child.id())
+            .expect("the checker's pid");
+        let before = callgate_exec::children_waited();
+        let request = TypeCheck {
+            request: CheckRequest {
+                script: "x = 1\n".into(),
+                stubs: String::new(),
+                callable: Vec::new(),
+            },
+            functions: Functions::new(),
+        };
+        let checking = tokio::spawn({
+            let checks = checks.clone();
+            async move { checks.check(&request, RUN_WALL).await }
+        });
+        let began = std::time::Instant::now();
+        while !lock(&checks.idle).is_empty() {
+            assert!(
+                began.elapsed() < Duration::from_secs(10),
+                "the check did not take the checker within 10 s"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Slack for the request to be sent; the checker is the check's
+        // from the moment it left the idle list.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        checking.abort();
+        let ended = checking.await;
+        assert!(
+            ended
+                .as_ref()
+                .is_err_and(tokio::task::JoinError::is_cancelled),
+            "{ended:?}"
+        );
+        let began = std::time::Instant::now();
+        while callgate_exec::children_waited() == before && began.elapsed() < Duration::from_secs(5)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            callgate_exec::children_waited() > before,
+            "the host did not wait itself for the cancelled check's checker ({pid}) within 5 s"
+        );
+        let began = std::time::Instant::now();
+        while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            assert!(
+                began.elapsed() < Duration::from_secs(1),
+                "the cancelled check's checker {pid} is still there, as a zombie, though it was \
+                 waited for"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     // --- C1 of the architect's review of #251: one budget per script --------------------
 
     /// A fake checker at `dir/name`: a shell script that, when `ready` is
