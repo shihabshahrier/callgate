@@ -6,14 +6,16 @@
 //! warning; the client's own handling (timeouts, `dev`) is left out
 //! silently (8111388586).
 
+use std::collections::BTreeSet;
+use std::ops::Range;
 use std::path::PathBuf;
 
 use callgate::secrets::{ExposeSecret, MIN_SECRET_CHARS, SecretName, SecretString};
 use serde_json::{Map, Value};
 
 use super::{
-    Failure, Names, RESERVED_HEADERS, Setting, Transport, bearer_token, expand_with, is_env_name,
-    is_http_token, secret_base, string, string_map,
+    Failure, Names, RESERVED_HEADERS, Setting, Transport, Unfilled, bearer_token, expand_with,
+    is_env_name, is_http_token, secret_base, string, string_map,
 };
 
 /// A text value of an entry, its variables expanded.
@@ -22,6 +24,12 @@ pub(super) enum Text {
     /// A VS Code input, `${input:<id>}`: a value the editor asks for, so
     /// none is in the file.
     Input(String),
+    /// A goose value that names `env_keys` entries, whose values goose
+    /// keeps itself: the text as written, and those names.
+    Keys {
+        text: String,
+        keys: Vec<String>,
+    },
 }
 
 /// How a client's text values are expanded.
@@ -302,6 +310,11 @@ fn plain(text: Text, server: &str, what: &str) -> Result<String, Failure> {
              input only as the whole value of an env variable or a header, which becomes a \
              secret to add"
         ))),
+        Text::Keys { keys, .. } => Err(Failure::server(format!(
+            "server `{server}` names goose's `env_keys` entry `{}` in its {what}, which \
+             callgate.toml cannot hold there",
+            keys.join("`, `")
+        ))),
     }
 }
 
@@ -318,7 +331,11 @@ fn setting(
     match value {
         Text::Input(id) => Ok(Setting::Missing {
             name: secret_name(name, key, secrets, shown)?,
-            input: id,
+            from: Unfilled::Input(id),
+        }),
+        Text::Keys { keys, .. } => Ok(Setting::Missing {
+            name: secret_name(name, key, secrets, shown)?,
+            from: Unfilled::GooseKeys(keys),
         }),
         Text::Plain(value) if value.chars().count() < MIN_SECRET_CHARS => {
             Ok(Setting::Literal(value))
@@ -393,7 +410,21 @@ fn http_settings(
             Text::Plain(value) => value,
             Text::Input(id) => {
                 let name = secret_name(name, &header, secrets, shown)?;
-                settings.push((header, Setting::Missing { name, input: id }));
+                let from = Unfilled::Input(id);
+                settings.push((header, Setting::Missing { name, from }));
+                continue;
+            }
+            // goose's `env_keys` in a header (8113532998, ruling 1): the
+            // whole value is a secret to add, `auth` for a bearer token.
+            Text::Keys { text, keys } => {
+                let from = Unfilled::GooseKeys(keys);
+                if header.eq_ignore_ascii_case("authorization") && bearer_token(&text).is_some() {
+                    let name = secret_name(name, "authorization", secrets, shown)?;
+                    auth = Some(Setting::Missing { name, from });
+                } else {
+                    let name = secret_name(name, &header, secrets, shown)?;
+                    settings.push((header, Setting::Missing { name, from }));
+                }
                 continue;
             }
         };
@@ -785,6 +816,500 @@ fn inheritable(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
+// --- goose (#17) ---------------------------------------------------------------------
+
+/// What `init` does with one goose entry, by its `type` and `enabled`.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum GooseState {
+    /// goose's own extension (`builtin`, `platform`): left, and not listed
+    /// (answer 3 of 8109468138).
+    Own,
+    /// `sse`, which goose no longer runs: left, and warned about with this
+    /// warning (8111388586).
+    Sse(String),
+    /// `enabled: false`: left, and listed as skipped.
+    Disabled,
+    /// `enabled: true`: imported.
+    On,
+}
+
+/// goose's `type` and `enabled` of `entry`, as goose v1.64.0 reads them.
+/// goose reads an entry as `ExtensionEntry { enabled: bool, … }` with
+/// `serde_yaml`, which gives a `bool` only for a plain `true`, `True`,
+/// `TRUE`, `false`, `False` or `FALSE`, and skips an entry that does not
+/// read ("Skipping malformed extension config entry",
+/// `parse_extensions_map`), so it never runs it. Where `init` would read an
+/// entry goose does not, it stops, naming the server and the field: it never
+/// imports a server goose has off, and never skips one goose has on
+/// (8166093952, addition 3).
+pub(super) fn goose_state(original: &str, entry: &Value) -> Result<GooseState, Failure> {
+    let shown = original;
+    let Some(map) = entry.as_object() else {
+        return Err(Failure::server(format!(
+            "server `{shown}` is not a mapping"
+        )));
+    };
+    match map.get("type") {
+        Some(Value::String(kind)) => match kind.as_str() {
+            "builtin" | "platform" => return Ok(GooseState::Own),
+            "sse" => {
+                return Ok(GooseState::Sse(format!(
+                    "server `{shown}` is an `sse` extension, which goose no longer runs (\"SSE is \
+                     not supported\"); it is not imported and stays in the file as it is. If the \
+                     server speaks Streamable HTTP, make it a `streamable_http` extension and run \
+                     callgate init again"
+                )));
+            }
+            "stdio" | "streamable_http" => {}
+            other => {
+                return Err(Failure::server(format!(
+                    "server `{shown}` has the type `{other}`, which callgate cannot import: goose \
+                     runs `stdio` and `streamable_http` servers, and its own `builtin` and \
+                     `platform` extensions"
+                )));
+            }
+        },
+        None | Some(Value::Null) => {
+            return Err(Failure::server(format!(
+                "server `{shown}` has no `type`; goose skips an entry it cannot read and never \
+                 runs it, so callgate init stops; give it `type: stdio` or `type: \
+                 streamable_http` and run it again"
+            )));
+        }
+        Some(_) => return Err(malformed(shown, "type", "text")),
+    }
+    match map.get("enabled") {
+        Some(Value::Bool(true)) => Ok(GooseState::On),
+        Some(Value::Bool(false)) => Ok(GooseState::Disabled),
+        _ => Err(Failure::server(format!(
+            "`enabled` of server `{shown}` is not `true` or `false` as goose reads it (only a \
+             plain true, True, TRUE, false, False or FALSE); goose skips an entry it cannot read \
+             and never runs it, so callgate init stops; write `enabled: true` or `enabled: \
+             false` and run it again"
+        ))),
+    }
+}
+
+/// A field of goose's entry that goose's types refuse, so it skips the
+/// entry.
+fn malformed(shown: &str, field: &str, what: &str) -> Failure {
+    Failure::server(format!(
+        "`{field}` of server `{shown}` is not {what} as goose reads it; goose skips an entry it \
+         cannot read and never runs it, so callgate init stops; fix it and run it again"
+    ))
+}
+
+/// goose's `envs` names it never passes to a server, compared without case
+/// (`Envs::DISALLOWED_KEYS`, `crates/oi-kit-agent/src/extension.rs` at
+/// v1.64.0). goose drops them from `envs` and from what `env_keys` gives,
+/// with a warning; `init` does the same.
+const GOOSE_DISALLOWED_ENV: [&str; 31] = [
+    "PATH",
+    "PATHEXT",
+    "SystemRoot",
+    "windir",
+    "LD_LIBRARY_PATH",
+    "LD_PRELOAD",
+    "LD_AUDIT",
+    "LD_DEBUG",
+    "LD_BIND_NOW",
+    "LD_ASSUME_KERNEL",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_FRAMEWORK_PATH",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "NODE_OPTIONS",
+    "RUBYOPT",
+    "GEM_PATH",
+    "GEM_HOME",
+    "CLASSPATH",
+    "GO111MODULE",
+    "GOROOT",
+    "APPINIT_DLLS",
+    "SESSIONNAME",
+    "ComSpec",
+    "TEMP",
+    "TMP",
+    "LOCALAPPDATA",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+];
+
+fn goose_disallowed(key: &str) -> bool {
+    GOOSE_DISALLOWED_ENV
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(key))
+}
+
+/// A text field goose requires (`cmd`, `uri`), bounded.
+fn goose_required<'a>(
+    map: &'a Map<String, Value>,
+    field: &str,
+    shown: &str,
+) -> Result<&'a str, Failure> {
+    match map.get(field) {
+        None => Err(Failure::server(format!(
+            "server `{shown}` has no `{field}`, which goose needs to start it; goose skips an \
+             entry it cannot read, so callgate init stops; add it and run it again"
+        ))),
+        Some(Value::String(text)) if text.len() <= super::MAX_TEXT => Ok(text),
+        Some(Value::String(_)) => Err(Failure::server(format!(
+            "`{field}` of server `{shown}` is longer than 64 KiB"
+        ))),
+        Some(_) => Err(malformed(shown, field, "text")),
+    }
+}
+
+/// A field goose reads as optional text (`name`, `cwd`, `socket`, …): absent
+/// or text. A `null` `name` is refused too, since goose fills in only a
+/// missing one.
+fn goose_optional_text<'a>(
+    map: &'a Map<String, Value>,
+    field: &str,
+    shown: &str,
+    null: bool,
+) -> Result<Option<&'a str>, Failure> {
+    match map.get(field) {
+        None => Ok(None),
+        Some(Value::Null) if null => Ok(None),
+        Some(Value::String(text)) if text.len() <= super::MAX_TEXT => Ok(Some(text)),
+        Some(Value::String(_)) => Err(Failure::server(format!(
+            "`{field}` of server `{shown}` is longer than 64 KiB"
+        ))),
+        Some(_) => Err(malformed(shown, field, "text")),
+    }
+}
+
+/// A list of text goose reads (`args`, `env_keys`, `available_tools`,
+/// `scopes`): absent (an error when `required`) or a list of at most 256
+/// texts. `null` is not a list to goose.
+fn goose_list(
+    map: &Map<String, Value>,
+    field: &str,
+    shown: &str,
+    required: bool,
+) -> Result<Vec<String>, Failure> {
+    match map.get(field) {
+        None if required => Err(Failure::server(format!(
+            "server `{shown}` has no `{field}`, which goose needs (an empty list, `[]`, when there \
+             are none); goose skips an entry it cannot read, so callgate init stops; add it and \
+             run it again"
+        ))),
+        None => Ok(Vec::new()),
+        Some(Value::Array(items)) if items.len() <= 256 => items
+            .iter()
+            .map(|item| match item {
+                Value::String(text) if text.len() <= super::MAX_TEXT => Ok(text.clone()),
+                Value::String(_) => Err(Failure::server(format!(
+                    "an item of `{field}` of server `{shown}` is longer than 64 KiB"
+                ))),
+                _ => Err(malformed(shown, field, "a list of text")),
+            })
+            .collect(),
+        Some(Value::Array(_)) => Err(Failure::server(format!(
+            "`{field}` of server `{shown}` holds more than 256 items"
+        ))),
+        Some(_) => Err(malformed(shown, field, "a list of text")),
+    }
+}
+
+/// A mapping of text goose reads (`envs`, `headers`): absent, or at most
+/// 256 texts by name, in file order.
+fn goose_map(
+    map: &Map<String, Value>,
+    field: &str,
+    shown: &str,
+) -> Result<Vec<(String, String)>, Failure> {
+    match map.get(field) {
+        None => Ok(Vec::new()),
+        Some(Value::Object(items)) if items.len() <= 256 => items
+            .iter()
+            .map(|(key, value)| match value {
+                Value::String(text) if text.len() <= super::MAX_TEXT => {
+                    Ok((key.clone(), text.clone()))
+                }
+                Value::String(_) => Err(Failure::server(format!(
+                    "`{field}.{key}` of server `{shown}` is longer than 64 KiB"
+                ))),
+                _ => Err(malformed(shown, &format!("{field}.{key}"), "text")),
+            })
+            .collect(),
+        Some(Value::Object(_)) => Err(Failure::server(format!(
+            "`{field}` of server `{shown}` holds more than 256 entries"
+        ))),
+        Some(_) => Err(malformed(shown, field, "a mapping of text")),
+    }
+}
+
+/// The `$NAME` and `${NAME}` references in `text`, as goose finds them
+/// (`RE_ENV`: `\$\{\s*([^{}\s]+)\s*\}|\$([A-Za-z_][A-Za-z0-9_]*)`), left to
+/// right: each one's range and name.
+fn goose_references(text: &str) -> Vec<(Range<usize>, &str)> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(offset) = text[at..].find('$') {
+        let start = at + offset;
+        let after = &text[start + 1..];
+        if let Some(inner) = after.strip_prefix('{') {
+            let lead = inner.len() - inner.trim_start().len();
+            let name_part = &inner[lead..];
+            let name_len = name_part
+                .find(|c: char| c == '{' || c == '}' || c.is_whitespace())
+                .unwrap_or(name_part.len());
+            if name_len > 0 {
+                let rest = &name_part[name_len..];
+                let trail = rest.len() - rest.trim_start().len();
+                if rest[trail..].starts_with('}') {
+                    let end = start + 2 + lead + name_len + trail + 1;
+                    found.push((start..end, &name_part[..name_len]));
+                    at = end;
+                    continue;
+                }
+            }
+        }
+        let name_len = after
+            .char_indices()
+            .take_while(|(n, c)| {
+                c.is_ascii_alphabetic() || *c == '_' || (*n > 0 && c.is_ascii_digit())
+            })
+            .count();
+        if name_len > 0 {
+            let end = start + 1 + name_len;
+            found.push((start..end, &after[..name_len]));
+            at = end;
+        } else {
+            at = start + 1;
+        }
+    }
+    found
+}
+
+/// `text` with each reference to an `envs` entry replaced by its value, as
+/// goose does (`substitute_env_vars`); a reference to anything else is left
+/// as written. The `envs` and `env_keys` names it uses go into `used`, and
+/// the `env_keys` names it holds, whose values goose keeps itself, are
+/// returned.
+fn goose_substitute(
+    text: &str,
+    envs: &[(String, String)],
+    env_keys: &[String],
+    used: &mut BTreeSet<String>,
+) -> (String, Vec<String>) {
+    let mut out = String::new();
+    let mut keys = Vec::new();
+    let mut last = 0;
+    for (range, name) in goose_references(text) {
+        out.push_str(&text[last..range.start]);
+        if let Some((_, value)) = envs.iter().find(|(key, _)| key == name) {
+            out.push_str(value);
+            used.insert(name.to_owned());
+        } else {
+            out.push_str(&text[range.clone()]);
+            if env_keys.iter().any(|key| key == name) {
+                used.insert(name.to_owned());
+                if !keys.iter().any(|key| key == name) {
+                    keys.push(name.to_owned());
+                }
+            }
+        }
+        last = range.end;
+    }
+    out.push_str(&text[last..]);
+    (out, keys)
+}
+
+/// An enabled goose entry (`stdio` or `streamable_http`), checked field by
+/// field as goose reads it, with its secrets named (8111388586,
+/// 8113532998). `cmd` and `args` are passed as written; `envs` become the
+/// server's environment, a value of four characters or more a secret; each
+/// `env_keys` name a secret `init` cannot fill. An HTTP entry's `uri` and
+/// headers take the values of the `envs` entries they name; one naming an
+/// `env_keys` entry makes the header a secret to add, and the `uri` cannot
+/// hold one. `cwd`, a socket and OAuth fields stop the import;
+/// `available_tools` is warned about; goose's own handling (`name`,
+/// `description`, `timeout`, `bundled`) is left out silently.
+pub(super) fn goose(
+    original: &str,
+    name: &str,
+    entry: &Value,
+    secrets: &mut Names,
+) -> Result<Read, Failure> {
+    let shown = original;
+    let Some(map) = entry.as_object() else {
+        return Err(Failure::server(format!(
+            "server `{shown}` is not a mapping"
+        )));
+    };
+    goose_optional_text(map, "name", shown, false)?;
+    goose_optional_text(map, "description", shown, true)?;
+    match map.get("timeout") {
+        None | Some(Value::Null) => {}
+        Some(Value::Number(number)) if number.is_u64() => {}
+        Some(_) => return Err(malformed(shown, "timeout", "a whole number of seconds")),
+    }
+    match map.get("bundled") {
+        None | Some(Value::Null | Value::Bool(_)) => {}
+        Some(_) => return Err(malformed(shown, "bundled", "`true` or `false`")),
+    }
+    let mut warnings = Vec::new();
+    if !goose_list(map, "available_tools", shown, false)?.is_empty() {
+        warnings.push(tool_limit(shown, "available_tools"));
+    }
+    let stdio = map.get("type").and_then(Value::as_str) == Some("stdio");
+    // `env` is another name for a stdio entry's `envs`.
+    let envs_field = if stdio && map.contains_key("env") {
+        if map.contains_key("envs") {
+            return Err(malformed(
+                shown,
+                "envs",
+                "given once (it is here as both `env` and `envs`)",
+            ));
+        }
+        "env"
+    } else {
+        "envs"
+    };
+    let mut envs = goose_map(map, envs_field, shown)?;
+    let mut env_keys = goose_list(map, "env_keys", shown, false)?;
+    for (field, key) in envs
+        .iter()
+        .map(|(key, _)| (envs_field, key))
+        .chain(env_keys.iter().map(|key| ("env_keys", key)))
+        .filter(|(_, key)| goose_disallowed(key))
+    {
+        warnings.push(format!(
+            "server `{shown}` has `{key}` in `{field}`, which goose never passes to a server; it \
+             is not imported either"
+        ));
+    }
+    envs.retain(|(key, _)| !goose_disallowed(key));
+    env_keys.retain(|key| !goose_disallowed(key));
+    // An `envs` value shadows the `env_keys` entry of the same name.
+    env_keys.retain(|key| !envs.iter().any(|(name, _)| name == key));
+    if stdio {
+        let command = goose_required(map, "cmd", shown)?;
+        if command.is_empty() {
+            return Err(Failure::server(format!(
+                "server `{shown}` has an empty `cmd`"
+            )));
+        }
+        let args = goose_list(map, "args", shown, true)?;
+        if goose_optional_text(map, "cwd", shown, true)?.is_some() {
+            return Err(cannot_keep(
+                shown,
+                "cwd",
+                "callgate starts every stdio server in its own working directory",
+            ));
+        }
+        let mut env = Vec::new();
+        for (key, value) in envs {
+            if !is_env_name(&key) {
+                return Err(Failure::server(format!(
+                    "server `{shown}` sets the environment variable `{key}`, which is not a valid name"
+                )));
+            }
+            let setting = setting(name, &key, Text::Plain(value), secrets, shown)?;
+            env.push((key, setting));
+        }
+        for key in env_keys {
+            if !is_env_name(&key) {
+                return Err(Failure::server(format!(
+                    "server `{shown}` takes the environment variable `{key}` from goose \
+                     (`env_keys`), which is not a valid name"
+                )));
+            }
+            let text = Text::Keys {
+                text: String::new(),
+                keys: vec![key.clone()],
+            };
+            let setting = setting(name, &key, text, secrets, shown)?;
+            env.push((key, setting));
+        }
+        return Ok(Read {
+            transport: Transport::Stdio {
+                command: command.to_owned(),
+                args,
+                env,
+                env_inherit: Vec::new(),
+            },
+            warnings,
+        });
+    }
+    let uri = goose_required(map, "uri", shown)?;
+    if goose_optional_text(map, "socket", shown, true)?.is_some() {
+        return Err(Failure::server(format!(
+            "server `{shown}` connects through a Unix socket (`socket`), which callgate cannot: it \
+             connects to HTTP servers over the network"
+        )));
+    }
+    for field in ["client_id", "client_secret_key"] {
+        if has(map, field) {
+            return Err(cannot_keep(
+                shown,
+                field,
+                "callgate.toml holds no OAuth client for a server; OAuth arrives with CRD-004 \
+                 (Phase 4)",
+            ));
+        }
+    }
+    match map.get("scopes") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) if items.is_empty() => {}
+        Some(_) => {
+            return Err(cannot_keep(
+                shown,
+                "scopes",
+                "callgate.toml holds no OAuth client for a server; OAuth arrives with CRD-004 \
+                 (Phase 4)",
+            ));
+        }
+    }
+    let mut used = BTreeSet::new();
+    let (url, keys) = goose_substitute(uri, &envs, &env_keys, &mut used);
+    if let Some(key) = keys.first() {
+        return Err(Failure::server(format!(
+            "the `uri` of server `{shown}` names goose's `env_keys` entry `{key}`, whose value \
+             goose keeps itself; a URL is not a secret, so callgate.toml cannot hold it; write \
+             the value into the `uri`, or send it in a header, and run callgate init again"
+        )));
+    }
+    let given = goose_map(map, "headers", shown)?;
+    check_header_names(shown, given.iter().map(|(header, _)| header.as_str()))?;
+    let mut headers = Vec::new();
+    for (header, value) in given {
+        let (text, keys) = goose_substitute(&value, &envs, &env_keys, &mut used);
+        let text = if keys.is_empty() {
+            Text::Plain(text)
+        } else {
+            Text::Keys { text, keys }
+        };
+        headers.push((header, text));
+    }
+    for (field, key) in envs
+        .iter()
+        .map(|(key, _)| ("envs", key))
+        .chain(env_keys.iter().map(|key| ("env_keys", key)))
+        .filter(|(_, key)| !used.contains(*key))
+    {
+        warnings.push(format!(
+            "server `{shown}` has `{key}` in `{field}`, which neither its `uri` nor a header \
+             names, so it is not imported"
+        ));
+    }
+    let (auth, headers) = http_settings(shown, name, headers, secrets)?;
+    Ok(Read {
+        transport: Transport::Http {
+            url,
+            legacy_sse: false,
+            auth,
+            headers,
+        },
+        warnings,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -806,6 +1331,7 @@ mod tests {
         let plain = |text: &str| match vars.expand(text, "s", "args", false) {
             Ok(Text::Plain(text)) => text,
             Ok(Text::Input(_)) => panic!("an input"),
+            Ok(Text::Keys { .. }) => panic!("goose keys"),
             Err(failure) => panic!("{}", failure.message),
         };
         assert_eq!(
