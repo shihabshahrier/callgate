@@ -303,6 +303,44 @@ async fn con_001_an_unreachable_http_server_is_server_unavailable() {
     assert_eq!(error.server(), Some("offline"));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_001_an_http_server_that_never_answers_its_start_is_server_unavailable() {
+    // #477, and finding 1 of the architect's read of #612 (8138075864): the
+    // start's one limit covers an HTTP server as it does a stdio one. A
+    // listener that accepts every connection and never answers: the start
+    // ends at its `timeout`, `server_unavailable`, the operator's message
+    // with the seconds, and the limit kept for the model's reason.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}/mcp", listener.local_addr().expect("address"));
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming() {
+            match stream {
+                Ok(stream) => held.push(stream),
+                Err(_) => break,
+            }
+        }
+    });
+    let limit = std::time::Duration::from_secs(1);
+    let dispatcher = Dispatcher::new(vec![ServerConfig::http("deaf", url).timeout(limit)])
+        .expect("a valid config");
+
+    let began = std::time::Instant::now();
+    let error = within(dispatcher.list_tools("deaf"))
+        .await
+        .expect_err("no answer");
+    let took = began.elapsed();
+
+    assert_eq!(error.code(), "server_unavailable", "{error}");
+    assert_eq!(error.server(), Some("deaf"));
+    assert!(error.message().contains("within 1 s"), "{error}");
+    assert_eq!(error.start_timeout(), Some(limit), "{error}");
+    assert!(
+        took >= limit && took < limit + std::time::Duration::from_secs(5),
+        "the start ended after {took:?}, its limit {limit:?}"
+    );
+}
+
 #[test]
 fn con_001_duplicate_server_names_are_refused() {
     let result = Dispatcher::new(vec![
