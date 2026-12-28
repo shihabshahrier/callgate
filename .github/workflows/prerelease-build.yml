@@ -240,8 +240,8 @@ jobs:
           if [ -d venv/Scripts ]; then bin=venv/Scripts; else bin=venv/bin; fi
           $RUN "$bin/python" -m pip install --no-index --find-links dist callgate-mcp
           $RUN "$bin/callgate" --version
-          # The three binaries, side by side (#112, #347).
-          for name in callgate-worker callgate-schema-worker; do
+          # The other three binaries, beside `callgate` (#112, #347).
+          for name in callgate-worker callgate-schema-worker callgate-typecheck; do
             test -f "$bin/$name" || test -f "$bin/$name.exe"
           done
           printf 'version = 1\n\n[server.echo]\ncommand = "echo-mcp-server"\n' > smoke.toml
