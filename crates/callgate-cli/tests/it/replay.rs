@@ -596,9 +596,39 @@ async fn jrn_005_a_direct_or_passthrough_run_is_refused() {
 // --- #629 (the architect's ruling 8139799145 on #651): replay takes a stop ---
 
 /// A script that computes for seconds and calls nothing, so its replay is
-/// still in its worker when the test sends its signal.
+/// still in its worker when the test sends its signal, and still would be
+/// when the row looks for the worker's end.
 #[cfg(unix)]
-const COMPUTES: &str = "x = 0\nfor i in range(10000000):\n    x = (x + i) % 1000003\nprint(x)\n";
+const COMPUTES: &str = "x = 0\nfor i in range(20000000):\n    x = (x + i) % 1000003\nprint(x)\n";
+
+/// The row's whole window after its worker is seen: 500 ms before the
+/// signal, 5 s for `replay`'s exit, then 2 s for the worker's end. The
+/// recorded run of [`COMPUTES`] must last longer than this, with room, or
+/// the row could not tell a killed worker from a script that ended by
+/// itself (the architect's read of #651, 8140722724).
+#[cfg(unix)]
+const WINDOW: Duration = Duration::from_millis(7_500);
+
+/// How long the run `run_id` lasted, as its own record says (`runs list
+/// --json`'s `duration_ms`).
+#[cfg(unix)]
+fn recorded_duration(setup: &Setup, run_id: &str) -> Duration {
+    let listed = callgate_with_env(setup.path(), setup.path(), &[], &["runs", "list", "--json"]);
+    assert_eq!(listed.code, Some(0), "{}", listed.stderr);
+    let document: Value = serde_json::from_str(&listed.stdout).expect("runs list --json");
+    let runs = document
+        .as_array()
+        .or_else(|| document["runs"].as_array())
+        .unwrap_or_else(|| panic!("no runs in {document}"));
+    let run = runs
+        .iter()
+        .find(|run| run["id"] == run_id)
+        .unwrap_or_else(|| panic!("no run {run_id} in {document}"));
+    let ms = run["duration_ms"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("no duration_ms in {run}"));
+    Duration::from_millis(ms)
+}
 
 /// The `callgate-worker` processes whose parent is `parent` (`ps`).
 #[cfg(unix)]
@@ -632,13 +662,23 @@ fn exists(pid: u32) -> bool {
 /// Replays a run of [`COMPUTES`] and sends `signal` (`INT`, `TERM`) to
 /// `replay`'s pid alone, not its group, once its worker runs: `replay`
 /// exits with `status` within 5 s, says it was stopped, and no worker it
-/// started is there 5 s later. Sent to the pid alone, the row does not
+/// started is there 2 s after it exited, while the recorded script would
+/// still compute ([`WINDOW`]). Sent to the pid alone, the row does not
 /// depend on which process group the worker is in.
 #[cfg(unix)]
 async fn replay_stopped_by(signal: &str, status: i32, name: &str) {
     let setup = Setup::new("code", true, "wall_ms = 120000\ncpu_ms = 120000", "");
     let (run_id, output) = record(&setup, COMPUTES).await;
     assert!(!output.is_empty(), "the recorded run printed nothing");
+    // The row can tell only while the script would still compute: it fails
+    // loud, never passes, when the script is too short on this machine.
+    let lasted = recorded_duration(&setup, &run_id);
+    eprintln!("#629: the recorded run of COMPUTES lasted {lasted:?}");
+    assert!(
+        lasted >= WINDOW * 3 / 2,
+        "the recorded run lasted {lasted:?}, not 1.5 times the row's {WINDOW:?}: make COMPUTES \
+         longer"
+    );
     let home = setup.path();
     let mut replay = std::process::Command::new(env!("CARGO_BIN_EXE_callgate"))
         .args(["replay", &run_id])
@@ -703,8 +743,14 @@ async fn replay_stopped_by(signal: &str, status: i32, name: &str) {
         use std::io::Read as _;
         let _ = pipe.read_to_string(&mut stderr);
     }
-    std::thread::sleep(Duration::from_secs(5));
-    let left: Vec<u32> = workers.iter().copied().filter(|w| exists(*w)).collect();
+    // The kill is sent before `replay` exits, so 2 s is room enough; the
+    // script would compute well past it (`WINDOW`).
+    let exited = std::time::Instant::now();
+    let mut left: Vec<u32> = workers.clone();
+    while !left.is_empty() && exited.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(20));
+        left.retain(|w| exists(*w));
+    }
     for worker in &left {
         let _ = std::process::Command::new("kill")
             .args(["-KILL", &worker.to_string()])
@@ -721,7 +767,7 @@ async fn replay_stopped_by(signal: &str, status: i32, name: &str) {
     );
     assert!(
         left.is_empty(),
-        "SIG{signal}: still there 5 s after replay exited: {left:?} (of {workers:?})"
+        "SIG{signal}: still there 2 s after replay exited: {left:?} (of {workers:?})"
     );
 }
 
