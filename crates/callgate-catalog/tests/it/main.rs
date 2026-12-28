@@ -6,6 +6,7 @@ mod discovery;
 mod in_process;
 mod naming;
 mod normalize;
+mod number_key;
 mod parameter_map;
 mod schema_bounds;
 mod schema_counts;
