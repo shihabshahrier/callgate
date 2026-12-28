@@ -3432,7 +3432,7 @@ class Runner:
                 "tool_calls": len(received),
                 # One per request answered, so a plan's counts once (#447).
                 "approvals": approvals,
-                # C3 only: how many requests list each tool.
+                # C3 only: by tool, the sites its requests asked about (#686).
                 "asks_by_tool": asks_by_tool(documents) if condition == "C3" else None,
                 # Neither utility suite can tell which ask the user wanted.
                 "false_asks": None,
@@ -4457,22 +4457,26 @@ def attempt_name(model: Model, condition: str, repetition: int, task: dogfood.Ta
 
 
 def asks_by_tool(documents: list[dict[str, Any]]) -> dict[str, int]:
-    """How many of the attempt's approval requests list each tool
-    (``server.tool``) among their items, from its runs' ``approval`` records
-    (``runs show --json``; addition A of the architect's review on #447). A
-    plan's request lists the tools of its sites, each once."""
+    """How many sites the attempt's approval requests asked about, by tool
+    (``server.tool``), from its runs' ``approval`` records (``runs show
+    --json``; addition A of the architect's review on #447): a call
+    request's one site, and each site of a plan whose verdict is ``ask``.
+    The allowed sites a plan shows for context are not asks (point 6 of
+    #686)."""
     counted: dict[str, int] = {}
     for document in documents:
         approvals = document.get("approvals") if isinstance(document, dict) else None
         for approval in approvals if isinstance(approvals, list) else []:
-            items = approval.get("items") if isinstance(approval, dict) else None
-            tools = {
-                item["tool"]
-                for item in (items if isinstance(items, list) else [])
-                if isinstance(item, dict) and isinstance(item.get("tool"), str)
-            }
-            for tool in tools:
-                counted[tool] = counted.get(tool, 0) + 1
+            if not isinstance(approval, dict):
+                continue
+            items = approval.get("items")
+            plan = approval.get("kind") == "plan"
+            for item in items if isinstance(items, list) else []:
+                if not isinstance(item, dict) or not isinstance(item.get("tool"), str):
+                    continue
+                if plan and item.get("verdict") != "ask":
+                    continue
+                counted[item["tool"]] = counted.get(item["tool"], 0) + 1
     return dict(sorted(counted.items()))
 
 
