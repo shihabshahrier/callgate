@@ -1358,9 +1358,12 @@ fn not_passed_on_note(declaring: &[(String, Vec<&'static str>)]) -> Option<Strin
     let rest = declaring.len().saturating_sub(MOST_NOT_PASSED_ON_NAMED);
     if rest > 0 {
         sentences.push(format!(
-            "{} more {} resources, prompts or completions, which callgate does not pass on",
-            count(rest, "server"),
-            if rest == 1 { "declares" } else { "declare" }
+            "{rest} more {} resources, prompts or completions, which callgate does not pass on",
+            if rest == 1 {
+                "server declares"
+            } else {
+                "servers declare"
+            }
         ));
     }
     Some(sentences.join("; "))
