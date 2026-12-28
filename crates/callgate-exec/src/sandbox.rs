@@ -1223,6 +1223,32 @@ exit 3
         assert_eq!(shown, "then the rest");
     }
 
+    /// #620, conditions 2 and 3 (8139973856): what a stand-in rests on, and
+    /// the mach path of `dns` on macOS, are held by the profile's text, not
+    /// by a probe. It allows no socket (`system-socket`), nothing of the
+    /// network (`network*`) and no `mach-lookup`, so every one of those is
+    /// the profile's default deny.
+    #[test]
+    fn exe_002_the_seatbelt_profile_allows_no_socket_network_or_mach_lookup() {
+        let profile = seatbelt_profile(
+            Path::new("/opt/callgate/bin/callgate-worker"),
+            Path::new("/private/var/folders/x/T/callgate-worker-abc"),
+        )
+        .expect("a profile");
+        assert!(
+            profile.lines().any(|line| line == "(deny default)"),
+            "{profile}"
+        );
+        for line in profile.lines() {
+            for word in ["system-socket", "network", "mach-lookup"] {
+                assert!(
+                    !line.contains(word),
+                    "the Seatbelt profile allows `{word}`: {line}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn exe_002_the_seatbelt_profile_allows_only_named_paths_and_sysctls() {
         let profile = seatbelt_profile(
