@@ -2648,6 +2648,61 @@ mod tests {
         );
     }
 
+    /// #381 (the architect's ruling 8110163100): the `servers` check's note
+    /// on what servers declare that callgate does not pass on, by its
+    /// counts: no server, one capability, two, all three, five servers
+    /// named, and a sixth and a seventh counted, not named.
+    #[test]
+    fn gat_001_the_note_on_what_is_not_passed_on_names_at_most_five_servers() {
+        let declaring = |names: &[&str], what: &[&'static str]| {
+            names
+                .iter()
+                .map(|name| ((*name).to_owned(), what.to_vec()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(not_passed_on_note(&[]), None);
+        assert_eq!(
+            not_passed_on_note(&declaring(&["docs"], &["prompts"])).as_deref(),
+            Some("`docs` declares prompts, which callgate does not pass on")
+        );
+        assert_eq!(
+            not_passed_on_note(&declaring(&["docs"], &["resources", "prompts"])).as_deref(),
+            Some("`docs` declares resources and prompts, which callgate does not pass on")
+        );
+        assert_eq!(
+            not_passed_on_note(&declaring(&["library"], &callgate_mcp::NOT_PASSED_ON)).as_deref(),
+            Some(
+                "`library` declares resources, prompts and completions, which callgate does \
+                 not pass on"
+            )
+        );
+        let five = ["a", "b", "c", "d", "e"];
+        let named = five
+            .map(|name| format!("`{name}` declares resources, which callgate does not pass on"))
+            .join("; ");
+        assert_eq!(
+            not_passed_on_note(&declaring(&five, &["resources"])),
+            Some(named.clone())
+        );
+        assert_eq!(
+            not_passed_on_note(&declaring(&["a", "b", "c", "d", "e", "f"], &["resources"])),
+            Some(format!(
+                "{named}; 1 more server declares resources, prompts or completions, which \
+                 callgate does not pass on"
+            ))
+        );
+        assert_eq!(
+            not_passed_on_note(&declaring(
+                &["a", "b", "c", "d", "e", "f", "g"],
+                &["resources"]
+            )),
+            Some(format!(
+                "{named}; 2 more servers declare resources, prompts or completions, which \
+                 callgate does not pass on"
+            ))
+        );
+    }
+
     #[test]
     fn dx_005_a_check_s_json_has_a_fix_only_when_it_has_one() {
         let ok = Check::new("config", Status::Ok, "fine").json();
