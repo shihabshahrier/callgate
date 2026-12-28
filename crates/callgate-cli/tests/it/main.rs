@@ -13,6 +13,7 @@ mod approval_mcp;
 mod approval_processes;
 mod approval_taint;
 mod approval_wall_time;
+mod bench_wrapper;
 mod budgets;
 mod calling_modes;
 mod catalog_cache;

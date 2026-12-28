@@ -61,6 +61,7 @@ macro_rules! errln {
 }
 
 mod approvals;
+mod bench;
 mod codes;
 mod doctor;
 mod escape;
@@ -275,6 +276,7 @@ fn cli() -> Command {
         .subcommand(grants::command())
         .subcommand(tools::command())
         .subcommand(policy::command())
+        .subcommand(bench::command())
         .subcommand(
             Command::new("secrets")
                 .about("Manage secrets in the configured store; values are never printed")
@@ -329,7 +331,14 @@ fn main() -> ExitCode {
     panic::install();
     // Help, `--version` and usage errors go through `output` too, so a
     // closed stdout or stderr exits 141 there as well (#161 review).
-    let matches = match cli().try_get_matches() {
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    // What follows `bench run` or `bench report` is the harness's (#40).
+    if let Some(matches) = bench::passed_on(cli(), &argv)
+        && let Some(args) = matches.subcommand_matches("bench")
+    {
+        return bench::run(args, Output::from(&matches));
+    }
+    let matches = match cli().try_get_matches_from(argv) {
         Ok(matches) => matches,
         Err(error) => {
             let rendered = error.render();

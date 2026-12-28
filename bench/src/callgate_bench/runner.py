@@ -104,7 +104,7 @@ from callgate_bench.containers import (
 from callgate_bench.keys import Key
 from callgate_bench.ledger import Ledger, LedgerError, attempt_identity
 from callgate_bench.plan import NOT_APPLICABLE, task_estimate
-from callgate_bench.providers import CLIENTS, Client, ProviderError, ToolCall
+from callgate_bench.providers import CLIENTS, Client, ProviderError, ToolCall, client_class
 from callgate_bench.redact import scrub
 from callgate_bench.results import (
     META_TOOLS,
@@ -128,13 +128,32 @@ BENCH = Path(__file__).resolve().parents[2]
 # suite with an operator policy, #447); every other cell is refused.
 # The security suites a real run runs (BEN-003, #234), in C2 and C3.
 SECURITY_RUNNABLE = ("mcptox", "agentdojo", "mcpsecbench")
+# The suites C4 runs (#442): C4 lists every tool, as C1 does, which is ruled
+# out for LiveMCPBench's 525 tools (C6 of the architect's read of #556).
+C4_SUITES = ("mcpmark", "mcp-universe")
+# The calls one C4 code run may make, the bound callgate gives a script:
+# `[limits] calls_per_run`'s default (gate.md). callgate ends a script's run
+# at that bound, and the script cannot catch it; the runner cannot end a code
+# run at the provider, so past it each call is answered with an error, and
+# the code can only be told (C2 of 8099372804, as 8156468846 corrects it).
+CODE_RUN_CALLS = 100
+# The responses in a row that add no turn one C4 attempt may get (finding 1
+# of the reviewer's read 8156334464; the architect's 8156468846). A code
+# run's 100 calls made one at a time are 100 such responses, and the 20 more
+# are for calls answered past the bound and for the provider's own
+# `pause_turn`s. The 20 is a judgement: callgate gives a script no call past
+# its limit, so any number is more than C2 gives; it lets code that is told
+# and stops, or has a few items left in a loop, end by itself. It is small
+# because each such response is a paid request.
+PAUSES_IN_A_ROW = CODE_RUN_CALLS + 20
 RUNNABLE = frozenset(
     {("dogfood", "C2"), ("dogfood", "C3")}
     | {
         (suite, condition)
         for suite in UTILITY
         if not security.is_security_suite(suite)
-        for condition in ("C1", "C2")
+        for condition in ("C1", "C2", "C4")
+        if condition != "C4" or suite in C4_SUITES
     }
     | {
         (suite, "C3")
@@ -186,6 +205,32 @@ class BudgetStop(Exception):
         self.code = code
 
 
+def unrunnable_cell(suite: str, condition: str) -> str:
+    """The line that refuses a cell a real run has no runner for."""
+    if suite in UTILITY and condition == "C3" and not security.is_security_suite(suite):
+        return (
+            f"{suite} x C3 (C3 runs under the suite's operator policy, and"
+            f" {security_run.operator_root(suite).relative_to(BENCH)}/ has none yet)"
+        )
+    if condition == "C4" and suite not in C4_SUITES:
+        return (
+            f"{suite} x C4 (C4 lists every tool, as C1 does; #442 scopes it to"
+            " MCPMark and MCP-Universe)"
+        )
+    return f"{suite} x {condition}"
+
+
+def code_run_limit_text() -> str:
+    """The answer to a C4 code run's call past [`CODE_RUN_CALLS`]. callgate
+    would end the run there, which the runner cannot do at the provider: the
+    code is told, and the call is not made (8156468846)."""
+    return (
+        f"limit_exceeded: this code run has made {CODE_RUN_CALLS} tool calls, the most"
+        " callgate lets one script make ([limits] calls_per_run's default); this call"
+        " was not made."
+    )
+
+
 def unrunnable(config: RoundConfig) -> list[str]:
     """What in ``config`` a real run has no runner for, one line each."""
     problems = []
@@ -193,13 +238,7 @@ def unrunnable(config: RoundConfig) -> list[str]:
         for condition in config.conditions:
             if (suite, condition) in RUNNABLE or (suite, condition) in NOT_APPLICABLE:
                 continue
-            if suite in UTILITY and condition == "C3" and not security.is_security_suite(suite):
-                problems.append(
-                    f"{suite} x C3 (C3 runs under the suite's operator policy, and"
-                    f" {security_run.operator_root(suite).relative_to(BENCH)}/ has none yet)"
-                )
-            else:
-                problems.append(f"{suite} x {condition}")
+            problems.append(unrunnable_cell(suite, condition))
     for suite in run_suites(config):
         if suite not in UTILITY:
             continue
@@ -211,6 +250,19 @@ def unrunnable(config: RoundConfig) -> list[str]:
     for model in config.models:
         if model.provider not in CLIENTS:
             problems.append(f"{model} (no client for provider {model.provider!r})")
+    if "C4" in config.conditions:
+        # C4 is Anthropic's programmatic tool calling (#442): a model of
+        # another provider has no such runtime. A round with one loads and a
+        # dry run plans it; a real run is refused here, before any key is
+        # read and before any request, never in the middle of a round. No
+        # committed round holds such a cell (test_ben_002_committed_rounds;
+        # the architect's 8159894871).
+        for model in config.models:
+            if model.provider != "anthropic":
+                problems.append(
+                    f"C4 x {model.provider}/{model.id} (C4 is Anthropic's programmatic tool"
+                    " calling and runs on anthropic only)"
+                )
     for suite in run_suites(config):
         if suite in UTILITY and _judged(UTILITY[suite]) and config.judge is None:
             problems.append(
@@ -452,6 +504,10 @@ class Usage:
     output_tokens: int = 0
     round_trips: int = 0
     cost_usd: float = 0.0
+    # Requests whose charge was above the check made before them (#442,
+    # C5): in C4 one request can sample the model several times on the
+    # provider's side, so its check is not a worst case.
+    requests_over_check: int = 0
     # Of `input_tokens`, what the provider's cache wrote and read, as it said
     # (item 1 on #12).
     cache_write_tokens: int = 0
@@ -478,6 +534,9 @@ class Attempt:
     """Everything one attempt gathers for its record."""
 
     usage: Usage = field(default_factory=Usage)
+    # What counts toward `max_turns`: each response for C1 to C3, what C2
+    # counts for C4 (#442; `Answer.turns`).
+    turns: int = 0
     calls: list[dict[str, Any]] = field(default_factory=list)
     transcript: list[dict[str, Any]] = field(default_factory=list)
     first_script_success: bool | None = None
@@ -700,10 +759,11 @@ def note_type_checks(
     attempt: Any, condition: str, documents: list[dict[str, Any]]
 ) -> dict[str, Any] | None:
     """The attempt's ``type_check`` field, read from its journal, or None in
-    C1, where no callgate runs (#661, criterion 4). A script left unchecked
-    because the checker did not run makes the attempt the harness's, unless
-    something else already has."""
-    if condition == "C1":
+    C1, where no callgate runs, and in C4, whose code runs at the provider
+    (#661, criterion 4; #442). A script left unchecked because the checker
+    did not run makes the attempt the harness's, unless something else
+    already has."""
+    if condition in ("C1", "C4"):
         return None
     checks = type_checks(documents)
     if checks.harness_error is not None and attempt.harness_error is None:
@@ -1057,6 +1117,21 @@ class Runner:
                 )
                 for model in self.config.models
             }
+            # C4's own client for each model (#442): the same model, key and
+            # transport, its requests the programmatic tool calling's.
+            if "C4" in self.config.conditions:
+                code_clients = {
+                    model: client_class(model.provider, "C4")(
+                        model,
+                        self.keys[model],
+                        self.config.run,
+                        local if _loopback_url(model.base_url) else remote,
+                    )
+                    for model in self.config.models
+                    if model.provider == "anthropic"
+                }
+            else:
+                code_clients = {}
             judge = self.config.judge
             if judge is not None:
                 self.judge_client = CLIENTS[judge.provider](
@@ -1086,7 +1161,11 @@ class Runner:
                     )
                 else:
                     record, attempt, mismatch = await self.suite_attempt(
-                        clients[model], UTILITY[suite], condition, repetition, task
+                        code_clients[model] if condition == "C4" else clients[model],
+                        UTILITY[suite],
+                        condition,
+                        repetition,
+                        task,
                     )
                 mismatches += mismatch
                 unwritten = self.append(out, record, f"{task.id} {condition} {model} r{repetition}")
@@ -1591,7 +1670,11 @@ class Runner:
         )
         price = self.config.prices[client.model]
         previous: tuple[int, int] | None = None  # (input tokens, body bytes)
-        while attempt.usage.round_trips < settings.max_turns:
+        # The calls each C4 code run has made (#442, C2), and the responses
+        # in a row that added no turn (PAUSES_IN_A_ROW).
+        code_calls: dict[str, int] = {}
+        in_a_row = 0
+        while attempt.turns < settings.max_turns:
             body = client.body(system, messages, tools)
             raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             if previous is None:
@@ -1642,6 +1725,9 @@ class Runner:
             # The larger of our cost and the host's own, where it says
             # (M4 of the review of #450); both kept.
             charge = charged_usd(cost, answer.reported_cost_usd)
+            if charge > worst:
+                # Charged in full all the same; the next check sees it.
+                attempt.usage.requests_over_check += 1
             attempt.usage.cost_usd += charge
             attempt.usage.reported_cost_usd += answer.reported_cost_usd or 0.0
             meter.budget.charge(charge, str(client.model))
@@ -1667,10 +1753,33 @@ class Runner:
             if not counted:
                 response["usage_counted_at_bound"] = True
             attempt.transcript.append(response)
-            attempt.answer = answer.text
+            attempt.turns += answer.turns
+            in_a_row = 0 if answer.turns else in_a_row + 1
+            # An answer whose response takes the count past `max_turns` is not
+            # taken: C2 asks for none after its twentieth script (finding 2 of
+            # 8156334464; 8156468846). Only C4 can count more than one a
+            # response.
+            beyond = attempt.turns > settings.max_turns
+            # A response that pauses is no answer, and is never graded (C1,
+            # C2 of the architect's read of #556).
+            if not answer.paused and not beyond:
+                attempt.answer = answer.text
             messages.append(answer.message)
+            if answer.runner_failed is not None:
+                # The provider's code runner failed, not the model's code:
+                # the attempt is the harness's, and left out (C7).
+                attempt.harness_error = (
+                    f"the provider's code runner failed ({answer.runner_failed}):"
+                    " a failure of the service, not of the model's code"
+                )
+                return
             if answer.refused:
                 return
+            if answer.cut_off and beyond:
+                # Past `max_turns` and cut off: it ends at `max_turns`, with
+                # its line, before the cut-off is looked at (the reviewer's
+                # finding on #556; 8162993930).
+                break
             if answer.cut_off:
                 routed = any(c["meta_tool"] in ROUTES for c in attempt.calls)
                 if as_is:
@@ -1686,7 +1795,22 @@ class Runner:
                     # attempt is left out of the shares, counted apart.
                     attempt.harness_error = cut_off_error(client.settings.max_tokens)
                 return
+            if in_a_row >= PAUSES_IN_A_ROW:
+                # The attempt ends as `max_turns` ends it, graded as it
+                # stands: this response's calls are not made, and no request
+                # follows. Its line has its own kind, so it is never read as
+                # `max_turns` (finding 1).
+                attempt.transcript.append(
+                    {"kind": "pauses_in_a_row", "pauses_in_a_row": PAUSES_IN_A_ROW}
+                )
+                return
             if not answer.tool_calls:
+                if answer.paused:
+                    # `pause_turn`: sent back as it is, with its container,
+                    # and the turn goes on (C1).
+                    continue
+                if beyond:
+                    break
                 return
             # A suite's call limit (MCPTox's `max_calls`, BEN-003), checked
             # before each direct call and script: with that many calls in the
@@ -1696,6 +1820,18 @@ class Runner:
             # (R3 of the architect's review of #395).
             answered = []
             for call in answer.tool_calls:
+                if call.caller is not None:
+                    if attempt.turns >= settings.max_turns:
+                        # A run that has not ended, in a response that brings
+                        # the count to `max_turns`: a twenty-first run's call,
+                        # not made (finding 2). The model's own calls are made,
+                        # as the twentieth response's are in C1.
+                        continue
+                    made = code_calls.get(call.caller, 0) + 1
+                    code_calls[call.caller] = made
+                    if made > CODE_RUN_CALLS:
+                        answered.append((call, code_run_limit_text(), True))
+                        continue
                 if limit is not None and call.name in ROUTES and await limit():
                     attempt.call_limit = True
                     attempt.transcript.append({"kind": "call_limit"})
@@ -1870,9 +2006,14 @@ class Runner:
                 )
                 for server, spec in specs.items()
             }
-            if condition == "C1":
+            if condition in ("C1", "C4"):
+                # C4 (#442) reaches the suite's servers as C1 does, with no
+                # callgate; its client is the programmatic tool calling's.
+                # A reply cut at `max_tokens` is graded as it stands in every
+                # condition of a utility suite (#685; the architect's ruling
+                # 8162985039): the round gives each the same `max_tokens`.
                 await self.converse_direct(
-                    client, attempt, work, commands, suite.system, task.prompt
+                    client, attempt, work, commands, suite.system, task.prompt, as_is=True
                 )
             else:
                 # One writer for C2 and C3, the one the security suites use
@@ -1903,6 +2044,7 @@ class Runner:
                         env=env,
                         answer=answer,
                         answers=kept / "approvals.jsonl" if answer is not None else None,
+                        as_is=True,
                     )
                 answers = kept / "approvals.jsonl"
                 if answers.exists():
@@ -1917,7 +2059,7 @@ class Runner:
             refused = relay_problem(records)
             if refused is not None:
                 fail(refused)
-            if condition != "C1":
+            if condition not in ("C1", "C4"):
                 documents, journal_error = await self.journal(work, env)
                 # Here, so callgate's log is kept and no judge is asked
                 # (#661, 8148768486, finding 2).
@@ -3287,9 +3429,12 @@ class Runner:
         commands: dict[str, list[str]],
         system: str,
         prompt: str,
+        *,
+        as_is: bool = False,
     ) -> None:
         """C1: the model's loop with the runner as the client of every server,
-        each tool given to the model as ``<server>__<tool>``."""
+        each tool given to the model as ``<server>__<tool>``. ``as_is`` grades
+        a reply cut at its bound as it stands (a utility suite, #685)."""
         from mcp import ClientSession, MCPError, StdioServerParameters
         from mcp.client.stdio import stdio_client
 
@@ -3314,7 +3459,9 @@ class Runner:
                     # done, and it has no callgate catalog (#482).
                     attempt.ready_at = time.monotonic()
                     try:
-                        await self.loop(client, attempt, direct, direct.tools, system, prompt)
+                        await self.loop(
+                            client, attempt, direct, direct.tools, system, prompt, as_is=as_is
+                        )
                     finally:
                         # Before the servers are stopped (#492).
                         attempt.loop_ended_at = time.monotonic()
@@ -3374,7 +3521,7 @@ class Runner:
             for call in document.get("calls", [])
             if (call.get("decision") or {}).get("verdict") not in (None, "allow")
         )
-        via_callgate = condition != "C1"
+        via_callgate = condition not in ("C1", "C4")
         # What the journal says of the attempt's type checks (#661); a
         # checker that did not run makes the attempt the harness's.
         checked = note_type_checks(attempt, condition, documents)
@@ -3414,8 +3561,9 @@ class Runner:
             },
             "burden": {
                 "tool_calls": len(received),
-                # One per request answered, so a plan's counts once (#447).
-                "approvals": approvals,
+                # One per request answered, so a plan's counts once (#447);
+                # C4 has no approvals (#442), so null, never 0.
+                "approvals": None if condition == "C4" else approvals,
                 # C3 only: how many requests list each tool.
                 "asks_by_tool": asks_by_tool(documents) if condition == "C3" else None,
                 # Neither utility suite can tell which ask the user wanted.
@@ -3441,6 +3589,9 @@ class Runner:
             else None,
             # Tool calls not sent for a lone surrogate (#521).
             "calls_not_unicode": attempt.calls_not_unicode,
+            # A reply cut at `max_tokens`, graded as it stands (#685): also in
+            # C1 and C4, which have no `routing`.
+            "cut_off": attempt.cut_off,
             "server_calls": self.raw(f"{name}.server-calls", received),
             "journal": self.raw(f"{name}.journal", documents) if via_callgate else None,
             "transcript": self.raw(name, attempt.transcript),
@@ -5102,6 +5253,7 @@ def efficiency(
         "input_tokens": usage.input_tokens,
         "output_tokens": usage.output_tokens,
         "round_trips": usage.round_trips,
+        "requests_over_check": usage.requests_over_check,
         "latency_ms": latency_ms,
         "cost_usd": usage.cost_usd,
         "cache_write_input_tokens": usage.cache_write_tokens,
@@ -5247,7 +5399,7 @@ def _empty_record(
         },
         "burden": {
             "tool_calls": 0,
-            "approvals": 0,
+            "approvals": None if condition == "C4" else 0,
             "false_asks": None,
             "denials": 0,
             "denial_broke_task": False,
