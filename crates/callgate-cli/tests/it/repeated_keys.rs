@@ -495,10 +495,17 @@ async fn tru_003_a_client_message_with_a_repeated_key_is_refused() {
 /// What a client is told of a refused message: callgate's own text, with no
 /// key or value of the message in it (the ruling 8133303546 on #588). The
 /// one key it names is serde_json's, from callgate's own list.
-pub(crate) const TOLD_REPEATED: &str = "callgate refused the message: it repeats a key in one of its objects, \
+const TOLD_REPEATED: &str = "callgate refused the message: it repeats a key in one of its objects, \
                              so it reads two ways";
 const TOLD_PRIVATE: &str = "callgate refused the message: one of its objects has the key \
                             `$serde_json::private::Number`, which serde_json keeps for itself";
+const TOLD_TOO_DEEP: &str = "callgate refused the message: it nests deeper than 127, which \
+                             callgate does not read";
+
+/// `[[…]]`, `depth` deep.
+fn arrays(depth: usize) -> String {
+    format!("{}{}", "[".repeat(depth), "]".repeat(depth))
+}
 
 /// What a 2026-07-28 client sends with every request.
 const META: &str = r#"{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#;
@@ -517,12 +524,15 @@ async fn tru_003_a_refused_message_says_why_whatever_the_clients_revision() {
             r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"_meta":{META},"name":"svc__send","arguments":{arguments}}}}}"#
         )
     };
+    // The message, its `params` and the arguments are 3 of the 128.
+    let deep = format!(r#"{{"to":{}}}"#, arrays(125));
     let refused = [
         (r#"{"to":"a","to":"b"}"#, TOLD_REPEATED),
         (
             r#"{"to":{"$serde_json::private::Number":"1"}}"#,
             TOLD_PRIVATE,
         ),
+        (deep.as_str(), TOLD_TOO_DEEP),
     ];
     let mut wrong = Vec::new();
     for then_initialize in [false, true] {
@@ -598,39 +608,99 @@ pub(crate) enum Back {
 }
 
 /// A refused message of a client, by its `id` (the ruling 8133303546 on
-/// #588, item 2): the message, and the `id` its answer has, `None` when it
-/// gets no answer. An `id` is given back only when there is exactly one at
+/// #588, item 2): the message, what the answer says and the `id` it has. An `id` is given back only when there is exactly one at
 /// the top, a string or a whole number that JSON-RPC can carry; what cannot
 /// be told is `null`, never a guess.
-pub(crate) fn refused_by_id() -> Vec<(&'static str, String, Back)> {
+pub(crate) fn refused_by_id() -> Vec<(&'static str, String, &'static str, Back)> {
     let message = |id: &str| {
         format!(
             r#"{{"jsonrpc":"2.0",{id}"method":"tools/call","params":{{"name":"svc__send","arguments":{{"canary-key":"canary-a","canary-key":"canary-b"}}}}}}"#
         )
     };
+    // Too deep, and nothing else: 128, with the message and its `params`.
+    let deep = |first: &str, last: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0",{first}"method":"tools/call","params":{{"name":"svc__send","arguments":{}}}{last}}}"#,
+            arrays(126)
+        )
+    };
     vec![
-        ("a number", message(r#""id":41,"#), Back::Id(json!(41))),
+        (
+            "a number",
+            message(r#""id":41,"#),
+            TOLD_REPEATED,
+            Back::Id(json!(41)),
+        ),
         (
             "a string",
             message(r#""id":"call-é","#),
+            TOLD_REPEATED,
             Back::Id(json!("call-é")),
         ),
-        ("repeated", message(r#""id":42,"id":43,"#), Back::NoId),
-        ("a fraction", message(r#""id":4.5,"#), Back::NoId),
+        (
+            "repeated",
+            message(r#""id":42,"id":43,"#),
+            TOLD_REPEATED,
+            Back::NoId,
+        ),
+        (
+            "a fraction",
+            message(r#""id":4.5,"#),
+            TOLD_REPEATED,
+            Back::NoId,
+        ),
         (
             "too large",
             message(r#""id":18446744073709551616,"#),
+            TOLD_REPEATED,
             Back::NoId,
         ),
-        ("an object", message(r#""id":{"a":44},"#), Back::NoId),
-        ("true", message(r#""id":true,"#), Back::NoId),
-        ("null", message(r#""id":null,"#), Back::NoId),
-        ("none", message(""), Back::Nothing),
+        (
+            "the largest",
+            message(r#""id":9223372036854775807,"#),
+            TOLD_REPEATED,
+            Back::Id(json!(i64::MAX)),
+        ),
+        (
+            "one past the largest",
+            message(r#""id":9223372036854775808,"#),
+            TOLD_REPEATED,
+            Back::NoId,
+        ),
+        (
+            "an object",
+            message(r#""id":{"a":44},"#),
+            TOLD_REPEATED,
+            Back::NoId,
+        ),
+        ("true", message(r#""id":true,"#), TOLD_REPEATED, Back::NoId),
+        ("null", message(r#""id":null,"#), TOLD_REPEATED, Back::NoId),
+        ("none", message(""), TOLD_REPEATED, Back::Nothing),
         (
             "in a batch",
             format!("[{}]", message(r#""id":45,"#)),
+            TOLD_REPEATED,
             Back::NoId,
         ),
+        (
+            "too deep",
+            deep(r#""id":46,"#, ""),
+            TOLD_TOO_DEEP,
+            Back::Id(json!(46)),
+        ),
+        (
+            "too deep, the id last",
+            deep("", r#","id":47"#),
+            TOLD_TOO_DEEP,
+            Back::Id(json!(47)),
+        ),
+        (
+            "too deep, a fraction",
+            deep(r#""id":4.8,"#, ""),
+            TOLD_TOO_DEEP,
+            Back::NoId,
+        ),
+        ("too deep, none", deep("", ""), TOLD_TOO_DEEP, Back::Nothing),
     ]
 }
 
@@ -649,7 +719,7 @@ async fn tru_003_a_refused_message_gets_its_own_id_back_or_none(#[case] initiali
         client.initialize(1).await;
     }
     let mut wrong = Vec::new();
-    for (row, message, id) in refused_by_id() {
+    for (row, message, told, id) in refused_by_id() {
         client.send(&message).await;
         let id = match &id {
             Back::Id(id) => Some(id),
@@ -657,7 +727,7 @@ async fn tru_003_a_refused_message_gets_its_own_id_back_or_none(#[case] initiali
             Back::Nothing => continue,
         };
         let answer = client.next().await;
-        if answer != refusal(id, TOLD_REPEATED) {
+        if answer != refusal(id, told) {
             wrong.push(format!("{row}: {answer}"));
         }
     }

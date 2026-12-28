@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
 use crate::message_bound::{AT_ONCE, Project, Serve, SmallListing, text};
-use crate::repeated_keys::{Back, TOLD_REPEATED, refusal, refused_by_id};
+use crate::repeated_keys::{Back, refusal, refused_by_id};
 
 /// The project's directory and its home, from the command that serves it.
 fn paths(project: &Project) -> (PathBuf, PathBuf) {
@@ -862,14 +862,14 @@ async fn tru_003_serve_http_answers_a_refused_message_as_stdio_does() {
     let (mut child, authority) = serve_http(&project).await;
     let mut wrong = Vec::new();
     for headers in ["", "MCP-Protocol-Version: 2026-07-28\r\n"] {
-        for (row, message, id) in refused_by_id() {
+        for (row, message, told, id) in refused_by_id() {
             let (status, body) = post(&authority, headers, message.as_bytes()).await;
             let answer: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
             let id = match &id {
                 Back::Id(id) => Some(id),
                 Back::NoId | Back::Nothing => None,
             };
-            let expected = refusal(id, TOLD_REPEATED);
+            let expected = refusal(id, told);
             if (status, &answer) != (400, &expected) {
                 wrong.push(format!("{row}, {headers:?}: {status} {body}"));
             }
