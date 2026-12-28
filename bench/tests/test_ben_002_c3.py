@@ -14,10 +14,10 @@ for docker that runs the fake servers, and the real callgate.
    answers every ask, a plan's included; an ask nobody answered is a
    `harness_error`, never a model failure.
 5. **The record counts them** (criterion 5): `burden.approvals`, one per
-   request, so a plan counts once; `burden.asks_by_tool`, how many requests
-   list each tool, from the run's `approval` records (addition A of the
-   architect's review on #447; a plan is one request that lists the tools
-   of its calls); `burden.false_asks` null, since neither suite can tell
+   request, so a plan counts once; `burden.asks_by_tool`, by tool, the sites
+   the requests asked about, from the run's `approval` records (addition A
+   of the architect's review on #447): a call request's one site, and each
+   `ask` site of a plan, not the allowed sites it shows (point 6 of #686); `burden.false_asks` null, since neither suite can tell
    which ask the user wanted; and `approval_wait_ms`, the asks' wait (#445).
    The asks by deciding rule wait for #528 (`asked` in `runs show`), so no
    test here pins them.
@@ -198,11 +198,14 @@ def _approvals(documents: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _asks_by_tool(approvals: list[dict[str, Any]]) -> dict[str, int]:
-    """How many of the `approvals` records list each tool among their items."""
+    """By tool, the sites the `approvals` records asked about: a call
+    request's one site, and each `ask` site of a plan (point 6 of #686)."""
     counted: dict[str, int] = {}
     for approval in approvals:
-        for tool in {item["tool"] for item in approval["items"]}:
-            counted[tool] = counted.get(tool, 0) + 1
+        for item in approval["items"]:
+            if approval["kind"] == "plan" and item["verdict"] != "ask":
+                continue
+            counted[item["tool"]] = counted.get(item["tool"], 0) + 1
     return counted
 
 
@@ -286,11 +289,11 @@ def test_ben_002_c3_a_plans_approval_counts_once(
     assert approvals[0]["response"] == "approved", approvals
     assert len(_calls(documents, "filesystem.write_file")) == len(solution())
     assert record["burden"]["approvals"] == 1, record["burden"]
-    # By tool: the one request lists the tools of its calls, each once.
+    # By tool: the one request asked about each write, and the allowed
+    # `create_directory` it shows is no ask (point 6 of #686).
     by_tool = record["burden"]["asks_by_tool"]
     assert by_tool == _asks_by_tool(approvals), record["burden"]
-    assert by_tool.get("filesystem.write_file") == 1, record["burden"]
-    assert set(by_tool.values()) == {1}, record["burden"]
+    assert by_tool == {"filesystem.write_file": len(solution())}, record["burden"]
 
 
 @pytest.mark.serial  # #532: holds a time bound (a 2 s expiry decides its result)
