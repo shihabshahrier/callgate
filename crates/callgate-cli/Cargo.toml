@@ -47,7 +47,7 @@ serde_json.workspace = true
 sha2.workspace = true
 # The runtime for `callgate serve` and its stop signals; the secret stores'
 # async operations run on it too.
-tokio = { workspace = true, features = ["rt-multi-thread", "signal", "macros", "process"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "signal", "macros"] }
 # `bench` finds the harness by the project its `pyproject.toml` names (#40).
 toml.workspace = true
 # `callgate serve`'s logs on stderr (#103): the start line, and the
@@ -62,9 +62,8 @@ callgate-proto.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # `serve`'s re-exec without its env-backend secrets (#111): the pipe that
-# hands them over, and its close-on-exec flags, without unsafe code. `signal`:
-# `bench` passes a SIGTERM on to the harness (#40).
-nix = { workspace = true, features = ["fs", "signal"] }
+# hands them over, and its close-on-exec flags, without unsafe code.
+nix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 assert_cmd.workspace = true

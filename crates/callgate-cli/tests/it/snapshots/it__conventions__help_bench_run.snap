@@ -26,5 +26,5 @@ harness's, --json included. `callgate bench run -- --help` is the harness's help
 
 Exit status:
   0 to 11  the harness's own (bench/README.md)
-  1        also: no harness or no uv, or a signal ended the harness
+  1        also: no harness or no uv
   2        also: usage error

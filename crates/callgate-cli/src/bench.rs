@@ -2,13 +2,13 @@
 //! harness's own `bench run` or `bench report` (`bench/`, the project
 //! `callgate-bench`) with uv, in the harness's locked environment, against
 //! the callgate that was run. It adds nothing to what they do: the
-//! arguments, the streams, the environment and the exit code are the
-//! harness's (the architect's criteria, 8109421157).
+//! arguments, the streams, the environment, the signals and the exit status
+//! are the harness's (the architect's criteria, 8109421157 and 8158545381).
 
 use std::ffi::{OsStr, OsString};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::{ExitCode, ExitStatus};
+use std::process::ExitCode;
 
 use clap::{Arg, ArgMatches, Command, value_parser};
 use serde_json::json;
@@ -38,7 +38,7 @@ harness's, --json included. `callgate bench run -- --help` is the harness's help
 
 Exit status:
   0 to 11  the harness's own (bench/README.md)
-  1        also: no harness or no uv, or a signal ended the harness
+  1        also: no harness or no uv
   2        also: usage error";
 
 /// `bench` as its help shows it and its usage errors are written.
@@ -150,16 +150,7 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
     let started = harness(flag, std::env::var_os(HARNESS_VARIABLE).as_deref())
         .and_then(|harness| start(&harness, name, &arguments));
     let failure = match started {
-        Ok(status) => match status.code() {
-            Some(code) => return ExitCode::from(u8::try_from(code).unwrap_or(1)),
-            None => {
-                errln!(
-                    "callgate bench {name}: {}: the harness was ended by a signal ({status})",
-                    output.label("error")
-                );
-                return ExitCode::FAILURE;
-            }
-        },
+        Ok(code) => return code,
         Err(failure) => failure,
     };
     errln!(
@@ -229,9 +220,10 @@ fn project_name(project: &toml::Table) -> Option<&str> {
     project.get("project")?.get("name")?.as_str()
 }
 
-/// Runs `bench <name> <arguments>` of the harness in `dir` to its end.
-fn start(dir: &Path, name: &str, arguments: &[&OsString]) -> Result<ExitStatus, Failure> {
-    let mut uv = tokio::process::Command::new("uv");
+/// Starts `bench <name> <arguments>` of the harness in `dir`. Returns only
+/// when it did not start (on Unix), or with its exit code.
+fn start(dir: &Path, name: &str, arguments: &[&OsString]) -> Result<ExitCode, Failure> {
+    let mut uv = std::process::Command::new("uv");
     uv.args(["run", "--project"])
         .arg(dir)
         .args(["--locked", "bench", name])
@@ -241,96 +233,32 @@ fn start(dir: &Path, name: &str, arguments: &[&OsString]) -> Result<ExitStatus, 
             .map_err(|error| Failure::io(format!("cannot find this callgate's path: {error}")))?;
         uv.env(BINARY_VARIABLE, callgate);
     }
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| Failure::io(format!("cannot start a runtime: {error}")))?
-        .block_on(async {
-            // Before the harness starts, so no signal ends callgate alone.
-            let mut signals = Signals::new()
-                .map_err(|error| Failure::io(format!("cannot watch for signals: {error}")))?;
-            let mut child = uv.spawn().map_err(|error| match error.kind() {
-                std::io::ErrorKind::NotFound => Failure {
-                    code: codes::UV_NOT_FOUND,
-                    message: "uv is not on PATH; the benchmark harness runs with it \
-                              (https://docs.astral.sh/uv/)"
-                        .to_owned(),
-                },
-                _ => Failure::io(format!("cannot start uv: {error}")),
-            })?;
-            loop {
-                tokio::select! {
-                    ended = child.wait() => {
-                        return ended
-                            .map_err(|error| Failure::io(format!("cannot wait for uv: {error}")));
-                    }
-                    () = signals.terminated() => terminate(&child),
-                }
-            }
-        })
+    become_it(uv).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => Failure {
+            code: codes::UV_NOT_FOUND,
+            message: "uv is not on PATH; the benchmark harness runs with it \
+                      (https://docs.astral.sh/uv/)"
+                .to_owned(),
+        },
+        _ => Failure::io(format!("cannot start uv: {error}")),
+    })
 }
 
-/// The signals that would end callgate while the harness runs. A terminal
-/// sends Ctrl-C to the harness too, which ends its round by its own rules,
-/// so callgate only waits for it. SIGTERM comes to callgate alone.
+/// Replaces this process with `uv`. So there is no second process to be left
+/// behind: every signal, a closed stream and the exit status are the
+/// harness's own (8158545381).
 #[cfg(unix)]
-struct Signals {
-    interrupt: tokio::signal::unix::Signal,
-    terminate: tokio::signal::unix::Signal,
+fn become_it(mut uv: std::process::Command) -> std::io::Result<ExitCode> {
+    use std::os::unix::process::CommandExt as _;
+
+    Err(uv.exec())
 }
 
-#[cfg(unix)]
-impl Signals {
-    fn new() -> std::io::Result<Self> {
-        use tokio::signal::unix::{SignalKind, signal};
-        Ok(Self {
-            interrupt: signal(SignalKind::interrupt())?,
-            terminate: signal(SignalKind::terminate())?,
-        })
-    }
-
-    /// Resolves at a SIGTERM; a Ctrl-C is taken and left at that.
-    async fn terminated(&mut self) {
-        loop {
-            tokio::select! {
-                _ = self.interrupt.recv() => {}
-                _ = self.terminate.recv() => return,
-            }
-        }
-    }
-}
-
-/// Sends the harness the SIGTERM callgate got.
-#[cfg(unix)]
-fn terminate(child: &tokio::process::Child) {
-    use nix::sys::signal::{Signal, kill};
-
-    // `id` is `None` once the child was waited for, so its number is its own.
-    if let Some(pid) = child.id().and_then(|pid| i32::try_from(pid).ok()) {
-        let _ = kill(nix::unistd::Pid::from_raw(pid), Signal::SIGTERM);
-    }
-}
-
-/// As on Unix: a console sends Ctrl-C to the harness too. Nothing is passed
-/// on, since there is no SIGTERM.
+/// There is no `exec` here: waits for `uv`. A console sends Ctrl-C to both.
 #[cfg(not(unix))]
-struct Signals;
-
-#[cfg(not(unix))]
-impl Signals {
-    #[allow(clippy::unnecessary_wraps)]
-    fn new() -> std::io::Result<Self> {
-        Ok(Self)
-    }
-
-    async fn terminated(&mut self) {
-        loop {
-            if tokio::signal::ctrl_c().await.is_err() {
-                std::future::pending::<()>().await;
-            }
-        }
-    }
+fn become_it(mut uv: std::process::Command) -> std::io::Result<ExitCode> {
+    let code = uv.status()?.code();
+    Ok(ExitCode::from(
+        code.and_then(|code| u8::try_from(code).ok()).unwrap_or(1),
+    ))
 }
-
-#[cfg(not(unix))]
-fn terminate(_child: &tokio::process::Child) {}
