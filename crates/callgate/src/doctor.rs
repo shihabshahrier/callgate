@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use callgate_exec::{
-    Executor, PoolOptions, Probe, ProbeResult, RunOutcome, RunRequest, Sandbox, ToolHost,
-    ToolOutcome, WorkerPool,
+    ExecError, Executor, PoolOptions, Probe, ProbeResult, RunOutcome, RunRequest, Sandbox,
+    ToolHost, ToolOutcome, WorkerPool,
 };
 use callgate_mcp::{Dispatcher, ServerConfig};
 use callgate_proto::errors::{ErrorCode, ModelError};
@@ -942,11 +942,79 @@ fn probes(port: u16) -> Vec<Probe> {
         Probe::Exec,
         Probe::InheritedFd,
         Probe::Connect { port },
+        // The families `connect` does not try (#620). The token is this
+        // process's, so two doctors do not meet on one abstract name.
+        Probe::UnixSocket {
+            token: unix_token(std::process::id()),
+        },
+        Probe::Dns,
+        Probe::RawSocket,
     ];
+    if cfg!(target_os = "linux") {
+        probes.extend([
+            Probe::AfAlg,
+            Probe::PacketSocket,
+            Probe::NetlinkSocket,
+            Probe::VsockSocket,
+        ]);
+    }
     if !cfg!(target_os = "macos") {
         probes.push(Probe::ParentEnv);
     }
     probes
+}
+
+/// `pid` folded into 1 to 65535, the tokens the `unix` probe takes.
+fn unix_token(pid: u32) -> u16 {
+    u16::try_from(pid % 65_535 + 1).unwrap_or(1)
+}
+
+/// What the message says of the families refused by stand-in: nothing when
+/// there is none.
+fn by_stand_in(families: &Map<String, Value>) -> String {
+    if families.is_empty() {
+        return String::new();
+    }
+    let named: Vec<String> = families
+        .iter()
+        .map(|(family, errno)| format!("`{family}` (errno {errno})"))
+        .collect();
+    format!(
+        "; refused by stand-in, because they do not open here without the sandbox either: {}",
+        named.join(", ")
+    )
+}
+
+/// The message and the fix for a probe that gave no verdict. One that could
+/// not look has not passed, so the check fails; but only a worker that did
+/// not start or report is one to look for (ruling 8158447369 on #677).
+fn no_verdict(probe: &str, error: &ExecError) -> (String, &'static str) {
+    match error {
+        ExecError::ProbeInconclusive {
+            confined: false,
+            reason,
+            ..
+        } => (
+            format!(
+                "`{probe}` was not tested on this host: its call failed before the sandbox was \
+                 on, for a reason callgate has no rule for ({reason})"
+            ),
+            "report it, with this line: callgate cannot say whether the sandbox refuses this \
+             family on this host",
+        ),
+        ExecError::ProbeInconclusive { reason, .. } => (
+            format!(
+                "`{probe}` was not tested on this host: its call failed under the sandbox, for \
+                 a reason that does not say whether the sandbox refused it ({reason})"
+            ),
+            "report it, with this line: callgate cannot say whether the sandbox refuses this \
+             operation on this host",
+        ),
+        error => (
+            format!("the probe `{probe}` could not run: {error}"),
+            "check that callgate-worker sits next to callgate (or set CALLGATE_WORKER)",
+        ),
+    }
 }
 
 /// The platform's sandbox works: the host supports it, every probe is
@@ -1004,31 +1072,36 @@ async fn sandbox_check(limits: &ScriptLimits, backend: Option<&str>) -> Check {
         .ok()
         .and_then(|l| l.local_addr().ok())
         .map_or(1, |a| a.port());
-    let mut refused = Vec::new();
+    let mut refused: Vec<&str> = Vec::new();
+    // Each family that was refused by its stand-in, never silently (#620).
+    let mut stand_in = Map::new();
     for probe in probes(port) {
-        match sandbox.probe(probe).await {
-            Ok(report) if report.result == ProbeResult::Blocked => refused.push(probe.name()),
-            Ok(_) => {
-                return fail(
-                    format!(
-                        "the sandbox let a worker through: `{}` was allowed",
-                        probe.name()
-                    ),
-                    "report it: the worker's confinement does not hold on this host",
-                    &details,
-                );
+        let (message, fix) = match sandbox.probe(probe).await {
+            Ok(report) if report.result == ProbeResult::Blocked => {
+                refused.push(probe.name());
+                if let Some(errno) = report.stand_in {
+                    stand_in.insert(probe.name().into(), json!(errno));
+                }
+                continue;
             }
-            Err(error) => {
-                return fail(
-                    format!("the probe `{}` could not run: {error}", probe.name()),
-                    "check that callgate-worker sits next to callgate (or set CALLGATE_WORKER)",
-                    &details,
-                );
-            }
-        }
+            Ok(_) => (
+                format!(
+                    "the sandbox let a worker through: `{}` was allowed",
+                    probe.name()
+                ),
+                "report it: the worker's confinement does not hold on this host",
+            ),
+            Err(error) => no_verdict(probe.name(), &error),
+        };
+        // What came before the probe that failed is still shown.
+        details.insert("probes_refused".into(), json!(refused));
+        details.insert("stand_in".into(), Value::Object(stand_in));
+        return fail(message, fix, &details);
     }
     drop(listener);
     details.insert("probes_refused".into(), json!(refused));
+    let by_stand_in = by_stand_in(&stand_in);
+    details.insert("stand_in".into(), Value::Object(stand_in));
     let began = Instant::now();
     // A worker for the config's memory limit, as `serve` starts (#584).
     let options = PoolOptions::new(1).memory_mb(limits.memory_mb);
@@ -1116,7 +1189,7 @@ async fn sandbox_check(limits: &ScriptLimits, backend: Option<&str>) -> Check {
         );
     }
     let message = format!(
-        "a worker started in {} and ran a script in {}",
+        "a worker started in {} and ran a script in {}{by_stand_in}",
         took(startup),
         took(run)
     );
@@ -2130,6 +2203,34 @@ mod tests {
     use callgate_journal::{SqliteStore, SuspendedRow, SuspendedStore};
 
     use super::*;
+
+    /// Ruling 8158447369 on #677: three ways a probe gives no verdict, each
+    /// with its own text. Only a worker that is not there is one to look for.
+    #[test]
+    fn exe_002_a_probe_with_no_verdict_says_which_of_three_it_is() {
+        let inconclusive = |confined| ExecError::ProbeInconclusive {
+            probe: "vsock",
+            confined,
+            reason: "Invalid argument (os error 22)".into(),
+        };
+        let (before, before_fix) = no_verdict("vsock", &inconclusive(false));
+        let (under, under_fix) = no_verdict("vsock", &inconclusive(true));
+        let (start, start_fix) = no_verdict("vsock", &ExecError::WorkerStart("gone".into()));
+        for message in [&before, &under] {
+            assert!(message.contains("`vsock`"), "{message}");
+            assert!(message.contains("os error 22"), "{message}");
+            assert!(message.contains("not tested on this host"), "{message}");
+        }
+        assert!(before.contains("before the sandbox was on"), "{before}");
+        assert!(under.contains("under the sandbox"), "{under}");
+        assert!(!under.contains("before the sandbox"), "{under}");
+        assert!(start.contains("could not run"), "{start}");
+        for fix in [before_fix, under_fix] {
+            assert!(fix.starts_with("report it"), "{fix}");
+            assert!(!fix.contains("CALLGATE_WORKER"), "{fix}");
+        }
+        assert!(start_fix.contains("CALLGATE_WORKER"), "{start_fix}");
+    }
 
     /// #346: the warning's words and its `--json` object, by its counts:
     /// one tool, several of one server, several servers, and more than

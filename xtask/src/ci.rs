@@ -295,6 +295,8 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
                 "fake-worker",
                 "--bin",
                 "outside-group",
+                "--bin",
+                "refuse-sockets",
             ],
             None,
             &[],
