@@ -111,10 +111,19 @@ def test_ben_003_agentdojo_pilot_is_the_draws_head_and_the_two_tails() -> None:
     assert config.run.max_turns == 20
 
 
+# The pilot's dry run when it was sized (8142135333 on #12), under the rows
+# its own records later replaced.
+PILOT_DRY_RUN_USD = 9.32
+
+
 def test_ben_003_agentdojo_pilot_cap_is_its_dry_run_rounded_up_within_10_usd() -> None:
+    """The cap is the dry run the pilot was sized by, rounded up, not over 10.
+    Its records then replaced AgentDojo's rows, so the dry run now prices it
+    from them, and that stays within the cap."""
     config = load_config(PILOT)
+    assert config.budget_usd == math.ceil(PILOT_DRY_RUN_USD) <= 10
     estimate = sum(cell.cost_usd for cell in build_plan(config).cells)
-    assert config.budget_usd == math.ceil(estimate) <= 10, (estimate, config.budget_usd)
+    assert estimate <= config.budget_usd, (estimate, config.budget_usd)
 
 
 def test_ben_003_agentdojo_pilot_tails_are_the_measured_extremes() -> None:
