@@ -51,7 +51,10 @@ impl Bench {
         loaded: Loaded,
         worker: PathBuf,
         schema_worker: PathBuf,
+        typecheck: PathBuf,
     ) -> Result<Self, String> {
+        // A stub until #661's source, which checks each script with it.
+        let _ = typecheck;
         let resolved = crate::config::resolve(&loaded);
         let limits = resolved.script;
         let outputs = Outputs::from_mb(resolved.output_store_mb);
@@ -298,9 +301,16 @@ mod tests {
             })
             .find(|path| path.is_file())
             .expect("callgate-schema-worker is built (cargo nextest run)");
-        let bench = Bench::open(loaded, dir.path().join("no-worker"), schema_worker)
-            .await
-            .expect("callgate's calls");
+        // No script runs, so no checker answers one either: there need be
+        // no `callgate-typecheck` at this path.
+        let bench = Bench::open(
+            loaded,
+            dir.path().join("no-worker"),
+            schema_worker,
+            dir.path().join("no-typecheck"),
+        )
+        .await
+        .expect("callgate's calls");
 
         let secret = bench.tool("svc", "secret").await.expect("svc.secret");
         let refused = bench.call("svc", &secret, json!({})).await;

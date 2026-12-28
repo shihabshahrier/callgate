@@ -173,6 +173,9 @@ struct Built {
     /// CALLGATE_SCHEMA_WORKER, so `serve` does not look beside `callgate`,
     /// where an older build may have left one.
     schema_worker: PathBuf,
+    /// The type checker `serve` checks each script with (EXE-005), given to
+    /// it in CALLGATE_TYPECHECK, as the schema worker is (#661).
+    typecheck: PathBuf,
 }
 
 /// `callgate` as the suite runs it: in `dir`, with an empty environment
@@ -229,6 +232,8 @@ fn build_binaries(cargo: &Path, root: &Path) -> Result<Built, String> {
     Ok(Built {
         callgate: reported("callgate")?,
         schema_worker: reported("callgate-schema-worker")?,
+        // A stub until #661's source: the rows below fail on it.
+        typecheck: PathBuf::new(),
     })
 }
 
@@ -315,6 +320,12 @@ mod tests {
         cargo
     }
 
+    /// Where each stand-in build in `tmp` says it put the type checker
+    /// (#661).
+    fn checker(tmp: &Path) -> PathBuf {
+        tmp.join("elsewhere/debug/callgate-typecheck")
+    }
+
     /// A repository in `tmp`, with a stale `target/debug/callgate` and
     /// `callgate-schema-worker` when `stale`.
     fn repository(tmp: &Path, stale: bool) -> PathBuf {
@@ -339,7 +350,11 @@ mod tests {
         let worker = tmp.path().join("elsewhere/debug/callgate-schema-worker");
         let cargo = fake_cargo(
             tmp.path(),
-            &[("callgate", &callgate), ("callgate-schema-worker", &worker)],
+            &[
+                ("callgate", &callgate),
+                ("callgate-schema-worker", &worker),
+                ("callgate-typecheck", &checker(tmp.path())),
+            ],
             &[],
         );
         let built = build_binaries(&cargo, &root).expect("built");
@@ -356,7 +371,11 @@ mod tests {
         let worker = tmp.path().join("elsewhere/debug/callgate-schema-worker");
         let cargo = fake_cargo(
             tmp.path(),
-            &[("callgate", &callgate), ("callgate-schema-worker", &worker)],
+            &[
+                ("callgate", &callgate),
+                ("callgate-schema-worker", &worker),
+                ("callgate-typecheck", &checker(tmp.path())),
+            ],
             &[],
         );
         let built = build_binaries(&cargo, &root).expect("built");
@@ -373,7 +392,11 @@ mod tests {
         let worker = tmp.path().join("elsewhere/debug/callgate-schema-worker");
         let cargo = fake_cargo(
             tmp.path(),
-            &[("callgate", &callgate), ("callgate-schema-worker", &worker)],
+            &[
+                ("callgate", &callgate),
+                ("callgate-schema-worker", &worker),
+                ("callgate-typecheck", &checker(tmp.path())),
+            ],
             &["callgate"],
         );
         let error = build_binaries(&cargo, &root).expect_err("no callgate named");
@@ -398,7 +421,11 @@ mod tests {
         let worker = tmp.path().join("built-worker/callgate-schema-worker");
         let cargo = fake_cargo(
             tmp.path(),
-            &[("callgate", &callgate), ("callgate-schema-worker", &worker)],
+            &[
+                ("callgate", &callgate),
+                ("callgate-schema-worker", &worker),
+                ("callgate-typecheck", &checker(tmp.path())),
+            ],
             &[],
         );
         assert_eq!(
@@ -406,6 +433,7 @@ mod tests {
             Ok(Built {
                 callgate,
                 schema_worker: worker,
+                typecheck: checker(tmp.path()),
             })
         );
     }
@@ -418,7 +446,11 @@ mod tests {
         let worker = tmp.path().join("elsewhere/debug/callgate-schema-worker");
         let cargo = fake_cargo(
             tmp.path(),
-            &[("callgate", &callgate), ("callgate-schema-worker", &worker)],
+            &[
+                ("callgate", &callgate),
+                ("callgate-schema-worker", &worker),
+                ("callgate-typecheck", &checker(tmp.path())),
+            ],
             &["callgate-schema-worker"],
         );
         let error = build_binaries(&cargo, &root).expect_err("no worker named");
@@ -438,7 +470,7 @@ mod tests {
         executable(
             &callgate,
             &format!(
-                "#!/bin/sh\nprintf '%s %s\\n' \"$1\" \"${{CALLGATE_SCHEMA_WORKER:-unset}}\" >> '{seen}'\n\
+                "#!/bin/sh\nprintf '%s %s %s\\n' \"$1\" \"${{CALLGATE_SCHEMA_WORKER:-unset}}\" \"${{CALLGATE_TYPECHECK:-unset}}\" >> '{seen}'\n\
                  if [ \"$1\" = serve ]; then echo 'listening http://127.0.0.1:9/mcp'; exec sleep 30; fi\n",
                 seen = seen.display()
             ),
@@ -446,11 +478,13 @@ mod tests {
         let built = Built {
             callgate,
             schema_worker: tmp.path().join("built-worker/callgate-schema-worker"),
+            typecheck: tmp.path().join("built-worker/callgate-typecheck"),
         };
         pin_every_tool(&built, &dir).expect("pinned");
         let mut serve = Serve::start(&built, &dir).expect("started");
         serve.stop();
         let worker = built.schema_worker.display().to_string();
+        let checker = built.typecheck.display().to_string();
         let lines: Vec<String> = std::fs::read_to_string(&seen)
             .expect("the commands ran")
             .lines()
@@ -459,9 +493,9 @@ mod tests {
         assert_eq!(
             lines,
             [
-                format!("tools {worker}"),
-                format!("tools {worker}"),
-                format!("serve {worker}"),
+                format!("tools {worker} {checker}"),
+                format!("tools {worker} {checker}"),
+                format!("serve {worker} {checker}"),
             ],
         );
     }
