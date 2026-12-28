@@ -64,7 +64,7 @@ impl Holds {
     /// ended before that.
     async fn held_at(&self, stage: &str, finished: impl Fn() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(30);
-        while !self.0.join(format!("{stage}-held")).exists() {
+        while !self.file(stage, "held").exists() {
             assert!(!finished(), "the call answered without waiting");
             assert!(Instant::now() < deadline, "the wait was never held");
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -76,7 +76,15 @@ impl Holds {
     }
 
     fn release_at(&self, stage: &str) {
-        std::fs::write(self.0.join(format!("{stage}-release")), b"").expect("release");
+        std::fs::write(self.file(stage, "release"), b"").expect("release");
+    }
+
+    /// The file `what` of `stage`: `end_refused`'s have no prefix.
+    fn file(&self, stage: &str, what: &str) -> PathBuf {
+        self.0.join(match stage {
+            "end_refused" => what.to_owned(),
+            _ => format!("{stage}-{what}"),
+        })
     }
 }
 
@@ -528,6 +536,18 @@ async fn asked<H: ClientHandler>(
 
 const WITH_MCP: &str = "channels = [\"mcp\", \"terminal\"]\ntimeout = \"5m\"";
 
+/// [`WITH_MCP`]'s setup with `timeout` as the journal's write timeout.
+fn with_write_timeout(timeout: Duration) -> Setup {
+    let setup = Setup::new(WITH_MCP, "");
+    let path = setup.path().join("callgate.toml");
+    let config = std::fs::read_to_string(&path).expect("the config");
+    let journal = format!("[journal]\nwrite_timeout = \"{}s\"\n", timeout.as_secs());
+    let shorter = config.replace("[journal]\n", &journal);
+    assert_ne!(shorter, config);
+    std::fs::write(&path, shorter).expect("the config");
+    setup
+}
+
 /// The script ran once, whoever ran it: one send, one approval record, one
 /// end.
 async fn ran_once(setup: &Setup, run: &str) {
@@ -549,16 +569,7 @@ async fn ran_once(setup: &Setup, run: &str) {
 async fn app_006_a_plans_retry_that_finds_the_run_held_can_be_sent_again() {
     const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
     let wait = WRITE_TIMEOUT + Duration::from_secs(5);
-    let setup = Setup::new(WITH_MCP, "");
-    let path = setup.path().join("callgate.toml");
-    let config = std::fs::read_to_string(&path).expect("the config");
-    let journal = format!(
-        "[journal]\nwrite_timeout = \"{}s\"\n",
-        WRITE_TIMEOUT.as_secs()
-    );
-    let shorter = config.replace("[journal]\n", &journal);
-    assert_ne!(shorter, config);
-    std::fs::write(&path, shorter).expect("the config");
+    let setup = with_write_timeout(WRITE_TIMEOUT);
     let holds = Holds::new(&setup);
     let hook = holds.hook();
     let (child_a, client_a) = setup
@@ -777,6 +788,99 @@ async fn app_006_a_plans_declining_retry_is_approval_denied(
     let ends = ended(setup.path(), &run, Duration::from_secs(30)).await;
     stop(child_b, client_b).await;
     stop(child_a, client_a).await;
+    assert_eq!(ends[0]["code"], "approval_denied", "{ends:?}");
+    let ends = records(setup.path(), &run, EntryKind::RunFinished).await;
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    let approvals = records(setup.path(), &run, EntryKind::Approval).await;
+    assert_eq!(approvals.len(), 1, "{approvals:?}");
+    assert_eq!(approvals[0]["response"], "denied", "{approvals:?}");
+    assert_eq!(setup.received("refund"), 0);
+}
+
+/// The third order of `a_plans_declining_retry_is_approval_denied`'s
+/// `elsewhere` (the ruling 8145181558): the retry stores the decline on B,
+/// A's wait gives the run back, and A's sweep claims it before B reads it.
+/// A is held there, between its claim and its end, so B finds the run
+/// claimed by another process with no answer. The run can only end refused.
+/// B waits for that end and gives it, as soon as it is there; an end that
+/// does not come is waited for `suspending_wait`, and the retry is then told
+/// that the run is being resumed, which is true. B's own sweep ends nothing
+/// (`sweep_held`), so the claimer is A.
+#[rstest::rstest]
+#[case::which_comes(true)]
+#[case::which_does_not_come_in_time(false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_declining_retry_waits_for_the_end_another_serve_began(#[case] it_comes: bool) {
+    const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+    let wait = WRITE_TIMEOUT + Duration::from_secs(5);
+    let setup = with_write_timeout(WRITE_TIMEOUT);
+    let holds = Holds::new(&setup);
+    let hook_a = holds.at("end_refused");
+    let hook_b = holds.at("claim,sweep_held");
+    let (child_a, client_a) = setup
+        .serve_env(
+            answering_client(),
+            Revision::V2026_07_28,
+            &[("CALLGATE_TEST_STORE", &hook_a)],
+        )
+        .await;
+    let again = asked(&client_a, json!({"action": "decline"})).await;
+    let run = setup.one_pending().await["run_id"]
+        .as_str()
+        .expect("a run id")
+        .to_owned();
+    let (child_b, client_b) = setup
+        .serve_env(
+            answering_client(),
+            Revision::V2026_07_28,
+            &[("CALLGATE_TEST_STORE", &hook_b)],
+        )
+        .await;
+    let order = async {
+        // B stored the decline, and has not read the run yet.
+        holds.held_at("claim", || false).await;
+        // A's sweep claimed the run, and has journaled nothing of its end.
+        holds.held_at("end_refused", || false).await;
+        holds.release_at("claim");
+        let reads = Instant::now();
+        if it_comes {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let ends = records(setup.path(), &run, EntryKind::RunFinished).await;
+            assert!(ends.is_empty(), "A was not held: {ends:?}");
+            holds.release_at("end_refused");
+        }
+        reads
+    };
+    let (answer, reads) = tokio::join!(
+        async { (once(&client_b, again).await, Instant::now()) },
+        order
+    );
+    let (declined, at) = answer;
+    let (declined, took) = (complete(declined), at - reads);
+    // Before any assertion: a held A would not stop.
+    holds.release_at("end_refused");
+    let ends = ended(setup.path(), &run, Duration::from_secs(30)).await;
+    stop(child_b, client_b).await;
+    stop(child_a, client_a).await;
+    if it_comes {
+        assert_eq!(
+            code(&declined).as_deref(),
+            Some("approval_denied"),
+            "after {took:?}: {declined:?}"
+        );
+        assert!(took < Duration::from_secs(5), "it waited on: {took:?}");
+    } else {
+        assert_eq!(
+            code(&declined).as_deref(),
+            Some("run_resuming"),
+            "after {took:?}: {declined:?}"
+        );
+        // The edges `retry_past_wait.rs` has for the same wait.
+        assert!(
+            took + Duration::from_secs(2) >= wait && took < wait + Duration::from_secs(4),
+            "it waited {took:?}, not {wait:?}"
+        );
+    }
     assert_eq!(ends[0]["code"], "approval_denied", "{ends:?}");
     let ends = records(setup.path(), &run, EntryKind::RunFinished).await;
     assert_eq!(ends.len(), 1, "{ends:?}");
