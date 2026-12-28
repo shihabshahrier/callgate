@@ -1,0 +1,30 @@
+---
+source: crates/callgate-cli/tests/it/conventions.rs
+expression: result.stdout
+---
+Run a benchmark round with the harness
+
+Usage: callgate bench [OPTIONS] run [HARNESS ARGUMENTS]...
+
+Arguments:
+  [HARNESS ARGUMENTS]...  Passed to the harness unchanged, flags included
+
+Options:
+      --harness <DIR>  The harness's directory [default: see below]
+      --json           Print one JSON document on stdout, also on failure (docs/reference/cli.md)
+  -q, --quiet          Print nothing on stdout on success; problems still go to stderr
+      --color <WHEN>   Color messages: auto (on a terminal, unless NO_COLOR is set), always or never [default: auto]
+  -h, --help           Print help
+
+The harness is in callgate's repository (bench/), not in the installed package.
+It is the first of --harness DIR, $CALLGATE_BENCH and the bench/ directory of the
+nearest parent of the working directory. It runs with uv, in its locked
+environment, and with CALLGATE_BIN set to this callgate unless it is set already.
+
+callgate's own flags come before `run` or `report`. What follows is the
+harness's, --json included. `callgate bench run -- --help` is the harness's help.
+
+Exit status:
+  0 to 11  the harness's own (bench/README.md)
+  1        also: no harness or no uv, or a signal ended the harness
+  2        also: usage error
