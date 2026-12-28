@@ -98,6 +98,32 @@ fn descendants(pid: u32) -> Vec<u32> {
     found
 }
 
+/// A program for `serve` to start in place of its worker `name`: it adds
+/// its pid to `pids` and becomes the real worker, under that pid.
+fn noting(dir: &Path, name: &str, pids: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let real = Path::new(env!("CARGO_BIN_EXE_callgate")).with_file_name(name);
+    let noting = dir.join(format!("noting-{name}"));
+    let script = format!(
+        "#!/bin/sh\necho $$ >> '{}'\nexec '{}' \"$@\"\n",
+        pids.display(),
+        real.display()
+    );
+    std::fs::write(&noting, script).expect("the noting worker");
+    std::fs::set_permissions(&noting, std::fs::Permissions::from_mode(0o755)).expect("its mode");
+    noting
+}
+
+/// The pids in `pids`, one for each worker [`noting`] became; none when no
+/// such worker started.
+fn noted(pids: &Path) -> Vec<u32> {
+    std::fs::read_to_string(pids)
+        .unwrap_or_default()
+        .lines()
+        .map(|pid| pid.parse().expect("a pid"))
+        .collect()
+}
+
 /// Whether `pid` still runs: present in `/proc` and not a zombie.
 fn runs(pid: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
@@ -186,7 +212,16 @@ fn keyed_config(dir: &Path, mode: &str, channels: &str) {
 
 /// `serve` in `setup` with `hold` (a step, or `<step>:<site>`) held past
 /// its limit: the exit, its line, and no process left of those `serve`
-/// had started when it was held.
+/// had started by its exit.
+///
+/// While the `schema_worker` and `sweep` steps are held, `serve` holds one
+/// schema worker, `ready` before either hold begins. In code mode it also
+/// starts, beside the sweep, the script workers and the type checker;
+/// passthrough starts neither. Each of them writes its pid down as it
+/// starts ([`noting`]), so this test knows it however late it looks (#634,
+/// #658): the step's limit counts its work and not its hold alone, and on a
+/// loaded machine `serve` can have ended them, and itself, before this
+/// test's first look.
 async fn held_in(setup: Setup, hold: &str, named: &str) {
     let step = hold.split(':').next().unwrap_or(hold);
     let dir = tempfile::tempdir().expect("dir");
@@ -196,6 +231,9 @@ async fn held_in(setup: Setup, hold: &str, named: &str) {
         Setup::Passthrough => keyed_config(dir.path(), "passthrough", "[\"mcp\"]"),
     }
     let held: PathBuf = dir.path().join("held");
+    let schema_workers = dir.path().join("schema-workers");
+    let script_workers = dir.path().join("script-workers");
+    let checkers = dir.path().join("checkers");
     let mut command = serve(dir.path());
     if !matches!(setup, Setup::Plain) {
         command.envs(KEYS);
@@ -204,6 +242,18 @@ async fn held_in(setup: Setup, hold: &str, named: &str) {
         .env("CALLGATE_TEST_START_HOLD", hold)
         .env("CALLGATE_TEST_START_HELD", &held)
         .env("CALLGATE_TEST_START_LIMIT_MS", LIMIT_MS.to_string())
+        .env(
+            "CALLGATE_SCHEMA_WORKER",
+            noting(dir.path(), "callgate-schema-worker", &schema_workers),
+        )
+        .env(
+            "CALLGATE_WORKER",
+            noting(dir.path(), "callgate-worker", &script_workers),
+        )
+        .env(
+            "CALLGATE_TYPECHECK",
+            noting(dir.path(), "callgate-typecheck", &checkers),
+        )
         .spawn()
         .expect("start serve");
     let pid = child.id().expect("serve's pid");
@@ -221,14 +271,6 @@ async fn held_in(setup: Setup, hold: &str, named: &str) {
     }
     let held_at = Instant::now();
     let mut started = descendants(pid);
-    // From the schema worker's start on, `serve` holds child processes: the
-    // check below must see some, or it shows nothing.
-    if matches!(step, "schema_worker" | "sweep") {
-        assert!(
-            !started.is_empty(),
-            "{step}: serve held no process when held"
-        );
-    }
     // By code mode's sweep, the script workers are warmed beside the schema
     // worker; passthrough warms none.
     let sweep_checked = step == "sweep" && !matches!(setup, Setup::Passthrough);
@@ -265,11 +307,32 @@ async fn held_in(setup: Setup, hold: &str, named: &str) {
     if let Some((_, site)) = hold.split_once(':') {
         assert!(lines[0].contains(&format!("(at {site})")), "{hold}: {said}");
     }
+    // The check below must know each kind `serve` had started by then, or
+    // it shows nothing for that kind.
+    let schema_workers = noted(&schema_workers);
+    let script_workers = noted(&script_workers);
+    let checkers = noted(&checkers);
+    if matches!(step, "schema_worker" | "sweep") {
+        assert_eq!(
+            schema_workers.len(),
+            1,
+            "{step}: serve started other than one schema worker: {schema_workers:?}"
+        );
+    }
     if sweep_checked {
         assert!(
-            started.len() > 1,
-            "{step}: serve held only {started:?}, not the warmed workers beside the schema worker"
+            !script_workers.is_empty(),
+            "{step}: serve started no script worker"
         );
+        assert!(
+            !checkers.is_empty(),
+            "{step}: serve started no type checker"
+        );
+    }
+    for pid in [schema_workers, script_workers, checkers].concat() {
+        if !started.contains(&pid) {
+            started.push(pid);
+        }
     }
     // Nothing `serve` had started outlives it.
     let gone_by = Instant::now() + Duration::from_secs(10);

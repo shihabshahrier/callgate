@@ -60,7 +60,7 @@ Until v0.1, the config format, the journal's storage and the CLI can change with
 
 ## Quickstart
 
-Pre-alpha: build it from source. You need [Rust](https://rustup.rs); the toolchain the repository names is installed on the first build.
+Pre-alpha: build it from source, on Linux or macOS. Windows is next, right after v0.1 ([#617](https://github.com/shihabshahrier/callgate/issues/617)); until then `pip` finds no matching wheel there, and the npm launcher ends with one line that says Windows is not supported yet. You need [Rust](https://rustup.rs); the toolchain the repository names is installed on the first build.
 
 ```sh
 git clone https://github.com/shihabshahrier/callgate && cd callgate

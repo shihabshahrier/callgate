@@ -19,6 +19,10 @@ mod catalog_cache;
 mod check;
 #[cfg(unix)]
 mod checkpoints;
+// #629: every child the executor starts leads a process group of its
+// own, so a killed `serve` hangs up no process of its client's group.
+#[cfg(unix)]
+mod child_groups;
 mod closed_output;
 mod config_defaults;
 mod conventions;
@@ -111,8 +115,11 @@ mod time_source;
 mod tool_error_cuts;
 mod tools;
 mod typecheck;
+mod typecheck_bound;
 mod typecheck_confined;
 mod typecheck_valid;
 mod unreadable_requests;
 mod version;
+#[cfg(unix)]
+mod worker_memory;
 mod worker_paths;

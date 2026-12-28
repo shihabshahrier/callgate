@@ -968,7 +968,7 @@ impl SqliteStore {
 
     /// This process's turn to write, held for one write transaction
     /// ([`WriteTurn`], #373). Every method that writes takes it (the
-    /// journal's appends, the conversations, approvals, stored runs,
+    /// journal's appends, the conversations, approvals, grants, stored runs,
     /// counters and observed types), and so do the pending tools that
     /// `serve` opens on the same file ([`crate::PendingTools::taking_turns`]).
     /// `Err` when the busy timeout passed first.
@@ -3408,6 +3408,381 @@ mod tests {
         )
         .await
         .expect("a write once the lock is free");
+    }
+
+    /// What of `source` is outside its test module: each function's name and
+    /// its code, comments left out. A body ends at the brace that stands
+    /// where its `fn` does, as rustfmt sets it; a declaration has none.
+    fn functions(source: &str) -> Vec<(String, String)> {
+        let code = source
+            .split("\n#[cfg(test)]\nmod ")
+            .next()
+            .unwrap_or_default();
+        let lines: Vec<&str> = code
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect();
+        let mut found = Vec::new();
+        for (at, line) in lines.iter().enumerate() {
+            let head = line.trim_start();
+            let indent = &line[..line.len() - head.len()];
+            let Some((before, after)) = head.split_once("fn ") else {
+                continue;
+            };
+            let qualifiers = [
+                "pub",
+                "pub(crate)",
+                "pub(super)",
+                "async",
+                "const",
+                "unsafe",
+            ];
+            if !before.split_whitespace().all(|w| qualifiers.contains(&w)) {
+                continue;
+            }
+            let name: String = after
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            let opens = lines[at..]
+                .iter()
+                .find(|line| line.ends_with('{') || line.ends_with('}') || line.ends_with(';'));
+            if opens.is_none_or(|line| line.ends_with(';')) {
+                continue;
+            }
+            let end = format!("{indent}}}");
+            let mut body = Vec::new();
+            for line in &lines[at..] {
+                body.push(*line);
+                if *line == end || (body.len() == 1 && line.ends_with('}')) {
+                    break;
+                }
+            }
+            found.push((name, body.join("\n")));
+        }
+        found
+    }
+
+    /// A function's code on one line, its chained calls joined.
+    fn one_line(code: &str) -> String {
+        let code = code.split_whitespace().collect::<Vec<_>>().join(" ");
+        code.replace(" .", ".")
+    }
+
+    /// Whether `code` ([`one_line`]) takes the write turn before `write`, and
+    /// holds it: the two spellings in use, and no other. `let _ =` gives the
+    /// turn back at once, and nothing else in the crate would show it.
+    fn takes_the_turn(code: &str, write: usize) -> bool {
+        const TURNS: &[&str] = &[
+            "let _turn = self.write_turn().await?;",
+            "let turn = self.write_turn().await?;",
+        ];
+        TURNS
+            .iter()
+            .filter_map(|turn| code.find(turn))
+            .any(|turn| turn < write)
+    }
+
+    /// How many ways out of a function after it begins a transaction, each
+    /// `return` and the end of the block it began in, may leave it open: they
+    /// have no `rollback` or `commit` before them in their own block or in
+    /// one around it. The blocks are told by their indent, as rustfmt sets
+    /// it.
+    fn returns_left_open(body: &str) -> usize {
+        let indent = |line: &str| line.len() - line.trim_start().len();
+        let lines: Vec<&str> = body.lines().filter(|l| !l.trim().is_empty()).collect();
+        let Some(begin) = lines.iter().position(|line| line.contains(".begin")) else {
+            return 0;
+        };
+        // The statement that begins it, whose calls may be on lines of their
+        // own.
+        let level = lines[..=begin]
+            .iter()
+            .rev()
+            .find(|line| line.trim_start().starts_with("let "))
+            .map_or(0, |line| indent(line));
+        let mut open = 0;
+        // The indent of each end seen, in the blocks not closed yet.
+        let mut ended: Vec<usize> = Vec::new();
+        for line in &lines[begin + 1..] {
+            if indent(line) < level {
+                break;
+            }
+            ended.retain(|end| *end <= indent(line));
+            if line.contains(".rollback()") || line.contains(".commit()") {
+                ended.push(indent(line));
+            }
+            let returns = line.split(|c: char| !c.is_alphanumeric() && c != '_');
+            if ended.is_empty() && returns.into_iter().any(|word| word == "return") {
+                open += 1;
+            }
+        }
+        open + usize::from(ended.is_empty())
+    }
+
+    /// The scan below on shapes no function of the crate has today: each is
+    /// one small edit from one that has it right (the tester's 8146029398 on
+    /// #663). A turn bound to `_` is given back at once, before the write.
+    /// A transaction can be left open by an arm that is no `return`.
+    #[test]
+    fn jrn_001_618_the_scan_refuses_a_turn_or_an_end_that_is_not_one() {
+        let mut wrong = Vec::new();
+        for (turn, taken) in [
+            ("let _turn = self.write_turn().await?;", true),
+            ("let turn = self.write_turn().await?;", true),
+            ("let _ = self.write_turn().await?;", false),
+            ("self.write_turn().await?;", false),
+            ("drop(self.write_turn().await?);", false),
+        ] {
+            let code = format!("{turn} query.execute(self.pool()).await?;");
+            let write = code.find(".execute(").expect("the write");
+            if takes_the_turn(&code, write) != taken {
+                wrong.push(format!("{turn} should be a turn held: {taken}"));
+            }
+        }
+
+        let begun = "    async fn f(&self) {
+        let _turn = self.write_turn().await?;
+        let mut tx = self
+            .pool()
+            .begin_with(\"BEGIN IMMEDIATE\")
+            .await?;
+";
+        for (what, rest, open) in [
+            (
+                "a return after its rollback, then a commit",
+                "        let Some(row) = row else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        tx.commit().await?;
+        Ok(Some(row))
+    }",
+                0,
+            ),
+            (
+                "a value built by arms once the transaction has ended",
+                "        tx.commit().await?;
+        match row {
+            Some(row) => Ok(row),
+            None => return Err(gone()),
+        }
+    }",
+                0,
+            ),
+            (
+                "the empty arm last",
+                "        if let Some(row) = row {
+            tx.commit().await?;
+            Ok(Some(row))
+        } else {
+            Ok(None)
+        }
+    }",
+                1,
+            ),
+            (
+                "the empty arm first",
+                "        if row.is_none() {
+            Ok(None)
+        } else {
+            tx.commit().await?;
+            Ok(row)
+        }
+    }",
+                1,
+            ),
+            (
+                "a rollback in one branch, the return in another",
+                "        if stale {
+            tx.rollback().await?;
+        } else if gone {
+            return Ok(None);
+        }
+        tx.commit().await?;
+        Ok(row)
+    }",
+                1,
+            ),
+            (
+                "a return on the line of its else",
+                "        let Some(row) = row else { return Ok(None) };
+        tx.commit().await?;
+        Ok(row)
+    }",
+                1,
+            ),
+        ] {
+            let counted = returns_left_open(&format!("{begun}{rest}"));
+            if counted != open {
+                wrong.push(format!("{what}: {counted} left open, not {open}"));
+            }
+        }
+        assert!(wrong.is_empty(), "the scan takes these wrong: {wrong:#?}");
+    }
+
+    /// #618: every method that writes the store takes its write turn first,
+    /// so that under the turn a busy lock is another process's, as the
+    /// checkpoints of Case 2 take it to be. A write takes any connection of
+    /// the pool, and so does a read, so the compiler cannot ask for the
+    /// turn; this test does.
+    ///
+    /// **How the lists are made.** From the source of this crate, tests left
+    /// out: every function that begins a transaction, takes a connection
+    /// from the pool, executes a statement on anything, or holds the text of
+    /// a write. A new one is on neither list and fails here. If it writes on
+    /// a connection of its own, it takes the turn before the first of these
+    /// and goes in `TAKES`; if not, it goes in `OTHERS`, with the reason.
+    /// What it cannot see is one case: a write with a `RETURNING`, its text
+    /// kept outside the function, run with a `fetch`.
+    ///
+    /// **The lock is let go before the turn.** A transaction left to its
+    /// drop is rolled back a moment later, when the turn may be another
+    /// writer's. So in a function of `TAKES` each `return` after the begin
+    /// has the transaction's `rollback` or `commit` before it, in its own
+    /// block or one around it, and so has the end of the block that began
+    /// it. An arm that ends with a value and leaves the transaction open is
+    /// refused by that: the end is then inside an arm. The race needs luck
+    /// to show, so this asks for the shape. An error returned with `?` is
+    /// still left to the drop: it is rare, and it is an error already.
+    #[test]
+    fn jrn_001_618_every_write_of_the_store_takes_its_turn() {
+        const TAKES: &[(&str, &str)] = &[
+            ("approvals.rs", "claim_approval"),
+            ("approvals.rs", "decide_approval"),
+            ("approvals.rs", "end_request"),
+            ("approvals.rs", "insert_approval"),
+            ("approvals.rs", "note_delivery_failure"),
+            ("approvals.rs", "seal_grant_expiry"),
+            ("approvals.rs", "spend_approval"),
+            ("approvals.rs", "unspend_approval"),
+            ("conversations.rs", "change_conversation"),
+            ("conversations.rs", "count_plan_answer"),
+            ("conversations.rs", "reset_conversation_denials"),
+            ("conversations.rs", "touch_conversation"),
+            ("grants.rs", "end_run_grants"),
+            ("grants.rs", "insert_grant"),
+            ("grants.rs", "revoke_grant"),
+            ("grants.rs", "sweep_grants"),
+            ("observed.rs", "observed_salt"),
+            ("observed.rs", "update_observed"),
+            ("pending.rs", "remove"),
+            ("pending.rs", "replace"),
+            ("store.rs", "append_held"),
+            ("store.rs", "append_with_results"),
+            ("store.rs", "charge"),
+            ("suspended.rs", "claim_suspended"),
+            ("suspended.rs", "claim_to_end_where"),
+            ("suspended.rs", "delete_suspended"),
+            ("suspended.rs", "end_lease"),
+            ("suspended.rs", "give_back"),
+            ("suspended.rs", "not_running"),
+            ("suspended.rs", "put_answer"),
+            ("suspended.rs", "put_join"),
+            ("suspended.rs", "put_refusal"),
+            ("suspended.rs", "put_script"),
+            ("suspended.rs", "put_suspended"),
+            ("suspended.rs", "set_refusal_end"),
+            ("suspended.rs", "store_waiting"),
+            ("suspended.rs", "take_kept"),
+            ("suspended.rs", "widen_claim"),
+        ];
+        const OTHERS: &[(&str, &str, &str)] = &[
+            (
+                "approvals.rs",
+                "insert_approval_on",
+                "on its caller's connection",
+            ),
+            (
+                "approvals.rs",
+                "mark_counted_on",
+                "on its caller's connection",
+            ),
+            (
+                "checkpoint.rs",
+                "write_count",
+                "under the turn of the task or of the job",
+            ),
+            (
+                "conversations.rs",
+                "change_conversation_in",
+                "on its caller's connection",
+            ),
+            ("format.rs", "check_open", "reads"),
+            (
+                "format.rs",
+                "make",
+                "on its caller's connection, before there is a turn",
+            ),
+            (
+                "format.rs",
+                "only_read",
+                "opens the store, before there is a turn",
+            ),
+            (
+                "format.rs",
+                "prepare",
+                "opens the store, before there is a turn",
+            ),
+            ("store.rs", "append_on", "on its caller's connection"),
+            ("store.rs", "run", "reads"),
+            ("suspended.rs", "put_row_on", "on its caller's connection"),
+            (
+                "suspended.rs",
+                "put_script_on",
+                "on its caller's connection",
+            ),
+        ];
+        const WRITES: &[&str] = &[
+            "pool().acquire()",
+            "pool.acquire()",
+            ".begin",
+            ".execute(",
+            "BEGIN IMMEDIATE",
+            "INSERT ",
+            "UPDATE ",
+            "DELETE FROM",
+            "REPLACE INTO",
+        ];
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let (mut takes, mut others) = (Vec::new(), Vec::new());
+        let mut left_open = Vec::new();
+        for entry in std::fs::read_dir(&src).expect("src").flatten() {
+            let file = entry.file_name().to_string_lossy().into_owned();
+            let source = std::fs::read_to_string(entry.path()).expect("a source file");
+            for (name, code) in functions(&source) {
+                let line = one_line(&code);
+                let Some(write) = WRITES.iter().filter_map(|w| line.find(w)).min() else {
+                    continue;
+                };
+                if takes_the_turn(&line, write) {
+                    takes.push(format!("{file} {name}"));
+                    let open = returns_left_open(&code);
+                    if open > 0 {
+                        left_open.push(format!("{file} {name}: {open}"));
+                    }
+                } else {
+                    others.push(format!("{file} {name}"));
+                }
+            }
+        }
+        takes.sort();
+        others.sort();
+        let listed: Vec<String> = TAKES.iter().map(|(f, n)| format!("{f} {n}")).collect();
+        let excused: Vec<String> = OTHERS.iter().map(|(f, n, _)| format!("{f} {n}")).collect();
+        let unlisted: Vec<_> = others.iter().filter(|w| !excused.contains(w)).collect();
+        assert!(
+            unlisted.is_empty(),
+            "these write the store and do not take its turn first: {unlisted:?}"
+        );
+        assert_eq!(others, excused, "OTHERS is not what the source has");
+        assert_eq!(takes, listed, "TAKES is not what the source has");
+        left_open.sort();
+        assert!(
+            left_open.is_empty(),
+            "these return with their transaction open, so its lock outlives the turn (with how \
+             many such returns): {left_open:?}"
+        );
     }
 
     /// S4 of the design review of #376: pending tools that `serve` opens on

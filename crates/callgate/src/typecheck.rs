@@ -121,6 +121,13 @@ pub(crate) enum Checked {
     /// its record carries the pause as it was when it was refused (A-7 of
     /// the delta read of #251, the architect's ruling 8043458653).
     Paused(TypeCheckPause),
+    /// No checker could start because `serve` is ending
+    /// ([`ExecError::is_stopping`](callgate_exec::ExecError::is_stopping),
+    /// #633). This is no failure of the checker: no `type_check` record
+    /// says a checker crashed, and the session's count of unchecked scripts
+    /// does not count it. Nor does the script run unchecked: its run ends
+    /// before any worker is taken, with `executor_unavailable`.
+    Stopping,
 }
 
 /// Why a script was not checked, as the journal's `type_check` record
@@ -181,6 +188,38 @@ pub(crate) enum State {
     /// Checks stopped after [`FAILED_STARTS`] failed starts: `failed` in
     /// a row so far, and no start is tried for `left` more.
     BackingOff { failed: u32, left: Duration },
+}
+
+/// Why a checker did not start.
+#[derive(Debug)]
+enum StartError {
+    /// The sandbox did not start it.
+    Exec(callgate_exec::ExecError),
+    /// It started and then failed, in words.
+    Failed(String),
+}
+
+impl StartError {
+    /// Whether `serve` is ending, so that no worker starts: no failure of
+    /// the checker (#633). Asked of the sandbox's error, never of a text.
+    fn is_stopping(&self) -> bool {
+        matches!(self, Self::Exec(error) if error.is_stopping())
+    }
+}
+
+impl From<callgate_exec::ExecError> for StartError {
+    fn from(error: callgate_exec::ExecError) -> Self {
+        Self::Exec(error)
+    }
+}
+
+impl std::fmt::Display for StartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exec(error) => error.fmt(f),
+            Self::Failed(reason) => f.write_str(reason),
+        }
+    }
 }
 
 /// Whether checkers start, as the backoff keeps it.
@@ -335,7 +374,7 @@ impl TypeChecks {
             Some(process) => (process, permit),
             None => match self.start_for(permit, deadline).await {
                 Ok(started) => started,
-                Err(cause) => return Checked::Unchecked(cause),
+                Err(checked) => return checked,
             },
         };
         let left = deadline.saturating_duration_since(Instant::now());
@@ -452,7 +491,7 @@ impl TypeChecks {
         self: &Arc<Self>,
         permit: OwnedSemaphorePermit,
         deadline: Instant,
-    ) -> Result<(Process, OwnedSemaphorePermit), Cause> {
+    ) -> Result<(Process, OwnedSemaphorePermit), Checked> {
         let (send, started) = oneshot::channel();
         let checks = self.clone();
         tokio::spawn(async move {
@@ -463,12 +502,17 @@ impl TypeChecks {
         });
         match tokio::time::timeout_at(deadline, started).await {
             Ok(Ok(Ok(started))) => Ok(started),
+            // `serve` is ending (#633): not a crash.
+            Ok(Ok(Err(error))) if error.is_stopping() => {
+                tracing::debug!(error = %error, "the type checker did not start");
+                Err(Checked::Stopping)
+            }
             Ok(Ok(Err(error))) => {
                 tracing::debug!(error = %error, "the type checker could not start");
-                Err(Cause::Crash)
+                Err(Checked::Unchecked(Cause::Crash))
             }
-            Ok(Err(_)) => Err(Cause::Crash),
-            Err(_) => Err(Cause::Timeout),
+            Ok(Err(_)) => Err(Checked::Unchecked(Cause::Crash)),
+            Err(_) => Err(Checked::Unchecked(Cause::Timeout)),
         }
     }
 
@@ -494,7 +538,10 @@ impl TypeChecks {
     /// more in the row ([`failed`](Self::failed)); a start that succeeds
     /// once a window has passed ends the backoff, and leaves the row to
     /// the check it makes (A-7).
-    async fn start_counted(&self) -> Result<Process, String> {
+    /// A start refused as `serve` ends ([`StartError::is_stopping`]) is
+    /// not counted: it is not a failure of the checker, so it is never the
+    /// one that begins a backoff and its warning (#633).
+    async fn start_counted(&self) -> Result<Process, StartError> {
         let started = self.start().await;
         match &started {
             Ok(_) => {
@@ -503,6 +550,7 @@ impl TypeChecks {
                     starts.until = None;
                 }
             }
+            Err(error) if error.is_stopping() => {}
             // Why it failed goes with the warning when checks stop (D1).
             Err(error) => self.failed(
                 &format!("a start failed: {error}"),
@@ -517,7 +565,7 @@ impl TypeChecks {
     /// start or does not answer the script clean. Not counted for the
     /// backoff.
     pub(crate) async fn probe(&self) -> Result<(), String> {
-        let process = self.start().await?;
+        let process = self.start().await.map_err(|error| error.to_string())?;
         let check = TypeCheck {
             request: CheckRequest {
                 script: "x = 1\n".into(),
@@ -551,13 +599,12 @@ impl TypeChecks {
         }
     }
 
-    async fn start(&self) -> Result<Process, String> {
-        let (mut child, scratch) = self
-            .sandbox
-            .start_program()
-            .map_err(|error| error.to_string())?;
+    async fn start(&self) -> Result<Process, StartError> {
+        let (mut child, scratch) = self.sandbox.start_program().map_err(StartError::from)?;
         let (Some(stdin), Some(mut stdout)) = (child.take_stdin(), child.take_stdout()) else {
-            return Err("the type checker's pipes were not set up".into());
+            return Err(StartError::Failed(
+                "the type checker's pipes were not set up".into(),
+            ));
         };
         // Its stderr is its own: a confinement failure is all it writes.
         // It is read to its end, and its last bytes are kept, so a start
@@ -577,14 +624,14 @@ impl TypeChecks {
                 .unwrap_or_default();
             let said = String::from_utf8_lossy(&said);
             let said = said.trim();
-            return Err(if said.is_empty() {
+            return Err(StartError::Failed(if said.is_empty() {
                 reason
             } else {
                 format!(
                     "{reason}; its stderr ends: {}",
                     callgate_proto::text::escape_untrusted(said, false)
                 )
-            });
+            }));
         }
         Ok(Process {
             child,
@@ -1486,6 +1533,55 @@ mod tests {
         assert_eq!(checks.state(), State::Up);
     }
 
+    /// A start that the closed scratch registry refuses is `serve` ending,
+    /// not a checker that failed (#633, ruling 8133681473 on the reviewer's
+    /// finding 3, 8133641235). It is not counted toward the failures in a
+    /// row, so it is never the third, which would begin a backoff and warn
+    /// that the type checker failed again and again. Two failed starts,
+    /// then the release that `main` makes as the process ends, then one
+    /// more check: its start is refused, and the state stays `Up`. Like the
+    /// scratch tests, this needs a process of its own, as nextest runs it:
+    /// `release_scratch` is the process's.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exe_005_a_start_refused_as_serve_ends_is_not_a_failed_start() {
+        let dir = tempfile::tempdir().expect("dir");
+        let program = fake_checker(dir.path(), "broken", false, "exit 1");
+        let checks = Arc::new(TypeChecks::with_limits(
+            program,
+            1,
+            CHECK_WALL,
+            Duration::from_millis(800),
+        ));
+        let budget = Duration::from_secs(5);
+        for n in 1..=2 {
+            let (checked, _) = check_within(&checks, budget, Duration::from_secs(10)).await;
+            assert_eq!(checked, Checked::Unchecked(Cause::Crash), "start {n}");
+        }
+        assert_eq!(checks.state(), State::Up);
+        callgate_exec::release_scratch();
+        let (checked, _) = check_within(&checks, budget, Duration::from_secs(10)).await;
+        // Not a checker that failed, and nothing a script goes on with (the
+        // note 8133899485, its condition 8133929228 and the ruling
+        // 8137438344): not `Unchecked`, nor `Clean`, `Partly` or `Paused`.
+        assert!(
+            !matches!(
+                checked,
+                Checked::Unchecked(_) | Checked::Clean | Checked::Partly(_) | Checked::Paused(_)
+            ),
+            "a start refused as serve ends was answered with a variant a script goes on with: \
+             {checked:?}"
+        );
+        // The positive form, which needs the source's variant (the ruling
+        // 8137438344): `Stopping`.
+        assert_eq!(checked, Checked::Stopping);
+        assert_eq!(
+            checks.state(),
+            State::Up,
+            "a start refused as serve ends was counted as the third failure in a row"
+        );
+    }
+
     /// C1 of the architect's review of #251, pinned as its delta read asks:
     /// a checker that replaces one whose check ran out of its budget starts
     /// in the background, never under the script that just finished. This
@@ -1536,6 +1632,33 @@ mod tests {
         )
     }
 
+    /// Waits, no longer than a start may take, until a checker is idle, for a
+    /// check that has to end in its exchange with one. A check's budget also
+    /// covers the wait for a checker and its start, and a budget that ends
+    /// there is not counted as a failure, by design: on a loaded machine a
+    /// start can take longer than a test's short budget (#641).
+    #[cfg(target_os = "linux")]
+    async fn until_idle(checks: &TypeChecks) {
+        let by = std::time::Instant::now() + READY_LIMIT + Duration::from_secs(5);
+        while lock(&checks.idle).is_empty() {
+            assert!(
+                std::time::Instant::now() < by,
+                "no checker was idle in time"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// The budget of a check that starts its own checker and has to end in
+    /// the exchange with it: the one tried after a backoff's window, for
+    /// which no checker can be made idle first, since a start that succeeds
+    /// ends the backoff. It is longer than the longest start callgate waits
+    /// for, so no start it accepts can use it up: on a loaded machine a fake
+    /// checker's start took under 1 s in most runs, and 17 s in one of 60
+    /// (#641). The check ends only at its budget, so a test with it is slow.
+    #[cfg(target_os = "linux")]
+    const START_AND_CHECK: Duration = READY_LIMIT.saturating_add(Duration::from_secs(5));
+
     /// The lines in `starts`: one per checker started.
     #[cfg(target_os = "linux")]
     fn lines_in(starts: &std::path::Path) -> usize {
@@ -1559,11 +1682,13 @@ mod tests {
         let checks = Arc::new(TypeChecks::with_limits(
             hanging_checker(dir.path(), &starts),
             1,
-            CHECK_WALL,
+            START_AND_CHECK,
             Duration::from_millis(800),
         ));
         let budget = Duration::from_millis(300);
+        checks.warm().await;
         for n in 1..=3 {
+            until_idle(&checks).await;
             let (checked, _) = check_within(&checks, budget, Duration::from_secs(5)).await;
             assert_eq!(checked, Checked::Unchecked(Cause::Timeout), "check {n}");
         }
@@ -1585,7 +1710,9 @@ mod tests {
         assert!(took < Duration::from_millis(150), "{took:?}");
         tokio::time::sleep(Duration::from_millis(900)).await;
         let before = lines_in(&starts);
-        let (checked, _) = check_within(&checks, budget, Duration::from_secs(5)).await;
+        // Not `until_idle`: this check has to start its own checker, so its
+        // budget is long enough for the start too (`START_AND_CHECK`).
+        let (checked, _) = check_within(&checks, START_AND_CHECK, 2 * START_AND_CHECK).await;
         assert_eq!(checked, Checked::Unchecked(Cause::Timeout), "the one tried");
         assert_eq!(
             lines_in(&starts) - before,
@@ -1613,11 +1740,13 @@ mod tests {
         let checks = Arc::new(TypeChecks::with_limits(
             hanging_checker(dir.path(), &starts),
             4,
-            CHECK_WALL,
+            START_AND_CHECK,
             Duration::from_millis(400),
         ));
         let budget = Duration::from_millis(300);
+        checks.warm().await;
         for n in 1..=3 {
+            until_idle(&checks).await;
             let (checked, _) = check_within(&checks, budget, Duration::from_secs(5)).await;
             assert_eq!(checked, Checked::Unchecked(Cause::Timeout), "check {n}");
         }
@@ -1629,16 +1758,17 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let before = lines_in(&starts);
         let mut all = Vec::new();
+        // The one tried starts its own checker, as above.
         for _ in 0..4 {
             let checks = checks.clone();
             all.push(tokio::spawn(async move {
-                checks.check(&a_request(), budget).await
+                checks.check(&a_request(), START_AND_CHECK).await
             }));
         }
         let mut answers = Vec::new();
         for one in all {
             answers.push(
-                tokio::time::timeout(Duration::from_secs(5), one)
+                tokio::time::timeout(2 * START_AND_CHECK, one)
                     .await
                     .expect("a script waited past its budget")
                     .expect("task"),
@@ -1726,15 +1856,19 @@ mod tests {
             Duration::from_secs(5),
         ));
         let budget = Duration::from_millis(400);
+        checks.warm().await;
         for n in 1..=2 {
+            until_idle(&checks).await;
             let (checked, _) = check_within(&checks, budget, Duration::from_secs(5)).await;
             assert_eq!(checked, Checked::Unchecked(Cause::Timeout), "check {n}");
         }
         std::fs::write(&flag, "").expect("flag");
-        let (checked, _) = check_within(&checks, budget, Duration::from_secs(5)).await;
+        until_idle(&checks).await;
+        let (checked, _) = check_within(&checks, CHECK_WALL, Duration::from_secs(20)).await;
         assert_eq!(checked, Checked::Clean);
         std::fs::remove_file(&flag).expect("flag");
         for n in 4..=5 {
+            until_idle(&checks).await;
             let (checked, _) = check_within(&checks, budget, Duration::from_secs(5)).await;
             assert_eq!(checked, Checked::Unchecked(Cause::Timeout), "check {n}");
         }
