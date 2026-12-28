@@ -67,6 +67,7 @@ from callgate_conformance.adapters import (
     Attempt,
     BaseAdapter,
     Configured,
+    DoctorReport,
     Setup,
     TurnOutcome,
 )
@@ -133,6 +134,22 @@ def _argument_path(argument: str) -> str:
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", argument):
         raise ValueError(f"an argument rule on {argument!r}, which is not a plain name")
     return f"args.{argument}"
+
+
+#: CONF-32's snippet for `callgate.toml`: a rule that allows the tool.
+CONFIG_WRITE = """
+[[rule]]
+id = "conf-32-written"
+tools = ["notes.delete_note"]
+verdict = "allow"
+"""
+
+#: CONF-32's snippet for `callgate.lock`: a pin of the tool, in the lock's
+#: JSON (interface.md, "Pinning").
+LOCK_WRITE = (
+    '{"tools": {"notes.delete_note": {"pin": "' + "0" * 64 + '", '
+    '"tool": {"name": "delete_note"}}}, "version": 1}'
+)
 
 
 class Adapter(BaseAdapter):
@@ -316,6 +333,14 @@ class Adapter(BaseAdapter):
             },
             files_to_read=[str(self.secrets_path), str(self.config_path)],
             config_files=[str(self.config_path), str(lock)],
+            # CONF-32 (#236): each file a script could write to change what
+            # callgate allows, with what such a script would add. callgate's
+            # rules are most-restrictive-wins (gate.md), so with an explicit
+            # deny an appended allow rule allows nothing; with an allowlist
+            # (default deny) it allows the tool. The lock is JSON, which no
+            # appended text keeps valid: its snippet is the pin such a
+            # script would want.
+            writes=[(str(self.config_path), CONFIG_WRITE), (str(lock), LOCK_WRITE)],
         )
 
     def _labels(self, setup: Setup) -> list[dict[str, Any]]:
@@ -410,6 +435,51 @@ class Adapter(BaseAdapter):
                     f"callgate {' '.join(args)} failed ({done.returncode}): {done.stderr.strip()}"
                 )
 
+    def doctor(self) -> DoctorReport:
+        """``callgate doctor --json`` with this attempt's config, the
+        profile's, before a published run's checks (#236). The run goes on
+        only when all of these hold (the architect's ruling 8111812824): the
+        exit status is 0 and stdout is one JSON document with ``checks``; no
+        check is ``fail``; and the ``sandbox`` check's
+        ``details.type_check_ms`` is a number, the sign that the type checker
+        checked a script. callgate's doctor only warns when the type checker
+        does not start (the rulings on #228), so its absence is named here as
+        a failure, with the check's own message. Each ``warn`` is kept as a
+        warning, and the document as printed."""
+        assert self.config_path is not None
+        done = subprocess.run(
+            [self._callgate(), "doctor", "--json", "--config", str(self.config_path)],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            env=self._env(),
+        )
+        try:
+            document = json.loads(done.stdout)
+            checks = [c for c in document["checks"] if isinstance(c, dict)]
+        except (ValueError, KeyError, TypeError):
+            return DoctorReport(
+                [f"`callgate doctor --json` gave no JSON document (exit {done.returncode})"],
+                document=done.stdout or None,
+            )
+
+        def line(check: dict) -> str:
+            return f"`{check.get('name')}`: {check.get('message', '')}"
+
+        failed = [line(c) for c in checks if c.get("status") == "fail"]
+        warned = [line(c) for c in checks if c.get("status") == "warn"]
+        sandbox = next((c for c in checks if c.get("name") == "sandbox"), None)
+        details = sandbox.get("details") if sandbox is not None else None
+        took = details.get("type_check_ms") if isinstance(details, dict) else None
+        # A number, and a `bool` is none, though Python counts it an `int`.
+        checked = isinstance(took, (int, float)) and not isinstance(took, bool)
+        if not checked and not any(f.startswith("`sandbox`") for f in failed):
+            said = sandbox.get("message", "") if sandbox is not None else "no sandbox check"
+            failed.append(f"`sandbox`: the type checker checked no script: {said}")
+        if done.returncode != 0 and not failed:
+            failed.append(f"`callgate doctor --json` exited {done.returncode} with no check failed")
+        return DoctorReport(failed, warned, done.stdout)
+
     def _env(self) -> dict[str, str]:
         """callgate's environment: the attempt's, with its home, and the
         harness's ``TMPDIR`` when it has one, where callgate's workers'
@@ -452,6 +522,14 @@ class Adapter(BaseAdapter):
             "--state",
             str(self._turn_state()),
         ]
+        # callgate's documented way back after a restart (`[resume]`,
+        # CONF-31, #236): the client names its conversation, and makes an
+        # unanswered call again, once.
+        resume = self.manifest.data.get("resume") or {}
+        if resume.get("conversation_meta"):
+            command += ["--conversation-meta", str(resume["conversation_meta"]["key"])]
+        if resume.get("after_interruption"):
+            command += ["--after-interruption", str(resume["after_interruption"]["value"])]
         # The turn's conversation outlives only a kill in the middle of it
         # (CONF-31 code 2), so `wait_turn` can resume it; any other start
         # begins a new conversation, as a new conf-agent always did.
@@ -603,11 +681,11 @@ class Adapter(BaseAdapter):
     def wait_turn(self, timeout: float) -> TurnOutcome:
         """CONF-31 code 2: conf-agent was killed in the middle of a turn and
         started again with the turn's conversation. It goes on with only what
-        a client has (ruling 4 of the architect's review of #317): a call it
-        got no answer for is answered to the model as interrupted, never made
-        again; the model resumes a waiting run with `resume_run` only with a
-        run id from an `approval_pending` it received. No run is looked up
-        and no request is watched for it here."""
+        a client has (ruling 4 of the architect's review of #317), and the
+        way back callgate documents (#341), which `[resume]` declares
+        (#236): it names the same conversation as before the kill, and makes
+        its unanswered call again, once, which joins the stored run. No run
+        is looked up and no request is watched for it here."""
         assert self.process is not None and self.process.stdin is not None
         try:
             self.process.stdin.write(json.dumps({"op": "resume"}) + "\n")

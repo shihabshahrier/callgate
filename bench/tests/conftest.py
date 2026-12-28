@@ -22,7 +22,40 @@ from typing import Any, ClassVar
 # 1224c, red on #480).
 import mcp.client.stdio  # noqa: F401
 import pytest
+from harness_shard import VARIABLE, parse_shard, shard_of
 from support import CliResult
+
+# --- shards on CI (#534) -------------------------------------------------------
+#
+# With CALLGATE_BENCH_SHARD=<i>/<n> a run keeps the collected tests that fall
+# to shard i of n (harness_shard.py) and deselects the rest; without it every
+# collected test runs. A wrong value stops the run before collection.
+
+
+_shard_key = pytest.StashKey[tuple[int, int]]()
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    value = os.environ.get(VARIABLE)
+    if value is not None:
+        try:
+            config.stash[_shard_key] = parse_shard(value)
+        except ValueError as error:
+            raise pytest.UsageError(str(error)) from None
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    shard = config.stash.get(_shard_key, None)
+    if shard is None:
+        return
+    mine, count = shard
+    kept = [item for item in items if shard_of(item.nodeid, count) == mine]
+    if len(kept) < len(items):
+        kept_ids = {id(item) for item in kept}
+        config.hook.pytest_deselected(items=[item for item in items if id(item) not in kept_ids])
+        items[:] = kept
+
 
 # --- network guard ------------------------------------------------------------
 #

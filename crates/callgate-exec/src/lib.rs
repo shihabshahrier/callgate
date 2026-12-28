@@ -29,9 +29,14 @@ pub use executor::{
     Outside, RunOutcome, RunRequest, RunStats, ToolHost, ToolOutcome, Violation, ViolationKind,
 };
 #[cfg(unix)]
-pub use pool::{MAX_IN_FLIGHT, MAX_RUNS, PoolMetrics, PoolOptions, PooledWorker, WorkerPool};
+pub use pool::{
+    DEFAULT_MEMORY_MB, MAX_IN_FLIGHT, MAX_RUNS, PoolMetrics, PoolOptions, PooledWorker, WorkerPool,
+};
 #[cfg(unix)]
-pub use sandbox::{Probe, ProbeReport, ProbeResult, ProgramDir, Sandbox};
+pub use sandbox::{
+    Owned, Probe, ProbeReport, ProbeResult, ProgramDir, Sandbox, children_waited,
+    finish_child_waits, kill_all_now as kill_all_children_now,
+};
 #[cfg(unix)]
 pub use schema_pool::{
     CHECK_CPU, CHECK_WALL, COMPILE_CPU, COMPILE_WALL, MAX_SCHEMA_WORKERS, SCHEMA_MEMORY_MIB,
@@ -48,3 +53,11 @@ pub use scratch::sweep_scratch_as;
 #[cfg(not(unix))]
 pub fn release_scratch() {}
 pub use support::{LANDLOCK_ABI, Support, support};
+
+/// The kernel's release, as the workers read it.
+#[cfg(target_os = "macos")]
+pub use callgate_confine::kernel_release;
+/// Whether a macOS kernel release bounds the workers' address space
+/// (#584): the rule the workers confine themselves by, for `doctor` and
+/// `check`.
+pub use callgate_confine::{AddressSpaceRule, BOUNDED_FROM, address_space_rule};

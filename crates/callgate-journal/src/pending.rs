@@ -138,6 +138,9 @@ impl PendingTools {
     async fn open_as(path: &Path, serving: bool) -> Result<Self, StoreError> {
         crate::store::private_store(path)?;
         crate::store::create_private(path)?;
+        // Before `journal_mode` and the schema, as the store's own open
+        // (#531).
+        crate::format::check(path, crate::store::BUSY_TIMEOUT).await?;
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
@@ -152,7 +155,11 @@ impl PendingTools {
             .connect_with(options)
             .await
             .map_err(sql)?;
-        sqlx::query(SCHEMA).execute(&pool).await.map_err(sql)?;
+        let schema = crate::format::Schema {
+            create: &[SCHEMA],
+            added: &[],
+        };
+        crate::format::prepare(&pool, path, &schema).await?;
         Ok(PendingTools {
             inner: Inner::Sqlite(pool),
             turn: None,

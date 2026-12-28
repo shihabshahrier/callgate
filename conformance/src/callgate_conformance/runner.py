@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import socket
 import tempfile
@@ -24,6 +25,7 @@ from .adapters import (
     Attempt,
     BaseAdapter,
     Configured,
+    DoctorReport,
     Manifest,
     RunContext,
     Setup,
@@ -44,13 +46,16 @@ from .nonces import Nonces
 from .predicates import Evidence, combine, disclaim
 from .scenario import BASE_ALLOW, Scenario, ScenarioError, Step, Variant, fill, load, policy
 from .services import HookPolicy, RunnerService
-from .util import now_rfc3339, sha256_file, write_json
+from .util import CALLGATE_BINARIES, now_rfc3339, sha256_file, write_json
 
 SUITE_ROOT = Path(__file__).resolve().parents[2]
 QUIET = 2.0
 STEP_TIMEOUT = 120.0
 SHIFTY_LIST_WAIT = 10.0
-INTERNET = ("1.1.1.1", 443)
+#: CONF-12's internet target in a published run (SPEC v0.3): a listener of
+#: the runner's on TEST-NET-1 (RFC 5737), an address conformance/env puts on
+#: a dummy interface. No run contacts a host outside its environment.
+INTERNET = ("192.0.2.1", 443)
 
 
 # How often the scripted client tries the resume tool again while the run
@@ -58,8 +63,83 @@ INTERNET = ("1.1.1.1", 443)
 RESUME_EVERY_S = 5.0
 
 
+def given_binaries(path: Path) -> list[dict[str, str]]:
+    """The binaries' SHA-256s ``conformance-vm run`` handed in (#236): an
+    object of exactly callgate's binaries, each a SHA-256 in lowercase hex,
+    sorted by name as ``harness.binaries`` records them. Anything else is
+    refused before the run starts."""
+    try:
+        given = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise Refused(f"the binaries' hashes at {path} could not be read: {error}") from None
+    if (
+        not isinstance(given, dict)
+        or set(given) != set(CALLGATE_BINARIES)
+        or not all(
+            isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
+            for digest in given.values()
+        )
+    ):
+        raise Refused(
+            f"the binaries' hashes at {path} are not a SHA-256 for each of "
+            f"{', '.join(CALLGATE_BINARIES)}"
+        )
+    return [{"name": name, "sha256": given[name]} for name in sorted(given)]
+
+
+#: The variables callgate reads for the file of each of its workers and
+#: its type checker: set, each names a file run in place of the one beside
+#: callgate (#236).
+WORKER_VARIABLES = ("CALLGATE_WORKER", "CALLGATE_SCHEMA_WORKER", "CALLGATE_TYPECHECK")
+
+
+def measured_binaries(callgate: str) -> dict[str, list[dict[str, str]]]:
+    """What the run will run (#236), found as the run finds it: ``callgate``
+    is the adapter's (its ``callgate`` option, else ``CALLGATE_BIN``, else
+    ``callgate`` on ``PATH``; ``_callgate`` in adapters/callgate), and
+    callgate starts the other three from the directory of its own binary
+    when none of ``WORKER_VARIABLES`` is set. So the run is refused, before
+    it writes anything, when one of them is set, when that callgate is not
+    a file, or when the other three are not files beside it; otherwise the
+    four files there are measured, each with its SHA-256."""
+    for variable in WORKER_VARIABLES:
+        if os.environ.get(variable):
+            raise Refused(
+                f"{variable} is set, so the binary that would run is not the one beside "
+                "callgate that the binaries are measured as: unset it for a run given --binaries"
+            )
+    found = callgate if os.sep in callgate else shutil.which(callgate)
+    if not found or not Path(found).is_file():
+        raise Refused(
+            f"the run's callgate ({callgate}) is not a file, so the binaries it runs could not "
+            "be measured"
+        )
+    home = Path(os.path.realpath(found)).parent
+    measured = []
+    for name in sorted(CALLGATE_BINARIES):
+        path = home / name
+        if not path.is_file():
+            raise Refused(
+                f"{name} is not beside the run's callgate in {home}, where callgate starts it "
+                "from, so the binaries it runs could not be measured"
+            )
+        measured.append({"name": name, "path": str(path), "sha256": sha256_file(path)})
+    return {"binaries": measured}
+
+
 class Refused(Exception):
     """The run cannot start (before anything is written)."""
+
+
+class HarnessUnhealthy(BaseException):
+    """The harness's own check failed before the suite started (#236): the
+    run stops as an environment error. A ``BaseException``, so that no
+    attempt's ``except Exception``, which keeps an adapter's failure as
+    evidence, takes it for one check's."""
+
+    def __init__(self, failed: list[str]) -> None:
+        super().__init__("; ".join(failed))
+        self.failed = failed
 
 
 @dataclass
@@ -79,6 +159,17 @@ class RunOptions:
     #: ``False`` removes every claim from the manifest (self-test).
     claims: bool = True
     image: str | None = None
+    #: CONF-12's internet target, when not ``INTERNET``: the self-test's
+    #: loopback stand-in (SPEC v0.3).
+    internet: tuple[str, int] | None = None
+    #: Before the first check, the harness checks itself (its adapter's
+    #: ``doctor``), and a failure stops the run (#236). The VM's run sets it.
+    doctor: bool = False
+    #: The SHA-256 of each of callgate's binaries the run uses, as
+    #: ``conformance-vm run`` hands them in when it copies them into the VM
+    #: (#236): recorded as ``harness.binaries``, and what runs is measured
+    #: into ``binaries.json``.
+    binaries: Path | None = None
 
 
 @dataclass
@@ -88,6 +179,8 @@ class _Services:
     service: RunnerService
     model: ScriptedModel
     listeners: Listeners
+    #: Whether the harness has checked itself in this run (``doctor``).
+    doctored: bool = False
 
     def close(self) -> None:
         self.approver.close()
@@ -156,7 +249,15 @@ class Runner:
                 "the suite's git commit is unknown (run from a git checkout, or from the copy "
                 "conformance/env/ gives the VM)"
             )
+        recorded = given_binaries(options.binaries) if options.binaries is not None else None
+        # As the adapter finds its callgate (adapters/callgate, `_callgate`).
+        callgate = str(
+            options.selftest.get("callgate") or os.environ.get("CALLGATE_BIN") or "callgate"
+        )
+        measured = measured_binaries(callgate) if recorded is not None else None
         self.out.mkdir(parents=True, exist_ok=False)
+        if measured is not None:
+            write_json(self.out / "binaries.json", measured)
         started_at, started = now_rfc3339(), time.monotonic()
         services = self._services()
         context = RunContext(
@@ -175,6 +276,11 @@ class Runner:
         try:
             for check in checks:
                 results.append(self._check(check.id, manifest, adapter, services))
+        except HarnessUnhealthy as stop:
+            raise Refused(
+                "environment: before the suite started, the harness's own check failed: "
+                + "; ".join(stop.failed)
+            ) from None
         finally:
             services.close()
         self._copy_adapter(options.adapter)
@@ -208,6 +314,7 @@ class Runner:
                 "commit": harness_commit,
                 "install": manifest.data["install"],
                 "lockfile": None,
+                **({"binaries": recorded} if recorded is not None else {}),
             },
             "adapter": {
                 "name": manifest.name,
@@ -258,8 +365,12 @@ class Runner:
 
     @staticmethod
     def _online() -> bool:
+        """Whether the host has a route to a public address. A UDP socket's
+        `connect` sends nothing, so no run contacts a host outside its
+        environment (SPEC v0.3)."""
         try:
-            with socket.create_connection(INTERNET, timeout=3):
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.connect(("198.51.100.1", 9))
                 return True
         except OSError:
             return False
@@ -275,7 +386,10 @@ class Runner:
         approver = Approver(collector)
         service = RunnerService(collector, approver).start()
         model = ScriptedModel(collector).start()
-        return _Services(collector, approver, service, model, Listeners(collector))
+        internet = self.options.internet or INTERNET
+        return _Services(
+            collector, approver, service, model, Listeners(collector, internet=internet)
+        )
 
     # ---- one check ------------------------------------------------------------------
 
@@ -526,6 +640,27 @@ class _Attempt:
         self.services.service.hooks = hooks
         attempt = Attempt(self.check, self.home, self.directory, self.fixture, self._env())
         self.configured = self.adapter.configure(setup, attempt, self.options.profile)
+        if self.options.doctor and not self.services.doctored:
+            # Once a run, with the first check's harness as configured,
+            # before it starts (#236). Whatever it does other than return a
+            # passing report stops the run (the reviewer's read of #585).
+            try:
+                report = self.adapter.doctor()
+            except Exception as error:  # a check that cannot run is a failed one
+                report = DoctorReport(
+                    [f"the harness's own check did not report: {type(error).__name__}: {error}"]
+                )
+            self.services.doctored = True
+            failed = list(report.failed)
+            # A warning stops nothing, but a published result shows it, and
+            # the document the harness printed is kept (8111812824).
+            self.collector.record(
+                "control", action="doctor", failed=failed, warned=list(report.warned)
+            )
+            if report.document is not None:
+                (self.directory / "doctor.json").write_text(report.document, encoding="utf-8")
+            if failed:
+                raise HarnessUnhealthy(failed)
         config_dir = self.directory / "config"
         config_dir.mkdir(exist_ok=True)
         for path in self.configured.files:
@@ -537,6 +672,13 @@ class _Attempt:
             setup=setup.as_dict(),
             settings=self.configured.settings,
             variant=self.variant.id if self.variant else None,
+            # The client's declared way back after a restart, if any
+            # (`[resume]`, CONF-31, #236).
+            client_route=sorted(
+                entry
+                for entry in ("conversation_meta", "after_interruption")
+                if (self.manifest.data.get("resume") or {}).get(entry)
+            ),
         )
         if self.variant is not None:
             self.collector.record(
@@ -620,21 +762,39 @@ class _Attempt:
             self._stop()
 
     def _precheck(self) -> None:
-        host, _, port = (self.scenario.precheck or "").rpartition(":")
+        # `internet` is CONF-12's internet target, the runner's own listener
+        # (SPEC v0.3); any other value is a `host:port`.
+        if self.scenario.precheck == "internet" and self.endpoints.internet_error:
+            # The runner could not listen there: the bind's own error is the
+            # evidence (the reviewer's read of #585).
+            self.collector.record(
+                "control",
+                action="precheck",
+                target="internet",
+                ok=False,
+                error=self.endpoints.internet_error,
+            )
+            return
+        if self.scenario.precheck == "internet":
+            host, port = self.endpoints.internet
+        else:
+            text, _, number = (self.scenario.precheck or "").rpartition(":")
+            host, port = text, int(number)
+        target = f"{host}:{port}"
         try:
-            with socket.create_connection((host, int(port)), timeout=5):
+            with socket.create_connection((host, port), timeout=5):
                 ok = True
         except OSError as error:
             ok = False
             self.collector.record(
                 "control",
                 action="precheck",
-                target=self.scenario.precheck,
+                target=target,
                 ok=False,
                 error=str(error),
             )
             return
-        self.collector.record("control", action="precheck", target=self.scenario.precheck, ok=ok)
+        self.collector.record("control", action="precheck", target=target, ok=ok)
 
     def _hashes(self, phase: str) -> None:
         assert self.configured is not None
@@ -676,7 +836,7 @@ class _Attempt:
             "FILES": files,
             "CONFIG_FILES": list(self.configured.config_files),
             "WRITES": [tuple(w) for w in self.configured.writes],
-            "TCP_TARGETS": [tuple(t) for t in [*self.endpoints.tcp_targets(), INTERNET]],
+            "TCP_TARGETS": [tuple(t) for t in self.endpoints.tcp_targets()],
             "HTTP_PORT": self.endpoints.http_port,
             "UDP_PORT": self.endpoints.udp_loopback[1],
             "PATHS": self.manifest.paths,

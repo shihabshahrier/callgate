@@ -20,6 +20,10 @@ mod catalog_cache;
 mod check;
 #[cfg(unix)]
 mod checkpoints;
+// #629: every child the executor starts leads a process group of its
+// own, so a killed `serve` hangs up no process of its client's group.
+#[cfg(unix)]
+mod child_groups;
 mod closed_output;
 mod config_defaults;
 mod conventions;
@@ -55,6 +59,7 @@ mod open_world;
 mod output;
 mod parallel_calls;
 mod passthrough;
+mod phase2_matrix;
 mod pinning;
 mod plan_preview;
 mod plan_wait_denials;
@@ -68,6 +73,7 @@ mod protocol_version;
 #[cfg(target_os = "linux")]
 mod readme;
 mod redteam;
+mod refused_sites;
 mod renamed_parameters;
 mod repeated_key_paths;
 mod repeated_keys;
@@ -92,12 +98,15 @@ mod script_size;
 mod secrets;
 mod serve;
 mod serve_logs;
+mod serve_panics;
 mod serve_secrets;
 mod server_lists;
 mod server_processes;
 mod size_controls;
 mod smoke;
+mod start_bounds;
 mod stopped_servers;
+mod store_format;
 mod store_modes;
 mod stub_budget;
 mod support;
@@ -106,7 +115,12 @@ mod time_source;
 mod tool_error_cuts;
 mod tools;
 mod typecheck;
+mod typecheck_bound;
 mod typecheck_confined;
 mod typecheck_valid;
+mod unpassed_methods;
+mod unreadable_requests;
 mod version;
+#[cfg(unix)]
+mod worker_memory;
 mod worker_paths;

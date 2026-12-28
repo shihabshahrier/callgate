@@ -668,6 +668,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -741,6 +742,7 @@ dependencies = [
 name = "callgate-exec"
 version = "0.0.1"
 dependencies = [
+ "callgate-confine",
  "callgate-gate",
  "callgate-proto",
  "landlock",
@@ -750,6 +752,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -849,6 +852,7 @@ dependencies = [
  "proptest",
  "ruff_python_ast",
  "ruff_python_parser",
+ "ruff_text_size",
  "schemars",
  "serde",
  "serde_json",
@@ -948,6 +952,7 @@ dependencies = [
  "ruff_python_parser",
  "ruff_text_size",
  "serde_json",
+ "stacker",
 ]
 
 [[package]]

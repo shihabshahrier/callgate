@@ -792,14 +792,17 @@ impl MockServer {
             .freeze_after_calls(self.inner.freeze_after_calls);
         let recorder = self.inner.recorder.clone();
         let name = self.inner.name.clone();
+        // The start's error first: it is the server's own, not the session
+        // task's, which `waiting()` gives and this drops. The join-errors
+        // guard reads the lines after that call (#385).
         match self.clone().serve(transport).await {
-            Ok(running) => {
-                let _ = running.waiting().await;
-            }
             Err(error) => {
                 let message = format!("mock server {name}: connection failed: {error}");
                 eprintln!("{message}");
                 recorder.record_server_error(message);
+            }
+            Ok(running) => {
+                let _ = running.waiting().await;
             }
         }
     }
@@ -1033,6 +1036,19 @@ pub async fn connect_http_listening(
             .await
             .map_err(Box::new)?;
     Ok((client, listener))
+}
+
+/// [`connect_http`] with `handler` as the client's handler: a client that
+/// answers elicitation, for APP-005's MCP channel over HTTP (#206 H8).
+pub async fn connect_http_with<H: ClientHandler>(
+    url: &str,
+    revision: Revision,
+    handler: H,
+) -> Result<RunningService<RoleClient, H>, Box<ClientInitializeError>> {
+    let transport = StreamableHttpClientTransport::from_uri(url.to_owned());
+    rmcp::serve_client_with_lifecycle(handler, transport, revision.lifecycle())
+        .await
+        .map_err(Box::new)
 }
 
 /// An rmcp client for the Streamable HTTP endpoint at `url`, with `revision`'s lifecycle.

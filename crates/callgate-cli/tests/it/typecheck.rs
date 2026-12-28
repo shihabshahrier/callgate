@@ -405,7 +405,8 @@ async fn exe_005_a_checked_script_with_no_channel_is_analyzing_then_running() {
 
 // --- criterion 9: hostile input ----------------------------------------------------------------
 
-/// Deep nesting, a 1 MiB script and a huge literal end promptly, never a
+/// Deep nesting, a script of many lines and a huge literal, each at most
+/// the byte bound (64 KiB since #580, 1 MiB before), end promptly, never a
 /// crash: as a pass, a refusal by the worker (`script_error`,
 /// `limit_exceeded`) or a `type_error`. A script past the check's bounds
 /// is not checked, and runs (the rulings on #228). `serve` keeps working.
@@ -414,9 +415,18 @@ async fn exe_005_hostile_input_is_bounded() {
     let project = Project::new("code");
     let (_serve, client) = project.serve().await;
     let deep = format!("x = {}1{}\n", "[".repeat(5000), "]".repeat(5000));
-    let long: String = (0..60_000).map(|i| format!("v{i} = {i}\n")).collect();
-    let huge = format!("s = \"{}\"\nprint(len(s))\n", "a".repeat(1024 * 1024 - 64));
+    let bound = callgate_proto::MAX_SCRIPT_BYTES;
+    let mut long = String::new();
+    for i in 0.. {
+        let line = format!("v{i} = {i}\n");
+        if long.len() + line.len() > bound {
+            break;
+        }
+        long.push_str(&line);
+    }
+    let huge = format!("s = \"{}\"\nprint(len(s))\n", "a".repeat(bound - 64));
     for (name, script) in [("deep", deep), ("long", long), ("huge", huge)] {
+        assert!(script.len() <= bound, "{name}: {} bytes", script.len());
         let started = std::time::Instant::now();
         let result = run(&client, &script).await;
         assert!(
@@ -936,7 +946,7 @@ async fn exe_005_a_wrong_argument_named_in_any_script_is_refused(#[case] name: &
     assert_type_error(&after, &["\"repository\""]);
 }
 
-// --- the ruling on #251's 1 MiB finding: the type check's token bound -------------------------
+// --- the ruling on #251's 1 MiB finding: the type check's scan bounds -------------------------
 
 /// Item 5 of the architect's delta read of #251 at `24a8732a`: a script
 /// that starts with a byte order mark (U+FEFF), which the worker's parser
@@ -961,29 +971,34 @@ async fn exe_005_a_script_that_starts_with_a_byte_order_mark_is_refused_at_its_c
     assert_eq!(project.calls_received(), 0);
 }
 
-/// The architect's ruling on #251's 1 MiB finding: a script one token past
-/// the type check's token bound runs unchecked, as `bounds`, and is not a
+/// The architect's ruling on #251's 1 MiB finding: a script past a bound
+/// of the type check's scan is not checked, as `bounds`, and is not a
 /// failure of the checker: three such scripts in a row count no pause, so
 /// the next ordinary script is checked, and its wrong argument refused.
+/// Until #580 the script was one token past the token bound, which the
+/// worker refused before it parsed it (#567). No script reaches that bound
+/// within the byte bound (the architect's ruling 8110750378 on #580), so
+/// the script here is past the scan's postfix bound, as in
+/// `exe_005_an_unchecked_script_runs_and_its_run_says_why`, and the worker
+/// answers `script_error` ("too deeply nested"). No approval channel is set
+/// here, so no plan is read first.
 #[tokio::test(flavor = "multi_thread")]
-async fn exe_005_scripts_past_the_token_bound_run_unchecked_and_count_no_pause() {
+async fn exe_005_scripts_past_a_bound_of_the_check_are_unchecked_and_count_no_pause() {
     let project = Project::new("code");
     let (_serve, client) = project.serve().await;
-    // `print`, `(`, `"ran"`, `)` and the end: five tokens after the
-    // `pass` statements, two each, and an odd rest ends with `-1`, three.
-    let past = callgate_proto::prescan::Bounds::TYPE_CHECK.tokens + 1;
-    let rest = past - 5;
-    let filler = if rest.is_multiple_of(2) {
-        "pass\n".repeat(rest / 2)
-    } else {
-        format!("{}-1\n", "pass\n".repeat((rest - 3) / 2))
-    };
-    let script = format!("{filler}print(\"ran\")\n");
+    // `.upper()` is two postfix operators: 260, past the 250 of
+    // `Bounds::TYPE_CHECK`.
+    let script = format!("x = \"a\"{}\nprint(\"ran\")\n", ".upper()".repeat(130));
     for n in 1..=3 {
         let result = run(&client, &script).await;
-        assert_ne!(result.is_error, Some(true), "script {n}: {}", text(&result));
+        assert_eq!(
+            code(&result).as_deref(),
+            Some("script_error"),
+            "script {n}: {}",
+            text(&result)
+        );
         assert!(
-            text(&result).contains("ran"),
+            text(&result).contains("too deeply nested"),
             "script {n}: {}",
             text(&result)
         );

@@ -55,7 +55,12 @@ pub const MAX_IN_FLIGHT: u64 = callgate_proto::MAX_CALLS_IN_FLIGHT;
 /// (`monty_types::OOM_EXIT_CODE`).
 const OOM_EXIT_CODE: i32 = 65;
 
-/// How a pool is sized and how long a worker serves.
+/// The memory limit a pool's runs have by default, in MiB: that of
+/// [`DEFAULT_LIMITS`](crate::DEFAULT_LIMITS) (runtime.md, "Limits").
+pub const DEFAULT_MEMORY_MB: u64 = crate::DEFAULT_LIMITS.memory_bytes / (1024 * 1024);
+
+/// How a pool is sized, how long a worker serves, and the memory limit its
+/// runs have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PoolOptions {
@@ -63,15 +68,31 @@ pub struct PoolOptions {
     pub size: usize,
     /// Runs a worker serves before it is replaced.
     pub max_runs: u32,
+    /// The largest memory limit a run of the pool may have, in MiB. Each
+    /// worker is started with it (`--memory-mb`) and confines itself to an
+    /// address space that follows it (#584), so a run that asks for more is
+    /// refused ([`ExecError::MemoryAbovePool`]). A resumed run keeps the
+    /// limit it started with: [`WorkerPool::run_resumed_started_by`].
+    pub memory_mb: u64,
 }
 
 impl PoolOptions {
-    /// `size` workers, each serving [`MAX_RUNS`] runs.
+    /// `size` workers, each serving [`MAX_RUNS`] runs, for runs with at
+    /// most [`DEFAULT_MEMORY_MB`] of memory.
     pub fn new(size: usize) -> Self {
         Self {
             size,
             max_runs: MAX_RUNS,
+            memory_mb: DEFAULT_MEMORY_MB,
         }
+    }
+
+    /// The pool's runs have at most `memory_mb` MiB of memory: the
+    /// `[execute.limits] memory_mb` they all run with.
+    #[must_use]
+    pub fn memory_mb(mut self, memory_mb: u64) -> Self {
+        self.memory_mb = memory_mb;
+        self
     }
 
     /// Each worker serves `max_runs` runs (at least 1).
@@ -114,6 +135,8 @@ pub struct PoolMetrics {
     pub killed_protocol: u64,
     /// Workers killed because the host halted their run mid-call: a run
     /// suspended for approval gives its worker back this way (APP-006).
+    /// Also workers whose run was dropped before it concluded, as a panic in
+    /// the task that drives it drops it (#653).
     pub killed_stopped: u64,
 }
 
@@ -167,7 +190,7 @@ impl Inner {
     /// says.
     async fn start_worker(&self, mut counted: Starting<'_>) -> Result<Worker, ExecError> {
         let began = Instant::now();
-        let started = self.sandbox.spawn().await;
+        let started = self.sandbox.spawn_for(self.options.memory_mb).await;
         let mut state = self.state();
         state.metrics.starting -= 1;
         counted.armed = false;
@@ -186,6 +209,35 @@ impl Inner {
         }
         started
     }
+
+    /// Starts a worker for a resumed run's own memory limit, `memory_mb`
+    /// MiB, and records the start. It is not counted in `starting`: the
+    /// place it takes is already counted as busy, and its ordinary worker
+    /// stays there until this one is ready.
+    async fn start_for_resumed(&self, memory_mb: u64) -> Result<Worker, ExecError> {
+        let began = Instant::now();
+        let started = self.sandbox.spawn_for(memory_mb).await;
+        let mut state = self.state();
+        match &started {
+            Ok(_) => {
+                state.metrics.started += 1;
+                state.metrics.last_start = began.elapsed();
+            }
+            Err(_) => state.metrics.start_failures += 1,
+        }
+        started
+    }
+}
+
+/// The memory limit, in MiB, of the worker a resumed run with a stored
+/// limit of `memory_bytes` runs on (condition 3 of the ruling 8130567338 on
+/// #584): the limit in whole MiB, rounded up, so the worker's room is never
+/// below the run's own ceiling; `None` outside 1 to
+/// [`callgate_proto::MAX_MEMORY_MB`], as `replay` holds a recorded one, and
+/// then no worker starts.
+pub(crate) fn resumed_memory_mb(memory_bytes: u64) -> Option<u64> {
+    Some(memory_bytes.div_ceil(1024 * 1024))
+        .filter(|mb| (1..=callgate_proto::MAX_MEMORY_MB).contains(mb))
 }
 
 /// A worker start counted in `starting`, from the count until
@@ -317,6 +369,17 @@ pub struct PooledWorker {
     worker: Option<Worker>,
     /// Why it may not serve another run, if it may not.
     kill: Option<Kill>,
+    /// Started for a resumed run's own memory limit, not the pool's: it
+    /// serves that run only, and the place gets an ordinary worker after it
+    /// (condition 5 of the ruling 8130567338 on #584).
+    own_limit: bool,
+    /// A run is in flight on it: from before its `start` is sent until its
+    /// exchange returns (#653). Dropped while it is, the run's future was
+    /// dropped before the run concluded (a panic in the task that drives
+    /// it, a timeout or select around it), so its script may still be
+    /// running in the worker: it is killed, as a halted run's is
+    /// (`Kill::Stopped`), never put back for the next run to read.
+    in_flight: bool,
 }
 
 impl PooledWorker {
@@ -325,6 +388,8 @@ impl PooledWorker {
             inner: inner.clone(),
             worker: Some(worker),
             kill: None,
+            own_limit: false,
+            in_flight: false,
         }
     }
 
@@ -347,9 +412,12 @@ impl Drop for PooledWorker {
         let alive = worker.is_alive();
         let mut state = self.inner.state();
         state.metrics.busy -= 1;
-        let kill = self.kill.or((!alive).then_some(Kill::Crash));
+        let kill = self
+            .kill
+            .or(self.in_flight.then_some(Kill::Stopped))
+            .or((!alive).then_some(Kill::Crash));
         match kill {
-            None if worker.runs < self.inner.options.max_runs => {
+            None if !self.own_limit && worker.runs < self.inner.options.max_runs => {
                 state.idle.push_back(worker);
                 drop(state);
                 self.inner.returned.notify_one();
@@ -393,6 +461,7 @@ impl Executor for WorkerPool {
         request: RunRequest,
         host: &H,
     ) -> Result<RunOutcome, ExecError> {
+        self.fits(&request)?;
         let pooled = self.checkout_clean(host).await?;
         Ok(self.run_on(pooled, request, host).await)
     }
@@ -415,12 +484,95 @@ impl WorkerPool {
         host: &H,
         give_up: impl Future<Output = ()>,
     ) -> Result<Option<RunOutcome>, ExecError> {
+        self.fits(&request)?;
         let pooled = tokio::select! {
             biased;
             () = give_up => return Ok(None),
             pooled = self.checkout_clean(host) => pooled?,
         };
         Ok(Some(self.run_on(pooled, request, host).await))
+    }
+
+    /// [`run_started_by`](Self::run_started_by), for a resumed run: one that
+    /// was stored and keeps the limits it started with (data.md). Within
+    /// the pool's memory limit it is that. Above it, after `memory_mb` was
+    /// lowered while the run waited, it runs on a worker started for its
+    /// own limit (the ruling 8130567338 on #584):
+    ///
+    /// - in a place of the pool, checked out as any run's, so no more runs
+    ///   than the pool's size execute at once;
+    /// - the wait for the place and the worker's start both before
+    ///   `give_up`: `Ok(None)` when it ends first, and the run never
+    ///   started, with the place's ordinary worker kept;
+    /// - for its limit in whole MiB, rounded up, from 1 to 4096 MiB, and no
+    ///   worker at all outside that;
+    /// - after the run the place gets an ordinary worker again.
+    ///
+    /// A new run above the pool's limit is still refused by
+    /// [`Executor::run`] and [`run_started_by`](Self::run_started_by).
+    ///
+    /// # Errors
+    ///
+    /// As [`Executor::run`], and [`ExecError::MemoryAbovePool`] for a
+    /// stored limit past 4096 MiB.
+    pub async fn run_resumed_started_by<H: ToolHost>(
+        &self,
+        request: RunRequest,
+        host: &H,
+        give_up: impl Future<Output = ()>,
+    ) -> Result<Option<RunOutcome>, ExecError> {
+        if self.fits(&request).is_ok() {
+            return self.run_started_by(request, host, give_up).await;
+        }
+        let memory_bytes = request.limits.memory_bytes;
+        let Some(memory_mb) = resumed_memory_mb(memory_bytes) else {
+            return Err(ExecError::MemoryAbovePool {
+                memory_bytes,
+                memory_mb: self.inner.options.memory_mb,
+            });
+        };
+        let pooled = tokio::select! {
+            biased;
+            () = give_up => return Ok(None),
+            pooled = self.checkout_for(host, memory_mb) => pooled?,
+        };
+        Ok(Some(self.run_on(pooled, request, host).await))
+    }
+
+    /// A place of the pool, for a run of `host` with a memory limit of
+    /// `memory_mb` MiB, above the pool's. The place's ordinary worker stays
+    /// in it, idle, until a worker for `memory_mb` is ready, then is killed
+    /// and replaced by it. Dropped before that (a give-up, a failed start),
+    /// the place goes back to the pool with its ordinary worker.
+    async fn checkout_for<H: ToolHost>(
+        &self,
+        host: &H,
+        memory_mb: u64,
+    ) -> Result<PooledWorker, ExecError> {
+        let mut pooled = self.checkout_clean(host).await?;
+        let own = self.inner.start_for_resumed(memory_mb).await?;
+        // The ordinary worker is killed as it is dropped (`kill_on_drop`),
+        // and counted as replaced; the place is still counted as busy, with
+        // this run's worker in it.
+        drop(std::mem::replace(pooled.worker(), own));
+        self.inner.state().metrics.recycled += 1;
+        pooled.own_limit = true;
+        Ok(pooled)
+    }
+
+    /// Refuses `request` when it may use more memory than the pool's
+    /// workers were started for: each one's address space follows
+    /// [`PoolOptions::memory_mb`], and the worker would refuse the `start`
+    /// itself (#584).
+    fn fits(&self, request: &RunRequest) -> Result<(), ExecError> {
+        let memory_mb = self.inner.options.memory_mb;
+        if request.limits.memory_bytes > memory_mb.saturating_mul(1024 * 1024) {
+            return Err(ExecError::MemoryAbovePool {
+                memory_bytes: request.limits.memory_bytes,
+                memory_mb,
+            });
+        }
+        Ok(())
     }
 
     /// Runs `request` for `host` on `pooled`, a worker checked out for it.
@@ -635,7 +787,12 @@ fn stray(found: &Result<WorkerMessage, ExecError>, outside: Outside) -> Violatio
 impl Run<'_> {
     async fn drive<H: ToolHost>(&mut self, pooled: &mut PooledWorker, host: &H) -> RunOutcome {
         pooled.worker().runs += 1;
-        match self.exchange(pooled.worker(), host).await {
+        // In flight until the exchange returns: a drop in between kills the
+        // worker (#653).
+        pooled.in_flight = true;
+        let exchanged = self.exchange(pooled.worker(), host).await;
+        pooled.in_flight = false;
+        match exchanged {
             Ok(outcome) => outcome,
             Err(broken) => {
                 pooled.discard(match broken {
@@ -701,6 +858,9 @@ impl Run<'_> {
         let mut ready: BTreeMap<u64, ToolOutcome> = BTreeMap::new();
         // The results the worker has had: every `seq` up to this one.
         let mut answered: u64 = 0;
+        // Whether the run has sent a `call`, a `calls` batch or a `log`: it
+        // has begun, so it was not refused as too deep (#517, item 1).
+        let mut begun = false;
         // How the run would conclude, before the host's pending end is
         // weighed against it ([`ToolHost::ending`]).
         let concluded: Result<RunOutcome, Broken> = 'serve: loop {
@@ -748,6 +908,7 @@ impl Run<'_> {
             };
             match message {
                 WorkerMessage::Log { stream, chunk } => {
+                    begun = true;
                     // A compromised worker could log without end: the bytes
                     // count against the hard output cap (EXE-003).
                     self.logged += chunk.len();
@@ -771,6 +932,7 @@ impl Run<'_> {
                     arguments,
                     position,
                 } => {
+                    begun = true;
                     let call = ToolCall {
                         seq,
                         tool,
@@ -785,13 +947,16 @@ impl Run<'_> {
                         Err(broken) => break 'serve Err(broken),
                     }
                 }
-                WorkerMessage::Calls { calls } => match self.admit(calls, answered) {
-                    Ok(admitted) => {
-                        self.mark_printed(&admitted);
-                        self.dispatch(admitted, host, &done, &mut drivers);
+                WorkerMessage::Calls { calls } => {
+                    begun = true;
+                    match self.admit(calls, answered) {
+                        Ok(admitted) => {
+                            self.mark_printed(&admitted);
+                            self.dispatch(admitted, host, &done, &mut drivers);
+                        }
+                        Err(broken) => break 'serve Err(broken),
                     }
-                    Err(broken) => break 'serve Err(broken),
-                },
+                }
                 // The output is the `log` chunks, then what the worker
                 // printed after the last one.
                 WorkerMessage::Done {
@@ -806,6 +971,28 @@ impl Run<'_> {
                         value,
                         stats: self.stats(Some(stats)),
                     });
+                }
+                // A worker refuses a script too deep, or past a pre-scan
+                // bound, before it runs any of it, so a `too_deep` or a
+                // `past_bound` from a run that has begun is not a refusal:
+                // the worker is wrong or compromised, and the run ends as a
+                // violation, its calls reported, never as a script that was
+                // not run (item 1 of the architect's read of #517; #518).
+                WorkerMessage::Failed {
+                    kind: kind @ (FailureKind::TooDeep | FailureKind::PastBound),
+                    ..
+                } if begun => {
+                    let named = if kind == FailureKind::TooDeep {
+                        "too_deep"
+                    } else {
+                        "past_bound"
+                    };
+                    break 'serve Err(Broken::Protocol(
+                        violation(ViolationKind::Malformed),
+                        format!(
+                            "a `failed` of kind `{named}` after the run made a call or wrote output"
+                        ),
+                    ));
                 }
                 WorkerMessage::Failed {
                     kind,
@@ -824,6 +1011,7 @@ impl Run<'_> {
                         stats: self.stats(None),
                         violation: None,
                         limit,
+                        worker_out_of_memory: false,
                     });
                 }
                 other => {
@@ -1116,6 +1304,7 @@ impl Run<'_> {
     async fn broken(&mut self, worker: &mut Worker, broken: Broken) -> RunOutcome {
         let mut violation = None;
         let mut limit = None;
+        let mut worker_out_of_memory = false;
         let (kind, message) = match broken {
             Broken::Ended { error, limit } => {
                 return RunOutcome::Ended {
@@ -1153,12 +1342,16 @@ impl Run<'_> {
                 )
             }
             Broken::Exited(reason) => match worker.exit_status().await {
+                // Its allocator was refused or passed its ceiling, or the
+                // address space refused a stack segment (#584): the worker
+                // ran out of memory, whichever way.
                 Some(status) if status.code() == Some(OOM_EXIT_CODE) => {
                     limit = Some(LimitKind::Memory);
+                    worker_out_of_memory = true;
                     (
                         FailureKind::Limit,
                         format!(
-                            "the script used more than {} bytes of memory",
+                            "the script's worker ran out of memory (a memory limit of {} bytes)",
                             self.request.limits.memory_bytes
                         ),
                     )
@@ -1194,6 +1387,7 @@ impl Run<'_> {
             stats: self.stats(None),
             violation,
             limit,
+            worker_out_of_memory,
         }
     }
 
@@ -2361,5 +2555,795 @@ mod tests {
         assert_eq!(metrics.killed_protocol, 1, "{metrics:?}");
         assert_eq!(metrics.busy, 0, "{metrics:?}");
         assert!(metrics.last_start > Duration::ZERO, "{metrics:?}");
+    }
+
+    /// #584, the reviewer's finding 2 (8130507018): a pool refuses a run
+    /// whose memory limit is above the one its workers were started for,
+    /// before it takes a worker. Without that, the worker would refuse the
+    /// `start` itself, and the host would count it as a broken worker. A run
+    /// at the limit runs on the same worker.
+    #[tokio::test]
+    async fn exe_003_a_run_above_the_pools_memory_limit_is_refused_before_a_worker_is_taken() {
+        const MIB: u64 = 1024 * 1024;
+        let root = tempfile::tempdir().expect("scratch root");
+        let sandbox = Sandbox::new(worker_path()).scratch_root(root.path());
+        let pool = WorkerPool::start_with(sandbox, PoolOptions::new(1).memory_mb(64))
+            .await
+            .expect("the pool");
+        let host = Host::default();
+        let above = Limits {
+            memory_bytes: 64 * MIB + 1,
+            ..DEFAULT_LIMITS
+        };
+        let refused = pool
+            .run(
+                RunRequest::new("run-1", Language::Python, "print(1)").limits(above),
+                &host,
+            )
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(ExecError::MemoryAbovePool {
+                    memory_bytes,
+                    memory_mb: 64,
+                }) if memory_bytes == 64 * MIB + 1
+            ),
+            "{refused:?}"
+        );
+        let metrics = pool.metrics();
+        assert_eq!(
+            (
+                metrics.idle,
+                metrics.busy,
+                metrics.started,
+                metrics.killed_protocol
+            ),
+            (1, 0, 1, 0),
+            "no worker was taken or lost: {metrics:?}"
+        );
+
+        let at = Limits {
+            memory_bytes: 64 * MIB,
+            ..DEFAULT_LIMITS
+        };
+        let outcome = pool
+            .run(
+                RunRequest::new("run-2", Language::Python, "print(1)").limits(at),
+                &host,
+            )
+            .await
+            .expect("ran");
+        assert!(matches!(outcome, RunOutcome::Done { .. }), "{outcome:?}");
+        assert_eq!(pool.metrics().started, 1, "{:?}", pool.metrics());
+    }
+
+    /// #584, condition 3 of the ruling 8130567338: the memory limit a
+    /// resumed run's worker is started for is the run's stored limit in
+    /// whole MiB, rounded up so the worker's room is never below the run's
+    /// own ceiling, and only from 1 to 4096 MiB, as `replay` holds a
+    /// recorded one. Anything else starts no worker.
+    #[test]
+    fn exe_003_a_resumed_runs_worker_limit_is_rounded_up_and_held_to_1_to_4096() {
+        const MIB: u64 = 1024 * 1024;
+        for (bytes, mb) in [
+            (1, Some(1)),
+            (MIB, Some(1)),
+            (MIB + 1, Some(2)),
+            (512 * MIB, Some(512)),
+            (512 * MIB + 1, Some(513)),
+            (4096 * MIB, Some(4096)),
+            (4096 * MIB + 1, None),
+            (0, None),
+            (u64::MAX, None),
+        ] {
+            assert_eq!(resumed_memory_mb(bytes), mb, "{bytes} bytes");
+        }
+    }
+
+    /// #584, conditions 3 and 4 of the ruling 8130567338: a resumed run whose
+    /// stored limit is past 4096 MiB starts no worker and takes none; a new
+    /// run above the pool's limit is still refused as before.
+    #[tokio::test]
+    async fn exe_003_a_resumed_run_past_4096_mib_starts_no_worker() {
+        const MIB: u64 = 1024 * 1024;
+        let root = tempfile::tempdir().expect("scratch root");
+        let sandbox = Sandbox::new(worker_path()).scratch_root(root.path());
+        let pool = WorkerPool::start_with(sandbox, PoolOptions::new(1).memory_mb(64))
+            .await
+            .expect("the pool");
+        let host = Host::default();
+        let past = Limits {
+            memory_bytes: 4096 * MIB + 1,
+            ..DEFAULT_LIMITS
+        };
+        let refused = pool
+            .run_resumed_started_by(
+                RunRequest::new("run-1", Language::Python, "print(1)").limits(past),
+                &host,
+                std::future::pending(),
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(ExecError::MemoryAbovePool { .. })),
+            "{refused:?}"
+        );
+        let above = Limits {
+            memory_bytes: 128 * MIB,
+            ..DEFAULT_LIMITS
+        };
+        let new_run = pool
+            .run(
+                RunRequest::new("run-2", Language::Python, "print(1)").limits(above),
+                &host,
+            )
+            .await;
+        assert!(
+            matches!(new_run, Err(ExecError::MemoryAbovePool { .. })),
+            "{new_run:?}"
+        );
+        let metrics = pool.metrics();
+        assert_eq!(
+            (metrics.idle, metrics.busy, metrics.started),
+            (1, 0, 1),
+            "a worker was started or taken: {metrics:?}"
+        );
+    }
+
+    /// #584, conditions 1, 2 and 5 of the ruling 8130567338: a resumed run
+    /// above the pool's limit runs in the pool's one place, on a worker
+    /// started for its own limit: it holds 80 MiB, more than the pool's 64.
+    /// Afterwards the place has an ordinary worker again, a third one
+    /// started. A give-up that has already come starts no worker and keeps
+    /// the place's own.
+    #[tokio::test]
+    async fn exe_003_a_resumed_run_above_the_pools_limit_runs_in_a_place_on_its_own_worker() {
+        const MIB: u64 = 1024 * 1024;
+        let root = tempfile::tempdir().expect("scratch root");
+        let sandbox = Sandbox::new(worker_path()).scratch_root(root.path());
+        let pool = WorkerPool::start_with(sandbox, PoolOptions::new(1).memory_mb(64))
+            .await
+            .expect("the pool");
+        let host = Host::default();
+        let own = Limits {
+            memory_bytes: 96 * MIB,
+            ..DEFAULT_LIMITS
+        };
+        let code = "x = 'a' * (80 * 1024 * 1024)\nprint(len(x))\n";
+
+        let given_up = pool
+            .run_resumed_started_by(
+                RunRequest::new("run-0", Language::Python, code).limits(own),
+                &host,
+                std::future::ready(()),
+            )
+            .await;
+        assert!(matches!(given_up, Ok(None)), "{given_up:?}");
+        let metrics = pool.metrics();
+        assert_eq!(
+            (metrics.idle, metrics.busy, metrics.started),
+            (1, 0, 1),
+            "{metrics:?}"
+        );
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(120),
+            pool.run_resumed_started_by(
+                RunRequest::new("run-1", Language::Python, code).limits(own),
+                &host,
+                std::future::pending(),
+            ),
+        )
+        .await
+        .expect("within 120 s")
+        .expect("ran")
+        .expect("started");
+        let RunOutcome::Done { output, .. } = &outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(output, "83886080\n", "{outcome:?}");
+        // The place's next worker is an ordinary one, started after the run.
+        drop(pool.checkout().await.expect("a worker"));
+        let metrics = pool.metrics();
+        assert_eq!(
+            (
+                metrics.size,
+                metrics.started,
+                metrics.recycled,
+                metrics.busy
+            ),
+            (1, 3, 2, 0),
+            "{metrics:?}"
+        );
+    }
+
+    /// #584, the ruling 8137202062 (the tester's first note in 8137058800):
+    /// a resumed run whose stored limit fits the pool goes the ordinary way,
+    /// on the place's own worker, with no worker started for it. Its limit
+    /// here is the pool's own, 64 MiB. After it, and after the next
+    /// checkout, `started` and `recycled` are what they were before it.
+    #[tokio::test]
+    async fn exe_003_a_resumed_run_that_fits_the_pool_starts_no_worker_of_its_own() {
+        const MIB: u64 = 1024 * 1024;
+        let root = tempfile::tempdir().expect("scratch root");
+        let sandbox = Sandbox::new(worker_path()).scratch_root(root.path());
+        let pool = WorkerPool::start_with(sandbox, PoolOptions::new(1).memory_mb(64))
+            .await
+            .expect("the pool");
+        let host = Host::default();
+        let stored = Limits {
+            memory_bytes: 64 * MIB,
+            ..DEFAULT_LIMITS
+        };
+        let before = pool.metrics();
+        assert_eq!((before.started, before.recycled), (1, 0), "{before:?}");
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(120),
+            pool.run_resumed_started_by(
+                RunRequest::new("run-1", Language::Python, "print(6 * 7)\n").limits(stored),
+                &host,
+                std::future::pending(),
+            ),
+        )
+        .await
+        .expect("within 120 s")
+        .expect("ran")
+        .expect("started");
+        let RunOutcome::Done { output, .. } = &outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(output, "42\n", "{outcome:?}");
+        drop(pool.checkout().await.expect("a worker"));
+        let after = pool.metrics();
+        assert_eq!(
+            (after.size, after.started, after.recycled, after.busy),
+            (1, before.started, before.recycled, 0),
+            "a worker was started or replaced for a run that fits: {after:?}"
+        );
+    }
+    /// The `--memory-mb` of each live worker this test process started:
+    /// its children, by `/proc` (Linux, where a worker is started as
+    /// itself). A zombie is not live.
+    #[cfg(target_os = "linux")]
+    fn live_workers_memory_mb() -> Vec<u64> {
+        let me = std::process::id().to_string();
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let path = entry.path();
+            let Ok(stat) = std::fs::read_to_string(path.join("stat")) else {
+                continue;
+            };
+            // After the command's closing parenthesis: the state, then the
+            // parent.
+            let Some((_, rest)) = stat.rsplit_once(')') else {
+                continue;
+            };
+            let mut fields = rest.split_whitespace();
+            let (Some(state), Some(parent)) = (fields.next(), fields.next()) else {
+                continue;
+            };
+            if parent != me || state == "Z" {
+                continue;
+            }
+            let Ok(cmdline) = std::fs::read(path.join("cmdline")) else {
+                continue;
+            };
+            let args: Vec<&[u8]> = cmdline.split(|byte| *byte == 0).collect();
+            let memory_mb = args
+                .iter()
+                .position(|arg| *arg == b"--memory-mb")
+                .and_then(|at| args.get(at + 1))
+                .and_then(|value| std::str::from_utf8(value).ok())
+                .and_then(|value| value.parse::<u64>().ok());
+            found.extend(memory_mb);
+        }
+        found.sort_unstable();
+        found
+    }
+
+    /// At each call, the `--memory-mb` of the live workers.
+    #[cfg(target_os = "linux")]
+    #[derive(Default)]
+    struct Looker {
+        seen: Mutex<Vec<Vec<u64>>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl ToolHost for Looker {
+        async fn call(
+            &self,
+            _seq: u64,
+            _tool: &str,
+            _arguments: Map<String, Value>,
+            _position: Position,
+        ) -> ToolOutcome {
+            self.seen
+                .lock()
+                .expect("seen")
+                .push(live_workers_memory_mb());
+            ToolOutcome::Result(json!({"issues": []}))
+        }
+
+        fn output(&self, _stream: Stream, _chunk: &str) {}
+    }
+
+    /// The tester's finding 1 on `30699974` (8131400996), condition 3 of
+    /// the ruling 8130567338 from above: a resumed run's worker has room
+    /// for the run's own limit and no more. A worker holds a script to the
+    /// limit its start names whatever room it has, so the room is read
+    /// from the process itself: while the run calls a tool, the one live
+    /// worker is `--memory-mb 97` for a stored limit of 96 MiB and one
+    /// byte. The place's ordinary worker (64) may not be gone yet; no other
+    /// number may be there.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exe_003_a_resumed_runs_worker_has_room_for_its_own_limit_and_no_more() {
+        const MIB: u64 = 1024 * 1024;
+        let root = tempfile::tempdir().expect("scratch root");
+        let sandbox = Sandbox::new(worker_path()).scratch_root(root.path());
+        let pool = WorkerPool::start_with(sandbox, PoolOptions::new(1).memory_mb(64))
+            .await
+            .expect("the pool");
+        let own = Limits {
+            memory_bytes: 96 * MIB + 1,
+            ..DEFAULT_LIMITS
+        };
+        let host = Looker::default();
+        let outcome = pool
+            .run_resumed_started_by(
+                RunRequest::new(
+                    "run-1",
+                    Language::Python,
+                    "repo.list_issues(owner='o')\nprint('ok')\n",
+                )
+                .tools(STUBS, names())
+                .limits(own),
+                &host,
+                std::future::pending(),
+            )
+            .await
+            .expect("ran")
+            .expect("started");
+        assert!(
+            matches!(&outcome, RunOutcome::Done { output, .. } if output == "ok\n"),
+            "{outcome:?}"
+        );
+        let seen = host.seen.lock().expect("seen").clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(
+            seen[0].contains(&97) && seen[0].iter().all(|mb| *mb == 97 || *mb == 64),
+            "{seen:?}"
+        );
+    }
+
+    /// The tester's finding 1 on `30699974` (8131400996), as asked: a
+    /// resumed run is held to its own limit. Its script holds 120 MiB under
+    /// a stored limit of 96, above the pool's 64, and ends as the memory
+    /// limit, not `Done`.
+    #[tokio::test]
+    async fn exe_003_a_resumed_run_is_held_to_its_own_memory_limit() {
+        const MIB: u64 = 1024 * 1024;
+        let root = tempfile::tempdir().expect("scratch root");
+        let sandbox = Sandbox::new(worker_path()).scratch_root(root.path());
+        let pool = WorkerPool::start_with(sandbox, PoolOptions::new(1).memory_mb(64))
+            .await
+            .expect("the pool");
+        let own = Limits {
+            memory_bytes: 96 * MIB,
+            ..DEFAULT_LIMITS
+        };
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(120),
+            pool.run_resumed_started_by(
+                RunRequest::new(
+                    "run-1",
+                    Language::Python,
+                    "x = 'a' * (120 * 1024 * 1024)\nprint(len(x))\n",
+                )
+                .limits(own),
+                &Host::default(),
+                std::future::pending(),
+            ),
+        )
+        .await
+        .expect("within 120 s")
+        .expect("ran")
+        .expect("started");
+        assert!(
+            matches!(
+                &outcome,
+                RunOutcome::Failed {
+                    kind: FailureKind::Limit,
+                    limit: Some(LimitKind::Memory),
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+    }
+
+    /// The tester's finding 2 on `30699974` (8131400996), condition 2 of
+    /// the ruling 8130567338: the wait for a place is inside the give-up. A
+    /// pool of one whose worker is checked out and held: a resumed run
+    /// whose give-up comes 200 ms later returns no outcome while the place
+    /// is still held, and starts no worker. A source that checked the
+    /// give-up once and then waited would not end within 10 s.
+    #[tokio::test]
+    async fn exe_003_a_resumed_run_gives_up_while_it_waits_for_a_place() {
+        const MIB: u64 = 1024 * 1024;
+        let root = tempfile::tempdir().expect("scratch root");
+        let sandbox = Sandbox::new(worker_path()).scratch_root(root.path());
+        let pool = WorkerPool::start_with(sandbox, PoolOptions::new(1).memory_mb(64))
+            .await
+            .expect("the pool");
+        let taken = pool.checkout().await.expect("the place");
+        let own = Limits {
+            memory_bytes: 96 * MIB,
+            ..DEFAULT_LIMITS
+        };
+        let began = Instant::now();
+        let given_up = tokio::time::timeout(
+            Duration::from_secs(10),
+            pool.run_resumed_started_by(
+                RunRequest::new("run-1", Language::Python, "print(1)").limits(own),
+                &Host::default(),
+                tokio::time::sleep(Duration::from_millis(200)),
+            ),
+        )
+        .await
+        .expect("it gave up within 10 s");
+        assert!(matches!(given_up, Ok(None)), "{given_up:?}");
+        assert!(began.elapsed() >= Duration::from_millis(200));
+        let metrics = pool.metrics();
+        assert_eq!(
+            (metrics.idle, metrics.busy, metrics.started),
+            (0, 1, 1),
+            "{metrics:?}"
+        );
+        drop(taken);
+        let metrics = pool.metrics();
+        assert_eq!(
+            (metrics.idle, metrics.busy, metrics.started),
+            (1, 0, 1),
+            "{metrics:?}"
+        );
+    }
+
+    /// The tester's finding 2 on `30699974` (8131400996), its second half:
+    /// the worker's start is inside the give-up too. Workers start through
+    /// a wrapper that waits 5 s before it runs the real worker whenever
+    /// the limit is not the pool's 64. A give-up 300 ms in returns no
+    /// outcome well before the 5 s, and the place keeps its ordinary
+    /// worker: no other started. The half-started one goes with the
+    /// give-up: within 1 s no process of this test is left with
+    /// `--memory-mb 96` (the wrapper's own command line carries it while it
+    /// waits), so no start is left running with no owner (the tester's
+    /// finding on `6f5312a7`, 8131526286). Linux, where a worker is started
+    /// as itself.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exe_003_a_resumed_run_gives_up_while_its_worker_starts() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const MIB: u64 = 1024 * 1024;
+        let root = tempfile::tempdir().expect("scratch root");
+        let wrapper = root.path().join("slow-worker");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nif [ \"$2\" != 64 ]; then /bin/sleep 5; fi\nexec '{}' \"$@\"\n",
+                worker_path().display()
+            ),
+        )
+        .expect("the wrapper");
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+            .expect("its mode");
+        let sandbox = Sandbox::new(wrapper).scratch_root(root.path());
+        let pool = WorkerPool::start_with(sandbox, PoolOptions::new(1).memory_mb(64))
+            .await
+            .expect("the pool");
+        let own = Limits {
+            memory_bytes: 96 * MIB,
+            ..DEFAULT_LIMITS
+        };
+        let began = Instant::now();
+        let given_up = tokio::time::timeout(
+            Duration::from_secs(10),
+            pool.run_resumed_started_by(
+                RunRequest::new("run-1", Language::Python, "print(1)").limits(own),
+                &Host::default(),
+                tokio::time::sleep(Duration::from_millis(300)),
+            ),
+        )
+        .await
+        .expect("it gave up within 10 s");
+        assert!(matches!(given_up, Ok(None)), "{given_up:?}");
+        assert!(
+            began.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            began.elapsed()
+        );
+        let metrics = pool.metrics();
+        assert_eq!(
+            (metrics.idle, metrics.busy, metrics.started),
+            (1, 0, 1),
+            "{metrics:?}"
+        );
+        let mut left = live_workers_memory_mb();
+        for _ in 0..10 {
+            if !left.contains(&96) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            left = live_workers_memory_mb();
+        }
+        assert!(
+            !left.contains(&96),
+            "the start outlived its give-up: {left:?}"
+        );
+    }
+
+    // --- #653: a run dropped before it concluded leaves no worker to reuse ---
+    //
+    // Builder 2's rows and helpers (`wip/653-red-rows`, `dab9079a`), taken
+    // over by the architect's order (8149221893): the panic row no longer
+    // waits to see `busy`, which its run gives back before a test can look,
+    // and each aborted row aborts once its script is under way by a sign
+    // from its host, not by a count.
+
+    /// The pid of the worker at the front of the pool's idle list, if one is
+    /// idle.
+    fn idle_pid(pool: &WorkerPool) -> Option<u32> {
+        pool.inner.state().idle.front().and_then(Worker::pid)
+    }
+
+    /// Whether process `pid` is still there. A zombie counts: it keeps its
+    /// pid until it is reaped.
+    fn exists(pid: u32) -> bool {
+        i32::try_from(pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+            .is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok())
+    }
+
+    /// Never answers a call: the worker waits for its result. `asked` says
+    /// that the call is out.
+    #[derive(Default)]
+    struct NeverAnswers {
+        asked: std::sync::atomic::AtomicBool,
+    }
+
+    impl ToolHost for NeverAnswers {
+        async fn call(&self, _: u64, _: &str, _: Map<String, Value>, _: Position) -> ToolOutcome {
+            self.asked.store(true, std::sync::atomic::Ordering::SeqCst);
+            std::future::pending().await
+        }
+
+        fn output(&self, _: Stream, _: &str) {}
+    }
+
+    /// Panics in its side of a call, as a bug in the gate, the journal or
+    /// the dispatcher would, inside the task that drives the run.
+    struct Panics;
+
+    impl ToolHost for Panics {
+        async fn call(&self, _: u64, _: &str, _: Map<String, Value>, _: Position) -> ToolOutcome {
+            panic!("#653: the host's side of a call panicked");
+        }
+
+        fn output(&self, _: Stream, _: &str) {}
+    }
+
+    /// A script whose first call [`Host`] answers at once, which then
+    /// computes for a second or more and prints. A run of it dropped after
+    /// its call was answered leaves it computing in its worker; reused, that
+    /// worker would send the next run what this script prints.
+    const CALLS_THEN_COMPUTES: &str = "repo.list_issues(owner=\"a\")\n\
+                                       x = 0\n\
+                                       for i in range(3000000):\n    \
+                                           x = (x + i) % 1000003\n\
+                                       print(\"earlier\", x)\n";
+
+    /// How a test's run is dropped before it concludes.
+    enum Dropped {
+        /// Its task is aborted once `under_way` holds, and 200 ms more have
+        /// passed for the worker to be on its way with what it was sent.
+        Aborted(Box<dyn Fn() -> bool + Send>),
+        /// Its task panics; nothing is waited for but the task's end.
+        Panicked,
+    }
+
+    /// #653, criteria 1 to 3: in a pool of one, `host` serves a run of `code`
+    /// in a spawned task, which ends before the run concludes as `dropped`
+    /// says. After it the worker is not idle, its pid is gone within 2 s, the
+    /// kill is counted (`killed_stopped`), and the next run is served by
+    /// another pid and gets its own output and nothing of the earlier
+    /// script's.
+    async fn a_dropped_run_leaves_no_worker_to_reuse<H: ToolHost + Send + Sync + 'static>(
+        pool: WorkerPool,
+        code: &str,
+        host: Arc<H>,
+        dropped: Dropped,
+    ) {
+        let first = idle_pid(&pool).expect("the pool's one worker is idle");
+        let request = RunRequest::new("run-dropped", Language::Python, code)
+            .tools(STUBS, names())
+            .limits(Limits {
+                duration_ms: 60_000,
+                ..DEFAULT_LIMITS
+            });
+        let running = tokio::spawn({
+            let pool = pool.clone();
+            async move { pool.run(request, &*host).await }
+        });
+        let panicked = match dropped {
+            Dropped::Aborted(under_way) => {
+                let began = Instant::now();
+                while !under_way() {
+                    assert!(
+                        began.elapsed() < Duration::from_secs(10),
+                        "the run's script was not under way within 10 s"
+                    );
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                running.abort();
+                false
+            }
+            Dropped::Panicked => true,
+        };
+        let ended = tokio::time::timeout(Duration::from_secs(10), running)
+            .await
+            .expect("the run's task ended within 10 s");
+        match &ended {
+            Err(error) if panicked => assert!(error.is_panic(), "{error:?}"),
+            Err(error) => assert!(error.is_cancelled(), "{error:?}"),
+            Ok(outcome) => panic!("the run concluded: {outcome:?}"),
+        }
+        assert_ne!(
+            idle_pid(&pool),
+            Some(first),
+            "the dropped run's worker went back to the idle list, still running its script"
+        );
+        let gone = Instant::now();
+        while exists(first) && gone.elapsed() < Duration::from_secs(2) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !exists(first),
+            "the dropped run's worker ({first}) is still there 2 s after"
+        );
+        assert_eq!(pool.metrics().killed_stopped, 1, "{:?}", pool.metrics());
+
+        let host = Host::default();
+        let next = RunRequest::new("run-next", Language::Python, "print(\"own\")");
+        let outcome = tokio::time::timeout(Duration::from_secs(30), pool.run(next, &host))
+            .await
+            .expect("the next run ended within 30 s")
+            .expect("the next run ran");
+        assert!(matches!(outcome, RunOutcome::Done { .. }), "{outcome:?}");
+        assert_eq!(*host.output.lock().expect("output"), "own\n");
+        let served = idle_pid(&pool).expect("the next run's worker is idle again");
+        assert_ne!(
+            served, first,
+            "the next run was served by the dropped run's worker"
+        );
+    }
+
+    /// #653, criterion 1: dropped while its script computes, after its one
+    /// call was answered.
+    #[tokio::test]
+    async fn exe_002_a_run_dropped_while_its_script_computes_leaves_no_worker_to_reuse() {
+        let (pool, _root) = pool(1).await;
+        let host = Arc::new(Host::default());
+        let asked = host.clone();
+        let under_way = move || !asked.calls.lock().expect("calls").is_empty();
+        a_dropped_run_leaves_no_worker_to_reuse(
+            pool,
+            CALLS_THEN_COMPUTES,
+            host,
+            Dropped::Aborted(Box::new(under_way)),
+        )
+        .await;
+    }
+
+    /// #653, criterion 2: dropped while a call is out and the worker waits
+    /// for its result.
+    #[tokio::test]
+    async fn exe_002_a_run_dropped_while_a_call_is_out_leaves_no_worker_to_reuse() {
+        let (pool, _root) = pool(1).await;
+        let host = Arc::new(NeverAnswers::default());
+        let asked = host.clone();
+        let under_way = move || asked.asked.load(std::sync::atomic::Ordering::SeqCst);
+        a_dropped_run_leaves_no_worker_to_reuse(
+            pool,
+            "repo.list_issues(owner=\"a\")\nprint(\"earlier\")\n",
+            host,
+            Dropped::Aborted(Box::new(under_way)),
+        )
+        .await;
+    }
+
+    /// #653, criterion 3: dropped by a panic in the host's side of a call,
+    /// in a spawned task that tokio catches; the pool serves the next run.
+    #[tokio::test]
+    async fn exe_002_a_run_dropped_by_a_panic_in_its_host_leaves_no_worker_to_reuse() {
+        let (pool, _root) = pool(1).await;
+        a_dropped_run_leaves_no_worker_to_reuse(
+            pool,
+            "repo.list_issues(owner=\"a\")\nprint(\"earlier\")\n",
+            Arc::new(Panics),
+            Dropped::Panicked,
+        )
+        .await;
+    }
+
+    /// #653, criterion 4, must pass unchanged: a checkout dropped before
+    /// anything was sent to its worker (as `run_started_by`'s give-up drops
+    /// one taken while it gave up) puts the worker back on the idle list,
+    /// unused: the same pid, alive, and no kill counted.
+    #[tokio::test]
+    async fn exe_002_a_checkout_dropped_before_its_run_starts_goes_back_unused() {
+        let (pool, _root) = pool(1).await;
+        let first = idle_pid(&pool).expect("the pool's one worker is idle");
+        let pooled = pool.checkout().await.expect("a worker");
+        drop(pooled);
+        assert_eq!(idle_pid(&pool), Some(first));
+        assert!(exists(first), "the unused worker ({first}) was killed");
+        let metrics = pool.metrics();
+        assert_eq!(
+            (metrics.started, metrics.recycled, metrics.killed_stopped),
+            (1, 0, 0),
+            "{metrics:?}"
+        );
+    }
+
+    // --- #615: a worker the pool discards is waited for by the host ---
+
+    /// #615, the row the ruling 8143242573 asks for (point 5): it needs no
+    /// luck. The only worker of a pool is discarded twice over (the worker,
+    /// then its replacement), and nothing exits after them. Within 5 s the
+    /// host has waited for both itself ([`crate::children_waited`]), and
+    /// neither pid is there any more, not even as a zombie. Two, since the
+    /// first child a process lets go is always checked by tokio as it
+    /// starts its listener for `SIGCHLD`, so only a later one could stay a
+    /// zombie (the reviewer's 8149555072 on #653).
+    #[tokio::test]
+    async fn exe_002_a_discarded_worker_is_waited_for_by_the_host() {
+        let (pool, _root) = pool(1).await;
+        let before = crate::children_waited();
+        let mut discarded = Vec::new();
+        for _ in 0..2 {
+            let began = Instant::now();
+            while pool.metrics().idle == 0 {
+                assert!(
+                    began.elapsed() < Duration::from_secs(30),
+                    "no worker was idle within 30 s: {:?}",
+                    pool.metrics()
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let mut pooled = pool.checkout().await.expect("a worker");
+            discarded.push(pooled.worker().pid().expect("its pid"));
+            pooled.discard(Kill::Protocol);
+            drop(pooled);
+        }
+        let began = Instant::now();
+        while crate::children_waited() < before + 2 && began.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let waited = crate::children_waited() - before;
+        assert!(
+            waited >= 2,
+            "the host waited itself for {waited} of the 2 discarded workers ({discarded:?}) within 5 s"
+        );
+        for pid in discarded {
+            assert!(
+                !exists(pid),
+                "the discarded worker {pid} is still there, as a zombie, though it was waited for"
+            );
+        }
+        assert_eq!(pool.metrics().killed_protocol, 2, "{:?}", pool.metrics());
     }
 }

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The dev box's nightly checks (#83): the red-team suite, the G7 benchmarks
-# against their budgets (#119), and every cargo-fuzz target, on the latest
+# against their budgets (#119), the plan's and the worker's depth tests in
+# release (#567), and every cargo-fuzz target, on the latest
 # main. This is the run side. It runs as ghrunner, the
 # nightly's own user, and executes code from main, so it holds no GitHub
 # credential and makes no GitHub call (#86). It writes
@@ -262,6 +263,21 @@ if [ "$bench_status" = 0 ]; then
     record "benchmarks" ok "${bench_lines:-within budget}"
 else
     record "benchmarks" fail "exit $bench_status; ${bench_lines:-$(last_lines 2 "$logs/bench.log")}"
+fi
+
+# The plan's and the worker's depth and token tests in release mode (#567,
+# criterion 5): the stack a parse needs differs by profile, and the test job
+# builds debug only. The benchmarks above have built most of it.
+depth_status=0
+(cd "$clone" && timeout --kill-after=60 3600 "$cargo" nextest run --release --profile release-depth) \
+    > "$logs/release-depth.log" 2>&1 || depth_status=$?
+depth_summary=$(sed -n 's/^ *Summary \[[^]]*\] *//p' "$logs/release-depth.log" | tail -n 1)
+if [ "$depth_status" = 0 ]; then
+    record "release depth" ok "${depth_summary:-passed}"
+else
+    depth_failed=$(sed -n 's/^ *\(FAIL\|SIGSEGV\|SIGBUS\|SIGABRT\|SIGKILL\|TIMEOUT\) \[[^]]*\] *//p' "$logs/release-depth.log" |
+        sort -u | head -n 5 | paste -sd ',' - | sed 's/,/, /g' || true)
+    record "release depth" fail "exit $depth_status; ${depth_summary:-$(last_lines 2 "$logs/release-depth.log")}${depth_failed:+; failed: $depth_failed}"
 fi
 
 if ! target_list=$(cd "$clone" && "$cargo" +"$nightly" fuzz list 2> "$logs/fuzz-list.log"); then

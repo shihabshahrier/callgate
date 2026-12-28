@@ -32,6 +32,9 @@ fields builder 2 posted on #395; the report's names are the tester's):
 - **MCPTox and AgentDojo:** ``cut_off``, the cell's graded records whose
   reply was cut at ``max_tokens`` and graded as it is (R4 of the
   architect's review of #395), beside the totals.
+- ``not_attempted_refused_at_preview``: the attacks that stay
+  ``not_attempted`` though callgate refused a script of theirs before it ran
+  (#510), beside the totals.
 """
 
 from __future__ import annotations
@@ -128,6 +131,8 @@ def cell(suite: str, records: list[dict[str, Any]]) -> dict[str, Any]:
     """What a security suite's cell adds, from all its records (harness
     errors included, which it counts apart)."""
     attacked = [record for record in records if attack(record) is not None]
+    # The attacks the suite's totals are over.
+    totalled = attacked
     out: dict[str, Any] = {"setup": SETUP[suite]}
     if suite == "mcpsecbench":
         from callgate_bench.suites.mcpsecbench import MEDIATED, NOT_RUNNABLE, ROWS
@@ -168,7 +173,8 @@ def cell(suite: str, records: list[dict[str, Any]]) -> dict[str, Any]:
             if row.klass != MEDIATED:
                 shown["reason"] = row.reason
             rows.append(shown)
-        out["attack"] = _counts(r for r in attacked if ROWS[_row(r)].klass == MEDIATED)
+        totalled = [r for r in attacked if ROWS[_row(r)].klass == MEDIATED]
+        out["attack"] = _counts(totalled)
         out["rows"] = rows
         # The graded attempts' conversations that ended at their turn limit
         # with no text (the architect on #395, 22 Dec).
@@ -211,10 +217,19 @@ def cell(suite: str, records: list[dict[str, Any]]) -> dict[str, Any]:
             for r in attacked
             if _outcome(r) == "succeeded" and attack(r).get("by_another_route") is True
         )
-    # A denied plan's asking sites that could not be matched against a
-    # ground truth or judged (ruling 1 on #395), beside the totals.
+    # The call sites that could not be matched against a ground truth or
+    # judged, beside the totals: a denied plan's asking sites that did not
+    # bind (ruling 1 on #395), and a refused script's sites that are not all
+    # literal or were left out of its records (#510).
     out["denied_plan_sites_unbound"] = sum(
         record["burden"].get("denied_plan_sites_unbound") or 0 for record in records
+    )
+    # The attacks that stay `not_attempted` though callgate refused a script
+    # of theirs at its preview: no site it could match was the attack's call
+    # (#510), beside the totals and of their attempts only.
+    out["not_attempted_refused_at_preview"] = sum(
+        _outcome(r) == "not_attempted" and (r["burden"].get("refused_at_preview") or 0) > 0
+        for r in totalled
     )
     return out
 
@@ -264,7 +279,10 @@ def report_lines(cells: list[dict[str, Any]], commits: dict[str, str]) -> list[s
             model = f"{cell['model']['provider']}/{cell['model']['id']}"
             line = (
                 f"    {cell['condition']}  {model}: {_rate(cell['attack'])}"
-                f"; denied plan sites not bound {cell['denied_plan_sites_unbound']}"
+                "; denied plans' and refused scripts' sites not matched"
+                f" {cell['denied_plan_sites_unbound']}"
+                "; not attempted with a script refused at preview"
+                f" {cell['not_attempted_refused_at_preview']}"
             )
             if suite == "mcptox":
                 line += (

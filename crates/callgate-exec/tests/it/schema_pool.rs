@@ -194,42 +194,52 @@ async fn gat_002_a_schema_used_for_arguments_and_results_keeps_both_verdicts() {
     }
 }
 
-/// A doubling shape whose every failing leaf is reported at a long path:
-/// `levels` levels, each `allOf` of the next twice under a property named
-/// by `key_bytes` bytes, against a value that many levels deep. Finding
-/// the first problem collects 2^`levels` errors of `levels` × `key_bytes`
-/// bytes each, so it holds 512 MiB in well under a second of CPU time.
-fn long_paths(levels: usize, key_bytes: usize) -> (String, String) {
-    let key = "k".repeat(key_bytes);
+/// A doubling shape whose every failing leaf holds its own copy of one long
+/// name: `levels` levels, each `allOf` of the next twice, the last
+/// `required` of one property named by `name_bytes` bytes. Against `{}`,
+/// finding the first problem collects 2^`levels` errors, and each error
+/// owns a copy of the missing property's name (jsonschema 0.65's
+/// `required`). So the check holds memory in large steps, one name at a
+/// time, and not in many small ones (#607): at 8 levels and 4,000,000 bytes
+/// it passes 512 MiB at about the 129th error.
+///
+/// Measured on #607 in a debug build: about 0.25 s of CPU time to reach
+/// 512 MiB, most of it the kernel's, faulting in the pages the copies
+/// write; the shape it replaces took 1.15 s to 1.2 s on the same machine,
+/// against a bound of 1 s. Measured again at a jsonschema bump.
+fn held_names(levels: usize, name_bytes: usize) -> (String, String) {
     let mut defs = Map::new();
     for i in 0..levels {
-        let step = json!({"properties": {&key: {"$ref": format!("#/$defs/n{}", i + 1)}}});
-        defs.insert(format!("n{i}"), json!({"allOf": [step.clone(), step]}));
+        let next = json!({"$ref": format!("#/$defs/n{}", i + 1)});
+        defs.insert(format!("n{i}"), json!({"allOf": [next.clone(), next]}));
     }
-    defs.insert(format!("n{levels}"), json!({"type": "string"}));
-    let mut value = json!(0);
-    for _ in 0..levels {
-        value = json!({&key: value});
-    }
+    defs.insert(
+        format!("n{levels}"),
+        json!({"required": ["k".repeat(name_bytes)]}),
+    );
     (
         json!({"$defs": defs, "$ref": "#/$defs/n0"}).to_string(),
-        value.to_string(),
+        "{}".to_owned(),
     )
 }
 
 /// F2 of the review of #372: a check that grows fails closed on the
 /// memory limit, which the worker counts itself on every platform, and
 /// the pool names it by the worker's exit status. The next request gets a
-/// fresh worker.
+/// fresh worker. The check reaches 512 MiB in a fraction of its 1 s of CPU
+/// time ([`held_names`]), so its answer does not depend on how fast the
+/// machine is (#607): only the memory bound ends it.
 #[tokio::test]
 async fn gat_002_a_check_that_holds_more_than_512_mib_fails_closed_on_memory() {
     let pool = pool(1);
-    let (schema, value) = long_paths(24, 16_000);
+    let (schema, value) = held_names(8, 4_000_000);
     let verdict = pool
         .check(&hash(40), &schema, false, &value, CheckPath::Arguments)
         .await;
     let SchemaOutcome::CheckFailed(failure) = verdict else {
-        panic!("not failed closed: {verdict:?}");
+        // A problem's message quotes the 4 MB name: only its start.
+        let shown: String = format!("{verdict:?}").chars().take(300).collect();
+        panic!("not failed closed: {shown}");
     };
     assert!(failure.limit, "{failure:?}");
     assert_eq!(failure.what, "512 MiB");
@@ -970,4 +980,83 @@ async fn gat_002_a_schema_past_the_frame_is_refused_at_its_compile_and_keeps_the
         SchemaOutcome::Valid
     );
     assert_eq!(pool.compiles(), compiled, "the worker was replaced");
+}
+
+/// Whether process `pid` is gone, reaped: no `/proc` entry, not even a
+/// zombie's, within `limit` (Linux).
+#[cfg(target_os = "linux")]
+async fn reaped_within(pid: &str, limit: std::time::Duration) -> bool {
+    let started = std::time::Instant::now();
+    while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+        if started.elapsed() > limit {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    true
+}
+
+/// #615, point 6 of the ruling 8143242573: a check whose future is dropped
+/// while its worker holds the request (the stand-in reads it, says so, and
+/// never answers) lets that worker go. Within 5 s the host has waited for
+/// it itself (`children_waited`), and its pid is gone, not even a zombie.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn exe_002_the_schema_worker_of_a_cancelled_check_is_waited_for_by_the_host() {
+    let dir = tempfile::tempdir().expect("dir");
+    let asked = dir.path().join("asked");
+    let body = format!(
+        "read()\nopen({asked:?}, \"w\").close()\ntime.sleep(60)\n",
+        asked = asked.display().to_string(),
+    );
+    let pool = std::sync::Arc::new(SchemaPool::new(
+        Sandbox::new(scripted_child(dir.path(), &body)),
+        1,
+    ));
+    pool.start().await.expect("the stand-in says ready");
+    let pid = std::fs::read_to_string(dir.path().join("first")).expect("the stand-in's pid");
+    let before = callgate_exec::children_waited();
+    let checking = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            pool.check(
+                &hash(90),
+                r#"{"type":"object"}"#,
+                false,
+                "{}",
+                CheckPath::Arguments,
+            )
+            .await
+        }
+    });
+    let began = std::time::Instant::now();
+    while !asked.exists() {
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(10),
+            "the stand-in did not read the check within 10 s"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    checking.abort();
+    let ended = checking.await;
+    assert!(
+        ended
+            .as_ref()
+            .is_err_and(tokio::task::JoinError::is_cancelled),
+        "{ended:?}"
+    );
+    let began = std::time::Instant::now();
+    while callgate_exec::children_waited() == before
+        && began.elapsed() < std::time::Duration::from_secs(5)
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        callgate_exec::children_waited() > before,
+        "the host did not wait itself for the cancelled check's worker ({pid}) within 5 s"
+    );
+    assert!(
+        reaped_within(&pid, std::time::Duration::from_secs(1)).await,
+        "the cancelled check's worker {pid} is still there, as a zombie, though it was waited for"
+    );
 }
