@@ -71,7 +71,7 @@ pub struct NpmPlatform {
 }
 
 /// The 0.0.1 targets (#6). Linux binaries are static (musl), so they run on
-/// glibc and musl systems alike.
+/// glibc and musl systems alike. Windows comes after v0.1 (#617).
 pub const NPM_PLATFORMS: &[NpmPlatform] = &[
     NpmPlatform {
         name: "darwin-arm64",
@@ -116,17 +116,6 @@ pub const NPM_PLATFORMS: &[NpmPlatform] = &[
         schema_worker: "callgate-schema-worker",
         typecheck: "callgate-typecheck",
         label: "Linux x64, static",
-    },
-    NpmPlatform {
-        name: "win32-x64",
-        target: "x86_64-pc-windows-msvc",
-        os: "win32",
-        cpu: "x64",
-        exe: "callgate.exe",
-        worker: "callgate-worker.exe",
-        schema_worker: "callgate-schema-worker.exe",
-        typecheck: "callgate-typecheck.exe",
-        label: "Windows x64",
     },
 ];
 
@@ -1298,7 +1287,7 @@ mod tests {
         manifest["optionalDependencies"]
             .as_object_mut()
             .expect("an object")
-            .remove("@shahriar-labs/callgate-win32-x64");
+            .remove("@shahriar-labs/callgate-linux-arm64");
 
         let problems = root_manifest_problems(&manifest);
 

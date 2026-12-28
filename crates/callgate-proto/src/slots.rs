@@ -52,18 +52,34 @@ impl Slots {
 
     /// `id` leaves its slot: one slot that holds it is emptied, if any does.
     pub fn leave(&self, id: i32) {
+        let _ = self.leave_slot(id);
+    }
+
+    /// [`leave`](Self::leave), with the slot `id` left, for
+    /// [`enter_at`](Self::enter_at); `None` when no slot held it.
+    pub fn leave_slot(&self, id: i32) -> Option<usize> {
         if id <= 1 {
-            return;
+            return None;
         }
-        for slot in &self.slots {
-            if slot.load(Ordering::Relaxed) == id
+        self.slots.iter().position(|slot| {
+            slot.load(Ordering::Relaxed) == id
                 && slot
                     .compare_exchange(id, 0, Ordering::SeqCst, Ordering::Relaxed)
                     .is_ok()
-            {
-                return;
-            }
-        }
+        })
+    }
+
+    /// Enters `id` into `slot` if it is empty, and otherwise as
+    /// [`enter`](Self::enter) does: a child that left to be probed, and
+    /// still runs, comes back to the slot it left, so a registry that filled
+    /// meanwhile does not lose it. False when `id` is 1 or less, or every
+    /// slot is taken.
+    pub fn enter_at(&self, slot: usize, id: i32) -> bool {
+        id > 1
+            && (self.slots.get(slot).is_some_and(|slot| {
+                slot.compare_exchange(0, id, Ordering::SeqCst, Ordering::Relaxed)
+                    .is_ok()
+            }) || self.enter(id))
     }
 
     /// Calls `send` with each number entered now that is above 1, whatever
@@ -197,5 +213,53 @@ mod tests {
             }
         });
         assert_eq!(entered(&slots), Vec::<i32>::new(), "a slot was lost");
+    }
+
+    #[test]
+    fn dx_001_a_number_entered_again_takes_the_slot_it_left() {
+        // The architect's condition 2 on the children (8109934029): a
+        // child that is probed leaves, and enters again into the same slot
+        // if it still runs, so a full registry cannot lose it meanwhile.
+        // A slot before it is free too, so `enter` alone would take that one.
+        let slots = Slots::new();
+        assert!(slots.enter(41) && slots.enter(43) && slots.enter(45));
+        let at = slots.leave_slot(43).expect("43 was entered");
+        assert_eq!(at, 1);
+        slots.leave(41);
+        assert_eq!(entered(&slots), vec![45]);
+        assert!(slots.enter_at(at, 43), "the slot it left was free");
+        assert_eq!(
+            slots.slots[at].load(Ordering::SeqCst),
+            43,
+            "43 is not back in the slot it left"
+        );
+        assert_eq!(
+            slots.slots[0].load(Ordering::SeqCst),
+            0,
+            "43 took the first free slot instead"
+        );
+        assert_eq!(slots.leave_slot(42), None, "42 was never entered");
+        assert_eq!(slots.leave_slot(1), None);
+    }
+
+    #[test]
+    fn dx_001_a_slot_taken_meanwhile_sends_the_number_to_another() {
+        // The slot was taken while the number was out: it enters any free
+        // slot instead, and a full registry refuses it as `enter` does.
+        let slots = Slots::new();
+        assert!(slots.enter(41) && slots.enter(43));
+        let at = slots.leave_slot(41).expect("41 was entered");
+        assert!(slots.enter(50), "50 takes the slot 41 left");
+        assert!(slots.enter_at(at, 41));
+        assert_eq!(entered(&slots), vec![50, 43, 41]);
+        assert!(!slots.enter_at(at, 1), "1 is never entered");
+        let full = Slots::new();
+        let last = 2 + i32::try_from(SLOTS).expect("slots") - 1;
+        for id in 2..=last {
+            assert!(full.enter(id));
+        }
+        let at = full.leave_slot(9).expect("9 was entered");
+        assert!(full.enter(5_000));
+        assert!(!full.enter_at(at, 9), "a full registry took one more");
     }
 }

@@ -38,8 +38,8 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use callgate_exec::{
-    BatchCall, Executor, OutputRead, RunOutcome, RunRequest, Sandbox, ToolHost, ToolOutcome,
-    WorkerPool,
+    BatchCall, Executor, OutputRead, PoolOptions, RunOutcome, RunRequest, Sandbox, ToolHost,
+    ToolOutcome, WorkerPool,
 };
 use callgate_journal::{
     Entry, EntryKind, JournalConfig, JournalReader, ResultKey, STUBS_SEQUENCE, records_call,
@@ -278,7 +278,9 @@ pub async fn replay(
             .seed(facts.seed)
             .clock_ms(facts.clock_ms),
     );
-    let pool = WorkerPool::start(Sandbox::new(worker), 1)
+    // A worker for the run's recorded memory limit (#584).
+    let options = PoolOptions::new(1).memory_mb(facts.limits.memory_mb);
+    let pool = WorkerPool::start_with(Sandbox::new(worker), options)
         .await
         .map_err(|error| {
             Refusal::new(
@@ -1069,6 +1071,60 @@ mod tests {
             result(3, "run_wall_time"),
         ];
         assert_eq!(ended_unanswered(&entries), BTreeSet::from([1]));
+    }
+
+    /// The ruling 8131433496 on #588: a call nobody could be asked about got
+    /// its error, and its script went on. Its `failed` result does not make
+    /// it one the run never answered, so its recorded error is served, and a
+    /// replay does not stop there. It is tested here, over the chain, since
+    /// no script makes such a call: the worker refuses arguments that nest
+    /// over 64 levels or hold a key serde_json keeps for itself, and the host
+    /// refuses a worker's message that does.
+    #[tokio::test]
+    async fn app_005_a_call_refused_when_asked_is_served_from_the_record() {
+        use std::sync::Arc;
+
+        use callgate_gate::{Call, Gate, RunState};
+        use callgate_journal::{
+            CallRecord, CallStatus, Journal, JournalConfig, ResultRecord, RunRecord, SqliteStore,
+        };
+        use callgate_policy::{Policy, Rule, Verdict};
+
+        const RUN: &str = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let store = Arc::new(SqliteStore::open(&path).await.expect("store"));
+        let key = || ResultKey::new([5; 32]);
+        let config = JournalConfig::default().result_key(key());
+        let journal = Arc::new(Journal::new(store, config));
+        let asks = Rule::new("asks", Verdict::Ask).tools(["svc.refund"]);
+        let gate = Gate::new(Policy::new(vec![asks]).expect("policy"), journal.clone());
+        journal.run_started(RunRecord::new(RUN, "python")).await;
+        for seq in [1, 2] {
+            let arguments = json!({"n": seq});
+            let record = CallRecord::new(RUN, seq, "svc.refund", arguments.clone());
+            journal.call(record).await;
+            let call = Call::new("svc.refund", arguments).sequence(seq);
+            gate.check(&call, &RunState::new(RUN).calls(seq - 1)).await;
+        }
+        let error = json!({"code": "invalid_arguments"});
+        let refused = ResultRecord::new(RUN, 1, CallStatus::Failed, error.clone())
+            .error_code("invalid_arguments");
+        journal.result(refused).await;
+        journal.record_outcome(RUN, 1, error.clone()).await;
+        journal
+            .result(ResultRecord::abandoned(RUN, 2, "not_sent"))
+            .await;
+        journal.flush().await.expect("flushed");
+
+        let entries = journal.entries(RUN).await.expect("the chain");
+        let unsent = ended_unanswered(&entries);
+        assert_eq!(unsent, BTreeSet::from([2]));
+        let reader = JournalReader::open(&path).await.expect("reader");
+        let Ok((_, outcomes)) = recorded(&reader, RUN, &key(), &entries, &unsent).await else {
+            panic!("the record cannot be served");
+        };
+        assert_eq!(outcomes, BTreeMap::from([(1, error)]));
     }
 
     /// F5 of the re-check of #291 at `fc0021d5`: a replay that diverges at

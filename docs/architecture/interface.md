@@ -191,7 +191,7 @@ Tool functions are called like ordinary functions inside scripts. Parallel calls
    - The schema is compiled with `jsonschema`, which fetches no remote or file `$ref` (ADR-012) and checks `pattern` with the linear-time `regex` engine.
    - A schema that does not compile, holds more than 4,096 objects and arrays, or is past #340's counts (256 patterns, 256 embedded ids) vouches for nothing; so does a result whose depth times the schema's objects and arrays is over 65,536, which is not checked (data.md, "Schema bounds"). Every result dropped because its tool's schema is refused is counted, and callgate logs the tool, why and the count at `warn`: the first at once, then at most one line a minute per tool with the results since the last, never a line per result (item 4 of the architect's re-check on #372).
    - A result whose check could not be made (it passed the schema worker's limits, or the worker failed) is not vouched for either: its `structuredContent` is dropped as an invalid one's is, and callgate logs the tool and why at `warn`, naming the limit (F9 of the review of #372). What the schema worker or the library wrote in that reason is escaped as untrusted text, as on the arguments path (item 5 of the re-check).
-3. Otherwise, if the only content is one text block holding a JSON object or array (surrounding whitespace allowed), return the parsed value. Scalars (`42`, `true`, `"x"`), text with anything after the JSON, and JSON nested deeper than the parser's limit stay text. A key the text repeats in one object keeps its last value, serde_json's rule, and redaction runs on that reading (#336; a repeated key in the protocol message itself, `structuredContent` included, is refused before this: data.md, "One reading per message").
+3. Otherwise, if the only content is one text block holding a JSON object or array (surrounding whitespace allowed), return the parsed value. Scalars (`42`, `true`, `"x"`), text with anything after the JSON, JSON nested deeper than the parser's limit, and JSON with an object that has a key serde_json keeps for itself (#588; data.md, "One reading per message") stay text. A key the text repeats in one object keeps its last value, serde_json's rule, and redaction runs on that reading (#336; a repeated key in the protocol message itself, `structuredContent` included, is refused before this: data.md, "One reading per message").
 4. Otherwise:
    - no content is `null`;
    - text blocks join with `\n`;
@@ -442,7 +442,7 @@ The Phase 2 local callback channel (gate.md, "Channels"; decisions on #217, #215
 | Outcome | Status | `code` |
 |---|---|---|
 | Answer accepted | 204 | (no body) |
-| A bad or missing signature, a `t` more than 5 minutes off, an `id` that differs from the path's, a repeated key, or a constraint not offered | 400 | `invalid_answer` |
+| A bad or missing signature, a `t` more than 5 minutes off, an `id` that differs from the path's, a repeated key, a key serde_json keeps for itself (#588), or a constraint not offered | 400 | `invalid_answer` |
 | A `Host` that is not loopback, or an `Origin` header | 403 | `forbidden` |
 | No pending approval with that id | 404 | `unknown_approval` |
 | The approval is already decided | 409 | `approval_decided` |

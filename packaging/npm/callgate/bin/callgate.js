@@ -6,19 +6,20 @@
 
 const { spawnSync } = require("node:child_process");
 
-const SUPPORTED = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-x64"];
+const SUPPORTED = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"];
 const platform = `${process.platform}-${process.arch}`;
 const pkg = `@shahriar-labs/callgate-${platform}`;
-const exe = process.platform === "win32" ? "callgate.exe" : "callgate";
+
+if (!SUPPORTED.includes(platform)) {
+  console.error(`callgate: there is no prebuilt binary for ${platform}, which is not supported yet; supported: ${SUPPORTED.join(", ")}.`);
+  process.exit(1);
+}
 
 let binary;
 try {
-  binary = require.resolve(`${pkg}/bin/${exe}`);
+  binary = require.resolve(`${pkg}/bin/callgate`);
 } catch {
-  const why = SUPPORTED.includes(platform)
-    ? `the package ${pkg} is not installed (were optional dependencies skipped?)`
-    : `there is no prebuilt binary for ${platform}; supported: ${SUPPORTED.join(", ")}`;
-  console.error(`callgate: ${why}. Other ways to install: cargo install callgate-cli callgate-schema, uvx --from callgate-mcp callgate.`);
+  console.error(`callgate: the package ${pkg} is not installed (were optional dependencies skipped?). Other ways to install: cargo install callgate-cli callgate-schema, uvx --from callgate-mcp callgate.`);
   process.exit(1);
 }
 

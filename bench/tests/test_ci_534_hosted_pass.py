@@ -227,6 +227,10 @@ STEP_IFS: dict[str, set[str] | None] = {
     },
     "github.event_name == 'pull_request'": {
         "dco: Every commit has a matching Signed-off-by",
+        # On a pull request the checkout is the merge, and its first parent
+        # is the base the two jobs compare with (#625).
+        "advisories: The merge's first parent is the base",
+        "changelog: The merge's first parent is the base",
     },
     (
         "github.event_name == 'pull_request' && "
@@ -310,9 +314,9 @@ def test_ci_534_a_pass_never_runs_more_than_14_jobs_at_once() -> None:
         assert needs(jobs[name]) == ["pass"], name
 
 
-def test_ci_534_macos_and_windows_run_on_main_and_on_a_dispatch() -> None:
+def test_ci_534_macos_runs_on_main_and_on_a_dispatch() -> None:
     job = workflow()["jobs"]["platforms"]
-    assert job["strategy"]["matrix"]["os"] == ["macos-15", "windows-2025"]
+    assert job["strategy"]["matrix"]["os"] == ["macos-15"]
     assert job["strategy"]["fail-fast"] is False
     assert "github.event_name != 'pull_request'" in job["if"]
     assert "!cancelled()" in job["if"]

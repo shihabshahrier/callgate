@@ -1083,6 +1083,37 @@ async fn app_001_a_script_the_parser_refuses_or_that_passes_a_bound_is_a_script_
     assert!(setup.received().is_empty(), "{:?}", setup.received());
 }
 
+/// #588, criterion 3: a literal argument with serde_json's own key for a
+/// number, at any place, is refused with the plan: `invalid_arguments`, the
+/// line of the call, nobody asked, and no worker started, so the call
+/// before it is not made either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_001_a_literal_with_the_number_key_is_refused_before_the_script_runs() {
+    let setup = Setup::new("");
+    let (child, client) = setup.serve(&[]).await;
+    let mut wrong = Vec::new();
+    for call in [
+        "shop.refund(amount=5, note={'$serde_json::private::Number': '12'})",
+        "shop.refund(amount=5, note={'$serde_json::private::Number': '12', 'a': 1})",
+        "shop.refund(amount=5, note=[{'a': 1, '$serde_json::private::Number': 'x'}])",
+        "shop.refund(amount=5, **{'$serde_json::private::Number': '12'})",
+        // An allowed tool's too: no call may hold it.
+        "shop.get_order(note={'a': 1, '$serde_json::private::Number': 'x'})",
+    ] {
+        let code = format!("print(shop.list_orders())\n\nprint({call})\n");
+        let answer = run(&client, &code).await;
+        let refused = &answer["structuredContent"];
+        if refused["code"] != "invalid_arguments" || refused["details"]["line"] != 3 {
+            wrong.push(format!("{call}: {answer}"));
+        }
+    }
+    let pending = setup.callgate(&["approvals", "list", "--json"]);
+    stop(child, client).await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(setup.received().is_empty(), "{:?}", setup.received());
+    assert!(!pending.stdout.contains("apr_"), "{}", pending.stdout);
+}
+
 /// Condition 5 of the ruling on #495 (8072097425): a script past the depth
 /// bound is refused alike whichever process meets it first. With a channel,
 /// the plan's extractor in `serve` refuses it before any worker; with none,

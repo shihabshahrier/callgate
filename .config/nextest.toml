@@ -9,9 +9,20 @@
 # 0.9.150; the feature has been stable in use since 0.9.59.
 experimental = ["setup-scripts"]
 
+# The compile-fail tests (`trybuild`) each run a cargo build, in one build
+# directory that they lock: side by side, each waits for the others' builds
+# while its own time runs. One at a time, a test's time is its own build's
+# (#635).
+[test-groups]
+compile-fail = { max-threads = 1 }
+
 [profile.default]
 # Flaky tests are fixed or quarantined, not retried (docs/engineering/testing.md).
 retries = 0
+
+[[profile.default.overrides]]
+filter = 'test(/^compile_fail::/)'
+test-group = "compile-fail"
 
 [profile.ci]
 fail-fast = false
@@ -24,11 +35,19 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 # EXE-003's pool test runs 1,000 violations, each killing a worker that the
 # pool replaces: the count is the point, a pool that survives one kill but
 # leaks on the thousandth. Alone it takes about 3 minutes at the box's load,
-# so with the rest of the run it can pass 5; it gets 15 (#267). Every other
-# test keeps the 5-minute kill.
+# so with the rest of the run it can pass 5; it gets 15 (#267). Every test but
+# this one and the compile-fail tests below keeps the 5-minute kill.
 [[profile.ci.overrides]]
 filter = 'test(=redteam::limits::exe_003_pool_survives_1000_violations)'
 slow-timeout = { period = "60s", terminate-after = 15 }
+
+# The compile-fail tests build a crate and its dependencies from nothing.
+# Measured alone, one after another, with two build jobs on the shared machine
+# (#635): the slowest took between 113 s and 1,291 s for the same build. The
+# kill is that largest time plus half, 1,937 s, in whole minutes.
+[[profile.ci.overrides]]
+filter = 'test(/^compile_fail::/)'
+slow-timeout = { period = "60s", terminate-after = 33 }
 
 [profile.ci.junit]
 path = "junit.xml"

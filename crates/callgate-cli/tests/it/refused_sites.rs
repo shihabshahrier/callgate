@@ -736,12 +736,47 @@ async fn jrn_001_a_refused_sites_dynamic_argument_holds_no_literal_a_path_points
         json!({"to": "dynamic(n)", "user": "[redacted]"})
     );
     assert!(!sites[0].to_string().contains(rest), "{}", sites[0]);
+    // The one thing hidden at the site, and its record says so (#614).
+    assert_eq!(sites[0]["redacted"], true, "{}", sites[0]);
     let literal = format!("{first}{rest}");
     for (kind, data) in &entries {
         let data = data.to_string();
         assert!(!data.contains(&literal), "the literal in {kind}: {data}");
     }
     assert!(!answer.to_string().contains(rest), "{answer}");
+}
+
+/// #614: the record of a refused site with a dynamic argument says
+/// `redacted: true` when one keyword is the only thing hidden there: the
+/// dynamic one, since its expression holds a loaded secret, or a literal one
+/// beside it that holds one (the ruling 8131748348). It has no such field
+/// when nothing is hidden.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_refused_site_says_redacted_only_when_something_was_hidden() {
+    let secret = format!("key {APPROVAL_KEY}");
+    let mut wrong = Vec::new();
+    for (to, note, hidden) in [
+        ("mallory", format!("n + '{secret}'"), true),
+        (secret.as_str(), "n".to_owned(), true),
+        ("mallory", "n + 'rent'".to_owned(), false),
+    ] {
+        let setup = Setup::new();
+        setup
+            .run(&format!(
+                "n = bank.look()\nbank.pay(to='{to}', note={note})\n"
+            ))
+            .await;
+        let (_, entries) = the_run(&setup).await;
+        let sites = refused_sites(&entries);
+        assert_eq!(sites.len(), 1, "{sites:?}");
+        let text = sites[0].to_string();
+        assert!(!text.contains(APPROVAL_KEY), "a loaded secret: {text}");
+        assert_eq!(text.contains("REDACTED"), hidden, "{text}");
+        if sites[0].get("redacted") != hidden.then_some(&json!(true)) {
+            wrong.push(text);
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// Criterion 4: `callgate replay` says of a run with the record what it says

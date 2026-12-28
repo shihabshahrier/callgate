@@ -3203,6 +3203,15 @@ impl Calls {
             && let Err(refused) = crate::approvals::askable(&namespaced, call.args())
         {
             let error = refused.error(&format!("`{name}` was not called"));
+            // It was answered, so it has a result as any call that failed
+            // (the ruling 8131433496): `abandoned` is for one whose run
+            // ended before its answer.
+            self.journal
+                .result(
+                    ResultRecord::new(run_id, seq, CallStatus::Failed, error.structured())
+                        .error_code(error.code().as_str()),
+                )
+                .await;
             let rules = ticket.decision().rules.clone();
             log_call(
                 run_id,
@@ -5303,7 +5312,35 @@ pub(crate) fn dispatch_error(name: &str, error: &DispatchError) -> ModelError {
     if error.code() == "message_too_large" {
         return message_too_large(name, error.server().unwrap_or("?"));
     }
+    if error.code() == "server_unavailable"
+        && let Some(limit) = error.start_timeout()
+    {
+        return start_timed_out(name, error.server().unwrap_or("?"), limit);
+    }
     shown_error(name, error.code(), error.server(), error.message())
+}
+
+/// A call whose server did not answer within `limit` of its start (#477,
+/// criterion 3; the architect's 8128495497 on #612): the reason gives the
+/// limit and the setting's name, a number and a name of callgate's, and
+/// nothing the server wrote. The one limit covers a stdio server callgate
+/// starts and an HTTP one it connects to, so the reason is true of both
+/// (finding 1 of 8138075864). Every other `server_unavailable` keeps the
+/// one fixed reason ([`shown_error`]).
+fn start_timed_out(name: &str, server: &str, limit: Duration) -> ModelError {
+    ModelError::new(
+        ErrorCode::ServerUnavailable,
+        format!(
+            "{} failed: server `{server}` is unavailable.",
+            the_call(name)
+        ),
+        format!(
+            "The server did not answer within {} s when callgate started or \
+             connected to it (`timeout` in its config).",
+            limit.as_secs_f64()
+        ),
+        "The call may or may not have taken effect; check before you repeat it.",
+    )
 }
 
 /// The `details.cause` of `error` when it is a `server_unavailable` with a
@@ -5669,6 +5706,25 @@ mod tests {
         assert_eq!(
             error.details_value().expect("details"),
             &json!({"server": "svc", "cause": "not_sent_in_time"})
+        );
+    }
+
+    /// #477 (the architect's delta read of #612): a start past its
+    /// `timeout`, as errors.md's last `server_unavailable` example shows it,
+    /// the golden file's text. That block is the section's seventh, and the
+    /// last: no eighth follows it.
+    #[test]
+    fn con_001_a_start_past_its_timeout_is_errors_md_golden() {
+        let error = start_timed_out("mute.ping", "mute", Duration::from_secs(1));
+        assert_eq!(
+            error.text(),
+            crate::suspend::errors_md_example("server_unavailable", 7)
+        );
+        let last =
+            std::panic::catch_unwind(|| crate::suspend::errors_md_example("server_unavailable", 8));
+        assert!(
+            last.is_err(),
+            "errors.md's server_unavailable has an eighth example"
         );
     }
 
@@ -8158,6 +8214,103 @@ mod tests {
             ),
             other => panic!("the next request was not refused: {other:?}"),
         }
+    }
+
+    /// The ruling 8131433496 on #588, for a script's call: one that nobody
+    /// can be asked about has its `ask` and a `failed` result with the code
+    /// the script got, no request, and the script's next call is made. It is
+    /// tested at the host's side of a call, since no script gets there: the
+    /// worker refuses arguments that nest over 64 levels or hold a key
+    /// serde_json keeps for itself, and the host refuses a worker's message
+    /// that does.
+    #[tokio::test]
+    async fn app_005_a_scripts_call_refused_when_asked_has_its_result_and_the_next_is_made() {
+        use base64::Engine as _;
+        use callgate_policy::{Rule, Verdict};
+
+        let calls = calls_over_with(
+            Arc::new(MemoryStore::new()),
+            Arc::new(crate::clock::SystemClock),
+            vec![
+                Rule::new("ping-asks", Verdict::Ask).tools(["svc.ping"]),
+                Rule::new("look", Verdict::Allow).tools(["svc.look"]),
+            ],
+        );
+        let ring = crate::approvals::parse_key_ring(
+            &base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
+        )
+        .expect("a ring");
+        let requests = Arc::new(MemoryStore::new());
+        let journal = calls.journal.clone();
+        let engine = crate::approvals::Approvals::new(
+            Arc::new(ring),
+            requests.clone(),
+            journal.clone(),
+            Duration::from_secs(60),
+        );
+        let mut calls = calls.with_approver(Arc::new(Approver::new(Arc::new(engine), journal)));
+        calls.gate = calls.gate.approvals(true);
+        let (ping, mut look) = (ping_tool(), ping_tool());
+        look.name = "look".into();
+        let run_id = calls.start("code", &CallContext::new(), None).await;
+        let mut deep = json!([]);
+        for _ in 1..crate::approvals::MAX_ASKED_DEPTH {
+            deep = json!([deep]);
+        }
+        let asked = Dispatch {
+            caller: Caller::Code,
+            ..direct_call(&run_id, &ping)
+        };
+        let code = match calls
+            .call(asked, json!({"note": deep}), Shaped::whole)
+            .await
+        {
+            CallEnd::Rejected(error) => error.code(),
+            other => panic!("it was not refused: {other:?}"),
+        };
+        let next = Dispatch {
+            caller: Caller::Code,
+            seq: 2,
+            name: "svc.look",
+            ..direct_call(&run_id, &look)
+        };
+        // Allowed, it goes on to its dispatch: these `Calls` have no server.
+        match calls.call(next, json!({}), Shaped::whole).await {
+            CallEnd::Failed(error) => assert_eq!(error.code(), ErrorCode::InternalError),
+            other => panic!("the next call was not made: {other:?}"),
+        }
+        calls.journal().flush().await.expect("flushed");
+        let entries = calls.journal().entries(&run_id).await.expect("the records");
+        let chain: Vec<(&str, Value, Value)> = entries
+            .iter()
+            .filter(|entry| entry.data["sequence"].is_u64())
+            .map(|entry| {
+                let said = if entry.kind == callgate_journal::EntryKind::Decision {
+                    entry.data["verdict"].clone()
+                } else {
+                    json!([entry.data["status"], entry.data["error_code"]])
+                };
+                (entry.kind.as_str(), entry.data["sequence"].clone(), said)
+            })
+            .collect();
+        let none = json!([null, null]);
+        assert_eq!(
+            chain,
+            [
+                ("call", json!(1), none.clone()),
+                ("decision", json!(1), json!("ask")),
+                ("result", json!(1), json!(["failed", code.as_str()])),
+                ("call", json!(2), none),
+                ("decision", json!(2), json!("allow")),
+                ("result", json!(2), json!(["failed", "internal_error"])),
+            ],
+            "{entries:#?}"
+        );
+        let requests = callgate_journal::ApprovalStore::pending_approvals(&*requests, u64::MAX);
+        assert!(
+            requests.await.expect("read").is_empty(),
+            "somebody is asked"
+        );
     }
 
     /// The fallback: when the start read fails, the call reads once more,

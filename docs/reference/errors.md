@@ -312,7 +312,7 @@ approval_unreadable: The approval request cannot be read from callgate's store, 
 
 ### invalid_arguments
 
-A call's arguments do not match its tool's input schema, or a meta-tool's arguments do not match its own: an unknown key, a wrong type, a missing required argument or a value out of range. For a tool, the message names the JSON pointer of the first problem and quotes at most 100 characters of the value (interface.md, "Arguments"); the call was not made. Arguments are also refused, unchecked and not made, when their depth times the schema's objects and arrays is over 65,536, the most checking one call may cost (data.md, "Schema bounds"): that message gives the two counts and the bound, and nothing else of the arguments or the schema.
+A call's arguments do not match its tool's input schema, or a meta-tool's arguments do not match its own: an unknown key, a wrong type, a missing required argument or a value out of range. For a tool, the message names the JSON pointer of the first problem and quotes at most 100 characters of the value (interface.md, "Arguments"); the call was not made. Arguments are also refused, unchecked and not made, when their depth times the schema's objects and arrays is over 65,536, the most checking one call may cost (data.md, "Schema bounds"): that message gives the two counts and the bound, and nothing else of the arguments or the schema. A script whose literal argument has a key serde_json keeps for itself (`$serde_json::private::…`), which no tool can be sent (data.md, "One reading per message"; #588), is refused whole before it runs, when its plan is read: `details` has the call's `line` and `column`.
 
 ```text
 invalid_arguments: `search_tools` got arguments it cannot use. `detail` must be `name`, `signature` or `full`. Call it again with arguments that match its input schema.
@@ -485,10 +485,16 @@ script_error: The script was not run: one of its statements chains more than 100
 
 ### limit_exceeded
 
-The script hit one of its run's limits (EXE-003) and callgate stopped it. The message names the limit and the configured value it passed (`wall_ms`, `cpu_ms`, `memory_mb`, `calls_per_run`, `recursion`, `run_results_mb`, the 16 MiB output cap, the 8 MiB message size, or for suspensions `calls_per_run` + 1000). For `run_results_mb` (DAT-002), it also names the call whose result passed the limit: that result never reached the script, and no later call was made. In an `asyncio.gather`, the calls gathered with it go out together, so some may have been made already and may have run: the message then says so instead (K5 of the review of #285). `details` and the second text block are as for `script_error`; the second block holds what the script printed, cut at `output_kb`. Every limit but `recursion` is final: catching its error in the script does not save the run. A script may catch `RecursionError`, as in CPython (#126), so a `recursion` answer says the error was not caught.
+The script hit one of its run's limits (EXE-003) and callgate stopped it. The message names the limit and the value it passed (`wall_ms`, `cpu_ms`, `memory_mb`, `calls_per_run`, `recursion`, `run_results_mb`, the 16 MiB output cap, the 8 MiB message size, or for suspensions `calls_per_run` + 1000). The value is the one enforced on that run. For a resumed run that is the limit it carries from its start, not the configuration of the `serve` that resumed it (config.md, `[execute.limits]`; #584). For `run_results_mb` (DAT-002), it also names the call whose result passed the limit: that result never reached the script, and no later call was made. In an `asyncio.gather`, the calls gathered with it go out together, so some may have been made already and may have run: the message then says so instead (K5 of the review of #285). `details` and the second text block are as for `script_error`; the second block holds what the script printed, cut at `output_kb`. Every limit but `recursion` is final: catching its error in the script does not save the run. A script may catch `RecursionError`, as in CPython (#126), so a `recursion` answer says the error was not caught.
 
 ```text
 limit_exceeded: The script was stopped: it used more than 64 MiB of memory (`memory_mb`). It hit one of its run's limits, so callgate stopped it; catching the error does not save a run. Do less in one script: fewer calls, smaller values, or print only what you need.
+```
+
+A script whose worker ran out of memory gets other words (#584): the worker's allocator was refused memory or passed its ceiling, or its address space, which follows `memory_mb`, refused the parser a stack segment for text the script handed to Python's parser while it ran (`eval`, `exec`, an annotation written as text). Then what the script itself held is not known, so the message does not say that it used more than `memory_mb`: it says that the worker ran out of memory, gives `memory_mb` and its value, and says that code the script parses while it runs takes room too. The limit is `memory`, as above, and the answer has no line. A script that the interpreter stops with `MemoryError` keeps the words above.
+
+```text
+limit_exceeded: The script was stopped: its worker ran out of memory. The worker has room for the script's 64 MiB (`memory_mb`), and code the script parses while it runs (`eval`, `exec`, annotations written as text) takes room too. It hit one of its run's limits, so callgate stopped it; catching the error does not save a run. Use less memory in one script, and parse less text while it runs.
 ```
 
 ```text
@@ -607,9 +613,15 @@ A call a script makes once `serve`'s stop has shut its servers down (#383) is `s
 server_unavailable: The call to `svc__ping` was not made: callgate is stopping. Its servers are stopped, so nothing was sent. Try again once callgate is running again.
 ```
 
+A server that does not finish starting within its `timeout` is one of these too (#477), whether callgate starts it (stdio) or connects to it (HTTP). The reason says that the server did not answer within the limit, in seconds, when callgate started or connected to it, and names the setting (`timeout` in its config); nothing the server wrote is in it:
+
+```text
+server_unavailable: The call to `mute.ping` failed: server `mute` is unavailable. The server did not answer within 1 s when callgate started or connected to it (`timeout` in its config). The call may or may not have taken effect; check before you repeat it.
+```
+
 ### timeout
 
-The tool's server did not answer within its `timeout`. For a stored call that a resume sends (#390), that is the smaller of the `timeout` stored when the call asked and the one configured now (N9 of the architect's review of #396).
+The tool's server did not answer the call within its `timeout`. (A server that does not finish starting within it is `server_unavailable`, #477.) For a stored call that a resume sends (#390), that is the smaller of the `timeout` stored when the call asked and the one configured now (N9 of the architect's review of #396).
 
 ```text
 timeout: The call to `repo__list_issues` failed: server `repo` did not answer in time. Each request to a server has a time limit (`timeout` in its config). The call may or may not have taken effect; check before you repeat it.
@@ -617,7 +629,7 @@ timeout: The call to `repo__list_issues` failed: server `repo` did not answer in
 
 ### protocol_error
 
-The tool's server answered with a JSON-RPC error, or broke the protocol. The reason is the server's own message, redacted (CRD-003) and then cut to at most 500 characters, so a cut never leaves part of a secret (#133). An answer that repeats a key in one of its objects, at any depth, breaks the protocol too: it reads two ways, so callgate refuses it before reading it, and the reason names the key, redacted, escaped and cut at 64 characters. So does an answer nested 128 deep or more, which serde_json cannot read (data.md, "One reading per message"; #336).
+The tool's server answered with a JSON-RPC error, or broke the protocol. The reason is the server's own message, redacted (CRD-003) and then cut to at most 500 characters, so a cut never leaves part of a secret (#133). An answer that repeats a key in one of its objects, at any depth, breaks the protocol too: it reads two ways, so callgate refuses it before reading it, and the reason names the key, redacted, escaped and cut at 64 characters. So does an answer nested 128 deep or more, which serde_json cannot read, and one with an object that has a key serde_json keeps for itself (`$serde_json::private::…`; data.md, "One reading per message"; #336, #588).
 
 ```text
 protocol_error: The call to `svc__big` failed with a protocol error. Its answer was refused: it repeats the key `k` in one of its objects, so it reads two ways. Check the arguments against the tool's input schema, then try again.
@@ -656,6 +668,8 @@ credentials_unavailable: The call to `repo__list_issues` failed: server `repo` h
 callgate failed in a way the call did not cause. The log has the details.
 
 For `execute_code`, it also covers a worker that stopped while running the script (it is replaced) or broke the sandbox protocol. `details` then holds `run_id`, `calls`, `calls_total` and `calls_shown`, and the answer has the partial-failure report as a text block of its own after the first, as for `script_error`, without a line.
+
+A worker stopped by a signal is one of these. That includes a parse of text the script built while it ran that runs into a guard page of the parser's stack before the worker's address space is full: the parser's red zone does not cover every frame, so such a parse can end its worker before its stack is refused (#584, ruling 8119509950). Its run ends once and the worker is replaced; a classified answer for it is #599.
 
 ```text
 internal_error: The call to `repo__list_issues` failed inside callgate. This is not caused by the call. Tell the user; callgate's log has the details.

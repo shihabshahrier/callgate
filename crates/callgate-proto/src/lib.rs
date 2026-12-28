@@ -17,6 +17,7 @@
 pub mod clock;
 pub mod errors;
 pub mod prescan;
+pub mod private_key;
 pub mod python;
 pub mod schema;
 pub mod slots;
@@ -119,6 +120,13 @@ const _: () = assert!(STACK_BYTES >= 2 * MAX_TOKENS * STACK_A_TOKEN);
 // And no parsing thread needs more than 1 GiB (the ruling on #567's design
 // note): past it, T is ruled again.
 const _: () = assert!(STACK_BYTES <= 1 << 30);
+
+/// The largest memory limit a script run may have, in MiB: `[execute.limits]
+/// memory_mb` is from 1 to this. The host passes a pool's limit to each of
+/// its script workers as it starts them (`callgate-worker --memory-mb
+/// <M>`), and the worker sets its address space from it (#584), so both
+/// read the bound from here.
+pub const MAX_MEMORY_MB: u64 = 4096;
 
 /// Deepest nesting of arrays and objects in one message, the message object
 /// itself included.
@@ -791,6 +799,7 @@ fn parse<T: DeserializeOwned>(payload: &[u8]) -> Result<T, ProtocolError> {
         reason: "the payload is not UTF-8".into(),
     })?;
     check_nesting(payload)?;
+    check_private_key(payload)?;
     check_duplicate_keys(payload)?;
     let mut values = serde_json::Deserializer::from_slice(payload).into_iter::<T>();
     let message = match values.next() {
@@ -808,6 +817,19 @@ fn parse<T: DeserializeOwned>(payload: &[u8]) -> Result<T, ProtocolError> {
         });
     }
     Ok(message)
+}
+
+/// Refuses an object with a key serde_json keeps for itself, which it can
+/// read as another value or not at all (#588). The worker refuses a script's own
+/// such dict before it sends anything, with a message for the script: this
+/// is for a worker that did not.
+fn check_private_key(payload: &[u8]) -> Result<(), ProtocolError> {
+    match private_key::private_key(payload) {
+        None => Ok(()),
+        Some(name) => Err(ProtocolError::Malformed {
+            reason: format!("an object has the key `{name}`, which serde_json keeps for itself"),
+        }),
+    }
 }
 
 /// Counts open arrays and objects outside strings, without recursion, so

@@ -38,6 +38,14 @@ pub enum ExecError {
     /// homes are already removed (`release_scratch`, #633). A start that
     /// meets this is not a failure of the worker or of what it runs.
     Stopping,
+    /// A run asked for more memory than the pool's workers were started
+    /// for (#584).
+    MemoryAbovePool {
+        /// The run's memory limit, in bytes.
+        memory_bytes: u64,
+        /// The pool's, in MiB.
+        memory_mb: u64,
+    },
 }
 
 impl fmt::Display for ExecError {
@@ -55,6 +63,14 @@ impl fmt::Display for ExecError {
             Self::EmptyPool => f.write_str("a worker pool needs at least one worker"),
             Self::Stopping => f.write_str(
                 "callgate is stopping, and its workers' scratch homes are already removed",
+            ),
+            Self::MemoryAbovePool {
+                memory_bytes,
+                memory_mb,
+            } => write!(
+                f,
+                "a run with a memory limit of {memory_bytes} bytes, more than the {memory_mb} MiB \
+                 the pool's workers were started for"
             ),
         }
     }
@@ -80,7 +96,8 @@ impl std::error::Error for ExecError {
             | Self::WorkerStart(_)
             | Self::ProbeOutput(_)
             | Self::EmptyPool
-            | Self::Stopping => None,
+            | Self::Stopping
+            | Self::MemoryAbovePool { .. } => None,
         }
     }
 }

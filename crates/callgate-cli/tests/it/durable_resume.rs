@@ -2111,6 +2111,10 @@ fn owner_nothing(path: &Path) {
 /// lock, so the process is never stopped inside a write. A process stopped
 /// holding SQLite's write lock keeps every other writer out (`database is
 /// locked`), the approvals CLI included.
+///
+/// The lock is let go only once every thread has stopped (#632): `kill`
+/// returns when the signal is sent, so a thread still running could take
+/// the lock after the rollback and stop with it.
 #[cfg(unix)]
 async fn stop_between_writes(setup: &Setup, pid: u32) {
     use sqlx::Connection as _;
@@ -2126,11 +2130,60 @@ async fn stop_between_writes(setup: &Setup, pid: u32) {
         .await
         .expect("the write lock");
     signal(pid, "STOP");
+    let by = std::time::Instant::now() + Duration::from_secs(10);
+    while !every_thread_stopped(pid) {
+        assert!(
+            std::time::Instant::now() < by,
+            "a thread of serve {pid} still ran 10 s after SIGSTOP"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
     sqlx::query("ROLLBACK")
         .execute(&mut connection)
         .await
         .expect("let the write lock go");
     connection.close().await.expect("close the store");
+}
+
+/// Whether every thread of process `pid` is stopped (state `T`), by
+/// `/proc/<pid>/task`. The threads are listed again after their states are
+/// read: a thread that was made in between, by one that still ran, is in the
+/// second list only, and then the answer is no.
+#[cfg(target_os = "linux")]
+fn every_thread_stopped(pid: u32) -> bool {
+    let threads = || -> std::collections::BTreeSet<std::ffi::OsString> {
+        std::fs::read_dir(format!("/proc/{pid}/task"))
+            .expect("serve's threads")
+            .map(|entry| entry.expect("a thread").file_name())
+            .collect()
+    };
+    let stopped = |thread: &std::ffi::OsString| {
+        let stat = Path::new("/proc")
+            .join(pid.to_string())
+            .join("task")
+            .join(thread)
+            .join("stat");
+        // A thread that ended meanwhile has no `stat`: listed again, then.
+        std::fs::read_to_string(stat).is_ok_and(|stat| {
+            stat.rfind(')')
+                .and_then(|end| stat[end + 1..].split_whitespace().next())
+                == Some("T")
+        })
+    };
+    let listed = threads();
+    listed.iter().all(stopped) && threads() == listed
+}
+
+/// Whether every thread of process `pid` is stopped, by `ps`: off Linux
+/// (macOS), a process's state there is that of its most active thread, so
+/// `T` says that no thread runs or waits.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn every_thread_stopped(pid: u32) -> bool {
+    let out = std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "stat="])
+        .output()
+        .expect("ps");
+    String::from_utf8_lossy(&out.stdout).trim().starts_with('T')
 }
 
 /// Sends `signal` (`STOP`, `KILL`) to process `pid`.
@@ -7637,6 +7690,252 @@ async fn app_006_a_resumed_run_keeps_the_results_limit_it_started_with(
 const HEAVY_TWICE_THEN_ASK: &str =
     "a = svc.fetch()\nb = svc.fetch()\nsvc.refund(order='o-' + '1')\nprint(len(a), len(b))\n";
 
+// --- #584, the ruling 8130567338 on the reviewer's finding 1 ----------------------------------
+//
+// A stored run keeps the memory limit it started with (data.md). Resumed
+// after `memory_mb` was lowered, it runs on a worker started for its own
+// limit, in a place of the pool. Each script holds 300 MiB before it asks:
+// more than the lowered 256 and less than the 512 it started with. A resumed
+// run starts its script again, so neither a worker started for 256 nor the
+// run under 256 could finish it.
+
+/// Holds 300 MiB, makes a refund that asks, then prints its length and what
+/// `svc.hold` answers.
+const HOLDS_300_MIB_THEN_ASKS: &str = "x = 'a' * (300 * 1024 * 1024)\n\
+                                       svc.refund(order='o-' + '1')\n\
+                                       print(len(x), svc.hold())\n";
+
+/// `svc` with `hold`, which holds each call `hold_ms` and answers
+/// `in_flight=<n>`: the most calls of it held at once.
+fn holding_scenario(hold_ms: u64) -> Scenario {
+    scenario_of(
+        json!({"ping": {"text": "pong"}, "refund": {"text": "refunded"},
+                       "hold": {"in_flight": {"hold_ms": hold_ms}}}),
+    )
+}
+
+/// The config's `memory_mb`, the pool's size if given, and a rule that
+/// allows `svc.hold`, for `more`.
+fn memory_mb(mb: u32, pool_size: Option<u32>) -> String {
+    let pool = pool_size
+        .map(|size| format!("[execute]\npool_size = {size}\n\n"))
+        .unwrap_or_default();
+    format!(
+        "{pool}[execute.limits]\nmemory_mb = {mb}\n\n\
+         [[rule]]\nid = \"holds\"\ntools = [\"svc.hold\"]\nverdict = \"allow\"\n"
+    )
+}
+
+/// The numbers after each `in_flight=` in `text`.
+fn held_at_once(text: &str) -> Vec<u64> {
+    text.split("in_flight=")
+        .skip(1)
+        .filter_map(|rest| {
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse().ok()
+        })
+        .collect()
+}
+
+/// How long one of these tests may take: each holds 300 MiB in a worker,
+/// and its `serve`s start and stop.
+const HEAVY_LIMIT: Duration = Duration::from_secs(240);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_resumed_run_keeps_the_memory_limit_it_started_with() {
+    // A runtime ask: the run starts under `memory_mb = 512`, holds 300 MiB
+    // and asks. `memory_mb` is lowered to 256 while it waits; approved and
+    // resumed, it completes, and its refund is sent once.
+    tokio::time::timeout(HEAVY_LIMIT, async {
+        let setup = Setup::with_scenario(&holding_scenario(10), "0s");
+        setup.write_config("0s", false, &memory_mb(512, None), "ask");
+        let (resumed, suspensions) = resumed_at_each_ask(&setup, HOLDS_300_MIB_THEN_ASKS, |_| {
+            setup.write_config("0s", false, &memory_mb(256, None), "ask");
+        })
+        .await;
+        assert_eq!(suspensions, 1, "{resumed}");
+        assert_ne!(resumed["isError"], json!(true), "{resumed}");
+        let shown = output(&resumed);
+        assert!(shown.contains("314572800"), "{resumed}");
+        assert_eq!(held_at_once(&shown), [1], "{resumed}");
+        assert_eq!(setup.received("refund"), 1, "{:?}", setup.calls());
+    })
+    .await
+    .expect("the test ran past its limit");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_two_runs_resumed_together_on_a_pool_of_one_never_run_at_once() {
+    // Condition 1 of the ruling: a resumed run with a higher limit takes a
+    // place in the pool like any other run. Two such runs wait under
+    // `memory_mb = 512`; the pool has one place and `memory_mb` is 256 when
+    // both are resumed at once. Each holds `svc.hold` for 3 s after its
+    // refund: had they run at once, one would see `in_flight=2`.
+    tokio::time::timeout(HEAVY_LIMIT, async {
+        let setup = Setup::with_scenario(&holding_scenario(3000), "0s");
+        setup.write_config("0s", false, &memory_mb(512, Some(1)), "ask");
+        let (child, client) = setup.serve(&[]).await;
+        let mut waiting = Vec::new();
+        for n in 0..2 {
+            let code = format!("{HOLDS_300_MIB_THEN_ASKS}print({n})\n");
+            let answer = planned(&setup, &client, &code).await;
+            let details =
+                pending_details(&answer).unwrap_or_else(|| panic!("not stored: {answer}"));
+            waiting.push((
+                details["approval_id"]
+                    .as_str()
+                    .expect("approval_id")
+                    .to_owned(),
+                details["run_id"].as_str().expect("run_id").to_owned(),
+            ));
+        }
+        stop(child, client).await;
+        for (approval, _) in &waiting {
+            setup.approve(approval);
+        }
+        setup.write_config("0s", false, &memory_mb(256, Some(1)), "ask");
+        let (child, client) = setup.serve(&[]).await;
+        let (first, second) = tokio::join!(
+            resume(&client, &waiting[0].1),
+            resume(&client, &waiting[1].1)
+        );
+        stop(child, client).await;
+        for answer in [&first, &second] {
+            assert_ne!(answer["isError"], json!(true), "{answer}");
+            let shown = output(answer);
+            assert!(shown.contains("314572800"), "{answer}");
+            assert_eq!(
+                held_at_once(&shown),
+                [1],
+                "the two runs ran at once: {answer}"
+            );
+        }
+        assert_eq!(setup.received("refund"), 2, "{:?}", setup.calls());
+    })
+    .await
+    .expect("the test ran past its limit");
+}
+
+// --- #584, the reviewer's finding 8138644569 and the ruling 8138682519 ----------------------
+//
+// A `limit_exceeded` answer names the value that was enforced on its run.
+// A resumed run is held to the limits it carries (data.md), so its answer
+// names those, not the limits of the `serve` that resumed it. Each row
+// below stores a run under one value, resumes it under another, and passes
+// the stored value after its call: the answer must name the stored one.
+
+/// Asks at a refund, then holds 600 MiB: more than the 512 it started
+/// with, so the interpreter's count stops it (`failed`'s words).
+const ASKS_THEN_HOLDS_600_MIB: &str = "svc.refund(order='o-' + '1')\n\
+                                       x = 'a' * (600 * 1024 * 1024)\n\
+                                       print(len(x))\n";
+
+/// Asks at a refund, then evaluates text nested 4,000,000 deep: its parse
+/// maps stack segments until the worker's address space, which follows
+/// the run's `memory_mb`, refuses one, and the worker runs out of memory
+/// (`out_of_memory`'s words, #584).
+const ASKS_THEN_PARSES_DEEP_TEXT: &str = "svc.refund(order='o-' + '1')\n\
+                                          D = '(f\"\"\"{\"\"\"\\n' + '(' * 4000000 + '1'\n\
+                                          eval(D)\n";
+
+/// Asks at a refund, then calls itself until its `recursion` stops it.
+const ASKS_THEN_RECURSES: &str = "svc.refund(order='o-' + '1')\n\
+                                  def f(n):\n    return f(n + 1)\n\
+                                  f(0)\n";
+
+/// `[execute.limits]` with `lines`, and the rule [`memory_mb`] writes.
+fn execute_limits(lines: &str) -> String {
+    format!(
+        "[execute.limits]\n{lines}\n\n\
+         [[rule]]\nid = \"holds\"\ntools = [\"svc.hold\"]\nverdict = \"allow\"\n"
+    )
+}
+
+/// `code` stored under `stored`, resumed under `resumed` (each the lines
+/// of `[execute.limits]`): the answer, which must be `limit_exceeded`.
+async fn resumed_past_its_limit(code: &str, stored: &str, resumed: &str) -> Value {
+    let setup = Setup::with_scenario(&holding_scenario(10), "0s");
+    setup.write_config("0s", false, &execute_limits(stored), "ask");
+    let (answer, suspensions) = resumed_at_each_ask(&setup, code, |_| {
+        setup.write_config("0s", false, &execute_limits(resumed), "ask");
+    })
+    .await;
+    assert_eq!(suspensions, 1, "{answer}");
+    assert_eq!(answer["isError"], json!(true), "{answer}");
+    assert_eq!(
+        answer["structuredContent"]["code"], "limit_exceeded",
+        "{answer}"
+    );
+    assert_eq!(setup.received("refund"), 1, "{:?}", setup.calls());
+    answer
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_resumed_run_past_its_memory_limit_is_told_the_limit_it_started_with() {
+    // The count: the interpreter stops the script at the run's own 512 MiB,
+    // and `failed` names it.
+    tokio::time::timeout(HEAVY_LIMIT, async {
+        let answer = resumed_past_its_limit(
+            ASKS_THEN_HOLDS_600_MIB,
+            "memory_mb = 512",
+            "memory_mb = 256",
+        )
+        .await;
+        let text = answer.to_string();
+        assert!(
+            text.contains("it used more than 512 MiB of memory (`memory_mb`)"),
+            "not the limit the run was held to: {answer}"
+        );
+        assert!(!text.contains("256 MiB"), "this serve's limit: {answer}");
+    })
+    .await
+    .expect("the test ran past its limit");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_resumed_runs_worker_that_runs_out_of_memory_is_told_the_limit_it_started_with() {
+    // The worker: its address space follows the run's own 512 MiB, the
+    // parse runs it out, and `out_of_memory` names 512.
+    tokio::time::timeout(HEAVY_LIMIT, async {
+        let answer = resumed_past_its_limit(
+            ASKS_THEN_PARSES_DEEP_TEXT,
+            "memory_mb = 512",
+            "memory_mb = 256",
+        )
+        .await;
+        let text = answer.to_string();
+        assert!(
+            text.contains("its worker ran out of memory. The worker has room for the script's 512 MiB (`memory_mb`)"),
+            "not the limit the run was held to: {answer}"
+        );
+        assert!(!text.contains("256 MiB"), "this serve's limit: {answer}");
+    })
+    .await
+    .expect("the test ran past its limit");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_resumed_run_past_its_recursion_limit_is_told_the_limit_it_started_with() {
+    // Another limit a resumed run carries (`recursion`, in its stored
+    // limits): stored under 50, resumed under the default 1000, it stops at
+    // 50, and the answer names 50. A fix for memory alone fails here.
+    tokio::time::timeout(HEAVY_LIMIT, async {
+        let answer = resumed_past_its_limit(ASKS_THEN_RECURSES, "recursion = 50", "").await;
+        let text = answer.to_string();
+        assert!(
+            text.contains("its calls nested deeper than 50 (`recursion`)"),
+            "not the limit the run was held to: {answer}"
+        );
+        assert!(
+            !text.contains("deeper than 1000"),
+            "this serve's limit: {answer}"
+        );
+    })
+    .await
+    .expect("the test ran past its limit");
+}
+
 // --- the architect's review of #288 at be940145: the retry's mutants --------------------------
 //
 // A 2026-07-28 client's retry with a plan's `requestState` runs the script
@@ -8664,4 +8963,211 @@ async fn app_006_a_retry_on_another_serve_the_moment_the_client_is_told_claims_t
         "serve B did not resume the run"
     );
     assert_eq!(setup.received("refund"), 1);
+}
+
+/// How a wait with no time to wait (`short_wait = "0s"`) ends with an answer
+/// all the same: what is done to the store, or the clock, between the
+/// request going out and the wait's one read of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Meanwhile {
+    /// The store cannot read the request, though it is there.
+    Unavailable,
+    /// The request's hour passes.
+    Expired,
+    /// The request's row is damaged, and its hour passes.
+    Unreadable,
+}
+
+/// The ruling 8129675489 on #588 (the reviewer's finding on #605's merge),
+/// what was left of #405's criterion 1: a call or a plan that goes on with
+/// an answer after its request was handed out with no live wait takes that
+/// request back, whatever the answer is. The channel holds the request for
+/// the run's teardown, and this run has none: it goes on. So the client gets
+/// the call's result, never `input_required` for a request that is over, and
+/// no teardown is counted past its limit.
+///
+/// The request is held out (`sent_out`) for a second, in which the channel
+/// reads it as pending and holds it.
+#[rstest::rstest]
+#[case::a_calls_unavailable(false, Meanwhile::Unavailable)]
+#[case::a_calls_expiry(false, Meanwhile::Expired)]
+#[case::a_calls_unreadable_row(false, Meanwhile::Unreadable)]
+#[case::a_plans_expiry(true, Meanwhile::Expired)]
+#[case::a_plans_unreadable_row(true, Meanwhile::Unreadable)]
+#[case::a_plans_unavailable(true, Meanwhile::Unavailable)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_wait_that_goes_on_with_an_answer_takes_its_request_back(
+    #[case] plan: bool,
+    #[case] meanwhile: Meanwhile,
+) {
+    let setup = Setup::with_channels(MCP, "0s", false, "");
+    let asks = if plan {
+        execute(SEEDED)
+    } else {
+        // The plan's request goes out from a `serve` of its own: the stage
+        // holds once, and is for the call's.
+        let (child, client) = setup.serve_as(answering_client(), &[]).await;
+        let past_plan = seeded_plan(&client).await;
+        stop(child, client).await;
+        past_plan
+    };
+    let (holds, hook) = hold_hook(&setup, "sent_out");
+    let log = setup.path().join("serve.log");
+    let (child, client) = setup
+        .serve_logged_as(answering_client(), &[("CALLGATE_TEST_STORE", &hook)], &log)
+        .await;
+    let mut asking = Box::pin(once(&client, asks));
+    unanswered_while_held(asking.as_mut(), &holds, "sent_out").await;
+    let (approval, run_id) = setup.one_pending().await;
+    let away = "ALTER TABLE approvals RENAME COLUMN data TO data_away";
+    match meanwhile {
+        Meanwhile::Unavailable => edit_store(setup.path(), away, &[]).await,
+        Meanwhile::Expired => {}
+        Meanwhile::Unreadable => {
+            let damage = "UPDATE approvals SET data = '{' WHERE approval_id = ?1";
+            edit_store(setup.path(), damage, &[&approval]).await;
+        }
+    }
+    if meanwhile != Meanwhile::Unavailable {
+        // Past the request's hour.
+        setup.set_clock("2031-05-06T08:30:00Z");
+    }
+    release_stage(&holds, "sent_out");
+    let answer = asking.await;
+    stop(child, client).await;
+    let what = format!("plan: {plan}, {meanwhile:?}, run {run_id}");
+    if let rmcp::model::CallToolResponse::InputRequired(asked) = &answer {
+        panic!("{what}: the client was asked again: {asked:?}");
+    }
+    let answer = serde_json::to_value(complete(answer)).expect("json");
+    let said = answer.to_string();
+    let code = match meanwhile {
+        Meanwhile::Unavailable => "approval_unavailable",
+        Meanwhile::Expired | Meanwhile::Unreadable => "approval_expired",
+    };
+    assert!(said.contains(code), "{what}: {said}");
+    assert_eq!(setup.received("refund"), 0, "{what}: the refund was sent");
+    let text = std::fs::read_to_string(&log).expect("the log");
+    assert!(
+        !text.contains("before its row was free"),
+        "{what}: a teardown was counted: {text}"
+    );
+    if plan {
+        // The run ended here, once, and nothing can go on with it later.
+        let ends = entries_of(
+            setup.path(),
+            &run_id,
+            callgate_journal::EntryKind::RunFinished,
+        );
+        assert_eq!(ends.await.len(), 1, "{what}: its ends");
+        let row = row_of(setup.path(), &run_id).await;
+        assert_ne!(row, Some((0, false)), "{what}: it still waits");
+    }
+}
+
+/// The ruling 8131433496 on #588, point 2: a plan whose request the store
+/// cannot read, and whose stored run this wait cannot claim either, ends
+/// nothing: the run stays stored with no `run_finished`, and the client's
+/// next continuation goes on with it once the store works again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_plans_unavailable_wait_that_cannot_claim_leaves_its_run_stored() {
+    let setup = Setup::with_channels(MCP, "0s", false, "");
+    let (holds, hook) = hold_hook(&setup, "sent_out");
+    let (child, client) = setup
+        .serve_as(answering_client(), &[("CALLGATE_TEST_STORE", &hook)])
+        .await;
+    let mut asking = Box::pin(once(&client, execute(SEEDED)));
+    unanswered_while_held(asking.as_mut(), &holds, "sent_out").await;
+    let (_, run_id) = setup.one_pending().await;
+    for sql in [
+        "ALTER TABLE approvals RENAME COLUMN data TO data_away",
+        "CREATE TRIGGER no_claims BEFORE UPDATE OF taken ON suspended \
+         WHEN NEW.taken = 1 BEGIN SELECT RAISE(ABORT, 'no claims'); END",
+    ] {
+        edit_store(setup.path(), sql, &[]).await;
+    }
+    release_stage(&holds, "sent_out");
+    let answer = asking.await;
+    let ends = entries_of(
+        setup.path(),
+        &run_id,
+        callgate_journal::EntryKind::RunFinished,
+    );
+    assert_eq!(ends.await, Vec::<Value>::new(), "the run's end: {answer:?}");
+    assert_eq!(row_of(setup.path(), &run_id).await, Some((0, false)));
+    for sql in [
+        "DROP TRIGGER no_claims",
+        "ALTER TABLE approvals RENAME COLUMN data_away TO data",
+    ] {
+        edit_store(setup.path(), sql, &[]).await;
+    }
+    // The client still holds the plan's request, and its answer runs the
+    // script to the refund, which asks.
+    let (message, state) = the_request(&input_required(answer));
+    assert!(message.contains("Plan approval needed"), "{message}");
+    let next = input_required(once(&client, retry(execute(SEEDED), &state, approve())).await);
+    let (message, _) = the_request(&next);
+    assert!(!message.contains("Plan approval needed"), "{message}");
+    assert_eq!(setup.received("ping"), 1, "the script ran");
+    stop(child, client).await;
+}
+
+/// The other half of the ruling 8129675489 on #588: a wait that cannot go on,
+/// since another process claimed its run first, leaves its client the
+/// request it handed out. The request is taken back only by the wait that
+/// won the claim.
+#[rstest::rstest]
+#[case::a_call(false)]
+#[case::a_plan(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_wait_whose_run_another_claimed_leaves_its_request(#[case] plan: bool) {
+    let setup = Setup::with_channels(MCP, "0s", false, "");
+    let asks = if plan {
+        execute(SEEDED)
+    } else {
+        // As above: the stage is for the call's request.
+        let (child, client) = setup.serve_as(answering_client(), &[]).await;
+        let past_plan = seeded_plan(&client).await;
+        stop(child, client).await;
+        past_plan
+    };
+    let (holds, hook) = hold_hook(&setup, "sent_out");
+    let (child, client) = setup
+        .serve_as(answering_client(), &[("CALLGATE_TEST_STORE", &hook)])
+        .await;
+    let mut asking = Box::pin(once(&client, asks));
+    unanswered_while_held(asking.as_mut(), &holds, "sent_out").await;
+    let (_, run_id) = setup.one_pending().await;
+    // Another process's claim, whose lease has not passed.
+    let claimed = "UPDATE suspended SET taken = 1, claimer = 'another', \
+                   lease_until_ms = 9000000000000 WHERE run_id = ?1";
+    edit_store(setup.path(), claimed, &[&run_id]).await;
+    setup.set_clock("2031-05-06T08:30:00Z");
+    release_stage(&holds, "sent_out");
+    let answer = asking.await;
+    let ends = entries_of(
+        setup.path(),
+        &run_id,
+        callgate_journal::EntryKind::RunFinished,
+    );
+    assert_eq!(ends.await, Vec::<Value>::new(), "the run's end: {answer:?}");
+    let (message, _) = the_request(&input_required(answer));
+    assert_eq!(message.contains("Plan approval needed"), plan, "{message}");
+    assert_eq!(setup.received("refund"), 0);
+    stop(child, client).await;
+}
+
+/// Runs `sql` on the store in `dir`, on a connection of the test's own.
+async fn edit_store(dir: &Path, sql: &'static str, binds: &[&str]) {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("journal.db")))
+        .await
+        .expect("open the store");
+    let mut query = sqlx::query(sql);
+    for bind in binds {
+        query = query.bind((*bind).to_owned());
+    }
+    query.execute(&pool).await.expect(sql);
+    pool.close().await;
 }

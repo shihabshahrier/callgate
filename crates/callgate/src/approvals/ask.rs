@@ -32,7 +32,9 @@ use std::time::{Duration, Instant};
 
 use callgate_gate::approvals::{KeyRing, PlanSummary, Taint};
 use callgate_gate::{Answered, Decision, Refused};
-use callgate_journal::{ApprovalRow, ApprovalState, Journal, RunStateKind, UnreadableRequest};
+use callgate_journal::{
+    ApprovalRow, ApprovalState, Journal, RunStateKind, StoreError, UnreadableRequest,
+};
 use callgate_mcp::{CallContext, ClientAsk};
 use callgate_proto::errors::ModelError;
 use serde_json::Value;
@@ -335,14 +337,32 @@ pub(crate) struct Approver {
     pub(crate) sent_out_stage: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
 }
 
-/// Takes back the request handed to `client` with no live wait (#405)
-/// when `at_once`, as its call goes on with the request's answer after
-/// all, its run not stored: the channel then gives the client the call's
-/// result, and does not wait for a teardown that will not come.
-fn take_back(client: Option<&CallContext>, at_once: bool) {
-    if at_once && let Some(input) = client.and_then(CallContext::input) {
+/// Whether a wait that has an answer goes on with it here: its run was
+/// not stored (`suspend`), or this wait claims it back first, waiting on
+/// `approval_id`. `Ok(false)` when another claimer has it, and an error when
+/// the store cannot tell.
+///
+/// Every wait that goes on passes here, whatever its answer is (the ruling
+/// 8129675489 on #588). One whose run was stored with no live wait (#405)
+/// handed `client` its request to hold until the run is torn down. This run
+/// is not, so the request is taken back: the channel then gives the client
+/// the call's result, and does not wait for a teardown that will not come.
+async fn goes_on(
+    suspend: Option<&Suspend<'_>>,
+    approval_id: &str,
+    client: Option<&CallContext>,
+) -> Result<bool, StoreError> {
+    let Some(suspend) = suspend else {
+        return Ok(true);
+    };
+    let claimed = suspend.claim(approval_id).await?;
+    if claimed
+        && suspend.stores_at_once()
+        && let Some(input) = client.and_then(CallContext::input)
+    {
         input.send_replace(None);
     }
+    Ok(claimed)
 }
 
 impl Approver {
@@ -542,7 +562,13 @@ impl Approver {
         let end = self.waited(&registered, live.as_ref(), ask.client).await;
         let stopping = live.as_ref().is_some_and(LiveWait::stopped);
         drop(live);
-        let waited = match end {
+        // Another claimer has the run, or the store cannot tell: this wait
+        // leaves it stored.
+        let suspended = || Waited::Suspended {
+            approval_id: approval_id.clone(),
+            expires_at_ms,
+        };
+        match end {
             WaitEnd::ShortWaitOver => {
                 // The callback keeps delivering the request while it is
                 // pending, after the run gives its worker back. Not once
@@ -554,87 +580,41 @@ impl Approver {
                     delivery.detach();
                 }
                 drop(elicitation);
-                return Waited::Suspended {
-                    approval_id,
-                    expires_at_ms,
-                };
-            }
-            // Its run goes on only once it claims its row, as in the arms
-            // below: a request answered later and a resume would otherwise
-            // run it a second time beside this one (#435, part 2).
-            WaitEnd::Unavailable => {
-                if let Some(suspend) = &ask.suspend
-                    && !matches!(suspend.claim(&approval_id).await, Ok(true))
-                {
-                    return Waited::Suspended {
-                        approval_id,
-                        expires_at_ms,
-                    };
-                }
-                Answered::Unavailable
+                return suspended();
             }
             // Ended elsewhere, as when another claimer took the run first.
-            WaitEnd::Closed => {
-                return Waited::Suspended {
-                    approval_id,
-                    expires_at_ms,
-                };
+            WaitEnd::Closed => return suspended(),
+            _ => {}
+        }
+        // Its run goes on, whatever the answer, only once it claims its row:
+        // a resume elsewhere may have claimed it first, and a request
+        // answered later would otherwise run it a second time beside this
+        // one (#435, part 2).
+        if !matches!(
+            goes_on(ask.suspend.as_ref(), &approval_id, ask.client).await,
+            Ok(true)
+        ) {
+            return suspended();
+        }
+        let waited = match end {
+            // The first two returned above.
+            WaitEnd::ShortWaitOver | WaitEnd::Closed | WaitEnd::Unavailable => {
+                Answered::Unavailable
             }
             WaitEnd::ExpiredHere => Answered::Expired {
                 approval_id: approval_id.clone(),
             },
             WaitEnd::Unreadable(request) => {
-                if let Some(suspend) = &ask.suspend
-                    && !matches!(suspend.claim(&approval_id).await, Ok(true))
-                {
-                    return Waited::Suspended {
-                        approval_id,
-                        expires_at_ms,
-                    };
-                }
                 self.engine
                     .journal_unreadable(ask.run_id, &approval_id, &request, false)
                     .await;
-                let answered = unreadable_answer(&approval_id, request.state);
-                if ask.suspend.is_some() {
-                    self.journal
-                        .run_state(ask.run_id, RunStateKind::Running)
-                        .await;
-                }
-                return Waited::Answered(answered);
+                unreadable_answer(&approval_id, request.state)
             }
-            WaitEnd::Decided(row) => {
-                // The live run continues only if it claims the stored run:
-                // a resume on another replica may have claimed it first.
-                if let Some(suspend) = &ask.suspend
-                    && !matches!(suspend.claim(&approval_id).await, Ok(true))
-                {
-                    return Waited::Suspended {
-                        approval_id,
-                        expires_at_ms,
-                    };
-                }
-                take_back(ask.client, at_once);
-                match self.act(&row, &call).await {
-                    Some(answered) => answered,
-                    None => {
-                        return Waited::Suspended {
-                            approval_id,
-                            expires_at_ms,
-                        };
-                    }
-                }
-            }
+            WaitEnd::Decided(row) => match self.act(&row, &call).await {
+                Some(answered) => answered,
+                None => return suspended(),
+            },
         };
-        if let Some(suspend) = &ask.suspend
-            && matches!(waited, Answered::Expired { .. })
-            && !matches!(suspend.claim(&approval_id).await, Ok(true))
-        {
-            return Waited::Suspended {
-                approval_id,
-                expires_at_ms,
-            };
-        }
         if ask.suspend.is_some() {
             self.journal
                 .run_state(ask.run_id, RunStateKind::Running)
@@ -797,7 +777,10 @@ impl Approver {
         // the stored run, which a resume elsewhere may have claimed first.
         // Or one of them was closed by another claimer, which ends the run.
         if ends.iter().any(|end| matches!(end, WaitEnd::Closed))
-            || !matches!(suspend.claim(&waits[0].approval_id).await, Ok(true))
+            || !matches!(
+                goes_on(Some(&suspend), &waits[0].approval_id, client).await,
+                Ok(true)
+            )
         {
             let open = waits
                 .iter()
@@ -810,7 +793,6 @@ impl Approver {
                 .collect();
             return EachWaited::Suspended { each, open };
         }
-        take_back(client, at_once);
         let mut answers = Vec::with_capacity(asks.len());
         for ((ask, end), (approval_id, _)) in asks.iter().zip(ends).zip(&each) {
             let call = Called {
@@ -1089,16 +1071,14 @@ impl Approver {
                 // leaves the run stored, as a wait past the short wait
                 // does, for its next continuation (D of the review of
                 // #419).
-                if let Some(suspend) = &ask.suspend {
-                    match suspend.claim(&approval_id).await {
-                        Ok(true) => {}
-                        Ok(false) => return PlanAnswer::Elsewhere { approval_id },
-                        Err(_) => {
-                            return PlanAnswer::Stored {
-                                approval_id,
-                                expires_at_ms,
-                            };
-                        }
+                match goes_on(ask.suspend.as_ref(), &approval_id, ask.client).await {
+                    Ok(true) => {}
+                    Ok(false) => return PlanAnswer::Elsewhere { approval_id },
+                    Err(_) => {
+                        return PlanAnswer::Stored {
+                            approval_id,
+                            expires_at_ms,
+                        };
                     }
                 }
                 // A decided plan whose row changed in the store answers
@@ -1115,7 +1095,6 @@ impl Approver {
                         return PlanAnswer::Unavailable;
                     }
                 }
-                take_back(ask.client, at_once);
                 self.engine
                     .journal_decided(&row, self.engine.now_ms())
                     .await;
@@ -1128,23 +1107,25 @@ impl Approver {
                     ApprovalState::Pending => PlanAnswer::Unavailable,
                 }
             }
-            // Expired here, and journaled with it. A stored run is ended
-            // by whoever claims it.
-            WaitEnd::ExpiredHere | WaitEnd::Unreadable(_) => {
-                if let Some(suspend) = &ask.suspend {
-                    match suspend.claim(&approval_id).await {
-                        Ok(true) => {}
-                        Ok(false) => return PlanAnswer::Elsewhere { approval_id },
-                        Err(_) => {
-                            return PlanAnswer::Stored {
-                                approval_id,
-                                expires_at_ms,
-                            };
-                        }
+            // Expired here, and journaled with it; or its request cannot be
+            // read (the ruling 8131433496 on #588). A stored run is ended by
+            // whoever claims it: ended with its row still waiting, an answer
+            // given later could run it after its end.
+            WaitEnd::ExpiredHere | WaitEnd::Unreadable(_) | WaitEnd::Unavailable => {
+                match goes_on(ask.suspend.as_ref(), &approval_id, ask.client).await {
+                    Ok(true) => {}
+                    Ok(false) => return PlanAnswer::Elsewhere { approval_id },
+                    Err(_) => {
+                        return PlanAnswer::Stored {
+                            approval_id,
+                            expires_at_ms,
+                        };
                     }
                 }
-                let WaitEnd::Unreadable(request) = end else {
-                    return PlanAnswer::Expired { approval_id };
+                let request = match end {
+                    WaitEnd::Unreadable(request) => request,
+                    WaitEnd::Unavailable => return PlanAnswer::Unavailable,
+                    _ => return PlanAnswer::Expired { approval_id },
                 };
                 self.engine
                     .journal_unreadable(ask.run_id, &approval_id, &request, false)
@@ -1158,7 +1139,8 @@ impl Approver {
                 }
             }
             WaitEnd::Closed => PlanAnswer::Elsewhere { approval_id },
-            WaitEnd::Unavailable | WaitEnd::ShortWaitOver => PlanAnswer::Unavailable,
+            // It returned above.
+            WaitEnd::ShortWaitOver => PlanAnswer::Unavailable,
         }
     }
 

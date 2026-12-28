@@ -103,13 +103,13 @@ Every tool neither list matches is `both`. `check` refuses a `code_only` pattern
 
 ## `[execute.limits]`
 
-A script's limits (EXE-003; [runtime.md](../architecture/runtime.md#limits-exe-003)). The limit on its tool calls is `[limits] calls_per_run`; `calls` here is refused with that hint. A script's size is not a setting: `execute_code` takes at most 64 KiB, fixed (#486, #580).
+A script's limits (EXE-003; [runtime.md](../architecture/runtime.md#limits-exe-003)). The limit on its tool calls is `[limits] calls_per_run`; `calls` here is refused with that hint. A script's size is not a setting: `execute_code` takes at most 64 KiB, fixed (#486, #580). A run stored while it waits keeps the limits it started with: `wall_ms`, `cpu_ms`, `memory_mb` and `recursion` here, and `calls_per_run`, `denials_per_run` and `run_results_mb` under `[limits]`. A change to them applies to new runs. A resumed run is held to its own, and a `limit_exceeded` answer names the value the run was held to, not the configuration's (errors.md, #584). `output_kb` is the configuration's when a run ends.
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
 | `wall_ms` | integer | `30000` | 1 to 600,000 | Wall time of a run, its tool calls included, in milliseconds. It also bounds a run grant (APP-004): one lasts at most `wall_ms` plus `[approvals] timeout` after it was given. |
 | `cpu_ms` | integer | `30000` | 1 to 600,000 | CPU time of a run, in milliseconds. Linux only: on macOS nothing limits a run's CPU time, `wall_ms` is what stops it, and `check` and `doctor` warn when a config sets `cpu_ms` there (#601). |
-| `memory_mb` | integer | `256` | 1 to 4096 | Interpreter memory, in MiB. |
+| `memory_mb` | integer | `256` | 1 to 4096 | Interpreter memory, in MiB. Each worker's address space follows it (runtime.md, #584). Lowering it does not apply to a run that already waits: a stored run finishes under the limit it started with, on a worker started for that limit in a place of the pool, and the place gets an ordinary worker after it. |
 | `output_kb` | integer | `64` | 1 to 1024 | Output returned to the model, in KB; the rest is kept, with a handle. |
 | `recursion` | integer | `1000` | 1 to 10,000 | Deepest call stack. |
 

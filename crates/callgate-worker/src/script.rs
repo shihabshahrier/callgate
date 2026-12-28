@@ -30,6 +30,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use callgate_proto::private_key::private_name;
 use callgate_proto::python::{
     DIRECT_ONLY_MARK, HOST_MODULE, QUARANTINE_MARK, READ_OUTPUT, READ_OUTPUT_HANDLE_BYTES,
     READ_OUTPUT_LIMIT, identifier,
@@ -722,6 +723,17 @@ fn keyword_arguments(name: &str, args: &CallArgs) -> Result<Map<String, Value>, 
                 Some(format!("{name}() keywords must be strings")),
             ));
         };
+        // The arguments are an object too: from `**{…}`, a keyword can be
+        // a key serde_json keeps for itself, which the host refuses (#588).
+        if let Some(private) = private_name(key) {
+            return Err(MontyException::new(
+                ExcType::TypeError,
+                Some(format!(
+                    "{name}() got a keyword argument '{private}', which serde_json keeps for \
+                     itself, so no tool can be sent it"
+                )),
+            ));
+        }
         let value = json_form(value).map_err(|what| {
             MontyException::new(
                 ExcType::TypeError,
