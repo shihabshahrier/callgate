@@ -2675,16 +2675,71 @@ fn con_002_a_dry_run_with_a_secret_the_store_lacks_stops_as_init_does(#[case] st
         said[0], said[1],
         "the dry run and init say different things"
     );
-    assert!(
-        !said[0].to_string().contains("CANARY"),
-        "a value was printed"
-    );
+    for run in [&dry, &result] {
+        assert!(
+            !run.stdout.contains("CANARY") && !run.stderr.contains("CANARY"),
+            "a value was printed"
+        );
+    }
     assert!(
         !machine.callgate_toml().exists(),
         "callgate.toml was written"
     );
     assert_eq!(machine.client_files(), before, "a client file changed");
     assert!(machine.backups(&machine.claude_project()).is_empty());
+    assert!(!machine.project.path().join("callgate.lock").exists());
+}
+
+/// The dry run makes every check `init` makes before its first write
+/// (8161570990, 8162199809): with the keychain store and a VS Code input
+/// whose secret is not stored, both stop with `secret_missing` and the same
+/// message, and nothing is created or stored.
+#[test]
+fn con_002_a_dry_run_with_a_vscode_input_the_keychain_lacks_stops_as_init_does() {
+    let machine = Machine::new();
+    write_json(
+        &machine.vscode_workspace(),
+        &json!({"servers": {
+            "shop": {"type": "stdio", "command": "shop-mcp", "env": {"API_KEY": "${input:shop-token}"}},
+            "notes": {"type": "stdio", "command": "notes-mcp", "env": {"TOKEN": "tok_CANARYvscode0123456"}}
+        }}),
+    );
+    let before = std::fs::read(machine.vscode_workspace()).expect("read");
+
+    let dry = machine.init(&["--client", "vscode", "--dry-run", "--json"]);
+    let result = machine.init(&["--client", "vscode", "--json"]);
+
+    let said: Vec<Value> = [&dry, &result]
+        .into_iter()
+        .map(|run| assert_failed_with(run, "secret_missing")["error"]["message"].clone())
+        .collect();
+    assert_eq!(
+        said[0], said[1],
+        "the dry run and init say different things"
+    );
+    assert!(
+        said[0]
+            .to_string()
+            .contains("callgate secrets set shop-api-key"),
+        "{}",
+        said[0]
+    );
+    for run in [&dry, &result] {
+        assert!(
+            !run.stdout.contains("CANARY") && !run.stderr.contains("CANARY"),
+            "a value was printed"
+        );
+    }
+    assert!(mock_keychain(&machine).is_empty(), "a secret was stored");
+    assert!(
+        !machine.callgate_toml().exists(),
+        "callgate.toml was written"
+    );
+    assert_eq!(
+        std::fs::read(machine.vscode_workspace()).expect("read"),
+        before
+    );
+    assert!(machine.backups(&machine.vscode_workspace()).is_empty());
     assert!(!machine.project.path().join("callgate.lock").exists());
 }
 
