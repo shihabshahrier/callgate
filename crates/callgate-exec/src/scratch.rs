@@ -407,9 +407,12 @@ mod tests {
         Counted,
     }
 
+    /// A place, and what a thread runs when it reaches it.
+    type Hook = (Place, Box<dyn FnOnce()>);
+
     thread_local! {
         /// What this thread runs when it reaches the place, once.
-        static HOOK: RefCell<Option<(Place, Box<dyn FnOnce()>)>> = const { RefCell::new(None) };
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
     }
 
     /// Runs this thread's hook when it is for `place`.
