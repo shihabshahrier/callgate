@@ -540,11 +540,17 @@ async fn ran_once(setup: &Setup, run: &str) {
 /// wait passes. The retry is answered `run_resuming`, runs nothing and has
 /// used nothing up: sent again once A let the run go, it gets the result.
 /// The first wait is `suspending_wait` long, and no longer (condition 2):
-/// the journal's write timeout (10 s) and 5 s.
+/// the journal's write timeout, 10 s here (30 s unless the config says
+/// otherwise), and 5 s.
 /// Sent once more, it is `approval_decided`, since the run did go on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_006_a_plans_retry_that_finds_the_run_held_can_be_sent_again() {
     let setup = Setup::new(WITH_MCP, "");
+    let path = setup.path().join("callgate.toml");
+    let config = std::fs::read_to_string(&path).expect("the config");
+    let shorter = config.replace("[journal]\n", "[journal]\nwrite_timeout = \"10s\"\n");
+    assert_ne!(shorter, config);
+    std::fs::write(&path, shorter).expect("the config");
     let holds = Holds::new(&setup);
     let hook = holds.hook();
     let (child_a, client_a) = setup

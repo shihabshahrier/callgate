@@ -10973,7 +10973,12 @@ async fn app_008_a_live_plans_unreadable_expiry_is_recorded_by_whoever_ends_its_
         assert_ne!(code_of(&left), "approval_expired", "A ended it: {left}");
         edit_store(setup.path(), "DROP TRIGGER no_claim", &[]).await;
     }
-    let (child, client) = setup.serve().await;
+    // A holds the run while its call waits (#630), and in `claim_fails` the
+    // store refused to release it: B's clock is past that hold's bound.
+    let clock = setup.path().join("clock");
+    std::fs::write(&clock, "2031-05-06T07:08:09Z").expect("the clock");
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let (child, client) = setup.serve_with(&[clock_env]).await;
     let deadline = Instant::now() + Duration::from_secs(30);
     while ends(setup.path(), &run).await.is_empty() {
         assert!(Instant::now() < deadline, "B did not end the run");

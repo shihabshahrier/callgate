@@ -13331,6 +13331,9 @@ mod tests {
         assert_eq!(suspend.claim(&run.request).await, Ok(true));
         assert_eq!(suspend.store_plan(&request).await, Ok(true));
         assert_eq!(engine.claim_plan(&run.request).await, Ok(true), "elsewhere");
+        // Its call gave up its wait (#630).
+        let as_stored = stored.stored_here().expect("stored here");
+        serve.suspensions.not_running(&run.run_id, &as_stored).await;
         let before = run.chain.stored(&run.run_id).await;
 
         for (says, stays) in [("journal_error", true), ("approval_decided", false)] {
