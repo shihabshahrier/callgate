@@ -13596,6 +13596,274 @@ mod tests {
         );
     }
 
+    /// The events at `warn` or above logged while it is the default
+    /// subscriber: level and message (#633).
+    #[derive(Clone, Default)]
+    struct Warned(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl Warned {
+        fn seen(&self) -> Vec<String> {
+            self.0.lock().expect("warned").clone()
+        }
+
+        fn clear(&self) {
+            self.0.lock().expect("warned").clear();
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warned {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Message(String);
+            impl tracing::field::Visit for Message {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" {
+                        self.0 = format!("{value:?}");
+                    }
+                }
+            }
+            let level = *event.metadata().level();
+            if level <= tracing::Level::WARN {
+                let mut message = Message(String::new());
+                event.record(&mut message);
+                self.0
+                    .lock()
+                    .expect("warned")
+                    .push(format!("{level}: {}", message.0));
+            }
+        }
+    }
+
+    /// [`Warned`], set as this thread's default subscriber for as long as
+    /// the guard lives. A `#[tokio::test]` runtime runs every task on the
+    /// test's thread, so the spawned ones are seen too.
+    fn warned() -> (Warned, tracing::subscriber::DefaultGuard) {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let warned = Warned::default();
+        let guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(warned.clone()));
+        (warned, guard)
+    }
+
+    /// #633 (ruling 8133805769, on the reviewer's finding on `6d04f360`,
+    /// 8133790758): the pool's first start, refused because `serve` is
+    /// ending (`release_scratch` has closed the scratch registry), fails
+    /// and logs nothing at `warn` or above: it is no failure of the
+    /// sandbox. Like the scratch tests, this needs a process of its own,
+    /// as nextest runs it: `release_scratch` is the process's.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn exe_003_the_pools_first_start_refused_as_serve_ends_logs_no_warning() {
+        let (warned, _logged) = warned();
+        let scripts = Scripts::new(
+            worker_path(),
+            1,
+            ScriptLimits::default(),
+            Outputs::default(),
+        );
+        callgate_exec::release_scratch();
+        assert!(
+            scripts.pool().await.is_err(),
+            "the pool started after the release"
+        );
+        assert_eq!(
+            warned.seen(),
+            Vec::<String>::new(),
+            "a pool start refused as serve ends was logged as a failure"
+        );
+    }
+
+    /// #633 (ruling 8133805769): a run whose worker is started in
+    /// `checkout` after the release gets no worker. Its start is refused as
+    /// `serve` ends, and nothing is logged at `warn` or above. The pool of
+    /// one is up before the release. A first run passes its wall limit, so
+    /// its worker is killed, and the replacement is refused too. The second
+    /// run then finds no idle worker and starts one: refused, and the
+    /// script does not run.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn exe_003_a_runs_worker_refused_as_serve_ends_logs_no_warning() {
+        let (warned, _logged) = warned();
+        let limits = ScriptLimits {
+            wall_ms: 300,
+            ..ScriptLimits::default()
+        };
+        let scripts = Scripts::new(worker_path(), 1, limits, Outputs::default());
+        assert!(scripts.pool().await.is_ok(), "the pool did not start");
+        callgate_exec::release_scratch();
+        let (calls, _journal) = calls();
+        let first = scripts
+            .run(
+                &calls,
+                "while True:\n    pass\n",
+                &CallContext::new(),
+                &Unshaped,
+            )
+            .await;
+        assert_eq!(first.is_error, Some(true), "{first:?}");
+        warned.clear();
+        let second = scripts
+            .run(&calls, "1 + 1", &CallContext::new(), &Unshaped)
+            .await;
+        assert_eq!(
+            second.is_error,
+            Some(true),
+            "a run started a worker after the release: {second:?}"
+        );
+        assert_eq!(
+            warned.seen(),
+            Vec::<String>::new(),
+            "a run whose worker was refused as serve ends was logged as a failure"
+        );
+    }
+
+    /// #633 (ruling 8133805769): a script whose type check gets no checker,
+    /// because `serve` is ending, is not counted toward the session's
+    /// scripts that the check was unavailable for. So it is never that
+    /// count's third, which warns that the type check is unavailable for
+    /// this session's scripts again and again. The checker here fails every
+    /// start it is given, so before the release each of these would be
+    /// counted. After the release no start is given, and nothing is logged
+    /// at `warn` or above: neither the session's warning nor the backoff's.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exe_005_a_sessions_unchecked_count_skips_starts_refused_as_serve_ends() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (warned, _logged) = warned();
+        let dir = tempfile::tempdir().expect("dir");
+        let program = dir.path().join("broken-checker");
+        std::fs::write(&program, "#!/bin/sh\nexit 1\n").expect("the checker");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("executable");
+        let checks = Arc::new(TypeChecks::with_limits(
+            program,
+            1,
+            crate::typecheck::CHECK_WALL,
+            Duration::from_secs(60),
+        ));
+        let scripts = Scripts::new(
+            PathBuf::from("/nonexistent/callgate-worker"),
+            1,
+            ScriptLimits::default(),
+            Outputs::default(),
+        )
+        .type_checking(checks);
+        let request = TypeCheck {
+            request: callgate_proto::typecheck::CheckRequest {
+                script: "x = 1\n".into(),
+                stubs: String::new(),
+                callable: Vec::new(),
+            },
+            functions: callgate_proto::typecheck::Functions::new(),
+        };
+        let (calls, _journal) = calls();
+        let from = CallContext::new();
+        callgate_exec::release_scratch();
+        // Each script's answer is left to the row below this one (a script
+        // whose check is refused as `serve` ends does not run); this row is
+        // about the count.
+        for n in 1..=3 {
+            let _ = scripts
+                .type_check(&calls, &format!("run-{n}"), Some(&request), &from)
+                .await;
+        }
+        assert_eq!(
+            warned.seen(),
+            Vec::<String>::new(),
+            "a type check refused as serve ends was counted as unavailable"
+        );
+    }
+
+    /// #633 (the architect's condition 8133929228 on the note 8133899485):
+    /// a script whose type check gets no checker, because `serve` is
+    /// ending, does not run. Failing open is for a checker that failed, not
+    /// for a process that is stopping: the run ends before any worker is
+    /// taken, as a run that could not get a worker ends
+    /// (`executor_unavailable`). The pool holds one idle worker, started
+    /// before the release. After the release the script's code must not run
+    /// there, and the journal must hold no run that ran without a
+    /// `type_check` record.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exe_005_a_script_whose_check_is_refused_as_serve_ends_does_not_run() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("dir");
+        let program = dir.path().join("broken-checker");
+        std::fs::write(&program, "#!/bin/sh\nexit 1\n").expect("the checker");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("executable");
+        let checks = Arc::new(TypeChecks::with_limits(
+            program,
+            1,
+            crate::typecheck::CHECK_WALL,
+            Duration::from_secs(60),
+        ));
+        let scripts = Scripts::new(
+            worker_path(),
+            1,
+            ScriptLimits::default(),
+            Outputs::default(),
+        )
+        .type_checking(checks);
+        let pool = scripts.pool().await.expect("the pool started");
+        let store = Arc::new(
+            callgate_journal::SqliteStore::open(dir.path().join("journal.db"))
+                .await
+                .expect("a SQLite store"),
+        );
+        let (calls, journal) = calls_over(store.clone());
+        callgate_exec::release_scratch();
+        let answer = scripts
+            .run(&calls, "print('ran')", &CallContext::new(), &Unshaped)
+            .await;
+        assert_eq!(answer.is_error, Some(true), "the script ran: {answer:?}");
+        let shown = serde_json::to_string(&answer).expect("the answer as JSON");
+        assert!(!shown.contains("ran\\n"), "the script's code ran: {shown}");
+        let metrics = pool.metrics();
+        assert_eq!(
+            (metrics.idle, metrics.busy),
+            (1, 0),
+            "the idle worker was taken: {metrics:?}"
+        );
+        journal.flush().await.expect("flush");
+        let runs = store
+            .runs(&callgate_journal::RunQuery {
+                now_ms: u64::MAX,
+                since_ms: None,
+                status: None,
+                run_id: None,
+                limit: 10,
+            })
+            .await
+            .expect("the runs");
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        let entries = journal.entries(&runs[0].run_id).await.expect("entries");
+        let ran = entries.iter().any(|entry| {
+            entry.kind == callgate_journal::EntryKind::RunState
+                && entry.data["state"] == RunStateKind::Running.as_str()
+        });
+        let typed = entries
+            .iter()
+            .any(|entry| entry.kind == callgate_journal::EntryKind::TypeCheck);
+        assert!(!ran, "the run was recorded as running: {entries:#?}");
+        assert!(!ran || typed, "a run ran with no type_check record");
+        let ended = entries
+            .iter()
+            .find(|entry| entry.kind == callgate_journal::EntryKind::RunFinished)
+            .expect("the run's end");
+        assert_eq!(
+            ended.data["code"], "executor_unavailable",
+            "not the end of a run that could not get a worker: {ended:#?}"
+        );
+    }
+
     /// A pool that cannot start is tried again only after its backoff: calls
     /// meanwhile answer `executor_unavailable` at once.
     #[tokio::test]

@@ -537,6 +537,7 @@ mod tests {
             send_releaser.send(release).expect("hand the release over");
         });
         let started = worker_dir(&root);
+        assert!(started.is_ok(), "the start made no directory");
         let _ = go.send(());
         releaser
             .recv()
