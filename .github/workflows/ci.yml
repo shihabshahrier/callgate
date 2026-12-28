@@ -447,8 +447,8 @@ jobs:
         run: |
           shellcheck .github/scripts/*.sh
           .github/scripts/dco-check.test.sh
-      # The nightly scripts (testing.md), here because this job already has
-      # shellcheck.
+      # The nightly scripts, the gate runs and the macOS check (testing.md),
+      # here because this job already has shellcheck.
       - name: Lint and test the nightly scripts
         run: |
           shellcheck scripts/*.sh
@@ -457,6 +457,7 @@ jobs:
           python3 -I scripts/box-nightly-report.test.py
           scripts/phase1-gate.test.sh
           scripts/phase2-gate.test.sh
+          scripts/check-macos.test.sh
       # A push to `main` or a dispatch has no pull request, so no range to
       # check: the job still lints and tests the scripts, and skips this.
       - name: Every commit has a matching Signed-off-by
