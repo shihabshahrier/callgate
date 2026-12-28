@@ -14,9 +14,12 @@ Please include the commit or version, your operating system, the config with sec
 ## What to expect
 
 - We acknowledge a report within 3 days.
-- A critical issue is fixed within 14 days of the acknowledgement.
+- After the acknowledgement we tell you whether we agree, how severe we think it is and why, which versions have it, and when we expect to fix it.
+- A critical issue is fixed within 14 days of the acknowledgement: the release with the fix is out, or, when no released version has the issue, the fix is on `main`. If we cannot meet that, we tell you before the day, with a new date.
 - Every vulnerability that affects a released version gets a GitHub security advisory and a CVE. You are credited unless you ask not to be.
 - We ask for the time to fix it before it is made public, and we tell you when that is.
+
+How we handle a report from there, step by step, is in [docs/security/response.md](docs/security/response.md).
 
 ## Supported versions
 
