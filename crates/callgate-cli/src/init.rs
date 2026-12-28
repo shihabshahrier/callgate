@@ -2760,6 +2760,56 @@ mod tests {
         json!({"callgate": {"command": "/bin/callgate", "args": ["serve", "--stdio"]}})
     }
 
+    /// The cuts that take every entry out of `CLIENT`'s two sections, and
+    /// the sections' hashes as read.
+    fn cuts_of(text: &str) -> (Vec<Cut>, Vec<String>) {
+        let json: Value = serde_json::from_str(text).expect("json");
+        sections_of(text)
+            .into_iter()
+            .map(|(keys, hash)| {
+                let removed = value_at(&json, &keys)
+                    .and_then(Value::as_object)
+                    .expect("an object")
+                    .keys()
+                    .cloned()
+                    .collect();
+                let cut = Cut {
+                    keys,
+                    scope: "user scope",
+                    removed,
+                };
+                (cut, hash)
+            })
+            .unzip()
+    }
+
+    /// Rewires the file at `path` from `CLIENT` as `init` does now.
+    fn rewire_client(path: &Path, between: &mut dyn FnMut()) -> Result<(), Failure> {
+        let (cuts, imported) = cuts_of(CLIENT);
+        rewire_file(
+            path,
+            Format::Json,
+            &cuts,
+            &imported,
+            &entry()["callgate"],
+            between,
+        )
+    }
+
+    /// Rewires the file at `path` from `CLIENT` as Phase 1's `init` did,
+    /// replacing each section whole, for the version 2 undo.
+    fn rewire_v2(path: &Path) {
+        let edited = edit_sections(
+            path,
+            CLIENT.as_bytes(),
+            &sections_of(CLIENT),
+            |_, text, span| Ok(callgate::client_files::render_value(text, span, &entry())),
+        )
+        .ok()
+        .expect("edited");
+        fs::write(path, edited).expect("write");
+    }
+
     fn sections_of(text: &str) -> Vec<(Vec<String>, String)> {
         let json: Value = serde_json::from_str(text).expect("json");
         [
@@ -2798,7 +2848,7 @@ mod tests {
             path,
             CLIENT.as_bytes(),
             &sections_of(CLIENT),
-            |_, text, span| Ok(render_section(text, span, &entry())),
+            |_, text, span| Ok(callgate::client_files::render_value(text, span, &entry())),
         )
         .ok()
         .expect("edited");
@@ -2831,7 +2881,6 @@ mod tests {
     #[test]
     fn con_002_a_concurrent_write_elsewhere_in_the_file_is_kept() {
         let (_dir, path) = client(CLIENT);
-        let imported = sections_of(CLIENT);
         let mut writes = 0;
         let mut client_writes = || {
             if writes == 0 {
@@ -2845,7 +2894,7 @@ mod tests {
             writes += 1;
         };
 
-        rewire_file(&path, &imported, &entry(), &mut client_writes).expect("rewired");
+        rewire_client(&path, &mut client_writes).expect("rewired");
 
         assert_eq!(writes, 2, "the edit ran again on the fresh content");
         let json: Value = serde_json::from_slice(&fs::read(&path).expect("read")).expect("json");
@@ -2859,12 +2908,10 @@ mod tests {
     #[test]
     fn con_002_a_concurrent_change_to_the_servers_stops_the_rewrite() {
         let (_dir, path) = client(CLIENT);
-        let imported = sections_of(CLIENT);
         let changed = CLIENT.replace("db-mcp", "db-mcp-2");
         let mut client_writes = || fs::write(&path, &changed).expect("write");
 
-        let failure = rewire_file(&path, &imported, &entry(), &mut client_writes)
-            .expect_err("the servers changed");
+        let failure = rewire_client(&path, &mut client_writes).expect_err("the servers changed");
 
         assert!(
             failure.message.contains("changed while callgate init ran"),
@@ -2878,7 +2925,6 @@ mod tests {
     #[test]
     fn con_002_a_file_that_keeps_changing_is_left_alone() {
         let (_dir, path) = client(CLIENT);
-        let imported = sections_of(CLIENT);
         let mut n = 0;
         let mut client_writes = || {
             n += 1;
@@ -2886,8 +2932,7 @@ mod tests {
             fs::write(&path, text).expect("write");
         };
 
-        let failure =
-            rewire_file(&path, &imported, &entry(), &mut client_writes).expect_err("never settles");
+        let failure = rewire_client(&path, &mut client_writes).expect_err("never settles");
 
         assert_eq!(n, ATTEMPTS);
         assert!(
@@ -2907,7 +2952,7 @@ mod tests {
         let (dir, path) = client(CLIENT);
         let backup = dir.path().join("backup.json");
         fs::write(&backup, CLIENT).expect("backup");
-        rewire_file(&path, &sections_of(CLIENT), &entry(), &mut || {}).expect("rewired");
+        rewire_v2(&path);
         let later = fs::read_to_string(&path)
             .expect("read")
             .replace("\"numStartups\": 3", "\"numStartups\": 9");
@@ -2920,8 +2965,10 @@ mod tests {
                 .map(|(keys, _)| Section {
                     keys,
                     written: section_hash(&entry()),
+                    removed: BTreeSet::new(),
                 })
                 .collect(),
+            splice: None,
         };
 
         let Some(Undo::Restore(originals)) = plan_undo(&change).expect("plan") else {
@@ -2940,7 +2987,7 @@ mod tests {
         let (dir, path) = client(CLIENT);
         let backup = dir.path().join("backup.json");
         fs::write(&backup, CLIENT).expect("backup");
-        rewire_file(&path, &sections_of(CLIENT), &entry(), &mut || {}).expect("rewired");
+        rewire_v2(&path);
         let edited =
             fs::read_to_string(&path)
                 .expect("read")
@@ -2954,8 +3001,10 @@ mod tests {
                 .map(|(keys, _)| Section {
                     keys,
                     written: section_hash(&entry()),
+                    removed: BTreeSet::new(),
                 })
                 .collect(),
+            splice: None,
         };
 
         assert!(plan_undo(&change).expect("plan").is_none());
