@@ -709,6 +709,9 @@ async fn app_006_a_plans_declining_retry_is_approval_denied(
         if past_a_sweep {
             holds.held_at("claim", || false).await;
             tokio::time::sleep(PAST_A_SWEEP).await;
+            // A sweep ended the run first, so this case is not `elsewhere`.
+            let ends = records(setup.path(), &run, EntryKind::RunFinished).await;
+            assert_eq!(ends.len(), 1, "not ended by a sweep: {ends:?}");
             holds.release_at("claim");
         }
     };
