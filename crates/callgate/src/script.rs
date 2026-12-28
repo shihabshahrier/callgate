@@ -1659,29 +1659,30 @@ impl Scripts {
         approval_id: &str,
     ) -> Option<Result<Claimed, CallToolResult>> {
         let suspensions = self.suspensions.as_deref()?;
-        let (row, kind) = match retried_row(calls, suspensions, run_id, approval_id).await? {
+        // One bound for the retry as a whole, the pool's start included.
+        let mut time = RetryWait::default();
+        let read = retried_row(calls, suspensions, run_id, approval_id, &mut time);
+        let (row, kind) = match read.await? {
             Ok(found) => found,
             Err(answer) => return Some(Err(answer)),
         };
-        if kind == RowKind::Call {
-            return Some(
-                take_retried(calls, suspensions, &row, approval_id)
-                    .await?
-                    .map(Claimed::Call),
-            );
-        }
         // A script's run is claimed only where it can run, or where it
-        // ends without running ([`Scripts::pool_or_ending`]).
-        let pool = match self.pool_or_ending(calls, suspensions, &row).await {
-            Ok(pool) => pool,
-            Err(answer) => return Some(Err(answer)),
+        // ends without running ([`Scripts::pool_or_ending`]). A one-call
+        // run needs no worker.
+        let pool = if kind == RowKind::Call {
+            None
+        } else {
+            match self.pool_or_ending(calls, suspensions, &row).await {
+                Ok(pool) => Some(pool),
+                Err(answer) => return Some(Err(answer)),
+            }
         };
         // Whether it was claimed before, as the claim read it (item 3).
-        Some(
-            take_retried(calls, suspensions, &row, approval_id)
-                .await?
-                .map(|taken| Claimed::Script { taken, pool }),
-        )
+        let taken = take_retried(calls, suspensions, &row, approval_id, &mut time).await?;
+        Some(taken.map(|taken| match pool {
+            Some(pool) => Claimed::Script { taken, pool },
+            None => Claimed::Call(taken),
+        }))
     }
 
     /// Whether run `run_id` of the caller is stored ([`Resume::stores`]).
@@ -3662,12 +3663,13 @@ pub(crate) enum RowKind {
 /// any end of it under way in this process is done, or one another process
 /// makes on its refusal ([`after_ending`]), the run's end when its row is
 /// gone or keeps a refusal, and `run_resuming` while another claimer still
-/// holds it.
+/// holds it. Its waits for another process are within `time`.
 pub(crate) async fn retried_row(
     calls: &Calls,
     suspensions: &Suspensions,
     run_id: &str,
     approval_id: &str,
+    time: &mut RetryWait,
 ) -> Option<Result<(SuspendedRow, RowKind), CallToolResult>> {
     if !is_run_id(run_id) {
         return None;
@@ -3680,8 +3682,7 @@ pub(crate) async fn retried_row(
             return Some(Err(error_result(&store_unavailable(run_id))));
         }
     };
-    let mut time = RetryWait::default();
-    let row = match given_back(calls, suspensions, row, &mut time).await {
+    let row = match given_back(calls, suspensions, row, time).await {
         Ok(row) => row?,
         Err(error) => {
             tracing::warn!(run_id, error = %error, "a stored run cannot be read");
@@ -3697,7 +3698,7 @@ pub(crate) async fn retried_row(
     // from that row (N1 of the re-check at `da99bf61`).
     let row = if row.taken && row.answer.is_none() {
         hold_if_asked("claim_reread").await;
-        let row = match after_ending(calls, suspensions, row, &mut time).await {
+        let row = match after_ending(calls, suspensions, row, time).await {
             Ok(row) => row,
             Err(answer) => return answer.map(Err),
         };
@@ -3746,7 +3747,7 @@ pub(crate) async fn retried_row(
                 {
                     return Some(Err(answer));
                 }
-                return retry_lost_claim(calls, suspensions, run_id, approval_id, &mut time)
+                return retry_lost_claim(calls, suspensions, run_id, approval_id, time)
                     .await
                     .map(Err);
             }
@@ -3788,17 +3789,14 @@ pub(crate) async fn retried_row(
     Some(Ok((row, kind)))
 }
 
-/// The time one retry waits for others: `suspending_wait` from its first
-/// wait on, for all its waits together (the ruling 8146382134).
+/// The time one retry waits for other processes: `suspending_wait` from its
+/// first such wait on, for all of them together (the ruling 8146382134).
+/// Whoever claims the run for the retry makes one, for its read of the row
+/// ([`retried_row`]) and its claim ([`take_retried`]; 8148292553).
 #[derive(Default)]
-struct RetryWait(Option<Instant>);
+pub(crate) struct RetryWait(Option<Instant>);
 
 impl RetryWait {
-    /// None left: the retry does not wait.
-    fn spent() -> RetryWait {
-        RetryWait(Some(Instant::now()))
-    }
-
     /// When it ends; its first asker starts it.
     fn until(&mut self, approver: &Approver) -> Instant {
         *self
@@ -3870,28 +3868,24 @@ async fn read_while(
 /// claimer took it between the read and the claim, what a `resume_run`
 /// gets then ([`retry_lost_claim`]; F3 of the review of the race fixes on
 /// #291), `None` when that is nothing (the retry is told how its request
-/// was decided).
+/// was decided). That claimer may be ending the run on its refusal: a batch
+/// of a denial and an approval that [`retried_row`] read as answered stands
+/// refused once the approval expired. The retry waits for that end within
+/// what is left of `time`.
 pub(crate) async fn take_retried(
     calls: &Calls,
     suspensions: &Suspensions,
     row: &SuspendedRow,
     approval_id: &str,
+    time: &mut RetryWait,
 ) -> Option<Result<Taken, CallToolResult>> {
     let run_id = row.run_id.as_str();
     hold_if_asked("claim_take").await;
     match suspensions.take_seen(run_id, &row.approval_id).await {
         Ok(Some(taken)) => Some(Ok(taken)),
-        // A run refused by now was ended by [`retried_row`], so there is no
-        // end elsewhere to wait for, and the retry's one bound may be over.
-        Ok(None) => retry_lost_claim(
-            calls,
-            suspensions,
-            run_id,
-            approval_id,
-            &mut RetryWait::spent(),
-        )
-        .await
-        .map(Err),
+        Ok(None) => retry_lost_claim(calls, suspensions, run_id, approval_id, time)
+            .await
+            .map(Err),
         Err(error) => {
             tracing::warn!(run_id, error = %error, "a stored run could not be claimed");
             Some(Err(error_result(&store_unavailable(run_id))))
@@ -13598,8 +13592,9 @@ mod tests {
         // The retry reads the plan's row first, then sleeps. The clock is
         // paused, so it moves only once the other side is done: that runs
         // whole within the one pause, however slow the machine is.
+        let mut time = RetryWait::default();
         let (answer, ()) = tokio::join!(
-            retried_row(&calls, &suspensions, &run.run_id, &run.request),
+            retried_row(&calls, &suspensions, &run.run_id, &run.request, &mut time),
             async {
                 assert_eq!(suspend.claim(&run.request).await, Ok(true));
                 assert_eq!(suspend.store_again("apr_the_call", 1).await, Ok(true));
@@ -13721,7 +13716,8 @@ mod tests {
 
             // The bound is 5 s and more.
             let retry = async |calls: &Calls| {
-                let read = retried_row(calls, &suspensions, &run.run_id, &run.request);
+                let mut time = RetryWait::default();
+                let read = retried_row(calls, &suspensions, &run.run_id, &run.request, &mut time);
                 tokio::time::timeout(Duration::from_secs(1), read)
                     .await
                     .ok()
@@ -13783,7 +13779,8 @@ mod tests {
         let began = Instant::now();
         let (answer, ()) = tokio::join!(
             async {
-                let read = retried_row(&calls, &suspensions, &run.run_id, &run.request);
+                let mut time = RetryWait::default();
+                let read = retried_row(&calls, &suspensions, &run.run_id, &run.request, &mut time);
                 (read.await, began.elapsed())
             },
             async {
@@ -13811,7 +13808,15 @@ mod tests {
     async fn app_006_a_retry_whose_batch_turns_refused_before_its_claim_waits_for_the_end() {
         let run = refusable(Why::DeniedAndUnused).await;
         let (here, elsewhere) = (run.serve(), run.serve());
-        let read = retried_row(&here.calls, &here.suspensions, &run.run_id, &run.request).await;
+        let mut time = RetryWait::default();
+        let read = retried_row(
+            &here.calls,
+            &here.suspensions,
+            &run.run_id,
+            &run.request,
+            &mut time,
+        )
+        .await;
         let Some(Ok((row, _))) = read else {
             panic!("the run is not answered while its approval is in force");
         };
@@ -13820,7 +13825,13 @@ mod tests {
         let (_, answer) = tokio::join!(claims_it(&elsewhere, &run.run_id, false), async {
             // The sweep has claimed the run and stored none of its records.
             pause.there.notified().await;
-            let retry = take_retried(&here.calls, &here.suspensions, &row, &run.request);
+            let retry = take_retried(
+                &here.calls,
+                &here.suspensions,
+                &row,
+                &run.request,
+                &mut time,
+            );
             let end = async {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 pause.go.notify_one();

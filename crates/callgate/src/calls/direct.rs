@@ -35,9 +35,9 @@ use super::{
 use crate::listing::Lookup;
 use crate::recorded::{Chain, Recorded, Served};
 use crate::script::{
-    BeforeClaim, HeldRun, RowKind, before_claim, claimed, claimed_chain, end_claimed_missing,
-    ended_answer, ending, joined, kept_refusal, let_go, lost_claim, missing_request, retried_row,
-    take, take_retried, unread_request, waiting_run,
+    BeforeClaim, HeldRun, RetryWait, RowKind, before_claim, claimed, claimed_chain,
+    end_claimed_missing, ended_answer, ending, joined, kept_refusal, let_go, lost_claim,
+    missing_request, retried_row, take, take_retried, unread_request, waiting_run,
 };
 use crate::sizes::Shaped;
 use crate::suspend::{
@@ -116,7 +116,10 @@ impl Calls {
         approval_id: &str,
         stopping: bool,
     ) -> Option<Result<Taken, CallToolResult>> {
-        let (row, kind) = match retried_row(self, suspensions, run_id, approval_id).await? {
+        // One bound for the retry as a whole.
+        let mut time = RetryWait::default();
+        let read = retried_row(self, suspensions, run_id, approval_id, &mut time);
+        let (row, kind) = match read.await? {
             Ok(found) => found,
             Err(answer) => return Some(Err(answer)),
         };
@@ -137,7 +140,7 @@ impl Calls {
             });
             return Some(Err(error_result(&error)));
         }
-        take_retried(self, suspensions, &row, approval_id).await
+        take_retried(self, suspensions, &row, approval_id, &mut time).await
     }
 
     /// The refusal of a `requestState` retry whose state names run
