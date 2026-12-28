@@ -593,6 +593,239 @@ async fn jrn_005_a_direct_or_passthrough_run_is_refused() {
 
 // --- criterion 6: cli.md ----------------------------------------------------------------------
 
+// --- #629 (the architect's ruling 8139799145 on #651): replay takes a stop ---
+
+/// A script that computes for seconds and calls nothing, so its replay is
+/// still in its worker when the test sends its signal, and still would be
+/// when the row looks for the worker's end.
+#[cfg(unix)]
+const COMPUTES: &str = "x = 0\nfor i in range(20000000):\n    x = (x + i) % 1000003\nprint(x)\n";
+
+/// The row's whole window after its worker is seen: 500 ms before the
+/// signal, 5 s for `replay`'s exit, then 2 s for the worker's end. The
+/// recorded run of [`COMPUTES`] must last longer than this, with room, or
+/// the row could not tell a killed worker from a script that ended by
+/// itself (the architect's read of #651, 8140722724).
+#[cfg(unix)]
+const WINDOW: Duration = Duration::from_millis(7_500);
+
+/// The `wall_ms` (and `cpu_ms`) the replay rows' run of [`COMPUTES`] has,
+/// and how long its recording waits for the run's answer: one constant, so
+/// the two cannot drift apart (the reviewer's 8141458851 on #651). The
+/// slowest recording here lasted 53.7 s, close to [`LIMIT`].
+#[cfg(unix)]
+const COMPUTES_WALL_MS: u64 = 120_000;
+
+/// Records a run of [`COMPUTES`] in `setup`'s `serve`, waiting for it as
+/// long as its own `wall_ms`: its run id and the output shown.
+#[cfg(unix)]
+async fn record_computes(setup: &Setup) -> (String, String) {
+    let (child, client) = setup.serve().await;
+    let Value::Object(arguments) = json!({"code": COMPUTES}) else {
+        unreachable!("an object")
+    };
+    let wait = Duration::from_millis(COMPUTES_WALL_MS);
+    let answer = tokio::time::timeout(
+        wait,
+        client.call_tool(
+            CallToolRequestParams::new("execute_code".to_owned()).with_arguments(arguments),
+        ),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!("the recording of COMPUTES had no answer within its wall_ms, {wait:?}")
+    })
+    .unwrap_or_else(|e| panic!("the recording of COMPUTES: {e}"));
+    let answer = serde_json::to_value(answer).expect("json");
+    stop(child, client).await;
+    let structured = &answer["structuredContent"];
+    let run_id = structured["run_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no run_id: {answer}"))
+        .to_owned();
+    let output = structured["output"].as_str().unwrap_or_default().to_owned();
+    (run_id, output)
+}
+
+/// How long the run `run_id` lasted, as its own record says (`runs list
+/// --json`'s `duration_ms`).
+#[cfg(unix)]
+fn recorded_duration(setup: &Setup, run_id: &str) -> Duration {
+    let listed = callgate_with_env(setup.path(), setup.path(), &[], &["runs", "list", "--json"]);
+    assert_eq!(listed.code, Some(0), "{}", listed.stderr);
+    let document: Value = serde_json::from_str(&listed.stdout).expect("runs list --json");
+    let runs = document
+        .as_array()
+        .or_else(|| document["runs"].as_array())
+        .unwrap_or_else(|| panic!("no runs in {document}"));
+    let run = runs
+        .iter()
+        .find(|run| run["id"] == run_id)
+        .unwrap_or_else(|| panic!("no run {run_id} in {document}"));
+    let ms = run["duration_ms"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("no duration_ms in {run}"));
+    Duration::from_millis(ms)
+}
+
+/// The `callgate-worker` processes whose parent is `parent` (`ps`).
+#[cfg(unix)]
+fn workers_of(parent: u32) -> Vec<u32> {
+    let out = std::process::Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid=,args="])
+        .output()
+        .expect("ps");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pid: u32 = fields.next()?.parse().ok()?;
+            let ppid: u32 = fields.next()?.parse().ok()?;
+            let program = fields.next()?.rsplit('/').next()?;
+            (ppid == parent && program == "callgate-worker").then_some(pid)
+        })
+        .collect()
+}
+
+/// Whether process `pid` is still there (`kill -0`).
+#[cfg(unix)]
+fn exists(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Replays a run of [`COMPUTES`] and sends `signal` (`INT`, `TERM`) to
+/// `replay`'s pid alone, not its group, once its worker runs: `replay`
+/// exits with `status` within 5 s, says it was stopped, and no worker it
+/// started is there 2 s after it exited, while the recorded script would
+/// still compute ([`WINDOW`]). Sent to the pid alone, the row does not
+/// depend on which process group the worker is in.
+#[cfg(unix)]
+async fn replay_stopped_by(signal: &str, status: i32, name: &str) {
+    let setup = Setup::new(
+        "code",
+        true,
+        &format!("wall_ms = {COMPUTES_WALL_MS}\ncpu_ms = {COMPUTES_WALL_MS}"),
+        "",
+    );
+    let (run_id, output) = record_computes(&setup).await;
+    assert!(!output.is_empty(), "the recorded run printed nothing");
+    // The row can tell only while the script would still compute: it fails
+    // loud, never passes, when the script is too short on this machine.
+    let lasted = recorded_duration(&setup, &run_id);
+    eprintln!("#629: the recorded run of COMPUTES lasted {lasted:?}");
+    assert!(
+        lasted >= WINDOW * 3 / 2,
+        "the recorded run lasted {lasted:?}, not 1.5 times the row's {WINDOW:?}: make COMPUTES \
+         longer"
+    );
+    let home = setup.path();
+    let mut replay = std::process::Command::new(env!("CARGO_BIN_EXE_callgate"))
+        .args(["replay", &run_id])
+        .current_dir(home)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("NO_COLOR", "1")
+        .env("HOME", home)
+        .env("TMPDIR", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("CALLGATE_SECRET_CALLGATE_RESULT_KEY", RESULT_KEY)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start callgate replay");
+    let pid = replay.id();
+    let began = std::time::Instant::now();
+    let mut workers = Vec::new();
+    while workers.is_empty() && began.elapsed() < LIMIT {
+        workers = workers_of(pid);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !workers.is_empty(),
+        "replay ({pid}) started no worker within {LIMIT:?}"
+    );
+    // The worker is up and computing the replayed script.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        replay.try_wait().expect("try_wait").is_none(),
+        "the replay ended before the signal: make COMPUTES longer"
+    );
+    let sent = std::process::Command::new("kill")
+        .args([&format!("-{signal}"), &pid.to_string()])
+        .status()
+        .expect("kill");
+    assert!(sent.success(), "kill -{signal} {pid}");
+    let signalled = std::time::Instant::now();
+    let ended = loop {
+        if let Some(ended) = replay.try_wait().expect("try_wait") {
+            break Some(ended);
+        }
+        if signalled.elapsed() > Duration::from_secs(5) {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let Some(ended) = ended else {
+        let _ = replay.kill();
+        let _ = replay.wait();
+        for worker in &workers {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &worker.to_string()])
+                .status();
+        }
+        panic!("replay did not exit within 5 s of SIG{signal}");
+    };
+    let mut stderr = String::new();
+    if let Some(mut pipe) = replay.stderr.take() {
+        use std::io::Read as _;
+        let _ = pipe.read_to_string(&mut stderr);
+    }
+    // The kill is sent before `replay` exits, so 2 s is room enough; the
+    // script would compute well past it (`WINDOW`).
+    let exited = std::time::Instant::now();
+    let mut left: Vec<u32> = workers.clone();
+    while !left.is_empty() && exited.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(20));
+        left.retain(|w| exists(*w));
+    }
+    for worker in &left {
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &worker.to_string()])
+            .status();
+    }
+    assert_eq!(
+        ended.code(),
+        Some(status),
+        "SIG{signal}: {ended:?}\n{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("stopped by {name}")),
+        "SIG{signal}: replay did not say it was stopped:\n{stderr}"
+    );
+    assert!(
+        left.is_empty(),
+        "SIG{signal}: still there 2 s after replay exited: {left:?} (of {workers:?})"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_001_629_replay_stopped_by_ctrl_c_ends_its_worker_and_exits_130() {
+    replay_stopped_by("INT", 130, "Ctrl-C").await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_001_629_replay_stopped_by_sigterm_ends_its_worker_and_exits_143() {
+    replay_stopped_by("TERM", 143, "SIGTERM").await;
+}
+
 #[test]
 fn jrn_005_cli_md_documents_replay() {
     let cli = std::fs::read_to_string(
