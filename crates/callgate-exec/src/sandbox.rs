@@ -546,6 +546,19 @@ impl fmt::Debug for ProgramDir {
 /// process's.
 static CHILDREN: Slots = Slots::new();
 
+/// How many children the host has waited for itself, and so reaped, once
+/// it let them go (#615): what [`children_waited`] reads.
+static WAITED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many children of this process the host has waited for itself, and
+/// so reaped, after it let them go (#615): script workers, schema workers
+/// and type checkers, by any path that ends one. A child left to a drop is
+/// reaped by tokio's queue of orphans, if at all, and is not counted.
+#[must_use]
+pub fn children_waited() -> u64 {
+    WAITED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// What [`kill_all_now`] would have sent, in unit tests, which never signal
 /// a real child this way.
 #[cfg(test)]
