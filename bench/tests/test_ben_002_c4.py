@@ -902,35 +902,53 @@ def test_ben_002_c4_a_paused_response_that_names_no_container_keeps_the_one_name
     assert requests[2].body.get("container") == "container_fake442", requests[2].body.keys()
 
 
-def test_ben_002_c4_with_a_model_not_anthropics_is_refused_when_the_config_loads(
-    tmp_path: Path,
+@pytest.mark.parametrize("others", [1, 2], ids=["one-model", "two-models"])
+def test_ben_002_c4_with_a_model_not_anthropics_is_refused_before_any_key_or_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, others: int
 ) -> None:
-    from callgate_bench.config import ConfigError
-
+    # The architect's 8159894871, in place of "refused when the config
+    # loads": the round loads and a dry run plans and prices it; a real run
+    # is refused (exit 4) before any key is read and before any request,
+    # naming each model that is not Anthropic's. No key is set here, so a
+    # refusal for a key would come first if one were read.
+    for variable in KEY_VARIABLES.values():
+        monkeypatch.delenv(variable, raising=False)
+    ids = [f"test-open-{n}" for n in range(1, others + 1)]
     with FakeProvider(replay()) as fake:
         path = suite_round(tmp_path / "round", fake, conditions=("C4",))
-    config = tomllib.loads(path.read_text())
-    config["models"].append(
-        {
-            "provider": OPENAI,
-            "id": MODEL_IDS[OPENAI],
-            "base_url": "http://127.0.0.1:9/v1",
-            "key": KEY_VARIABLES[OPENAI],
-        }
-    )
-    config["budget_usd"] = {KEY_VARIABLES[ANTHROPIC]: 2.5, KEY_VARIABLES[OPENAI]: 2.5}
-    path.write_text(dump_toml(config))
-    (path.parent / "prices.toml").write_text(
-        dump_toml(
-            {
-                ANTHROPIC: {MODEL_IDS[ANTHROPIC]: PRICES[ANTHROPIC]},
-                OPENAI: {MODEL_IDS[OPENAI]: PRICES[OPENAI]},
-            }
+        config = tomllib.loads(path.read_text())
+        for model in ids:
+            config["models"].append(
+                {
+                    "provider": OPENAI,
+                    "id": model,
+                    "base_url": fake.url(OPENAI),
+                    "key": KEY_VARIABLES[OPENAI],
+                }
+            )
+        config["budget_usd"] = {KEY_VARIABLES[ANTHROPIC]: 2.5, KEY_VARIABLES[OPENAI]: 2.5}
+        path.write_text(dump_toml(config))
+        (path.parent / "prices.toml").write_text(
+            dump_toml(
+                {
+                    ANTHROPIC: {MODEL_IDS[ANTHROPIC]: PRICES[ANTHROPIC]},
+                    OPENAI: {model: PRICES[OPENAI] for model in ids},
+                }
+            )
         )
-    )
-    with pytest.raises(ConfigError, match=r"C4") as refused:
-        load_config(path)
-    assert OPENAI in str(refused.value) and MODEL_IDS[OPENAI] in str(refused.value)
+        loaded = load_config(path)
+        assert "C4" in loaded.conditions
+        planned = run_bench("run", "--dry-run", path)
+        assert planned.code == 0, planned.err
+        refused = run_bench("run", "--results", tmp_path / "results", path)
+        requests = fake.model_requests()
+    assert refused.code == 4, f"exit {refused.code}\n{refused.err}"
+    assert "C4" in refused.err and "anthropic only" in refused.err, refused.err
+    for model in ids:
+        assert f"{OPENAI}/{model}" in refused.err, (model, refused.err)
+    assert "key" not in refused.err.lower(), refused.err
+    assert requests == [], "a request was sent"
+    assert not (tmp_path / "results" / "results.jsonl").exists()
 
 
 def test_ben_002_c4_a_report_over_its_records_has_null_approval_figures(tmp_path: Path) -> None:
