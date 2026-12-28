@@ -8,7 +8,12 @@
 //!
 //! These tests build shapes that grow, so each starts `serve` under an
 //! address-space limit of its own (`ulimit -v`, 4 GB) and gives it 20 s:
-//! before #347 a test fails on its own limit, never on the host's.
+//! before #347 a test fails on its own limit, never on the host's. On
+//! macOS there is no shell and no `ulimit` (#601, rule 3: macOS's `sh`
+//! refuses `ulimit -v`, and no program is started under an address-space
+//! limit there). The schema worker's own count and its address-space
+//! limit are the cap, and the 20 s stay (the architect's results 8138249586
+//! on #584).
 
 use std::path::Path;
 use std::process::Stdio;
@@ -30,6 +35,28 @@ const DEADLINE: Duration = Duration::from_secs(20);
 
 /// `serve`'s address-space limit in these tests, in KiB.
 const SERVE_AS_KIB: u64 = 4_000_000;
+
+/// The command that starts `serve --stdio`. Off macOS, under its own
+/// address-space limit: `sh` sets it and `exec`s, so the child's pid is
+/// `serve`'s. On macOS, `serve` itself, with no shell and no `ulimit`
+/// (#601, rule 3; the architect's results 8138249586 on #584): macOS's
+/// `sh` refuses `ulimit -v`, and the schema worker's own count and its
+/// address-space limit are the cap there.
+fn serve_command() -> Command {
+    if cfg!(target_os = "macos") {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+        command.args(["serve", "--stdio"]);
+        command
+    } else {
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            &format!("ulimit -v {SERVE_AS_KIB} && exec \"$0\" serve --stdio"),
+            env!("CARGO_BIN_EXE_callgate"),
+        ]);
+        command
+    }
+}
 
 /// `serve`'s own resident memory, at most (criterion 1).
 const SERVE_RSS: u64 = 200 * 1024 * 1024;
@@ -120,16 +147,10 @@ impl Setup {
         self.dir.path()
     }
 
-    /// `serve --stdio` under its own address-space limit: `sh` sets it and
-    /// `exec`s, so the child's pid is `serve`'s.
+    /// `serve --stdio` under its own address-space limit ([`serve_command`]).
     async fn serve(&self) -> (Child, Client) {
         let dir = self.path();
-        let mut child = Command::new("/bin/sh")
-            .args([
-                "-c",
-                &format!("ulimit -v {SERVE_AS_KIB} && exec \"$0\" serve --stdio"),
-                env!("CARGO_BIN_EXE_callgate"),
-            ])
+        let mut child = serve_command()
             .current_dir(dir)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -430,12 +451,7 @@ async fn typ_003_an_output_schema_that_grows_vouches_for_nothing_and_serve_goes_
 /// gathered into the string returned.
 async fn serve_logging(setup: &Setup) -> (Child, Client, std::sync::Arc<std::sync::Mutex<String>>) {
     let dir = setup.path();
-    let mut child = Command::new("/bin/sh")
-        .args([
-            "-c",
-            &format!("ulimit -v {SERVE_AS_KIB} && exec \"$0\" serve --stdio"),
-            env!("CARGO_BIN_EXE_callgate"),
-        ])
+    let mut child = serve_command()
         .current_dir(dir)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
