@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """ops_004: the smoke test of callgate's container image (#692, criteria 1, 2, 4, 5 and 7).
 
-Usage: image-smoke.py --image REF --binaries DIR --mock FILE
+Usage: image-smoke.py --image REF --binaries DIR --roots FILE --mock FILE
 
   --image     the image to test, already loaded (`docker load`); never pulled
   --binaries  the directory with the platform archive's four binaries, which
               the image's must equal by SHA-256
+  --roots     the CA bundle `cargo xtask package roots` writes, which the
+              image's must equal
   --mock      the test kit's mock-mcp-server, built static (musl)
 
 Every container runs as docs/reference/docker.md recommends: a read-only root,
@@ -22,6 +24,7 @@ openssl.
 import argparse
 import base64
 import hashlib
+import io
 import json
 import os
 import pathlib
@@ -50,12 +53,18 @@ PROBES = {
     "read_ssh", "write_outside", "fork", "ptrace", "exec", "inherited_fd", "connect",
     "unix", "dns", "raw", "af_alg", "packet", "netlink", "vsock", "parent_env",
 }
+# The families a container cannot open even without callgate's sandbox, as
+# measured. Any other refused by stand-in was never tried against ours.
+STAND_IN = {"raw", "af_alg", "packet", "vsock"}
+ARCHITECTURES = {"x86_64": "amd64", "aarch64": "arm64"}
 # Where the image's CA roots are, and what docker itself puts in a container.
 ROOTS = "/etc/ssl/certs/ca-certificates.crt"
 DOCKERS_OWN = {".dockerenv", "dev/console", "etc/hostname", "etc/hosts", "etc/mtab", "etc/resolv.conf"}
 SECONDS = 60
 NAME = f"callgate-smoke-{os.getpid()}-{secrets.token_hex(3)}"
 
+# A server with a secret that is never started: only `secrets` is read.
+SECRET_SERVER = '[server.a]\nurl = "http://127.0.0.1:9/mcp"\nauth = "secret:tok"\n'
 SCENARIO = {
     "name": "crm",
     "tools": [{
@@ -78,11 +87,21 @@ def docker(*args, env=None, check=True):
     return done
 
 
+def mac_key():
+    return base64.b64encode(secrets.token_bytes(32)).decode()
+
+
 class Smoke:
-    def __init__(self, image, binaries, mock, work):
-        self.image, self.binaries, self.mock, self.work = image, binaries, mock, work
+    def __init__(self, image, binaries, roots, mock, work):
+        self.image, self.binaries, self.roots, self.mock, self.work = image, binaries, roots, mock, work
+        self.containers = []
         self.volume, self.network, self.mock_name = f"{NAME}-state", f"{NAME}-net", f"{NAME}-mock"
         self.addresses = None
+
+    def name(self):
+        """A name for a container, so that `clean` can remove one that outlives its command."""
+        self.containers.append(f"{NAME}-{len(self.containers)}")
+        return f"--name={self.containers[-1]}"
 
     def config(self, name, text):
         path = self.work / name
@@ -92,16 +111,19 @@ class Smoke:
 
     def args(self, config=None, volume=False, network="none", extra=()):
         """`docker run`'s arguments up to the image, as the docs recommend."""
-        args = ["run", "--rm", "--pull=never", *HARDENED, f"--network={network}", *extra]
+        args = ["run", "--rm", "--pull=never", self.name(), *HARDENED, f"--network={network}", *extra]
         if volume:
             args.append(f"--volume={self.volume}:{STATE}")
         if config:
             args.append(f"--volume={config}:{STATE}/callgate.toml:ro")
         return [*args, self.image]
 
-    def doctor(self, config=None, env=None, **more):
-        """`doctor --json`'s checks by name. A failing check is exit status 1."""
-        done = docker(*self.args(config, **more), "doctor", "--json", env=env, check=False)
+    def doctor(self, config=None, env=None, args=None, **more):
+        """`doctor --json`'s checks by name. A failing check is exit status 1.
+        No value of `env`, a secret's, is in what it prints."""
+        done = docker(*(args or self.args(config, **more)), "doctor", "--json", env=env, check=False)
+        leaked = [name for name, value in (env or {}).items() if value in done.stdout + done.stderr]
+        assert not leaked, f"doctor printed the value of {leaked}"
         try:
             return {check["name"]: check for check in json.loads(done.stdout)["checks"]}
         except (ValueError, KeyError):
@@ -141,7 +163,11 @@ class Smoke:
     # The rows.
 
     def ops_004_the_image_runs_callgate_as_an_unprivileged_user(self):
-        config = json.loads(docker("image", "inspect", self.image).stdout)[0]["Config"]
+        image = json.loads(docker("image", "inspect", self.image).stdout)[0]
+        machine = docker("info", "--format={{.Architecture}}").stdout.strip()
+        assert image["Architecture"] == ARCHITECTURES.get(machine), \
+            f"the image is for {image['Architecture']} and this machine is {machine}: no row counts under emulation"
+        config = image["Config"]
         user = (config.get("User") or "").split(":")
         assert len(user) == 2 and all(part.isdigit() and int(part) > 0 for part in user), \
             f"the user is {config.get('User')!r}, not a numeric user and group other than root"
@@ -152,16 +178,22 @@ class Smoke:
         # in the state directory, every call would be refused (protected_path).
         assert not (config.get("WorkingDir") or "/").startswith(STATE), "the working directory is the state directory"
         assert "HOME=/home/nonroot" in (config.get("Env") or []), f"the environment is {config.get('Env')}"
-        assert not [name for name in config.get("Env") or [] if name.startswith("CALLGATE_SECRET")], "a secret is in the image"
+        names = [entry.split("=")[0] for entry in config.get("Env") or []]
+        secret = [name for name in names if re.search("KEY|TOKEN|SECRET|PASSWORD", name, re.IGNORECASE)]
+        assert not secret, f"the image's environment has {secret}"
+        # Every step is one of the Dockerfile's, and none takes a build argument.
+        steps = docker("history", "--no-trunc", "--format={{.CreatedBy}}", self.image).stdout.splitlines()
+        other = [step for step in steps if not re.match("(COPY|ENV|WORKDIR|USER|ENTRYPOINT|CMD) ", step)]
+        assert steps and not other, f"the image's history has {other or 'no step'}"
 
     def ops_004_the_image_holds_the_archives_binaries_the_roots_and_no_other_file(self):
-        made = docker("create", "--pull=never", self.image).stdout.strip()
+        made = docker("create", "--pull=never", self.name(), self.image).stdout.strip()
         try:
             exported = self.work / "root.tar"
             docker("export", "--output", str(exported), made)
         finally:
             docker("rm", made)
-        files, folders, roots = {}, {}, 0
+        files, folders, roots = {}, {}, b""
         with tarfile.open(exported) as root:
             for member in root:
                 if member.isdir():
@@ -170,30 +202,40 @@ class Smoke:
                     content = root.extractfile(member).read() if member.isfile() else b""
                     files[member.name] = hashlib.sha256(content).hexdigest() if member.isfile() else "not a file"
                     if member.name == ROOTS.lstrip("/"):
-                        roots = content.count(b"BEGIN CERTIFICATE")
+                        roots = content
         want = {f"usr/local/bin/{name}": hashlib.sha256((self.binaries / name).read_bytes()).hexdigest() for name in BINARIES}
         held = {name: files.pop(name, None) for name in want}
         assert held == want, f"the image's binaries are {held}, the archive's are {want}"
-        assert files.pop(ROOTS.lstrip("/"), None) and roots > 100, f"the image holds {roots} CA roots"
+        same = files.pop(ROOTS.lstrip("/"), None) and roots == self.roots.read_bytes()
+        assert same and roots.count(b"BEGIN CERTIFICATE") > 100, "the image's CA roots are not the bundle given"
         # The license files are `cargo xtask package verify`'s to check.
         other = sorted(name for name in files if not name.startswith("usr/share/doc/callgate/"))
         assert not other, f"the image also holds {other}"
         own = ("0o700", 65532, 65532)
         for name, want in {"tmp": ("0o1777", 0, 0), "home/nonroot": own, STATE.lstrip("/"): own}.items():
             assert folders.get(name) == want, f"{name} is {folders.get(name)}"
+            inside = [folder for folder in folders if folder.startswith(name + "/")]
+            assert not inside, f"{name} holds {inside}"
 
     def ops_004_a_plain_docker_run_works_too(self):
-        done = docker("run", "--rm", "--pull=never", "--network=none", self.image, "doctor", "--json", check=False)
-        check = {check["name"]: check for check in json.loads(done.stdout)["checks"]}["sandbox"]
-        assert check["status"] in ("ok", "warn") and set(check["details"]["probes_refused"]) == PROBES, check
+        # With no flag at all, and as a user no file in the image names.
+        for user in ((), ("--user=4242:4242",)):
+            args = ["run", "--rm", "--pull=never", self.name(), *user, self.image]
+            check = self.doctor(args=args)["sandbox"]
+            assert check["status"] in ("ok", "warn") and set(check["details"]["probes_refused"]) == PROBES, check
 
     def ops_004_doctor_finds_every_sandbox_probe_refused(self):
+        options = json.loads(docker("info", "--format={{json .SecurityOptions}}").stdout)
+        assert "name=seccomp,profile=builtin" in options, f"docker's default seccomp profile is not on: {options}"
         for network in ("none", "bridge"):
             check = self.doctor(network=network)["sandbox"]
             details = check.get("details") or {}
             print(f"     {network}: {check['status']}: {check['message']}")
             assert check["status"] in ("ok", "warn"), f"{network}: {check}"
             assert set(details.get("probes_refused", [])) == PROBES, f"{network}: {details.get('probes_refused')}"
+            stand_in = set(details.get("stand_in") or {})
+            print(f"     {network}: refused by stand-in: {sorted(stand_in)}")
+            assert stand_in <= STAND_IN, f"{network}: never tried against callgate's sandbox: {stand_in - STAND_IN}"
             assert details.get("landlock_abi") and details.get("seccomp") is True, f"{network}: {details}"
 
     def ops_004_a_private_ca_is_refused_until_its_bundle_is_mounted(self):
@@ -203,8 +245,7 @@ class Smoke:
         # Over TLS the mock's name is this machine's address on that network.
         run = {"network": self.network, "extra": [f"--add-host=mock:{gateway}"]}
         try:
-            done = docker(*self.args(config, **run), "doctor", "--json", check=False)
-            check = {check["name"]: check for check in json.loads(done.stdout)["checks"]}["servers"]
+            check = self.doctor(config, **run)["servers"]
             assert check["status"] == "fail" and "certificate" in json.dumps(check), check
             mounted = [f"--volume={front.ca}:{ROOTS}:ro"]
             named = [f"--volume={front.ca}:/ca.crt:ro", "--env=SSL_CERT_FILE=/ca.crt"]
@@ -215,22 +256,38 @@ class Smoke:
             front.close()
 
     def ops_004_an_env_secret_is_read_and_the_keychain_is_named_as_missing(self):
-        server = '[server.a]\nurl = "http://127.0.0.1:9/mcp"\nauth = "secret:tok"\n'
         env = {
             "CALLGATE_SECRET_TOK": secrets.token_hex(12),
-            "CALLGATE_SECRET_CALLGATE_JOURNAL_MAC": base64.b64encode(secrets.token_bytes(32)).decode(),
+            "CALLGATE_SECRET_CALLGATE_JOURNAL_MAC": mac_key(),
         }
-        config = self.config("env.toml", '[secrets]\nbackend = "env"\n' + server)
+        config = self.config("env.toml", '[secrets]\nbackend = "env"\n' + SECRET_SERVER)
         # By name: docker takes each value from its environment.
         check = self.doctor(config, env=env, extra=[f"--env={name}" for name in env])["secrets"]
         assert check["status"] == "ok", check
-        check = self.doctor(self.config("keychain.toml", server))["secrets"]
+        check = self.doctor(self.config("keychain.toml", SECRET_SERVER))["secrets"]
         assert check["status"] == "fail" and "env" in check["message"] and "file" in check["message"], check
+
+    def ops_004_a_file_secret_is_read_from_the_volume(self):
+        # As docs/reference/docker.md says: a tar gives the file its owner and
+        # mode, since the image has no shell to make it with.
+        text = f'"tok" = "{secrets.token_hex(12)}"\n"callgate.journal-mac" = "{mac_key()}"\n'.encode()
+        info = tarfile.TarInfo("secrets.toml")
+        info.size, info.mode, info.uid, info.gid = len(text), 0o600, 65532, 65532
+        packed = io.BytesIO()
+        with tarfile.open(fileobj=packed, mode="w") as archive:
+            archive.addfile(info, io.BytesIO(text))
+        volume = f"--volume={self.volume}:{STATE}"
+        made = docker("create", "--pull=never", self.name(), volume, self.image).stdout.strip()
+        subprocess.run(["docker", "cp", "--archive", "-", f"{made}:{STATE}/"],
+                       input=packed.getvalue(), check=True, capture_output=True, timeout=SECONDS)
+        docker("rm", made)
+        config = self.config("file.toml", '[secrets]\nbackend = "file"\n' + SECRET_SERVER)
+        check = self.doctor(config, volume=True)["secrets"]
+        assert check["status"] == "ok" and "tok" in check["message"], check
 
     def ops_004_a_session_calls_a_tool_directly_and_from_a_script(self):
         self.servers()
         network = self.network
-        docker("volume", "create", self.volume)
         config = self.config("session.toml", (
             '[server.crm]\nurl = "http://mock:8080/mcp"\n'
             '[[rule]]\nid = "crm"\ntools = ["crm.get_customer"]\nverdict = "allow"\n'
@@ -242,9 +299,9 @@ class Smoke:
             tools = {tool["name"] for tool in session.ask("tools/list", {})["tools"]}
             assert {"search_tools", "call_tool", "execute_code"} <= tools, tools
             answer = session.call("call_tool", {"tool": "crm.get_customer", "arguments": {"id": "c_77"}})
-            assert "c_77" in json.dumps(answer), answer
+            assert answer == {"id": "c_77", "orders": 14}, answer
             answer = session.call("execute_code", {"code": 'r = crm.get_customer(id="c_77")\nprint(r["orders"] + 28)'})
-            assert "42" in json.dumps(answer), answer
+            assert answer["output"] == "42\n", answer
         listed = json.loads(docker(*self.args(config, volume=True), "runs", "list", "--json").stdout)
         runs = sorted((run["mode"], run["status"], run["calls"]) for run in listed["runs"])
         assert runs == [("code", "ok", 1), ("direct", "ok", 1)], runs
@@ -252,7 +309,7 @@ class Smoke:
     def clean(self):
         """Removes what this run made, by the names it gave them."""
         for args in (
-            ("rm", "--force", "--volumes", self.mock_name),
+            ("rm", "--force", "--volumes", self.mock_name, *self.containers),
             ("volume", "rm", "--force", self.volume),
             ("network", "rm", self.network),
         ):
@@ -351,8 +408,8 @@ class Session:
 
     def call(self, tool, arguments):
         result = self.ask("tools/call", {"name": tool, "arguments": arguments})
-        assert not result.get("isError"), result
-        return result
+        assert not result.get("isError") and len(result["content"]) == 1, result
+        return json.loads(result["content"][0]["text"])
 
     def __enter__(self):
         self.ask("initialize", {
@@ -376,13 +433,14 @@ def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--image", required=True)
     parser.add_argument("--binaries", required=True, type=pathlib.Path)
+    parser.add_argument("--roots", required=True, type=pathlib.Path)
     parser.add_argument("--mock", required=True, type=pathlib.Path)
     given = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9][\w.:/@-]*", given.image):
         parser.error("--image is not an image reference")
     failed = 0
     with tempfile.TemporaryDirectory(prefix="callgate-smoke-") as work:
-        smoke = Smoke(given.image, given.binaries.resolve(), given.mock.resolve(), pathlib.Path(work))
+        smoke = Smoke(given.image, given.binaries.resolve(), given.roots.resolve(), given.mock.resolve(), pathlib.Path(work))
         rows = [name for name in vars(Smoke) if name.startswith("ops_004_")]
         try:
             for name in rows:
