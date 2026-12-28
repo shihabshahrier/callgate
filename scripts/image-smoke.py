@@ -40,6 +40,7 @@ import tempfile
 import threading
 import time
 
+REPOSITORY = pathlib.Path(__file__).resolve().parent.parent
 STATE = "/var/lib/callgate"
 BINARIES = ("callgate", "callgate-worker", "callgate-schema-worker", "callgate-typecheck")
 HARDENED = (
@@ -60,6 +61,21 @@ ARCHITECTURES = {"x86_64": "amd64", "aarch64": "arm64"}
 # Where the image's CA roots are, and what docker itself puts in a container.
 ROOTS = "/etc/ssl/certs/ca-certificates.crt"
 DOCKERS_OWN = {".dockerenv", "dev/console", "etc/hostname", "etc/hosts", "etc/mtab", "etc/resolv.conf"}
+DOCKERS_FOLDERS = {"dev", "dev/pts", "dev/shm", "proc", "sys"}
+# Every directory of the image, with its mode and owner; docs/reference/docker.md
+# names the ones that are not root's.
+FOLDERS = {
+    **dict.fromkeys((
+        "etc", "etc/ssl", "etc/ssl/certs", "home", "usr", "usr/local", "usr/local/bin", "usr/share", "usr/share/doc",
+        "usr/share/doc/callgate", "usr/share/doc/callgate/licenses", "var", "var/lib",
+    ), ("0o755", 0, 0)),
+    "tmp": ("0o1777", 0, 0),
+    "home/nonroot": ("0o700", 65532, 65532),
+    "var/lib/callgate": ("0o700", 65532, 65532),
+}
+# The image's whole environment, as that page gives it, and what docker adds.
+ENVIRONMENT = {"HOME": "/home/nonroot", "XDG_CONFIG_HOME": "/var/lib", "XDG_DATA_HOME": "/var/lib"}
+DOCKERS_ENVIRONMENT = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
 SECONDS = 60
 NAME = f"callgate-smoke-{os.getpid()}-{secrets.token_hex(3)}"
 
@@ -118,11 +134,11 @@ class Smoke:
             args.append(f"--volume={config}:{STATE}/callgate.toml:ro")
         return [*args, self.image]
 
-    def doctor(self, config=None, env=None, args=None, **more):
+    def doctor(self, config=None, env=None, args=None, hidden=None, **more):
         """`doctor --json`'s checks by name. A failing check is exit status 1.
-        No value of `env`, a secret's, is in what it prints."""
+        No value of `env` or of `hidden`, a secret's, is in what it prints."""
         done = docker(*(args or self.args(config, **more)), "doctor", "--json", env=env, check=False)
-        leaked = [name for name, value in (env or {}).items() if value in done.stdout + done.stderr]
+        leaked = [name for name, value in {**(env or {}), **(hidden or {})}.items() if value in done.stdout + done.stderr]
         assert not leaked, f"doctor printed the value of {leaked}"
         try:
             return {check["name"]: check for check in json.loads(done.stdout)["checks"]}
@@ -176,10 +192,10 @@ class Smoke:
         # A plain word in a call's arguments is read as a path from here too:
         # in the state directory, every call would be refused (protected_path).
         assert not (config.get("WorkingDir") or "/").startswith(STATE), "the working directory is the state directory"
-        assert "HOME=/home/nonroot" in (config.get("Env") or []), f"the environment is {config.get('Env')}"
-        names = [entry.split("=")[0] for entry in config.get("Env") or []]
-        secret = [name for name in names if re.search("KEY|TOKEN|SECRET|PASSWORD", name, re.IGNORECASE)]
-        assert not secret, f"the image's environment has {secret}"
+        entries = config.get("Env") or []
+        environment = dict(entry.split("=", 1) for entry in entries)
+        assert len(entries) == len(environment) and environment == {**ENVIRONMENT, **DOCKERS_ENVIRONMENT}, \
+            f"the image's environment is {sorted(entries)}"
         # Every step is one of the Dockerfile's, and none takes a build argument.
         steps = docker("history", "--no-trunc", "--format={{.CreatedBy}}", self.image).stdout.splitlines()
         other = [step for step in steps if not re.match("(COPY|ENV|WORKDIR|USER|ENTRYPOINT|CMD) ", step)]
@@ -192,29 +208,29 @@ class Smoke:
             docker("export", "--output", str(exported), made)
         finally:
             docker("rm", made)
-        files, folders, roots = {}, {}, b""
+        files, folders = {}, {}
         with tarfile.open(exported) as root:
             for member in root:
                 if member.isdir():
                     folders[member.name] = (oct(member.mode), member.uid, member.gid)
                 elif member.name not in DOCKERS_OWN:
-                    content = root.extractfile(member).read() if member.isfile() else b""
-                    files[member.name] = hashlib.sha256(content).hexdigest() if member.isfile() else "not a file"
-                    if member.name == ROOTS.lstrip("/"):
-                        roots = content
-        want = {f"usr/local/bin/{name}": hashlib.sha256((self.binaries / name).read_bytes()).hexdigest() for name in BINARIES}
-        held = {name: files.pop(name, None) for name in want}
-        assert held == want, f"the image's binaries are {held}, the archive's are {want}"
-        same = files.pop(ROOTS.lstrip("/"), None) and roots == self.roots.read_bytes()
-        assert same and roots.count(b"BEGIN CERTIFICATE") > 100, "the image's CA roots are not the bundle given"
-        # The license files are `cargo xtask package verify`'s to check.
-        other = sorted(name for name in files if not name.startswith("usr/share/doc/callgate/"))
-        assert not other, f"the image also holds {other}"
-        own = ("0o700", 65532, 65532)
-        for name, want in {"tmp": ("0o1777", 0, 0), "home/nonroot": own, STATE.lstrip("/"): own}.items():
-            assert folders.get(name) == want, f"{name} is {folders.get(name)}"
-            inside = [folder for folder in folders if folder.startswith(name + "/")]
-            assert not inside, f"{name} holds {inside}"
+                    content = hashlib.sha256(root.extractfile(member).read()).hexdigest() if member.isfile() else "no file"
+                    files[member.name] = (content, oct(member.mode), member.uid, member.gid)
+        assert self.roots.read_bytes().count(b"BEGIN CERTIFICATE") > 100, "the bundle given is not the crate's roots"
+        # Each file of the image: where it is from here, and its mode.
+        source = {f"usr/local/bin/{name}": (self.binaries / name, "0o755") for name in BINARIES}
+        source[ROOTS.lstrip("/")] = (self.roots, "0o644")
+        texts = re.findall(r"licenses/[\w.-]+\.txt", (REPOSITORY / "NOTICE").read_text(encoding="utf-8"))
+        for name in ("LICENSE", "NOTICE", "THIRD-PARTY-NOTICES", *texts):
+            source[f"usr/share/doc/callgate/{name}"] = (REPOSITORY / name, "0o644")
+        want = {name: (hashlib.sha256(path.read_bytes()).hexdigest(), mode, 0, 0) for name, (path, mode) in source.items()}
+        wrong = {name: {"image": files.get(name), "wanted": want.get(name)} for name in files.keys() | want.keys()
+                 if files.get(name) != want.get(name)}
+        assert not wrong, f"files that are not as staged: {wrong}"
+        folders = {name: folder for name, folder in folders.items() if name not in DOCKERS_FOLDERS}
+        wrong = {name: folders.get(name, "missing") for name in folders.keys() | FOLDERS.keys()
+                 if folders.get(name) != FOLDERS.get(name)}
+        assert not wrong, f"directories that are not as staged: {wrong}"
 
     def ops_004_a_plain_docker_run_works_too(self):
         # With no flag at all, and as a user no file in the image names.
@@ -232,7 +248,8 @@ class Smoke:
             print(f"     {network}: {check['status']}: {check['message']}")
             assert check["status"] in ("ok", "warn"), f"{network}: {check}"
             assert set(details.get("probes_refused", [])) == PROBES, f"{network}: {details.get('probes_refused')}"
-            stand_in = set(details.get("stand_in") or {})
+            assert "stand_in" in details, f"{network}: doctor does not say what was refused by stand-in: {details}"
+            stand_in = set(details["stand_in"])
             print(f"     {network}: refused by stand-in: {sorted(stand_in)}")
             assert stand_in <= STAND_IN, f"{network}: never tried against callgate's sandbox: {stand_in - STAND_IN}"
             assert details.get("landlock_abi") and details.get("seccomp") is True, f"{network}: {details}"
@@ -253,7 +270,13 @@ class Smoke:
             front.refused.clear()
             mounted = [f"--volume={front.ca}:{ROOTS}:ro"]
             named = [f"--volume={front.ca}:/ca.crt:ro", "--env=SSL_CERT_FILE=/ca.crt"]
-            for bundle in (mounted, named):
+            # The image's own bundle, its header lines and all, with the private
+            # CA at its end: callgate reads the file the image ships to the end.
+            both = self.work / "both.crt"
+            both.write_bytes(self.roots.read_bytes() + front.ca.read_bytes())
+            both.chmod(0o644)
+            appended = [f"--volume={both}:{ROOTS}:ro"]
+            for bundle in (mounted, named, appended):
                 check = self.doctor(config, network="host", extra=[*run["extra"], *bundle])["servers"]
                 assert [server["status"] for server in check["details"]["servers"]] == ["ok"], check
                 assert not front.refused, front.refused
@@ -275,7 +298,8 @@ class Smoke:
     def ops_004_a_file_secret_is_read_from_the_volume(self):
         # As docs/reference/docker.md says: a tar gives the file its owner and
         # mode, since the image has no shell to make it with.
-        text = f'"tok" = "{secrets.token_hex(12)}"\n"callgate.journal-mac" = "{mac_key()}"\n'.encode()
+        values = {"tok": secrets.token_hex(12), "callgate.journal-mac": mac_key()}
+        text = "".join(f'"{name}" = "{value}"\n' for name, value in values.items()).encode()
         info = tarfile.TarInfo("secrets.toml")
         info.size, info.mode, info.uid, info.gid = len(text), 0o600, 65532, 65532
         packed = io.BytesIO()
@@ -287,7 +311,7 @@ class Smoke:
                        input=packed.getvalue(), check=True, capture_output=True, timeout=SECONDS)
         docker("rm", made)
         config = self.config("file.toml", '[secrets]\nbackend = "file"\n' + SECRET_SERVER)
-        check = self.doctor(config, volume=True)["secrets"]
+        check = self.doctor(config, volume=True, hidden=values)["secrets"]
         assert check["status"] == "ok" and "tok" in check["message"], check
 
     def ops_004_a_session_calls_a_tool_directly_and_from_a_script(self):
@@ -461,7 +485,8 @@ def main():
         finally:
             smoke.clean()
     print(f"{len(rows) - failed} of {len(rows)} rows passed")
-    return 1 if failed else 0
+    # A run that tried nothing has not passed.
+    return 1 if failed or not rows else 0
 
 
 if __name__ == "__main__":

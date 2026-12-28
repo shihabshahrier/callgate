@@ -4066,8 +4066,11 @@ else:
     /// base up, each a list of members as [`WRITE_ODD_ARCHIVE`] takes them.
     /// Beside the image's manifest the index has a build attestation's, as
     /// Buildx adds one. `fault` breaks one thing: `missing` leaves out the
-    /// last layer's blob, `changed` alters it under its old digest, `two`
-    /// lists a second image, and `none` lists no image.
+    /// last layer's blob, `changed` alters it under its old digest,
+    /// `config missing` and `config changed` do so to the config's, `damaged`
+    /// spoils the header of the last layer's second member and `cut` ends the
+    /// layer inside it, both under the right digest, `two` lists a second
+    /// image, and `none` lists no image.
     const WRITE_IMAGE: &str = r#"
 import gzip, hashlib, io, json, sys, tarfile
 path, layers, fault = sys.argv[1], json.loads(sys.argv[2]), sys.argv[3]
@@ -4076,7 +4079,7 @@ def put(body, media):
     digest = hashlib.sha256(body).hexdigest()
     blobs[digest] = body
     return {"mediaType": media, "digest": "sha256:" + digest, "size": len(body)}
-def packed(members):
+def packed(members, fault=None):
     raw = io.BytesIO()
     with tarfile.open(fileobj=raw, mode="w") as layer:
         for name, kind, data in members:
@@ -4090,16 +4093,23 @@ def packed(members):
             elif kind == "dir":
                 info.type, info.mode = tarfile.DIRTYPE, 0o755
             layer.addfile(info, io.BytesIO(body))
-    return gzip.compress(raw.getvalue(), mtime=0)
+    raw = bytearray(raw.getvalue())
+    if fault in ("damaged", "cut"):
+        second = tarfile.open(fileobj=io.BytesIO(raw)).getmembers()[1].offset
+        if fault == "cut":
+            del raw[second + 100:]
+        else:
+            raw[second + 148:second + 156] = b"spoiled!"
+    return gzip.compress(bytes(raw), mtime=0)
 OCI = "application/vnd.oci.image."
-def image(layers, os):
+def image(layers, os, fault=None):
     config = put(json.dumps({"os": os, "architecture": "amd64"}).encode(), OCI + "config.v1+json")
-    parts = [put(packed(members), OCI + "layer.v1.tar+gzip") for members in layers]
+    parts = [put(packed(members, fault if members is layers[-1] else None), OCI + "layer.v1.tar+gzip") for members in layers]
     manifest = {"schemaVersion": 2, "mediaType": OCI + "manifest.v1+json", "config": config, "layers": parts}
     return dict(put(json.dumps(manifest).encode(), OCI + "manifest.v1+json"),
-                platform={"os": os, "architecture": "amd64"}), parts
-main, parts = image(layers, "linux")
-proof, _ = image([[["proof.json", "file", "{}"]]], "unknown")
+                platform={"os": os, "architecture": "amd64"}), parts, config
+main, parts, config = image(layers, "linux", fault)
+proof, _, _ = image([[["proof.json", "file", "{}"]]], "unknown")
 proof["annotations"] = {"vnd.docker.reference.type": "attestation-manifest"}
 listed = {"none": [proof], "two": [main, image([[["other", "file", "x"]]], "linux")[0]]}.get(fault, [main, proof])
 inner = put(json.dumps({"schemaVersion": 2, "mediaType": OCI + "index.v1+json", "manifests": listed}).encode(), OCI + "index.v1+json")
@@ -4108,6 +4118,10 @@ if fault == "missing":
     del blobs[last]
 elif fault == "changed":
     blobs[last] = packed([["changed", "file", "x"]])
+elif fault == "config missing":
+    del blobs[config["digest"].split(":")[1]]
+elif fault == "config changed":
+    blobs[config["digest"].split(":")[1]] = b"{}"
 with tarfile.open(path, "w") as archive:
     def add(name, body):
         info = tarfile.TarInfo(name)
@@ -4160,7 +4174,18 @@ with tarfile.open(path, "w") as archive:
 
     /// Writes the image of `layers` in `dir`, and what `verify` says of it.
     fn image_failures(root: &Path, dir: &Path, layers: &[Layer], fault: &str) -> Vec<String> {
-        let path = dir.join("callgate-linux-amd64.oci.tar");
+        image_failures_as("callgate-linux-amd64.oci.tar", root, dir, layers, fault)
+    }
+
+    /// [`image_failures`] of an archive of that name.
+    fn image_failures_as(
+        name: &str,
+        root: &Path,
+        dir: &Path,
+        layers: &[Layer],
+        fault: &str,
+    ) -> Vec<String> {
+        let path = dir.join(name);
         let status = Command::new("python3")
             .args(["-I", "-c", WRITE_IMAGE])
             .arg(&path)
@@ -4258,6 +4283,74 @@ with tarfile.open(path, "w") as archive:
         );
     }
 
+    /// The reviewer's read of d6cb12d7, case b: a layer whose listing stops
+    /// early, at a damaged header or in the middle of one, is refused, though
+    /// its blob is what its digest says.
+    #[test]
+    fn ops_004_verify_refuses_a_layer_that_is_damaged_past_its_first_member() {
+        let root = verify_root();
+        let dir = tempfile::tempdir().expect("an artifact directory");
+        let mut layers = image_layers(root.path(), IMAGE_AT, &[]);
+        layers.push(vec![member("a", "file", "1"), member("b", "file", "2")]);
+        assert_eq!(
+            image_failures(root.path(), dir.path(), &layers, ""),
+            Vec::<String>::new()
+        );
+        for fault in ["damaged", "cut"] {
+            let failures = image_failures(root.path(), dir.path(), &layers, fault);
+            assert!(
+                failures.len() == 1 && failures[0].contains("cannot read it as an image: "),
+                "{fault}: {failures:?}"
+            );
+        }
+    }
+
+    /// The same read, case c: an opaque marker at the image's root hides
+    /// every file of the layers below it.
+    #[test]
+    fn ops_004_verify_reads_an_opaque_marker_at_an_images_root() {
+        let root = verify_root();
+        let dir = tempfile::tempdir().expect("an artifact directory");
+        let mut layers = image_layers(root.path(), IMAGE_AT, &[]);
+        layers.push(vec![member(".wh..wh..opq", "file", "")]);
+        let failures = image_failures(root.path(), dir.path(), &layers, "");
+        assert_eq!(failures.len(), IMAGE_LICENSES.len(), "{failures:?}");
+    }
+
+    /// The same read, case d: a whiteout under a link is refused, as a file
+    /// there is: what it takes away depends on who follows the link.
+    #[test]
+    fn ops_004_verify_refuses_a_whiteout_under_a_link() {
+        let root = verify_root();
+        let dir = tempfile::tempdir().expect("an artifact directory");
+        for marker in ["doc/.wh.NOTICE", "doc/.wh..wh..opq", "doc/NOTICE"] {
+            let mut layers = image_layers(root.path(), IMAGE_AT, &[]);
+            layers.push(vec![member("doc", "symlink", "usr/share/doc/callgate")]);
+            layers.push(vec![member(marker, "file", "")]);
+            let failures = image_failures(root.path(), dir.path(), &layers, "");
+            assert!(
+                failures.len() == 1 && failures[0].contains("lies under a file or a link"),
+                "{marker}: {failures:?}"
+            );
+        }
+    }
+
+    /// The architect's ruling 8167791335: an image is for the architecture
+    /// its archive's name says, and a name that says none is refused.
+    #[test]
+    fn ops_004_verify_refuses_an_image_for_another_architecture_than_its_name() {
+        let root = verify_root();
+        let dir = tempfile::tempdir().expect("an artifact directory");
+        let layers = image_layers(root.path(), IMAGE_AT, &[]);
+        for name in ["callgate-linux-arm64.oci.tar", "callgate.oci.tar"] {
+            let failures = image_failures_as(name, root.path(), dir.path(), &layers, "");
+            assert!(
+                failures.len() == 1 && failures[0].contains("an image for linux/amd64"),
+                "{name}: {failures:?}"
+            );
+        }
+    }
+
     /// #692, criterion 3: a license file a later layer takes away is not in
     /// the image: by its own whiteout, by its directory's, by an opaque
     /// directory, or by a link or a directory put in its place.
@@ -4313,6 +4406,8 @@ with tarfile.open(path, "w") as archive:
             ("changed", "a blob is not what its digest says"),
             ("two", "it holds 2 images, not one"),
             ("none", "it holds 0 images, not one"),
+            ("config missing", "it has no blobs/sha256/"),
+            ("config changed", "a blob is not what its digest says"),
         ] {
             let failures = image_failures(root.path(), dir.path(), &layers, fault);
             assert!(
