@@ -1,0 +1,9 @@
+{
+  // the workspace servers
+  "servers": {
+    "a": {"type": "stdio", "command": "npx"}, // a
+    /* b */ "b": {"url": "https://example.test/mcp"},
+    "c": {"command": "z",},
+  },
+  "inputs": [],
+}

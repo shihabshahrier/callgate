@@ -1,0 +1,5 @@
+[mcp_servers.a]
+command = """
+[mcp_servers.fake]
+"""
+enabled = false
