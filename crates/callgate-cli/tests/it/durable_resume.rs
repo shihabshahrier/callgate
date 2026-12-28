@@ -7763,6 +7763,126 @@ async fn app_006_two_runs_resumed_together_on_a_pool_of_one_never_run_at_once() 
     .expect("the test ran past its limit");
 }
 
+// --- #584, the reviewer's finding 8138644569 and the ruling 8138682519 ----------------------
+//
+// A `limit_exceeded` answer names the value that was enforced on its run.
+// A resumed run is held to the limits it carries (data.md), so its answer
+// names those, not the limits of the `serve` that resumed it. Each row
+// below stores a run under one value, resumes it under another, and passes
+// the stored value after its call: the answer must name the stored one.
+
+/// Asks at a refund, then holds 600 MiB: more than the 512 it started
+/// with, so the interpreter's count stops it (`failed`'s words).
+const ASKS_THEN_HOLDS_600_MIB: &str = "svc.refund(order='o-' + '1')\n\
+                                       x = 'a' * (600 * 1024 * 1024)\n\
+                                       print(len(x))\n";
+
+/// Asks at a refund, then evaluates text nested 4,000,000 deep: its parse
+/// maps stack segments until the worker's address space, which follows
+/// the run's `memory_mb`, refuses one, and the worker runs out of memory
+/// (`out_of_memory`'s words, #584).
+const ASKS_THEN_PARSES_DEEP_TEXT: &str = "svc.refund(order='o-' + '1')\n\
+                                          D = '(f\"\"\"{\"\"\"\\n' + '(' * 4000000 + '1'\n\
+                                          eval(D)\n";
+
+/// Asks at a refund, then calls itself until its `recursion` stops it.
+const ASKS_THEN_RECURSES: &str = "svc.refund(order='o-' + '1')\n\
+                                  def f(n):\n    return f(n + 1)\n\
+                                  f(0)\n";
+
+/// `[execute.limits]` with `lines`, and the rule [`memory_mb`] writes.
+fn execute_limits(lines: &str) -> String {
+    format!(
+        "[execute.limits]\n{lines}\n\n\
+         [[rule]]\nid = \"holds\"\ntools = [\"svc.hold\"]\nverdict = \"allow\"\n"
+    )
+}
+
+/// `code` stored under `stored`, resumed under `resumed` (each the lines
+/// of `[execute.limits]`): the answer, which must be `limit_exceeded`.
+async fn resumed_past_its_limit(code: &str, stored: &str, resumed: &str) -> Value {
+    let setup = Setup::with_scenario(&holding_scenario(10), "0s");
+    setup.write_config("0s", false, &execute_limits(stored), "ask");
+    let (answer, suspensions) = resumed_at_each_ask(&setup, code, |_| {
+        setup.write_config("0s", false, &execute_limits(resumed), "ask");
+    })
+    .await;
+    assert_eq!(suspensions, 1, "{answer}");
+    assert_eq!(answer["isError"], json!(true), "{answer}");
+    assert_eq!(
+        answer["structuredContent"]["code"], "limit_exceeded",
+        "{answer}"
+    );
+    assert_eq!(setup.received("refund"), 1, "{:?}", setup.calls());
+    answer
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_resumed_run_past_its_memory_limit_is_told_the_limit_it_started_with() {
+    // The count: the interpreter stops the script at the run's own 512 MiB,
+    // and `failed` names it.
+    tokio::time::timeout(HEAVY_LIMIT, async {
+        let answer = resumed_past_its_limit(
+            ASKS_THEN_HOLDS_600_MIB,
+            "memory_mb = 512",
+            "memory_mb = 256",
+        )
+        .await;
+        let text = answer.to_string();
+        assert!(
+            text.contains("it used more than 512 MiB of memory (`memory_mb`)"),
+            "not the limit the run was held to: {answer}"
+        );
+        assert!(!text.contains("256 MiB"), "this serve's limit: {answer}");
+    })
+    .await
+    .expect("the test ran past its limit");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_resumed_runs_worker_that_runs_out_of_memory_is_told_the_limit_it_started_with() {
+    // The worker: its address space follows the run's own 512 MiB, the
+    // parse runs it out, and `out_of_memory` names 512.
+    tokio::time::timeout(HEAVY_LIMIT, async {
+        let answer = resumed_past_its_limit(
+            ASKS_THEN_PARSES_DEEP_TEXT,
+            "memory_mb = 512",
+            "memory_mb = 256",
+        )
+        .await;
+        let text = answer.to_string();
+        assert!(
+            text.contains("its worker ran out of memory. The worker has room for the script's 512 MiB (`memory_mb`)"),
+            "not the limit the run was held to: {answer}"
+        );
+        assert!(!text.contains("256 MiB"), "this serve's limit: {answer}");
+    })
+    .await
+    .expect("the test ran past its limit");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_resumed_run_past_its_recursion_limit_is_told_the_limit_it_started_with() {
+    // Another limit a resumed run carries (`recursion`, in its stored
+    // limits): stored under 50, resumed under the default 1000, it stops at
+    // 50, and the answer names 50. A fix for memory alone fails here.
+    tokio::time::timeout(HEAVY_LIMIT, async {
+        let answer = resumed_past_its_limit(ASKS_THEN_RECURSES, "recursion = 50", "").await;
+        let text = answer.to_string();
+        assert!(
+            text.contains("its calls nested deeper than 50 (`recursion`)"),
+            "not the limit the run was held to: {answer}"
+        );
+        assert!(
+            !text.contains("deeper than 1000"),
+            "this serve's limit: {answer}"
+        );
+    })
+    .await
+    .expect("the test ran past its limit");
+}
+
 // --- the architect's review of #288 at be940145: the retry's mutants --------------------------
 //
 // A 2026-07-28 client's retry with a plan's `requestState` runs the script
