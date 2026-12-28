@@ -664,6 +664,7 @@ impl GrantStore for SqliteStore {
     }
 
     async fn sweep_grants(&self, now_ms: u64) -> Result<usize, StoreError> {
+        let expired_by = millis(now_ms)?;
         let _turn = self.write_turn().await?;
         let mut tx = self
             .pool()
@@ -677,7 +678,7 @@ impl GrantStore for SqliteStore {
         let by_column = sqlx::query(
             "DELETE FROM grants WHERE expires_at_ms IS NOT NULL AND expires_at_ms <= ?1",
         )
-        .bind(millis(now_ms)?)
+        .bind(expired_by)
         .execute(&mut *tx)
         .await
         .map_err(crate::store::sql)?

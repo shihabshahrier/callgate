@@ -919,6 +919,9 @@ impl SqliteStore {
             .await
             .map_err(sql)?;
         let Some(found) = found else {
+            // Ended at once, not left to the drop: the write lock is let go
+            // before the turn is (#618).
+            transaction.rollback().await.map_err(sql)?;
             return Ok(None);
         };
         let row = match stored_request(&found) {
@@ -1105,7 +1108,8 @@ impl ApprovalStore for SqliteStore {
         // `BEGIN IMMEDIATE` takes the write lock before the read, as an
         // expiry does, so a maker in another process cannot seal between
         // this read and this write: one value is sealed, and the loser reads
-        // it. Returning early rolls back a transaction that wrote nothing.
+        // it. Returning early ends a transaction that wrote nothing, before
+        // the turn is given back (#618).
         let mut transaction = self
             .pool()
             .begin_with("BEGIN IMMEDIATE")
@@ -1121,13 +1125,16 @@ impl ApprovalStore for SqliteStore {
         .await
         .map_err(sql)?;
         let Some(found) = found else {
+            transaction.rollback().await.map_err(sql)?;
             return Ok(None);
         };
         let mut row = stored_request(&found).map_err(StoreError::unreadable_request)?;
         let Some(stored) = row.items.iter_mut().find(|stored| stored.item == item) else {
+            transaction.rollback().await.map_err(sql)?;
             return Ok(None);
         };
         if let Some(earlier) = &stored.grant_expiry {
+            transaction.rollback().await.map_err(sql)?;
             return Ok(Some(earlier.clone()));
         }
         stored.grant_expiry = Some(sealed.clone());
