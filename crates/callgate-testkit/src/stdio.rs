@@ -929,6 +929,7 @@ mod tests {
             last_page: last_page
                 .map(|v| serde_json::from_value::<Map<String, Value>>(v).expect("fields")),
             notify,
+            before_results: None,
         }
     }
 
