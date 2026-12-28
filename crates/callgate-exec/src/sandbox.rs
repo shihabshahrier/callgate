@@ -1057,7 +1057,7 @@ fn limit_cpu_of(child: &Owned, budget: Duration) -> std::io::Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn limit_cpu_of(_child: &Child, _budget: Duration) -> std::io::Result<()> {
+fn limit_cpu_of(_child: &Owned, _budget: Duration) -> std::io::Result<()> {
     Ok(())
 }
 
