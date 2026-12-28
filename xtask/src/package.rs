@@ -1298,7 +1298,7 @@ mod tests {
         manifest["optionalDependencies"]
             .as_object_mut()
             .expect("an object")
-            .remove("@shahriar-labs/callgate-win32-x64");
+            .remove("@shahriar-labs/callgate-linux-arm64");
 
         let problems = root_manifest_problems(&manifest);
 
