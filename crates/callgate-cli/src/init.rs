@@ -1028,10 +1028,12 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
             ));
         }
     }
-    // Every client file's edit is worked out and checked now, so a file
-    // `init` cannot edit exactly stops it before it creates, stores or
-    // writes anything, and the dry run stops the same way (second read of
-    // #678, finding 1).
+    // The config is loaded and every client file's edit worked out and
+    // checked now, so a config that does not load (#679) or a file `init`
+    // cannot edit exactly stops it before it creates, stores or writes
+    // anything, and the dry run stops the same way (second read of #678,
+    // finding 1).
+    let loaded_config = load_rendered(&files, &servers, options.store, &config_path, &config_text)?;
     let planned_config = entry_config(&config_path)?;
     let rewirings = plan_rewiring(&files, &planned_config)?;
     if options.dry_run {
@@ -1135,8 +1137,50 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
             section.insert("stored".into(), json!(options.store == Store::Keychain));
         }
     }
-    write_first_lock(&config_path, &config_text, report);
+    write_first_lock(&config_path, loaded_config, report);
     rewire(&files, &rewirings, report)
+}
+
+/// The config `init` would write (`config_text`, at `config_path`), loaded
+/// before anything is written (#679). One that does not load stops `init`:
+/// `invalid_server`, naming the server and its client file, when a config
+/// with that server alone does not load either; otherwise `config_invalid`.
+fn load_rendered(
+    files: &[ClientFile],
+    servers: &[Server],
+    store: Store,
+    config_path: &Path,
+    config_text: &str,
+) -> Result<callgate::config::Loaded, Failure> {
+    let problems = match callgate::config::load(config_path, config_text.as_bytes()) {
+        Ok(loaded) => return Ok(loaded),
+        Err(problems) => problems,
+    };
+    let first = |problems: &[callgate::config::Diagnostic]| {
+        problems.first().map_or_else(
+            || "it is not valid".to_owned(),
+            |problem| problem.message.clone(),
+        )
+    };
+    for server in servers {
+        let alone = render_config(files, std::slice::from_ref(server), store);
+        if let Err(found) = callgate::config::load(config_path, alone.as_bytes()) {
+            return Err(Failure::server(format!(
+                "server `{}` in {} cannot be imported as it is: {}",
+                server.original,
+                files[server.file].source.path.display(),
+                first(&found)
+            )));
+        }
+    }
+    Err(Failure::new(
+        codes::CONFIG_INVALID,
+        format!(
+            "the config callgate init would write to {} does not load: {}",
+            config_path.display(),
+            first(&problems)
+        ),
+    ))
 }
 
 /// `callgate.lock`, next to the config at `config`.
@@ -1151,8 +1195,9 @@ fn lock_path(config: &Path) -> PathBuf {
 /// server is listed once and its tools pinned as listed, so what was set up
 /// is what is offered. A server that cannot list is named, and its tools
 /// stay quarantined until `callgate tools accept`. A lock already there is
-/// kept: `init` never replaces pins.
-fn write_first_lock(config_path: &Path, config_text: &str, report: &mut Report) {
+/// kept: `init` never replaces pins. `loaded` is the config as written,
+/// loaded before anything was ([`load_rendered`]).
+fn write_first_lock(config_path: &Path, loaded: callgate::config::Loaded, report: &mut Report) {
     let path = lock_path(config_path);
     if path.exists() {
         report.warn(format!(
@@ -1161,16 +1206,6 @@ fn write_first_lock(config_path: &Path, config_text: &str, report: &mut Report) 
         ));
         return;
     }
-    let loaded = match callgate::config::load(config_path, config_text.as_bytes()) {
-        Ok(loaded) => loaded,
-        Err(_) => {
-            report.warn(format!(
-                "no {} written: the config does not load; `callgate check` says why",
-                path.display()
-            ));
-            return;
-        }
-    };
     let first = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
