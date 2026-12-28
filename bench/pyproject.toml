@@ -23,7 +23,7 @@ dependencies = [
     # SDKs are not installed: `suites.agentdojo` never imports them.
     "docstring-parser==0.17.0",
     "pyyaml==6.0.3",
-    "deepdiff==8.6.1",
+    "deepdiff==8.6.2",
     "rich==14.2.0",
     "email-validator==2.3.0",
 ]
