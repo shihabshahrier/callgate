@@ -540,6 +540,43 @@ def test_ben_002_c4_a_request_charged_above_its_check_is_charged_in_full_and_sto
     assert record["efficiency"]["requests_over_check"] == 1, record["efficiency"]
 
 
+@pytest.mark.parametrize(("over", "counted"), [(1.5, 1), (0.9, 0)])
+def test_ben_002_c4_a_request_counts_over_its_check_only_when_its_charge_passes_it(
+    tmp_path: Path, over: float, counted: int
+) -> None:
+    # C5's count at its edge: a request charged half again its check counts,
+    # one charged under it does not. Its check is the runner's: the first
+    # request's bytes and the framing at the input's dearest price, and
+    # `max_tokens` of output.
+    from callgate_bench.runner import FRAMING_TOKENS
+
+    calls = solving_calls()
+    prices = {ANTHROPIC: {MODEL_IDS[ANTHROPIC]: DEAR}}
+    (tmp_path / "first").mkdir()
+    (tmp_path / "second").mkdir()
+    _, _, _, _, seen = run_c4(
+        tmp_path / "first",
+        replay(CodeCalls(calls[:1]), CodeCalls(calls[1:]), CodeAnswer("Done.")),
+        budget_usd=10_000.0,
+        prices=prices,
+        max_tokens=100,
+    )
+    raw = json.dumps(seen[0].body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    bound = len(raw) + FRAMING_TOKENS
+    model = replay(
+        CodeCalls(calls[:1], input_tokens=int(bound * over)),
+        CodeCalls(calls[1:]),
+        CodeAnswer("Done."),
+    )
+    done, out, _, _, _ = run_c4(
+        tmp_path / "second", model, budget_usd=10_000.0, prices=prices, max_tokens=100
+    )
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    assert record["efficiency"]["requests_over_check"] == counted, record["efficiency"]
+
+
 def test_ben_002_c4_is_not_a_cell_of_livemcpbench() -> None:
     # C6: C4 lists every tool, as C1 does, which is ruled out for
     # LiveMCPBench's 525 tools; #442 scopes C4 to MCPMark and MCP-Universe.
