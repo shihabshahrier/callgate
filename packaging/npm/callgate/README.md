@@ -17,9 +17,8 @@ npm installs the native binary for your platform from one optional dependency:
 | macOS x64 | `@shahriar-labs/callgate-darwin-x64` |
 | Linux arm64 | `@shahriar-labs/callgate-linux-arm64` |
 | Linux x64 | `@shahriar-labs/callgate-linux-x64` |
-| Windows x64 | `@shahriar-labs/callgate-win32-x64` |
 
-The Linux binaries are static, so they run on both glibc and musl systems.
+The Linux binaries are static, so they run on both glibc and musl systems. Windows comes after v0.1 ([#617](https://github.com/shihabshahrier/callgate/issues/617)).
 
 `callgate check` exit status: `0` valid, `1` invalid or unreadable, `2` usage error.
 
