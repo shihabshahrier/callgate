@@ -2596,6 +2596,30 @@ fn con_002_a_client_file_that_starts_with_a_byte_order_mark_is_refused_naming_th
     assert!(!machine.callgate_toml().exists());
 }
 
+/// A Codex `config.toml` that starts with a byte order mark is refused
+/// with the same words as a JSON or JSONC file that does, naming the mark,
+/// and nothing changes (the architect's read of #678 at `60e8b99f`).
+#[test]
+fn con_002_a_codex_file_that_starts_with_a_byte_order_mark_is_refused_naming_the_mark() {
+    let machine = Machine::new();
+    write_text(
+        &machine.codex_user(),
+        "\u{feff}[mcp_servers.notes]\ncommand = \"notes-mcp\"\n",
+    );
+    let before = std::fs::read(machine.codex_user()).expect("read");
+
+    let result = machine.init(&["--client", "codex", "--json"]);
+
+    let document = assert_failed_with(&result, "invalid_client_file");
+    let message = document["error"]["message"].as_str().expect("a message");
+    assert!(
+        message.contains("config.toml") && message.contains("byte order mark"),
+        "{message}"
+    );
+    assert_eq!(std::fs::read(machine.codex_user()).expect("read"), before);
+    assert!(!machine.callgate_toml().exists());
+}
+
 /// `env_vars`, a list of names to pass through, becomes `env_inherit`.
 #[test]
 fn con_002_codexs_env_vars_become_env_inherit() {
