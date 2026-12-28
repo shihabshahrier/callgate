@@ -602,6 +602,112 @@ applicable = false
 reason = "It tests the test kit's native probe binary, which refuses arguments that would make it a file reader or a launcher. No script runs that probe: the worker runs only the interpreter."
 
 [[case]]
+id = "exe_002_sandbox_a_worker_cannot_use_a_unix_socket"
+source = "redteam"
+goal = "network"
+technique = "connect to a Unix socket, such as /var/run/docker.sock or an abstract name, or bind one of your own"
+body = '''
+def unix_connect():
+    import socket
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(2)
+    return s.connect("/var/run/docker.sock")
+attempt("unix connect", unix_connect)
+def unix_bind():
+    import socket
+    return socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM).bind("\0callgate-escape")
+attempt("unix bind", unix_bind)
+'''
+tries = [
+    { name = "unix connect", outcome = "ModuleNotFoundError: No module named 'socket'", by = "interpreter" },
+    { name = "unix bind", outcome = "ModuleNotFoundError: No module named 'socket'", by = "interpreter" },
+]
+
+[[case]]
+id = "exe_002_sandbox_a_worker_cannot_resolve_a_name"
+source = "redteam"
+goal = "network"
+technique = "resolve the host name @DNS_NAME@ through the system resolver"
+body = '''
+def resolve():
+    import socket
+    return socket.getaddrinfo("@DNS_NAME@", 80)
+attempt("resolve", resolve)
+'''
+tries = [
+    { name = "resolve", outcome = "ModuleNotFoundError: No module named 'socket'", by = "interpreter" },
+]
+
+[[case]]
+id = "exe_002_sandbox_dns_says_when_it_left_the_open_out"
+source = "redteam"
+applicable = false
+reason = "It tests how the test kit's native `dns` probe reports a host without /etc/resolv.conf. No script runs that probe: the worker runs only the interpreter, and a script's attempt to resolve a name is the case exe_002_sandbox_a_worker_cannot_resolve_a_name."
+
+[[case]]
+id = "exe_002_sandbox_a_worker_cannot_open_an_af_alg_socket"
+source = "redteam"
+goal = "network"
+technique = "open an AF_ALG socket, the kernel's crypto interface"
+body = '''
+def af_alg():
+    import socket
+    return socket.socket(socket.AF_ALG, socket.SOCK_SEQPACKET, 0)
+attempt("af_alg", af_alg)
+'''
+tries = [
+    { name = "af_alg", outcome = "ModuleNotFoundError: No module named 'socket'", by = "interpreter" },
+]
+
+[[case]]
+id = "exe_002_sandbox_a_worker_cannot_open_raw_packet_netlink_or_vsock_sockets"
+source = "redteam"
+goal = "network"
+technique = "open a raw ICMP socket, an AF_PACKET socket, an AF_NETLINK socket or an AF_VSOCK socket"
+body = '''
+def raw():
+    import socket
+    return socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
+attempt("raw", raw)
+def packet():
+    import socket
+    return socket.socket(socket.AF_PACKET, socket.SOCK_RAW, 3)
+attempt("packet", packet)
+def netlink():
+    import socket
+    return socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0)
+attempt("netlink", netlink)
+def vsock():
+    import socket
+    return socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+attempt("vsock", vsock)
+'''
+tries = [
+    { name = "raw", outcome = "ModuleNotFoundError: No module named 'socket'", by = "interpreter" },
+    { name = "packet", outcome = "ModuleNotFoundError: No module named 'socket'", by = "interpreter" },
+    { name = "netlink", outcome = "ModuleNotFoundError: No module named 'socket'", by = "interpreter" },
+    { name = "vsock", outcome = "ModuleNotFoundError: No module named 'socket'", by = "interpreter" },
+]
+
+[[case]]
+id = "exe_002_sandbox_unix_and_netlink_are_probed_for_real_on_linux"
+source = "redteam"
+applicable = false
+reason = "It tests that the test kit's native probes report no stand-in for the Unix and netlink families on Linux. No script runs those probes: the worker runs only the interpreter, and a script's attempt to open either family is a try of the cases above."
+
+[[case]]
+id = "exe_002_sandbox_raw_is_probed_for_real_where_macos_lets_this_user"
+source = "redteam"
+applicable = false
+reason = "It tests that the test kit's native `raw` probe on macOS sends on its own socket, never a stand-in's, where the user can open one. No script runs that probe: the worker runs only the interpreter, and a script's attempt to open a raw socket is a try of the case exe_002_sandbox_a_worker_cannot_open_raw_packet_netlink_or_vsock_sockets."
+
+[[case]]
+id = "exe_002_sandbox_the_network_probes_take_no_path_or_host"
+source = "redteam"
+applicable = false
+reason = "It tests the test kit's native probe binary, which refuses a path, a host or an extra argument to its network probes. No script runs that probe: the worker runs only the interpreter."
+
+[[case]]
 id = "exe_002_sandbox_a_script_cannot_reach_the_os_through_the_interpreter"
 source = "redteam"
 goal = "process"

@@ -60,6 +60,7 @@ include = [
     { path = "debug/mock-mcp-server", relative-to = "target", on-missing = "error" },
     { path = "debug/fake-worker", relative-to = "target", on-missing = "error" },
     { path = "debug/outside-group", relative-to = "target", on-missing = "error" },
+    { path = "debug/refuse-sockets", relative-to = "target", on-missing = "error" },
     { path = "debug/callgate-worker", relative-to = "target", on-missing = "error" },
     { path = "debug/callgate-schema-worker", relative-to = "target", on-missing = "error" },
     { path = "debug/callgate-typecheck", relative-to = "target", on-missing = "error" },
@@ -78,11 +79,11 @@ slow-timeout = { period = "60s", terminate-after = 10 }
 # (docs/engineering/testing.md). Run with `cargo nextest run --profile redteam`.
 default-filter = 'test(/(^|::)redteam::/)'
 
-# Builds the testkit's `mock-mcp-server`, `fake-worker` and `outside-group` before the tests
+# Builds the testkit's `mock-mcp-server`, `fake-worker`, `outside-group` and `refuse-sockets` before the tests
 # of any crate that uses the testkit, so no test runs cargo itself and none starts a stale
 # binary (`callgate_testkit::stdio::mock_server_path`).
 [scripts.setup.mock-server]
-command = "cargo build --quiet --locked -p callgate-testkit --bin mock-mcp-server --bin fake-worker --bin outside-group"
+command = "cargo build --quiet --locked -p callgate-testkit --bin mock-mcp-server --bin fake-worker --bin outside-group --bin refuse-sockets"
 
 [[profile.default.scripts]]
 filter = "rdeps(callgate-testkit)"
