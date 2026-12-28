@@ -3298,4 +3298,52 @@ mod tests {
             "{metrics:?}"
         );
     }
+
+    // --- #615: a worker the pool discards is waited for by the host ---
+
+    /// #615, the row the ruling 8143242573 asks for (point 5): it needs no
+    /// luck. The only worker of a pool is discarded twice over (the worker,
+    /// then its replacement), and nothing exits after them. Within 5 s the
+    /// host has waited for both itself ([`crate::children_waited`]), and
+    /// neither pid is there any more, not even as a zombie. Two, since the
+    /// first child a process lets go is always checked by tokio as it
+    /// starts its listener for `SIGCHLD`, so only a later one could stay a
+    /// zombie (the reviewer's 8149555072 on #653).
+    #[tokio::test]
+    async fn exe_002_a_discarded_worker_is_waited_for_by_the_host() {
+        let (pool, _root) = pool(1).await;
+        let before = crate::children_waited();
+        let mut discarded = Vec::new();
+        for _ in 0..2 {
+            let began = Instant::now();
+            while pool.metrics().idle == 0 {
+                assert!(
+                    began.elapsed() < Duration::from_secs(30),
+                    "no worker was idle within 30 s: {:?}",
+                    pool.metrics()
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let mut pooled = pool.checkout().await.expect("a worker");
+            discarded.push(pooled.worker().pid().expect("its pid"));
+            pooled.discard(Kill::Protocol);
+            drop(pooled);
+        }
+        let began = Instant::now();
+        while crate::children_waited() < before + 2 && began.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let waited = crate::children_waited() - before;
+        assert!(
+            waited >= 2,
+            "the host waited itself for {waited} of the 2 discarded workers ({discarded:?}) within 5 s"
+        );
+        for pid in discarded {
+            assert!(
+                !exists(pid),
+                "the discarded worker {pid} is still there, as a zombie, though it was waited for"
+            );
+        }
+        assert_eq!(pool.metrics().killed_protocol, 2, "{:?}", pool.metrics());
+    }
 }

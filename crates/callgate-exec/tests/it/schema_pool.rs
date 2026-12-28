@@ -981,3 +981,82 @@ async fn gat_002_a_schema_past_the_frame_is_refused_at_its_compile_and_keeps_the
     );
     assert_eq!(pool.compiles(), compiled, "the worker was replaced");
 }
+
+/// Whether process `pid` is gone, reaped: no `/proc` entry, not even a
+/// zombie's, within `limit` (Linux).
+#[cfg(target_os = "linux")]
+async fn reaped_within(pid: &str, limit: std::time::Duration) -> bool {
+    let started = std::time::Instant::now();
+    while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+        if started.elapsed() > limit {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    true
+}
+
+/// #615, point 6 of the ruling 8143242573: a check whose future is dropped
+/// while its worker holds the request (the stand-in reads it, says so, and
+/// never answers) lets that worker go. Within 5 s the host has waited for
+/// it itself (`children_waited`), and its pid is gone, not even a zombie.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn exe_002_the_schema_worker_of_a_cancelled_check_is_waited_for_by_the_host() {
+    let dir = tempfile::tempdir().expect("dir");
+    let asked = dir.path().join("asked");
+    let body = format!(
+        "read()\nopen({asked:?}, \"w\").close()\ntime.sleep(60)\n",
+        asked = asked.display().to_string(),
+    );
+    let pool = std::sync::Arc::new(SchemaPool::new(
+        Sandbox::new(scripted_child(dir.path(), &body)),
+        1,
+    ));
+    pool.start().await.expect("the stand-in says ready");
+    let pid = std::fs::read_to_string(dir.path().join("first")).expect("the stand-in's pid");
+    let before = callgate_exec::children_waited();
+    let checking = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            pool.check(
+                &hash(90),
+                r#"{"type":"object"}"#,
+                false,
+                "{}",
+                CheckPath::Arguments,
+            )
+            .await
+        }
+    });
+    let began = std::time::Instant::now();
+    while !asked.exists() {
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(10),
+            "the stand-in did not read the check within 10 s"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    checking.abort();
+    let ended = checking.await;
+    assert!(
+        ended
+            .as_ref()
+            .is_err_and(tokio::task::JoinError::is_cancelled),
+        "{ended:?}"
+    );
+    let began = std::time::Instant::now();
+    while callgate_exec::children_waited() == before
+        && began.elapsed() < std::time::Duration::from_secs(5)
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        callgate_exec::children_waited() > before,
+        "the host did not wait itself for the cancelled check's worker ({pid}) within 5 s"
+    );
+    assert!(
+        reaped_within(&pid, std::time::Duration::from_secs(1)).await,
+        "the cancelled check's worker {pid} is still there, as a zombie, though it was waited for"
+    );
+}
