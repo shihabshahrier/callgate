@@ -3797,7 +3797,10 @@ const GIVEN_BACK_EVERY: Duration = Duration::from_millis(100);
 /// most and not past the stop of this `serve`. The row is read again: `None`
 /// when the run ended meanwhile, and still held when the wait passed, which
 /// its caller answers with `run_resuming`. Any other row is returned as it
-/// is: a run with a worker is never waited for.
+/// is: a run with a worker is never waited for. That holds for every read:
+/// the call that waited may claim its run and store it again, waiting on a
+/// call. The row is still the plan's while it waits on the request it had
+/// when the wait began, since a plan's row has only that one.
 async fn given_back(
     calls: &Calls,
     suspensions: &Suspensions,
@@ -3812,9 +3815,11 @@ async fn given_back(
     let Some(approver) = calls.approver() else {
         return Ok(Some(row));
     };
+    let plan = row.approval_id.clone();
+    let its_row = |row: &SuspendedRow| row.approval_id == plan && held(row);
     let until = Instant::now() + approver.suspending_wait();
     let wait = suspensions.live_wait(until);
-    while held(&row) && !wait.stopped() && Instant::now() < until {
+    while its_row(&row) && !wait.stopped() && Instant::now() < until {
         tokio::select! {
             () = tokio::time::sleep(GIVEN_BACK_EVERY) => {}
             () = wait.stop() => {}
