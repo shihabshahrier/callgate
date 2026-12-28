@@ -33,7 +33,8 @@ umask 022
 install -d -m 755 "$stage/context" "$root/usr/local/bin" "$doc/licenses" "$root/etc/ssl/certs" \
   "$root/home" "$root/var/lib"
 install -d -m 1777 "$root/tmp"
-install -d -m 700 "$stage/context/private"
+install -d -m 755 "$stage/context/private/home" "$stage/context/private/lib"
+install -d -m 700 "$stage/context/private/home/nonroot" "$stage/context/private/lib/callgate"
 for name in callgate callgate-worker callgate-schema-worker callgate-typecheck; do
   install -m 755 "$stage/package/bin/$name" "$root/usr/local/bin/$name"
 done

@@ -5,9 +5,11 @@
 FROM scratch
 COPY root/ /
 # The user's home, and the state directory, a volume's place: callgate refuses
-# a journal's directory that others can read (#299).
-COPY --chown=65532:65532 --chmod=700 private/ /home/nonroot/
-COPY --chown=65532:65532 --chmod=700 private/ /var/lib/callgate/
+# a journal's directory that others can read (#299). Each is copied as a child
+# of a directory that is there, which keeps its staged mode of 700. docker 28
+# gives the target of a COPY 755 instead, whatever --chmod says.
+COPY --chown=65532:65532 private/home/ /home/
+COPY --chown=65532:65532 private/lib/ /var/lib/
 # The config, the lock, the journal and the `file` secrets are all in
 # /var/lib/callgate, by callgate's own discovery order and defaults.
 ENV HOME=/home/nonroot XDG_CONFIG_HOME=/var/lib XDG_DATA_HOME=/var/lib
