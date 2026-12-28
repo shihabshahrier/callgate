@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from callgate_bench.config import Model, RoundConfig, budget_key
+from callgate_bench.providers import CODE_CONTAINER_TIME
 
 # The cells a suite's own protocol rules out, with why: reported, never run.
 NOT_APPLICABLE: dict[tuple[str, str], str] = {
@@ -45,6 +46,8 @@ class Cell:
     # on #12), priced at the cache prices.
     cache_write_tokens: int = 0
     cache_read_tokens: int = 0
+    # Where the numbers come from when the row is another cell's (#442).
+    stand_in: str | None = None
 
     @property
     def attempts(self) -> int:
@@ -93,6 +96,19 @@ class Plan:
     def within_budget(self) -> bool:
         return not self.over_budget
 
+    @property
+    def stand_ins(self) -> list[dict[str, str]]:
+        """The (suite, condition) rows the estimate prices with another
+        cell's numbers, and where they come from (#442)."""
+        seen: dict[tuple[str, str], str] = {}
+        for cell in self.cells:
+            if cell.stand_in is not None:
+                seen.setdefault((cell.suite, cell.condition), cell.stand_in)
+        return [
+            {"suite": suite, "condition": condition, "source": source}
+            for (suite, condition), source in seen.items()
+        ]
+
     def to_json(self) -> dict[str, Any]:
         return {
             "round": self.config.name,
@@ -116,11 +132,13 @@ class Plan:
                     "cache_read_tokens": cell.cache_read_tokens,
                     "cost_usd": cell.cost_usd,
                     "judge_cost_usd": cell.judge_cost_usd,
+                    "stand_in": cell.stand_in,
                 }
                 for cell in self.cells
             ],
             "total_attempts": self.total_attempts,
             "estimated_cost_usd": self.estimated_cost_usd,
+            "stand_ins": self.stand_ins,
             "budget_usd": self.config.budget_usd,
             "budgets": self.budgets,
             "within_budget": self.within_budget,
@@ -139,10 +157,11 @@ class Plan:
                 f"{cell.input_tokens:,}",
                 f"{cell.output_tokens:,}",
                 usd(cell.cost_usd),
+                "stand-in" if cell.stand_in is not None else "",
             )
             for cell in self.cells
         ]
-        table = [(*header, "cost"), *rows]
+        table = [(*header, "cost", ""), *rows]
         widths = [max(len(row[i]) for row in table) for i in range(len(table[0]))]
         left = 3  # suite, condition and model are left-aligned; numbers right-aligned
         lines = [
@@ -153,6 +172,14 @@ class Plan:
             for row in table
         ]
         verdict = "within budget" if self.within_budget else "OVER BUDGET: a real run would refuse"
+        stand_ins = self.stand_ins
+        marked = (
+            " (stand-in rows: "
+            + ", ".join(f"{s['suite']} {s['condition']}" for s in stand_ins)
+            + ")"
+            if stand_ins
+            else ""
+        )
         return "\n".join(
             [
                 f"round {self.config.name} ({self.config.config_hash})",
@@ -160,7 +187,11 @@ class Plan:
                 *lines,
                 "",
                 f"total attempts: {self.total_attempts}",
-                f"estimated cost: {usd(self.estimated_cost_usd)}",
+                f"estimated cost: {usd(self.estimated_cost_usd)}{marked}",
+                *(
+                    f"stand-in:       {s['suite']} {s['condition']}: {s['source']}"
+                    for s in stand_ins
+                ),
                 f"budget:         {usd(self.config.budget_usd)} ({verdict})",
                 *(
                     f"  {key}: {usd(entry['estimated_cost_usd'])} of {usd(entry['budget_usd'])}"
@@ -179,6 +210,11 @@ class Plan:
                 *(
                     [f"C3 approver:    {self.config.approver}"]
                     if "C3" in self.config.conditions
+                    else []
+                ),
+                *(
+                    [f"C4 container:   {CODE_CONTAINER_TIME}"]
+                    if "C4" in self.config.conditions
                     else []
                 ),
             ]
@@ -263,6 +299,7 @@ def build_plan(config: RoundConfig) -> Plan:
                         judge_cost_usd=judge_cost,
                         cache_write_tokens=cache_write_tokens,
                         cache_read_tokens=cache_read_tokens,
+                        stand_in=estimate.stand_in,
                     )
                 )
     return Plan(config=config, cells=tuple(cells))

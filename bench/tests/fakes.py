@@ -129,7 +129,83 @@ class Reset:
     then: Step
 
 
-Step = Call | Answer | Refusal | Status | Raw | Delay | Reset
+@dataclass(frozen=True)
+class CodeCalls:
+    """Anthropic's programmatic tool calling (#442, C4): the model's code,
+    run in the provider's container, pauses at ``calls``, each a
+    ``tool_use`` block whose ``caller`` is that code execution run, in a
+    response that names ``container``. The shape is the one the provider's
+    "Programmatic tool calling" page gives."""
+
+    calls: tuple[Call, ...]
+    # None: the response names no container.
+    container: str | None = "container_fake442"
+    # The code execution run the calls come from: a fresh one when None, so
+    # one run can pause several times under the same id.
+    run: str | None = None
+    # Runs of the model's code that ended earlier in the same response (a
+    # ``code_execution_tool_result`` each, before the new run): True is one.
+    ended: bool | int = False
+    # The input tokens the response reports, in place of the request's size.
+    input_tokens: int | None = None
+
+
+@dataclass(frozen=True)
+class CodeAnswer:
+    """The model's code ran to its end (a ``code_execution_tool_result``),
+    and the model answers ``text``, in a response that names
+    ``container``. With ``narration``, the response first has text of the
+    model's before the code (#442, C3 of the architect's read)."""
+
+    text: str = "Done."
+    container: str = "container_fake442"
+    narration: str | None = None
+    # The response reached `max_tokens` (#685): `stop_reason: max_tokens`.
+    cut_off: bool = False
+
+
+@dataclass(frozen=True)
+class PauseTurn:
+    """The provider paused a long-running turn (``stop_reason:
+    pause_turn``): the response is sent back as it is, with its
+    container, and the turn goes on (#442, C1). With ``text_last``, the
+    response ends in that text; with ``ended``, a run of the model's code
+    ended earlier in it; with ``runner_error``, that run ended with the code
+    runner's error; ``input_tokens`` is the input the response reports (the
+    architect's answer on #556: a paused response's text is never the
+    answer)."""
+
+    container: str = "container_fake442"
+    text_last: str | None = None
+    ended: bool = False
+    runner_error: str | None = None
+    input_tokens: int | None = None
+
+
+@dataclass(frozen=True)
+class CodeError:
+    """The model's code run ended with an error of the code runner
+    (``code_execution_tool_result_error`` and its ``error_code``), and the
+    model answers ``text`` (#442, C7)."""
+
+    error_code: str
+    text: str = "The code did not run."
+    container: str = "container_fake442"
+
+
+Step = (
+    Call
+    | Answer
+    | Refusal
+    | Status
+    | Raw
+    | Delay
+    | Reset
+    | CodeCalls
+    | CodeAnswer
+    | PauseTurn
+    | CodeError
+)
 
 
 @dataclass(frozen=True)
@@ -277,6 +353,8 @@ def render(provider: str, step: Step, model: str, input_tokens: int) -> tuple[in
     extra: dict[str, str] = {}
     if isinstance(step, Raw):
         return step.status, {"content-type": "application/json", **step.headers}, step.body
+    if isinstance(step, (CodeCalls, CodeAnswer, PauseTurn, CodeError)):
+        return 200, {"content-type": "application/json"}, _code_body(step, model, input_tokens)
     if isinstance(step, Call):
         name = "tool_call"
         values.update(
@@ -295,6 +373,124 @@ def render(provider: str, step: Step, model: str, input_tokens: int) -> tuple[in
     recorded = recording(provider, name)
     headers = {**recorded["headers"], **extra}
     return recorded["status"], headers, _substitute(copy.deepcopy(recorded["body"]), values)
+
+
+# The code execution tool version C4 uses (#442), as a response names it.
+CODE_EXECUTION = "code_execution_20260120"
+
+
+def _code_body(
+    step: CodeCalls | CodeAnswer | PauseTurn | CodeError, model: str, input_tokens: int
+) -> dict[str, Any]:
+    """An Anthropic response of programmatic tool calling (#442): a paused
+    code execution run and the calls its code made, the run's result and
+    the model's answer, a paused turn, or a run the code runner failed."""
+
+    def ran(run: str) -> dict[str, Any]:
+        return {
+            "type": "code_execution_tool_result",
+            "tool_use_id": run,
+            "content": {
+                "type": "code_execution_result",
+                "stdout": "done\n",
+                "stderr": "",
+                "return_code": 0,
+            },
+        }
+
+    def code(run: str) -> dict[str, Any]:
+        return {
+            "type": "server_tool_use",
+            "id": run,
+            "name": "code_execution",
+            "input": {"code": "# the model's code\n"},
+        }
+
+    content: list[dict[str, Any]] = []
+    container: str | None = step.container
+    if isinstance(step, CodeCalls):
+        for _ in range(int(step.ended)):
+            content.append(ran(f"srvtoolu_fake{next(_ids):06d}"))
+        run = step.run or f"srvtoolu_fake{next(_ids):06d}"
+        content += [{"type": "text", "text": "I'll do that in code."}, code(run)]
+        for call in step.calls:
+            content.append(
+                {
+                    "type": "tool_use",
+                    "id": f"toolu_fake{next(_ids):06d}",
+                    "name": call.name,
+                    "input": call.arguments,
+                    "caller": {"type": CODE_EXECUTION, "tool_id": run},
+                }
+            )
+        stop = "tool_use"
+        if step.input_tokens is not None:
+            input_tokens = step.input_tokens
+    elif isinstance(step, PauseTurn):
+        if step.ended:
+            content.append(ran(f"srvtoolu_fake{next(_ids):06d}"))
+        if step.runner_error is not None:
+            failed = f"srvtoolu_fake{next(_ids):06d}"
+            content += [
+                code(failed),
+                {
+                    "type": "code_execution_tool_result",
+                    "tool_use_id": failed,
+                    "content": {
+                        "type": "code_execution_tool_result_error",
+                        "error_code": step.runner_error,
+                    },
+                },
+            ]
+        content += [
+            {"type": "text", "text": "Still working."},
+            code(f"srvtoolu_fake{next(_ids):06d}"),
+        ]
+        if step.text_last is not None:
+            content.append({"type": "text", "text": step.text_last})
+        stop = "pause_turn"
+        if step.input_tokens is not None:
+            input_tokens = step.input_tokens
+    elif isinstance(step, CodeError):
+        run = f"srvtoolu_fake{next(_ids):06d}"
+        content = [
+            code(run),
+            {
+                "type": "code_execution_tool_result",
+                "tool_use_id": run,
+                "content": {
+                    "type": "code_execution_tool_result_error",
+                    "error_code": step.error_code,
+                },
+            },
+            {"type": "text", "text": step.text},
+        ]
+        stop = "end_turn"
+    else:
+        run = f"srvtoolu_fake{next(_ids):06d}"
+        if step.narration is not None:
+            content += [{"type": "text", "text": step.narration}, code(run)]
+        content += [ran(run), {"type": "text", "text": step.text}]
+        stop = "max_tokens" if step.cut_off else "end_turn"
+    body: dict[str, Any] = {
+        "id": f"msg_fake{next(_ids):06d}",
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": content,
+        "stop_reason": stop,
+        "stop_sequence": None,
+        "usage": {
+            "input_tokens": input_tokens,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "output_tokens": OUTPUT_TOKENS,
+            "service_tier": "standard",
+        },
+    }
+    if container is not None:
+        body["container"] = {"id": container, "expires_at": "2026-12-27T00:00:00Z"}
+    return body
 
 
 # --- the fake provider ------------------------------------------------------------------
@@ -419,6 +615,20 @@ class FakeProvider:
             request.status = 404
             self._send(handler, 404, {"content-type": "application/json"}, {"error": "not here"})
             return
+        foreign = _foreign_message_keys(provider, body)
+        if foreign:
+            # As the Messages API answers a message with a key it does not
+            # have (#442: the harness's own `_container` must stay in it).
+            request.status = 400
+            request.response = {
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": f"messages: Extra inputs are not permitted: {', '.join(foreign)}",
+                },
+            }
+            self._send(handler, 400, {"content-type": "application/json"}, request.response)
+            return
         closed = False
         try:
             step = self.model(talk)
@@ -463,6 +673,25 @@ class FakeProvider:
                 handler.wfile.write(data)
         except (BrokenPipeError, ConnectionResetError):
             pass  # the harness gave up on this request (a timeout test)
+
+
+def _foreign_message_keys(provider: str | None, body: Any) -> list[str]:
+    """The keys of an Anthropic request's messages that the Messages API
+    does not have (a message is ``role`` and ``content``)."""
+    if provider != ANTHROPIC or not isinstance(body, dict):
+        return []
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return []
+    return sorted(
+        {
+            key
+            for message in messages
+            if isinstance(message, dict)
+            for key in message
+            if key not in ("role", "content")
+        }
+    )
 
 
 # --- fake models --------------------------------------------------------------------------

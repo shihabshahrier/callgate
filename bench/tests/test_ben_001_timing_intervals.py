@@ -289,6 +289,10 @@ def test_ben_001_timing_callgate_ms_is_null_outside_c2_and_c3(condition: str | N
 def _record(condition: str, callgate_ms: int | None, approval_wait_ms: int | None):
     record = json.loads((Path(__file__).parent / "fixtures" / "result-record.json").read_text())
     record["condition"] = condition
+    # C4 has no approvals: null there (#442), so each case is about the
+    # callgate figures alone.
+    if condition == "C4":
+        record["burden"]["approvals"] = None
     record["efficiency"]["callgate_ms"] = callgate_ms
     record["efficiency"]["approval_wait_ms"] = approval_wait_ms
     return record
