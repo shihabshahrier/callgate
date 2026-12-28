@@ -81,6 +81,10 @@ mod approvals;
 mod budgets;
 mod calls;
 pub mod clock;
+// `callgate init`'s spans of the server entries in a client's config
+// (CON-002, #17), here for its fuzz targets.
+#[doc(hidden)]
+pub mod client_files;
 mod code;
 mod given_once;
 mod held;
