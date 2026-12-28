@@ -540,15 +540,20 @@ async fn ran_once(setup: &Setup, run: &str) {
 /// wait passes. The retry is answered `run_resuming`, runs nothing and has
 /// used nothing up: sent again once A let the run go, it gets the result.
 /// The first wait is `suspending_wait` long, and no longer (condition 2):
-/// the journal's write timeout, 10 s here (30 s unless the config says
-/// otherwise), and 5 s.
+/// the journal's write timeout, as this row's config sets it, and 5 s.
 /// Sent once more, it is `approval_decided`, since the run did go on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_006_a_plans_retry_that_finds_the_run_held_can_be_sent_again() {
+    const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+    let wait = WRITE_TIMEOUT + Duration::from_secs(5);
     let setup = Setup::new(WITH_MCP, "");
     let path = setup.path().join("callgate.toml");
     let config = std::fs::read_to_string(&path).expect("the config");
-    let shorter = config.replace("[journal]\n", "[journal]\nwrite_timeout = \"10s\"\n");
+    let journal = format!(
+        "[journal]\nwrite_timeout = \"{}s\"\n",
+        WRITE_TIMEOUT.as_secs()
+    );
+    let shorter = config.replace("[journal]\n", &journal);
     assert_ne!(shorter, config);
     std::fs::write(&path, shorter).expect("the config");
     let holds = Holds::new(&setup);
@@ -572,9 +577,10 @@ async fn app_006_a_plans_retry_that_finds_the_run_held_can_be_sent_again() {
     let first = complete(once(&client_b, again.clone()).await);
     let took = sent.elapsed();
     assert_eq!(code(&first).as_deref(), Some("run_resuming"), "{first:?}");
+    // The edges `retry_past_wait.rs` has for the same wait.
     assert!(
-        (Duration::from_secs(15)..Duration::from_secs(30)).contains(&took),
-        "it waited {took:?}"
+        took + Duration::from_secs(2) >= wait && took < wait + Duration::from_secs(4),
+        "it waited {took:?}, not {wait:?}"
     );
     assert_eq!(setup.received("refund"), 0, "it ran while A held the run");
     holds.release();
@@ -616,7 +622,7 @@ enum Lands {
 #[case::after_a_kill(Lands::AfterAKill)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_006_a_plans_retry_gets_the_result_at_once(#[case] lands: Lands) {
-    // `suspending_wait` is the journal's write timeout (30 s) and 5 s.
+    // `suspending_wait` is 35 s, the default: well past this.
     const AT_ONCE: Duration = Duration::from_secs(8);
     let setup = Setup::new(WITH_MCP, "");
     let (mut child_a, client_a) = setup
