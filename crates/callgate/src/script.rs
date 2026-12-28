@@ -14482,6 +14482,50 @@ mod tests {
         assert_eq!(text, crate::suspend::errors_md_example("limit_exceeded", 1));
     }
 
+    /// A run is held to the five limits its request carries, each read from
+    /// the request, and to the configuration's other three (8142633143 on
+    /// #662, after 8138682519 on #584). Each of the five differs from the
+    /// configuration's, so a line of `held` left out gives the
+    /// configuration's value and fails here; `wall_ms`, `cpu_ms` and
+    /// `calls_per_run` have no resumed-run row. A `memory_bytes` that is not
+    /// a whole MiB rounds up.
+    #[test]
+    fn app_006_a_run_is_held_to_the_five_limits_its_request_carries() {
+        let configured = ScriptLimits {
+            wall_ms: 30_000,
+            cpu_ms: 20_000,
+            memory_mb: 256,
+            output_kb: 64,
+            recursion: 1000,
+            calls_per_run: 100,
+            denials_per_run: Some(7),
+            run_results_mb: 9,
+        };
+        let request =
+            callgate_exec::RunRequest::new("run_1", callgate_proto::Language::Python, "1 + 1")
+                .limits(callgate_proto::Limits {
+                    memory_bytes: 512 * 1024 * 1024 + 1,
+                    recursion_depth: 50,
+                    duration_ms: 4_000,
+                    suspensions: 3,
+                })
+                .max_calls(5)
+                .cpu_ms(2_000);
+        assert_eq!(
+            configured.held(&request),
+            ScriptLimits {
+                wall_ms: 4_000,
+                cpu_ms: 2_000,
+                memory_mb: 513,
+                recursion: 50,
+                calls_per_run: 5,
+                output_kb: 64,
+                denials_per_run: Some(7),
+                run_results_mb: 9,
+            }
+        );
+    }
+
     /// A limit's message names the configured value, and the partial output
     /// is cut at `output_kb`, with a handle to the rest.
     #[test]
