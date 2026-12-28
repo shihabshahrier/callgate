@@ -82,6 +82,25 @@ test("an unsupported platform names the supported ones", { skip: !unix }, () => 
   assert.match(result.stderr, /linux-x64/);
 });
 
+test("Windows is not supported yet, said in one line that names the supported platforms", { skip: !unix }, () => {
+  const launcher = install(null);
+  const override = path.join(path.dirname(launcher), "pretend-windows.js");
+  fs.writeFileSync(
+    override,
+    'Object.defineProperty(process, "platform", { value: "win32" });\n' +
+      'Object.defineProperty(process, "arch", { value: "x64" });\n',
+  );
+
+  const result = run(launcher, ["--version"], ["--require", override]);
+
+  assert.strictEqual(result.status, 1);
+  assert.strictEqual(result.stdout, "");
+  assert.match(result.stderr, /^callgate: [^\n]*win32-x64[^\n]*\n$/);
+  assert.match(result.stderr, /not supported yet/);
+  const supported = result.stderr.split("supported: ")[1];
+  assert.strictEqual(supported, "darwin-arm64, darwin-x64, linux-arm64, linux-x64.\n");
+});
+
 test("a binary that cannot be started is an error, not a crash", { skip: !unix }, () => {
   const launcher = install("not an executable format\n");
   const exe = path.join(path.dirname(launcher), "..", "..", "@shahriar-labs", `callgate-${PLATFORM}`, "bin", "callgate");
