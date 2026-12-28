@@ -3463,6 +3463,18 @@ mod tests {
         found
     }
 
+    /// How many ways out of `code` after it begins a transaction, each
+    /// `return` and its end, have no `rollback` or `commit` of their own
+    /// before them. `code` is one line, its chained calls joined.
+    fn returns_left_open(code: &str) -> usize {
+        let Some((_, code)) = code.split_once(".begin") else {
+            return 0;
+        };
+        code.split(" return ")
+            .filter(|way| !way.contains(".rollback()") && !way.contains(".commit()"))
+            .count()
+    }
+
     /// #618: every method that writes the store takes its write turn first,
     /// so that under the turn a busy lock is another process's, as the
     /// checkpoints of Case 2 take it to be. A write takes any connection of
@@ -3471,10 +3483,20 @@ mod tests {
     ///
     /// **How the lists are made.** From the source of this crate, tests left
     /// out: every function that begins a transaction, takes a connection
-    /// from the pool, executes on it, or holds the text of a write. A new
-    /// one is on neither list and fails here. If it writes on a connection
-    /// of its own, it takes the turn before the first of these and goes in
-    /// `TAKES`; if not, it goes in `OTHERS`, with the reason.
+    /// from the pool, executes a statement on anything, or holds the text of
+    /// a write. A new one is on neither list and fails here. If it writes on
+    /// a connection of its own, it takes the turn before the first of these
+    /// and goes in `TAKES`; if not, it goes in `OTHERS`, with the reason.
+    /// What it cannot see is one case: a write with a `RETURNING`, its text
+    /// kept outside the function, run with a `fetch`.
+    ///
+    /// **The lock is let go before the turn.** A transaction left to its
+    /// drop is rolled back a moment later, when the turn may be another
+    /// writer's. So in a function of `TAKES` each `return` after the begin
+    /// has the transaction's `rollback` or `commit` before it, and so has
+    /// the function's end. The race needs luck to show, so this asks for the
+    /// shape. An error returned with `?` is still left to the drop: it is
+    /// rare, and it is an error already.
     #[test]
     fn jrn_001_618_every_write_of_the_store_takes_its_turn() {
         const TAKES: &[(&str, &str)] = &[
@@ -3541,6 +3563,11 @@ mod tests {
             ("format.rs", "check_open", "reads"),
             (
                 "format.rs",
+                "make",
+                "on its caller's connection, before there is a turn",
+            ),
+            (
+                "format.rs",
                 "only_read",
                 "opens the store, before there is a turn",
             ),
@@ -3561,18 +3588,18 @@ mod tests {
         const WRITES: &[&str] = &[
             "pool().acquire()",
             "pool.acquire()",
-            ".begin()",
+            ".begin",
+            ".execute(",
             "BEGIN IMMEDIATE",
             "INSERT ",
             "UPDATE ",
             "DELETE FROM",
             "REPLACE INTO",
-            ".execute(self.pool())",
-            ".execute(&self.pool)",
         ];
         const TURN: &str = "self.write_turn().await?";
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let (mut takes, mut others) = (Vec::new(), Vec::new());
+        let mut left_open = Vec::new();
         for entry in std::fs::read_dir(&src).expect("src").flatten() {
             let file = entry.file_name().to_string_lossy().into_owned();
             let source = std::fs::read_to_string(entry.path()).expect("a source file");
@@ -3585,6 +3612,10 @@ mod tests {
                 };
                 if code.find(TURN).is_some_and(|turn| turn < write) {
                     takes.push(format!("{file} {name}"));
+                    let open = returns_left_open(&code);
+                    if open > 0 {
+                        left_open.push(format!("{file} {name}: {open}"));
+                    }
                 } else {
                     others.push(format!("{file} {name}"));
                 }
@@ -3601,6 +3632,12 @@ mod tests {
         );
         assert_eq!(others, excused, "OTHERS is not what the source has");
         assert_eq!(takes, listed, "TAKES is not what the source has");
+        left_open.sort();
+        assert!(
+            left_open.is_empty(),
+            "these return with their transaction open, so its lock outlives the turn (with how \
+             many such returns): {left_open:?}"
+        );
     }
 
     /// S4 of the design review of #376: pending tools that `serve` opens on
