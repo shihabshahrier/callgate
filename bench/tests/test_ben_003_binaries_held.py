@@ -99,6 +99,7 @@ def _holding_then(monkeypatch: pytest.MonkeyPatch, change) -> None:
 
 
 @pytest.mark.parametrize("name", ["callgate", "callgate-worker"])
+@pytest.mark.usefixtures("no_listing_before")
 def test_ben_003_a_held_binary_written_in_place_fails_the_attempt_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli, name: str
 ) -> None:

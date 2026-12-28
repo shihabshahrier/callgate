@@ -92,10 +92,32 @@ verdict = "allow"
 
     /// [`Setup::serve`] with `CALLGATE_WORKER` set to `worker`.
     async fn serve_with_worker(&self, worker: Option<&Path>) -> Session {
+        self.serve_in(worker, None).await
+    }
+
+    /// [`Setup::serve_with_worker`], and with `stack_kib`, `serve` starts
+    /// with that soft stack limit (`ulimit -s`), which its workers inherit.
+    async fn serve_in(&self, worker: Option<&Path>, stack_kib: Option<u32>) -> Session {
         let dir = self.dir.path();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+        let callgate = env!("CARGO_BIN_EXE_callgate");
+        let mut command = match stack_kib {
+            None => {
+                let mut command = Command::new(callgate);
+                command.args(["serve", "--stdio"]);
+                command
+            }
+            Some(kib) => {
+                let mut command = Command::new("/bin/sh");
+                command.args([
+                    "-c",
+                    "ulimit -s \"$1\" && exec \"$0\" serve --stdio",
+                    callgate,
+                    &kib.to_string(),
+                ]);
+                command
+            }
+        };
         command
-            .args(["serve", "--stdio"])
             .current_dir(dir)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -105,7 +127,7 @@ verdict = "allow"
             .env("XDG_DATA_HOME", dir.join(".local/share"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         // After `env_clear`, which also drops variables set before it.
         if let Some(worker) = worker {
@@ -113,6 +135,20 @@ verdict = "allow"
         }
         let mut child = command.spawn().expect("start callgate serve");
         let pid = child.id().expect("serve's pid");
+        // serve's log, passed on to the test's stderr and kept.
+        let log = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let kept = std::sync::Arc::clone(&log);
+        let stderr = child.stderr.take().expect("stderr");
+        tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt as _;
+            let mut lines = tokio::io::BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                eprintln!("{line}");
+                let mut kept = kept.lock().expect("the log");
+                kept.push_str(&line);
+                kept.push('\n');
+            }
+        });
         let transport =
             IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
                 child.stdout.take().expect("stdout"),
@@ -125,7 +161,12 @@ verdict = "allow"
         .await
         .expect("handshake in time")
         .expect("handshake with callgate serve --stdio");
-        Session { child, client, pid }
+        Session {
+            child,
+            client,
+            pid,
+            log,
+        }
     }
 
     /// The `tools/call` requests `svc` received for `tool`.
@@ -166,6 +207,8 @@ struct Session {
     child: Child,
     client: Client,
     pid: u32,
+    /// What serve wrote on stderr so far (it is also passed on).
+    log: std::sync::Arc<std::sync::Mutex<String>>,
 }
 
 /// One `execute_code` answer and how long it took.
@@ -215,11 +258,18 @@ impl Session {
     /// pool: the worker that ran it is gone and reaped, and the pool is back
     /// to its size within [`REPLACED_WITHIN`].
     async fn violate(&self, code: &str) -> Ran {
+        self.ends(code, "limit_exceeded").await
+    }
+
+    /// Runs `code`, which must end the worker that runs it, and checks that
+    /// the answer's code is `expected`, and the pool as [`Session::violate`]
+    /// does.
+    async fn ends(&self, code: &str, expected: &str) -> Ran {
         let before = stable_workers(self.pid).await;
         let ran = self.execute(code).await;
         assert_eq!(
             ran.answer.error_code().as_deref(),
-            Some("limit_exceeded"),
+            Some(expected),
             "{code:?}: {}",
             ran.answer.text()
         );
@@ -283,6 +333,80 @@ impl Session {
     }
 
     /// Ends the session and waits for serve to exit.
+    /// The lines of serve's log that say a worker stopped during a run
+    /// (`a script's worker failed … the worker stopped (signal: …)`).
+    fn worker_stops(&self) -> Vec<String> {
+        self.log
+            .lock()
+            .expect("the log")
+            .lines()
+            .filter(|line| line.contains("the worker stopped"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Runs shape `name` of #495 at `n` steps, which must end as
+    /// `script_error`, never as a dead worker; returns the refusal the
+    /// answer names, if it is one of the worker's: the depth it measured
+    /// (#495), or the plan's words for a pre-scan bound (#518).
+    async fn deep(&self, name: &str, n: usize) -> Option<Refused> {
+        let ran = self.execute(&deep_script(name, n)).await;
+        let text = ran.answer.text();
+        assert_eq!(
+            ran.answer.error_code().as_deref(),
+            Some("script_error"),
+            "{name} at {n} steps: {}",
+            text.chars().take(400).collect::<String>()
+        );
+        let callgate_testkit::model::Answer::Result(result) = &ran.answer else {
+            panic!("{name} at {n} steps: not a tool result: {text}");
+        };
+        let blocks: Vec<String> = result
+            .content
+            .iter()
+            .filter_map(|block| block.as_text().map(|t| t.text.clone()))
+            .collect();
+        // The first text block is the error; `text` adds the structured
+        // content after it.
+        let first = blocks.first().map_or("", String::as_str);
+        let words = first
+            .strip_prefix("script_error: The script was not run: ")?
+            .strip_suffix(
+                ". Every script's tool calls are read before it runs, and this one cannot be \
+                 read. Split the work into smaller, simpler scripts.",
+            )?;
+        let refused = if words == TOO_DEEP_WORDS {
+            Refused::TooDeep
+        } else if words == TOO_LONG_WORDS {
+            Refused::TooLong
+        } else {
+            let depth = words
+                .strip_prefix("it nests too deep: its syntax tree is ")
+                .and_then(|rest| {
+                    rest.strip_suffix(&format!(
+                        " levels deep, more than {}",
+                        callgate_worker::MAX_DEPTH
+                    ))
+                })
+                .and_then(|depth| depth.parse().ok())
+                .unwrap_or_else(|| panic!("{name} at {n} steps: not run, but why? {words}"));
+            Refused::Depth(depth)
+        };
+        // The plan's answer, in its words (condition 5 of the ruling on
+        // #495, 8072097425; #518, criterion 3): one text block, and
+        // `details` with only `run_id`.
+        assert_eq!(blocks.len(), 1, "{name} at {n} steps: {blocks:?}");
+        let details = ran.answer.value().expect("structured")["details"].clone();
+        assert_eq!(
+            details
+                .as_object()
+                .map(|d| d.keys().cloned().collect::<Vec<_>>()),
+            Some(vec!["run_id".to_owned()]),
+            "{name} at {n} steps: {details}"
+        );
+        Some(refused)
+    }
+
     async fn stop(mut self) {
         drop(self.client);
         if tokio::time::timeout(LIMIT, self.child.wait())
@@ -798,6 +922,29 @@ fn peak_resident_bytes(pid: u32) -> u64 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_a_worker_that_dies_on_a_script_gives_one_answer_and_the_pool_a_new_worker() {
+    // Step 3 of #495: a worker that dies by a signal on a script, as a deep
+    // syntax tree's stack overflow killed one (SIGSEGV) before #495. The
+    // caller gets one answer, `internal_error`, which says the worker was
+    // replaced; the dead worker is reaped, the pool is back to its size
+    // within 1 s, and the next script runs on a new worker. The testkit's
+    // fake worker aborts (SIGABRT) on a script that says `ABORT`, and
+    // answers any other with its own code.
+    let setup = Setup::new("wall_ms = 60000", 100);
+    let worker = callgate_testkit::fake_worker::install("abort", setup.dir.path());
+    let session = setup.serve_with_worker(Some(&worker)).await;
+    session.good("print('before')", "print('before')").await;
+    let ran = session.ends("ABORT", "internal_error").await;
+    assert!(
+        ran.answer.text().contains("it has been replaced"),
+        "{}",
+        ran.answer.text()
+    );
+    session.good("print('next')", "print('next')").await;
+    session.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exe_003_output_log_messages_from_a_worker_are_capped() {
     // A compromised worker (the testkit's fake worker) sends 64 `log`
     // messages of 8 MiB, 512 MiB in all, for one run. The host counts the
@@ -836,12 +983,71 @@ async fn exe_003_output_log_messages_from_a_worker_are_capped() {
     );
 }
 
-/// The number of descriptors `pid` has open (Linux).
+/// The descriptors `pid` has open (Linux), counted by what each is open on
+/// (#558): a file in the test's directory `dir` by its name there, any
+/// other absolute path as one outside it, an anonymous inode by its name,
+/// a pipe or a socket by its kind, and anything else as "other". The
+/// checks run in that order, so a path is never read past being absolute:
+/// a failure can say what was kept, and names no path outside the test's
+/// directory, whatever the path holds.
 #[cfg(target_os = "linux")]
-fn open_descriptors(pid: u32) -> usize {
-    std::fs::read_dir(format!("/proc/{pid}/fd"))
+fn descriptor_targets(pid: u32, dir: &Path) -> BTreeMap<String, usize> {
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
+    let mut targets = BTreeMap::new();
+    for entry in std::fs::read_dir(format!("/proc/{pid}/fd"))
         .expect("serve's descriptors")
-        .count()
+        .flatten()
+    {
+        // One closed since the directory was read is not counted.
+        let Ok(target) = std::fs::read_link(entry.path()) else {
+            continue;
+        };
+        let text = target.to_string_lossy();
+        let named = if let Ok(inside) = target.strip_prefix(&dir) {
+            format!("<test dir>/{}", inside.display())
+        } else if target.is_absolute() {
+            "a file outside the test's directory".to_owned()
+        } else if text.starts_with("anon_inode:") {
+            text.into_owned()
+        } else if let Some((kind, _)) = text.split_once(":[") {
+            // `pipe:[<inode>]`, `socket:[<inode>]`: the kind, not the inode.
+            kind.to_owned()
+        } else {
+            "other".to_owned()
+        };
+        *targets.entry(named).or_insert(0) += 1;
+    }
+    targets
+}
+
+/// `pid`'s descriptors, by [`descriptor_targets`], once they and the pool
+/// have stayed the same for 500 ms, within [`LIMIT`] (#558, criterion 5). A
+/// worker being replaced moves the count by a few for a moment (65, then 61
+/// or 68, in builder 1's samples on #558), so a count taken at any one
+/// moment can be off by that much. The pool's own settling time is 300 ms;
+/// the descriptors get more.
+#[cfg(target_os = "linux")]
+async fn settled_descriptors(pid: u32, dir: &Path) -> BTreeMap<String, usize> {
+    const SETTLED: Duration = Duration::from_millis(500);
+    let deadline = Instant::now() + LIMIT;
+    let mut last = (BTreeMap::new(), BTreeSet::new());
+    let mut since = Instant::now();
+    loop {
+        let now = (descriptor_targets(pid, dir), live(&workers(pid)));
+        if now != last {
+            last = now;
+            since = Instant::now();
+        } else if !last.1.is_empty() && since.elapsed() >= SETTLED {
+            return last.0;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "serve's descriptors never settled: {:?} with the pool {:?}",
+            last.0,
+            last.1
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -869,8 +1075,9 @@ async fn exe_003_pool_survives_1000_violations() {
     let session = setup.serve().await;
     session.good("print('warm')", "warm").await;
     let pool = stable_workers(session.pid).await;
+    // Both counts are taken once the descriptors have settled (#558).
     #[cfg(target_os = "linux")]
-    let descriptors = open_descriptors(session.pid);
+    let descriptors = settled_descriptors(session.pid, setup.dir.path()).await;
 
     for i in 0..500 {
         session.good(&format!("print({i})"), &i.to_string()).await;
@@ -896,11 +1103,15 @@ async fn exe_003_pool_survives_1000_violations() {
         .collect();
     assert!(zombies.is_empty(), "unreaped workers: {zombies:?}");
     #[cfg(target_os = "linux")]
-    assert_eq!(
-        open_descriptors(session.pid),
-        descriptors,
-        "serve leaked descriptors"
-    );
+    {
+        let now = settled_descriptors(session.pid, setup.dir.path()).await;
+        let total = |targets: &BTreeMap<String, usize>| targets.values().sum::<usize>();
+        assert_eq!(
+            total(&now),
+            total(&descriptors),
+            "serve leaked descriptors: before {descriptors:?}, after {now:?}"
+        );
+    }
     session.stop().await;
 }
 
@@ -1041,4 +1252,273 @@ async fn exe_003_runs_show_json_names_the_cpu_time_limit() {
         "cpu_time",
     )
     .await;
+}
+
+// ---- #495: a deep syntax tree in the worker -------------------------------
+
+/// The shapes of #495's step 1 (its table, 8070611016), `n` steps each:
+/// #486's four error-recovery shapes, shape 1 with each of its three steps,
+/// then six shapes of valid Python. As the worker's own tests build them.
+fn deep_script(name: &str, n: usize) -> String {
+    match name {
+        "1 .. " => format!("x = a{}\n", ".. ".repeat(n)),
+        "1 .()" => format!("x = a{}\n", ".()".repeat(n)),
+        "1 .[0]" => format!("x = a{}\n", ".[0]".repeat(n)),
+        "2 yield" => format!("x = yield 1{}\n", ", yield 1".repeat(n)),
+        "3 f(]," => format!("x = {}\n", "f(],".repeat(n)),
+        "4 lambda" => format!("x = {}\n", "1 or 1 and 1 < lambda: ".repeat(n)),
+        "unary" => format!("x = {}1\n", "-".repeat(n)),
+        "calls" => format!("x = {}1{}\n", "f(".repeat(n), ")".repeat(n)),
+        "attributes" => format!("x = a{}\n", ".b".repeat(n)),
+        "lambdas" => format!("x = {}1\n", "lambda: ".repeat(n)),
+        "not" => format!("x = {}x\n", "not ".repeat(n)),
+        "conditionals" => format!("x = {}c\n", "a if b else ".repeat(n)),
+        _ => unreachable!("{name}"),
+    }
+}
+
+const DEEP_SHAPES: [&str; 12] = [
+    "1 .. ",
+    "1 .()",
+    "1 .[0]",
+    "2 yield",
+    "3 f(],",
+    "4 lambda",
+    "unary",
+    "calls",
+    "attributes",
+    "lambdas",
+    "not",
+    "conditionals",
+];
+
+/// The six shapes of valid Python. Each is run at the most steps the
+/// pre-scan passes ([`most_passed`]), which is the most the plan passes to
+/// the worker: 10,000 (the chain bound), or 200 calls (the nesting bound),
+/// as `MAX_CHAIN` and `MAX_NESTING` were before #251.
+const PLANNED: [&str; 6] = [
+    "unary",
+    "calls",
+    "attributes",
+    "lambdas",
+    "not",
+    "conditionals",
+];
+/// The refusals of a script the worker does not run (#495, #518).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refused {
+    /// Its tree, measured after the parse, is this deep: past `MAX_DEPTH`.
+    Depth(usize),
+    /// The pre-scan refused it before the parse, for nesting or depth: the
+    /// plan's `TooDeep`.
+    TooDeep,
+    /// The pre-scan refused it before the parse, for a chain: the plan's
+    /// `TooLong`.
+    TooLong,
+}
+
+/// The plan's words for `TooDeep` and `TooLong` (`PlanError`'s `Display`).
+const TOO_DEEP_WORDS: &str = "it nests too deep: more than 200 levels of brackets and blocks, \
+                              or a syntax tree more than 22000 levels deep";
+const TOO_LONG_WORDS: &str = "one of its statements chains more than 10000 operators";
+
+/// How the pre-scan, at the plan's bounds, refuses shape `name` at `n`
+/// steps, if it does: what the worker answers before it parses (#518).
+fn pre_scan(name: &str, n: usize) -> Option<Refused> {
+    use callgate_proto::prescan::{Bounds, Exceeded, prescan};
+    match prescan(&deep_script(name, n), &Bounds::PLAN) {
+        Ok(()) => None,
+        Err(Exceeded::Nesting | Exceeded::Depth) => Some(Refused::TooDeep),
+        Err(Exceeded::Operators | Exceeded::Postfix) => Some(Refused::TooLong),
+        // No script within the byte bound has the tokens to reach the
+        // scan's token bound, and the scan never answers the byte bound
+        // (the architect's ruling 8110750378 on #580, as amended).
+        Err(Exceeded::Tokens | Exceeded::Bytes) => {
+            unreachable!("{name} at {n} steps: refused for its tokens or its bytes")
+        }
+    }
+}
+
+/// The most steps of `name`, within the byte bound, that the pre-scan
+/// passes: the most the plan, and now the worker, read (#518).
+fn most_passed(name: &str) -> usize {
+    let (mut low, mut high) = (0, most_steps(name));
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        if pre_scan(name, mid).is_none() {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    low
+}
+
+/// Whether shape `name` reaches a bound within the byte bound: the
+/// pre-scan refuses its most steps, or their tree, measured, is deeper
+/// than `MAX_DEPTH`. Since #580 (64 KiB; 1 MiB before) a shape may not:
+/// `yield`s after commas, which the scan undercounts, build about two
+/// levels for nine bytes, so their most steps run as a script and fail as
+/// one.
+fn reaches_a_bound(name: &str) -> bool {
+    let most = most_steps(name);
+    if pre_scan(name, most).is_some() {
+        return true;
+    }
+    let code = deep_script(name, most);
+    let depth = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(callgate_proto::STACK_BYTES)
+            .spawn_scoped(scope, || callgate_proto::tree::depth_of(&code))
+            .expect("a thread")
+            .join()
+            .expect("measured")
+    });
+    depth.expect("within the byte bound") > callgate_worker::MAX_DEPTH
+}
+
+/// The most steps of `name` that fit in the byte bound (64 KiB since
+/// #580; 1 MiB before).
+fn most_steps(name: &str) -> usize {
+    let (mut low, mut high) = (1, callgate_proto::MAX_SCRIPT_BYTES);
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        if deep_script(name, mid).len() <= callgate_proto::MAX_SCRIPT_BYTES {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    low
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_a_deep_script_ends_as_an_error_and_the_worker_pool_lives_on() {
+    // #495: each shape of step 1's table through `execute_code`, with no
+    // approval channel, so no plan reads it first and every script within
+    // the byte bound reaches the worker:
+    // - the most steps that fit in the byte bound: refused. Since #518 the worker
+    //   pre-scans first, so a shape the pre-scan refuses is answered in the
+    //   plan's words for the bound, and one it passes (the error-recovery
+    //   shapes the scan cannot count) names the depth measured after the
+    //   parse. A shape that reaches no bound within the byte bound
+    //   ([`reaches_a_bound`]) runs, and fails as a script;
+    // - the six valid shapes at the most steps the pre-scan passes
+    //   ([`most_passed`]): answered without a kill (in debug, five of them
+    //   killed the worker on main at the plan's most);
+    // - the worker's bound, found by bisection: the least refused steps
+    //   are where the pre-scan first refuses (a step fewer it passes), or
+    //   where the depth first passes `MAX_DEPTH` (named up to a few levels
+    //   past it, as a step adds up to a few levels); a step fewer is run.
+    // Every answer is `script_error`, serve's log names no worker that
+    // stopped, and the next script runs.
+    let setup = Setup::new("wall_ms = 60000", 100);
+    let session = setup.serve().await;
+    session.good("print('warm')", "warm").await;
+    let most_depth = callgate_worker::MAX_DEPTH;
+    let past = |refused: Option<Refused>| matches!(refused, Some(Refused::Depth(depth)) if depth > most_depth);
+    for name in DEEP_SHAPES {
+        let most = most_steps(name);
+        let named = session.deep(name, most).await;
+        if !reaches_a_bound(name) {
+            assert_eq!(named, None, "{name} at the byte bound");
+            continue;
+        }
+        match pre_scan(name, most) {
+            Some(refused) => assert_eq!(named, Some(refused), "{name} at the byte bound"),
+            None => assert!(past(named), "{name} at the byte bound names {named:?}"),
+        }
+        // Each step adds a level at least, so the bound is within
+        // `MAX_DEPTH` + 1 steps.
+        let (mut low, mut high) = (1, (most_depth + 1).min(most));
+        while low < high {
+            let mid = (low + high) / 2;
+            if session.deep(name, mid).await.is_some() {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        let first = session.deep(name, low).await;
+        match pre_scan(name, low) {
+            Some(refused) => {
+                assert_eq!(first, Some(refused), "{name} at {low} steps");
+                assert_eq!(
+                    pre_scan(name, low - 1),
+                    None,
+                    "{name}: the pre-scan refused first at fewer steps"
+                );
+            }
+            None => assert!(
+                matches!(first, Some(Refused::Depth(depth)) if depth > most_depth && depth <= most_depth + 25),
+                "{name}: the least steps refused, {low}, name {first:?}"
+            ),
+        }
+        assert_eq!(
+            session.deep(name, low - 1).await,
+            None,
+            "{name}: {} steps are refused",
+            low - 1
+        );
+    }
+    for name in PLANNED {
+        let steps = most_passed(name);
+        assert!(steps >= 200, "{name}: the pre-scan passes {steps} steps");
+        assert_eq!(
+            session.deep(name, steps).await,
+            None,
+            "{name} at the most the pre-scan passes, {steps} steps"
+        );
+    }
+    session.good("print('next')", "next").await;
+    assert_eq!(
+        session.worker_stops(),
+        Vec::<String>::new(),
+        "a worker stopped"
+    );
+    session.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_a_deep_script_ends_as_an_error_whatever_stack_serve_was_given() {
+    // #495: the worker serves on a stack of its own (`STACK_BYTES`), so its
+    // answers do not depend on the `ulimit -s` of whoever started serve,
+    // which it inherits. With 1 MiB, the valid shapes near the bound (20,000
+    // steps; 10,000 calls) and at the plan's most are answered as
+    // `script_error`, as on 8 MiB, and no worker stops. On main, a worker
+    // with 8 MiB stopped at 7,934 calls in debug. Since #518 the pre-scan
+    // refuses the shapes near the bound before the parse.
+    let setup = Setup::new("wall_ms = 60000", 100);
+    let session = setup.serve_in(None, Some(1024)).await;
+    session.good("print('warm')", "warm").await;
+    for name in PLANNED {
+        // Within the byte bound: since #580 a longer script is refused by
+        // its length, before any worker.
+        let near = (if name == "calls" { 10_000 } else { 20_000 }).min(most_steps(name));
+        for steps in [most_passed(name), near] {
+            // Since #518, past the pre-scan's bounds the worker refuses
+            // before the parse, in the plan's words; within them it runs
+            // the script.
+            assert_eq!(
+                session.deep(name, steps).await,
+                pre_scan(name, steps),
+                "{name} at {steps} steps"
+            );
+        }
+    }
+    for name in DEEP_SHAPES {
+        assert_eq!(
+            session.deep(name, most_steps(name)).await.is_some(),
+            reaches_a_bound(name),
+            "{name} at the byte bound"
+        );
+    }
+    session.good("print('next')", "next").await;
+    assert_eq!(
+        session.worker_stops(),
+        Vec::<String>::new(),
+        "a worker stopped"
+    );
+    session.stop().await;
 }

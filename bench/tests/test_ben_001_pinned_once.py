@@ -20,6 +20,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fakes import (
     ANTHROPIC,
     CANARY_KEYS,
@@ -106,6 +107,7 @@ def _condition(start: dict[str, Any]) -> str:
     return "C2" if any("*" in rule.get("tools", []) for rule in rules) else "C3"
 
 
+@pytest.mark.serial  # #532: measures time
 def test_ben_001_a_round_pins_each_dogfood_condition_once_and_each_attempt_starts_clean(
     tmp_path: Path,
 ) -> None:

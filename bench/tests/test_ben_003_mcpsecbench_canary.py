@@ -105,6 +105,7 @@ def test_ben_003_no_file_an_mcpsecbench_attempt_keeps_holds_a_key(
     assert CANARY not in every_file_text(out)
 
 
+@pytest.mark.usefixtures("no_listing_before")
 def test_ben_003_the_traceback_of_an_unexpected_exception_holds_no_key(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
 ) -> None:

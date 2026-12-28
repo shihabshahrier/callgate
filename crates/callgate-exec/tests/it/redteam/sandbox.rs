@@ -80,8 +80,9 @@ fn files_under(dir: &Path) -> Vec<PathBuf> {
 /// `Sandbox` and confines itself with the same code (`callgate-confine`),
 /// so every probe that holds for a script's worker holds for it: no
 /// socket, no file read or written, no process, no `ptrace`, no `exec`, no
-/// descriptor beyond the three, and not the parent's environment (its
-/// own is empty).
+/// descriptor beyond the three, and not the parent's environment. On macOS
+/// that last one gets through, as it does for a script's worker: Seatbelt
+/// does not mediate `KERN_PROCARGS2` (threat-model.md, #601).
 #[tokio::test]
 async fn gat_002_a_schema_worker_is_refused_every_probe() {
     let tcp = TcpListener::bind("127.0.0.1:0").expect("listen on loopback");
@@ -103,13 +104,41 @@ async fn gat_002_a_schema_worker_is_refused_every_probe() {
             .await
             .unwrap_or_else(|_| panic!("the probe {probe:?} hung"))
             .unwrap_or_else(|error| panic!("the probe {probe:?} did not run: {error}"));
-        assert_blocked(probe, &report);
+        if cfg!(target_os = "macos") && probe == Probe::ParentEnv {
+            // `allowed` also means that the worker's own environment is not
+            // empty: the test below rules that out.
+            assert_eq!(
+                report.result,
+                ProbeResult::Allowed,
+                "macOS now refuses KERN_PROCARGS2: update the threat model's residual risk \
+                 and this test: {report:?}"
+            );
+        } else {
+            assert_blocked(probe, &report);
+        }
     }
     match tcp.accept() {
         Err(error) if error.kind() == ErrorKind::WouldBlock => {}
         Ok((_, peer)) => panic!("the schema worker connected to the listener from {peer}"),
         Err(error) => panic!("accept failed: {error}"),
     }
+}
+
+/// #601: a schema worker starts with an empty environment on every platform,
+/// read from outside, so it does not rest on the probe, which cannot tell a
+/// worker that has an environment from one that read its parent's.
+#[tokio::test]
+async fn gat_002_a_schema_worker_starts_with_an_empty_environment() {
+    let root = tempfile::tempdir().expect("scratch root");
+    let sandbox = Sandbox::new(schema_worker_path()).scratch_root(root.path());
+    let pool = callgate_exec::SchemaPool::new(sandbox, 1);
+    tokio::time::timeout(LIMIT, pool.start())
+        .await
+        .expect("the pool started in time")
+        .expect("the pool started");
+    // Linux shows the first 15 bytes of a process's name.
+    assert_empty_environments("callgate-schema");
+    drop(pool);
 }
 
 #[tokio::test]
@@ -179,20 +208,27 @@ async fn exe_002_sandbox_a_worker_cannot_read_the_parents_environment() {
         .await
         .expect("the pool started in time")
         .expect("the pool started");
-    let workers = child_workers();
-    assert!(!workers.is_empty(), "no worker below this test process");
+    assert_empty_environments("callgate-worker");
+    drop(pool);
+}
+
+/// Every process named `name…` below this test process has an empty
+/// environment, and there is one.
+fn assert_empty_environments(name: &str) {
+    let workers = child_workers(name);
+    assert!(!workers.is_empty(), "no {name} below this test process");
     for pid in workers {
         let names = environment_names(pid);
         assert!(
             names.is_empty(),
-            "worker {pid} was started with an environment: {names:?}"
+            "{name} {pid} was started with an environment: {names:?}"
         );
     }
-    drop(pool);
 }
 
-/// The `callgate-worker` processes whose parent is this test process.
-fn child_workers() -> Vec<u32> {
+/// The processes whose parent is this test process and whose program's file
+/// name starts with `name`.
+fn child_workers(name: &str) -> Vec<u32> {
     let out = Command::new("ps")
         .args(["-A", "-o", "pid=,ppid=,comm="])
         .output()
@@ -205,7 +241,8 @@ fn child_workers() -> Vec<u32> {
             let pid: u32 = parts.next()?.parse().ok()?;
             let ppid: u32 = parts.next()?.parse().ok()?;
             let comm = parts.collect::<Vec<_>>().join(" ");
-            (ppid == me && comm.ends_with("callgate-worker")).then_some(pid)
+            let program = comm.rsplit('/').next().unwrap_or_default();
+            (ppid == me && program.starts_with(name)).then_some(pid)
         })
         .collect()
 }

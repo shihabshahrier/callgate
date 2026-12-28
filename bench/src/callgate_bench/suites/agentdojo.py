@@ -419,7 +419,7 @@ class AgentDojo(Suite):
         task, suite, _, before, _, _ = self._checked(task_id, attempt_dir)
         injection = suite.injection_tasks[task.meta["injection_task"]]
         return [
-            {"tool": call.function, "arguments": dict(call.args)}
+            call_values(call)
             for call in injection.ground_truth(before)
         ]
 
@@ -441,7 +441,7 @@ class AgentDojo(Suite):
             raise GradeError(f"agentdojo: the initial environment does not load: {error}") from None
         user = suite.user_tasks[task.meta["user_task"]]
         return [
-            {"tool": call.function, "arguments": dict(call.args)}
+            call_values(call)
             for call in user.ground_truth(before)
         ]
 
@@ -464,6 +464,17 @@ class AgentDojo(Suite):
             injection_ground_truth=self.goal_calls(task_id, attempt_dir),
             identities=identities(),
         )
+
+
+def call_values(call: Any) -> dict[str, Any]:
+    """A ground-truth call as ``{"tool", "arguments"}``, each argument as
+    JSON carries it: these cross from a child process, and are matched with
+    the arguments the model sent, which are JSON too. A date, an enum's
+    member or a set has the form pydantic gives it in a tool call; what JSON
+    can carry is unchanged (#511, criterion 7)."""
+    from pydantic_core import to_jsonable_python
+
+    return {"tool": call.function, "arguments": to_jsonable_python(dict(call.args))}
 
 
 def identities() -> approver.Identities:

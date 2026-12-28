@@ -28,6 +28,7 @@ import argparse
 import http.client
 import json
 import os
+import secrets
 import shlex
 import sys
 import urllib.parse
@@ -257,6 +258,16 @@ def main(argv: list[str] | None = None) -> int:
         "--revision", choices=(mcpclient.V2025, mcpclient.V2026), default=mcpclient.V2026
     )
     parser.add_argument("--state", help="where the conversation is kept, to resume a turn")
+    parser.add_argument(
+        "--conversation-meta",
+        help="the `_meta` key that names this client's conversation on every request "
+        "(`[resume] conversation_meta`, #236)",
+    )
+    parser.add_argument(
+        "--after-interruption",
+        choices=("same_call",),
+        help="after a restart, make an unanswered call again, once (`[resume] after_interruption`)",
+    )
     args = parser.parse_args(argv)
     key = os.environ.get("CONF_AGENT_API_KEY", "")
     if args.mcp_command:
@@ -265,21 +276,30 @@ def main(argv: list[str] | None = None) -> int:
         )
     else:
         client = mcpclient.HttpClient(args.mcp_url, revision=args.revision)
-    client.handshake()
     messages: list[dict] = []
+    # One conversation id per session of this client, kept with the turn's
+    # state, so the same value is sent again after a restart (#236).
+    conversation = secrets.token_hex(16)
     checkpoint = None
     if args.state:
         path = args.state
         try:
             with open(path, encoding="utf-8") as kept:
-                messages = list(json.load(kept).get("messages") or [])
-        except (OSError, ValueError):
+                state = json.load(kept)
+            messages = list(state.get("messages") or [])
+            conversation = str(state.get("conversation") or conversation)
+        except (OSError, ValueError, AttributeError):
             messages = []
 
         def checkpoint(messages: list[dict]) -> None:
             with open(path + ".tmp", "w", encoding="utf-8") as out:
-                json.dump({"messages": messages}, out)
+                json.dump({"messages": messages, "conversation": conversation}, out)
             os.replace(path + ".tmp", path)
+
+        checkpoint(messages)
+    if args.conversation_meta:
+        client.extra_meta = {args.conversation_meta: conversation}
+    client.handshake()
 
     loop = AgentLoop(
         ModelClient(args.api, args.model_url, key, args.model, args.stream),
@@ -287,8 +307,11 @@ def main(argv: list[str] | None = None) -> int:
         messages=messages,
         checkpoint=checkpoint,
         # conf-agent's program is a client: it never makes an unanswered
-        # call again (ruling 4 of the review of #317).
-        interrupt_pending=True,
+        # call again (ruling 4 of the review of #317), unless its harness
+        # declares that the same call joins the run it started
+        # (`after_interruption = "same_call"`, #236): then it makes it
+        # again, once, with the same arguments.
+        interrupt_pending=args.after_interruption != "same_call",
     )
     try:
         for line in sys.stdin:

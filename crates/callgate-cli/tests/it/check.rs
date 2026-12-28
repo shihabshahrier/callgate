@@ -1520,7 +1520,22 @@ fn exe_003_check_accepts_limits_from_1_to_the_hard_maxima() {
         "[execute.limits]\nwall_ms = 600000\ncpu_ms = 600000\nmemory_mb = 4096\noutput_kb = 1024\nrecursion = 10000\n",
         "[execute.limits]\nwall_ms = 1\ncpu_ms = 1\nmemory_mb = 1\noutput_kb = 1\nrecursion = 1\n",
     ] {
-        assert_valid(&check_text(&config_with(body)), "callgate.toml");
+        let run = check_text(&config_with(body));
+        if cfg!(target_os = "linux") {
+            assert_valid(&run, "callgate.toml");
+        } else {
+            // CPU time is limited on Linux only, and `check` says so (#601).
+            let line = 1 + config_with(body)
+                .lines()
+                .position(|line| line.starts_with("cpu_ms"))
+                .expect("a cpu_ms line");
+            let line = u32::try_from(line).expect("a line");
+            assert_valid_with_warnings_saying(
+                &run,
+                "callgate.toml",
+                &[("callgate.toml", line, "cpu_ms")],
+            );
+        }
     }
 }
 

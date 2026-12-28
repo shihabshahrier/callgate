@@ -20,6 +20,7 @@ use crate::calls::{
 use crate::listing::Lookup;
 use crate::outputs::{Outputs, Scope};
 use crate::sizes::{Keep, Shaped, cut_blocks};
+use crate::suspend::Taken;
 
 /// What separates the server from the tool in a passthrough name.
 pub(crate) const SEPARATOR: &str = "__";
@@ -174,13 +175,13 @@ impl Resume for Passthrough {
         None
     }
 
-    async fn unknown_end(
+    async fn own_end(
         &self,
         run_id: &str,
         approval_id: &str,
         from: &CallContext,
     ) -> Option<CallToolResult> {
-        let answer = crate::script::unknown_end(&self.calls, run_id, approval_id, from).await?;
+        let answer = crate::script::own_end(&self.calls, run_id, approval_id, from).await?;
         Some(self.calls.secrets().result(answer))
     }
 
@@ -200,14 +201,16 @@ impl Resume for Passthrough {
             Box::pin(async move {
                 let _task = task;
                 let answer = match claimed {
-                    Ok(row) => {
+                    Ok(Taken { row, claimer, .. }) => {
                         if let Some(waits) = from.stored_waits() {
                             waits.set_has_run(true);
                         }
-                        direct
+                        let answer = direct
                             .calls
                             .send_claimed(&suspensions, row, &from, None, &direct)
-                            .await
+                            .await;
+                        drop(claimer);
+                        answer
                     }
                     Err(answer) => answer,
                 };

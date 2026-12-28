@@ -4620,6 +4620,62 @@ async fn app_004_a_run_claimed_again_over_a_broken_chain_ends_its_run_grants() {
     assert_eq!(setup.grants(), Vec::<Value>::new(), "the run grant stayed");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_run_claimed_again_over_an_entry_that_does_not_decode_ends_its_run_grants() {
+    // #498, criterion 4: as the broken chain's test above, with the run's
+    // first entry one that does not decode (a `kind` no build knows) in
+    // place of one changed. The chain is read and cannot be trusted, so
+    // `serve` B, claiming the run again, ends it with `journal_error`:
+    // nothing runs, and its run grant goes. Before #498 the run read as a
+    // store that cannot be read, kept its grant, and never ended.
+    let (setup, run_id) = granted_plan("run").await;
+    let hold = setup.path().join("hold");
+    std::fs::create_dir_all(&hold).expect("a hold directory");
+    let held = format!("hold:plan_grants_made:{}", hold.display());
+    let (mut child_a, client_a) = setup.serve(&[("CALLGATE_TEST_STORE", &held)]).await;
+    let resumed_a = direct(&client_a, "c-1", "resume_run", json!({"run_id": run_id}));
+    let started = std::time::Instant::now();
+    while !hold.join("plan_grants_made-held").exists() {
+        assert!(started.elapsed() < LIMIT, "A never made the grant");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(setup.grants().len(), 1, "A made no grant");
+    resumed_a.abort();
+    child_a.start_kill().expect("kill A");
+    let _ = child_a.wait().await;
+    drop(client_a);
+    edit_store(&setup, &["UPDATE suspended SET lease_until_ms = 0"]).await;
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
+        )
+        .await
+        .expect("open the store");
+    sqlx::query("DROP TRIGGER IF EXISTS journal_entries_no_update")
+        .execute(&pool)
+        .await
+        .expect("drop the trigger");
+    let changed = sqlx::query(
+        "UPDATE journal_entries SET kind = 'a_kind_of_a_later_build' \
+         WHERE run_id = ?1 AND idx = 0",
+    )
+    .bind(&run_id)
+    .execute(&pool)
+    .await
+    .expect("change the first entry")
+    .rows_affected();
+    pool.close().await;
+    assert_eq!(changed, 1, "the run has no first entry");
+
+    let (child, client) = setup.serve(&[]).await;
+    let again = resume_in(&client, "c-1", &run_id).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&again), "journal_error", "{again}");
+    assert_eq!(pull_requests(&setup), 0, "something ran: {again}");
+    assert_eq!(setup.grants(), Vec::<Value>::new(), "the run grant stayed");
+}
+
 // --- #449: a grant's expiry is sealed when it is first made ---------------------------------------
 //
 // The architect's ruling on #449 (option 1) and its answers there: when a

@@ -153,6 +153,7 @@ def _dogfood_run(run_cli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> di
 # ---- the clock ends with the model's loop ------------------------------------------------
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 @pytest.mark.parametrize("kind", ["suite", "dogfood"])
 def test_ben_001_latency_ends_with_the_models_loop(
     kind: str, run_cli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -174,6 +175,7 @@ def test_ben_001_latency_ends_with_the_models_loop(
         assert after >= AFTER_MS, (condition, efficiency)
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 def test_ben_001_latency_ends_at_the_error_that_ended_the_loop(
     run_cli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -196,6 +198,7 @@ def test_ben_001_latency_ends_at_the_error_that_ended_the_loop(
         assert isinstance(after, int) and after >= AFTER_MS, (condition, efficiency)
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 def test_ben_001_a_judged_attempts_judge_time_is_outside_latency(
     run_cli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -323,6 +326,7 @@ def test_ben_001_plan_md_defines_latency_harness_and_after_ms() -> None:
     assert "`judge_ms` and `harness_ms` add up to its `latency_ms`" not in text
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 def test_ben_001_an_attempt_that_never_got_ready_has_no_after_ms(
     run_cli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

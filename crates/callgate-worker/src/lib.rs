@@ -30,6 +30,32 @@ pub(crate) const LIMITS: callgate_confine::Limits = callgate_confine::Limits {
     cpu_seconds: 3600,
 };
 
+/// The stack the worker serves on (#495). The worker grows it on its main
+/// thread before it confines itself, since a confined worker can start no
+/// thread. So what a script may need of the stack does not depend on the
+/// `ulimit -s` of whoever started `serve`, which the worker inherits.
+///
+/// Both of the worker's parses, its gather's and Monty's, one after the
+/// other, run on it, and each holds [`callgate_proto::MAX_TOKENS`] tokens
+/// at the most a token costs the parser, twice over, with what the parser
+/// drops while it parses (#567): 806 MiB in a debug build, 361 MiB in a
+/// release one. A script longer than [`callgate_proto::MAX_SCRIPT_BYTES`]
+/// is refused before either, and one within it puts fewer tokens than that
+/// under the parser, however it is lexed (#580). The
+/// rest of a run needs less: measured on #495's twelve shapes, at most
+/// 20.2 MiB in a debug build (the walk of a valid tree at [`MAX_DEPTH`])
+/// and 2.0 MiB in a release one (Monty compiling 190 nested lambdas,
+/// inside its own bound). The stack counts in the worker's address space
+/// (`LIMITS`, 4 GiB); only the pages a run touches are memory.
+pub use callgate_proto::STACK_BYTES;
+
+/// The deepest syntax tree the worker reads (#495): the one bound of
+/// `callgate_proto::tree`, which the plan's extractor reads too, so a
+/// script has one depth rule whether or not a plan read it. A deeper
+/// script is answered by the worker itself, before the interpreter, naming
+/// its depth.
+pub use callgate_proto::tree::MAX_DEPTH;
+
 /// Every allocation is counted, so the interpreter's memory limit holds and
 /// a worker over its hard ceiling exits with `OOM_EXIT_CODE` (EXE-003). The
 /// allocator is the library's, so every binary that runs the worker gets it;

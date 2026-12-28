@@ -39,6 +39,7 @@ TIMEOUT_S = 2.0
 WAIT_S = TIMEOUT_S + 2.0
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 def test_ben_001_timing_a_tool_call_the_runner_cut_is_no_disagreement(
     run_cli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

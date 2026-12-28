@@ -18,7 +18,7 @@ try {
   const why = SUPPORTED.includes(platform)
     ? `the package ${pkg} is not installed (were optional dependencies skipped?)`
     : `there is no prebuilt binary for ${platform}; supported: ${SUPPORTED.join(", ")}`;
-  console.error(`callgate: ${why}. Other ways to install: cargo install callgate-cli, uvx callgate.`);
+  console.error(`callgate: ${why}. Other ways to install: cargo install callgate-cli callgate-schema, uvx --from callgate-mcp callgate.`);
   process.exit(1);
 }
 

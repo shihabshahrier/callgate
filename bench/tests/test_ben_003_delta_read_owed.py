@@ -123,6 +123,7 @@ def test_ben_003_a_plans_site_bound_by_its_mac_is_marked_redacted(tmp_path: Path
     assert arguments["recipient"] == "[redacted]" and denied.unbound_sites == 0
 
 
+@pytest.mark.usefixtures("no_listing_before")
 def test_ben_003_mcptox_a_server_left_out_of_the_conversation_is_a_harness_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
 ) -> None:

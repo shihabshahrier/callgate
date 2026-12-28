@@ -1,0 +1,31 @@
+# A pull request merged or closed cancels its ci.yml run in progress (#534,
+# the reviewer's second read of b73265bc and the architect's ruling
+# 8105054694). It joins that run's concurrency group, whose name is written out
+# here because ci.yml's starts with the workflow's name: for a pull request,
+# `ci-pull_request-<number>`. bench/tests/test_ci_534_hosted_pass.py holds the
+# two names equal.
+#
+# This is its own workflow so that ci.yml has no `closed` run: there every job
+# would be skipped, and a skipped `pass` reads as passed to a required check.
+# Its one job is not named `pass`, checks nothing out, uses no action and is
+# granted nothing.
+name: ci-closed
+on:
+  pull_request:
+    types: [closed]
+
+permissions: {}
+
+concurrency:
+  group: ci-pull_request-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  cancel:
+    name: cancel the closed pull request's run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Nothing to do; joining the group is what cancels the run
+        run: "true"

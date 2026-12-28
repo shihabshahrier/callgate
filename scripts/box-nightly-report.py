@@ -10,6 +10,14 @@ component without following symlinks, and checks summary.json against schema 1
 goes into a code span or a code block. It then posts the summary on the
 tracking issue, and an issue for each new crash, with this user's gh login.
 
+A crash issue carries a reproducer for a parser of untrusted input, so the
+report posts only to a private repository (#540). Before anything else that
+calls gh (the search for a known crash already writes the state), it reads
+the repository's visibility once, with the same gh. Only the exact answer
+PRIVATE lets it go on. Any other answer, one it cannot read, or a gh that
+fails or times out stops it: it posts nothing, changes no state (so the runs
+are reported the next time), prints one line naming the setting, and exits 1.
+
 Usage: box-nightly-report.py [--expect-new] [--dry-run]
 
   --expect-new  a run has just finished: finding no new run directory is an
@@ -21,11 +29,12 @@ Settings, from the environment:
   BOX_NIGHTLY_OUT      the run directories (default: /var/lib/callgate-nightly)
   BOX_NIGHTLY_STATE    this side's state: the runs reported and the known crashes
                        (default: ~/.local/state/callgate-nightly)
-  BOX_NIGHTLY_GH_REPO  the repository to post on (default: shihabshahrier/callgate)
+  BOX_NIGHTLY_GH_REPO  the repository to post on, <owner>/<name>, which must be
+                       private (needed unless --dry-run; there is no default)
   BOX_NIGHTLY_GH       the gh command (default: gh); the tests use a fake
 
-Exit status: 0 everything new was posted; 1 a post failed, or a run had no
-valid summary; 2 a setting is not valid.
+Exit status: 0 everything new was posted; 1 a post failed, a run had no
+valid summary, or the repository is not private; 2 a setting is not valid.
 """
 
 import base64
@@ -356,8 +365,26 @@ class Reporter:
 
     # --- reports --------------------------------------------------------------
 
+    def private(self):
+        """Whether the repository says it is private (#540): only the exact
+        answer PRIVATE is. A failed, timed-out or other answer is not."""
+        answer = self.run_gh("repo", "view", self.repo, "--json", "visibility", "--jq", ".visibility")
+        if answer is not None and answer.strip() == "PRIVATE":
+            return True
+        print(
+            "box-nightly-report: error: the repository BOX_NIGHTLY_GH_REPO names is not "
+            "private, or gh did not say it is; nothing is posted and the runs are reported "
+            "the next time",
+            file=sys.stderr,
+        )
+        return False
+
     def report_all(self, expect_new):
         new = self.new_runs()
+        # Read once, before the first gh call of the report: the search for
+        # a known crash comes before its post and writes the state (#540).
+        if (new or expect_new) and not self.dry_run and not self.private():
+            return 1
         if not new and expect_new:
             self.failed = True
             if self.post(
@@ -516,9 +543,11 @@ def settings_from_environment(dry_run):
         raise SettingError("BOX_NIGHTLY_ISSUE must be an issue number")
     if not issue and not dry_run:
         raise SettingError("BOX_NIGHTLY_ISSUE is not set (or pass --dry-run)")
-    repo = environ.get("BOX_NIGHTLY_GH_REPO", "shihabshahrier/callgate")
-    if not GH_REPO.fullmatch(repo):
+    repo = environ.get("BOX_NIGHTLY_GH_REPO", "")
+    if repo and not GH_REPO.fullmatch(repo):
         raise SettingError("BOX_NIGHTLY_GH_REPO must be <owner>/<name>")
+    if not repo and not dry_run:
+        raise SettingError("BOX_NIGHTLY_GH_REPO is not set (or pass --dry-run)")
     out = Path(environ.get("BOX_NIGHTLY_OUT", "/var/lib/callgate-nightly"))
     state = Path(environ.get("BOX_NIGHTLY_STATE", Path.home() / ".local/state/callgate-nightly"))
     for name, path in (("BOX_NIGHTLY_OUT", out), ("BOX_NIGHTLY_STATE", state)):
@@ -526,7 +555,7 @@ def settings_from_environment(dry_run):
             raise SettingError(f"{name} must be an absolute path")
     return {
         "issue": int(issue) if issue else None,
-        "repo": repo,
+        "repo": repo or None,
         "out": out,
         "state": state,
         "gh": environ.get("BOX_NIGHTLY_GH", "gh"),

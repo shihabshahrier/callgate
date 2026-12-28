@@ -42,11 +42,94 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     text
 }
 
+/// The ways an entry breaks its run's chain (cli.md, `runs show`; #425).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChainFault {
+    /// It belongs to another run.
+    WrongRun,
+    /// Its index is not its place: an entry was removed, added or moved.
+    WrongIndex,
+    /// It does not link to the entry before it.
+    WrongLink,
+    /// Its hash is not its content's.
+    WrongHash,
+    /// Its `kind` is one this build does not know.
+    UnknownKind,
+    /// It does not decode: `data` that is not JSON, a column of the wrong
+    /// type (#498).
+    Undecodable,
+    /// Its `kind` has no place where it is: a run's chain starts with its
+    /// `run_started` and holds no other, nor a `grant_revoked`, which is
+    /// all a grant's chain holds.
+    WrongKind,
+    /// Its text parses, and is not the text callgate writes for what it
+    /// parses to: another reader could find something else in it.
+    WrongText,
+}
+
+impl ChainFault {
+    /// The fault in one word, as `runs show --json` gives it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WrongRun => "wrong_run",
+            Self::WrongIndex => "wrong_index",
+            Self::WrongLink => "wrong_link",
+            Self::WrongHash => "wrong_hash",
+            Self::UnknownKind => "unknown_kind",
+            Self::Undecodable => "undecodable",
+            Self::WrongKind => "wrong_kind",
+            Self::WrongText => "wrong_text",
+        }
+    }
+}
+
+/// Whether `id` is a grant's (APP-004), whose revocation is a chain of its
+/// own, and not a run's: read from the id, never from what the store holds
+/// under it, which whoever can write the file can change (#425).
+pub fn is_grant_id(id: &str) -> bool {
+    id.starts_with("grt_")
+}
+
+/// Why an entry of `kind` has no place at `index` of chain `id`, if it has
+/// none ([`ChainFault::WrongKind`]).
+pub(crate) fn misplaced(id: &str, index: u64, kind: EntryKind) -> Option<&'static str> {
+    if is_grant_id(id) {
+        return (kind != EntryKind::GrantRevoked)
+            .then_some("a grant's chain holds revocations only");
+    }
+    if kind == EntryKind::GrantRevoked {
+        return Some("a revocation is in its grant's chain");
+    }
+    ((index == 0) != (kind == EntryKind::RunStarted))
+        .then_some("a run's first entry, and no other, is its start")
+}
+
+/// Whether `entry`, which [`misplaced`] finds out of its place, is one
+/// callgate writes there: the first entry stored of a run whose start the
+/// store refused, such as its end. It holds only while the entry's own hash
+/// does, which covers its kind: a start changed to another kind is none. A
+/// revocation is none either, whatever its hash.
+pub(crate) fn stands_for_a_start(id: &str, entry: &Entry) -> bool {
+    !is_grant_id(id)
+        && entry.index == 0
+        && entry.kind != EntryKind::GrantRevoked
+        && entry.hash
+            == entry_hash(
+                &entry.run_id,
+                entry.index,
+                entry.kind,
+                &entry.data,
+                entry.prev_hash.as_deref(),
+            )
+}
+
 /// A run's entries do not form an intact chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChainError {
     /// The position in the list of the first entry that breaks the chain.
     pub position: usize,
+    /// Which way it breaks it.
+    pub fault: ChainFault,
     /// What is wrong there.
     pub reason: String,
 }
@@ -69,7 +152,13 @@ impl std::error::Error for ChainError {}
 /// inserted entries. (Removing entries from the end leaves an intact, shorter
 /// chain; a run-level check covers that.)
 pub fn verify_chain(entries: &[Entry]) -> Result<(), ChainError> {
-    let broken = |position: usize, reason: String| Err(ChainError { position, reason });
+    let broken = |position: usize, fault: ChainFault, reason: String| {
+        Err(ChainError {
+            position,
+            fault,
+            reason,
+        })
+    };
     let Some(first) = entries.first() else {
         return Ok(());
     };
@@ -78,14 +167,23 @@ pub fn verify_chain(entries: &[Entry]) -> Result<(), ChainError> {
         if entry.run_id != first.run_id {
             return broken(
                 position,
+                ChainFault::WrongRun,
                 format!("belongs to another run, {}", entry.run_id),
             );
         }
         if entry.index != position as u64 {
-            return broken(position, format!("has index {}", entry.index));
+            return broken(
+                position,
+                ChainFault::WrongIndex,
+                format!("has index {}", entry.index),
+            );
         }
         if entry.prev_hash.as_deref() != previous {
-            return broken(position, "does not link to the entry before it".into());
+            return broken(
+                position,
+                ChainFault::WrongLink,
+                "does not link to the entry before it".into(),
+            );
         }
         let expected = entry_hash(
             &entry.run_id,
@@ -95,7 +193,11 @@ pub fn verify_chain(entries: &[Entry]) -> Result<(), ChainError> {
             entry.prev_hash.as_deref(),
         );
         if entry.hash != expected {
-            return broken(position, "its hash does not match its content".into());
+            return broken(
+                position,
+                ChainFault::WrongHash,
+                "its hash does not match its content".into(),
+            );
         }
         previous = Some(&entry.hash);
     }

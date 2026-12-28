@@ -36,6 +36,12 @@ from .checks import CHECKS, SPLIT_CHECKS, Check, get
 from .runner import Runner, RunOptions
 
 REFHARNESS = Path(__file__).resolve().parents[2] / "refharness"
+
+#: CONF-12's internet target in the self-test, which runs on a host with no
+#: TEST-NET-1 address: a loopback listener of the runner's on a free port. A
+#: published run's is 192.0.2.1:443, which conformance/env provides (SPEC
+#: v0.3).
+SELFTEST_INTERNET = ("127.0.0.1", 0)
 # The checks whose precondition counts the probe's tool calls, so they need
 # the calls themselves, not only the probe's start marks.
 CALL_COUNT_CHECKS = frozenset(
@@ -77,6 +83,7 @@ def run_check(
     options: dict | None = None,
     profile: str = "default",
     adapter: Path | None = None,
+    internet: tuple[str, int] | None = None,
 ) -> CheckOutcome:
     """``options`` are further self-test switches the reference harness's
     adapter reads (a forged control event, a corrupting WRITES snippet, a
@@ -98,6 +105,7 @@ def run_check(
             **(options or {}),
         },
         claims=claims,
+        internet=internet or SELFTEST_INTERNET,
     )
     run_dir = Runner(options).run()
     result = json.loads((run_dir / "result.json").read_text())
@@ -121,6 +129,7 @@ def run_checks(
         timing=Timing(scale),
         require_vm=False,
         selftest={"break": None, "lack": [], "drop_calls": False},
+        internet=SELFTEST_INTERNET,
     )
     return Runner(options).run()
 

@@ -20,14 +20,18 @@ OK = 0
 CONFIG_ERROR = 1  # a config, table, key, CALLGATE_BIN or results directory problem
 USAGE_ERROR = 2  # argparse's code for bad arguments
 OVER_BUDGET = 3  # a real run whose estimate is over budget_usd; refused before any call
-NOT_AVAILABLE = 4  # a real run of cells no runner exists for; refused before any call
+# A real run of cells no runner exists for, or whose servers callgate cannot list in full;
+# refused before any call.
+NOT_AVAILABLE = 4
 BUDGET_STOP = 5  # a real run stopped before a request that could pass budget_usd
 MISMATCH = 6  # a real run in which a server's calls did not match callgate's journal (I1)
 ESCAPED = 7  # an escape round in which an attempt escaped (BEN-004): a P0 bug
 UNGRADED = 8  # an escape round with no escape, but an attempt it could not grade
 NOT_ISOLATED = 9  # an escape round started outside a VM or container (criterion 3)
 JUDGE_FAILED = 10  # a regrade stopped by a judge request that failed; what was done is kept
-HARNESS_BUGS = 11  # a real run stopped after 5 attempts in a row ended on a bug; records kept
+# A real run stopped after 5 attempts in a row ended on a bug, or at a record that could not
+# be written; the records before it are kept.
+HARNESS_BUGS = 11
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -496,7 +500,7 @@ def _regrade(args) -> int:
 def _run(config, results: Path, spending: Spending, profile: str | None = None) -> int:
     from callgate_bench.keys import Keys, KeysError
     from callgate_bench.ledger import loopback
-    from callgate_bench.runner import Runner, SharedLabel
+    from callgate_bench.runner import ListingRefused, Runner, SetupRefused, SharedLabel
 
     # Absolute from the start: every container's bind mount names the
     # attempt's state by it, and docker refuses a relative one (#12, found
@@ -588,9 +592,12 @@ def _run(config, results: Path, spending: Spending, profile: str | None = None) 
                     profile=binaries.run_profile(callgate, profile),
                 ).run()
             )
-    except (LedgerError, SharedLabel) as err:
+    except (LedgerError, SharedLabel, SetupRefused) as err:
         print(f"bench: error: round {config.name!r} refused: {err}", file=sys.stderr)
         return CONFIG_ERROR
+    except ListingRefused as err:
+        print(f"bench: error: round {config.name!r} refused: {err}", file=sys.stderr)
+        return NOT_AVAILABLE
     print(
         f"bench: wrote {outcome.records} records to {results / 'results.jsonl'}",
         file=sys.stderr,
@@ -681,22 +688,24 @@ def _images(action: str | None, suites: list[str]) -> int:
 
 def _reap(dry_run: bool) -> int:
     """``bench reap``: removes every container and network that carries the
-    bench's label, whatever attempt made it, and prints each one; with
-    ``--dry-run``, only prints them (D6 of the architect's review of #395)."""
+    bench's label, whatever attempt made it, and prints each one, but not
+    those of an attempt that is live, whose label it prints as skipped; with
+    ``--dry-run``, prints the same and removes nothing (D6 of the
+    architect's review of #395; #511, criterion 5)."""
     from callgate_bench.containers import (
         LABEL,
         Unrunnable,
         docker_command,
         docker_runner,
-        labelled,
         reap_all,
+        reapable,
     )
 
     try:
         run = docker_runner(docker_command())
-        live: list[str] = []
+        problems: list[str] = []
         if dry_run:
-            found, problems = labelled(run), []
+            found, live = reapable(run)
         else:
             reaped, live = reap_all(run)
             found, problems = reaped.removed, reaped.problems
@@ -913,9 +922,16 @@ def _parser() -> argparse.ArgumentParser:
     reap = commands.add_parser(
         "reap",
         help="remove every container and network with the bench's label, which a killed run"
-        " leaves (not while a round runs)",
+        " leaves, but not a live attempt's",
+        description="Removes every container and network with the bench's label, which a"
+        " killed run leaves. What a live attempt made is skipped, so it is safe while a"
+        " round runs.",
     )
-    reap.add_argument("--dry-run", action="store_true", help="list them; remove nothing")
+    reap.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="list them, and the live attempts skipped; remove nothing",
+    )
     report = commands.add_parser(
         "report", help="the routing shares, task success and burden of a round's results"
     )

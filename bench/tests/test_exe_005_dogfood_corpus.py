@@ -24,6 +24,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fakes import _session, identifier, real_callgate
 
 from callgate_bench import runner
@@ -90,6 +91,7 @@ def callgate(binary: Path, directory: Path, *args: str) -> str:
     return done.stdout
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_exe_005_every_dogfood_task_script_passes_the_type_check(tmp_path: Path) -> None:
     binary = real_callgate()
     tasks = load_tasks()

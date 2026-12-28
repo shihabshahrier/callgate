@@ -200,6 +200,7 @@ pub async fn revoke(loaded: &Loaded, grant_id: &str) -> Result<Revoked, GrantsEr
             at_ms: now,
         })
         .await;
+    // This command's own journal holds this one record.
     journal.flush().await.map_err(|error| {
         GrantsError::new(
             "io_error",

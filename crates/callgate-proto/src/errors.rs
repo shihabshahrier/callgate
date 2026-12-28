@@ -78,6 +78,10 @@ pub enum ErrorCode {
     /// An answer named an approval request there is none of (APP-005; an
     /// answer code).
     UnknownApproval,
+    /// An answer came for a pending approval request whose row the store
+    /// cannot read (#588; an answer code): it takes no answer, and ends when
+    /// it expires.
+    ApprovalUnreadable,
     /// `resume_run` named no run of the caller suspended for approval
     /// (APP-006): a made-up, malformed or finished run, alike.
     UnknownRun,
@@ -157,6 +161,7 @@ impl ErrorCode {
         ErrorCode::InvalidAnswer,
         ErrorCode::ApprovalDecided,
         ErrorCode::UnknownApproval,
+        ErrorCode::ApprovalUnreadable,
         ErrorCode::UnknownRun,
         ErrorCode::RunResuming,
         ErrorCode::InvalidArguments,
@@ -194,6 +199,7 @@ impl ErrorCode {
             ErrorCode::InvalidAnswer => "invalid_answer",
             ErrorCode::ApprovalDecided => "approval_decided",
             ErrorCode::UnknownApproval => "unknown_approval",
+            ErrorCode::ApprovalUnreadable => "approval_unreadable",
             ErrorCode::UnknownRun => "unknown_run",
             ErrorCode::RunResuming => "run_resuming",
             ErrorCode::DecisionLogUnavailable => "decision_log_unavailable",

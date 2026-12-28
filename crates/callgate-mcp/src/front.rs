@@ -21,7 +21,6 @@ use rmcp::service::{NotificationContext, RequestContext, ServerInitializeError};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
-use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::progress::{ClientProgress, ProgressSink};
@@ -254,6 +253,11 @@ pub type InputSender = tokio::sync::watch::Sender<Option<rmcp::model::InputRequi
 /// run and ends. A retry that drives the call waits for that end for a
 /// bounded time from then on ([`StoredWaits::until_suspending`]): the bound
 /// runs from the mark, not from the retry (item 2 of the review of #469).
+///
+/// And it says which requests the call hands with no live wait (#405): its
+/// run is stored waiting on them at once, as with a short wait of 0 s, so
+/// the call's `input_required` tells its client the run waits, and goes out
+/// only once the call has ended, its row free to resume.
 #[derive(Clone, Debug, Default)]
 pub struct StoredWaits(Arc<Waits>);
 
@@ -262,6 +266,8 @@ pub struct StoredWaits(Arc<Waits>);
 struct Waits {
     /// The requests the call noted.
     noted: std::sync::Mutex<Vec<String>>,
+    /// The requests the call hands with no live wait (#405).
+    at_once: std::sync::Mutex<Vec<String>>,
     /// When the call became suspending, on tokio's clock: set once, by the
     /// first mark, and never cleared.
     suspending: std::sync::OnceLock<tokio::time::Instant>,
@@ -336,6 +342,27 @@ impl StoredWaits {
             }
             marked.await;
         }
+    }
+
+    /// The call hands request `approval_id` with no live wait: its run is
+    /// stored waiting on it at once (#405). Noted before the request is
+    /// handed.
+    pub fn at_once(&self, approval_id: &str) {
+        self.0
+            .at_once
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(approval_id.to_owned());
+    }
+
+    /// Whether the call hands request `approval_id` with no live wait.
+    pub fn stores_at_once(&self, approval_id: &str) -> bool {
+        self.0
+            .at_once
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|noted| noted == approval_id)
     }
 
     fn noted(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
@@ -845,7 +872,14 @@ impl FrontEnd {
                 waiting.await
             }
         };
-        ended.map_err(|error| FrontEndError(format!("stdio session: {error}")))?;
+        // A `JoinError`'s own text carries a panicked task's payload, which
+        // the panic hook never redacts (#43, #385): only whether it panicked.
+        ended.map_err(|error| {
+            FrontEndError(format!(
+                "stdio session: {}",
+                callgate_proto::text::join_error_text(error.is_panic())
+            ))
+        })?;
         Ok(())
     }
 
@@ -899,14 +933,23 @@ impl FrontEnd {
             ));
         let stop = cancel.clone();
         let task = tokio::spawn(async move {
+            crate::test_hooks::panic_member_if_asked("http-listener");
             axum::serve(listener, router)
                 .with_graceful_shutdown(stop.cancelled_owned())
                 .await
         });
+        // Its end is watched, never awaited on the handle, so `serve`'s set
+        // learns it (#385, row 3) and `shutdown` still reports it.
+        let (sender, ended) = tokio::sync::watch::channel(None);
+        tokio::spawn(async move {
+            let joined = task.await;
+            let panicked = joined.as_ref().is_err_and(tokio::task::JoinError::is_panic);
+            sender.send_replace(Some((panicked, http_ended(joined))));
+        });
         Ok(HttpFrontEnd {
             url: format!("http://{bound}{HTTP_PATH}"),
             cancel,
-            task,
+            ended,
         })
     }
 }
@@ -1167,7 +1210,9 @@ const INPUT_REQUIRED_SINCE: &str = "2026-07-28";
 pub struct HttpFrontEnd {
     url: String,
     cancel: CancellationToken,
-    task: JoinHandle<io::Result<()>>,
+    /// The server task's end, once it has: whether it panicked, and how
+    /// `shutdown` reports it.
+    ended: tokio::sync::watch::Receiver<Option<(bool, Result<(), FrontEndError>)>>,
 }
 
 impl HttpFrontEnd {
@@ -1178,9 +1223,24 @@ impl HttpFrontEnd {
 
     /// Stops accepting requests, ends every session and waits for the
     /// server to finish.
-    pub async fn shutdown(self) -> Result<(), FrontEndError> {
+    pub async fn shutdown(mut self) -> Result<(), FrontEndError> {
         self.cancel.cancel();
-        http_ended(self.task.await)
+        match self.ended.wait_for(Option::is_some).await {
+            Ok(ended) => ended.as_ref().map_or(Ok(()), |(_, said)| said.clone()),
+            Err(_) => Err(FrontEndError("HTTP server task: it ended early".to_owned())),
+        }
+    }
+
+    /// The server task's end: `true` when it panicked. A member of
+    /// `serve`'s set (#385, row 3): its end before the stop ends `serve`.
+    pub fn ended(&self) -> impl Future<Output = bool> + Send + 'static {
+        let mut ended = self.ended.clone();
+        async move {
+            match ended.wait_for(Option::is_some).await {
+                Ok(ended) => ended.as_ref().is_some_and(|(panicked, _)| *panicked),
+                Err(_) => false,
+            }
+        }
     }
 }
 

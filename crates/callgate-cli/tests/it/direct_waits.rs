@@ -109,8 +109,13 @@ impl Setup {
 
     /// As [`Setup::new`], with `more` at the end of the config.
     fn with(mode: &str, short_wait: &str, more: &str) -> Setup {
+        Setup::serving(&svc(), mode, short_wait, more)
+    }
+
+    /// As [`Setup::with`], in front of the server `scenario`.
+    fn serving(scenario: &Scenario, mode: &str, short_wait: &str, more: &str) -> Setup {
         let dir = tempfile::tempdir().expect("dir");
-        let svc = StdioMock::new(&svc());
+        let svc = StdioMock::new(scenario);
         let config = format!(
             "version = 1\n\n[expose]\nmode = {mode:?}\n\n[journal]\nstore = {journal:?}\n\n\
              [secrets]\nbackend = \"env\"\n\n\
@@ -570,6 +575,84 @@ fn waiting(answer: &Value) -> (String, String) {
             .to_owned()
     };
     (text("run_id"), text("approval_id"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_589_a_killed_serves_one_call_run_resumes_at_the_first_resume_run() {
+    // #589, criteria 2 and 4, for a one-call run (#390): `serve` A is
+    // killed (SIGKILL) while the refund waits live for its approval, inside
+    // the short wait, and the request is approved. A's lock ended with it,
+    // so the next `serve` resumes the run at the first `resume_run` after
+    // the answer, the clock not moved, once the operating system has let go
+    // of A's lock (`until_let_go`). The refund is sent once.
+    let setup = Setup::new("code", "5m");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let (mut child, client) = setup.serve_with(&[clock_env]).await;
+    let pending = {
+        let waiting = refund(&client, Some("c1"), "o-1");
+        tokio::pin!(waiting);
+        tokio::select! {
+            answer = &mut waiting => panic!("answered within the short wait: {answer}"),
+            pending = setup.wait_pending(1) => pending,
+        }
+    };
+    let id = pending[0]["id"].as_str().expect("id").to_owned();
+    let run = pending[0]["run_id"].as_str().expect("run_id").to_owned();
+    child.start_kill().expect("kill serve");
+    let _ = child.wait().await;
+    drop(client);
+    assert_eq!(setup.called("refund"), 0, "sent before its approval");
+    crate::support::until_let_go(setup.path(), &run).await;
+
+    setup.approve_at(&id, &clock).await;
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let resumed = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert!(refunded(&resumed), "{resumed}");
+    assert_eq!(setup.called("refund"), 1, "the refund");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_589_a_one_call_run_killed_under_its_claim_is_taken_over_at_once() {
+    // #589, criterion 4's second bullet for a one-call run (finding 2 of the
+    // tester's read 8113584578): a one-call run, stored past its short wait
+    // and approved, is resumed by `serve` A, which is killed (SIGKILL) while
+    // the transfer is sent and not answered (it answers after 5 s). A's
+    // claim's lease is in force. The next `resume_run`, the clock not moved,
+    // takes the run at once: `unknown_outcome`, the transfer sent once.
+    let setup = Setup::with("code", "0s", TRANSFERS_ASK);
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let env = [("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"))];
+    let (child, client) = setup.serve_with(&env).await;
+    let (run, id) = waiting(&call_tool(&client, Some("c1"), "svc.transfer", json!({})).await);
+    stop(child, client).await;
+    setup.approve_at(&id, &clock).await;
+    let (mut child, client) = setup.serve_with(&env).await;
+    {
+        let resumed = resume_run(&client, Some("c1"), &run);
+        tokio::pin!(resumed);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while setup.called("transfer") == 0 {
+            tokio::select! {
+                answer = resumed.as_mut() => panic!("the resume answered before its transfer was out: {answer}"),
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+            assert!(Instant::now() < deadline, "the transfer was never sent");
+        }
+    }
+    child.start_kill().expect("kill serve");
+    let _ = child.wait().await;
+    drop(client);
+    crate::support::until_let_go(setup.path(), &run).await;
+
+    let (child, client) = setup.serve_with(&env).await;
+    let next = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&next), "unknown_outcome", "{next}");
+    assert_eq!(setup.called("transfer"), 1, "the transfer was sent again");
 }
 
 /// Whether `answer` is the refund's result, not an error.
@@ -3266,8 +3349,13 @@ async fn app_006_a_live_run_that_cannot_read_its_end_is_not_answered_as_waiting(
     let holds = setup.path().join("holds");
     std::fs::create_dir(&holds).expect("the holds directory");
     let hook = format!("hold:run_stopping:{}", holds.display());
+    let (reads, reads_file) = reads_fail_env(setup.path());
     let (child, client) = setup
-        .serve_with(&[clock_env, ("CALLGATE_TEST_STORE", &hook)])
+        .serve_with(&[
+            clock_env,
+            ("CALLGATE_TEST_STORE", &hook),
+            (reads, reads_file.as_str()),
+        ])
         .await;
     let (other, joiner) = setup.serve_with(&[clock_env]).await;
     let execute = |client| {
@@ -3317,14 +3405,7 @@ async fn app_006_a_live_run_that_cannot_read_its_end_is_not_answered_as_waiting(
     };
     stop(other, joiner).await;
     stop(child, client).await;
-    let restored = update_entries(
-        setup.path(),
-        "UPDATE journal_entries SET kind = substr(kind, 9) WHERE run_id = ?1 \
-         AND kind LIKE 'unknown_%'",
-        &run,
-    )
-    .await;
-    assert_eq!(restored, 1, "{kind:?}: the entry was not put back");
+    std::fs::remove_file(reads_fail(setup.path())).expect("the reads work again");
     assert_eq!(code_of(&live), "journal_error", "{kind:?}: {live}");
     assert!(
         text_of(&live).contains(STORE_UNAVAILABLE),
@@ -4385,12 +4466,6 @@ async fn app_002_i2_a_one_call_resume_landing_after_the_stop_began_claims_nothin
         let id = pending[0]["id"].as_str().expect("an id").to_owned();
         let run = pending[0]["run_id"].as_str().expect("a run id").to_owned();
         setup.suspended(&run).await;
-        crate::approval_mcp::wait_until_stored_and_free(
-            &setup.path().join("journal.db"),
-            &run,
-            &asked,
-        )
-        .await;
         let peer = client.peer().clone();
         let approving = retry(direct_refund("o-1"), &state, approve());
         let landing = tokio::spawn(async move { peer.call_tool_once(approving).await });
@@ -5762,11 +5837,12 @@ enum EndFault {
     /// The chain cannot be read, so whether the run ended already is not
     /// known: `journal_entries` is gone.
     ReadFails,
-    /// The chain cannot be read while writes still work: the run's first
-    /// entry's kind is one callgate does not know (the delta read of #466,
-    /// tests for item 3). Entries are append-only, so the change is made
-    /// with the store's update trigger dropped, and the trigger is put back
-    /// at once ([`update_entries`]).
+    /// The chain cannot be read while writes still work (the delta read of
+    /// #466, tests for item 3): the journal store's reads fail while the
+    /// file [`reads_fail`] names exists, and its writes go on. A real store
+    /// failure (#498): an entry that does not decode is a chain that cannot
+    /// be trusted, not one that cannot be read. `serve` gets the hook from
+    /// [`reads_fail_env`].
     ReadFailsWritesWork,
 }
 
@@ -5787,17 +5863,26 @@ impl EndFault {
                 rename_table(dir, "journal_entries", "journal_entries_gone").await;
             }
             Self::ReadFailsWritesWork => {
-                let changed = update_entries(
-                    dir,
-                    "UPDATE journal_entries SET kind = 'unknown_' || kind WHERE run_id = ?1 \
-                     AND idx = (SELECT MIN(idx) FROM journal_entries WHERE run_id = ?1)",
-                    run,
-                )
-                .await;
-                assert_eq!(changed, 1, "{what}: no entry of {run}");
+                let _ = run;
+                std::fs::write(reads_fail(dir), b"").unwrap_or_else(|e| panic!("{what}: {e}"));
             }
         }
     }
+}
+
+/// The file whose presence makes the journal store's reads fail, in a
+/// `serve` started with [`reads_fail_env`] (#498).
+fn reads_fail(dir: &Path) -> std::path::PathBuf {
+    dir.join("reads-fail")
+}
+
+/// `CALLGATE_TEST_READS_FAIL` for a `serve` of `dir`: its journal store's
+/// reads fail while [`reads_fail`] exists, its writes go on.
+fn reads_fail_env(dir: &Path) -> (&'static str, String) {
+    (
+        "CALLGATE_TEST_READS_FAIL",
+        reads_fail(dir).to_str().expect("a UTF-8 path").to_owned(),
+    )
 }
 
 /// Item 3 of the review of #466: the journal fails under a claimer
@@ -5838,8 +5923,13 @@ async fn app_006_a_claimer_whose_end_is_not_stored_keeps_nothing_and_the_next_en
     let holds = setup.path().join("holds");
     std::fs::create_dir(&holds).expect("the holds directory");
     let hook = format!("hold:run_ending:{}", holds.display());
+    let (reads, reads_file) = reads_fail_env(setup.path());
     let (child, client) = setup
-        .serve_with(&[clock_env, ("CALLGATE_TEST_STORE", &hook)])
+        .serve_with(&[
+            clock_env,
+            ("CALLGATE_TEST_STORE", &hook),
+            (reads, reads_file.as_str()),
+        ])
         .await;
     remove_request(setup.path(), &id).await;
     let first = if matches!(fault, EndFault::WriteFails) {
@@ -5863,14 +5953,7 @@ async fn app_006_a_claimer_whose_end_is_not_stored_keeps_nothing_and_the_next_en
             rename_table(setup.path(), "journal_entries_gone", "journal_entries").await;
         }
         EndFault::ReadFailsWritesWork => {
-            let restored = update_entries(
-                setup.path(),
-                "UPDATE journal_entries SET kind = substr(kind, 9) WHERE run_id = ?1 \
-                 AND kind LIKE 'unknown_%'",
-                &run,
-            )
-            .await;
-            assert_eq!(restored, 1, "{what}: the entry was not put back");
+            std::fs::remove_file(reads_fail(setup.path())).expect("the reads work again");
         }
     }
     let row = stored_row(setup.path(), &run).await;
@@ -5903,15 +5986,21 @@ async fn app_006_a_claimer_whose_end_is_not_stored_keeps_nothing_and_the_next_en
 }
 
 /// Item 4 of the review of #466: a batch of two, its row claimed by a
-/// claimer that stopped, its lease past. The request the client was not
-/// handed cannot be read (its row's state is not one callgate knows).
-/// The retry that approves the other claims the run: a request that
-/// cannot be read is no go-ahead, so the run is given back, unended, and
-/// the retry is answered `store_unavailable`. Nothing is sent: before,
-/// the replay went on and the approved refund was sent.
+/// claimer that stopped, its lease past. The retry approves the request the
+/// client was handed and is held at `claim_take`; the other cannot be read
+/// then. It is no go-ahead, so nothing is sent and nothing ended: before,
+/// the replay went on and the approved refund was sent. When the store cannot
+/// be read, with both approved, the retry is answered `store_unavailable` and
+/// gives the run back; when the other's row alone is damaged it still waits,
+/// by its columns, and the retry says so and claims nothing (#588).
+#[rstest::rstest]
+#[case::store(false, "journal_error")]
+#[case::row(true, "approval_pending")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn app_006_a_retry_whose_sibling_request_cannot_be_read_sends_nothing_and_gives_the_run_back()
-{
+async fn app_006_a_retry_whose_sibling_request_cannot_be_read_sends_nothing_and_gives_the_run_back(
+    #[case] row: bool,
+    #[case] code: &str,
+) {
     let setup = Setup::mcp("code", "0s");
     let (child, client) = setup.serve_answering().await;
     let asked = input_required(once(&client, execute(TWO_REFUNDS)).await);
@@ -5926,35 +6015,53 @@ async fn app_006_a_retry_whose_sibling_request_cannot_be_read_sends_nothing_and_
         message.contains("o-2"),
         "the client is handed one request: {message}"
     );
-    let unreadable = if message.contains("o-1") {
+    let sibling = if message.contains("o-1") {
         second
     } else {
         first
     };
-    let changed = edit_store(
-        setup.path(),
-        "UPDATE approvals SET data = json_set(data, '$.state', 'bogus') WHERE approval_id = ?1",
-        &[&unreadable],
-    )
-    .await;
-    assert_eq!(changed, 1, "no request {unreadable}");
     claimed_by_a_stopped_claimer(setup.path(), &run_id).await;
-    let (child, client) = setup.serve_answering().await;
-    let retried = complete(once(&client, retry(execute(TWO_REFUNDS), &state, approve())).await);
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:claim_take:{}", holds.display());
+    if row {
+        damaged_request(setup.path(), &sibling).await;
+    } else {
+        setup.approve(&sibling).await;
+    }
+    let hooks: &[(&str, &str)] = if row {
+        &[]
+    } else {
+        &[("CALLGATE_TEST_STORE", &hook)]
+    };
+    let (child, client) = setup.serve_answering_with(hooks).await;
+    let retried = {
+        let retried = async {
+            let answer = once(&client, retry(execute(TWO_REFUNDS), &state, approve())).await;
+            serde_json::to_value(complete(answer)).expect("json")
+        };
+        tokio::pin!(retried);
+        if !row {
+            until_held(&mut retried, &holds, "claim_take").await;
+            requests_unreadable(setup.path()).await;
+            std::fs::write(holds.join("claim_take-release"), b"").expect("release");
+        }
+        retried.await
+    };
     stop_answering(child, client).await;
-    let retried = serde_json::to_value(retried).expect("json");
-    assert_eq!(code_of(&retried), "journal_error", "{retried}");
-    assert!(
+    assert_eq!(code_of(&retried), code, "{retried}");
+    assert_eq!(
         text_of(&retried).contains(STORE_UNAVAILABLE),
-        "not store_unavailable: {retried}"
+        !row,
+        "store_unavailable, or not: {retried}"
     );
     assert_eq!(setup.called("refund"), 0, "a refund was sent");
     let ended = ends(setup.path(), &run_id).await;
     assert!(ended.is_empty(), "the run was ended: {ended:?}");
     assert_eq!(
         stored_row(setup.path(), &run_id).await,
-        Some((false, false)),
-        "the run was not given back, unended"
+        Some((false, row)),
+        "the run was not given back, or, with nothing claimed, left as it was"
     );
 }
 
@@ -6511,36 +6618,58 @@ async fn app_006_the_sweep_that_finds_an_end_in_the_chain_keeps_it_and_journals_
     assert_eq!(setup.called("refund"), 0, "{kind:?}: the refund was sent");
 }
 
-/// Makes request `approval_id` one that cannot be read: its state is one
-/// callgate does not know.
-async fn unreadable_request(dir: &Path, approval_id: &str) {
-    let changed = edit_store(
-        dir,
-        "UPDATE approvals SET data = json_set(data, '$.state', 'bogus') WHERE approval_id = ?1",
-        &[approval_id],
-    )
-    .await;
+/// Makes every read of a request fail in the store at `dir`, as a store that
+/// cannot be read does: the column its text is in goes by another name, till
+/// [`requests_readable`]. Not a damaged row, which the store reads, and which
+/// ends by its columns (#588).
+async fn requests_unreadable(dir: &Path) {
+    let away = "ALTER TABLE approvals RENAME COLUMN data TO data_away";
+    edit_store(dir, away, &[]).await;
+}
+
+/// Undoes [`requests_unreadable`].
+async fn requests_readable(dir: &Path) {
+    let back = "ALTER TABLE approvals RENAME COLUMN data_away TO data";
+    edit_store(dir, back, &[]).await;
+}
+
+/// Damages request `approval_id`'s row: its text no longer parses.
+async fn damaged_request(dir: &Path, approval_id: &str) {
+    let damage = "UPDATE approvals SET data = '{' WHERE approval_id = ?1";
+    let changed = edit_store(dir, damage, &[approval_id]).await;
     assert_eq!(changed, 1, "no request {approval_id}");
 }
 
 /// Item 4 of the review of #466, the delta read's tests, the one-call
 /// path: a one-call run whose request cannot be read is not sent and not
-/// ended. Its claimer (`resume_run`) gives the row back, untaken, and
-/// answers `store_unavailable`.
+/// ended, and its row stays untaken. When the store cannot be read its
+/// claimer (`resume_run`) answers `store_unavailable`. When the row alone is
+/// damaged it still waits, by its columns, and `resume_run` says so (#588).
+#[rstest::rstest]
+#[case::store(false, "journal_error")]
+#[case::row(true, "approval_pending")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn app_006_a_one_call_run_whose_request_cannot_be_read_sends_nothing_and_is_given_back() {
+async fn app_006_a_one_call_run_whose_request_cannot_be_read_sends_nothing_and_is_given_back(
+    #[case] row: bool,
+    #[case] code: &str,
+) {
     let setup = Setup::new("code", "0s");
     let (child, client) = setup.serve().await;
     let (run, id) = Stored::Call.store(&setup, &client).await;
     stop(child, client).await;
-    unreadable_request(setup.path(), &id).await;
     let (child, client) = setup.serve().await;
+    if row {
+        damaged_request(setup.path(), &id).await;
+    } else {
+        requests_unreadable(setup.path()).await;
+    }
     let resumed = resume_run(&client, Some("c1"), &run).await;
     stop(child, client).await;
-    assert_eq!(code_of(&resumed), "journal_error", "{resumed}");
-    assert!(
+    assert_eq!(code_of(&resumed), code, "{resumed}");
+    assert_eq!(
         text_of(&resumed).contains(STORE_UNAVAILABLE),
-        "not store_unavailable: {resumed}"
+        !row,
+        "store_unavailable, or not: {resumed}"
     );
     assert_eq!(setup.called("refund"), 0, "the refund was sent");
     assert!(
@@ -6592,7 +6721,6 @@ async fn app_006_a_run_whose_request_cannot_be_read_once_claimed_is_let_go_at_on
     let (_, state) = the_request(&asked);
     let pending = setup.wait_pending(1).await;
     let run = pending[0]["run_id"].as_str().expect("run_id").to_owned();
-    let id = pending[0]["id"].as_str().expect("id").to_owned();
     assert_eq!(pending[0]["kind"] == "plan", plan, "{what}: {pending:?}");
     stop_answering(child, client).await;
     if plan {
@@ -6611,7 +6739,7 @@ async fn app_006_a_run_whose_request_cannot_be_read_once_claimed_is_let_go_at_on
         };
         tokio::pin!(retried);
         until_held(&mut retried, &holds, "claim_take").await;
-        unreadable_request(setup.path(), &id).await;
+        requests_unreadable(setup.path()).await;
         std::fs::write(holds.join("claim_take-release"), b"").expect("release");
         retried.await
     };
@@ -6640,13 +6768,7 @@ async fn app_006_a_run_whose_request_cannot_be_read_once_claimed_is_let_go_at_on
     assert_eq!(lease, 0, "{what}: the claim's lease was not ended at once");
 
     // The request can be read again; the clock has not moved.
-    let readable = edit_store(
-        setup.path(),
-        "UPDATE approvals SET data = json_set(data, '$.state', 'approved') WHERE approval_id = ?1",
-        &[&id],
-    )
-    .await;
-    assert_eq!(readable, 1, "{what}: no request {id}");
+    requests_readable(setup.path()).await;
     let (child, client) = setup.serve_with(&[clock_env]).await;
     let next = resume_run(&client, None, &run).await;
     stop(child, client).await;
@@ -6703,22 +6825,6 @@ async fn app_006_a_script_claimed_with_no_worker_is_given_back_or_ended(#[case] 
         Some((false, false)),
         "the run was not given back, untaken: {resumed}"
     );
-}
-
-/// Runs `statement` on run `run_id`'s journal entries, which are
-/// append-only, with the store's update trigger dropped for it: the
-/// trigger is created again right after, as the store creates it.
-async fn update_entries(dir: &Path, statement: &'static str, run_id: &str) -> u64 {
-    edit_store(dir, "DROP TRIGGER journal_entries_no_update", &[]).await;
-    let changed = edit_store(dir, statement, &[run_id]).await;
-    edit_store(
-        dir,
-        "CREATE TRIGGER journal_entries_no_update BEFORE UPDATE ON journal_entries \
-         BEGIN SELECT RAISE(ABORT, 'journal entries are append-only'); END",
-        &[],
-    )
-    .await;
-    changed
 }
 
 /// Item 2 of the delta read of #466, its first bullet, built as the
@@ -7390,6 +7496,270 @@ async fn app_006_a_claimer_whose_state_does_not_open_over_a_broken_chain_ends_th
     assert_eq!(setup.called("refund"), usize::from(ended), "{what}");
 }
 
+/// #498, criteria 3 and 4: a stored run whose chain holds an entry that
+/// does not decode (its `kind` is one no build knows, as a later build or a
+/// damaged file could leave) is read and cannot be trusted: N8's case, not
+/// a store that cannot be read. Its claimer ends it once with
+/// `journal_error`, the answer is kept for the next resume, and nothing is
+/// sent; when an entry that does decode is its `run_finished`, the run has
+/// ended already and its claimer journals no other end. Before #498 the
+/// run read as `store_unavailable` on every resume and never ended.
+#[rstest::rstest]
+#[case::script(Stored::Script, false)]
+#[case::script_ended(Stored::Script, true)]
+#[case::plan(Stored::Plan, false)]
+#[case::plan_ended(Stored::Plan, true)]
+#[case::call(Stored::Call, false)]
+#[case::call_ended(Stored::Call, true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_resume_over_an_entry_that_does_not_decode_ends_the_run_once(
+    #[case] kind: Stored,
+    #[case] ended: bool,
+) {
+    let what = format!("{kind:?}, ended: {ended}");
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    setup.approve(&id).await;
+    if ended {
+        let (child, client) = setup.serve().await;
+        let answer = resume_run(&client, Some("c1"), &run).await;
+        stop(child, client).await;
+        assert_ne!(answer["isError"], json!(true), "{what}: {answer}");
+        claimed_by_a_stopped_claimer(setup.path(), &run).await;
+    }
+    assert_eq!(
+        ends(setup.path(), &run).await.len(),
+        usize::from(ended),
+        "{what}: the ends before"
+    );
+    entry_that_does_not_decode(setup.path(), &run).await;
+    let (child, client) = setup.serve().await;
+    let next = resume_run(&client, Some("c1"), &run).await;
+    let second = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&next), "journal_error", "{what}: {next}");
+    assert!(
+        !text_of(&next).contains(STORE_UNAVAILABLE),
+        "{what}: read as a store that cannot be read: {next}"
+    );
+    assert_eq!(
+        second["structuredContent"], next["structuredContent"],
+        "{what}: the second asker's answer"
+    );
+    let ends = ends(setup.path(), &run).await;
+    assert_eq!(ends.len(), 1, "{what}: {ends:?}");
+    if !ended {
+        assert_eq!(ends[0]["code"], "journal_error", "{what}: {ends:?}");
+    }
+    assert_eq!(
+        stored_row(setup.path(), &run).await,
+        Some((true, true)),
+        "{what}: the row does not keep the answer"
+    );
+    assert_eq!(setup.called("refund"), usize::from(ended), "{what}");
+}
+
+/// #498, criterion 3, with the run's last entry the one that does not
+/// decode (U2 of the mutants named in the PR). The entries before it still
+/// make a chain that verifies and holds no end, so only the count of
+/// entries that did not decode tells this run from an open one: read as
+/// open, its claimer would replay the script and send the approved call.
+/// It ends once with `journal_error`, as the first entry's case does, and
+/// nothing is sent.
+#[rstest::rstest]
+#[case::script(Stored::Script)]
+#[case::plan(Stored::Plan)]
+#[case::call(Stored::Call)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_resume_over_a_last_entry_that_does_not_decode_ends_the_run_once(
+    #[case] kind: Stored,
+) {
+    let what = format!("{kind:?}");
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    setup.approve(&id).await;
+    assert_eq!(
+        ends(setup.path(), &run).await.len(),
+        0,
+        "{what}: an end before"
+    );
+    last_entry_that_does_not_decode(setup.path(), &run).await;
+    let (child, client) = setup.serve().await;
+    let next = resume_run(&client, Some("c1"), &run).await;
+    let second = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&next), "journal_error", "{what}: {next}");
+    assert_eq!(
+        second["structuredContent"], next["structuredContent"],
+        "{what}: the second asker's answer"
+    );
+    let ends = ends(setup.path(), &run).await;
+    assert_eq!(ends.len(), 1, "{what}: {ends:?}");
+    assert_eq!(ends[0]["code"], "journal_error", "{what}: {ends:?}");
+    // Nit 4 of tester 2's read of #530: the answer is kept for the next
+    // resume, as in the first entry's case.
+    assert_eq!(
+        stored_row(setup.path(), &run).await,
+        Some((true, true)),
+        "{what}: the row does not keep the answer"
+    );
+    assert_eq!(setup.called("refund"), 0, "{what}: the call was sent");
+}
+
+/// The head rule of the architect's answer on #530 (8085005356): a run
+/// whose last stored row has a `hash` that does not decode (a BLOB, which
+/// SQLite keeps in a `TEXT` column). Its claimer ends it once with
+/// `journal_error`; the end is stored at the next index, its `prev_hash`
+/// the marker `undecodable`; the next claimer journals nothing and gets the
+/// same answer; nothing is sent.
+#[rstest::rstest]
+#[case::script(Stored::Script)]
+#[case::plan(Stored::Plan)]
+#[case::call(Stored::Call)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_resume_over_a_last_hash_that_does_not_decode_ends_the_run_once(
+    #[case] kind: Stored,
+) {
+    let what = format!("{kind:?}");
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    setup.approve(&id).await;
+    let last = last_hash_that_does_not_decode(setup.path(), &run).await;
+    let (child, client) = setup.serve().await;
+    let next = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&next), "journal_error", "{what}: {next}");
+    let (child, client) = setup.serve().await;
+    let again = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(
+        again["structuredContent"], next["structuredContent"],
+        "{what}: the next claimer's answer"
+    );
+    let ends = ends(setup.path(), &run).await;
+    assert_eq!(ends.len(), 1, "{what}: {ends:?}");
+    assert_eq!(ends[0]["code"], "journal_error", "{what}: {ends:?}");
+    assert_eq!(
+        end_place(setup.path(), &run).await,
+        vec![(last + 1, Some("undecodable".to_owned()))],
+        "{what}: where the end is"
+    );
+    assert_eq!(setup.called("refund"), 0, "{what}: the call was sent");
+}
+
+/// Makes the `hash` of run `run_id`'s last journal entry a BLOB, and says
+/// that entry's index.
+async fn last_hash_that_does_not_decode(dir: &Path, run_id: &str) -> i64 {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("journal.db")))
+        .await
+        .expect("open the store");
+    sqlx::query("DROP TRIGGER IF EXISTS journal_entries_no_update")
+        .execute(&pool)
+        .await
+        .expect("drop the trigger");
+    let last: i64 = sqlx::query_scalar("SELECT MAX(idx) FROM journal_entries WHERE run_id = ?1")
+        .bind(run_id)
+        .fetch_one(&pool)
+        .await
+        .expect("the last index");
+    let changed = sqlx::query(
+        "UPDATE journal_entries SET hash = CAST(hash AS BLOB) WHERE run_id = ?1 AND idx = ?2",
+    )
+    .bind(run_id)
+    .bind(last)
+    .execute(&pool)
+    .await
+    .expect("change the journal")
+    .rows_affected();
+    pool.close().await;
+    assert_eq!(changed, 1, "run {run_id} has no entry");
+    last
+}
+
+/// The index and `prev_hash` of each of run `run_id`'s `run_finished`
+/// entries, as stored.
+async fn end_place(dir: &Path, run_id: &str) -> Vec<(i64, Option<String>)> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let rows: Vec<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT idx, prev_hash FROM journal_entries \
+         WHERE run_id = ?1 AND kind = 'run_finished' ORDER BY idx",
+    )
+    .bind(run_id)
+    .fetch_all(&pool)
+    .await
+    .expect("the run's ends");
+    pool.close().await;
+    rows
+}
+
+/// Makes run `run_id`'s last journal entry one that does not decode, as
+/// [`entry_that_does_not_decode`] does its first.
+async fn last_entry_that_does_not_decode(dir: &Path, run_id: &str) {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("journal.db")))
+        .await
+        .expect("open the store");
+    sqlx::query("DROP TRIGGER IF EXISTS journal_entries_no_update")
+        .execute(&pool)
+        .await
+        .expect("drop the trigger");
+    let changed = sqlx::query(
+        "UPDATE journal_entries SET kind = 'a_kind_of_a_later_build' \
+         WHERE run_id = ?1 \
+         AND idx = (SELECT MAX(idx) FROM journal_entries WHERE run_id = ?1)",
+    )
+    .bind(run_id)
+    .execute(&pool)
+    .await
+    .expect("change the journal")
+    .rows_affected();
+    pool.close().await;
+    assert_eq!(changed, 1, "run {run_id} has no entry");
+}
+
+/// Makes run `run_id`'s first journal entry one that does not decode: its
+/// `kind` becomes one no build knows, its trigger dropped first, as a later
+/// build or anyone who can write the file could leave it.
+async fn entry_that_does_not_decode(dir: &Path, run_id: &str) {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("journal.db")))
+        .await
+        .expect("open the store");
+    sqlx::query("DROP TRIGGER IF EXISTS journal_entries_no_update")
+        .execute(&pool)
+        .await
+        .expect("drop the trigger");
+    let changed = sqlx::query(
+        "UPDATE journal_entries SET kind = 'a_kind_of_a_later_build' \
+         WHERE run_id = ?1 AND idx = 0",
+    )
+    .bind(run_id)
+    .execute(&pool)
+    .await
+    .expect("change the journal")
+    .rows_affected();
+    pool.close().await;
+    assert_eq!(changed, 1, "run {run_id} has no first entry");
+}
+
 /// Changes run `run_id`'s sealed state in the store, so it opens under no
 /// key.
 async fn state_does_not_open(dir: &Path, run_id: &str) {
@@ -7532,6 +7902,1465 @@ async fn app_006_an_ended_run_that_let_nothing_out_answers_unknown_run(#[case] s
         None,
         "{what}: its row"
     );
+}
+
+// --- #435: what a claimer that lost its claim can still write ------------------------------------
+
+/// Run `run_id`'s row in `suspended`: whether it keeps an answer, whether
+/// it is taken, and its claimer. `None` once the row is gone.
+async fn row_kept_taken_claimer(dir: &Path, run_id: &str) -> Option<(bool, bool, Option<String>)> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let row: Option<(bool, bool, Option<String>)> = sqlx::query_as(
+        "SELECT answer IS NOT NULL, taken != 0, claimer FROM suspended WHERE run_id = ?1",
+    )
+    .bind(run_id)
+    .fetch_optional(&pool)
+    .await
+    .expect("read the row");
+    pool.close().await;
+    row
+}
+
+/// Run `run_id`'s journal entries, checked to verify as one chain.
+async fn verified_chain(dir: &Path, run_id: &str) -> Vec<callgate_journal::Entry> {
+    let entries: Vec<callgate_journal::Entry> = journal_entries(dir)
+        .await
+        .into_iter()
+        .filter(|entry| entry.run_id == run_id)
+        .collect();
+    callgate_journal::verify_chain(&entries)
+        .unwrap_or_else(|error| panic!("run {run_id}'s chain does not verify: {error:?}"));
+    entries
+}
+
+/// A script stored at its plan whose run, once the plan is approved, asks
+/// again: the refund in the loop is not one of the plan's sites, so it asks
+/// when it runs, and its run is stored again with that request.
+const PLANNED_THEN_ASKS: &str = "svc.ping()\nsvc.refund(order='o-1')\nfor _ in range(1):\n    svc.refund(order='o-2')\nprint('done')\n";
+
+/// #435 part 1, criterion 1, a script's run: a claimer whose claim was
+/// taken, and whose run another claimer ended, stores nothing.
+///
+/// A script waits at its plan, stored; the plan is approved. Claimer A (a
+/// second `serve`) claims the run and holds at `plan_grants_made`, before
+/// its script runs. The run's chain is then broken, and the test clock
+/// passes A's whole lease. Claimer B (a third `serve`) claims the run,
+/// reads the broken chain, ends it `journal_error` and keeps that answer on
+/// the row. A goes on: its script runs and its loop's refund asks, so A
+/// stores the run again with that request. Before the fix that store is an
+/// unconditional upsert: the row is untaken again, with no answer, and
+/// waits on A's request.
+///
+/// Required: A's store stores nothing. The row keeps B's answer, stays
+/// taken by B and cannot be claimed, and a later `resume_run` (a fourth
+/// `serve`) gets the kept end, `journal_error`. One end is journaled.
+///
+/// `stalled` (the architect's ruling 8071687321, point 1): A's `serve`
+/// reads a clock that stands still at 0 s, a fair model of a process
+/// stalled between its last check of its lease (`send_window`) and the
+/// store's write, such as a journal flush up to `write_timeout` or a
+/// stopped process. The store's write does not read the storer's clock,
+/// so A stores the run again; red before the fix. `own_clock` is the
+/// guard: A reads the clock B reads, `send_window` stops A before any
+/// store, and it passes before the fix and must keep passing.
+///
+/// A one-call run is not stored again by a claimer: its call, decided again,
+/// reads the request it stored, and a run with an open request is not
+/// claimed (see `app_002_c_v_...`). So criterion 1's one-call case has no
+/// store to place; part 3's test covers a one-call claimer's end.
+#[rstest::rstest]
+#[case::stalled(true)]
+#[case::own_clock(false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_claimer_that_lost_its_claim_stores_nothing_over_the_end(#[case] stalled: bool) {
+    let what = if stalled {
+        "A's clock stands still"
+    } else {
+        "one clock"
+    };
+    let setup = Setup::new("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let clock_a = setup.path().join("clock-a");
+    set_clock(&clock_a, 0);
+    let a_clock_env = if stalled {
+        (
+            "CALLGATE_TEST_CLOCK",
+            clock_a.to_str().expect("a UTF-8 path"),
+        )
+    } else {
+        clock_env
+    };
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let stored = call_within(
+        PAST_THE_SHORT_WAIT,
+        &client,
+        Some("c1"),
+        "execute_code",
+        json!({"code": PLANNED_THEN_ASKS}),
+    )
+    .await;
+    stop(child, client).await;
+    let (run, plan) = waiting(&stored);
+    let pending = setup.pending().await;
+    assert_eq!(request(&pending, &plan)["kind"], "plan", "{pending:?}");
+    setup.approve_at(&plan, &clock).await;
+
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:plan_grants_made:{}", holds.display());
+    let (a_child, a_client) = setup
+        .serve_with(&[a_clock_env, ("CALLGATE_TEST_STORE", &hook)])
+        .await;
+    let (a_answer, b_answer) = {
+        let a = resume_run(&a_client, Some("c1"), &run);
+        tokio::pin!(a);
+        until_held(&mut a, &holds, "plan_grants_made").await;
+        break_chain(setup.path(), &run).await;
+        // Past A's whole lease: a script's 60 s to start, its wall time and
+        // the 30 s grace.
+        set_clock(&clock, 600);
+        let (b_child, b_client) = setup.serve_with(&[clock_env]).await;
+        let b = resume_run(&b_client, Some("c1"), &run).await;
+        stop(b_child, b_client).await;
+        std::fs::write(holds.join("plan_grants_made-release"), b"").expect("release");
+        (a.await, b)
+    };
+    stop(a_child, a_client).await;
+    let row = row_kept_taken_claimer(setup.path(), &run).await;
+
+    let (c_child, c_client) = setup.serve_with(&[clock_env]).await;
+    let later = resume_run(&c_client, Some("c1"), &run).await;
+    stop(c_child, c_client).await;
+
+    assert_eq!(code_of(&b_answer), "journal_error", "{what}: B: {b_answer}");
+    assert_ne!(
+        code_of(&a_answer),
+        "approval_pending",
+        "{what}: A stored the run again after B ended it: {a_answer}"
+    );
+    let (kept, taken, claimer) =
+        row.unwrap_or_else(|| panic!("{what}: the row is gone; A: {a_answer}"));
+    assert!(
+        kept && taken,
+        "{what}: A's store wrote over B's end: kept {kept}, taken {taken}, \
+         claimer {claimer:?}; A: {a_answer}"
+    );
+    assert_eq!(
+        code_of(&later),
+        "journal_error",
+        "{what}: a later resume_run did not get the kept end: {later}"
+    );
+    let ends = ends(setup.path(), &run).await;
+    assert_eq!(ends.len(), 1, "{what}: {ends:?}");
+    assert_eq!(ends[0]["code"], "journal_error", "{what}: {ends:?}");
+}
+
+/// A script whose asking refund runs first, then a call that needs no
+/// approval: the call after the wait. The refund sits in a loop of one, so
+/// the plan the preview asks for first does not cover it and it asks when
+/// it runs; an error at the refund does not stop the script.
+const ASKS_THEN_SENDS: &str = "for _ in range(1):\n    try:\n        svc.refund(order='o-1')\n    \
+    except Exception as error:\n        print('refund', len(str(error)))\n\
+    svc.send(to='after')\nprint('done')\n";
+
+/// #435 part 2, criterion 4: a live run whose wait ends `Unavailable`
+/// while its row is stored either claims the row before it goes on, or
+/// does not go on.
+///
+/// The live run (A, a 30 s short wait) has its plan approved and runs; its
+/// refund asks, stores the run with the refund's request and waits for it.
+/// The store can then read no request, so A's wait ends `Unavailable`.
+/// A is held at its next call (`script_call`, the `send`), if it goes on.
+/// The request is put back and approved, and a second `serve` sends
+/// `resume_run`. Then A goes on.
+///
+/// Required: exactly one of the two runs the rest of the script. The
+/// downstream server receives `send` once and the refund at most once, and
+/// the journal has one `run_finished`. Before the fix A's arm does not
+/// claim, so the resume claims the row and replays the run while A runs it
+/// too.
+///
+/// The approval and B come past A's `live_until_ms` on the test clock
+/// (600 s): a stall longer than the run's wall time, the short wait and the
+/// grace (the architect's ruling 8071687321, point 2). On one clock F2
+/// (`may_run`, `script.rs`) stops B: traced at `ca6859b9`, A's wait ends
+/// `Unavailable` and A goes on (the refund `approval_unavailable`, then
+/// `send ok`), and B's `resume_run` answers `run_resuming` ("still running
+/// in a callgate process"), because B's now is before the row's
+/// `live_until_ms`. So F2 narrows the window and does not close it: past
+/// `live_until_ms`, before the fix, `send` reaches the server twice and A
+/// and B each answer the whole output.
+///
+/// The stage `script_call` holds every batch of a script's calls: the
+/// refund's is let by until its request is pending, then the hold is armed
+/// again for the `send`'s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_live_run_whose_wait_ends_unavailable_runs_its_rest_once() {
+    let setup = Setup::new("code", "30s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:script_call:{}", holds.display());
+    let (held, release) = (
+        holds.join("script_call-held"),
+        holds.join("script_call-release"),
+    );
+    let (a_child, a_client) = setup
+        .serve_with(&[clock_env, ("CALLGATE_TEST_STORE", &hook)])
+        .await;
+    let (a_answer, resumed, run, went_on) = {
+        let a = call_within(
+            LIMIT,
+            &a_client,
+            Some("c1"),
+            "execute_code",
+            json!({"code": ASKS_THEN_SENDS}),
+        );
+        tokio::pin!(a);
+        // The plan is approved; A runs to its refund's call.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut approved = std::collections::BTreeSet::new();
+        while !held.exists() {
+            tokio::select! {
+                answer = a.as_mut() => panic!("A answered before its refund: {answer}"),
+                () = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+            for request in setup.pending().await {
+                if request["kind"] == "plan"
+                    && let Some(id) = request["id"].as_str()
+                    && approved.insert(id.to_owned())
+                {
+                    setup.approve_at(id, &clock).await;
+                }
+            }
+            assert!(Instant::now() < deadline, "A never reached its refund");
+        }
+        // The refund's call goes by, until its request is pending and its
+        // run stored; A then waits for it, so no call reaches the hold
+        // until the hold is armed again.
+        std::fs::remove_file(&held).expect("re-arm");
+        std::fs::write(&release, b"").expect("release the refund");
+        let request = loop {
+            tokio::select! {
+                answer = a.as_mut() => panic!("A answered before its request was pending: {answer}"),
+                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+            if let Some(request) = setup
+                .pending()
+                .await
+                .into_iter()
+                .find(|request| request["kind"] != "plan")
+            {
+                break request;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the refund's request was never pending"
+            );
+        };
+        std::fs::remove_file(&release).expect("arm the hold for the next call");
+        let id = request["id"].as_str().expect("id").to_owned();
+        let run = request["run_id"].as_str().expect("run_id").to_owned();
+        assert!(
+            row_kept_taken_claimer(setup.path(), &run).await.is_some(),
+            "A waits with no stored row"
+        );
+        // A's wait reads the request and cannot: `Unavailable`.
+        requests_unreadable(setup.path()).await;
+        // A goes on to its `send` and is held there, or answers: it does
+        // not go on.
+        let mut a_answer = None;
+        while !held.exists() {
+            tokio::select! {
+                answer = a.as_mut() => { a_answer = Some(answer); break; }
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+            assert!(Instant::now() < deadline, "A neither went on nor answered");
+        }
+        let went_on = a_answer.is_none();
+        // The request is readable again, and approved.
+        requests_readable(setup.path()).await;
+        // Past A's `live_until_ms`: a stall longer than the run's wall time,
+        // the short wait and the grace.
+        set_clock(&clock, 600);
+        setup.approve_at(&id, &clock).await;
+        // A second `serve` resumes the run while A is held; A goes on once
+        // the resume answered, or after 10 s if the resume waits for A.
+        let (b_child, b_client) = setup.serve_with(&[clock_env]).await;
+        let resumed = {
+            let b = resume_run(&b_client, Some("c1"), &run);
+            tokio::pin!(b);
+            let answered = tokio::time::timeout(Duration::from_secs(10), b.as_mut()).await;
+            std::fs::write(&release, b"").expect("release A");
+            match answered {
+                Ok(answer) => answer,
+                Err(_) => b.await,
+            }
+        };
+        stop(b_child, b_client).await;
+        let a_answer = match a_answer {
+            Some(answer) => answer,
+            None => a.await,
+        };
+        (a_answer, resumed, run, went_on)
+    };
+    stop(a_child, a_client).await;
+    let ends = ends(setup.path(), &run).await;
+    assert_eq!(
+        setup.called("send"),
+        1,
+        "the rest of the script ran {} times; A went on: {went_on}\nA: {a_answer}\nresume: {resumed}",
+        setup.called("send")
+    );
+    assert!(
+        setup.called("refund") <= 1,
+        "the refund was sent twice; A went on: {went_on}\nA: {a_answer}\nresume: {resumed}"
+    );
+    assert_eq!(
+        ends.len(),
+        1,
+        "{ends:?}\nA went on: {went_on}\nA: {a_answer}\nresume: {resumed}"
+    );
+}
+
+/// #435 part 3 (the architect's comment 8050704202): a claimer that lost
+/// its claim cannot end the run.
+///
+/// A run stored at its refund's ask, approved. Claimer A (a second `serve`)
+/// resumes it, sends the refund, reaches its end and holds at `claim_held`:
+/// its check that the claim still holds said yes, and its end is not yet
+/// written. The test clock passes A's whole lease and grace. Claimer B (a
+/// third `serve`) claims the run, replays it from the chain and ends it,
+/// its answer kept on the row. A goes on and writes its end: before the
+/// fix, a second `run_finished`.
+///
+/// Required: A writes nothing. One `run_finished`, B's; B's answer on the
+/// row; the chain verifies; the refund sent once.
+#[rstest::rstest]
+#[case::script(Stored::Script)]
+#[case::call(Stored::Call)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_claimer_that_lost_its_claim_cannot_end_the_run(#[case] kind: Stored) {
+    let setup = Setup::new("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    setup.approve(&id).await;
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:claim_held:{}", holds.display());
+    let (a_child, a_client) = setup
+        .serve_with(&[clock_env, ("CALLGATE_TEST_STORE", &hook)])
+        .await;
+    let (a_answer, b_answer) = {
+        let a = resume_run(&a_client, Some("c1"), &run);
+        tokio::pin!(a);
+        until_held(&mut a, &holds, "claim_held").await;
+        // Past A's whole lease and grace: a script's 60 s to start, its
+        // wall time and the 30 s grace; a call's 60 s to send, the
+        // server's 60 s and the grace.
+        set_clock(&clock, 600);
+        let (b_child, b_client) = setup.serve_with(&[clock_env]).await;
+        let b = resume_run(&b_client, Some("c1"), &run).await;
+        stop(b_child, b_client).await;
+        std::fs::write(holds.join("claim_held-release"), b"").expect("release");
+        (a.await, b)
+    };
+    stop(a_child, a_client).await;
+    let ends = ends(setup.path(), &run).await;
+    let row = row_kept_taken_claimer(setup.path(), &run).await;
+    // B replays the run from the chain and ends it: a script completes; a
+    // one-call run whose call A sent answers `unknown_outcome` (the ruling
+    // on question 2 of #466).
+    match kind {
+        Stored::Call => assert_eq!(
+            code_of(&b_answer),
+            "unknown_outcome",
+            "{kind:?}: B: {b_answer}"
+        ),
+        _ => assert_ne!(b_answer["isError"], json!(true), "{kind:?}: B: {b_answer}"),
+    }
+    assert_eq!(
+        ends.len(),
+        1,
+        "{kind:?}: a claimer that lost its claim ended the run: {ends:?}\nA: {a_answer}\nB: {b_answer}"
+    );
+    let (kept, _, _) = row.unwrap_or_else(|| panic!("{kind:?}: the row is gone"));
+    assert!(kept, "{kind:?}: B's answer is not on the row");
+    verified_chain(setup.path(), &run).await;
+    assert_eq!(setup.called("refund"), 1, "{kind:?}: the refund");
+}
+
+/// The architect's ask on the merge `11bac11f` (8110415733 on #517): the
+/// end of a script its worker refused before running it (too deep, #495;
+/// past a pre-scan bound, #518) gives the run back to `lost_claim` when
+/// its end was not stored under its claim, by #519's rule. The site is new
+/// with #517, so #519's tests do not reach it.
+///
+/// A run stored at its plan, approved. Claimer A (a second `serve`)
+/// resumes it with a worker that refuses the script at once (too deep, or
+/// past a pre-scan bound), reaches the refusal's end and holds at
+/// `claim_held`: its check that the claim still holds said yes, and its
+/// end is not yet written. The test clock passes A's whole lease and
+/// grace. Claimer B (a third `serve`, the real worker) claims the run and
+/// runs its script; at that clock the plan's binding of the refund has
+/// expired, so the refund asks again and B stores the run, waiting. A
+/// goes on.
+///
+/// Required: A answers as for a run another process holds
+/// (`run_resuming`), never its refusal ("was not run"); no `run_finished`,
+/// A's or anyone's; the row is B's, waiting, with no answer kept; the chain
+/// verifies; nothing refunded.
+///
+/// Only a run stored at its plan reaches this end on a resume. A run
+/// stored at a call's ask runs its script again from the start, so a
+/// refusal ends it before the call that asked: that is the early end's
+/// answer (`replay_diverged`), which has its own `lost_claim` return.
+#[rstest::rstest]
+#[case::too_deep(
+    Stored::Plan,
+    json!({"type": "failed", "kind": "too_deep", "message": "22001", "line": null,
+           "partial_output": "", "limit": null})
+)]
+#[case::past_bound(
+    Stored::Plan,
+    json!({"type": "failed", "kind": "past_bound", "message": "nesting 201", "line": null,
+           "partial_output": "", "limit": null})
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_lost_claimer_whose_worker_refused_the_script_ends_nothing(
+    #[case] kind: Stored,
+    #[case] refusal: Value,
+) {
+    let setup = Setup::new("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    setup.approve(&id).await;
+    // The worker's run ends with its refusal: nothing after it, so the
+    // run's chain holds no message after its end for B's replay to meet.
+    let refusing = callgate_testkit::fake_worker::install_scripted(
+        setup.path(),
+        &[refusal, json!({"end": true})],
+    );
+    let refusing = refusing.to_str().expect("a UTF-8 path").to_owned();
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:claim_held:{}", holds.display());
+    let (a_child, a_client) = setup
+        .serve_with(&[
+            clock_env,
+            ("CALLGATE_TEST_STORE", &hook),
+            ("CALLGATE_WORKER", &refusing),
+        ])
+        .await;
+    let (a_answer, b_answer) = {
+        let a = resume_run(&a_client, Some("c1"), &run);
+        tokio::pin!(a);
+        until_held(&mut a, &holds, "claim_held").await;
+        // Past A's whole lease and grace, as in the test above.
+        set_clock(&clock, 600);
+        let (b_child, b_client) = setup.serve_with(&[clock_env]).await;
+        let b = resume_run(&b_client, Some("c1"), &run).await;
+        stop(b_child, b_client).await;
+        std::fs::write(holds.join("claim_held-release"), b"").expect("release");
+        (a.await, b)
+    };
+    stop(a_child, a_client).await;
+    let ends = ends(setup.path(), &run).await;
+    let row = row_kept_taken_claimer(setup.path(), &run).await;
+    assert_eq!(
+        code_of(&b_answer),
+        "approval_pending",
+        "{kind:?}: B: {b_answer}"
+    );
+    assert!(
+        !a_answer.to_string().contains("was not run"),
+        "{kind:?}: A answered its refusal, though its claim was lost: {a_answer}\nB: {b_answer}"
+    );
+    assert_eq!(
+        code_of(&a_answer),
+        "run_resuming",
+        "{kind:?}: A does not answer as for a run another process holds\nA: {a_answer}\nB: \
+         {b_answer}"
+    );
+    assert_eq!(
+        ends.len(),
+        0,
+        "{kind:?}: a claimer that lost its claim ended the run: {ends:?}\nA: {a_answer}\nB: {b_answer}"
+    );
+    let (kept, taken, claimer) = row.unwrap_or_else(|| panic!("{kind:?}: the row is gone"));
+    assert!(!kept, "{kind:?}: an answer is kept on the row B stored");
+    // B stored the run and let it go: a claimer that lost its claim marks
+    // nothing on a row it no longer holds.
+    assert!(!taken, "{kind:?}: the row B stored is taken");
+    assert_eq!(claimer, None, "{kind:?}: the row B stored has a claimer");
+    verified_chain(setup.path(), &run).await;
+    assert_eq!(setup.called("refund"), 0, "{kind:?}: the refund");
+}
+
+/// #435 part 4 (the architect's comment 8060881511, builder 1's read
+/// 8066592028 and the ruling 8071687321): a plan's `requestState` retry on
+/// a run that ended.
+///
+/// A 2026-07-28 client runs a script that asks for its plan. With a 30 s
+/// short wait the client is handed the plan's request (`input_required`)
+/// while the run waits for it live. The store can then read no request,
+/// so the wait ends `Unavailable`: the run ends, its `run_finished`
+/// journaled, and its request stays pending. The store reads again. A second
+/// `serve`, the first stopped so no answer is kept for the call, gets the
+/// client's `requestState` retry. Either a person answers the request
+/// first, through the CLI (`later`, builder 1's path), or the retry's own
+/// answer decides it. In the `identical_script` cases the client sends the
+/// same script again instead, with no `requestState`, once a person
+/// answered: a resubmission, which `Calls::join_planned` may join to the
+/// ended run. Before the fix `Scripts::run_planned` and
+/// `Calls::join_planned` do not look for the run's end: approved, the
+/// script runs under the ended run's id; denied, a second `run_finished`
+/// is written.
+///
+/// Required: the retry answers what the run's end says, with its code; the
+/// script does not run (no call reaches the server); and after the run's
+/// `run_finished` its chain holds no `run_started`, `call` or second
+/// `run_finished`. A resubmission's answer is not asserted (a new run that
+/// asks its plan again is as right as the end's answer); the rest is.
+#[rstest::rstest]
+#[case::approved_later(true, true, false)]
+#[case::denied_later(false, true, false)]
+#[case::approved_by_the_retry(true, false, false)]
+#[case::denied_by_the_retry(false, false, false)]
+#[case::approved_later_identical_script(true, true, true)]
+#[case::denied_later_identical_script(false, true, true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_plans_retry_on_a_run_that_ended_runs_nothing_and_ends_nothing(
+    #[case] approved: bool,
+    #[case] later: bool,
+    #[case] identical: bool,
+) {
+    let what = &format!(
+        "{}, {}{}",
+        if approved { "approved" } else { "denied" },
+        if later {
+            "by a person later"
+        } else {
+            "by the retry"
+        },
+        if identical {
+            ", the identical script sent again"
+        } else {
+            ""
+        }
+    );
+    let setup = Setup::mcp("code", "30s");
+    let (child, client) = setup.serve_answering().await;
+    let asked = input_required(once(&client, execute(PLANNED)).await);
+    let (message, state) = the_request(&asked);
+    assert!(
+        message.contains("Plan approval needed"),
+        "{what}: the client is handed the plan's request: {message}"
+    );
+    let pending = setup.wait_pending(1).await;
+    assert_eq!(pending[0]["kind"], "plan", "{what}: {pending:?}");
+    let id = pending[0]["id"].as_str().expect("id").to_owned();
+    let run = pending[0]["run_id"].as_str().expect("run_id").to_owned();
+    // The live wait reads the request and cannot: `Unavailable`.
+    requests_unreadable(setup.path()).await;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while ends(setup.path(), &run).await.is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "{what}: the plan's wait did not end on an unreadable request"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    stop_answering(child, client).await;
+    requests_readable(setup.path()).await;
+    let ended = ends(setup.path(), &run).await;
+    assert_eq!(ended.len(), 1, "{what}: {ended:?}");
+    assert_eq!(
+        crate::durable_resume::request_state(setup.path(), &id).await,
+        "pending",
+        "{what}: the ended run's request is still open to an answer"
+    );
+    if later {
+        if approved {
+            setup.approve(&id).await;
+        } else {
+            setup.deny(&id).await;
+        }
+    }
+    let response = if approved {
+        approve()
+    } else {
+        json!({"action": "accept", "content": {"answer": "deny"}})
+    };
+    let (child, client) = setup.serve_answering().await;
+    let (retried, code) = if identical {
+        let answer = once(&client, execute(PLANNED)).await;
+        (format!("{answer:?}"), None)
+    } else {
+        let answer = complete(once(&client, retry(execute(PLANNED), &state, response)).await);
+        let answer = serde_json::to_value(answer).expect("json");
+        let code = code_of(&answer).to_owned();
+        (answer.to_string(), Some(code))
+    };
+    stop_answering(child, client).await;
+    let after: Vec<callgate_journal::EntryKind> = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|entry| entry.run_id == run)
+        .map(|entry| entry.kind)
+        .skip_while(|kind| *kind != callgate_journal::EntryKind::RunFinished)
+        .skip(1)
+        .filter(|kind| {
+            matches!(
+                kind,
+                callgate_journal::EntryKind::RunStarted
+                    | callgate_journal::EntryKind::Call
+                    | callgate_journal::EntryKind::RunFinished
+            )
+        })
+        .collect();
+    assert_eq!(
+        (setup.called("ping"), setup.called("refund")),
+        (0, 0),
+        "{what}: the ended run's script ran: {retried}"
+    );
+    assert!(
+        after.is_empty(),
+        "{what}: the ended run went on after its end: {after:?}; {retried}"
+    );
+    let Some(code) = code else {
+        return;
+    };
+    assert_eq!(
+        code,
+        ended[0]["code"].as_str().expect("the end's code"),
+        "{what}: the retry does not answer what the run's end says ({:?}): {retried}",
+        ended[0]
+    );
+}
+
+/// #435 part 4, its second entry (8074106057, ruled in 8074115887): a
+/// plan's `requestState` retry on an ended run that has no row. The plan's
+/// live wait ends `Unavailable`, so the run ends with no decision on its
+/// request, and its row is removed, as `claimed_chain` removes the row of
+/// an end the journal cannot give again. The same retry then comes twice, to
+/// a second `serve`. Before the fix it reached `Scripts::run_planned`, which
+/// did not look for the run's end: approved, the script ran under the ended
+/// run's id; denied, a second `run_finished` was written.
+///
+/// Required: both retries get the same answer, the one the claimer that
+/// found the end gives (`unknown_run`); nothing is sent, journaled, or
+/// claimed.
+#[rstest::rstest]
+#[case::approved(true)]
+#[case::denied(false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_plans_retry_on_an_ended_run_with_no_row_runs_nothing_and_ends_nothing(
+    #[case] approved: bool,
+) {
+    let setup = Setup::mcp("code", "30s");
+    let (child, client) = setup.serve_answering().await;
+    let asked = input_required(once(&client, execute(PLANNED)).await);
+    let (_, state) = the_request(&asked);
+    let pending = setup.wait_pending(1).await;
+    let id = pending[0]["id"].as_str().expect("id").to_owned();
+    let run = pending[0]["run_id"].as_str().expect("run_id").to_owned();
+    requests_unreadable(setup.path()).await;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while ends(setup.path(), &run).await.is_empty() {
+        assert!(Instant::now() < deadline, "the plan's wait did not end");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    stop_answering(child, client).await;
+    requests_readable(setup.path()).await;
+    edit_store(
+        setup.path(),
+        "DELETE FROM suspended WHERE run_id = ?1",
+        &[&run],
+    )
+    .await;
+    let before = verified_chain(setup.path(), &run).await;
+
+    let response = if approved {
+        approve()
+    } else {
+        json!({"action": "accept", "content": {"answer": "deny"}})
+    };
+    let (child, client) = setup.serve_answering().await;
+    let mut answers = Vec::new();
+    for _ in 0..2 {
+        let answer =
+            complete(once(&client, retry(execute(PLANNED), &state, response.clone())).await);
+        answers.push(serde_json::to_value(answer).expect("json"));
+    }
+    stop_answering(child, client).await;
+
+    assert_eq!(
+        (setup.called("ping"), setup.called("refund")),
+        (0, 0),
+        "the ended run's script ran: {answers:?}"
+    );
+    let after = verified_chain(setup.path(), &run).await;
+    assert_eq!(
+        after.len(),
+        before.len(),
+        "journaled after the run's end: {:?}",
+        &after[before.len().min(after.len())..]
+    );
+    let codes: Vec<&str> = answers.iter().map(code_of).collect();
+    assert_eq!(codes, ["unknown_run", "unknown_run"], "{answers:?}");
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
+        )
+        .await
+        .expect("open the store");
+    let claimed: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM approval_spends WHERE approval_id = ?1")
+            .bind(&id)
+            .fetch_one(&pool)
+            .await
+            .expect("the claims");
+    pool.close().await;
+    assert_eq!(claimed, 0, "the ended run's plan was claimed");
+}
+
+/// A script stored at its refund's ask whose run, resumed, then sends the
+/// slow `svc.transfer` (5 s at the server).
+const ASKS_THEN_TRANSFERS: &str =
+    "svc.ping()\nfor _ in range(1):\n    svc.refund(order='o-1')\nsvc.transfer()\nprint('done')\n";
+
+/// #435 criterion 8 (the architect's comment 8004073415): a script
+/// claimer's send that outlived its claim journals no result.
+///
+/// A script is stored at its refund's ask and approved. Claimer A (a
+/// second `serve`) resumes it: the refund goes, then `svc.transfer`, which
+/// the server answers after 5 s. While the transfer is out, the test clock
+/// passes A's whole lease and grace, and claimer B (a third `serve`)
+/// claims the run, reads the transfer's call with no outcome and ends the
+/// run `unknown_outcome`. The transfer's answer then reaches A. Before the
+/// fix W's post-send check covers a one-call claimer only, so A journals
+/// the transfer's `result` after B's `run_finished`, and the chain holds a
+/// result after its end and two results for one sequence.
+///
+/// Required: one `run_finished`, the last of the run's entries; one
+/// `result` for each sequence; the chain verifies; the transfer sent once.
+/// No stage is added: the server's 5 s hold A between its send and its
+/// result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_script_claimers_send_that_outlived_its_claim_journals_no_result() {
+    let setup = Setup::new("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let (run, id) = waiting(&setup.past_plans(&client, "c1", ASKS_THEN_TRANSFERS).await);
+    stop(child, client).await;
+    setup.approve_at(&id, &clock).await;
+    let (a_child, a_client) = setup.serve_with(&[clock_env]).await;
+    let (a_answer, b_answer) = {
+        let a = resume_run(&a_client, Some("c1"), &run);
+        tokio::pin!(a);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while setup.called("transfer") == 0 {
+            tokio::select! {
+                answer = a.as_mut() => panic!("A answered before its transfer was sent: {answer}"),
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+            assert!(Instant::now() < deadline, "A never sent its transfer");
+        }
+        // Past A's whole lease: a script's 60 s to start, its wall time and
+        // the 30 s grace.
+        set_clock(&clock, 600);
+        let (b_child, b_client) = setup.serve_with(&[clock_env]).await;
+        let b = resume_run(&b_client, Some("c1"), &run).await;
+        stop(b_child, b_client).await;
+        assert_eq!(
+            setup.called("transfer"),
+            1,
+            "B answered after the transfer's 5 s or sent it again: {b}"
+        );
+        (a.await, b)
+    };
+    stop(a_child, a_client).await;
+    let entries = verified_chain(setup.path(), &run).await;
+    let kinds: Vec<callgate_journal::EntryKind> = entries.iter().map(|entry| entry.kind).collect();
+    let ends = kinds
+        .iter()
+        .filter(|kind| **kind == callgate_journal::EntryKind::RunFinished)
+        .count();
+    let mut results = std::collections::BTreeMap::new();
+    for entry in &entries {
+        if entry.kind == callgate_journal::EntryKind::Result {
+            *results
+                .entry(entry.data["sequence"].as_u64())
+                .or_insert(0_usize) += 1;
+        }
+    }
+    assert_eq!(code_of(&b_answer), "unknown_outcome", "B: {b_answer}");
+    assert_eq!(
+        (ends, kinds.last()),
+        (1, Some(&callgate_journal::EntryKind::RunFinished)),
+        "an entry after the run's end: {:?}\nA: {a_answer}\nB: {b_answer}",
+        entries
+            .iter()
+            .skip_while(|entry| entry.kind != callgate_journal::EntryKind::RunFinished)
+            .map(|entry| (entry.kind, &entry.data))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        results.values().all(|count| *count == 1),
+        "two results for one sequence: {results:?}\nA: {a_answer}"
+    );
+    assert_eq!(setup.called("transfer"), 1, "the transfer");
+}
+
+/// #435 criterion 14 (8009127554), with the loop of point 6 (8030678753):
+/// no end is written for a sequence that already has a result, and a run
+/// that ended is not claimed again.
+///
+/// A run of this kind is stored at its refund's ask and approved. Claimer
+/// A (a second `serve`) resumes it: the refund is sent, A is held at its
+/// check before the run's end (`run_ending`), and once the refund's result
+/// is in the chain A is killed (builder 1's note 2 on #435, 8078076463: the
+/// result may still be queued when A is held). The clock then passes the
+/// request's hour and A's lease. Claimer B, the start sweep of a third
+/// `serve`, reads an approved request past its expiry as unused and goes
+/// to `end_refused`. Before the fix that end queues a `results` row for the
+/// refund's sequence, which A stored. The group is dropped, the row stays
+/// claimed, and each sweep after claims it again and fails the same way,
+/// with `run_resuming` between.
+///
+/// Required: B's sweep ends the run before anybody resumes it, and its end
+/// is `unknown_outcome`: the run sent its refund and never gave its answer
+/// (the architect's answer on #435, 8078117804, for the script's run; #478
+/// for a one-call run). One `run_finished`, the last of the run's entries;
+/// one result for the refund; the refund sent once; B's `resume_run`
+/// answered with that end. Later, on a fourth `serve` past B's lease,
+/// `resume_run` gets the same answer, nothing more is journaled, and the
+/// row, if it is still there, keeps that answer or is claimed by nobody.
+#[rstest::rstest]
+#[case::call(Stored::Call)]
+#[case::script(Stored::Script)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_run_whose_claimer_stopped_after_its_result_is_ended_once_and_let_go(
+    #[case] kind: Stored,
+) {
+    let setup = Setup::new("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    setup.approve_at(&id, &clock).await;
+
+    // A: held before the run's end, once the refund's result is journaled,
+    // and killed.
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:run_ending:{}", holds.display());
+    let (mut a_child, a_client) = setup
+        .serve_with(&[clock_env, ("CALLGATE_TEST_STORE", &hook)])
+        .await;
+    let refund_results = |entries: &[callgate_journal::Entry]| {
+        entries
+            .iter()
+            .filter(|entry| {
+                entry.kind == callgate_journal::EntryKind::Result
+                    && entries.iter().any(|call| {
+                        call.kind == callgate_journal::EntryKind::Call
+                            && call.data["tool"] == "svc.refund"
+                            && call.data["sequence"] == entry.data["sequence"]
+                    })
+            })
+            .count()
+    };
+    {
+        let a = resume_run(&a_client, Some("c1"), &run);
+        tokio::pin!(a);
+        until_held(&mut a, &holds, "run_ending").await;
+        // Held, A may still have the refund's result queued: the kill comes
+        // once it is in the chain.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while refund_results(&verified_chain(setup.path(), &run).await) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "{kind:?}: A, held at run_ending, did not journal the refund's result"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    a_child.start_kill().expect("kill serve");
+    let _ = a_child.wait().await;
+    drop(a_client);
+    let before = verified_chain(setup.path(), &run).await;
+    assert_eq!(
+        refund_results(&before),
+        1,
+        "{kind:?}: A did not journal the refund's result: {before:#?}"
+    );
+    assert!(
+        ends(setup.path(), &run).await.is_empty(),
+        "{kind:?}: A ended the run before it was killed"
+    );
+
+    // B: past the request's hour and A's lease. Its start sweep ends the
+    // run before anybody resumes it (builder 1's note 1): the resume comes
+    // once the end is in the journal.
+    set_clock(&clock, 4_000);
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while ends(setup.path(), &run).await.is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "{kind:?}: B's sweep did not end the run; row (answer kept, taken, claimer): {:?}",
+            row_kept_taken_claimer(setup.path(), &run).await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let first = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    let after = verified_chain(setup.path(), &run).await;
+    let ended = ends(setup.path(), &run).await;
+
+    // Later, past B's lease.
+    set_clock(&clock, 8_000);
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let later = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    let last = verified_chain(setup.path(), &run).await;
+    let row = row_kept_taken_claimer(setup.path(), &run).await;
+
+    let kinds: Vec<callgate_journal::EntryKind> = after.iter().map(|entry| entry.kind).collect();
+    assert_eq!(
+        (ended.len(), kinds.last()),
+        (1, Some(&callgate_journal::EntryKind::RunFinished)),
+        "{kind:?}: not one end, last: {kinds:?}\nfirst: {first}"
+    );
+    assert_eq!(
+        refund_results(&after),
+        1,
+        "{kind:?}: a second result for the refund"
+    );
+    assert_eq!(setup.called("refund"), 1, "{kind:?}: the refund");
+    assert_eq!(
+        ended[0]["code"],
+        json!("unknown_outcome"),
+        "{kind:?}: the run sent its refund and never gave its answer: {ended:?}"
+    );
+    assert_ne!(
+        code_of(&first),
+        "run_resuming",
+        "{kind:?}: the run ended ({ended:?}) and its resume answers run_resuming; row (answer kept, taken, claimer) after the later resume: {row:?}\nlater: {later}"
+    );
+    assert_eq!(
+        code_of(&first),
+        ended[0]["code"].as_str().unwrap_or_default(),
+        "{kind:?}: B's answer is not the end the journal holds: {first}\n{ended:?}"
+    );
+    assert_eq!(
+        code_of(&later),
+        code_of(&first),
+        "{kind:?}: the later resume: {later}"
+    );
+    assert_eq!(
+        last.len(),
+        after.len(),
+        "{kind:?}: journaled after the end: {:?}",
+        &last[after.len().min(last.len())..]
+    );
+    // A row that keeps an answer is an ended run and never claimed again,
+    // taken or not (data.md, "Suspension"): only one with none is stuck.
+    assert!(
+        row.as_ref().is_none_or(|(kept, taken, _)| *kept || !taken),
+        "{kind:?}: the row is still claimed: {row:?}"
+    );
+}
+
+/// Run `run_id`'s row's `live_until_ms`; `None` once the row is gone.
+async fn live_until(dir: &Path, run_id: &str) -> Option<i64> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let row: Option<(i64,)> =
+        sqlx::query_as("SELECT live_until_ms FROM suspended WHERE run_id = ?1")
+            .bind(run_id)
+            .fetch_optional(&pool)
+            .await
+            .expect("read the row");
+    pool.close().await;
+    row.map(|(at,)| at)
+}
+
+/// The id of a pending request of kind `call` not in `seen`, waited for.
+async fn next_call_request(setup: &Setup, seen: &[&str]) -> String {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(id) = setup.pending().await.iter().find_map(|request| {
+            let id = request["id"].as_str()?;
+            (request["kind"] == "call" && !seen.contains(&id)).then(|| id.to_owned())
+        }) {
+            return id;
+        }
+        assert!(Instant::now() < deadline, "no new request after {seen:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A script that asks three times, a refund each.
+const THREE_ASKS: &str =
+    "svc.ping()\nfor order in ['o-1', 'o-2', 'o-3']:\n    svc.refund(order=order)\nprint('done')\n";
+
+/// #435 criterion 12 (8004073415): `not_running` clears only the row its
+/// own store wrote.
+///
+/// A script that asks three times is stored at its first ask and approved.
+/// Claimer A (a `serve` with a 0 s short wait) resumes it, stores it again
+/// at its second ask, and is held in its conclude (`stopped_stored`), before
+/// it marks the run as run by no process. The second ask is approved and
+/// the clock passes A's stored-again row's `live_until_ms`. Claimer B (a
+/// `serve` with a 60 s short wait) claims the row, stores the run again at
+/// its third ask and waits, live. A is released. Before the fix A's
+/// `not_running` is by run id and unconditional, so it sets B's row's
+/// `live_until_ms` to 0 while B's run runs, and a sweep may end it.
+///
+/// Required: B's row keeps its `live_until_ms`. With the third ask
+/// approved, B's run then finishes: one `run_finished`, the last entry, and
+/// each refund sent once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_stale_claimer_leaves_a_newer_claimers_row_live() {
+    let setup = Setup::new("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let (run, first) = waiting(&setup.past_plans(&client, "c1", THREE_ASKS).await);
+    stop(child, client).await;
+    setup.approve_at(&first, &clock).await;
+
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:stopped_stored:{}", holds.display());
+    let (a_child, a_client) = setup
+        .serve_with(&[clock_env, ("CALLGATE_TEST_STORE", &hook)])
+        .await;
+    let a = resume_run(&a_client, Some("c1"), &run);
+    let mut a = Box::pin(a);
+    until_held(&mut a.as_mut(), &holds, "stopped_stored").await;
+    let second = next_call_request(&setup, &[&first]).await;
+    let stored_by_a = live_until(setup.path(), &run).await;
+    setup.approve_at(&second, &clock).await;
+    // Past A's stored-again row: its wall time and the 30 s grace.
+    set_clock(&clock, 600);
+
+    // B, with a short wait that keeps its run live at the third ask.
+    let config = setup.path().join("callgate.toml");
+    let text = std::fs::read_to_string(&config).expect("the config");
+    assert!(text.contains("short_wait = \"0s\""), "{text}");
+    std::fs::write(
+        &config,
+        text.replace("short_wait = \"0s\"", "short_wait = \"60s\""),
+    )
+    .expect("the config");
+    let (b_child, b_client) = setup.serve_with(&[clock_env]).await;
+    let b = resume_run(&b_client, Some("c1"), &run);
+    let mut b = Box::pin(b);
+    let third = {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            tokio::select! {
+                answer = b.as_mut() => panic!("B answered before its third ask: {answer}"),
+                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+            let pending = setup.pending().await;
+            if let Some(id) = pending.iter().find_map(|request| {
+                let id = request["id"].as_str()?;
+                (request["kind"] == "call" && id != first && id != second).then(|| id.to_owned())
+            }) && live_until(setup.path(), &run).await != stored_by_a
+            {
+                break id;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "B never stored the run at its third ask"
+            );
+        }
+    };
+    let stored_by_b = live_until(setup.path(), &run).await;
+
+    std::fs::write(holds.join("stopped_stored-release"), b"").expect("release");
+    let stale = a.await;
+    stop(a_child, a_client).await;
+    let after_a = live_until(setup.path(), &run).await;
+    setup.approve_at(&third, &clock).await;
+    let done = b.await;
+    stop(b_child, b_client).await;
+
+    assert_eq!(
+        after_a, stored_by_b,
+        "A's not_running changed B's row (A stored {stored_by_a:?}): A answered {stale}"
+    );
+    let entries = verified_chain(setup.path(), &run).await;
+    let kinds: Vec<callgate_journal::EntryKind> = entries.iter().map(|entry| entry.kind).collect();
+    assert_eq!(
+        (ends(setup.path(), &run).await.len(), kinds.last()),
+        (1, Some(&callgate_journal::EntryKind::RunFinished)),
+        "{kinds:?}\nB: {done}"
+    );
+    assert!(done.to_string().contains("done"), "B: {done}");
+    assert_eq!(setup.called("refund"), 3, "the refunds");
+}
+
+/// Run `run_id`'s `call` records for `tool`, from `entries`.
+fn calls_to(entries: &[callgate_journal::Entry], tool: &str) -> usize {
+    entries
+        .iter()
+        .filter(|entry| {
+            entry.kind == callgate_journal::EntryKind::Call && entry.data["tool"] == tool
+        })
+        .count()
+}
+
+/// #435 criterion 10 (8004073415), and the rule under it: a claimer writes
+/// for a run only while the store says the run is still its claim.
+///
+/// [`SCRIPT`] is stored at its refund's ask and approved; its first run
+/// journaled the refund's `call` record and its ask. Claimer A (a second
+/// `serve`) resumes it and is held at its first batch of calls
+/// (`script_call`), before anything of the resume is journaled. The clock
+/// passes the request's hour and A's lease, and claimer B, the start sweep
+/// of a third `serve`, ends the run on the approval not used in time, with
+/// the refund never sent. A is released. Its claim in its own process is
+/// still the newest there, and `begin` checks only that one, so before the
+/// fix A goes on replaying the run and journals its replays after B's end.
+///
+/// Required: one end, the refund never sent, nothing journaled after B's
+/// end, and the refund's one `call` record the first run's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_stale_script_claimer_journals_nothing_after_the_runs_end() {
+    let setup = Setup::new("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let (run, id) = Stored::Script.store(&setup, &client).await;
+    stop(child, client).await;
+    setup.approve_at(&id, &clock).await;
+
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:script_call:{}", holds.display());
+    let (a_child, a_client) = setup
+        .serve_with(&[clock_env, ("CALLGATE_TEST_STORE", &hook)])
+        .await;
+    let mut a = Box::pin(resume_run(&a_client, Some("c1"), &run));
+    until_held(&mut a.as_mut(), &holds, "script_call").await;
+    // Past the request's hour and A's lease: B's start sweep ends the run.
+    set_clock(&clock, 4_000);
+    let (b_child, b_client) = setup.serve_with(&[clock_env]).await;
+    stop(b_child, b_client).await;
+    let ended = ends(setup.path(), &run).await;
+    let at_the_end = verified_chain(setup.path(), &run).await.len();
+
+    std::fs::write(holds.join("script_call-release"), b"").expect("release");
+    let stale = a.await;
+    stop(a_child, a_client).await;
+    let entries = verified_chain(setup.path(), &run).await;
+    let after: Vec<(callgate_journal::EntryKind, &Value)> = entries
+        [at_the_end.min(entries.len())..]
+        .iter()
+        .map(|entry| (entry.kind, &entry.data))
+        .collect();
+
+    assert_eq!(ended.len(), 1, "B's sweep did not end the run: {ended:?}");
+    assert_eq!(
+        calls_to(&entries, "svc.refund"),
+        1,
+        "A journaled a second `call` record for the refund after B's end: {after:?}\nA: {stale}"
+    );
+    assert_eq!(setup.called("refund"), 0, "the refund was sent");
+    assert!(
+        after.is_empty(),
+        "A journaled after B's end: {after:?}\nA: {stale}"
+    );
+}
+
+/// [`ASKS_THEN_TRANSFERS`] under a wall time shorter than the transfer's
+/// 5 s at the server.
+const WALL_TIME_3S: &str = "[execute.limits]\nwall_ms = 3000\n";
+
+/// #435 criterion 9 (8004073415): `Scripts::conclude` asks `ending()` before
+/// it journals anything.
+///
+/// [`ASKS_THEN_TRANSFERS`] is stored at its refund's ask, under a 3 s wall
+/// time, and approved. Claimer A (a second `serve`) resumes it: the refund
+/// is sent, then `svc.transfer`, which the server answers after 5 s, so the
+/// wall time ends the run with the transfer out. (A wait for an ask pauses
+/// the wall time; a call does not.) A is held as it concludes
+/// (`conclude`), before it journals the transfer's `abandoned` result. The
+/// clock passes A's lease, and claimer B (a third `serve`) claims the run,
+/// finds the transfer sent with no result and ends the run
+/// `unknown_outcome`. A is released. Before the fix A's conclude journals
+/// the transfer's `abandoned` result, and its own end, after B's end.
+///
+/// Required: one `run_finished`, the last entry; nothing journaled after
+/// B's end; one result for each sequence; each call sent once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_stale_claimers_conclude_journals_nothing() {
+    let setup = Setup::with("code", "0s", WALL_TIME_3S);
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let (run, id) = waiting(&setup.past_plans(&client, "c1", ASKS_THEN_TRANSFERS).await);
+    stop(child, client).await;
+    setup.approve_at(&id, &clock).await;
+
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:conclude:{}", holds.display());
+    let (a_child, a_client) = setup
+        .serve_with(&[clock_env, ("CALLGATE_TEST_STORE", &hook)])
+        .await;
+    let mut a = Box::pin(resume_run(&a_client, Some("c1"), &run));
+    until_held(&mut a.as_mut(), &holds, "conclude").await;
+    assert_eq!(
+        setup.called("transfer"),
+        1,
+        "A's wall time ended the run before its transfer"
+    );
+    assert!(
+        ends(setup.path(), &run).await.is_empty(),
+        "A ended the run before its conclude"
+    );
+    // Past A's lease: a script's 60 s to start, its 3 s and the 30 s grace.
+    set_clock(&clock, 600);
+    let (b_child, b_client) = setup.serve_with(&[clock_env]).await;
+    let ended = resume_run(&b_client, Some("c1"), &run).await;
+    stop(b_child, b_client).await;
+    let at_the_end = verified_chain(setup.path(), &run).await.len();
+
+    std::fs::write(holds.join("conclude-release"), b"").expect("release");
+    let stale = a.await;
+    stop(a_child, a_client).await;
+    let entries = verified_chain(setup.path(), &run).await;
+    let kinds: Vec<callgate_journal::EntryKind> = entries.iter().map(|entry| entry.kind).collect();
+    let mut results = std::collections::BTreeMap::new();
+    for entry in &entries {
+        if entry.kind == callgate_journal::EntryKind::Result {
+            *results
+                .entry(entry.data["sequence"].as_u64())
+                .or_insert(0_usize) += 1;
+        }
+    }
+
+    let after: Vec<(callgate_journal::EntryKind, &Value)> = entries
+        [at_the_end.min(entries.len())..]
+        .iter()
+        .map(|entry| (entry.kind, &entry.data))
+        .collect();
+    assert!(
+        after.is_empty(),
+        "A journaled after B's end: {after:?}\nA: {stale}"
+    );
+    assert_eq!(code_of(&ended), "unknown_outcome", "B: {ended}");
+    assert_eq!(
+        (ends(setup.path(), &run).await.len(), kinds.last()),
+        (1, Some(&callgate_journal::EntryKind::RunFinished)),
+        "{kinds:?}\nA: {stale}\nB: {ended}"
+    );
+    assert_eq!(
+        entries.len(),
+        at_the_end,
+        "A journaled after B's end: {:#?}",
+        &entries[at_the_end.min(entries.len())..]
+    );
+    assert!(
+        results.values().all(|count| *count == 1),
+        "two results for one sequence: {results:?}"
+    );
+    assert_eq!(
+        (setup.called("refund"), setup.called("transfer")),
+        (1, 1),
+        "each call sent once"
+    );
+}
+
+/// Which of #435 part 3's two places ends the run: `end_refused` for a
+/// denied request, `end_claimed_missing` for a request with no row.
+#[derive(Debug, Clone, Copy)]
+enum Ending {
+    Refused,
+    Missing,
+}
+
+/// Every request row in the store, by id, as its data reads.
+async fn request_rows(dir: &Path) -> Vec<(String, String)> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("journal.db")))
+        .await
+        .expect("open the store");
+    let rows = sqlx::query_as("SELECT approval_id, data FROM approvals ORDER BY approval_id")
+        .fetch_all(&pool)
+        .await
+        .expect("the requests");
+    pool.close().await;
+    rows
+}
+
+/// #435 part 3 (ruling (a), 8073866823): a claimer that ends a stored run
+/// it does not run writes for it only while the store says the run is
+/// still its claim, checked before its first write after the chain read.
+///
+/// [`TWO_REFUNDS`] is stored waiting on its two requests. Its second is
+/// approved, or left pending. A `serve` runs with the stage
+/// `ending_chain_read`; the clock passes the requests' hour (a sweep ends
+/// a run only once no request of it is open or approved in time), and the
+/// first request is denied (or its row removed). Claimer A, that `serve`'s
+/// sweep, ends the run and is held right after it read the run's chain,
+/// which has no end and no `approval` record yet. The clock passes A's lease,
+/// and claimer B, the start sweep of another `serve`, ends the run
+/// (`approval_denied`, or `request_missing`) and settles both requests:
+/// it journals each decided request's `approval` record once, and expires
+/// or closes a pending one. A is released. Before the fix it journals the
+/// `approval` records again from its own read of the chain, and only then
+/// finds the run is no longer its claim.
+///
+/// Required: one end; each request's `approval` record at most once;
+/// nothing journaled after B's end; every request row as B left it; no
+/// refund sent. With the second request pending and the first one's row
+/// gone, B closes the second, and A, finding it closed, writes nothing
+/// today: that case is the guard.
+#[rstest::rstest]
+#[case::refused_sibling_approved(Ending::Refused, true)]
+#[case::refused_sibling_pending(Ending::Refused, false)]
+#[case::missing_sibling_approved(Ending::Missing, true)]
+#[case::missing_sibling_pending(Ending::Missing, false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_claimer_held_after_its_chain_read_writes_nothing_for_a_run_a_newer_claimer_ended(
+    #[case] ending: Ending,
+    #[case] approved: bool,
+) {
+    let what = format!(
+        "{ending:?}, the other request {}",
+        if approved { "approved" } else { "pending" }
+    );
+    let setup = Setup::new("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let timed = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let (child, client) = setup.serve_with(&[timed]).await;
+    let stored = call_within(
+        PAST_THE_SHORT_WAIT,
+        &client,
+        Some("c1"),
+        "execute_code",
+        json!({"code": TWO_REFUNDS}),
+    )
+    .await;
+    // Two requests: `waiting` reads one request's answer only.
+    assert_eq!(code_of(&stored), "approval_pending", "{what}: {stored}");
+    let run = stored["structuredContent"]["details"]["run_id"]
+        .as_str()
+        .expect("run_id")
+        .to_owned();
+    setup.wait_pending(2).await;
+    setup.suspended(&run).await;
+    stop(child, client).await;
+    let (first, second) = requests_by_order(setup.path(), &run).await;
+    if approved {
+        setup.approve(&second).await;
+    }
+
+    let hook = format!("hold:ending_chain_read:{}", holds.display());
+    let (a_child, a_client) = setup
+        .serve_with(&[timed, ("CALLGATE_TEST_STORE", hook.as_str())])
+        .await;
+    set_clock(&clock, 3_700);
+    match ending {
+        Ending::Refused => setup.deny(&first).await,
+        Ending::Missing => remove_request(setup.path(), &first).await,
+    }
+    let held = holds.join("ending_chain_read-held");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !held.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "{what}: A's sweep never reached ending_chain_read"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    set_clock(&clock, 8_000);
+    let (child, client) = setup.serve_with(&[timed]).await;
+    stop(child, client).await;
+    let ended = ends(setup.path(), &run).await;
+    let settled = chain(setup.path(), &run).await;
+    let rows = request_rows(setup.path()).await;
+    std::fs::write(holds.join("ending_chain_read-release"), b"").expect("release");
+    stop(a_child, a_client).await;
+    let after = chain(setup.path(), &run).await;
+
+    assert_eq!(ended.len(), 1, "{what}: B's end: {ended:?}");
+    match ending {
+        Ending::Refused => assert_eq!(ended[0]["code"], "approval_denied", "{what}: {ended:?}"),
+        Ending::Missing => assert_eq!(ended[0]["cause"], "request_missing", "{what}: {ended:?}"),
+    }
+    for id in [&first, &second] {
+        let records: Vec<&Value> = after
+            .iter()
+            .filter(|(kind, data)| {
+                *kind == callgate_journal::EntryKind::Approval && data["approval_id"] == id.as_str()
+            })
+            .map(|(_, data)| data)
+            .collect();
+        assert!(
+            records.len() <= 1,
+            "{what}: request {id}'s `approval` record journaled again: {records:#?}"
+        );
+    }
+    let added = after.get(settled.len()..).unwrap_or_default();
+    assert!(
+        added.is_empty(),
+        "{what}: A journaled after B's end: {added:#?}"
+    );
+    assert_eq!(after, settled, "{what}: the chain changed after B's end");
+    assert_eq!(
+        request_rows(setup.path()).await,
+        rows,
+        "{what}: A changed a request B settled"
+    );
+    assert_eq!(setup.called("refund"), 0, "{what}: a refund was sent");
 }
 
 // --- #478: a stored run ended without running says a sent call is out ---------------------------
@@ -7768,10 +9597,10 @@ fn resume_run_params(run: &str) -> CallToolRequestParams {
 ///
 /// - Denied: the retry is that first asker and takes the kept refusal,
 ///   `approval_denied` (ruling 2 on #291's merge of #417).
-/// - Expired: past its expiry, the retry is told how its request ended,
-///   `approval_decided`. It is not handed the kept refusal: a run's own
-///   answer goes to an old state through `unknown_end` only when the run
-///   ended `unknown_outcome`. The refusal stays for the next asker.
+/// - Expired: past its expiry, the retry is told what the run's end says,
+///   `approval_expired`, read from its chain (item 5 of the architect's
+///   8083933200 on #519). It does not take the kept refusal, which stays
+///   for the next asker.
 ///
 /// The first `resume_run` after it gets the refusal, nothing more is
 /// journaled, and the refund is never sent.
@@ -7832,17 +9661,18 @@ async fn app_006_the_old_state_of_a_run_refused_with_no_call_out_is_answered_as_
     let ended = ended_within_a_minute(setup.path(), &run).await;
     let swept = chain(setup.path(), &run).await;
     let retried = complete(once(&client, retry(call(), &state, approve())).await);
+    let after_retry = stored_row(setup.path(), &run).await;
     let resumed = complete(once(&client, resume_run_params(&run)).await);
+    let after_resume = stored_row(setup.path(), &run).await;
     stop_answering(child, client).await;
     let retried = serde_json::to_value(retried).expect("json");
     let resumed = serde_json::to_value(resumed).expect("json");
 
     assert_eq!(ended.len(), 1, "{what}: the sweep's end: {ended:?}");
     assert_eq!(ended[0]["code"], refusal, "{what}: {ended:?}");
-    let told = if denied { refusal } else { "approval_decided" };
     assert_eq!(
         code_of(&retried),
-        told,
+        refusal,
         "{what}: the old state's retry: {retried}"
     );
     assert_eq!(
@@ -7850,10 +9680,1387 @@ async fn app_006_the_old_state_of_a_run_refused_with_no_call_out_is_answered_as_
         refusal,
         "{what}: the first resume_run after the retry: {resumed}"
     );
+    // Denied: the retry is the first asker and takes the refusal, so the row
+    // goes. Expired: the retry is told the end, and the refusal stays kept
+    // for the next asker.
+    assert_eq!(
+        after_retry.map(|(answer, _)| answer),
+        (!denied).then_some(true),
+        "{what}: the kept refusal after the retry"
+    );
+    assert_eq!(
+        after_resume, None,
+        "{what}: the row after the first resume_run"
+    );
     assert_eq!(
         chain(setup.path(), &run).await,
         swept,
         "{what}: journaled after the sweep's end"
     );
     assert_eq!(setup.called("refund"), 0, "{what}: the refund was sent");
+}
+
+// --- #425: an entry's stored text is covered byte for byte ------------------------------------
+
+/// Adds a space after the text of run `run_id`'s last journal entry, its
+/// trigger dropped first: the entry reads as the same value, and every hash
+/// of the chain still holds.
+async fn pad_last_entry(dir: &Path, run_id: &str) {
+    edit_store(dir, "DROP TRIGGER IF EXISTS journal_entries_no_update", &[]).await;
+    let changed = edit_store(
+        dir,
+        "UPDATE journal_entries SET data = data || ' ' WHERE run_id = ?1 \
+         AND idx = (SELECT MAX(idx) FROM journal_entries WHERE run_id = ?1)",
+        &[run_id],
+    )
+    .await;
+    assert_eq!(changed, 1, "run {run_id} has no entry");
+}
+
+/// #425: a stored run one of whose entries is no longer the text callgate
+/// wrote is not resumed, though its value and its hashes are the same. Its
+/// claimer ends it once with `journal_error`, the next one gets the same
+/// answer, and nothing is sent.
+#[rstest::rstest]
+#[case::script(Stored::Script)]
+#[case::plan(Stored::Plan)]
+#[case::call(Stored::Call)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_resume_over_an_entry_whose_text_was_changed_ends_the_run_once(
+    #[case] kind: Stored,
+) {
+    let what = format!("{kind:?}");
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    setup.approve(&id).await;
+    verified_chain(setup.path(), &run).await;
+    pad_last_entry(setup.path(), &run).await;
+    let (child, client) = setup.serve().await;
+    let next = resume_run(&client, Some("c1"), &run).await;
+    let second = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&next), "journal_error", "{what}: {next}");
+    assert_eq!(
+        second["structuredContent"], next["structuredContent"],
+        "{what}: the second asker's answer"
+    );
+    let ends = ends(setup.path(), &run).await;
+    assert_eq!(ends.len(), 1, "{what}: {ends:?}");
+    assert_eq!(ends[0]["code"], "journal_error", "{what}: {ends:?}");
+    assert_eq!(setup.called("refund"), 0, "{what}: the call was sent");
+}
+
+/// #425, the first condition of its ruling: what goes downstream does not
+/// change. A number a double cannot hold, and one with a last zero, reach
+/// the server as the client wrote them, though the journal records the
+/// canonical form: live, and once the call waited, was stored, was approved
+/// with `serve` down and was resumed by another `serve`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_calls_numbers_go_downstream_as_they_were_written() {
+    const GIVEN: &str = r#"{"order":"o-1","rate":1.50,"units":9007199254740993.0}"#;
+    let given = || serde_json::from_str::<Value>(GIVEN).expect("arguments");
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let sent = call_tool(&client, Some("c1"), "svc.send", given()).await;
+    assert_ne!(sent["isError"], json!(true), "{sent}");
+    let (run, id) = waiting(&call_tool(&client, Some("c1"), "svc.refund", given()).await);
+    stop(child, client).await;
+    setup.approve(&id).await;
+    let (child, client) = setup.serve().await;
+    let resumed = call_tool(&client, Some("c1"), "svc.refund", given()).await;
+    stop(child, client).await;
+    assert_ne!(resumed["isError"], json!(true), "{run}: {resumed}");
+    for tool in ["send", "refund"] {
+        let received: Vec<String> = setup
+            .svc
+            .requests()
+            .iter()
+            .filter(|r| r.method == "tools/call" && r.tool.as_deref() == Some(tool))
+            .map(|r| r.arguments.as_ref().expect("arguments").to_string())
+            .collect();
+        assert_eq!(received, [GIVEN], "{tool}");
+    }
+}
+
+// --- #468: a run's journal failure is reported to that run only ---------------------------------
+//
+// Criterion 2 of #468, and the architect's acceptance of the site table
+// (`flush()` sites move to `flush_run(run_id)`). Run A's records are
+// refused by the store: a trigger refuses every journal entry that holds
+// [`FAILS_ITS_RUN`], which only A's call passes. A's own end goes through
+// `flush_run`, so A's failure is still unreported when run B ends. B's
+// end, by a claimer, by the sweep or as a direct call's record, is stored,
+// so B is not told of A's failure and acts on its own records; A's
+// script still fails with its call's `journal_error`. A claimer's or the
+// sweep's B is held at `approval_journaled` while A fails: that test stage
+// flushes the whole journal itself (site 8 of the table), so A must fail
+// after it, before B's end is flushed.
+
+/// What run A's call passes, so that the store refuses A's entries.
+const FAILS_ITS_RUN: &str = "fails-its-run-468";
+
+/// Has the store refuse every journal entry whose data holds
+/// [`FAILS_ITS_RUN`].
+async fn refuse_entries_marked(dir: &Path) {
+    edit_store(
+        dir,
+        "CREATE TRIGGER refuse_marked BEFORE INSERT ON journal_entries \
+         WHEN NEW.data LIKE '%fails-its-run-468%' \
+         BEGIN SELECT RAISE(ABORT, 'the test refuses this run'); END",
+        &[],
+    )
+    .await;
+}
+
+/// Run A: a script in conversation `c-a` whose call passes
+/// [`FAILS_ITS_RUN`], so its records are refused: the call is not made,
+/// and the script fails with the call's `journal_error`.
+async fn run_that_fails(client: &Client) -> Value {
+    let answer = call_within(
+        PAST_THE_SHORT_WAIT,
+        client,
+        Some("c-a"),
+        "execute_code",
+        json!({"code": format!("svc.ping(note='{FAILS_ITS_RUN}')\nprint('pinged')\n")}),
+    )
+    .await;
+    // Which of A's records the refusal is first seen at is a race: the
+    // call's (`journal_error`) or its decision's.
+    let text = answer.to_string();
+    assert!(
+        text.contains("journal_error: callgate could not record the call to `svc.ping`")
+            || text.contains(
+                "decision_log_unavailable: callgate could not record its decision about `svc.ping`"
+            ),
+        "run A was not told of its own failure: {answer}"
+    );
+    assert_eq!(code_of(&answer), "script_error", "run A: {answer}");
+    answer
+}
+
+/// The lines of `serve`'s log at `log` that say a record of run `run_id`,
+/// or a rejected call, could not be stored.
+fn told_of_a_failure(log: &Path, run_id: Option<&str>) -> Vec<String> {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    text.lines()
+        .filter(|line| {
+            line.contains("a rejected call could not be stored")
+                || run_id.is_some_and(|run| {
+                    line.contains(run) && line.contains("an ended run could not be recorded")
+                })
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// #468, criterion 2, a claimer's end: B, a stored run whose request was
+/// denied, is claimed by its resume; A fails while B's claimer holds at
+/// `approval_journaled`. B's end is stored, so the claimer removes its row
+/// and answers the denial; nothing tells it of A's failure. No sweep ends
+/// B (`sweep_held`), so the claimer does.
+#[rstest::rstest]
+#[case::script(Stored::Script)]
+#[case::plan(Stored::Plan)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_claimers_end_is_never_told_of_another_runs_failure(#[case] kind: Stored) {
+    let what = format!("{kind:?}");
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run_b, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    setup.deny(&id).await;
+    refuse_entries_marked(setup.path()).await;
+    let hold = setup.path().join("hold");
+    std::fs::create_dir_all(&hold).expect("a hold directory");
+    let held = format!("hold:approval_journaled,sweep_held:{}", hold.display());
+    let log = setup.path().join("serve.log");
+    let (child, client) = setup
+        .serve_logged((), &[("CALLGATE_TEST_STORE", held.as_str())], &log)
+        .await;
+    let answer = {
+        let b = resume_run(&client, Some("c1"), &run_b);
+        tokio::pin!(b);
+        until_held(&mut b, &hold, "approval_journaled").await;
+        run_that_fails(&client).await;
+        std::fs::write(hold.join("approval_journaled-release"), b"").expect("release");
+        b.await
+    };
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "approval_denied", "{what}: {answer}");
+    assert_eq!(ends(setup.path(), &run_b).await.len(), 1, "{what}: B's end");
+    assert_eq!(
+        told_of_a_failure(&log, Some(&run_b)),
+        Vec::<String>::new(),
+        "{what}: B was told of A's failure"
+    );
+    assert_eq!(
+        stored_row(setup.path(), &run_b).await,
+        None,
+        "{what}: B's row was not removed"
+    );
+    assert_eq!(setup.called("refund"), 0, "{what}: the refund was sent");
+}
+
+/// #468, criterion 2, the sweep's end: B's request is denied by another
+/// process (`approvals deny`), and the sweep's next pass ends B; A fails
+/// while the sweep holds at `approval_journaled`. B's end is stored, so the
+/// sweep keeps B's refusal on its row at once; nothing tells it of A's
+/// failure. Told of it, the sweep keeps nothing until a later pass, 10 s
+/// on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_the_sweeps_end_is_never_told_of_another_runs_failure() {
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run_b, id) = Stored::Script.store(&setup, &client).await;
+    stop(child, client).await;
+    refuse_entries_marked(setup.path()).await;
+    let hold = setup.path().join("hold");
+    std::fs::create_dir_all(&hold).expect("a hold directory");
+    let held = format!("hold:approval_journaled:{}", hold.display());
+    let log = setup.path().join("serve.log");
+    let (child, client) = setup
+        .serve_logged((), &[("CALLGATE_TEST_STORE", held.as_str())], &log)
+        .await;
+    setup.deny(&id).await;
+    // The sweep passes every 10 s: it holds within one pass.
+    let started = std::time::Instant::now();
+    while !hold.join("approval_journaled-held").exists() {
+        assert!(started.elapsed() < LIMIT, "no sweep reached B");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    run_that_fails(&client).await;
+    std::fs::write(hold.join("approval_journaled-release"), b"").expect("release");
+    // B's refusal is kept right after its end is stored: within 4 s, well
+    // before the next pass.
+    let released = std::time::Instant::now();
+    let mut row = stored_row(setup.path(), &run_b).await;
+    while row != Some((true, true)) && released.elapsed() < Duration::from_secs(4) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        row = stored_row(setup.path(), &run_b).await;
+    }
+    stop(child, client).await;
+    assert_eq!(ends(setup.path(), &run_b).await.len(), 1, "B's end");
+    assert_eq!(row, Some((true, true)), "B's refusal was not kept");
+    assert_eq!(
+        told_of_a_failure(&log, Some(&run_b)),
+        Vec::<String>::new(),
+        "B was told of A's failure"
+    );
+    assert_eq!(setup.called("refund"), 0, "the refund was sent");
+}
+
+/// #468, criterion 2, a direct call's record: B is a `call_tool` call of a
+/// tool that is not offered, refused before the gate and stored before its
+/// answer. Its record is stored, so nothing says it could not be; it
+/// answers its own refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_direct_calls_record_is_never_told_of_another_runs_failure() {
+    let setup = Setup::new("code", "0s");
+    // The store's schema is made by `serve`; the trigger needs its table.
+    let (child, client) = setup.serve().await;
+    stop(child, client).await;
+    refuse_entries_marked(setup.path()).await;
+    let log = setup.path().join("serve.log");
+    let (child, client) = setup.serve_logged((), &[], &log).await;
+    run_that_fails(&client).await;
+    let answer = call_tool(&client, Some("c1"), "svc.no_such_tool", json!({})).await;
+    stop(child, client).await;
+    assert_ne!(code_of(&answer), "journal_error", "{answer}");
+    assert_eq!(
+        told_of_a_failure(&log, None),
+        Vec::<String>::new(),
+        "the direct call was told of A's failure"
+    );
+}
+
+/// #468, criterion 2, the other way a direct call is refused before the
+/// gate: its tool is listed and only scripts may call it (`code_only`), so
+/// the call's own end waits for its record (`end_call`, site 6 of the
+/// issue's table), not `reject`, which the test above reaches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_code_only_tools_direct_call_is_never_told_of_another_runs_failure() {
+    let setup = Setup::new("code", "0s");
+    let config = setup.path().join("callgate.toml");
+    let text = std::fs::read_to_string(&config).expect("config");
+    let code_only = "[expose]\ncode_only = [\"svc.send\"]\n";
+    let text = text.replacen("[expose]\n", code_only, 1);
+    std::fs::write(&config, text).expect("write the config");
+    let (child, client) = setup.serve().await;
+    stop(child, client).await;
+    refuse_entries_marked(setup.path()).await;
+    let log = setup.path().join("serve.log");
+    let (child, client) = setup.serve_logged((), &[], &log).await;
+    run_that_fails(&client).await;
+    let answer = call_tool(&client, Some("c1"), "svc.send", json!({})).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "not_callable_directly", "{answer}");
+    assert_eq!(
+        told_of_a_failure(&log, None),
+        Vec::<String>::new(),
+        "the direct call was told of A's failure"
+    );
+}
+
+// --- #468: an end the store did not take is not kept (the ruling on its two more ends) ---------
+
+/// Run `run_id`'s refund, as sent, in the journal at `dir`: its `allow`
+/// and, for a script, its result. Waits for them to be stored.
+async fn refund_stored(dir: &Path, run_id: &str, kind: Stored) {
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        let entries = journal_entries(dir).await;
+        let of_run = |kind: callgate_journal::EntryKind| {
+            entries
+                .iter()
+                .filter(move |e| e.run_id == run_id && e.kind == kind)
+        };
+        let allowed = of_run(callgate_journal::EntryKind::Decision)
+            .find(|e| e.data["tool"] == "svc.refund" && e.data["verdict"] == "allow")
+            .map(|e| e.data["sequence"].clone());
+        let stored = allowed.is_some_and(|seq| {
+            matches!(kind, Stored::Call)
+                || of_run(callgate_journal::EntryKind::Result).any(|e| e.data["sequence"] == seq)
+        });
+        if stored {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{kind:?}: the refund was not stored"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Run `run_id`'s row at `dir`: whether it keeps an answer, and its lease.
+async fn row_kept(dir: &Path, run_id: &str) -> Option<(i64, i64)> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let row = sqlx::query_as(
+        "SELECT answer IS NOT NULL, lease_until_ms FROM suspended WHERE run_id = ?1",
+    )
+    .bind(run_id)
+    .fetch_optional(&pool)
+    .await
+    .expect("read the row");
+    pool.close().await;
+    row
+}
+
+/// The denials counted in every conversation at `dir` (APP-008).
+async fn all_denials(dir: &Path) -> i64 {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let n = sqlx::query_scalar("SELECT COALESCE(SUM(denials), 0) FROM conversations")
+        .fetch_one(&pool)
+        .await
+        .expect("the denials");
+    pool.close().await;
+    n
+}
+
+/// The criterion added to #468 (item 9 of the architect's read of #519,
+/// 8088191475), for the two ends the ruling on the issue adds. Each keeps
+/// an answer after an end whose flush error is thrown away: `end_call`'s
+/// (`direct.rs:1027` at `aed54b2a`) for a one-call run, and
+/// `RowHold::answered` for a script's own end.
+///
+/// A run of `kind` is stored at the refund's ask, and approved while
+/// `serve` is down. A trigger refuses every `run_finished` the store is
+/// given, and `resume_run` claims the run and sends the refund. The
+/// claimer is held at `run_ending` until what the refund left is stored,
+/// so the store refuses the end alone, and no other claim has the row.
+/// The caller still gets the run's answer. The row keeps no answer and its
+/// lease is over, the chain holds no end, and no denial is counted. Then
+/// the trigger goes, and the next `resume_run` claims the run: the first
+/// answer, and that claimer's.
+///
+/// With `same_serve`, the next claimer comes to the `serve` whose end the
+/// store refused, where the run is still marked failed, and the checks
+/// between run while it serves (point 6 of the design note on #468,
+/// 8100597339; the architect's comment on #576). Its hold at `run_ending`
+/// is released already, so the next claimer passes it.
+async fn sent_and_its_end_refused(kind: Stored, same_serve: bool) -> (Setup, String, Value, Value) {
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    setup.approve(&id).await;
+    edit_store(
+        setup.path(),
+        "CREATE TRIGGER refuse_ends BEFORE INSERT ON journal_entries \
+         WHEN NEW.kind = 'run_finished' \
+         BEGIN SELECT RAISE(ABORT, 'the test refuses this end'); END",
+        &[],
+    )
+    .await;
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:run_ending:{}", holds.display());
+    let (child, client) = setup.serve_with(&[("CALLGATE_TEST_STORE", &hook)]).await;
+    let first = {
+        let resume = resume_run(&client, Some("c1"), &run);
+        tokio::pin!(resume);
+        until_held(&mut resume, &holds, "run_ending").await;
+        refund_stored(setup.path(), &run, kind).await;
+        std::fs::write(holds.join("run_ending-release"), b"").expect("release");
+        resume.await
+    };
+    let running = if same_serve {
+        Some((child, client))
+    } else {
+        stop(child, client).await;
+        None
+    };
+    assert_eq!(
+        row_kept(setup.path(), &run).await,
+        Some((0, 0)),
+        "{kind:?}: (kept an answer, lease) of the row: an end the store refused was kept"
+    );
+    let ends_stored = ends(setup.path(), &run).await;
+    assert!(ends_stored.is_empty(), "{kind:?}: {ends_stored:?}");
+    assert_eq!(
+        all_denials(setup.path()).await,
+        0,
+        "{kind:?}: a denial was counted"
+    );
+    edit_store(setup.path(), "DROP TRIGGER refuse_ends", &[]).await;
+    let (child, client) = match running {
+        Some(running) => running,
+        None => setup.serve().await,
+    };
+    let next = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    (setup, run, first, next)
+}
+
+/// `end_call`'s end, for a one-call run whose resume sent its call. The
+/// caller gets the refund's result. The next claimer finds the `allow` with
+/// no result, as a one-call run records none: the call went out and its
+/// outcome is not in the journal, so it ends the run `unknown_outcome` and
+/// sends nothing. That is not what the first caller got (said on #468
+/// before this assertion was written).
+#[rstest::rstest]
+#[case::a_new_serve(false)]
+#[case::the_same_serve(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_one_call_runs_end_after_its_call_the_store_refused_is_not_kept(
+    #[case] same_serve: bool,
+) {
+    let (setup, run, first, next) = sent_and_its_end_refused(Stored::Call, same_serve).await;
+    assert!(refunded(&first), "not the call's answer: {first}");
+    assert_eq!(
+        code_of(&next),
+        "unknown_outcome",
+        "the next claimer: {next}"
+    );
+    let ends = ends(setup.path(), &run).await;
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert_eq!(ends[0]["code"], "unknown_outcome", "{ends:?}");
+    assert_eq!(setup.called("refund"), 1, "the refund was sent again");
+}
+
+/// `RowHold::answered`, a script's own end once its resume ran it to the
+/// end. The caller gets what the script printed. The next claimer replays
+/// the run, serves the refund from its recorded result, and ends it with
+/// the same answer; the refund is not sent again.
+#[rstest::rstest]
+#[case::a_new_serve(false)]
+#[case::the_same_serve(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_scripts_own_end_the_store_refused_is_not_kept(#[case] same_serve: bool) {
+    let (setup, run, first, next) = sent_and_its_end_refused(Stored::Script, same_serve).await;
+    assert!(
+        first["isError"] != json!(true) && text_of(&first).contains("done"),
+        "not the script's answer: {first}"
+    );
+    assert_eq!(
+        (&next["isError"], text_of(&next)),
+        (&first["isError"], text_of(&first)),
+        "the next claimer: {next}"
+    );
+    let ends = ends(setup.path(), &run).await;
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert_eq!(setup.called("refund"), 1, "the refund was sent again");
+}
+
+// --- #385: a run whose journal's writer panicked ----------------------------------------------
+
+/// The case of the reviewer's 8111045083 on #581: a resumed run holds its
+/// claim and its refund is sent, then the journal's writer panics, before
+/// the refund's result (a script) or the run's end (a one-call run) is
+/// stored. The run keeps no answer, since its chain has no end. The next
+/// claimer, in another `serve`, reads the chain: an `allow` with nothing
+/// after it, so the run ends `unknown_outcome`, and the refund is not sent
+/// again.
+#[rstest::rstest]
+#[case::script(Stored::Script)]
+#[case::call(Stored::Call)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_resumed_run_whose_journals_writer_panicked_keeps_no_answer(
+    #[case] kind: Stored,
+) {
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    setup.approve(&id).await;
+
+    let hooks = setup.path().join("hooks");
+    std::fs::create_dir_all(&hooks).expect("the hooks directory");
+    // Released before it is reached: the writer panics at once.
+    std::fs::write(hooks.join("writer_panic_end-release"), b"").expect("release");
+    let hook = format!("hold:writer_panic_end:{}", hooks.display());
+    let (child, client) = setup
+        .serve_with(&[("CALLGATE_TEST_STORE", hook.as_str())])
+        .await;
+    let first = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert!(
+        hooks.join("writer_panic_end-held").exists(),
+        "{kind:?}: the writer did not panic: {first}"
+    );
+    assert_eq!(setup.called("refund"), 1, "{kind:?}: the refund: {first}");
+    // An end that is not stored is still the caller's answer, as for a store
+    // that refuses it (#468): the refund was sent, and nothing the caller
+    // is told says otherwise (ruling 8112722560).
+    let own_end = match kind {
+        Stored::Call => refunded(&first),
+        _ => first["isError"] != json!(true) && text_of(&first).contains("done"),
+    };
+    assert!(own_end, "{kind:?}: not the run's own answer: {first}");
+    let (kept, _, _) = row_kept_taken_claimer(setup.path(), &run)
+        .await
+        .unwrap_or_else(|| panic!("{kind:?}: the row went: {first}"));
+    assert!(
+        !kept,
+        "{kind:?}: an answer was kept for an end that is not stored: {first}"
+    );
+
+    let (child, client) = setup.serve().await;
+    let next = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(
+        code_of(&next),
+        "unknown_outcome",
+        "{kind:?}: the next claimer: {next}"
+    );
+    let ends: Vec<Value> = verified_chain(setup.path(), &run)
+        .await
+        .into_iter()
+        .filter(|entry| entry.kind == callgate_journal::EntryKind::RunFinished)
+        .map(|entry| entry.data)
+        .collect();
+    assert_eq!(ends.len(), 1, "{kind:?}: {ends:?}");
+    assert_eq!(ends[0]["code"], "unknown_outcome", "{kind:?}: {ends:?}");
+    assert_eq!(
+        setup.called("refund"),
+        1,
+        "{kind:?}: the refund was sent again"
+    );
+}
+
+// --- #493: a call whose result is in the chain and whose payload is not kept ------------------
+
+/// [`svc`], its refund answering with `bytes` bytes.
+fn svc_refunding(bytes: usize) -> Scenario {
+    Scenario::from_json(
+        &json!({
+            "name": "svc",
+            "tools": [
+                {"name": "ping", "description": "The ping tool.", "inputSchema": {"type": "object"}},
+                {"name": "refund", "description": "The refund tool.", "inputSchema": {"type": "object"}}
+            ],
+            "responses": {"ping": {"text": "pong"}, "refund": {"huge": bytes}}
+        })
+        .to_string(),
+    )
+    .expect("a valid scenario")
+}
+
+/// How the chain of #493 comes to be, or the chain beside it whose payload
+/// is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Between {
+    /// Killed once the refund's `result` entry is stored, before the
+    /// outcome the script gets is recorded.
+    Writes,
+    /// The refund passes `run_results_mb` (DAT-002), so its outcome is
+    /// never recorded; killed before the run's end.
+    LimitAndEnd,
+    /// The refund's outcome is recorded; killed before the run's end.
+    PayloadAndEnd,
+}
+
+/// How many recorded results the store holds of calls of run `run_id`
+/// (sequence 0 and below are not calls').
+async fn kept_results(dir: &Path, run_id: &str) -> i64 {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let kept =
+        sqlx::query_scalar("SELECT COUNT(*) FROM results WHERE run_id = ?1 AND sequence > 0")
+            .bind(run_id)
+            .fetch_one(&pool)
+            .await
+            .expect("count the results");
+    pool.close().await;
+    kept
+}
+
+/// A run of [`SCRIPT`] whose approved refund was sent and answered under
+/// one `serve`, killed at `between`, its lease then past: the setup, the
+/// run, its request, the clock's file and the refund's sequence. The
+/// refund's result entry is in the chain, once, and the run has no end; its
+/// payload is kept only for [`Between::PayloadAndEnd`].
+async fn killed_with_the_refund_answered(
+    between: Between,
+) -> (Setup, String, String, std::path::PathBuf, u64) {
+    let (stage, bytes, kept) = match between {
+        Between::Writes => ("result_entry_stored", 10, 1),
+        Between::LimitAndEnd => ("conclude", 1_200_000, 1),
+        Between::PayloadAndEnd => ("conclude", 10, 2),
+    };
+    let more = "[limits]\nrun_results_mb = 1\n";
+    let setup = Setup::serving(&svc_refunding(bytes), "code", "0s", more);
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let answer = setup.past_plans(&client, "c1", SCRIPT).await;
+    let (run, id) = waiting(&answer);
+    stop(child, client).await;
+    setup.approve(&id).await;
+
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:{stage}:{}", holds.display());
+    let (mut child, client) = setup
+        .serve_with(&[clock_env, ("CALLGATE_TEST_STORE", &hook)])
+        .await;
+    {
+        let resumed = resume_run(&client, Some("c1"), &run);
+        tokio::pin!(resumed);
+        until_held(&mut resumed, &holds, stage).await;
+        // What was queued before the hold is in the store.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let chain = chain(setup.path(), &run).await;
+            if results_of(&chain, call_sequence(&chain, "svc.refund")) == ["ok"]
+                && kept_results(setup.path(), &run).await == kept
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{between:?}: not stored");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    child.start_kill().expect("kill serve");
+    let _ = child.wait().await;
+    drop(client);
+    set_clock(&clock, 2_000);
+
+    let before = chain(setup.path(), &run).await;
+    let refund = call_sequence(&before, "svc.refund");
+    assert_eq!(results_of(&before, refund), ["ok"], "{between:?}");
+    assert_eq!(kept_results(setup.path(), &run).await, kept, "{between:?}");
+    assert!(ends(setup.path(), &run).await.is_empty(), "{between:?}");
+    (setup, run, id, clock, refund)
+}
+
+/// #493: the chain says the refund ended `ok`, and its payload is not kept.
+/// The run stops with `journal_error`, cause `result_not_kept`, naming the
+/// call, whether its request is found (`resume_run` replays the run) or
+/// gone (the start sweep ends it): never `unknown_outcome`, which says no
+/// result was recorded, nor `request_missing`. The call gets no second
+/// result and is not sent again, and the next resume says the same.
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_004_a_recorded_result_whose_payload_is_not_kept_stops_the_run(
+    #[values(Between::Writes, Between::LimitAndEnd)] between: Between,
+    #[values(false, true)] request_gone: bool,
+) {
+    let what = format!("{between:?}, request gone: {request_gone}");
+    let (setup, run, id, clock, refund) = killed_with_the_refund_answered(between).await;
+    if request_gone {
+        remove_request(setup.path(), &id).await;
+    }
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let first = resume_run(&client, Some("c1"), &run).await;
+    let next = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+
+    for answer in [&first, &next] {
+        assert_eq!(code_of(answer), "journal_error", "{what}: {answer}");
+        assert_eq!(
+            answer["structuredContent"]["details"],
+            json!({"run_id": run, "seq": refund, "tool": "svc.refund", "cause": "result_not_kept"}),
+            "{what}: {answer}"
+        );
+    }
+    let after = chain(setup.path(), &run).await;
+    assert_eq!(
+        results_of(&after, refund),
+        ["ok"],
+        "{what}: the refund's results"
+    );
+    let ends = ends(setup.path(), &run).await;
+    assert_eq!(ends.len(), 1, "{what}: {ends:?}");
+    assert_eq!(ends[0]["code"], "journal_error", "{what}: {ends:?}");
+    assert_eq!(ends[0]["cause"], "result_not_kept", "{what}: {ends:?}");
+    assert_eq!(ends[0]["sequence"], json!(refund), "{what}: {ends:?}");
+    assert_eq!(setup.called("refund"), 1, "{what}: the refund's sends");
+    assert_eq!(setup.called("ping"), 1, "{what}: the ping's sends");
+}
+
+/// #493, the guard: the same kill with the refund's payload kept. A resume
+/// serves it and the run is done; with its request gone, every call's
+/// payload is kept, so the run ends `request_missing`, as before.
+#[rstest::rstest]
+#[case::request_found(false)]
+#[case::request_gone(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_004_a_recorded_result_whose_payload_is_kept_is_served(#[case] request_gone: bool) {
+    let (setup, run, id, clock, refund) =
+        killed_with_the_refund_answered(Between::PayloadAndEnd).await;
+    if request_gone {
+        remove_request(setup.path(), &id).await;
+    }
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let answer = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    if request_gone {
+        request_missing(&answer, "every payload kept");
+    } else {
+        assert_ne!(answer["isError"], json!(true), "{answer}");
+        assert!(answer.to_string().contains("done"), "{answer}");
+    }
+    let after = chain(setup.path(), &run).await;
+    assert_eq!(results_of(&after, refund), ["ok"]);
+    assert_eq!(setup.called("refund"), 1, "the refund was sent again");
+}
+
+/// A refund that asks, then a ping, allowed, in one gather, through
+/// aliases so no plan is asked.
+const REFUND_AND_PING: &str = "import asyncio\n\
+     refund = svc.refund\n\
+     ping = svc.ping\n\
+     print(await asyncio.gather(refund(order='o-1'), ping()))\n";
+
+/// Removes the recorded result of call `seq` of run `run_id`, as if it had
+/// never been stored. Its `result` entry stays in the chain.
+async fn remove_result(dir: &Path, run_id: &str, seq: u64) {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("journal.db")))
+        .await
+        .expect("open the store");
+    let removed = sqlx::query("DELETE FROM results WHERE run_id = ?1 AND sequence = ?2")
+        .bind(run_id)
+        .bind(i64::try_from(seq).expect("a sequence"))
+        .execute(&pool)
+        .await
+        .expect("remove the result")
+        .rows_affected();
+    pool.close().await;
+    assert_eq!(removed, 1, "no recorded result of call {seq}");
+}
+
+/// #493, D1 of the architect's read of #566: in a batch, the run's end
+/// names the call whose result was not kept, not the lowest call the stop
+/// halted. The refund asks and the ping, gathered after it, is answered;
+/// the ping's payload is gone. The approved refund is not sent, and
+/// `run_finished` names the ping, as the answer does, whether the refund's
+/// request is found (a replay ends the run) or gone (the start sweep does).
+#[rstest::rstest]
+#[case::request_found(false)]
+#[case::request_gone(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_004_a_batchs_end_names_the_call_whose_payload_is_not_kept(#[case] request_gone: bool) {
+    let what = format!("request gone: {request_gone}");
+    let setup = Setup::with("code", "0s", "");
+    let (child, client) = setup.serve().await;
+    let answer = setup.past_plans(&client, "c1", REFUND_AND_PING).await;
+    let (run, id) = waiting(&answer);
+    stop(child, client).await;
+    let stored = chain(setup.path(), &run).await;
+    let refund = call_sequence(&stored, "svc.refund");
+    let ping = call_sequence(&stored, "svc.ping");
+    assert!(refund < ping, "{what}: {refund}, {ping}");
+    assert_eq!(results_of(&stored, ping), ["ok"], "{what}");
+    remove_result(setup.path(), &run, ping).await;
+    setup.approve(&id).await;
+    if request_gone {
+        remove_request(setup.path(), &id).await;
+    }
+
+    let (child, client) = setup.serve().await;
+    let answer = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "journal_error", "{what}: {answer}");
+    assert_eq!(
+        answer["structuredContent"]["details"],
+        json!({"run_id": run, "seq": ping, "tool": "svc.ping", "cause": "result_not_kept"}),
+        "{what}: {answer}"
+    );
+    let ends = ends(setup.path(), &run).await;
+    assert_eq!(ends.len(), 1, "{what}: {ends:?}");
+    assert_eq!(ends[0]["code"], "journal_error", "{what}: {ends:?}");
+    assert_eq!(ends[0]["cause"], "result_not_kept", "{what}: {ends:?}");
+    assert_eq!(ends[0]["sequence"], json!(ping), "{what}: {ends:?}");
+    assert_eq!(setup.called("refund"), 0, "{what}: the refund was sent");
+    assert_eq!(setup.called("ping"), 1, "{what}: the ping's sends");
+}
+
+// --- #588: a stored run whose request says one thing in its columns, another in its text --------
+
+/// The correction 8113522769, point 1, for a stored run: its request's
+/// expiry column is no integer, so the request is due, whatever its text
+/// says. `serve` expires it, and the run's `resume_run` ends it
+/// `approval_expired`, once; nothing is sent.
+#[rstest::rstest]
+#[case::script(Stored::Script)]
+#[case::plan(Stored::Plan)]
+#[case::call(Stored::Call)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_request_that_is_due_by_its_column_ends_its_stored_run(#[case] kind: Stored) {
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    let damage = "UPDATE approvals SET expires_at_ms = 'soon' WHERE approval_id = ?1";
+    assert_eq!(edit_store(setup.path(), damage, &[&id]).await, 1);
+    let (child, client) = setup.serve().await;
+    let first = resume_run(&client, Some("c1"), &run).await;
+    let second = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&first), "approval_expired", "{kind:?}: {first}");
+    assert_eq!(second, first, "{kind:?}: the second asker");
+    assert_eq!(setup.called("refund"), 0, "{kind:?}: it was sent");
+}
+
+/// The denials counted in every conversation at `dir` (APP-008).
+async fn denials_counted(dir: &Path) -> i64 {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let counted = sqlx::query_scalar("SELECT COALESCE(SUM(denials), 0) FROM conversations")
+        .fetch_one(&pool)
+        .await
+        .expect("read the denials");
+    pool.close().await;
+    counted
+}
+
+/// The `approval` and `approval_invalid` records of request `id` in a chain.
+fn records_of<'a>(
+    entries: &'a [callgate_journal::Entry],
+    id: &str,
+) -> Vec<(callgate_journal::EntryKind, &'a Value)> {
+    use callgate_journal::EntryKind::{Approval, ApprovalInvalid};
+    entries
+        .iter()
+        .filter(|entry| matches!(entry.kind, Approval | ApprovalInvalid))
+        .filter(|entry| entry.data["approval_id"] == json!(id))
+        .map(|entry| (entry.kind, &entry.data))
+        .collect()
+}
+
+/// #588, points 4 and 5 of 8113522769 and the ruling 8113866554: a stored
+/// run whose request's row cannot be read ends `approval_expired` when the
+/// row's expiry passes. One `approval_invalid` record carries the request's
+/// id and the word, and nothing of the row. The denial is counted for the
+/// tool of the call the run waits at, which its journal names; a plan waits
+/// at no call, and only the row knew its tool, so nothing is counted and
+/// the record says so (`denial_counted: false`).
+#[rstest::rstest]
+#[case::script(Stored::Script, true)]
+#[case::call(Stored::Call, true)]
+#[case::plan(Stored::Plan, false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_an_unreadable_requests_expiry_says_whether_its_denial_counted(
+    #[case] kind: Stored,
+    #[case] counted: bool,
+) {
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    let before = denials_counted(setup.path()).await;
+    let damage = "UPDATE approvals SET data = '{FORGED', expires_at_ms = 1 WHERE approval_id = ?1";
+    assert_eq!(edit_store(setup.path(), damage, &[&id]).await, 1);
+
+    let (child, client) = setup.serve().await;
+    let answer = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "approval_expired", "{kind:?}: {answer}");
+    assert_eq!(setup.called("refund"), 0, "{kind:?}: it was sent");
+    let after = denials_counted(setup.path()).await;
+    assert_eq!(after - before, i64::from(counted), "{kind:?}: the denials");
+
+    let entries = verified_chain(setup.path(), &run).await;
+    let of_request = records_of(&entries, &id);
+    assert_eq!(of_request.len(), 1, "{kind:?}: one record: {of_request:?}");
+    let (record_kind, record) = of_request[0];
+    let invalid = callgate_journal::EntryKind::ApprovalInvalid;
+    assert_eq!(record_kind, invalid, "{kind:?}: {record}");
+    assert_eq!(record["reason"], "undecodable", "{kind:?}: {record}");
+    let said = record.get("denial_counted");
+    assert_eq!(
+        said,
+        (!counted).then_some(&json!(false)),
+        "{kind:?}: {record}"
+    );
+    for entry in &entries {
+        assert!(
+            !entry.data.to_string().contains("FORGED"),
+            "{kind:?}: {entry:?}"
+        );
+    }
+}
+
+/// The architect's note on the red step (8115141192): a later claimer reads
+/// in the chain whether a request's record was written. A damaged request's
+/// expiry is an `approval_invalid` record, so that one counts for it. A's
+/// sweep is killed with the record stored and before the run's end; the next
+/// claimer ends the run and writes no second record.
+#[rstest::rstest]
+#[case::script(Stored::Script)]
+#[case::call(Stored::Call)]
+#[case::plan(Stored::Plan)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_an_unreadable_requests_expiry_is_recorded_once_by_two_claimers(
+    #[case] kind: Stored,
+) {
+    let setup = Setup::new("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    let before = denials_counted(setup.path()).await;
+    let damage = "UPDATE approvals SET data = '{FORGED' WHERE approval_id = ?1";
+    assert_eq!(edit_store(setup.path(), damage, &[&id]).await, 1);
+
+    // A: past the request's hour, its sweep held before the run's end. It starts
+    // before that: the sweep a `serve` starts with would hold its handshake.
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:run_ending:{}", holds.display());
+    let (mut a_child, a_client) = setup
+        .serve_with(&[clock_env, ("CALLGATE_TEST_STORE", &hook)])
+        .await;
+    set_clock(&clock, 4_000);
+    {
+        let nobody = std::future::pending::<Value>();
+        tokio::pin!(nobody);
+        until_held(&mut nobody, &holds, "run_ending").await;
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while records_of(&verified_chain(setup.path(), &run).await, &id).is_empty() {
+        assert!(Instant::now() < deadline, "{kind:?}: A wrote no record");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    a_child.start_kill().expect("kill serve");
+    let _ = a_child.wait().await;
+    drop(a_client);
+    assert!(
+        ends(setup.path(), &run).await.is_empty(),
+        "{kind:?}: A ended the run before it was killed"
+    );
+
+    // B: past A's lease.
+    set_clock(&clock, 8_000);
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while ends(setup.path(), &run).await.is_empty() {
+        assert!(Instant::now() < deadline, "{kind:?}: B did not end the run");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let answer = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "approval_expired", "{kind:?}: {answer}");
+    let entries = verified_chain(setup.path(), &run).await;
+    let of_request = records_of(&entries, &id);
+    assert_eq!(of_request.len(), 1, "{kind:?}: one record: {of_request:?}");
+    assert_eq!(ends(setup.path(), &run).await.len(), 1, "{kind:?}: one end");
+    let counted = i64::from(!matches!(kind, Stored::Plan));
+    let after = denials_counted(setup.path()).await;
+    assert_eq!(after - before, counted, "{kind:?}: the denials");
+}
+
+/// The change the design note took (8115949306): the record of a damaged
+/// request's expiry is a claimer's, queued under its claim as an `approval`
+/// record is. A's sweep makes the request expired and is held before it
+/// queues the record (`expiry_journaling`) while its lease passes. B finds
+/// no record: it writes one, ends the run and counts. A goes on, its claim
+/// lost: its record is dropped, and nothing follows the run's end.
+#[rstest::rstest]
+#[case::script(Stored::Script)]
+#[case::call(Stored::Call)]
+#[case::plan(Stored::Plan)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_an_unreadable_requests_expiry_is_not_recorded_by_a_claimer_past_its_lease(
+    #[case] kind: Stored,
+) {
+    let setup = Setup::new("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    let before = denials_counted(setup.path()).await;
+    let damage = "UPDATE approvals SET data = '{FORGED' WHERE approval_id = ?1";
+    assert_eq!(edit_store(setup.path(), damage, &[&id]).await, 1);
+
+    // A: past the request's hour, held with the column written. It starts
+    // before that: the sweep a `serve` starts with would hold its handshake.
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:expiry_journaling,run_ending:{}", holds.display());
+    let (a_child, a_client) = setup
+        .serve_with(&[clock_env, ("CALLGATE_TEST_STORE", &hook)])
+        .await;
+    set_clock(&clock, 4_000);
+    {
+        let nobody = std::future::pending::<Value>();
+        tokio::pin!(nobody);
+        until_held(&mut nobody, &holds, "expiry_journaling").await;
+    }
+    let entries = verified_chain(setup.path(), &run).await;
+    assert!(
+        records_of(&entries, &id).is_empty(),
+        "{kind:?}: A wrote its record before it was held"
+    );
+
+    // B: past A's lease. It records, ends and counts.
+    set_clock(&clock, 8_000);
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while ends(setup.path(), &run).await.is_empty() {
+        assert!(Instant::now() < deadline, "{kind:?}: B did not end the run");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let answer = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "approval_expired", "{kind:?}: {answer}");
+    let ended = verified_chain(setup.path(), &run).await;
+    assert_eq!(records_of(&ended, &id).len(), 1, "{kind:?}: {ended:#?}");
+
+    // A goes on. At `run_ending` it has queued what it records of the
+    // expiry, and it stores what is queued before it stops.
+    std::fs::write(holds.join("expiry_journaling-release"), b"").expect("release A");
+    {
+        let nobody = std::future::pending::<Value>();
+        tokio::pin!(nobody);
+        until_held(&mut nobody, &holds, "run_ending").await;
+    }
+    std::fs::write(holds.join("run_ending-release"), b"").expect("release A");
+    stop(a_child, a_client).await;
+    let after = verified_chain(setup.path(), &run).await;
+    assert_eq!(after, ended, "{kind:?}: A wrote after the run's end");
+    let last = after.last().map(|entry| entry.kind);
+    let end = callgate_journal::EntryKind::RunFinished;
+    assert_eq!(last, Some(end), "{kind:?}: {after:#?}");
+    assert_eq!(ends(setup.path(), &run).await.len(), 1, "{kind:?}: one end");
+    let counted = i64::from(!matches!(kind, Stored::Plan));
+    let denials = denials_counted(setup.path()).await;
+    assert_eq!(denials - before, counted, "{kind:?}: the denials");
+}
+
+/// The request's column `state`, as the store holds it.
+async fn state_column(dir: &Path, id: &str) -> String {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let state = sqlx::query_scalar("SELECT state FROM approvals WHERE approval_id = ?1")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .expect("the request");
+    pool.close().await;
+    state
+}
+
+/// Point 4 of the design note on #588 (8115880067): a call and a plan whose
+/// request's row is damaged while they wait live. The waiter holds the
+/// tool, so the expiry counts one denial, a plan's too, and its one record
+/// does not say otherwise. `runs show` tells the request apart from an
+/// answer's token.
+#[rstest::rstest]
+#[case::plan("execute_code", json!({"code": PLANNED}))]
+#[case::call("call_tool", json!({"tool": "svc.refund", "arguments": {"order": "o-1"}}))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_an_unreadable_request_that_expires_live_counts_its_denial(
+    #[case] tool: &str,
+    #[case] arguments: Value,
+) {
+    let setup = Setup::new("code", "30s");
+    let (child, client) = setup.serve().await;
+    let before = denials_counted(setup.path()).await;
+    let answer = call_within(LIMIT, &client, Some("c1"), tool, arguments);
+    let damaged = async {
+        let pending = setup.wait_pending(1).await;
+        let id = pending[0]["id"].as_str().expect("id").to_owned();
+        let run = pending[0]["run_id"].as_str().expect("run_id").to_owned();
+        let damage =
+            "UPDATE approvals SET data = '{FORGED', expires_at_ms = 1 WHERE approval_id = ?1";
+        assert_eq!(edit_store(setup.path(), damage, &[&id]).await, 1);
+        (run, id)
+    };
+    let (answer, (run, id)) = tokio::join!(answer, damaged);
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "approval_expired", "{tool}: {answer}");
+    assert_eq!(setup.called("refund"), 0, "{tool}: it was sent");
+    let after = denials_counted(setup.path()).await;
+    assert_eq!(after - before, 1, "{tool}: the denials");
+    let entries = verified_chain(setup.path(), &run).await;
+    let of_request = records_of(&entries, &id);
+    assert_eq!(of_request.len(), 1, "{tool}: one record: {of_request:?}");
+    let (kind, record) = of_request[0];
+    let invalid = callgate_journal::EntryKind::ApprovalInvalid;
+    assert_eq!(kind, invalid, "{tool}: {record}");
+    assert_eq!(record["reason"], "undecodable", "{tool}: {record}");
+    assert_eq!(record.get("denial_counted"), None, "{tool}: {record}");
+    let shown = setup
+        .command(&["runs", "show", &run])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .expect("callgate runs show");
+    let shown = String::from_utf8_lossy(&shown.stdout).into_owned();
+    let line = format!("{id}  the request could not be read and ended: undecodable\n");
+    assert!(shown.contains(&line), "{tool}: {shown}");
+}
+
+/// Point 4 of the design note on #588 (8115880067): a request ended by
+/// someone else, its row damaged, while its plan or its call waits live. The
+/// waiter goes by the state column: a denial refuses the call as any denial
+/// does, an approval whose token nobody can read permits nothing, and the
+/// waiter writes the request's one record.
+#[rstest::rstest]
+#[case::plan_denied("denied", "approval_denied", "execute_code", json!({"code": PLANNED}))]
+#[case::plan_approved("approved", "approval_unavailable", "execute_code", json!({"code": PLANNED}))]
+#[case::call_denied("denied", "approval_denied", "call_tool", json!({"tool": "svc.refund", "arguments": {"order": "o-1"}}))]
+#[case::call_approved("approved", "approval_unavailable", "call_tool", json!({"tool": "svc.refund", "arguments": {"order": "o-1"}}))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_an_unreadable_request_ended_elsewhere_answers_by_its_column(
+    #[case] state: &str,
+    #[case] code: &str,
+    #[case] tool: &str,
+    #[case] arguments: Value,
+) {
+    let setup = Setup::new("code", "30s");
+    let (child, client) = setup.serve().await;
+    let answer = call_within(LIMIT, &client, Some("c1"), tool, arguments);
+    let ended = async {
+        let pending = setup.wait_pending(1).await;
+        let id = pending[0]["id"].as_str().expect("id").to_owned();
+        let run = pending[0]["run_id"].as_str().expect("run_id").to_owned();
+        let end = "UPDATE approvals SET data = '{FORGED', state = ?2 WHERE approval_id = ?1";
+        assert_eq!(edit_store(setup.path(), end, &[&id, state]).await, 1);
+        (run, id)
+    };
+    let (answer, (run, id)) = tokio::join!(answer, ended);
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), code, "{tool}: {answer}");
+    assert_eq!(setup.called("refund"), 0, "{tool}: it was sent");
+    let entries = verified_chain(setup.path(), &run).await;
+    let of_request = records_of(&entries, &id);
+    assert_eq!(of_request.len(), 1, "{tool}: one record: {of_request:?}");
+    let (kind, record) = of_request[0];
+    let invalid = callgate_journal::EntryKind::ApprovalInvalid;
+    assert_eq!(kind, invalid, "{tool}: {record}");
+    assert_eq!(record["reason"], "undecodable", "{tool}: {record}");
+}
+
+/// The architect's finding 3 on #605 (8125160596): A waits live on a stored
+/// plan whose request is damaged and due, and is held with the request's
+/// column written and no record yet. Whoever ends the run writes the one
+/// record, and only it knows whether the denial is counted.
+/// - `ended_elsewhere`: B's sweep ends the run meanwhile. A then goes on,
+///   and writes nothing after the run's end.
+/// - `claim_fails`: A goes on while the store refuses its claim, so A leaves
+///   the run stored. B's sweep ends it.
+///
+/// Either way B has only the row to know the tool by, and cannot read it:
+/// the denial is counted nowhere, and the record says so.
+#[rstest::rstest]
+#[case::ended_elsewhere(false)]
+#[case::claim_fails(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_live_plans_unreadable_expiry_is_recorded_by_whoever_ends_its_run(
+    #[case] claim_fails: bool,
+) {
+    let setup = Setup::new("code", "30s");
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    // A's own sweep ends nothing here: B's does.
+    let hook = format!("hold:expiry_journaling,sweep_held:{}", holds.display());
+    let (a_child, a_client) = setup.serve_with(&[("CALLGATE_TEST_STORE", &hook)]).await;
+    let before = denials_counted(setup.path()).await;
+    let script = json!({"code": PLANNED});
+    let mut answer = Box::pin(call_within(
+        LIMIT,
+        &a_client,
+        Some("c1"),
+        "execute_code",
+        script,
+    ));
+    let damaged = async {
+        let pending = setup.wait_pending(1).await;
+        let id = pending[0]["id"].as_str().expect("id").to_owned();
+        let run = pending[0]["run_id"].as_str().expect("run_id").to_owned();
+        let damage =
+            "UPDATE approvals SET data = '{FORGED', expires_at_ms = 1 WHERE approval_id = ?1";
+        assert_eq!(edit_store(setup.path(), damage, &[&id]).await, 1);
+        (run, id)
+    };
+    let (run, id) = tokio::select! {
+        early = &mut answer => panic!("answered before its request was damaged: {early}"),
+        damaged = damaged => damaged,
+    };
+    until_held(&mut answer.as_mut(), &holds, "expiry_journaling").await;
+    assert_eq!(state_column(setup.path(), &id).await, "expired");
+    let entries = verified_chain(setup.path(), &run).await;
+    assert!(records_of(&entries, &id).is_empty(), "A wrote its record");
+
+    let release = || std::fs::write(holds.join("expiry_journaling-release"), b"").expect("release");
+    if claim_fails {
+        let refuse = "CREATE TRIGGER no_claim BEFORE UPDATE ON suspended \
+                      BEGIN SELECT RAISE(ABORT, 'no claim'); END";
+        edit_store(setup.path(), refuse, &[]).await;
+        release();
+        let left = (&mut answer).await;
+        assert_ne!(code_of(&left), "approval_expired", "A ended it: {left}");
+        edit_store(setup.path(), "DROP TRIGGER no_claim", &[]).await;
+    }
+    let (child, client) = setup.serve().await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while ends(setup.path(), &run).await.is_empty() {
+        assert!(Instant::now() < deadline, "B did not end the run");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let ended = verified_chain(setup.path(), &run).await;
+    if !claim_fails {
+        release();
+        let _ = (&mut answer).await;
+    }
+    stop(child, client).await;
+    drop(answer);
+    stop(a_child, a_client).await;
+
+    let after = verified_chain(setup.path(), &run).await;
+    assert_eq!(after, ended, "A wrote after the run's end");
+    let of_request = records_of(&after, &id);
+    assert_eq!(of_request.len(), 1, "one record: {of_request:?}");
+    let (kind, record) = of_request[0];
+    let invalid = callgate_journal::EntryKind::ApprovalInvalid;
+    assert_eq!(kind, invalid, "{record}");
+    assert_eq!(record["denial_counted"], json!(false), "{record}");
+    let last = after.last().map(|entry| entry.kind);
+    let end = callgate_journal::EntryKind::RunFinished;
+    assert_eq!(last, Some(end), "{after:#?}");
+    let denials = denials_counted(setup.path()).await;
+    assert_eq!(denials - before, 0, "the denial has no tool to count for");
+    assert_eq!(setup.called("refund"), 0, "it was sent");
+}
+
+/// The reviewer's finding 2 on #605: a plan that someone else decided, its
+/// row damaged before its expiry, and then the client's `requestState`
+/// retry. The state column says how the plan ended, so the retry gets that
+/// end and is not told that the plan still waits.
+#[rstest::rstest]
+#[case::denied("denied", "approval_denied")]
+#[case::approved("approved", "approval_unavailable")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_a_retry_of_a_decided_unreadable_plan_gets_its_end(
+    #[case] state: &str,
+    #[case] code: &str,
+) {
+    let setup = Setup::mcp("code", "30s");
+    let (child, client) = setup.serve_answering().await;
+    let asked = input_required(once(&client, execute(PLANNED)).await);
+    let (_, request_state) = the_request(&asked);
+    let pending = setup.wait_pending(1).await;
+    let id = pending[0]["id"].as_str().expect("id").to_owned();
+    let end = "UPDATE approvals SET data = '{FORGED', state = ?2 WHERE approval_id = ?1";
+    assert_eq!(edit_store(setup.path(), end, &[&id, state]).await, 1);
+    let again = retry(execute(PLANNED), &request_state, approve());
+    let answer = complete(once(&client, again).await);
+    stop_answering(child, client).await;
+    let said = texts(&answer);
+    assert_eq!(
+        crate::approval_mcp::code(&answer).as_deref(),
+        Some(code),
+        "{said}"
+    );
+    assert!(!said.contains("FORGED"), "{said}");
+    assert_eq!(setup.called("refund"), 0, "{state}: it was sent");
+}
+
+/// Criterion 8 of #588 (the end of its own run closes a damaged row): of a
+/// batch's two requests one has no row, which ends the run, and the other's
+/// row cannot be read. The run ends once, and the damaged request is closed
+/// by its column, with no record, as one that reads is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_runs_end_closes_its_unreadable_request() {
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    setup.past_plans(&client, "c1", TWO_REFUNDS).await;
+    let pending = setup.wait_pending(2).await;
+    let run = pending[0]["run_id"].as_str().expect("run_id").to_owned();
+    let id = |n: usize| pending[n]["id"].as_str().expect("id").to_owned();
+    let (gone, damaged) = (id(0), id(1));
+    setup.suspended(&run).await;
+    remove_request(setup.path(), &gone).await;
+    let damage = "UPDATE approvals SET data = '{FORGED' WHERE approval_id = ?1";
+    assert_eq!(edit_store(setup.path(), damage, &[&damaged]).await, 1);
+    let answer = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    request_missing(&answer, "the resume");
+    assert_eq!(state_column(setup.path(), &damaged).await, "closed");
+    let entries = verified_chain(setup.path(), &run).await;
+    let of_request = records_of(&entries, &damaged);
+    assert!(of_request.is_empty(), "{of_request:?}");
+    assert_eq!(ends(setup.path(), &run).await.len(), 1, "one end");
+    assert_eq!(setup.called("refund"), 0, "it was sent");
 }

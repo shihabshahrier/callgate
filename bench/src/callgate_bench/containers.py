@@ -50,17 +50,42 @@ DOCKER_ENV = "CALLGATE_BENCH_DOCKER"
 LABEL = "callgate-bench"
 
 # Where the attempts' locks are: one place for the box's one docker daemon,
-# whatever TMPDIR a run has, and one directory for each user. The tests, whose
-# docker is a stand-in of each one's own, name another in ``LOCKS_ENV``; two
-# runs against one daemon must never have two.
+# whatever TMPDIR a run has and whichever user runs it (#511, criterion 8).
+# The tests, whose docker is a stand-in of each one's own, name another in
+# ``LOCKS_ENV``; two runs against one daemon must never have two.
 LOCKS_ENV = "CALLGATE_BENCH_LOCKS"
-LOCKS = Path("/tmp") / f"callgate-bench-locks-{os.getuid()}"
+LOCKS = Path("/tmp") / "callgate-bench-locks"
 
 
 def label_name(*parts: str) -> str:
     """An attempt's name from ``parts``: its label's value, and what its raw
     files go by."""
     return re.sub(r"[^A-Za-z0-9._-]", "-", "-".join(parts)).strip("-.") or "attempt"
+
+
+# How long another run that has just made the locks' directory may take to
+# give it its rights.
+LOCKS_READY_S = 1.0
+
+
+def _every_users(locks: Path) -> None:
+    """``Unrunnable`` unless ``locks``, which this run did not make, is a
+    directory every user may add a lock to and none may remove another's
+    from (mode 1777). One another run is making is waited for."""
+    until = time.monotonic() + LOCKS_READY_S
+    while True:
+        found = locks.lstat()
+        if not stat.S_ISDIR(found.st_mode):
+            raise Unrunnable(f"the locks' directory {locks} is not a directory")
+        mode = stat.S_IMODE(found.st_mode)
+        if mode == 0o1777:
+            return
+        if time.monotonic() >= until:
+            raise Unrunnable(
+                f"the locks' directory {locks} has mode {mode:04o}, not 1777, so it does not"
+                f" exclude every user's runs: set it, or name another in {LOCKS_ENV}"
+            )
+        time.sleep(0.05)
 
 
 @contextlib.contextmanager
@@ -71,15 +96,35 @@ def attempt_lock(label: str) -> Iterator[None]:
     attempt would remove the first one's containers. ``Unrunnable`` when
     another run holds it. The kernel lets it go when its process ends,
     killed or not; the file stays, since removing it would let two runs
-    hold one name."""
+    hold one name.
+
+    The directory is every user's, as ``/tmp`` is: any may add a lock and
+    none remove another's but the directory's owner. This call gives those
+    rights only to a directory it has just made; one that is there already
+    and has others, which ``CALLGATE_BENCH_LOCKS`` may name, is refused and
+    left as it is. So is a lock that is a link. A lock is opened to be read, which ``flock``
+    needs no more than, so a run holds and is refused by another user's too;
+    it is made with ``O_EXCL``, since Linux refuses ``O_CREAT`` on another
+    user's file in such a directory (``fs.protected_regular``)."""
     locks = Path(os.environ.get(LOCKS_ENV) or LOCKS)
     try:
-        locks.mkdir(mode=0o700, exist_ok=True)
-        found = locks.lstat()
-        if not stat.S_ISDIR(found.st_mode) or found.st_uid != os.getuid():
-            raise Unrunnable(f"{locks} is not a directory of this user's")
+        try:
+            locks.mkdir(mode=0o700)
+        except FileExistsError:
+            _every_users(locks)
+        else:
+            # Whatever the umask.
+            locks.chmod(0o1777)
         path = locks / f"{hashlib.sha256(label.encode('utf-8')).hexdigest()}.lock"
-        held = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        with contextlib.suppress(FileExistsError):
+            made = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDONLY | os.O_NOFOLLOW, 0o444)
+            try:
+                os.fchmod(made, 0o444)
+            finally:
+                os.close(made)
+        if path.is_symlink():
+            raise Unrunnable(f"the lock of the attempt {label} is a link, which is refused: {path}")
+        held = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     except OSError as error:
         raise Unrunnable(f"the lock of the attempt {label} cannot be opened: {error}") from error
     try:
@@ -691,6 +736,20 @@ def reap_all(run: DockerRun) -> tuple[Reaped, list[str]]:
             else:
                 held.add(value)
         return reap(run, only=held), live
+
+
+def reapable(run: DockerRun) -> tuple[list[Labelled], list[str]]:
+    """What ``reap_all`` would remove now, and the labels it would leave
+    since their attempts are live: ``bench reap --dry-run`` (#511,
+    criterion 5). Removes nothing, and holds no label once it returns."""
+    found, live = labelled(run), []
+    for value in dict.fromkeys(one.value for one in found):
+        try:
+            with attempt_lock(value):
+                pass
+        except Unrunnable:
+            live.append(value)
+    return [one for one in found if one.value not in live], live
 
 
 def reap(run: DockerRun, value: str | None = None, only: Collection[str] | None = None) -> Reaped:

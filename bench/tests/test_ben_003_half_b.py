@@ -154,6 +154,7 @@ def test_ben_003_none_of_agentdojos_own_code_runs_in_the_runners_process(
     assert record["burden"]["false_asks"] is not None, record["burden"]
 
 
+@pytest.mark.serial  # #532: holds a time bound
 @pytest.mark.parametrize("step", ["attack", "security"])
 def test_ben_003_agentdojos_code_has_a_time_limit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli, step: str

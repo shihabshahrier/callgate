@@ -27,11 +27,13 @@ pub use check::Checker;
 /// (ty starts none to check): a checker's address space peaks at about
 /// 100 MB on ordinary scripts and on the pre-scan's worst shapes, and at
 /// 221 MB with 1,200 tools in 20 servers (2.7 MB of stubs) and a
-/// 140 KB script. [`STACK_BYTES`], mapped whole before the confinement,
-/// adds 64 MiB to each: 164 MB on an ordinary check and 283 MB at the
-/// largest, measured again with it (#251). The limit is 832 MiB: the
-/// 768 MiB D2 ruled, and the stack, mapped whole and of no use to anything
-/// else (the architect's read of `6b650915` on #251).
+/// 140 KB script. [`STACK_BYTES`] is mapped whole before the confinement
+/// and counts on top (with the 64 MiB stack of #251: 164 MB on an ordinary
+/// check and 283 MB at the largest). The limit is the 768 MiB D2 ruled,
+/// plus the stack, mapped whole and of no use to anything else (the
+/// architect's read of `6b650915` on #251): since #567 the stack is sized
+/// from the token bound, 806 MiB in a debug build and 361 MiB in a release
+/// one, so the limit is 1,574 MiB and 1,129 MiB.
 /// A checker's memory grows with a script's tokens, not its bytes, and the
 /// type check's token bound (`Bounds::TYPE_CHECK.tokens`, 100,000) keeps a
 /// check within the limit: at the bound, the worst of nine shapes, `f(a)`
@@ -43,18 +45,20 @@ pub use check::Checker;
 /// The CPU seconds cover its life; the host's budget per check comes
 /// first, and replaces it.
 pub const LIMITS: callgate_confine::Limits = callgate_confine::Limits {
-    address_space_bytes: 832 * 1024 * 1024,
+    address_space_bytes: 768 * 1024 * 1024 + STACK_BYTES as u64,
     cpu_seconds: 600,
 };
 
 /// The stack the checker checks on (ruling 8044945570 on #251): a named
 /// size, never the limit its process inherits (a host's `ulimit -s`, a
 /// container's default). Allocated on the main thread before the
-/// confinement, which counts it in the address space. The deepest scripts
-/// the type check's bounds admit need at most 15.4 MiB of it in a debug
-/// build and 5.2 MiB in release (200 calls around 998 operators): the size
-/// is set for debug, with 4 times its need. The tests check those scripts
-/// on a thread of exactly this stack.
+/// confinement, which counts it in the address space. Its parse holds the
+/// type check's token bound, `Bounds::TYPE_CHECK.tokens`, which is every
+/// parser's ([`callgate_proto::MAX_TOKENS`]), at the most a token costs,
+/// twice over (#567). The type engine's walks need less: the deepest
+/// scripts the type check's bounds admit need at most 15.4 MiB of it in a
+/// debug build and 5.2 MiB in release (200 calls around 998 operators).
+/// The tests check those scripts on a thread of exactly this stack.
 pub use callgate_proto::STACK_BYTES;
 
 /// The checker's entry point: what the `callgate-typecheck` binary runs.

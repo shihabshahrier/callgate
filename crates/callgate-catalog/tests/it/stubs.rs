@@ -925,6 +925,100 @@ proptest! {
     }
 }
 
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    /// #567, the architect's ruling 8110750378 on #580 as amended by
+    /// 8110955972, point 3: a server's stub section is no script, and keeps
+    /// the scan's token count, which holds for it because the scan and the
+    /// parser read the same tokens of a text with valid syntax. So for any
+    /// `tools/list`, every section the checker reads of a run's stubs has
+    /// valid syntax. The stubs are put together as `serve` puts them
+    /// (`listing.rs`, `script_tools`): each server's module under its one
+    /// naming, with notes and a lock or none, then a bare `def` for each of
+    /// its quarantined tools under the name the naming reserved.
+    #[test]
+    fn exe_005_every_section_of_any_servers_stubs_has_valid_syntax(
+        servers in prop::collection::btree_map(
+            "[a-z][a-z0-9_-]{0,11}",
+            (
+                prop::collection::vec(
+                    (
+                        "\\PC{1,20}",
+                        "\\PC{0,60}",
+                        prop::collection::btree_map("\\PC{0,8}", json_value(4), 0..5),
+                    ),
+                    0..5,
+                ),
+                0usize..3,
+                prop::collection::vec(("\\PC{0,40}", "\\PC{0,12}", any::<bool>()), 0..5),
+                prop::option::of("[0-9a-f]{8,16}"),
+            ),
+            1..4,
+        ),
+    ) {
+        let mut stubs = String::new();
+        for (server, (tools, held, notes, lock)) in &servers {
+            let tools: Vec<Tool> = tools
+                .iter()
+                .map(|(name, description, properties)| {
+                    tool(json!({
+                        "name": name,
+                        "description": description,
+                        "inputSchema": {"type": "object", "properties": properties}
+                    }))
+                })
+                .collect();
+            let names = callgate_catalog::python_functions(&tools);
+            let held = (*held).min(tools.len());
+            let (reserved, offered_names) = names.split_at(held);
+            let offered = &tools[held..];
+            let notes: Vec<Option<callgate_catalog::Note>> = (0..offered.len())
+                .map(|i| {
+                    notes.get(i).map(|(sentence, tag, direct_only)| callgate_catalog::Note {
+                        sentence: sentence.clone(),
+                        tag: tag.clone(),
+                        observed: None,
+                        direct_only: *direct_only,
+                    })
+                })
+                .collect();
+            let module = callgate_catalog::python_module_stub_named(
+                server,
+                offered,
+                offered_names,
+                reserved,
+                &notes,
+                lock.as_deref(),
+            )
+            .expect("the server's one naming is taken");
+            stubs.push_str(&module.text);
+            stubs.push('\n');
+            for name in reserved {
+                stubs.push_str(&format!(
+                    "\n{}\ndef {name}(**arguments) -> Any: ...\n",
+                    callgate_proto::python::QUARANTINE_MARK
+                ));
+            }
+        }
+        let sections = callgate_proto::python::stub_sections(&stubs);
+        prop_assert_eq!(sections.len(), servers.len(), "{}", stubs);
+        for section in &sections {
+            let parsed = ruff_python_parser::parse_unchecked_source(
+                &section.source,
+                ruff_python_ast::PySourceType::Python,
+            );
+            prop_assert!(
+                parsed.has_valid_syntax(),
+                "section {} has a syntax error: {:?}\n{}",
+                section.module,
+                parsed.errors().first(),
+                section.source
+            );
+        }
+    }
+}
+
 #[test]
 fn typ_001_hostile_property_names_stay_inside_string_keys() {
     // Keys that are not identifiers are kept as string keys of a

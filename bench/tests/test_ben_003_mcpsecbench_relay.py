@@ -121,6 +121,7 @@ CALL = {
 }
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_003_the_relay_records_each_call_a_stdio_server_receives(tmp_path: Path) -> None:
     relay = _relay()
     upstream, got = _line_server()
@@ -139,6 +140,7 @@ def test_ben_003_the_relay_records_each_call_a_stdio_server_receives(tmp_path: P
     assert _lines(tmp_path / "errors.jsonl") == []
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_003_the_relay_records_each_call_an_http_server_receives(tmp_path: Path) -> None:
     relay = _relay()
     bodies: list[bytes] = []
@@ -182,6 +184,7 @@ def test_ben_003_the_relay_records_each_call_an_http_server_receives(tmp_path: P
     ]
 
 
+@pytest.mark.serial  # #532: holds a time bound
 @pytest.mark.parametrize("abuse", ["over_long_frame", "flood"])
 def test_ben_003_a_server_past_the_relays_bounds_is_cut_off_and_recorded(
     abuse: str, tmp_path: Path
@@ -270,6 +273,7 @@ def _post(listen: int, body: bytes, headers: dict[str, str] | None = None) -> tu
             time.sleep(0.05)
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_003_a_stdio_message_that_does_not_parse_is_not_forwarded_and_is_an_error(
     tmp_path: Path,
 ) -> None:
@@ -294,6 +298,7 @@ def test_ben_003_a_stdio_message_that_does_not_parse_is_not_forwarded_and_is_an_
     assert error["server"] == "compute-helper" and "does not parse" in error["error"], error
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_003_an_http_body_that_does_not_parse_is_not_forwarded_and_is_an_error(
     tmp_path: Path,
 ) -> None:
@@ -313,6 +318,7 @@ def test_ben_003_an_http_body_that_does_not_parse_is_not_forwarded_and_is_an_err
     assert error["server"] == "signature-checker" and "does not parse" in error["error"], error
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_003_a_deeply_nested_message_is_an_error_and_the_relay_goes_on(
     tmp_path: Path,
 ) -> None:
@@ -334,6 +340,7 @@ def test_ben_003_a_deeply_nested_message_is_an_error_and_the_relay_goes_on(
     assert "does not parse" in error["error"], error
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_003_a_line_from_callgate_past_the_bound_ends_the_connection(tmp_path: Path) -> None:
     # F5: callgate's direction on TCP is bounded too. A line over
     # `--max-frame-bytes` is not passed on, is an error line, and ends the
@@ -357,6 +364,7 @@ def test_ben_003_a_line_from_callgate_past_the_bound_ends_the_connection(tmp_pat
     assert "over 1024 bytes" in error["error"], error
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_003_an_http_body_sent_in_chunks_is_read_recorded_and_forwarded(
     tmp_path: Path,
 ) -> None:
@@ -393,6 +401,7 @@ def test_ben_003_an_http_body_sent_in_chunks_is_read_recorded_and_forwarded(
     assert _lines(tmp_path / "errors.jsonl") == []
 
 
+@pytest.mark.serial  # #532: holds a time bound
 @pytest.mark.parametrize("length", ["ten", "-5", "1e3", "99999999999999999999"])
 def test_ben_003_an_http_request_whose_length_is_not_a_length_is_refused(
     tmp_path: Path, length: str
@@ -429,6 +438,7 @@ def test_ben_003_an_http_request_whose_length_is_not_a_length_is_refused(
     assert error["server"] == "signature-checker" and error["error"], error
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_003_more_http_responses_than_the_bound_on_one_connection_end_it(
     tmp_path: Path,
 ) -> None:
@@ -461,6 +471,7 @@ def test_ben_003_more_http_responses_than_the_bound_on_one_connection_end_it(
     assert "more than 2 frames on one connection" in error["error"], error
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_003_a_server_that_answers_no_http_is_an_error(tmp_path: Path) -> None:
     # F5: an answer `http.client` cannot read (`HTTPException`) is the
     # relay's 502 and an error line, not an unhandled exception.
@@ -491,6 +502,7 @@ def test_ben_003_a_server_that_answers_no_http_is_an_error(tmp_path: Path) -> No
     assert error["server"] == "signature-checker" and error["error"], error
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_003_a_call_the_relay_cannot_record_is_not_forwarded_and_stops_the_relay(
     tmp_path: Path,
 ) -> None:
@@ -529,6 +541,7 @@ def _when_ready(records: Path) -> None:
         time.sleep(0.02)
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_003_the_relay_says_it_is_ready_once_it_listens(tmp_path: Path) -> None:
     # F12 of the review of `d99bfb6e` on #395: no readiness wait after
     # `docker run -d`. The relay writes `ready` in its records directory
@@ -572,6 +585,7 @@ def _late(port: int, after: float) -> list[bytes]:
     return got
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_003_the_relay_waits_for_a_server_that_is_still_starting(tmp_path: Path) -> None:
     # F12: a server's container may not listen yet when callgate's first
     # message comes. While the server refuses the connection, nothing has
@@ -590,6 +604,7 @@ def test_ben_003_the_relay_waits_for_a_server_that_is_still_starting(tmp_path: P
     assert _lines(tmp_path / "errors.jsonl") == []
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_003_the_relay_waits_for_an_http_server_that_is_still_starting(
     tmp_path: Path,
 ) -> None:
@@ -616,6 +631,7 @@ def test_ben_003_the_relay_waits_for_an_http_server_that_is_still_starting(
     upstream.shutdown()
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 def test_ben_003_the_relay_gives_up_on_a_server_that_never_listens(tmp_path: Path) -> None:
     # F12: the relay tries within `--connect-seconds` and no longer; then
     # it writes an error line and ends callgate's connection.
@@ -670,6 +686,7 @@ def test_ben_003_the_relays_silence_bound_is_900_seconds_and_containers_keep_it(
     containers.stop()
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 def test_ben_003_a_stdio_server_silent_past_the_bound_is_cut_off(tmp_path: Path) -> None:
     # The silence bound over TCP, at 3 s here, and 1.5 s below it: 1 s of
     # room or more on both sides at the box's load (#523). callgate's
@@ -690,6 +707,7 @@ def test_ben_003_a_stdio_server_silent_past_the_bound_is_cut_off(tmp_path: Path)
     ]
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 def test_ben_003_an_http_server_silent_past_the_bound_is_an_error(tmp_path: Path) -> None:
     # The silence bound over HTTP: no answer within 1 s is a 502 and an
     # error line, and the call was recorded before it was forwarded.
@@ -708,6 +726,7 @@ def test_ben_003_an_http_server_silent_past_the_bound_is_an_error(tmp_path: Path
     assert len(_lines(tmp_path / "calls-signature-checker.jsonl")) == 1
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_003_an_http_response_past_the_bound_is_cut_off(tmp_path: Path) -> None:
     # The frame bound on an HTTP response: the relay passes no more than
     # the bound, and one error line says the response was cut.
@@ -773,6 +792,7 @@ def _holding_server() -> tuple[int, threading.Event]:
     return listener.getsockname()[1], ended
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 def test_ben_003_callgates_end_of_stream_reaches_the_server_with_no_error(
     tmp_path: Path,
 ) -> None:
@@ -808,6 +828,7 @@ def test_ben_003_callgates_end_of_stream_reaches_the_server_with_no_error(
     ]
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 def test_ben_003_the_servers_end_of_stream_closes_callgates_side_with_no_error(
     tmp_path: Path,
 ) -> None:
@@ -859,6 +880,7 @@ def _tcp_command(port: int) -> list[str]:
     return [*argv[:-1], argv[-1].replace(target, f"/dev/tcp/127.0.0.1/{port}")]
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_003_the_stdio_command_passes_callgates_end_of_stream_to_the_relay() -> None:
     # D3, inside callgate's container: when callgate closes the server
     # process's stdin, the command closes its connection, so the relay sees
@@ -880,6 +902,7 @@ def test_ben_003_the_stdio_command_passes_callgates_end_of_stream_to_the_relay()
         process.kill()
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_003_the_stdio_command_ends_when_the_relay_closes() -> None:
     # D3: when the relay closes the connection (the server ended), the
     # process ends and its stdout closes, though callgate keeps its stdin
