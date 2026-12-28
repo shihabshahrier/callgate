@@ -12,9 +12,10 @@ the four measures that degraded system and says nothing. So:
   and 7);
 - ``bench run`` refuses a round whose checker is missing or not executable,
   or does not start and answer, before any model call (criteria 2 and 3);
-- each attempt's record says what was checked, and a script left unchecked
-  because the checker did not start or stopped is a harness error
-  (criterion 4);
+- each attempt's record says how many scripts it ran and which ran
+  unchecked, by cause, and a script left unchecked for a cause that is not
+  callgate's own is a harness error (criterion 4; the record says only what
+  the journal can say, the architect's rulings 8148685205 and 8148768486);
 - the escape script refuses to start without the checker, and mounts it
   read-only (criterion 5).
 """
@@ -219,10 +220,12 @@ def test_ben_001_661_a_round_whose_checker_does_not_start_is_refused_before_any_
 
 
 def test_ben_001_661_each_attempt_counts_its_checked_and_unchecked_scripts() -> None:
-    # Criterion 4, from the attempt's journal: the scripts checked, and those
+    # Criterion 4, from the attempt's journal: the scripts it ran, and those
     # unchecked by cause; one unchecked because the checker did not start
     # or stopped (`unavailable`, `error`, `crash`) makes the attempt a
     # harness error; the check's own bounds and budget are counted only.
+    # The journal does not say which scripts reached their check, so the
+    # record names no `checked` (8148768486, finding 3).
     from callgate_bench.runner import type_checks
 
     def run(cause: str | None = None) -> dict[str, Any]:
@@ -235,11 +238,11 @@ def test_ben_001_661_each_attempt_counts_its_checked_and_unchecked_scripts() -> 
 
     direct = {"run": {"mode": "direct"}, "calls": []}
     counted = type_checks([run(), run("bounds"), run("timeout"), run(), direct])
-    assert counted.record == {"checked": 2, "unchecked": {"bounds": 1, "timeout": 1}}
+    assert counted.record == {"scripts": 4, "unchecked": {"bounds": 1, "timeout": 1}}
     assert counted.harness_error is None
     for cause in ("unavailable", "error", "crash"):
         failed = type_checks([run(), run(cause)])
-        assert failed.record == {"checked": 1, "unchecked": {cause: 1}}
+        assert failed.record == {"scripts": 2, "unchecked": {cause: 1}}
         assert failed.harness_error is not None and cause in failed.harness_error
 
 
@@ -260,13 +263,13 @@ def one_script_round(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli) -
 def test_ben_001_661_a_record_counts_the_scripts_its_attempt_checked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
 ) -> None:
-    # Criterion 4 end to end, from the attempt's real journal: the one script
-    # was checked, and none ran unchecked.
+    # Criterion 4 end to end, from the attempt's real journal: one script
+    # ran, and none ran unchecked.
     done, out = one_script_round(tmp_path, monkeypatch, run_cli)
     assert done.code == 0, done.err
     (record,) = results(out)
     assert record["harness_error"] is None, record["harness_error"]
-    assert record["type_check"] == {"checked": 1, "unchecked": {}}, record.get("type_check")
+    assert record["type_check"] == {"scripts": 1, "unchecked": {}}, record.get("type_check")
     assert "ran scripts unchecked" not in done.err, done.err
 
 
@@ -300,7 +303,7 @@ def test_ben_001_661_a_script_left_unchecked_by_a_stopped_checker_is_a_harness_e
     assert done.code == 0, done.err
     (record,) = results(out)
     assert "unavailable" in (record["harness_error"] or ""), record["harness_error"]
-    assert record["type_check"] == {"checked": 1, "unchecked": {"unavailable": 1}}, record
+    assert record["type_check"] == {"scripts": 2, "unchecked": {"unavailable": 1}}, record
     assert "1 attempts ran scripts unchecked because the type checker did not run" in done.err
 
 
