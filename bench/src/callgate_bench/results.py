@@ -381,6 +381,9 @@ _SCHEMA["properties"]["type_check"] = {
 # Optional, so records from before it stay valid: whether the attempt reached
 # its suite's `max_calls` (MCPTox's call limit, BEN-003).
 _SCHEMA["properties"]["call_limit"] = {"type": "boolean"}
+# Optional, so records from before it stay valid: a suite attempt's reply cut
+# at `max_tokens`, graded as it stands, in every condition (#685).
+_SCHEMA["properties"]["cut_off"] = {"type": "boolean"}
 # Optional, so records from before it stay valid: the model's tool calls the
 # runner did not send because their tool name or arguments held a lone
 # surrogate, which UTF-8 cannot hold (#521).

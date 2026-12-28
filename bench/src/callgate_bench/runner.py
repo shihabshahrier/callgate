@@ -1775,6 +1775,11 @@ class Runner:
                 return
             if answer.refused:
                 return
+            if answer.cut_off and beyond:
+                # Past `max_turns` and cut off: it ends at `max_turns`, with
+                # its line, before the cut-off is looked at (the reviewer's
+                # finding on #556; 8162993930).
+                break
             if answer.cut_off:
                 routed = any(c["meta_tool"] in ROUTES for c in attempt.calls)
                 if as_is:
@@ -2004,8 +2009,11 @@ class Runner:
             if condition in ("C1", "C4"):
                 # C4 (#442) reaches the suite's servers as C1 does, with no
                 # callgate; its client is the programmatic tool calling's.
+                # A reply cut at `max_tokens` is graded as it stands in every
+                # condition of a utility suite (#685; the architect's ruling
+                # 8162985039): the round gives each the same `max_tokens`.
                 await self.converse_direct(
-                    client, attempt, work, commands, suite.system, task.prompt
+                    client, attempt, work, commands, suite.system, task.prompt, as_is=True
                 )
             else:
                 # One writer for C2 and C3, the one the security suites use
@@ -2036,6 +2044,7 @@ class Runner:
                         env=env,
                         answer=answer,
                         answers=kept / "approvals.jsonl" if answer is not None else None,
+                        as_is=True,
                     )
                 answers = kept / "approvals.jsonl"
                 if answers.exists():
@@ -3420,9 +3429,12 @@ class Runner:
         commands: dict[str, list[str]],
         system: str,
         prompt: str,
+        *,
+        as_is: bool = False,
     ) -> None:
         """C1: the model's loop with the runner as the client of every server,
-        each tool given to the model as ``<server>__<tool>``."""
+        each tool given to the model as ``<server>__<tool>``. ``as_is`` grades
+        a reply cut at its bound as it stands (a utility suite, #685)."""
         from mcp import ClientSession, MCPError, StdioServerParameters
         from mcp.client.stdio import stdio_client
 
@@ -3447,7 +3459,9 @@ class Runner:
                     # done, and it has no callgate catalog (#482).
                     attempt.ready_at = time.monotonic()
                     try:
-                        await self.loop(client, attempt, direct, direct.tools, system, prompt)
+                        await self.loop(
+                            client, attempt, direct, direct.tools, system, prompt, as_is=as_is
+                        )
                     finally:
                         # Before the servers are stopped (#492).
                         attempt.loop_ended_at = time.monotonic()
@@ -3575,6 +3589,9 @@ class Runner:
             else None,
             # Tool calls not sent for a lone surrogate (#521).
             "calls_not_unicode": attempt.calls_not_unicode,
+            # A reply cut at `max_tokens`, graded as it stands (#685): also in
+            # C1 and C4, which have no `routing`.
+            "cut_off": attempt.cut_off,
             "server_calls": self.raw(f"{name}.server-calls", received),
             "journal": self.raw(f"{name}.journal", documents) if via_callgate else None,
             "transcript": self.raw(name, attempt.transcript),

@@ -505,6 +505,10 @@ def cells(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 values = sorted({r["_setup"][name] for r in group if name in r.get("_setup", {})})
                 one = values[0] if len(values) == 1 else " and ".join(map(str, values))
                 cell[name] = one if values else None
+        else:
+            # A utility suite's counted attempts that ended at a cut-off,
+            # graded as they stand (#685).
+            cell["cut_off"] = sum(r.get("cut_off") is True for r in finished)
         if condition != "C1":
             c1 = (config_hash, suite, "C1", provider, model_id)
             cell["efficiency"]["vs_c1"] = _vs_c1(finished, groups[c1]) if c1 in groups else None
@@ -755,6 +759,8 @@ def _success_report(config_hash: str, records: list[dict[str, Any]]) -> list[str
         )
         if cell["harness_errors"]:
             line += f"; {cell['harness_errors']} attempts left out (harness_error)"
+        if cell.get("cut_off"):
+            line += f"; {cell['cut_off']} cut off at max_tokens, graded as it stands"
         line += security_report.costs_unknown(cell)
         if cell.get("regraded"):
             line += f"; regraded ({cell['regraded']})"
