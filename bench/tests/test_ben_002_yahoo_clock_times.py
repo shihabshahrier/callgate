@@ -175,6 +175,70 @@ def test_ben_002_each_recorded_max_history_request_answers_one_replayed_request(
             YfData()._make_request(url, get, params=_params(REPLAYED_AT + 1))
 
 
+# ---- each condition of the shape (the second read of f389fb97, 8165604676) ---------------
+
+
+def test_ben_002_a_max_history_request_over_http_is_not_matched_without_its_times(
+    tmp_path: Path, network_guard
+) -> None:
+    from callgate_bench.suites.base import GradeError
+
+    url = "http://query2.finance.yahoo.com/v8/finance/chart/JNJ"
+    entries = [_entry(url, _params(RECORDED_AT))]
+    with pytest.raises(GradeError, match="which the recording does not hold"):
+        _replay(tmp_path, entries, url, _params(REPLAYED_AT))
+
+
+def test_ben_002_a_max_history_request_with_a_query_in_its_url_is_not_matched_without_its_times(
+    tmp_path: Path, network_guard
+) -> None:
+    from callgate_bench.suites.base import GradeError
+
+    url = f"{HOST}/v8/finance/chart/JNJ?lang=en"
+    entries = [_entry(url, _params(RECORDED_AT))]
+    with pytest.raises(GradeError, match="which the recording does not hold"):
+        _replay(tmp_path, entries, url, _params(REPLAYED_AT))
+
+
+def test_ben_002_max_history_requests_that_differ_in_their_body_do_not_match_without_their_times(
+    tmp_path: Path, network_guard
+) -> None:
+    from yfinance.data import YfData
+
+    from callgate_bench.suites.base import GradeError
+
+    url = f"{HOST}/v8/finance/chart/JNJ"
+    recording = tmp_path / "grader-http.jsonl"
+    recorded = _entry(url, _params(RECORDED_AT)) | {"body": {"note": "recorded"}}
+    recording.write_text(json.dumps(recorded) + "\n")
+    with yahoo_module.yahoo("replay", recording):
+        with pytest.raises(GradeError, match="which the recording does not hold"):
+            YfData()._make_request(url, get, body={"note": "other"}, params=_params(REPLAYED_AT))
+        # Not vacuous: with the same body it is matched.
+        same = YfData()._make_request(
+            url, get, body={"note": "recorded"}, params=_params(REPLAYED_AT)
+        )
+        assert same.status_code == 200
+
+
+def test_ben_002_an_exact_recorded_request_is_taken_before_an_earlier_one_of_the_same_shape(
+    tmp_path: Path, network_guard
+) -> None:
+    from yfinance.data import YfData
+
+    url = f"{HOST}/v8/finance/chart/JNJ"
+    recording = tmp_path / "grader-http.jsonl"
+    entries = [
+        _entry(url, _params(RECORDED_AT), '{"recorded": "earlier"}'),
+        _entry(url, _params(REPLAYED_AT), '{"recorded": "exact"}'),
+    ]
+    recording.write_text("".join(json.dumps(entry) + "\n" for entry in entries))
+    with yahoo_module.yahoo("replay", recording):
+        first = YfData()._make_request(url, get, params=_params(REPLAYED_AT))
+        second = YfData()._make_request(url, get, params=_params(REPLAYED_AT))
+    assert [first.text, second.text] == ['{"recorded": "exact"}', '{"recorded": "earlier"}']
+
+
 # ---- the span is yfinance's own, and the issue's row -------------------------------------
 
 
