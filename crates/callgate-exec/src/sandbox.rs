@@ -542,8 +542,9 @@ static SENT: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 /// SIGKILL to every child the executor started that has not left, at once
 /// (#385): for an exit that runs no destructor and no stop. It reads
 /// [`CHILDREN`] and takes no lock, allocates nothing and awaits nothing, so
-/// it can run in a panic hook whatever lock another thread holds. The
-/// children share callgate's process group, so each is killed by its pid.
+/// it can run in a panic hook whatever lock another thread holds. Each
+/// child leads a process group of its own (#629), and is killed by its
+/// pid, as everywhere else (`kill_on_drop`), never through its group.
 ///
 /// Why a pid read here is safe to kill: a child leaves before it can be
 /// reaped ([`Owned`]), and until it is reaped its pid cannot go to another
@@ -584,8 +585,22 @@ pub struct Owned {
 }
 
 impl Owned {
-    /// Spawns `command` and enters the child, with no await between.
+    /// Spawns `command` and enters the child, with no await between. On
+    /// Unix the child leads a process group of its own, in this process's
+    /// session (#629).
     fn spawn(command: &mut Command) -> Result<Owned, ExecError> {
+        // Here, since every child of the executor is spawned and entered
+        // here, whatever built its command (the architect's ruling
+        // 8137189060 on #629). A child in its starter's group that outlives
+        // `serve` is adopted inside that group, the client's; on macOS the
+        // adopter (launchd) can be in the same session, and the child's
+        // exit then takes one off the group's count of members with a
+        // parent outside it, so a group with a stopped member is hung up,
+        // the client included. In a group of its own, an adopted child
+        // touches only its own group. A group, not a session: the child
+        // stays in `serve`'s session, and holds no terminal.
+        #[cfg(unix)]
+        command.process_group(0);
         let child = command
             .spawn()
             .map_err(|e| start_error(&format!("spawn: {e}")))?;
@@ -1594,5 +1609,196 @@ exit 3
         kill_all_now();
         assert_eq!(while_entered, 1, "an entered child was not killed");
         assert_eq!(sent(pid), 1, "a child that left was killed again");
+    }
+
+    // --- #629: every child the executor starts leads a group of its own ---
+
+    /// A binary the nextest setup script `worker` built next to this test
+    /// executable (`callgate-worker`, `callgate-schema-worker`).
+    #[cfg(unix)]
+    fn built(name: &str) -> std::path::PathBuf {
+        let exe = std::env::current_exe().expect("the test executable");
+        exe.ancestors()
+            .skip(1)
+            .take(2)
+            .map(|dir| dir.join(name))
+            .find(|path| path.is_file())
+            .unwrap_or_else(|| panic!("{name} is built (cargo nextest run builds it)"))
+    }
+
+    /// Where process `pid` is: its process group and its session, read from
+    /// the kernel.
+    #[cfg(unix)]
+    fn group_and_session(pid: u32) -> Result<(i32, i32), String> {
+        use rustix::process::{Pid, getpgid, getsid};
+        let raw = i32::try_from(pid)
+            .ok()
+            .and_then(Pid::from_raw)
+            .ok_or_else(|| format!("{pid} is not a pid"))?;
+        let group = getpgid(Some(raw)).map_err(|e| format!("getpgid({pid}): {e}"))?;
+        let session = getsid(Some(raw)).map_err(|e| format!("getsid({pid}): {e}"))?;
+        Ok((group.as_raw_nonzero().get(), session.as_raw_nonzero().get()))
+    }
+
+    /// #629 (the architect's ruling 8137189060, condition 3a): `pid` leads
+    /// a process group of its own, in the session of this process, which
+    /// started it. A child in its starter's group that outlives its starter
+    /// is adopted inside that group; on macOS, where the adopter (launchd)
+    /// can share the session, its exit takes one off the group's count of
+    /// members with a parent outside it, and a group so orphaned with a
+    /// stopped member is hung up, its starter's client included.
+    #[cfg(unix)]
+    fn assert_leads_a_group_in_our_session(what: &str, pid: u32) {
+        let ours = rustix::process::getsid(None)
+            .expect("this process's session")
+            .as_raw_nonzero()
+            .get();
+        let (group, session) = group_and_session(pid).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(
+            i64::from(group),
+            i64::from(pid),
+            "{what} ({pid}) is in group {group}, not a group of its own"
+        );
+        assert_eq!(
+            session, ours,
+            "{what} ({pid}) is in session {session}, not this process's ({ours})"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dx_001_629_a_script_worker_leads_a_group_of_its_own_in_its_starters_session() {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let sandbox = Sandbox::new(built("callgate-worker")).scratch_root(scratch.path());
+        let worker = sandbox.spawn().await.expect("a script worker");
+        let pid = worker.child.id().expect("its pid");
+        assert_leads_a_group_in_our_session("a script worker", pid);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dx_001_629_a_schema_worker_leads_a_group_of_its_own_in_its_starters_session() {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let sandbox = Sandbox::new(built("callgate-schema-worker")).scratch_root(scratch.path());
+        let worker = sandbox.spawn_schema().await.expect("a schema worker");
+        let pid = worker.process.child.id().expect("its pid");
+        assert_leads_a_group_in_our_session("a schema worker", pid);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dx_001_629_a_program_started_as_the_type_checker_is_leads_a_group_of_its_own() {
+        // `start_program` is how `serve` starts its type checker (EXE-005);
+        // the worker binary stands in for `callgate-typecheck`, which this
+        // crate does not build. It waits on its stdin, so it is still there.
+        let scratch = tempfile::tempdir().expect("scratch");
+        let sandbox = Sandbox::new(built("callgate-worker")).scratch_root(scratch.path());
+        let (child, _dir) = sandbox.start_program().expect("a program");
+        let pid = child.id().expect("its pid");
+        assert_leads_a_group_in_our_session("a program started as the type checker is", pid);
+    }
+
+    /// The places a watcher read: each child's pid, group and session.
+    #[cfg(unix)]
+    type Places = Arc<Mutex<Vec<(u32, (i32, i32))>>>;
+
+    #[cfg(unix)]
+    #[test]
+    fn dx_001_629_a_probe_leads_a_group_of_its_own_in_its_starters_session() {
+        // A probe's child ends by itself within milliseconds, so it is read
+        // while it runs: a thread watches the registry, which every child
+        // enters at its spawn and leaves only before it is reaped, and reads
+        // each new number's group and session at once. Between the load of
+        // a number and the read, the child can have exited: a place that
+        // could not be read is not kept, so a later pass or probe reads it
+        // or another (finding 1 of the architect's read 8138405892). A
+        // loaded host can keep the watcher off the CPU for a whole probe,
+        // so probes run until three places were read (at most 50); none
+        // read fails.
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let before: std::collections::BTreeSet<i32> = {
+            let mut found = std::collections::BTreeSet::new();
+            CHILDREN.each(|id| {
+                found.insert(id);
+            });
+            found
+        };
+        let done = Arc::new(AtomicBool::new(false));
+        let seen: Places = Arc::new(Mutex::new(Vec::new()));
+        let watching = {
+            let done = done.clone();
+            let seen = seen.clone();
+            std::thread::spawn(move || {
+                while !done.load(Ordering::Acquire) {
+                    CHILDREN.each(|id| {
+                        let Ok(pid) = u32::try_from(id) else {
+                            return;
+                        };
+                        let mut seen = seen
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if before.contains(&id) || seen.iter().any(|(p, _)| *p == pid) {
+                            return;
+                        }
+                        // Read, or gone before it could be: only a read
+                        // place counts.
+                        if let Ok(place) = group_and_session(pid) {
+                            seen.push((pid, place));
+                        }
+                    });
+                    std::hint::spin_loop();
+                }
+            })
+        };
+        let scratch = tempfile::tempdir().expect("scratch");
+        let sandbox = Sandbox::new(built("callgate-worker")).scratch_root(scratch.path());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let mut probes = 0;
+        let mut failed = None;
+        while probes < 50
+            && seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len()
+                < 3
+        {
+            probes += 1;
+            if let Err(error) = runtime.block_on(sandbox.probe(Probe::Fork)) {
+                failed = Some(error);
+                break;
+            }
+        }
+        done.store(true, Ordering::Release);
+        watching.join().expect("the watcher");
+        if let Some(error) = failed {
+            panic!("probe {probes} did not run: {error}");
+        }
+        let seen = seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert!(
+            !seen.is_empty(),
+            "no place of a child of {probes} probes was read"
+        );
+        let ours = rustix::process::getsid(None)
+            .expect("this process's session")
+            .as_raw_nonzero()
+            .get();
+        for &(pid, (group, session)) in &seen {
+            assert_eq!(
+                i64::from(group),
+                i64::from(pid),
+                "a probe ({pid}) is in group {group}, not a group of its own"
+            );
+            assert_eq!(
+                session, ours,
+                "a probe ({pid}) is in session {session}, not this process's ({ours})"
+            );
+        }
     }
 }
