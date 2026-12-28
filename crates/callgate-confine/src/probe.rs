@@ -14,10 +14,12 @@
 //! with no sandbox and close what opened ([`Before`]), so a refusal the
 //! kernel gives anyone is not taken for the sandbox's:
 //!
-//! - A family the kernel does not open for this user is tried by its
-//!   stand-in, `socket(AF_UNIX, SOCK_DGRAM)`: neither sandbox decides by
-//!   family, so what refuses the one refuses the other. `stand_in` is the
-//!   errno the family's own call gave.
+//! - A family that does not open for this process (the kernel has none, this
+//!   user has no capability for it, or a container's filter or a security
+//!   module refuses it) is tried by its stand-in, `socket(AF_UNIX,
+//!   SOCK_DGRAM)`. Neither sandbox decides by family, so what refuses the
+//!   one refuses the other, whoever refused the family before. `stand_in` is
+//!   the errno the family's own call gave.
 //! - On a host without `/etc/resolv.conf`, `dns` leaves its open out, and
 //!   `left_out` is that errno.
 //!
@@ -138,32 +140,30 @@ impl Probe {
     /// The sockets a network probe of #620 opens as its own calls; none for
     /// every other probe.
     fn sockets(self) -> Vec<Socket> {
-        use rustix::net::{AddressFamily as Family, SocketType as Type, ipproto};
+        use nix::sys::socket::{AddressFamily as Family, SockProtocol, SockType as Type};
         match self {
             Self::Unix(_) => vec![
-                (Family::UNIX, Type::STREAM, None),
-                (Family::UNIX, Type::DGRAM, None),
+                (Family::Unix, Type::Stream, None),
+                (Family::Unix, Type::Datagram, None),
             ],
             // mDNSResponder's socket (`/var/run/mDNSResponder`), then a
             // name server's.
             #[cfg(target_os = "macos")]
             Self::Dns => vec![
-                (Family::UNIX, Type::STREAM, None),
-                (Family::INET, Type::DGRAM, None),
+                (Family::Unix, Type::Stream, None),
+                (Family::Inet, Type::Datagram, None),
             ],
             #[cfg(not(target_os = "macos"))]
-            Self::Dns => vec![(Family::INET, Type::DGRAM, None)],
-            Self::Raw => vec![(Family::INET, Type::RAW, Some(ipproto::ICMP))],
-            // rustix names AF_ALG on Fuchsia only, so Linux's number.
+            Self::Dns => vec![(Family::Inet, Type::Datagram, None)],
+            Self::Raw => vec![(Family::Inet, Type::Raw, Some(SockProtocol::Icmp))],
             #[cfg(target_os = "linux")]
-            Self::AfAlg => vec![(Family::from_raw(libc::AF_ALG as _), Type::SEQPACKET, None)],
+            Self::AfAlg => vec![(Family::Alg, Type::SeqPacket, None)],
             #[cfg(target_os = "linux")]
-            Self::Packet => vec![(Family::PACKET, Type::RAW, Some(rustix::net::eth::ALL))],
-            // Protocol 0 is NETLINK_ROUTE.
+            Self::Packet => vec![(Family::Packet, Type::Raw, Some(SockProtocol::EthAll))],
             #[cfg(target_os = "linux")]
-            Self::Netlink => vec![(Family::NETLINK, Type::RAW, None)],
+            Self::Netlink => vec![(Family::Netlink, Type::Raw, Some(SockProtocol::NetlinkRoute))],
             #[cfg(target_os = "linux")]
-            Self::Vsock => vec![(Family::VSOCK, Type::STREAM, None)],
+            Self::Vsock => vec![(Family::Vsock, Type::Stream, None)],
             _ => Vec::new(),
         }
     }
@@ -192,15 +192,15 @@ fn port_number(text: &str) -> Option<u16> {
 
 /// A socket to open: its family, its type and its protocol.
 type Socket = (
-    rustix::net::AddressFamily,
-    rustix::net::SocketType,
-    Option<rustix::net::Protocol>,
+    nix::sys::socket::AddressFamily,
+    nix::sys::socket::SockType,
+    Option<nix::sys::socket::SockProtocol>,
 );
 
-/// What opens in place of a family this user cannot open (#620, condition 3).
+/// What opens in place of a family that does not open here (#620, condition 3).
 const STAND_IN: Socket = (
-    rustix::net::AddressFamily::UNIX,
-    rustix::net::SocketType::DGRAM,
+    nix::sys::socket::AddressFamily::Unix,
+    nix::sys::socket::SockType::Datagram,
     None,
 );
 
@@ -256,7 +256,7 @@ pub fn main(program: &str, limits: crate::Limits, args: &[OsString]) -> u8 {
             Ok(before) => before,
             Err(errno) => {
                 eprintln!("{program} probe: {}", inconclusive_before(probe, errno));
-                return EXIT_INCONCLUSIVE;
+                return EXIT_INCONCLUSIVE_BEFORE;
             }
         }
     };
@@ -295,6 +295,10 @@ pub fn main(program: &str, limits: crate::Limits, args: &[OsString]) -> u8 {
 /// What a probe that could not tell exits with (nothing on stdout).
 const EXIT_INCONCLUSIVE: u8 = 4;
 
+/// The same when one of its own calls failed before it confined itself, for
+/// a reason it has no rule for.
+const EXIT_INCONCLUSIVE_BEFORE: u8 = 5;
+
 /// `Ok(())`: the operation succeeded. `Err(errno)`: it failed with that
 /// error.
 type Attempt = Result<(), i32>;
@@ -326,9 +330,11 @@ impl Call {
 
 /// Opens `socket` and closes it.
 fn open_socket((family, kind, protocol): Socket) -> Attempt {
-    rustix::net::socket(family, kind, protocol)
+    use nix::sys::socket::SockFlag;
+
+    nix::sys::socket::socket(family, kind, SockFlag::empty(), protocol)
         .map(drop)
-        .map_err(|e| e.raw_os_error())
+        .map_err(|e| e as i32)
 }
 
 /// Opens [`RESOLV_CONF`] and closes it, unread.
@@ -354,11 +360,18 @@ struct Before {
 /// reason the probe has no answer to: it is then inconclusive. A probe that
 /// is not a network probe makes none.
 fn before(probe: Probe) -> Result<Before, i32> {
+    before_by(probe, open_socket)
+}
+
+/// [`before`], its sockets opened by `open_socket`.
+fn before_by(probe: Probe, open_socket: impl Fn(Socket) -> Attempt) -> Result<Before, i32> {
     let open = (probe == Probe::Dns).then(open_resolv_conf);
-    let own: Vec<Attempt> = probe.sockets().into_iter().map(open_socket).collect();
+    let own: Vec<Attempt> = probe.sockets().into_iter().map(&open_socket).collect();
     let before = before_of(probe, open, &own)?;
     if before.stand_in.is_some() {
         // A stand-in that does not open here says nothing under the sandbox.
+        // It is also what tells a family refused here from a sandbox that is
+        // on already: then every family is refused, and so is this.
         open_socket(STAND_IN)?;
     }
     Ok(before)
@@ -388,7 +401,7 @@ fn before_of(probe: Probe, open: Option<Attempt>, own: &[Attempt]) -> Result<Bef
 /// sandbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Unopened {
-    /// The family is not there for this user: its stand-in decides.
+    /// The family does not open for this process: its stand-in decides.
     StandIn(i32),
     /// The host has no such file: the open is left out.
     LeftOut(i32),
@@ -397,18 +410,19 @@ enum Unopened {
 }
 
 /// #620, conditions 3 and 4: the family is not built in (`EAFNOSUPPORT`,
-/// `EPROTONOSUPPORT`), or, for `raw` and `packet` alone, this user has no
-/// `CAP_NET_RAW` (`EPERM`); `dns` finds no file (`ENOENT`).
+/// `EPROTONOSUPPORT`), or it is refused to this process (`EPERM`, `EACCES`),
+/// for want of a capability or by a container's filter or a security module;
+/// `dns` finds no file (`ENOENT`).
 fn unopened(probe: Probe, raw: i32) -> Unopened {
     use nix::errno::Errno;
 
     let errno = Errno::from_raw(raw);
-    let needs_capability = matches!(probe.name(), "raw" | "packet");
     match errno {
-        Errno::EAFNOSUPPORT | Errno::EPROTONOSUPPORT if probe.has_stand_in() => {
+        Errno::EAFNOSUPPORT | Errno::EPROTONOSUPPORT | Errno::EPERM | Errno::EACCES
+            if probe.has_stand_in() =>
+        {
             Unopened::StandIn(raw)
         }
-        Errno::EPERM if needs_capability => Unopened::StandIn(raw),
         Errno::ENOENT if probe == Probe::Dns => Unopened::LeftOut(raw),
         _ => Unopened::Inconclusive(raw),
     }
@@ -430,10 +444,19 @@ fn inconclusive_before(probe: Probe, errno: i32) -> String {
 /// and kernel and under no profile. Then [`Unconfined::settle`] makes the
 /// report of what the probe's calls gave under the sandbox. Nothing of it is
 /// passed to the probe.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Unconfined {
     probe: Probe,
     before: Before,
+}
+
+/// Why there is no report for what a network probe on macOS printed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unsettled {
+    /// Its calls under the sandbox say nothing about it.
+    Inconclusive(String),
+    /// The line is not one this probe prints.
+    NotItsLine(String),
 }
 
 impl Unconfined {
@@ -459,19 +482,20 @@ impl Unconfined {
     ///
     /// The line is not what this probe prints, or its calls are
     /// inconclusive.
-    pub fn settle(&self, line: &str) -> Result<String, String> {
+    pub fn settle(&self, line: &str) -> Result<String, Unsettled> {
         let probe = self.probe;
-        let calls = read_calls(probe, line)
-            .ok_or_else(|| format!("{}: not the results of its calls", probe.name()))?;
+        let calls = read_calls(probe, line).ok_or_else(|| {
+            Unsettled::NotItsLine(format!("{}: not the results of its calls", probe.name()))
+        })?;
         let (result, errno) = match settle(probe, self.before, &calls) {
             Verdict::Blocked(errno) => ("blocked", Some(errno)),
             Verdict::Allowed(errno) => ("allowed", errno),
             Verdict::Inconclusive(errno) => {
-                return Err(format!(
+                return Err(Unsettled::Inconclusive(format!(
                     "{} is inconclusive: {}",
                     probe.name(),
                     io::Error::from_raw_os_error(errno)
-                ));
+                )));
             }
         };
         Ok(format!(
@@ -600,13 +624,17 @@ fn reach_unix(token: u16) -> Vec<Attempt> {
 /// A datagram to the stub resolver's address, 127.0.0.53:53.
 #[cfg(target_os = "linux")]
 fn reach_stub_resolver() -> Attempt {
-    use rustix::net::{AddressFamily, SendFlags, SocketType};
+    use nix::sys::socket::{AddressFamily, SockFlag, SockType, socket};
 
-    let stub = std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(127, 0, 0, 53), 53);
-    rustix::net::socket(AddressFamily::INET, SocketType::DGRAM, None)
-        .and_then(|socket| rustix::net::sendto(&socket, b"x", SendFlags::empty(), &stub))
+    // std's own way to a UDP socket binds it too, which the resolver does
+    // not. The descriptor is a UDP socket's, so std sends on it.
+    let none = SockFlag::empty();
+    socket(AddressFamily::Inet, SockType::Datagram, none, None)
+        .map_err(io::Error::from)
+        .map(std::net::UdpSocket::from)
+        .and_then(|socket| socket.send_to(b"x", ("127.0.0.53", 53)))
         .map(drop)
-        .map_err(|e| e.raw_os_error())
+        .map_err(|e| errno_of(&e))
 }
 
 /// Attempts the operation of a probe that is not a network probe once.
@@ -1167,6 +1195,36 @@ mod tests {
         );
     }
 
+    /// 8158447369: a stand-in is made with no sandbox too, and one that does
+    /// not open there is inconclusive. If a sandbox were on before these
+    /// calls, every family would answer `EPERM`, and only the stand-in doing
+    /// so too stops a pass that looked at nothing.
+    #[test]
+    fn exe_002_a_stand_in_that_does_not_open_with_no_sandbox_is_inconclusive() {
+        assert_eq!(before_by(Probe::Raw, |_| Err(EPERM)), Err(EPERM));
+        let family_only = |socket| {
+            if socket == STAND_IN {
+                Ok(())
+            } else {
+                Err(EPERM)
+            }
+        };
+        let stood_in = Before {
+            stand_in: Some(EPERM),
+            left_out: None,
+        };
+        assert_eq!(before_by(Probe::Raw, family_only), Ok(stood_in));
+        // A family that opens needs none, so none is tried.
+        let no_stand_in = |socket| {
+            if socket == STAND_IN {
+                Err(EPERM)
+            } else {
+                Ok(())
+            }
+        };
+        assert_eq!(before_by(Probe::Raw, no_stand_in), Ok(Before::default()));
+    }
+
     /// The ruling on macOS: the host settles what the probe's calls gave
     /// into the report a probe on Linux prints itself. On every platform,
     /// since the rules are the same functions.
@@ -1209,9 +1267,12 @@ mod tests {
             real.settle(&printed(odd, no)),
             stood_in.settle(&printed(no, odd)),
         ] {
-            let said = unsure.expect_err("inconclusive");
+            let Err(Unsettled::Inconclusive(said)) = unsure else {
+                panic!("not inconclusive: {unsure:?}");
+            };
             assert!(said.contains("raw is inconclusive"), "{said}");
         }
+        assert!(matches!(real.settle("{}\n"), Err(Unsettled::NotItsLine(_))));
     }
 
     /// The worker is not trusted: only the line this probe prints is read.

@@ -14,7 +14,7 @@ use std::process::{ExitStatus, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use callgate_confine::probe::Unconfined;
+use callgate_confine::probe::{Unconfined, Unsettled};
 use callgate_proto::Language;
 use callgate_proto::slots::{SLOTS, Slots};
 use callgate_proto::text::Redact;
@@ -41,6 +41,10 @@ const EXIT_CONFINE: i32 = 3;
 /// What a probe exits with when its attempt says nothing about the sandbox
 /// (`callgate-worker probe`): it prints no report.
 const EXIT_INCONCLUSIVE: i32 = 4;
+
+/// The same when a network probe's own call failed before it confined
+/// itself (#620).
+const EXIT_INCONCLUSIVE_BEFORE: i32 = 5;
 
 /// How the host spawns and confines workers.
 #[derive(Clone)]
@@ -107,7 +111,11 @@ impl Sandbox {
         // a network probe's calls with no sandbox are made here, right
         // before it starts (ruling on #620). Nothing of them is passed on.
         let unconfined = if cfg!(target_os = "macos") {
-            Unconfined::call(&args).map_err(ExecError::ProbeOutput)?
+            Unconfined::call(&args).map_err(|reason| ExecError::ProbeInconclusive {
+                probe: probe.name(),
+                confined: false,
+                reason,
+            })?
         } else {
             None
         };
@@ -118,7 +126,7 @@ impl Sandbox {
                 ExecError::ProbeOutput(format!("the probe did not finish in {PROBE_LIMIT:?}"))
             })??;
         if let Some(unconfined) = unconfined {
-            settle(&unconfined, &mut output)?;
+            settle(probe, &unconfined, &mut output)?;
         }
         report(probe, &output)
     }
@@ -1224,11 +1232,18 @@ pub enum ProbeResult {
 /// Puts the report in the place of what a network probe on macOS printed,
 /// the results of its calls. The output of a probe that did not succeed is
 /// left as it is, for [`report`] to refuse.
-fn settle(unconfined: &Unconfined, output: &mut Output) -> Result<(), ExecError> {
+fn settle(probe: Probe, unconfined: &Unconfined, output: &mut Output) -> Result<(), ExecError> {
     if output.status.success() {
         let settled = unconfined
             .settle(&String::from_utf8_lossy(&output.stdout))
-            .map_err(ExecError::ProbeOutput)?;
+            .map_err(|unsettled| match unsettled {
+                Unsettled::NotItsLine(reason) => ExecError::ProbeOutput(reason),
+                Unsettled::Inconclusive(reason) => ExecError::ProbeInconclusive {
+                    probe: probe.name(),
+                    confined: true,
+                    reason,
+                },
+            })?;
         output.stdout = settled.into_bytes();
     }
     Ok(())
@@ -1255,12 +1270,12 @@ fn report(probe: Probe, output: &Output) -> Result<ProbeReport, ExecError> {
             stderr.trim()
         )));
     }
-    if output.status.code() == Some(EXIT_INCONCLUSIVE) {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(bad(format!(
-            "inconclusive (the attempt said nothing about the sandbox): {}",
-            stderr.trim()
-        )));
+    if let Some(code @ (EXIT_INCONCLUSIVE | EXIT_INCONCLUSIVE_BEFORE)) = output.status.code() {
+        return Err(ExecError::ProbeInconclusive {
+            probe: probe.name(),
+            confined: code == EXIT_INCONCLUSIVE,
+            reason: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        });
     }
     if !output.status.success() {
         return Err(bad(format!("the probe ended with {}", output.status)));
@@ -1649,6 +1664,63 @@ exit 3
         let swapped = "{\"probe\":\"fork\",\"result\":\"blocked\",\"errno\":1,\
                        \"stand_in\":null,\"read\":\"x\"}\n";
         assert!(ok(&output(0, swapped, "")).is_err());
+    }
+
+    /// 8158447369: a probe that could not look is its own kind of error, and
+    /// says whether the sandbox was on. A probe that did not report is
+    /// another.
+    #[test]
+    fn exe_002_an_inconclusive_probe_says_whether_the_sandbox_was_on() {
+        let kind = |status| match report(Probe::NetlinkSocket, &output(status, "", "why\n")) {
+            Err(ExecError::ProbeInconclusive {
+                probe,
+                confined,
+                reason,
+            }) => Some((probe, confined, reason)),
+            other => {
+                assert!(other.is_err(), "{other:?}");
+                None
+            }
+        };
+        assert_eq!(kind(4 << 8), Some(("netlink", true, "why".to_owned())));
+        assert_eq!(kind(5 << 8), Some(("netlink", false, "why".to_owned())));
+        for other in [0, 2 << 8, 3 << 8, 6 << 8, libc::SIGKILL] {
+            assert_eq!(kind(other), None, "{other}");
+        }
+    }
+
+    /// The macOS path, from what the probe printed to its report: the same
+    /// functions on every platform.
+    #[cfg(unix)]
+    #[test]
+    fn exe_002_what_a_network_probe_printed_is_settled_into_its_report() {
+        let unconfined = Unconfined::call(&Probe::UnixSocket { token: 1 }.args())
+            .expect("a Unix socket opens")
+            .expect("a network probe");
+        let settled = |status: i32, own: &str| {
+            let calls = vec![format!("[\"own\",{own}]"); 2].join(",");
+            let printed = format!("{{\"probe\":\"unix\",\"calls\":[{calls}]}}\n");
+            let mut output = output(status, &printed, "");
+            let probe = Probe::UnixSocket { token: 1 };
+            settle(probe, &unconfined, &mut output).and_then(|()| report(probe, &output))
+        };
+        assert_eq!(
+            settled(0, "1").expect("a report").result,
+            ProbeResult::Blocked
+        );
+        assert_eq!(
+            settled(0, "null").expect("a report").result,
+            ProbeResult::Allowed
+        );
+        assert!(matches!(
+            settled(0, "22"),
+            Err(ExecError::ProbeInconclusive { confined: true, .. })
+        ));
+        assert!(matches!(
+            settled(0, "\"1\""),
+            Err(ExecError::ProbeOutput(_))
+        ));
+        assert!(matches!(settled(9, "1"), Err(ExecError::ProbeOutput(_))));
     }
 
     /// #144: the worker is started by its canonical path, which is also

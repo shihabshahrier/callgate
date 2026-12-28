@@ -735,7 +735,6 @@ dependencies = [
  "landlock",
  "libc",
  "nix",
- "rustix",
  "seccompiler",
  "serde_json",
 ]
@@ -2917,6 +2916,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]
