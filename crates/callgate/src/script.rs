@@ -13597,8 +13597,10 @@ mod tests {
             CallTaken,
             /// A call's, denied, taken by the live run that asked.
             CallTakenLive,
-            /// A call's, approved, taken by a resume elsewhere.
+            /// A call's, approved and in force, taken by a resume elsewhere.
             CallApproved,
+            /// A call's, its approval expired unused, taken elsewhere.
+            CallUnused,
         }
         let cases = [
             (Row::PlanHeld, true),
@@ -13606,13 +13608,17 @@ mod tests {
             (Row::CallTaken, true),
             (Row::CallTakenLive, false),
             (Row::CallApproved, false),
+            (Row::CallUnused, false),
         ];
-        for (kind, waits) in cases {
+        for (kind, waited_for) in cases {
             let why = match kind {
-                Row::CallApproved => Why::Unused,
+                Row::CallApproved | Row::CallUnused => Why::Unused,
                 _ => Why::Denied,
             };
             let run = refusable(why).await;
+            if matches!(kind, Row::CallUnused) {
+                run.expires();
+            }
             let Serve {
                 calls, suspensions, ..
             } = run.serve();
@@ -13645,7 +13651,7 @@ mod tests {
                         "{kind:?}"
                     );
                 }
-                Row::CallTaken | Row::CallApproved => {}
+                Row::CallTaken | Row::CallApproved | Row::CallUnused => {}
             }
             if matches!(kind, Row::PlanTaken | Row::CallTakenLive) {
                 assert_eq!(suspend.claim(&run.request).await, Ok(true), "{kind:?}");
@@ -13653,6 +13659,19 @@ mod tests {
             let row = suspensions.peek(&run.run_id).await.expect("peek");
             let row = row.expect("the row");
             assert_eq!(row.taken, !matches!(kind, Row::PlanHeld), "{kind:?}");
+            // Its request stands as the case says.
+            let approver = calls.approver().expect("an approver");
+            let waits = suspensions.open(&row).expect("opens").waits();
+            let stands = standing(approver, &waits, suspensions.now_ms()).await;
+            let as_named = match stands.expect("read") {
+                Standing::Answered => matches!(kind, Row::CallApproved),
+                Standing::Refused(_, Refusal::Unused) => matches!(kind, Row::CallUnused),
+                Standing::Refused(_, Refusal::Denied) => {
+                    !matches!(kind, Row::CallApproved | Row::CallUnused)
+                }
+                _ => false,
+            };
+            assert!(as_named, "{kind:?}: its request stands otherwise");
 
             // The bound is 5 s and more.
             let retry = async |calls: &Calls| {
@@ -13670,12 +13689,71 @@ mod tests {
             let running = retry(&calls).await;
             assert_eq!(
                 running,
-                if waits { None } else { resuming.clone() },
+                if waited_for { None } else { resuming.clone() },
                 "{kind:?}"
             );
             suspensions.end_live_waits();
             assert_eq!(retry(&calls).await, resuming, "{kind:?}: serve stops");
         }
+    }
+
+    /// A retry has one bound, however many waits it makes (the ruling
+    /// 8146382134): a plan's row is held for most of the bound, then claimed
+    /// on its refusal by a claimer that does not end the run. The retry is
+    /// told so at the bound, not at the bound counted again from the claim.
+    #[tokio::test]
+    async fn app_006_a_retrys_two_waits_share_one_bound() {
+        use std::sync::Arc;
+
+        const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+        let bound = WRITE_TIMEOUT + Duration::from_secs(5);
+        let run = refusable(Why::Denied).await;
+        let Serve {
+            calls, suspensions, ..
+        } = run.serve();
+        let engine = calls.approver().expect("an approver").engine().clone();
+        let request = engine.row(&run.request).await.expect("read").expect("row");
+        let writes = callgate_journal::JournalConfig::default().write_timeout(WRITE_TIMEOUT);
+        let journal = Arc::new(callgate_journal::Journal::new(run.chain.clone(), writes));
+        let calls = calls.with_approver(Arc::new(Approver::new(engine, journal)));
+        let script = callgate_exec::RunRequest::new(
+            run.run_id.clone(),
+            callgate_proto::Language::Python,
+            "print(svc.refund(order='o-1'))\n",
+        );
+        let snapshot = Snapshot::of(&script, LOCAL_USER, Some(REFUSABLE_CONVERSATION));
+        let stored = RowHold::new();
+        let suspend = Suspend {
+            suspensions: &suspensions,
+            snapshot: &snapshot,
+            stored: &stored,
+            waited: &[],
+            floor: &[],
+            resume_run: true,
+        };
+        assert_eq!(suspend.claim(&run.request).await, Ok(true));
+        assert_eq!(suspend.store_plan(&request).await, Ok(true));
+
+        let began = Instant::now();
+        let (answer, ()) = tokio::join!(
+            async {
+                let read = retried_row(&calls, &suspensions, &run.run_id, &run.request);
+                (read.await, began.elapsed())
+            },
+            async {
+                tokio::time::sleep(bound - Duration::from_secs(1)).await;
+                assert_eq!(suspend.claim(&run.request).await, Ok(true));
+            }
+        );
+        let (answer, took) = answer;
+        let Some(Err(answer)) = answer else {
+            panic!("the retry goes on with a run claimed elsewhere");
+        };
+        assert_eq!(code_in(&answer), "run_resuming", "{answer:?}");
+        assert!(
+            took + Duration::from_secs(2) >= bound && took < bound + Duration::from_secs(4),
+            "it waited {took:?}, not {bound:?}"
+        );
     }
 
     /// What happens between two claimers' `settle_others`, right after the
