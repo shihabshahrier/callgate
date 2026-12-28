@@ -1683,9 +1683,9 @@ exit 3
         assert_leads_a_group_in_our_session("a program started as the type checker is", pid);
     }
 
-    /// A process's group and session, or why they could not be read.
+    /// The places a watcher read: each child's pid, group and session.
     #[cfg(unix)]
-    type Place = Result<(i32, i32), String>;
+    type Places = Arc<Mutex<Vec<(u32, (i32, i32))>>>;
 
     #[cfg(unix)]
     #[test]
@@ -1693,9 +1693,13 @@ exit 3
         // A probe's child ends by itself within milliseconds, so it is read
         // while it runs: a thread watches the registry, which every child
         // enters at its spawn and leaves only before it is reaped, and reads
-        // each new number's group and session at once. A loaded host can
-        // keep the watcher off the CPU for a whole probe, so probes run
-        // until three children were seen (at most 50); none seen fails.
+        // each new number's group and session at once. Between the load of
+        // a number and the read, the child can have exited: a place that
+        // could not be read is not kept, so a later pass or probe reads it
+        // or another (finding 1 of the architect's read 8138405892). A
+        // loaded host can keep the watcher off the CPU for a whole probe,
+        // so probes run until three places were read (at most 50); none
+        // read fails.
         use std::sync::atomic::{AtomicBool, Ordering};
 
         let before: std::collections::BTreeSet<i32> = {
@@ -1706,7 +1710,7 @@ exit 3
             found
         };
         let done = Arc::new(AtomicBool::new(false));
-        let seen: Arc<Mutex<Vec<(u32, Place)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen: Places = Arc::new(Mutex::new(Vec::new()));
         let watching = {
             let done = done.clone();
             let seen = seen.clone();
@@ -1719,8 +1723,13 @@ exit 3
                         let mut seen = seen
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if !before.contains(&id) && !seen.iter().any(|(p, _)| *p == pid) {
-                            seen.push((pid, group_and_session(pid)));
+                        if before.contains(&id) || seen.iter().any(|(p, _)| *p == pid) {
+                            return;
+                        }
+                        // Read, or gone before it could be: only a read
+                        // place counts.
+                        if let Ok(place) = group_and_session(pid) {
+                            seen.push((pid, place));
                         }
                     });
                     std::hint::spin_loop();
@@ -1757,16 +1766,18 @@ exit 3
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        assert!(!seen.is_empty(), "no child of {probes} probes was seen");
+        assert!(
+            !seen.is_empty(),
+            "no place of a child of {probes} probes was read"
+        );
         let ours = rustix::process::getsid(None)
             .expect("this process's session")
             .as_raw_nonzero()
             .get();
-        for (pid, place) in &seen {
-            let (group, session) = place.clone().unwrap_or_else(|e| panic!("a probe: {e}"));
+        for &(pid, (group, session)) in &seen {
             assert_eq!(
                 i64::from(group),
-                i64::from(*pid),
+                i64::from(pid),
                 "a probe ({pid}) is in group {group}, not a group of its own"
             );
             assert_eq!(
