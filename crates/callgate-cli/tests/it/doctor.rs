@@ -2794,3 +2794,102 @@ async fn exe_002_doctor_runs_the_network_probes_and_names_each_stand_in() {
         );
     }
 }
+
+/// `callgate doctor --json` where `socket` for each family in `refused`
+/// answers its errno, as under a container's filter, and everything else is
+/// as it was: the exit code and the sandbox check.
+#[cfg(target_os = "linux")]
+fn sandbox_where_refused(setup: &Setup, refused: &[(&str, i32)]) -> (Run, Value) {
+    let mut command =
+        assert_cmd::Command::new(callgate_testkit::refuse_sockets::refuse_sockets_path());
+    command
+        .args(
+            refused
+                .iter()
+                .map(|(family, errno)| format!("{family}={errno}")),
+        )
+        .args(["--", env!("CARGO_BIN_EXE_callgate"), "doctor", "--json"])
+        .args(["--timeout", "2s"]);
+    let run = crate::support::run_with_env(
+        &mut command,
+        setup.project.path(),
+        setup.home.path(),
+        &[
+            ("CALLGATE_SECRET_SVC_TOKEN", TOKEN),
+            ("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", MAC_KEY),
+        ],
+        Duration::from_secs(60),
+    );
+    let document: Value = serde_json::from_str(&run.stdout)
+        .unwrap_or_else(|e| panic!("not JSON ({e}): {}\n{}", run.stdout, run.stderr));
+    let checks = document["checks"].as_array().expect("checks").clone();
+    let sandbox = check(&checks, "sandbox").clone();
+    (run, sandbox)
+}
+
+/// 8158447369, finding 1: a container's filter or a security module refuses
+/// a family before the worker confines itself. The sandbox works all the
+/// same, so the check passes, and says the family was refused by stand-in.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_002_doctor_passes_where_a_filter_outside_refuses_a_family() {
+    let (eperm, eacces) = (
+        rustix::io::Errno::PERM.raw_os_error(),
+        rustix::io::Errno::ACCESS.raw_os_error(),
+    );
+    let setup = Setup::new().await;
+    setup.healthy_default();
+    setup.wired();
+    let (run, sandbox) = sandbox_where_refused(&setup, &[("af_alg", eperm), ("vsock", eacces)]);
+    assert_eq!(run.code, Some(0), "{sandbox}\n{}", run.stderr);
+    assert_eq!(sandbox["status"], sandbox_when_working(), "{sandbox}");
+    let message = sandbox["message"].as_str().expect("a message");
+    assert!(message.contains("stand-in"), "{message}");
+    for (family, errno) in [("af_alg", eperm), ("vsock", eacces)] {
+        assert_eq!(sandbox["details"]["stand_in"][family], errno, "{sandbox}");
+        assert!(message.contains(family), "{family}: {message}");
+    }
+}
+
+/// The same with an errno callgate has no rule for: the family was not
+/// tested, so the check fails, and it says that and not that the worker is
+/// missing. What was refused before it is still shown.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_002_doctor_fails_on_a_family_it_could_not_test_and_says_so() {
+    let (eperm, einval) = (
+        rustix::io::Errno::PERM.raw_os_error(),
+        rustix::io::Errno::INVAL.raw_os_error(),
+    );
+    let setup = Setup::new().await;
+    setup.healthy_default();
+    setup.wired();
+    let refused = [("af_alg", eperm), ("netlink", einval)];
+    let (run, sandbox) = sandbox_where_refused(&setup, &refused);
+    assert_eq!(run.code, Some(1), "{sandbox}\n{}", run.stderr);
+    assert_eq!(sandbox["status"], "fail", "{sandbox}");
+    let message = sandbox["message"].as_str().expect("a message");
+    for said in [
+        "`netlink`",
+        &format!("os error {einval}"),
+        "before the sandbox was on",
+        "not tested on this host",
+    ] {
+        assert!(message.contains(said), "{said}: {message}");
+    }
+    let fix = sandbox["fix"].as_str().expect("a fix");
+    assert!(fix.starts_with("report it"), "{fix}");
+    assert!(!fix.contains("CALLGATE_WORKER"), "{fix}");
+    let before: Vec<&str> = sandbox["details"]["probes_refused"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no probes_refused: {sandbox}"))
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        before.contains(&"unix") && before.contains(&"af_alg"),
+        "{before:?}"
+    );
+    assert!(!before.contains(&"netlink"), "{before:?}");
+    assert_eq!(sandbox["details"]["stand_in"]["af_alg"], eperm, "{sandbox}");
+}
