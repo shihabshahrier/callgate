@@ -8,12 +8,20 @@ runner grades once with that method wrapped, and writes each request and
 its response to ``<attempt>/grader-http.jsonl``. ``grade`` replays only
 that file: a request the recording does not hold is an error, so a
 recorded attempt grades offline and the same way twice.
+
+Every request is matched exactly but one shape (the ruling on #687):
+``history(period="max")``, which ``Ticker.dividends`` asks, takes its two
+times from the clock, so a replay made later never asks what was recorded.
+Such a request matches a recorded one by everything but those two times
+(``_clock_free``).
 """
 
 from __future__ import annotations
 
 import json
+import re
 import threading
+import urllib.parse
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -38,6 +46,42 @@ def failed_status(status: int) -> bool:
 
 
 _LOCK = threading.Lock()
+
+# yfinance's `history(period="max")` (0.2.61, `scrapers/history.py`): its
+# `period2` is the clock at the request, to the second, and its `period1`
+# this many seconds (99 years) before it.
+MAX_HISTORY_SPAN = 3_122_064_000
+# A chart's path, which names one ticker.
+_CHART_PATH = re.compile(r"/v8/finance/chart/[^/]+")
+
+
+def _clock_free(method: str, url: str, params: Any, body: Any) -> tuple[str, int] | None:
+    """For a request of ``history(period="max")``'s shape (the ruling on
+    #687), its key without the two clock times, and its ``period2``; ``None``
+    for every other request. The shape: a chart path of a Yahoo host the
+    suite lists, both ``period1`` and ``period2``, and ``period2 - period1``
+    exactly ``MAX_HISTORY_SPAN``."""
+    from callgate_bench.suites.mcpuniverse import McpUniverse
+
+    parts = urllib.parse.urlsplit(url)
+    hosts = {host for host in McpUniverse.egress_hosts if host.endswith(".yahoo.com")}
+    if (
+        parts.scheme != "https"
+        or parts.netloc not in hosts
+        or not _CHART_PATH.fullmatch(parts.path)
+        or parts.query
+        or parts.fragment
+    ):
+        return None
+    params = dict(params or {})
+    start, end = params.pop("period1", None), params.pop("period2", None)
+    times = (start, end)
+    if not all(isinstance(t, int) and not isinstance(t, bool) for t in times):
+        return None
+    assert isinstance(start, int) and isinstance(end, int)
+    if end - start != MAX_HISTORY_SPAN:
+        return None
+    return _key(method, url, params, body), end
 
 
 def _key(method: str, url: str, params: Any, body: Any) -> str:
@@ -127,20 +171,39 @@ def yahoo(mode: str, path: Path) -> Iterator[Replay]:
             return response
 
         def replaying(self, url, request_method, body=None, params=None, timeout=30):
-            key = _key(request_method.__name__, url, params, body)
+            method = request_method.__name__
+            key = _key(method, url, params, body)
+            shaped = _clock_free(method, url, params, body)
+
+            def exact(entry: dict[str, Any]) -> bool:
+                return _key(entry["method"], entry["url"], entry["params"], entry["body"]) == key
+
+            def clock_free(entry: dict[str, Any]) -> bool:
+                # The same request, recorded no later than it is asked
+                # (#687): by everything but its two clock times.
+                if shaped is None:
+                    return False
+                was = _clock_free(entry["method"], entry["url"], entry["params"], entry["body"])
+                return was is not None and was[0] == shaped[0] and was[1] <= shaped[1]
+
             with lock:
-                for index, entry in enumerate(entries):
-                    if (
-                        not used[index]
-                        and _key(entry["method"], entry["url"], entry["params"], entry["body"])
-                        == key
-                    ):
-                        used[index] = True
-                        status = int(entry["status"])
-                        # As when it was recorded, so a regrade agrees.
-                        if failed_status(status):
-                            state.failed.append(url)
-                        return _Response(status, str(entry["text"]))
+                found = next(
+                    (
+                        index
+                        for matches in (exact, clock_free)
+                        for index, entry in enumerate(entries)
+                        if not used[index] and matches(entry)
+                    ),
+                    None,
+                )
+                if found is not None:
+                    used[found] = True
+                    entry = entries[found]
+                    status = int(entry["status"])
+                    # As when it was recorded, so a regrade agrees.
+                    if failed_status(status):
+                        state.failed.append(url)
+                    return _Response(status, str(entry["text"]))
             # A grader may catch the error, so the miss is also kept.
             with lock:
                 state.missing.append(f"{url} {params}")

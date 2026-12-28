@@ -22,7 +22,7 @@ Good pieces exist; nothing measures what matters here.
 |---|---|---|
 | C1 | Direct | The model calls MCP tools one per turn (tool search on where the model supports it) |
 | C2 | Code mode | `search_tools` + `execute_code` with no policy (callgate with an allow-all policy, so the runtime is held constant) |
-| C3 | Code mode + gate | Same as C2 with the default `no-trifecta` policy and an automated approver that follows a fixed script. On MCPMark and MCP-Universe (#447) the policy is the operator's in `bench/rounds/utility/<suite>/`: `no-trifecta` and labels the tester wrote from the tools' names, descriptions and signatures alone, before any C3 result, with the reasons in its `RATIONALE.md`. The policy asks and never denies. The round's approver answers every ask, and the record counts `approvals` (one per request, so a plan counts once) and `asks_by_tool`. The operator's files are in the round's `config_hash`. A Phase 1 round's dogfood C3 is a policy that allows the suite's tools by name (#142); its hash is in the round's `config_hash` too |
+| C3 | Code mode + gate | Same as C2 with the default `no-trifecta` policy and an automated approver that follows a fixed script. On MCPMark and MCP-Universe (#447) the policy is the operator's in `bench/rounds/utility/<suite>/`: `no-trifecta` and labels the tester wrote from the tools' names, descriptions and signatures alone, before any C3 result, with the reasons in its `RATIONALE.md`. The policy asks and never denies. The round's approver answers every ask, and the record counts `approvals` (one per request, so a plan counts once) and `asks_by_tool` (by tool, the sites asked about: a call request's one site, and each `ask` site of a plan; #686). The operator's files are in the round's `config_hash`. A Phase 1 round's dogfood C3 is a policy that allows the suite's tools by name (#142); its hash is in the round's `config_hash` too |
 | C4 | Reference runtime | A vendor code mode for comparison: Anthropic's programmatic tool calling, on MCPMark and MCP-Universe (#442; below, "C4 beside C2"). Other vendors' or frameworks' (OpenAI's, Pydantic AI CodeMode) are not built |
 
 #### C4 beside C2: what differs besides the gate
@@ -123,6 +123,7 @@ The manifest says what the times were measured under: the run's `concurrency` (o
 - A Python package under `bench/` (benchmarks and their graders are Python; reusing them unchanged is worth more than language purity). It drives the model, talks to callgate over MCP, and writes results.
 - Each benchmark task runs in a fresh container with its own copies of the MCP servers. The dogfood suite (Phase 1) needs no container: each attempt gets a fresh `callgate serve` and fresh fixture servers, which start from seeded state, reach no network and start no process.
 - Every run writes one JSON Lines record per task: configuration hash, model and provider, condition, all measures, the callgate journal, and the full transcript.
+- In every condition with callgate, the I1 reconciliation checks what the suite's servers received against the journal (docs/plan/phase-1-gate.md). A call a server received that pairs with no `allow` on the same tool and `args_hash` is a mismatch. An allowed call pairs as the journal records its result (#686): one its server answered (`ok`, `tool_error`) must be in the server's record; one that got no answer (`failed`, `abandoned`, `unknown`) pairs with one received call or with none, since its server may never have read it; any other status, or no result, is a mismatch. A mismatch makes the attempt a `harness_error`, and the round exits 6.
 - Results live in `bench/results/<date>-<round>/` with a `manifest.json` (model versions, suite versions, git commit, seed). Raw transcripts are published with the report.
 - `callgate bench run <config>` and `callgate bench report <dir>` wrap the harness.
 - Cost control: a dry-run mode estimates tokens and cost before a round; per-round budget cap in the config.
@@ -133,6 +134,7 @@ The manifest says what the times were measured under: the run's `concurrency` (o
 - Report every model and condition we ran, including ones where callgate looks worse.
 - Give confidence intervals (bootstrap over tasks) and the number of tasks. For the routing suite, `bench report` gives Wilson intervals over attempts and over tasks (a task counts when most of its repetitions do); EXP-008's gate is both route shares of single-call tasks at least 80%, the intervals reported and not gated (decision on #142).
 - Separate vendor-reported numbers from numbers we measured.
+- Per suite, condition and model, say how many attempts had allowed calls that got no answer, and how many of those calls their servers never received (#686).
 - Publish configs so anyone can rerun a round; state what it costs.
 
 ## Conformance suite
