@@ -111,7 +111,7 @@ jobs:
       - name: Each musl binary is static
         if: endsWith(matrix.target, '-linux-musl')
         run: |
-          for name in callgate callgate-worker callgate-schema-worker; do
+          for name in callgate callgate-worker callgate-schema-worker callgate-typecheck; do
             bin="target/$TARGET/release/$name"
             kind=$(file -b "$bin")
             echo "$name: $kind"
