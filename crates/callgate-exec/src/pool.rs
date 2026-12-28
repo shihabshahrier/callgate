@@ -135,6 +135,8 @@ pub struct PoolMetrics {
     pub killed_protocol: u64,
     /// Workers killed because the host halted their run mid-call: a run
     /// suspended for approval gives its worker back this way (APP-006).
+    /// Also workers whose run was dropped before it concluded, as a panic in
+    /// the task that drives it drops it (#653).
     pub killed_stopped: u64,
 }
 
