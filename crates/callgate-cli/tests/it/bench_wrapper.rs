@@ -28,7 +28,8 @@ use crate::support::{Run, callgate_with_env, callgate_with_stdin};
 /// picks what it does besides (`echo`: stdin to stdout and a line to
 /// stderr; `wait`: a line, then wait for `<record>.go`, for a minute at the
 /// most; `signal`: end by SIGTERM); `STANDIN_EXIT` is its exit code. It
-/// writes its process id first.
+/// writes its process id first. The trap is for a `/bin/sh` that is bash
+/// (macOS), which goes on after a SIGINT that its `sleep` did not get.
 const STANDIN: &str = r#"#!/bin/sh
 rec="$STANDIN_RECORD"
 echo $$ > "$rec.pid"
@@ -37,6 +38,7 @@ for a in "$@"; do printf '%s\0' "$a" >> "$rec.args"; done
 pwd -P > "$rec.cwd"
 if [ "${CALLGATE_BIN+set}" = set ]; then printf '%s' "$CALLGATE_BIN" > "$rec.bin"; fi
 if [ "${ANTHROPIC_API_KEY+set}" = set ]; then echo set > "$rec.key"; fi
+trap 'trap - INT; kill -INT $$' INT
 case "$STANDIN_MODE" in
   echo) cat; echo "the harness's stderr" >&2 ;;
   wait)
