@@ -395,9 +395,9 @@ def test_ben_003_an_image_rebuilt_mid_round_is_a_harness_error(
 # ---- second comment, item 3: a linked CALLGATE_BIN -----------------------------------------
 
 
-def _three(directory: Path) -> Path:
+def _four(directory: Path) -> Path:
     directory.mkdir()
-    for name in ("callgate", "callgate-worker", "callgate-schema-worker"):
+    for name in ("callgate", "callgate-worker", "callgate-schema-worker", "callgate-typecheck"):
         (directory / name).write_bytes(name.encode())
         (directory / name).chmod(0o755)
     return directory / "callgate"
@@ -406,7 +406,7 @@ def _three(directory: Path) -> Path:
 def test_ben_003_a_linked_callgate_bin_is_held_as_the_file_it_leads_to(tmp_path: Path) -> None:
     from callgate_bench import binaries
 
-    real = _three(tmp_path / "real")
+    real = _four(tmp_path / "real")
     link = tmp_path / "callgate"
     link.symlink_to(real)
     held = binaries.hold(link, tmp_path / "held")
@@ -429,4 +429,4 @@ def test_ben_003_a_held_file_that_is_a_link_is_refused(
 
     monkeypatch.setattr(binaries.os, "link", lambda source, target: os.symlink(source, target))
     with pytest.raises(OSError, match="link"):
-        binaries.hold(_three(tmp_path / "real"), tmp_path / "held")
+        binaries.hold(_four(tmp_path / "real"), tmp_path / "held")

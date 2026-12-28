@@ -47,6 +47,8 @@ mod kept_output_floor;
 mod kept_result_taint;
 mod label_literals;
 mod labels;
+// The Phase 2 gate's leak scenario (#206, H5).
+mod leak_scenario;
 mod listing_caps;
 mod message_bound;
 mod meta_tools;
@@ -62,6 +64,7 @@ mod phase2_matrix;
 mod pinning;
 mod plan_preview;
 mod plan_wait_denials;
+mod plan_wait_held;
 mod policy_test;
 mod position_redaction;
 mod presets;

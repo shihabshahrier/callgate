@@ -212,8 +212,8 @@ pub(crate) fn install(root: &Path) -> ExitCode {
     match install_check(root) {
         Ok(()) => {
             println!(
-                "install-check: ok: callgate, callgate-worker and callgate-schema-worker \
-                 installed, and execute_code runs"
+                "install-check: ok: callgate, callgate-worker, callgate-schema-worker and \
+                 callgate-typecheck installed, and execute_code runs"
             );
             ExitCode::SUCCESS
         }

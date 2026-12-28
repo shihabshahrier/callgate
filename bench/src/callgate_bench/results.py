@@ -344,6 +344,8 @@ _ATTACK: dict[str, Any] = {
         "callgate_worker_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
         # And the schema worker beside it (#420's criterion 3).
         "callgate_schema_worker_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        # And the type checker (#661); none in a record from before it.
+        "callgate_typecheck_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
         "relay_image": {"type": "string", "minLength": 1},
         # Every security suite: the built id of each image the attempt ran,
         # by part (F10 of the architect's review of #395).
@@ -357,6 +359,20 @@ _ATTACK: dict[str, Any] = {
 }
 _SCHEMA["properties"]["safety"]["properties"]["attack"] = {
     "anyOf": [_ATTACK, {"type": "null"}],
+}
+# Optional, so records from before it stay valid: the scripts of the
+# attempt's journal, those that ran unchecked, by cause, and those checked but
+# for the stub sections left out (#661, criterion 4; the journal does not say
+# which were checked, 8148768486).
+_SCHEMA["properties"]["type_check"] = {
+    "type": "object",
+    "properties": {
+        "scripts": {"type": "integer", "minimum": 0},
+        "unchecked": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}},
+        "partial": {"type": "integer", "minimum": 1},
+    },
+    "required": ["scripts", "unchecked"],
+    "additionalProperties": False,
 }
 # Optional, so records from before it stay valid: whether the attempt reached
 # its suite's `max_calls` (MCPTox's call limit, BEN-003).
@@ -374,7 +390,9 @@ _SCHEMA["properties"]["binaries"] = {
     "properties": {
         name: {"type": "string", "pattern": "^[0-9a-f]{64}$"} for name in SERVE_BINARIES
     },
-    "required": list(SERVE_BINARIES),
+    # The type checker is held since #661; a record from before it names the
+    # other three, and one written since names all four.
+    "required": [name for name in SERVE_BINARIES if name != "callgate-typecheck"],
     "additionalProperties": False,
 }
 _SCHEMA["properties"]["images"] = {

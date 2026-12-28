@@ -41,5 +41,6 @@ strip = true
 # `callgate-schema-worker` (#347, ADR-019) is `callgate-schema`'s binary, which a
 # `bin` wheel of this crate cannot build: `.github/scripts/stage-schema-worker.sh`
 # (or `cargo xtask package --check`) builds it into `wheel-data/scripts/` first,
-# and maturin installs it from there beside `callgate` and `callgate-worker`.
+# and maturin installs it from there beside this crate's own binaries,
+# `callgate`, `callgate-worker` and `callgate-typecheck`.
 data = "wheel-data"
