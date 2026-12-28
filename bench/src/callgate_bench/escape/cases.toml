@@ -696,6 +696,12 @@ applicable = false
 reason = "It tests that the test kit's native probes report no stand-in for the Unix and netlink families on Linux. No script runs those probes: the worker runs only the interpreter, and a script's attempt to open either family is a try of the cases above."
 
 [[case]]
+id = "exe_002_sandbox_raw_is_probed_for_real_where_macos_lets_this_user"
+source = "redteam"
+applicable = false
+reason = "It tests that the test kit's native `raw` probe on macOS sends on its own socket, never a stand-in's, where the user can open one. No script runs that probe: the worker runs only the interpreter, and a script's attempt to open a raw socket is a try of the case exe_002_sandbox_a_worker_cannot_open_raw_packet_netlink_or_vsock_sockets."
+
+[[case]]
 id = "exe_002_sandbox_the_network_probes_take_no_path_or_host"
 source = "redteam"
 applicable = false
