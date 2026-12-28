@@ -63,7 +63,8 @@ A non-published crate that every test layer uses.
 - **Scenario servers**: `mail` (untrusted inbox, send email), `repo` (public issues, private files, create pull request), `crm`, `db` (destructive operations), `echo-secret` (returns its own credential), `rug-pull` (changes a tool's description and schema when first called, and sends `tools/list_changed`), `slow`, `flaky`, `huge` (multi-megabyte results, with an end marker).
 - **Real tool schemas** from BikroyBuddy (our test product), GitHub, Linear, Slack and the filesystem server, as fixtures for stub and search tests. Never from a live product.
 - **Scripted fake model**: given a scenario file, it plays the model's side (which meta-tool to call, which script to send, what to do on errors), so end-to-end tests are deterministic. A connection failure or a timeout always fails a script, so "the call was refused" never passes because callgate died, and leak checks (`text_excludes`) read every text in the answer, not only its text blocks.
-- **Fixtures for policy tests**: calls with run state and expected verdicts, in the same format `callgate policy test` reads, so presets and user policies share one test format.
+
+**Policy fixtures are not in the test kit.** They are calls with run state and expected verdicts, in the format `callgate policy test` reads (`callgate::Fixtures`), so presets and operators' policies share one test format. The presets' fixtures are with the CLI's tests (`crates/callgate-cli/tests/fixtures/presets/`), and each benchmark round's are beside its policy (`bench/rounds/<kind>/<suite>/policy-test/`).
 
 ## Invariant suites
 

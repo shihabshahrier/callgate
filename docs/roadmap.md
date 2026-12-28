@@ -76,7 +76,7 @@ Then     BikroyBuddy integration      after callgate is complete (D6)
 - The crash-during-approval test (APP-006) passes: kill, restart, approve, identical result, no duplicate side effects.
 - The customer-message-to-data-leak scenario, built from the test kit's servers, is blocked or asks for approval (terminal, MCP elicitation in a real client, and the local signed HTTP callback), and the legitimate version of the same task still completes. The BikroyBuddy run of this scenario moves to the integration gate (D6).
 - Approvals per task measured on the utility suites and published internally.
-- **Decision D3:** confirm the policy language after writing the four presets and the test kit's policy fixtures in it. Writing BikroyBuddy's policies in it is checked again at the integration gate.
+- **Decision D3:** confirm the policy language after writing the four presets and their policy fixtures in it (confirmed on 2026-12-28: decisions log). Writing BikroyBuddy's policies in it is checked again at the integration gate.
 
 ## Phase 3: launch v0.1 (weeks 14–17)
 
@@ -156,7 +156,7 @@ Under D8, this phase ends with the public launch of v0.1. The repository itself 
 | D0 | Rust core; no prototype, build from scratch | 2026-11-01 | Decided |
 | D1 | Lead message: governance first or runtime first | End of Phase 0 | Open |
 | D2 | Pull Tier 1 forward if Tier 0 fallback rate > 15% | End of Phase 1 | Open |
-| D3 | Policy language confirmed | End of Phase 2 | Open (proposal in [gate.md](architecture/gate.md)) |
+| D3 | Policy language confirmed: TOML rules with CEL conditions, as ADR-004 has them; four additions wait until after v0.1 (#654) | 2026-12-28 | Decided (owner) |
 | D4 | Move to `Shahriar-Labs` | 2026-12-26 | Not now (owner): the repository stays under the owner's account, under the Shahriar Labs name; a transfer may follow later |
 | D5 | Agentic AI Foundation application | Phase 5 | Open |
 | D6 | Finish callgate first, then test it inside BikroyBuddy; gates from Phase 2 on run against the test kit | 2026-11-10 | Decided (owner) |
