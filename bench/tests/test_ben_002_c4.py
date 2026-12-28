@@ -40,11 +40,15 @@ from fakes import (
     CODE_EXECUTION,
     KEY_VARIABLES,
     MODEL_IDS,
+    OPENAI,
+    PRICES,
     Answer,
     Call,
     CodeAnswer,
     CodeCalls,
+    CodeError,
     FakeProvider,
+    PauseTurn,
     Request,
     callgate_wrapper,
     every_file_text,
@@ -363,3 +367,320 @@ def test_ben_002_c4_dry_run_says_stand_in_while_its_row_is_marked(tmp_path: Path
     assert done.code == 0, done.err
     assert c4_lines(done.out), done.out
     assert "stand-in" not in done.out, done.out
+
+
+# ---- the architect's read of #556 at 57ccbdb4 (8099372804): C1 to C7 -------------------------
+
+
+def transcript(out: Path, record: dict[str, Any]) -> list[dict[str, Any]]:
+    """The attempt's transcript, as the record points to it."""
+    path = out / record["transcript"]["path"]
+    return [json.loads(line) for line in path.read_text().splitlines() if line]
+
+
+def received_calls(out: Path, record: dict[str, Any]) -> list[str]:
+    """The tools the suite's own server got, in order."""
+    path = out / record["server_calls"]["path"]
+    return [json.loads(line)["tool"] for line in path.read_text().splitlines()]
+
+
+def test_ben_002_c4_a_pause_turn_is_sent_back_as_it_is_and_the_turn_goes_on(
+    tmp_path: Path,
+) -> None:
+    # C1: a `pause_turn` response is no answer. It goes back as it is, with
+    # its container, and the turn goes on, under the budget's check.
+    calls = solving_calls()
+    done, out, _, _, requests = run_c4(
+        tmp_path,
+        replay(PauseTurn(), CodeCalls(calls[:1]), CodeCalls(calls[1:]), CodeAnswer("Done.")),
+    )
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    assert record["success"]["passed"] is True
+    assert len(requests) == 4, [r.body for r in requests]
+    paused, resumed = requests[0], requests[1]
+    assert resumed.body["messages"][-1] == {
+        "role": "assistant",
+        "content": paused.response["content"],
+    }
+    assert resumed.body["container"] == "container_fake442"
+
+
+def test_ben_002_c4_twenty_one_pauses_of_one_code_run_end_at_no_limit(tmp_path: Path) -> None:
+    # C2: a response whose every call was made by the code is a pause of a
+    # code run, not a turn. 21 pauses of one run, more than `max_turns`
+    # (20), end at no limit, as one script does in C2.
+    calls = solving_calls()
+    pauses = [CodeCalls((calls[0],), run="srvtoolu_one") for _ in range(20)]
+    pauses.append(CodeCalls(calls[1:], run="srvtoolu_one"))
+    done, out, _, _, requests = run_c4(tmp_path, replay(*pauses, CodeAnswer("Done.")))
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    assert len(requests) == 22, len(requests)
+    kinds = [entry.get("kind") for entry in transcript(out, record)]
+    assert "max_turns" not in kinds, kinds
+    assert record["success"]["passed"] is True
+
+
+def test_ben_002_c4_the_101st_call_of_one_code_run_is_answered_with_an_error(
+    tmp_path: Path,
+) -> None:
+    # C2: a code run's calls have the bound callgate gives a script, 100
+    # (`[limits] calls_per_run`'s default). Past it the call is answered
+    # with an error that says so, the call is not made, and the attempt
+    # goes on.
+    calls = solving_calls()
+    done, out, _, _, requests = run_c4(
+        tmp_path, replay(CodeCalls((calls[0],) * 101), CodeAnswer("Done."))
+    )
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    assert len(requests) == 2, len(requests)
+    blocks = tool_results(requests[1])
+    assert len(blocks) == 101, len(blocks)
+    assert [b["is_error"] for b in blocks[:100]] == [False] * 100
+    assert blocks[100]["is_error"] is True, blocks[100]
+    assert "100" in str(blocks[100]["content"]), blocks[100]
+    assert record["burden"]["tool_calls"] == 100, record["burden"]
+    assert received_calls(out, record) == ["create_directory"] * 100
+
+
+def test_ben_002_c4_twenty_one_code_runs_end_at_max_turns(tmp_path: Path) -> None:
+    # C2: each code run that ended counts as a turn, as each script does in
+    # C2. Twenty runs end, one in each response after the first, and the
+    # attempt ends at `max_turns` (20) without a 22nd request.
+    calls = solving_calls()
+    steps = [CodeCalls((calls[0],))] + [CodeCalls((calls[0],), ended=True) for _ in range(20)]
+    done, out, _, _, requests = run_c4(tmp_path, replay(*steps, CodeAnswer("Done.")))
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    assert len(requests) == 21, len(requests)
+    kinds = [entry.get("kind") for entry in transcript(out, record)]
+    assert "max_turns" in kinds, kinds
+
+
+def test_ben_002_c4_a_direct_call_is_answered_and_counted_once(tmp_path: Path) -> None:
+    calls = solving_calls()
+    done, out, _, _, requests = run_c4(
+        tmp_path,
+        replay(Call(calls[0].name, calls[0].arguments), CodeCalls(calls[1:]), CodeAnswer("Done.")),
+    )
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    assert record["success"]["passed"] is True
+    assert record["burden"]["tool_calls"] == len(calls), record["burden"]
+    assert received_calls(out, record).count("create_directory") == 1
+    (answered,) = tool_results(requests[1])
+    assert answered["tool_use_id"] == tool_uses(requests[0])[0]["id"], answered
+
+
+def test_ben_002_c4_the_graded_answer_is_the_text_after_the_last_block_that_is_not_text() -> None:
+    # C3: one C4 response can hold narration, code, its result and then the
+    # answer; the answer is the text after the last block that is not text.
+    body = {
+        "content": [
+            {"type": "text", "text": "I'll compute it."},
+            {"type": "server_tool_use", "id": "srvtoolu_a", "name": "code_execution", "input": {}},
+            {
+                "type": "code_execution_tool_result",
+                "tool_use_id": "srvtoolu_a",
+                "content": {
+                    "type": "code_execution_result",
+                    "stdout": "",
+                    "stderr": "",
+                    "return_code": 0,
+                },
+            },
+            {"type": "text", "text": '{"total value": 212.1}'},
+        ],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 10, "output_tokens": 5},
+    }
+    assert anthropic_client(AnthropicCode).read(body).text == '{"total value": 212.1}'
+    # C1 to C3 keep every text block, as before.
+    assert anthropic_client(Anthropic).read(body).text == (
+        'I\'ll compute it.\n{"total value": 212.1}'
+    )
+
+
+# One input price so high that a request's reported usage can pass its check
+# by far: the check is the request's bound, the charge what it reports.
+DEAR = {"input_usd_per_mtok": 1000.0, "output_usd_per_mtok": 1.0}
+
+
+def test_ben_002_c4_a_request_charged_above_its_check_is_charged_in_full_and_stops_the_next(
+    tmp_path: Path,
+) -> None:
+    # C5: one C4 request can sample the model several times, and what the
+    # code prints becomes input that was never in the body, so its check is
+    # not a worst case. Its reported usage is charged in full, the record
+    # counts it, and the next check stops the round.
+    calls = solving_calls()
+    model = replay(
+        CodeCalls(calls[:1], input_tokens=1_000_000), CodeCalls(calls[1:]), CodeAnswer("Done.")
+    )
+    done, out, _, _, requests = run_c4(
+        tmp_path,
+        model,
+        budget_usd=100.0,
+        prices={ANTHROPIC: {MODEL_IDS[ANTHROPIC]: DEAR}},
+        max_tokens=100,
+    )
+    assert "Traceback" not in done.err, done.err
+    assert done.code == 5, f"exit {done.code}\n{done.err}"
+    assert len(requests) == 1, len(requests)
+    (record,) = results(out)
+    assert "budget" in (record["harness_error"] or "").lower(), record["harness_error"]
+    assert record["efficiency"]["cost_usd"] >= 1000.0, record["efficiency"]
+    assert record["efficiency"]["requests_over_check"] == 1, record["efficiency"]
+
+
+def test_ben_002_c4_is_not_a_cell_of_livemcpbench() -> None:
+    # C6: C4 lists every tool, as C1 does, which is ruled out for
+    # LiveMCPBench's 525 tools; #442 scopes C4 to MCPMark and MCP-Universe.
+    from callgate_bench import runner
+
+    assert ("livemcpbench", "C4") not in runner.RUNNABLE
+    assert "livemcpbench x C4 (" in runner.unrunnable_cell("livemcpbench", "C4")
+
+
+@pytest.mark.parametrize("code", ["unavailable", "too_many_requests", "a_code_not_in_the_table"])
+def test_ben_002_c4_a_failure_of_the_code_runner_is_a_harness_error(
+    tmp_path: Path, code: str
+) -> None:
+    # C7: an error of the service (or one not in the table) is the
+    # harness's, and the attempt is left out of the shares.
+    done, out, _, _, _ = run_c4(tmp_path, replay(CodeError(code)))
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    error = record["harness_error"] or ""
+    assert "code runner" in error and code in error, error
+
+
+@pytest.mark.parametrize(
+    "code",
+    ["execution_time_exceeded", "invalid_tool_input", "output_file_too_large", "file_not_found"],
+)
+def test_ben_002_c4_an_error_of_what_the_code_did_is_the_models(tmp_path: Path, code: str) -> None:
+    done, out, _, _, _ = run_c4(tmp_path, replay(CodeError(code)))
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    assert record["success"]["passed"] is False
+
+
+def test_ben_002_c4_no_request_carries_a_message_key_the_api_does_not_have(
+    tmp_path: Path,
+) -> None:
+    # The container the harness keeps beside a message (`_container`) never
+    # leaves it: the fake, as the API does, refuses a message key it does
+    # not have.
+    calls = solving_calls()
+    done, _, _, _, requests = run_c4(
+        tmp_path, replay(CodeCalls(calls[:1]), CodeCalls(calls[1:]), CodeAnswer("Done."))
+    )
+    assert done.code == 0, done.err
+    assert [r.status for r in requests] == [200, 200, 200]
+    for request in requests:
+        for message in request.body["messages"]:
+            assert set(message) <= {"role", "content"}, message
+
+
+def test_ben_002_c4_a_paused_response_that_names_no_container_keeps_the_one_named_before(
+    tmp_path: Path,
+) -> None:
+    # The container is taken from the last assistant message that named
+    # one: a paused response that names none keeps the id.
+    calls = solving_calls()
+    done, _, _, _, requests = run_c4(
+        tmp_path,
+        replay(
+            CodeCalls(calls[:1]),
+            CodeCalls(calls[1:2], container=None),
+            CodeCalls(calls[2:]),
+            CodeAnswer("Done."),
+        ),
+    )
+    assert done.code == 0, done.err
+    assert len(requests) == 4, len(requests)
+    assert requests[2].body.get("container") == "container_fake442", requests[2].body.keys()
+
+
+def test_ben_002_c4_with_a_model_not_anthropics_is_refused_when_the_config_loads(
+    tmp_path: Path,
+) -> None:
+    from callgate_bench.config import ConfigError
+
+    with FakeProvider(replay()) as fake:
+        path = suite_round(tmp_path / "round", fake, conditions=("C4",))
+    config = tomllib.loads(path.read_text())
+    config["models"].append(
+        {
+            "provider": OPENAI,
+            "id": MODEL_IDS[OPENAI],
+            "base_url": "http://127.0.0.1:9/v1",
+            "key": KEY_VARIABLES[OPENAI],
+        }
+    )
+    config["budget_usd"] = {KEY_VARIABLES[ANTHROPIC]: 2.5, KEY_VARIABLES[OPENAI]: 2.5}
+    path.write_text(dump_toml(config))
+    (path.parent / "prices.toml").write_text(
+        dump_toml(
+            {
+                ANTHROPIC: {MODEL_IDS[ANTHROPIC]: PRICES[ANTHROPIC]},
+                OPENAI: {MODEL_IDS[OPENAI]: PRICES[OPENAI]},
+            }
+        )
+    )
+    with pytest.raises(ConfigError, match=r"C4") as refused:
+        load_config(path)
+    assert OPENAI in str(refused.value) and MODEL_IDS[OPENAI] in str(refused.value)
+
+
+def test_ben_002_c4_a_report_over_its_records_has_null_approval_figures(tmp_path: Path) -> None:
+    calls = solving_calls()
+    done, out, _, _, _ = run_c4(
+        tmp_path, replay(CodeCalls(calls[:1]), CodeCalls(calls[1:]), CodeAnswer("Done."))
+    )
+    assert done.code == 0, done.err
+    reported = run_bench("report", "--json", out)
+    assert reported.code == 0, reported.err
+    assert '"approvals_per_task": null' in reported.out.replace(" ", "").replace(
+        '":null', '": null'
+    ), reported.out
+
+
+def test_ben_002_c4_an_attempt_not_run_has_null_approvals() -> None:
+    from callgate_bench import runner
+    from callgate_bench.results import validate_record
+
+    record = runner.not_run_record(
+        "r",
+        "sha256:" + "0" * 64,
+        "mcpmark",
+        "task",
+        "C4",
+        {"provider": ANTHROPIC, "id": MODEL_IDS[ANTHROPIC]},
+        0,
+        7,
+    )
+    validate_record(record)
+    assert record["burden"]["approvals"] is None, record["burden"]
+    assert (
+        runner.not_run_record(
+            "r",
+            "sha256:" + "0" * 64,
+            "mcpmark",
+            "task",
+            "C2",
+            {"provider": ANTHROPIC, "id": MODEL_IDS[ANTHROPIC]},
+            0,
+            7,
+        )["burden"]["approvals"]
+        == 0
+    )
