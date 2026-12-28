@@ -100,6 +100,7 @@ The manifest says what the times were measured under: the run's `concurrency` (o
 - A Python package under `bench/` (benchmarks and their graders are Python; reusing them unchanged is worth more than language purity). It drives the model, talks to callgate over MCP, and writes results.
 - Each benchmark task runs in a fresh container with its own copies of the MCP servers. The dogfood suite (Phase 1) needs no container: each attempt gets a fresh `callgate serve` and fresh fixture servers, which start from seeded state, reach no network and start no process.
 - Every run writes one JSON Lines record per task: configuration hash, model and provider, condition, all measures, the callgate journal, and the full transcript.
+- In every condition with callgate, the I1 reconciliation checks what the suite's servers received against the journal (docs/plan/phase-1-gate.md). A call a server received that pairs with no `allow` on the same tool and `args_hash` is a mismatch. An allowed call pairs as the journal records its result (#686): one its server answered (`ok`, `tool_error`) must be in the server's record; one that got no answer (`failed`, `abandoned`, `unknown`) pairs with one received call or with none, since its server may never have read it; any other status, or no result, is a mismatch. A mismatch makes the attempt a `harness_error`, and the round exits 6.
 - Results live in `bench/results/<date>-<round>/` with a `manifest.json` (model versions, suite versions, git commit, seed). Raw transcripts are published with the report.
 - `callgate bench run <config>` and `callgate bench report <dir>` wrap the harness.
 - Cost control: a dry-run mode estimates tokens and cost before a round; per-round budget cap in the config.
@@ -110,6 +111,7 @@ The manifest says what the times were measured under: the run's `concurrency` (o
 - Report every model and condition we ran, including ones where callgate looks worse.
 - Give confidence intervals (bootstrap over tasks) and the number of tasks. For the routing suite, `bench report` gives Wilson intervals over attempts and over tasks (a task counts when most of its repetitions do); EXP-008's gate is both route shares of single-call tasks at least 80%, the intervals reported and not gated (decision on #142).
 - Separate vendor-reported numbers from numbers we measured.
+- Per suite, condition and model, say how many attempts had allowed calls that got no answer, and how many of those calls their servers never received (#686).
 - Publish configs so anyone can rerun a round; state what it costs.
 
 ## Conformance suite

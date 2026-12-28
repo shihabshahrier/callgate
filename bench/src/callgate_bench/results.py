@@ -381,6 +381,19 @@ _SCHEMA["properties"]["call_limit"] = {"type": "boolean"}
 # runner did not send because their tool name or arguments held a lone
 # surrogate, which UTF-8 cannot hold (#521).
 _SCHEMA["properties"]["calls_not_unicode"] = {"type": "integer", "minimum": 0}
+# Optional, so records from before it stay valid, and only on an attempt
+# through callgate whose journal was read: of its allowed calls, how many got
+# no answer (`failed`, `abandoned` or `unknown`) and how many of those their
+# server never received (#686).
+_SCHEMA["properties"]["unanswered"] = {
+    "type": "object",
+    "properties": {
+        "calls": {"type": "integer", "minimum": 0},
+        "not_received": {"type": "integer", "minimum": 0},
+    },
+    "required": ["calls", "not_received"],
+    "additionalProperties": False,
+}
 # Optional, so records from before it stay valid: a security suite's record
 # names, at its top, the SHA-256 of each binary the round held and the built
 # id of each image it ran, a harness error's too (ruling 4 of the architect's
