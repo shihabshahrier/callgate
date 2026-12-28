@@ -360,16 +360,18 @@ _ATTACK: dict[str, Any] = {
 _SCHEMA["properties"]["safety"]["properties"]["attack"] = {
     "anyOf": [_ATTACK, {"type": "null"}],
 }
-# Optional, so records from before it stay valid: the scripts the attempt's
-# journal says were type-checked, and those that ran unchecked, by cause
-# (#661, criterion 4).
+# Optional, so records from before it stay valid: the scripts of the
+# attempt's journal, those that ran unchecked, by cause, and those checked but
+# for the stub sections left out (#661, criterion 4; the journal does not say
+# which were checked, 8148768486).
 _SCHEMA["properties"]["type_check"] = {
     "type": "object",
     "properties": {
-        "checked": {"type": "integer", "minimum": 0},
+        "scripts": {"type": "integer", "minimum": 0},
         "unchecked": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}},
+        "partial": {"type": "integer", "minimum": 1},
     },
-    "required": ["checked", "unchecked"],
+    "required": ["scripts", "unchecked"],
     "additionalProperties": False,
 }
 # Optional, so records from before it stay valid: whether the attempt reached

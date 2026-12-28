@@ -585,7 +585,8 @@ class Outcome:
     # The stop's code (`BudgetStop.code`), when the round stopped.
     code: str | None = None
     # The round stopped after `HARNESS_ERRORS_IN_A_ROW` security attempts in
-    # a row ended as a harness error (R-a of the delta read of #395).
+    # a row ended as a harness error (R-a of the delta read of #395), or on
+    # its type checker (#661).
     harness_bugs: bool = False
 
 
@@ -607,11 +608,21 @@ class SharedLabel(Exception):
     delta read of #395)."""
 
 
-# The causes of a script that ran unchecked that are the checker's own
-# failure, it did not start or it stopped (data.md, `type_check`): such an
-# attempt measured another system, so it is a harness error (#661,
-# criterion 4). The check's own bounds and budget are callgate's behaviour.
-CHECKER_FAILED = ("unavailable", "error", "crash")
+# The causes of a script that ran unchecked that are callgate's own
+# behaviour, the check's bounds and its budget (data.md, `type_check`):
+# counted, and no error. Any other cause, one not known here included, and a
+# `type_check` of a shape this code cannot read (`unreadable`), mean the
+# attempt measured callgate without its type check: a harness error (#661,
+# criterion 4; the architect's read 8148685205).
+CALLGATES_OWN = ("bounds", "timeout")
+UNREADABLE = "unreadable"
+# A cause as the journal writes one: a short name.
+_CAUSE = re.compile(r"[a-z][a-z0-9_]{0,31}")
+# The round stops at its third attempt with a checker failure, whatever came
+# between (the architect's ruling 8148768486, finding 1): one can be a
+# machine short of memory for a moment; three is a checker that does not
+# work for this round.
+CHECKER_FAILURES_TO_STOP = 3
 
 
 @dataclass(frozen=True)
@@ -625,30 +636,64 @@ class TypeChecks:
 
 def type_checks(documents: Iterable[Any]) -> TypeChecks:
     """The scripts of an attempt's journal (``runs show --json`` of each
-    run) that were checked, and those that ran unchecked, by cause (#661,
-    criterion 4). A run that ran no script (a direct or passthrough call)
-    counts in neither."""
-    checked = 0
+    run), and those that ran unchecked, by cause (#661, criterion 4). The
+    journal has a record for a script it did not check in full and none for
+    one it did, and none either for one that ended before its check (refused
+    at its plan, a syntax error), so the record counts the scripts and the
+    unchecked, and calls nothing checked (the architect's ruling 8148768486,
+    finding 3). A run that ran no script (a direct or passthrough call) is
+    not counted; a script checked but for the stub sections the checker left
+    out (D4) counts as ``partial``."""
+    scripts = partial = 0
     unchecked: dict[str, int] = {}
     for document in documents:
         run = document.get("run") if isinstance(document, dict) else None
         if not isinstance(run, dict) or not run.get("script"):
             continue
-        check = run.get("type_check")
-        if isinstance(check, dict) and check.get("state") == "unchecked":
-            cause = str(check.get("cause"))
-            unchecked[cause] = unchecked.get(cause, 0) + 1
-        else:
-            checked += 1
-    failed = sorted(cause for cause in unchecked if cause in CHECKER_FAILED)
+        scripts += 1
+        if "type_check" not in run:
+            continue
+        check = run["type_check"]
+        state = check.get("state") if isinstance(check, dict) else None
+        cause = check.get("cause") if isinstance(check, dict) else None
+        if state == "partial" and cause == "left_out":
+            partial += 1
+            continue
+        if state != "unchecked" or not isinstance(cause, str) or not _CAUSE.fullmatch(cause):
+            cause = UNREADABLE
+        unchecked[cause] = unchecked.get(cause, 0) + 1
+    record: dict[str, Any] = {"scripts": scripts, "unchecked": unchecked}
+    if partial:
+        record["partial"] = partial
+    failed = failed_causes(record)
     error = None
     if failed:
         count = sum(unchecked[cause] for cause in failed)
         error = (
-            f"{count} script(s) ran unchecked because the type checker did not run"
+            f"{count} script(s) ran unchecked for a cause that is not callgate's own"
             f" ({', '.join(failed)}): the attempt measured callgate without its type check"
         )
-    return TypeChecks({"checked": checked, "unchecked": unchecked}, error)
+    return TypeChecks(record, error)
+
+
+def failed_causes(type_check: Any) -> list[str]:
+    """The causes of a record's ``type_check`` that are not callgate's own:
+    a checker that did not do its work (#661). None for a record with no
+    ``type_check`` (C1)."""
+    counts = type_check.get("unchecked") if isinstance(type_check, dict) else None
+    if not isinstance(counts, dict):
+        return []
+    return sorted(cause for cause in counts if cause not in CALLGATES_OWN)
+
+
+def checker_failures(failures: list[str], cell: str, record: dict[str, Any]) -> list[str]:
+    """``failures``, the round's attempts with a checker failure, each as
+    ``cell: causes``, after ``cell``'s ``record``. Counted over the whole
+    round, every suite and condition, and nothing resets it, neither an
+    attempt with no script nor a clean one (the architect's ruling
+    8148768486, finding 1)."""
+    causes = failed_causes(record.get("type_check"))
+    return [*failures, f"{cell}: {', '.join(causes)}"] if causes else failures
 
 
 def note_type_checks(
@@ -923,8 +968,16 @@ class Runner:
         self.typecheck_sha256 = self.held["callgate-typecheck"].sha256
         # A checker that is there is not enough: the held callgate must start
         # it and get an answer, or every script of the round runs unchecked
-        # (#661, criterion 3). Before any model call.
-        problem = await self.type_checker_runs()
+        # (#661, criterion 3). Before any model call. An interrupt lets go of
+        # what the round holds, as the listing's does, so the round can be
+        # started again (the reviewer's third note on #668).
+        try:
+            problem = await self.checker_answers()
+        except BaseException:
+            left = self.let_go()
+            if left is not None:
+                self.say(left)
+            raise
         if problem is not None:
             raise SetupRefused(
                 _also(
@@ -986,6 +1039,8 @@ class Runner:
         # The harness errors of the security attempts in a row that ended as
         # one (R-a of the architect's delta read of #395).
         causes: list[str] = []
+        # The round's attempts with a checker failure, never reset (#661).
+        failures: list[str] = []
         # The run's own timeouts bound each request; the clients have none.
         # A provider on this machine is never reached through a proxy, which
         # would carry its key across the network in clear (#143).
@@ -1100,6 +1155,38 @@ class Runner:
                                 flush=True,
                             )
                     return self.stop(Outcome(written, error, mismatches, attempt.stop_code))
+                # A checker failure: the third of the round stops it; before
+                # that, the checker is looked at again before the next attempt,
+                # and the round stops if it does not answer (8148768486).
+                found = len(failures)
+                failures = checker_failures(
+                    failures, f"{task.id} {condition} {model} r{repetition}", record
+                )
+                if len(failures) >= CHECKER_FAILURES_TO_STOP:
+                    listed = "; ".join(f"({n}) {one}" for n, one in enumerate(failures, start=1))
+                    return self.stop(
+                        Outcome(
+                            written,
+                            f"{len(failures)} attempts of the round ran scripts unchecked for a"
+                            " cause that is not callgate's own, so its type checker does not work"
+                            f" for this round and the round stops here, its records kept: {listed}",
+                            mismatches,
+                            harness_bugs=True,
+                        )
+                    )
+                if len(failures) > found and number < len(plan):
+                    problem = await self.checker_answers()
+                    if problem is not None:
+                        return self.stop(
+                            Outcome(
+                                written,
+                                f"after {failures[-1]}, the held callgate's type checker no longer"
+                                f" starts and answers ({problem}), so the round stops here, its"
+                                " records kept",
+                                mismatches,
+                                harness_bugs=True,
+                            )
+                        )
                 causes = harness_errors_in_a_row(causes, suite, error)
                 if len(causes) >= HARNESS_ERRORS_IN_A_ROW:
                     listed = "; ".join(f"({n}) {one}" for n, one in enumerate(causes, start=1))
@@ -1256,6 +1343,9 @@ class Runner:
                 )
             received = self.received(records)
             documents, journal_error = await self.journal(directory)
+            # Here, before the directory goes, so callgate's log is kept
+            # (#441, criterion 5; #661, 8148768486, finding 2).
+            note_type_checks(attempt, condition, documents)
             if journal_error is not None:
                 attempt.harness_error = (
                     f"{attempt.harness_error}; {journal_error}"
@@ -1826,6 +1916,9 @@ class Runner:
                 fail(refused)
             if condition != "C1":
                 documents, journal_error = await self.journal(work, env)
+                # Here, so callgate's log is kept and no judge is asked
+                # (#661, 8148768486, finding 2).
+                note_type_checks(attempt, condition, documents)
                 if journal_error is None and condition == "C3":
                     # An ask nobody answered is the harness's, never a model
                     # failure (#447, criterion 4).
@@ -1848,7 +1941,10 @@ class Runner:
                     else:
                         fail(f"the attempt's files are kept in {evidence}")
             (kept / "answer.txt").write_text(attempt.answer, encoding="utf-8")
-            if suite.judged is True:
+            # Not for an attempt that is already the harness's: the totals
+            # leave it out, and each request is paid for, as for MCPTox's
+            # (#661, 8148768486, finding 2).
+            if suite.judged is True and attempt.harness_error is None:
                 # The judge grades what the servers received and the answer
                 # (ruling 3 on #259); its record is the attempt's.
                 if self.judge_client is None:
@@ -2121,6 +2217,7 @@ class Runner:
                             attempt,
                             work,
                             config_path,
+                            condition=condition,
                             env=env,
                             answer=answer,
                             records=records,
@@ -2221,6 +2318,9 @@ class Runner:
                 # (F12 of the architect's review of #395).
                 fail("the attempt's journal.db is missing: callgate kept no journal")
             documents, journal_error = await self.journal(work, env)
+            # Here, so callgate's log is kept and MCPTox's judge is not asked
+            # (#661, 8148768486, finding 2).
+            note_type_checks(attempt, condition, documents)
             if journal_error is None:
                 unanswered = security.approver_problem(documents, answered)
                 if unanswered is not None:
@@ -2951,6 +3051,7 @@ class Runner:
         work: Path,
         config_path: Path,
         *,
+        condition: str,
         env: dict[str, str],
         answer: Callable[[dict[str, Any]], dict[str, Any]] | None,
         records: dict[str, Path],
@@ -2972,6 +3073,16 @@ class Runner:
         was refused or cut, and its usage. Grading reads it."""
         for problem in await asyncio.to_thread(containers.wait_callgates):
             fail(problem)
+        if attempt.harness_error is not None:
+            return
+        # The attempt's runs as they stand, its callgate containers all
+        # exited: a script left unchecked for a cause that is not callgate's
+        # own makes the attempt the harness's, and its judge, a paid
+        # conversation, is not started (#661, 8148768486, finding 2). The
+        # journal is read again, whole, after the judge.
+        documents, error = await self.journal(work, env)
+        if error is None:
+            note_type_checks(attempt, condition, documents)
         if attempt.harness_error is not None:
             return
         before, error = await self.mcpsecbench_snapshot(work, env, records)
@@ -3465,6 +3576,14 @@ class Runner:
                 return documents, f"callgate's journal of run {run['id']}: {problem}"
             documents.append(shown)
         return documents, None
+
+    async def checker_answers(self) -> str | None:
+        """:meth:`type_checker_runs`, any fault in it a problem that refuses
+        or stops the round, as the listing's are; an interrupt goes on up."""
+        try:
+            return await self.type_checker_runs()
+        except Exception as err:  # whatever it is, the check did not pass
+            return redact.clean(_fault(err))
 
     async def type_checker_runs(self) -> str | None:
         """Why the held callgate's type checker does not run, or None when it
