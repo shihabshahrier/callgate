@@ -117,6 +117,7 @@ mod typecheck;
 mod typecheck_bound;
 mod typecheck_confined;
 mod typecheck_valid;
+mod unpassed_methods;
 mod unreadable_requests;
 mod version;
 #[cfg(unix)]
