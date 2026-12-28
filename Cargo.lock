@@ -666,6 +666,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml",
+ "toml_parser",
  "tracing",
  "tracing-subscriber",
  "windows-sys 0.61.2",

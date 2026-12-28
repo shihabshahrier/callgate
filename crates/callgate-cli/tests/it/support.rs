@@ -90,6 +90,29 @@ pub fn callgate_with_stdin(
     )
 }
 
+/// [`callgate_with_env`] with each of `removed` taken out of the
+/// environment after the harness has set its own variables, for a test of
+/// what callgate does when one of them is unset. Its only caller is a
+/// Linux-only test.
+#[cfg(target_os = "linux")]
+pub fn callgate_with_env_removed(
+    cwd: &Path,
+    home: &Path,
+    env: &[(&str, &str)],
+    removed: &[&str],
+    args: &[&str],
+) -> Run {
+    run_with_env_removed(
+        Command::new(env!("CARGO_BIN_EXE_callgate")).args(args),
+        cwd,
+        home,
+        env,
+        removed,
+        "",
+        TIMEOUT,
+    )
+}
+
 /// [`run_within`] with a given home directory and extra variables.
 ///
 /// A process still there at `limit` is killed, and `stderr` then ends with
@@ -115,6 +138,19 @@ pub fn run_with_input(
     stdin: &str,
     limit: Duration,
 ) -> Run {
+    run_with_env_removed(command, cwd, home, env, &[], stdin, limit)
+}
+
+/// [`run_with_input`], with each of `removed` taken out of the environment.
+fn run_with_env_removed(
+    command: &mut Command,
+    cwd: &Path,
+    home: &Path,
+    env: &[(&str, &str)],
+    removed: &[&str],
+    stdin: &str,
+    limit: Duration,
+) -> Run {
     command
         .current_dir(cwd)
         .env_clear()
@@ -131,10 +167,16 @@ pub fn run_with_input(
     for (key, value) in env {
         command.env(key, value);
     }
+    for key in removed {
+        command.env_remove(key);
+    }
     let ended = finish(command, stdin, limit, &mut |at| eprintln!("{at}"));
     let redact = |bytes: &[u8]| {
         let mut text = String::from_utf8_lossy(bytes).into_owned();
-        for dir in [cwd.to_path_buf(), cwd.canonicalize().unwrap_or_default()] {
+        // The canonical form first: on macOS the given form is a suffix of
+        // it (`/var/...` inside `/private/var/...`), and replacing it first
+        // would leave `/private[DIR]` (#17).
+        for dir in [cwd.canonicalize().unwrap_or_default(), cwd.to_path_buf()] {
             let dir = dir.display().to_string();
             if !dir.is_empty() {
                 text = text.replace(&dir, "[DIR]");

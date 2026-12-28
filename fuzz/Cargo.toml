@@ -281,3 +281,17 @@ path = "fuzz_targets/typecheck_answer.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "init_jsonc_spans"
+path = "fuzz_targets/init_jsonc_spans.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "init_toml_spans"
+path = "fuzz_targets/init_toml_spans.rs"
+test = false
+doc = false
+bench = false
