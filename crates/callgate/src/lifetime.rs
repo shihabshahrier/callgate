@@ -18,6 +18,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 /// exists, at most 120 s, and returns once it is held and `<dir>/held` says
 /// so. A command that waits for its runtime's threads when it ends then does
 /// not exit. In other builds it does nothing.
+#[doc(hidden)]
 pub fn test_hold_runtime(runtime: &tokio::runtime::Handle) {
     #[cfg(feature = "test-hooks")]
     if let Some(dir) = std::env::var_os("CALLGATE_TEST_HOLD_RUNTIME") {

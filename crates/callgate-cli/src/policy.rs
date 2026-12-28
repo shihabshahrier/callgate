@@ -134,7 +134,7 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
 
 /// A runtime for the gate's `check`, which awaits nothing that blocks.
 fn runtime() -> Result<crate::runtime::Runtime, Failure> {
-    crate::runtime::current_thread()
+    crate::runtime::current_thread_without_drivers()
         .map_err(|error| Failure::new(code::IO_ERROR, format!("cannot start a runtime: {error}")))
 }
 

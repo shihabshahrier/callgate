@@ -94,8 +94,8 @@ pub fn callgate_with_stdin(
 ///
 /// A process still there at `limit` is killed, and `stderr` then ends with
 /// where it was ([`killed_at`], #682), so the failure of the test that
-/// prints it says so. The same goes to the test's own stderr, for a test
-/// that prints only something else.
+/// prints it says so. The same goes to the test's own stderr at the kill,
+/// for a test that prints only something else, or never gets there.
 pub fn run_with_env(
     command: &mut Command,
     cwd: &Path,
@@ -131,7 +131,7 @@ pub fn run_with_input(
     for (key, value) in env {
         command.env(key, value);
     }
-    let ended = finish(command, stdin, limit);
+    let ended = finish(command, stdin, limit, &mut |at| eprintln!("{at}"));
     let redact = |bytes: &[u8]| {
         let mut text = String::from_utf8_lossy(bytes).into_owned();
         for dir in [cwd.to_path_buf(), cwd.canonicalize().unwrap_or_default()] {
@@ -144,7 +144,6 @@ pub fn run_with_input(
     };
     let mut stderr = redact(&ended.stderr);
     if let Some(at) = ended.killed_at {
-        eprintln!("{at}");
         if !stderr.is_empty() && !stderr.ends_with('\n') {
             stderr.push('\n');
         }
@@ -166,8 +165,9 @@ struct Ended {
     killed_at: Option<String>,
 }
 
-/// Runs `command` with `stdin` to its end, or kills it at `limit`.
-fn finish(command: &mut Command, stdin: &str, limit: Duration) -> Ended {
+/// Runs `command` with `stdin` to its end, or kills it at `limit` and tells
+/// `say` where it was ([`killed_at`]).
+fn finish(command: &mut Command, stdin: &str, limit: Duration, say: &mut dyn FnMut(&str)) -> Ended {
     let started = Instant::now();
     let mut child = command
         .stdin(Stdio::piped())
@@ -190,7 +190,11 @@ fn finish(command: &mut Command, stdin: &str, limit: Duration) -> Ended {
             break status;
         }
         if started.elapsed() >= limit {
-            killed = Some(killed_at(child.id(), limit, started, &stdout, &stderr));
+            let at = killed_at(child.id(), limit, started, &stdout, &stderr);
+            // Now, before the readers are joined: a process it started can
+            // hold a stream open past the kill, and the test then waits.
+            say(&at);
+            killed = Some(at);
             let _ = child.kill();
             break child.wait().expect("wait for the killed process");
         }
@@ -372,6 +376,29 @@ fn dx_001_682_a_command_killed_at_its_limit_says_where_it_was() {
         assert!(thread.contains("\"sleep\": state S, waits in "), "{said}");
     }
     assert!(!said.contains("key-in-"), "{said}");
+}
+
+/// #682: where it was is said at the kill, not once its streams end: a
+/// process it started can hold them open past it. This one does for 5 s.
+#[test]
+fn dx_001_682_where_a_killed_command_was_is_said_before_its_streams_end() {
+    let dir = tempfile::tempdir().expect("dir");
+    let ended = dir.path().join("ended");
+    let mut said = Vec::new();
+    let run = finish(
+        Command::new("sh")
+            .args(["-c", "(sleep 5; : > ended) & exec sleep 60"])
+            .current_dir(dir.path()),
+        "",
+        Duration::from_secs(1),
+        &mut |at| said.push((at.to_owned(), ended.exists())),
+    );
+    assert!(ended.exists(), "the streams ended before the holder did");
+    let [(at, late)] = said.as_slice() else {
+        panic!("said {} times", said.len());
+    };
+    assert_eq!(run.killed_at.as_deref(), Some(at.as_str()));
+    assert!(!late, "said only once the streams had ended: {at}");
 }
 
 /// `callgate check <file>` run from the directory that holds `file`.
