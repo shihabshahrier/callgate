@@ -13746,6 +13746,199 @@ mod tests {
         );
     }
 
+    /// #633 (finding 1 of the architect's read 8139929985): the pool's first
+    /// start, refused because `serve` is ending, answers the call with the
+    /// stop's words (`executor_unavailable`, "callgate is stopping"), not
+    /// with the words for a sandbox that could not start on this machine.
+    /// And the pool is not left as a failed start with a backoff: nothing
+    /// failed. The set-up of the row above it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn exe_003_the_pools_first_start_refused_as_serve_ends_answers_the_stop() {
+        let scripts = Scripts::new(
+            worker_path(),
+            1,
+            ScriptLimits::default(),
+            Outputs::default(),
+        );
+        callgate_exec::release_scratch();
+        let (calls, _journal) = calls();
+        let answer = scripts
+            .run(&calls, "1 + 1", &CallContext::new(), &Unshaped)
+            .await;
+        assert_eq!(answer.is_error, Some(true), "{answer:?}");
+        let content = answer.structured_content.as_ref().expect("its details");
+        assert_eq!(content["code"], "executor_unavailable", "{answer:?}");
+        let shown = serde_json::to_string(&answer).expect("the answer as JSON");
+        assert!(
+            shown.contains("callgate is stopping, so the script did not start."),
+            "not the stop's words: {shown}"
+        );
+        assert!(
+            !shown.contains("could not start on this machine"),
+            "told the sandbox failed on this machine: {shown}"
+        );
+        assert!(
+            !matches!(&*scripts.state.lock().await, PoolState::Failed { .. }),
+            "a start refused as serve ends was kept as a failed start"
+        );
+    }
+
+    /// #633 (finding 1 of 8139929985): a run whose worker is refused as
+    /// `serve` ends is ended as a run that the stop halts before its first
+    /// call: `executor_unavailable`, the stop's words, and its end in the
+    /// journal with that code. No `internal_error`, which would say that a
+    /// worker stopped unexpectedly and was replaced. The set-up of the row
+    /// above it, over a journal that can be read back.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn exe_003_a_runs_worker_refused_as_serve_ends_is_ended_as_the_stop_ends_it() {
+        let limits = ScriptLimits {
+            wall_ms: 300,
+            ..ScriptLimits::default()
+        };
+        let scripts = Scripts::new(worker_path(), 1, limits, Outputs::default());
+        assert!(scripts.pool().await.is_ok(), "the pool did not start");
+        let dir = tempfile::tempdir().expect("dir");
+        let store = Arc::new(
+            callgate_journal::SqliteStore::open(dir.path().join("journal.db"))
+                .await
+                .expect("a SQLite store"),
+        );
+        let (calls, journal) = calls_over(store.clone());
+        callgate_exec::release_scratch();
+        let first = scripts
+            .run(
+                &calls,
+                "while True:\n    pass\n",
+                &CallContext::new(),
+                &Unshaped,
+            )
+            .await;
+        assert_eq!(first.is_error, Some(true), "{first:?}");
+        let second = scripts
+            .run(&calls, "1 + 1", &CallContext::new(), &Unshaped)
+            .await;
+        assert_eq!(second.is_error, Some(true), "{second:?}");
+        assert_eq!(code_of(&second), "executor_unavailable", "{second:?}");
+        // A new run: it did not start, and running it again is the next
+        // step (the architect's 8140073614).
+        assert_eq!(
+            text_of(&second),
+            "executor_unavailable: callgate is stopping, so the script did not start. Nothing \
+             ran and nothing was sent. Try again once callgate is running again.",
+            "not the stop's words for a new run"
+        );
+        journal.flush().await.expect("flush");
+        let reader = callgate_journal::JournalReader::open(dir.path().join("journal.db"))
+            .await
+            .expect("the journal, read-only");
+        let runs = reader
+            .runs(&callgate_journal::RunQuery {
+                now_ms: u64::MAX,
+                since_ms: None,
+                status: None,
+                run_id: None,
+                limit: 10,
+            })
+            .await
+            .expect("the runs");
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        let mut codes = Vec::new();
+        for run in &runs {
+            let entries = journal.entries(&run.run_id).await.expect("entries");
+            for entry in &entries {
+                if entry.kind == callgate_journal::EntryKind::RunFinished {
+                    codes.push(entry.data["code"].as_str().unwrap_or_default().to_owned());
+                }
+            }
+        }
+        assert!(
+            !codes.iter().any(|code| code == "internal_error"),
+            "a run the stop ended was journaled as an internal error: {codes:?}"
+        );
+        assert_eq!(
+            codes
+                .iter()
+                .filter(|code| *code == "executor_unavailable")
+                .count(),
+            1,
+            "the refused run's end does not carry the stop's code: {codes:?}"
+        );
+    }
+
+    /// The second row's other case (the architect's 8140073614 on #633): a
+    /// stored run, its request approved, resumed after the release on the
+    /// same set-up. Its own worker start is refused, and the run is ended as
+    /// the stop ends one. So it is not told that it was not resumed, which
+    /// would say that a resume works later: it is told that it ended before
+    /// it went on, and to run the script again. Its end in the journal has
+    /// `executor_unavailable`, and nothing has `internal_error`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn exe_003_a_runs_worker_refused_as_serve_ends_is_ended_as_the_stop_ends_it_when_stored()
+    {
+        let limits = ScriptLimits {
+            wall_ms: 300,
+            ..ScriptLimits::default()
+        };
+        let stored = stored_run(worker_path(), limits, false).await;
+        assert!(
+            stored.scripts.pool().await.is_ok(),
+            "the pool did not start"
+        );
+        callgate_exec::release_scratch();
+        let first = stored
+            .scripts
+            .run(
+                &stored.calls,
+                "while True:\n    pass\n",
+                &CallContext::new(),
+                &Unshaped,
+            )
+            .await;
+        assert_eq!(first.is_error, Some(true), "{first:?}");
+        let answer = stored
+            .scripts
+            .resume(
+                &stored.calls,
+                &stored.run_id,
+                &CallContext::new(),
+                &Unshaped,
+            )
+            .await;
+        assert_eq!(code_of(&answer), "executor_unavailable", "{answer:?}");
+        assert_eq!(
+            text_of(&answer),
+            "executor_unavailable: callgate is stopping, so the run ended before it went on. \
+             Nothing more ran and nothing more was sent. Run the script again once callgate is \
+             running again.",
+            "not the stop's words for a stored run it ended"
+        );
+        let journal = stored.calls.journal();
+        journal.flush().await.expect("flush");
+        let entries = journal.entries(&stored.run_id).await.expect("entries");
+        let ends = entries
+            .iter()
+            .filter(|entry| entry.kind == callgate_journal::EntryKind::RunFinished)
+            .map(|entry| entry.data["code"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ends,
+            vec![serde_json::json!("executor_unavailable")],
+            "not one end with the stop's code: {entries:#?}"
+        );
+    }
+
+    /// The text an answer shows, its text blocks joined.
+    fn text_of(answer: &CallToolResult) -> String {
+        answer
+            .content
+            .iter()
+            .filter_map(|block| block.as_text().map(|text| text.text.clone()))
+            .collect()
+    }
+
     /// #633 (ruling 8133805769): a script whose type check gets no checker,
     /// because `serve` is ending, is not counted toward the session's
     /// scripts that the check was unavailable for. So it is never that
@@ -14806,6 +14999,19 @@ mod tests {
     }
 
     async fn stopping_with_a_stored_run() -> Stopping {
+        stored_run(
+            PathBuf::from("/nonexistent/callgate-worker"),
+            ScriptLimits::default(),
+            true,
+        )
+        .await
+    }
+
+    /// [`stopping_with_a_stored_run`]'s run, its request approved, with the
+    /// scripts' worker `worker` and `limits`, and the stop begun (its run
+    /// tasks closed) when `stop_begun`; else the clock is past the row's
+    /// live hold, so a resume of it goes on (#633).
+    async fn stored_run(worker: PathBuf, limits: ScriptLimits, stop_begun: bool) -> Stopping {
         use std::sync::Arc;
         use std::sync::atomic::Ordering::Relaxed;
 
@@ -14847,13 +15053,7 @@ mod tests {
                 .with_approver(Arc::new(Approver::new(Arc::new(engine), journal.clone()))),
         );
         let scripts = Arc::new(
-            Scripts::new(
-                PathBuf::from("/nonexistent/callgate-worker"),
-                1,
-                ScriptLimits::default(),
-                Outputs::default(),
-            )
-            .suspending(suspensions.clone()),
+            Scripts::new(worker, 1, limits, Outputs::default()).suspending(suspensions.clone()),
         );
         let code = "print(svc.refund(n=1))\n";
         let mac = suspensions.script_mac(code).expect("a script MAC");
@@ -14913,7 +15113,20 @@ mod tests {
             })
             .await
             .expect("stored");
-        scripts.run_tasks().close();
+        if stop_begun {
+            scripts.run_tasks().close();
+        } else {
+            // Past the row's live hold: before it, the run may still run
+            // where it was stored, and a resume answers `run_resuming`
+            // (#589). From it on, a resume claims the run, as one from
+            // another process would.
+            let row = suspensions
+                .peek(&run_id)
+                .await
+                .expect("peek")
+                .expect("the stored row");
+            clock.0.store(row.live_until_ms.max(now), Relaxed);
+        }
         Stopping {
             calls,
             scripts,
