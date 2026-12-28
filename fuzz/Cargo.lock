@@ -583,6 +583,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "toml_parser",
  "tracing",
  "windows-sys 0.61.2",
 ]
