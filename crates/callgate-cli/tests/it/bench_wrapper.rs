@@ -10,23 +10,28 @@
 //! code the test chose.
 #![cfg(unix)]
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read as _};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
 use serde_json::Value;
 
 use crate::support::{Run, callgate_with_env, callgate_with_stdin};
 
 /// The stand-in `uv`. `STANDIN_RECORD` is where it writes; `STANDIN_MODE`
 /// picks what it does besides (`echo`: stdin to stdout and a line to
-/// stderr; `wait`: a line, then wait for `<record>.go`; `signal`: end by
-/// SIGTERM); `STANDIN_EXIT` is its exit code.
+/// stderr; `wait`: a line, then wait for `<record>.go`, for a minute at the
+/// most; `signal`: end by SIGTERM); `STANDIN_EXIT` is its exit code. It
+/// writes its process id first.
 const STANDIN: &str = r#"#!/bin/sh
 rec="$STANDIN_RECORD"
+echo $$ > "$rec.pid"
 : > "$rec.args"
 for a in "$@"; do printf '%s\0' "$a" >> "$rec.args"; done
 pwd -P > "$rec.cwd"
@@ -34,7 +39,11 @@ if [ "${CALLGATE_BIN+set}" = set ]; then printf '%s' "$CALLGATE_BIN" > "$rec.bin
 if [ "${ANTHROPIC_API_KEY+set}" = set ]; then echo set > "$rec.key"; fi
 case "$STANDIN_MODE" in
   echo) cat; echo "the harness's stderr" >&2 ;;
-  wait) echo ready; while [ ! -e "$rec.go" ]; do sleep 0.05; done; echo done ;;
+  wait)
+    echo ready
+    n=0
+    while [ ! -e "$rec.go" ] && [ $n -lt 1200 ]; do sleep 0.05; n=$((n + 1)); done
+    echo done ;;
   signal) kill -TERM $$ ;;
 esac
 exit "${STANDIN_EXIT:-0}"
@@ -138,6 +147,98 @@ impl Bench {
     fn key_set(&self) -> bool {
         self.record().with_extension("key").exists()
     }
+
+    /// The stand-in's process id, once it has written it.
+    fn standin(&self) -> Option<Pid> {
+        let text = std::fs::read_to_string(self.record().with_extension("pid")).ok()?;
+        text.strip_suffix('\n')?.parse().ok().map(Pid::from_raw)
+    }
+
+    /// `callgate bench run round.toml` in a checkout, left running, with the
+    /// stand-in in `mode`.
+    fn start(&self, mode: &str, stdout: Stdio) -> Started<'_> {
+        self.harness("repo/bench", "callgate-bench");
+        let child = Command::new(env!("CARGO_BIN_EXE_callgate"))
+            .args(["bench", "run", "round.toml"])
+            .current_dir(self.dir("repo"))
+            .env_clear()
+            .env("PATH", self.search_path())
+            .env("HOME", self.path("home"))
+            .env("TMPDIR", self.path("home"))
+            .env("NO_COLOR", "1")
+            .env("STANDIN_RECORD", self.record())
+            .env("STANDIN_MODE", mode)
+            .stdin(Stdio::null())
+            .stdout(stdout)
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start callgate");
+        Started { bench: self, child }
+    }
+}
+
+/// A wrapper left running. Dropped, it ends the wrapper and the stand-in,
+/// so a test that fails or panics leaves no process behind. A test that is
+/// killed leaves a stand-in that ends by itself within a minute.
+struct Started<'a> {
+    bench: &'a Bench,
+    child: Child,
+}
+
+impl Started<'_> {
+    fn pid(&self) -> Pid {
+        Pid::from_raw(i32::try_from(self.child.id()).expect("a pid"))
+    }
+
+    /// The wrapper's end, within 30 seconds.
+    fn ended(&mut self) -> ExitStatus {
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = self.child.try_wait().expect("wait") {
+                return status;
+            }
+            assert!(Instant::now() < until, "callgate still runs");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for Started<'_> {
+    fn drop(&mut self) {
+        // The stand-in is ended by its file, not by a number that may be
+        // another process's by now.
+        let _ = std::fs::write(self.bench.record().with_extension("go"), b"");
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+        }
+        let _ = self.child.wait();
+        if let Some(standin) = self.bench.standin() {
+            // It looks for its file every 50 ms.
+            let _ = gone(standin);
+        }
+    }
+}
+
+/// Whether `pid` runs: a zombie has ended.
+fn runs(pid: Pid) -> bool {
+    let state = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .expect("ps");
+    let state = String::from_utf8_lossy(&state.stdout).trim().to_owned();
+    !state.is_empty() && !state.starts_with('Z')
+}
+
+/// Whether `pid` has ended, within 5 seconds.
+fn gone(pid: Pid) -> bool {
+    let until = Instant::now() + Duration::from_secs(5);
+    while runs(pid) {
+        if Instant::now() > until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
 }
 
 fn canonical(path: &Path) -> PathBuf {
@@ -412,22 +513,20 @@ fn dx_001_bench_exits_with_the_harnesss_code(#[case] code: i32) {
     assert_eq!(result.code, Some(code), "{}", result.stderr);
 }
 
+/// 8158545381: the harness's exit status is the wrapper's, so a harness
+/// that a signal ended ends the wrapper by that signal, with nothing added.
 #[test]
-fn dx_001_bench_a_harness_ended_by_a_signal_is_exit_1_and_one_line() {
+fn dx_001_bench_a_harness_ended_by_a_signal_is_the_wrappers_end() {
     let bench = Bench::new();
-    bench.harness("repo/bench", "callgate-bench");
-    let cwd = bench.dir("repo");
+    let mut started = bench.start("signal", Stdio::piped());
 
-    let result = bench.run(
-        &cwd,
-        &[("STANDIN_MODE", "signal")],
-        &["bench", "run", "round.toml"],
-    );
+    let status = started.ended();
 
-    assert_eq!(result.code, Some(1), "{}", result.stderr);
-    let lines: Vec<&str> = result.stderr.lines().collect();
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    assert!(!lines[0].trim().is_empty());
+    assert_eq!(status.signal(), Some(Signal::SIGTERM as i32), "{status:?}");
+    let mut said = String::new();
+    let mut stderr = started.child.stderr.take().expect("stderr");
+    stderr.read_to_string(&mut said).expect("read");
+    assert_eq!(said, "");
 }
 
 /// stdin reaches the harness, and its stdout and stderr reach the caller
@@ -462,24 +561,8 @@ fn dx_001_bench_passes_the_streams_through() {
 #[test]
 fn dx_001_bench_does_not_hold_back_the_harnesss_output() {
     let bench = Bench::new();
-    bench.harness("repo/bench", "callgate-bench");
-    let cwd = bench.dir("repo");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_callgate"))
-        .args(["bench", "run", "round.toml"])
-        .current_dir(&cwd)
-        .env_clear()
-        .env("PATH", bench.search_path())
-        .env("HOME", bench.path("home"))
-        .env("TMPDIR", bench.path("home"))
-        .env("NO_COLOR", "1")
-        .env("STANDIN_RECORD", bench.record())
-        .env("STANDIN_MODE", "wait")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start callgate");
-    let stdout = child.stdout.take().expect("stdout");
+    let mut started = bench.start("wait", Stdio::piped());
+    let stdout = started.child.stdout.take().expect("stdout");
     let (lines, seen) = mpsc::channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines() {
@@ -491,19 +574,16 @@ fn dx_001_bench_does_not_hold_back_the_harnesss_output() {
 
     let first = seen.recv_timeout(Duration::from_secs(30));
     std::fs::write(bench.record().with_extension("go"), b"").expect("let the harness end");
-    let Ok(first) = first else {
-        let _ = child.kill();
-        let _ = child.wait();
-        panic!("the harness's first line did not arrive while it ran: the output was held back");
-    };
-
-    assert_eq!(first, "ready");
+    assert_eq!(
+        first.as_deref(),
+        Ok("ready"),
+        "the harness's first line did not arrive while it ran: the output was held back"
+    );
     assert_eq!(
         seen.recv_timeout(Duration::from_secs(30)).as_deref(),
         Ok("done")
     );
-    let status = child.wait().expect("wait");
-    assert_eq!(status.code(), Some(0));
+    assert_eq!(started.ended().code(), Some(0));
 }
 
 // --- criterion 6: keys stay the caller's ----------------------------------------------
@@ -662,47 +742,47 @@ fn dx_001_bench_a_double_dash_after_an_argument_is_passed_on() {
     assert_started_as(&bench, &harness, &["run", "a", "--", "b"]);
 }
 
-/// A signal to the wrapper while the harness runs. A terminal sends Ctrl-C
-/// to both, so the wrapper only waits for the harness, which ends its round
-/// and has the exit code. SIGTERM comes to the wrapper alone, so it is
-/// passed on, and no harness is left behind.
+/// 8158545381: when the wrapper ends, no harness is left behind. Each signal
+/// that would end the wrapper alone ends the stand-in, checked by its pid.
 #[rstest::rstest]
-#[case::ctrl_c(nix::sys::signal::Signal::SIGINT, 0, "done")]
-#[case::terminate(nix::sys::signal::Signal::SIGTERM, 1, "")]
-fn dx_001_bench_a_signal_leaves_no_harness_behind(
-    #[case] signal: nix::sys::signal::Signal,
-    #[case] code: i32,
-    #[case] last: &str,
-) {
+#[case::ctrl_c(Signal::SIGINT)]
+#[case::terminate(Signal::SIGTERM)]
+#[case::hang_up(Signal::SIGHUP)]
+fn dx_001_bench_a_signal_leaves_no_harness_behind(#[case] signal: Signal) {
     let bench = Bench::new();
-    bench.harness("repo/bench", "callgate-bench");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_callgate"))
-        .args(["bench", "run", "round.toml"])
-        .current_dir(bench.dir("repo"))
-        .env_clear()
-        .env("PATH", bench.search_path())
-        .env("HOME", bench.path("home"))
-        .env("STANDIN_RECORD", bench.record())
-        .env("STANDIN_MODE", "wait")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start callgate");
-    let mut lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
+    let mut started = bench.start("wait", Stdio::piped());
+    let stdout = started.child.stdout.take().expect("stdout");
+    let mut lines = BufReader::new(stdout).lines();
     assert_eq!(lines.next().expect("a line").expect("read"), "ready");
+    let harness = bench.standin().expect("the stand-in's pid");
+    assert!(runs(harness), "it waits");
 
-    let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).expect("a pid"));
-    nix::sys::signal::kill(pid, signal).expect("signal callgate");
-    if signal == nix::sys::signal::Signal::SIGINT {
-        std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(child.try_wait().expect("wait"), None, "it did not wait");
-        std::fs::write(bench.record().with_extension("go"), b"").expect("let it end");
-    }
-    // Ends only once the harness closed its stdout.
-    let rest: Vec<String> = lines.map(|line| line.expect("read")).collect();
-    let output = child.wait_with_output().expect("wait");
+    kill(started.pid(), signal).expect("signal callgate");
+    let status = started.ended();
 
-    assert_eq!(rest.join("\n"), last);
-    assert_eq!(output.status.code(), Some(code), "{output:?}");
+    assert!(gone(harness), "the harness outlived callgate");
+    assert_eq!(status.signal(), Some(signal as i32), "{status:?}");
+    assert!(!bench.record().with_extension("go").exists());
+}
+
+/// 8158545381: a caller that closes the wrapper's stdout and goes. The
+/// harness has the pipe itself, so its next write ends it.
+#[test]
+fn dx_001_bench_a_closed_stdout_leaves_no_harness_behind() {
+    let bench = Bench::new();
+    let mut started = bench.start("wait", Stdio::piped());
+    let stdout = started.child.stdout.take().expect("stdout");
+    let mut lines = BufReader::new(stdout).lines();
+    assert_eq!(lines.next().expect("a line").expect("read"), "ready");
+    let harness = bench.standin().expect("the stand-in's pid");
+
+    drop(lines);
+    std::fs::write(bench.record().with_extension("go"), b"").expect("let it write");
+    let status = started.ended();
+
+    assert!(gone(harness), "the harness outlived callgate");
+    assert!(
+        !status.success(),
+        "its last write reached no one: {status:?}"
+    );
 }
