@@ -85,7 +85,7 @@ prices = "prices.toml"
 estimates = "estimates.toml"
 # MCPMark's postgres tasks need the box's test Postgres on 55432, set by
 # whoever runs the round (ruling 7 on #12).
-# postgres = "postgresql://cgbench@127.0.0.1:55432/postgres"
+postgres = "postgresql://cgbench@127.0.0.1:55432/postgres"
 
 [[models]]
 provider = "anthropic"
