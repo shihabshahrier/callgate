@@ -317,4 +317,107 @@ mod tests {
         let reserved = block.try_reserve_exact(256 << 20);
         panic!("256 MiB came back under a limit 64 MiB above its size: {reserved:?}");
     }
+
+    /// Set, to `growth` or `zeroed`, for the child process of the two tests
+    /// below.
+    #[cfg(target_os = "linux")]
+    const REFUSED_PATH_CHILD: &str = "CALLGATE_TEST_SCHEMA_REFUSED_PATH_CHILD";
+
+    /// The tester's finding 1 on #584 (8137058800): (a) of 8131229995 holds
+    /// on `realloc` too. A growing `Vec` or `String` reaches its large blocks
+    /// through `realloc`, and macOS maps a large one beyond the count
+    /// (8131134508, point 3). The child holds a block of 1 MiB under the
+    /// same limit as the test above, its size and 64 MiB more, then grows it
+    /// to 256 MiB: the system refuses the growth, and the process ends with
+    /// [`EXIT_MEMORY`] and the line of numbers, as for a new block.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gat_002_a_growth_the_system_refuses_ends_the_process_as_its_memory_limit() {
+        ends_as_the_limit("growth");
+    }
+
+    /// The same for `alloc_zeroed` (the tester's finding 1 on #584): the
+    /// child asks for a zeroed block of 256 MiB (`vec![0u8; 256 << 20]`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gat_002_a_zeroed_allocation_the_system_refuses_ends_the_process_as_its_memory_limit() {
+        ends_as_the_limit("zeroed");
+    }
+
+    /// Runs this test binary again for the child below with `path`, and
+    /// asserts that it ended with [`EXIT_MEMORY`] after the one line, in
+    /// numbers only, for 256 MiB refused, and without Rust's words for an
+    /// abort.
+    #[cfg(target_os = "linux")]
+    fn ends_as_the_limit(path: &str) {
+        let ended = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args([
+                "--exact",
+                "held::tests::gat_002_the_child_that_the_system_refuses_a_growth_or_a_zeroed_block",
+                "--nocapture",
+                "--test-threads",
+                "1",
+            ])
+            .env(REFUSED_PATH_CHILD, path)
+            .output()
+            .expect("the child runs");
+        let stderr = String::from_utf8_lossy(&ended.stderr);
+        assert_eq!(
+            ended.status.code(),
+            Some(i32::from(EXIT_MEMORY)),
+            "{path}: {:?}\n{stderr}",
+            ended.status
+        );
+        let said = "callgate-schema-worker: the system refused an allocation of 268435456 bytes, \
+                    with ";
+        let line = stderr
+            .lines()
+            .find(|line| line.starts_with(said))
+            .unwrap_or_else(|| panic!("{path}: {stderr}"));
+        let held = line
+            .strip_prefix(said)
+            .and_then(|rest| rest.strip_suffix(" bytes held"))
+            .unwrap_or_else(|| panic!("{path}: {line}"));
+        assert!(
+            held.parse::<usize>().is_ok_and(|held| held < 64 << 20),
+            "{path}: {line}"
+        );
+        assert!(!stderr.contains("memory allocation of"), "{path}: {stderr}");
+    }
+
+    /// The child of the two tests above; with no [`REFUSED_PATH_CHILD`] it
+    /// does nothing. Its limit is the one of
+    /// [`gat_002_the_child_that_the_system_refuses_an_allocation`].
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gat_002_the_child_that_the_system_refuses_a_growth_or_a_zeroed_block() {
+        use nix::sys::resource::{Resource, setrlimit};
+
+        let Some(path) = std::env::var_os(REFUSED_PATH_CHILD) else {
+            return;
+        };
+        let status = std::fs::read_to_string("/proc/self/status").expect("its status");
+        let size_kib: u64 = status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmSize:"))
+            .and_then(|rest| rest.trim().strip_suffix("kB"))
+            .and_then(|kib| kib.trim().parse().ok())
+            .unwrap_or_else(|| panic!("no VmSize: {status}"));
+        let limit = size_kib * 1024 + (64 << 20);
+        setrlimit(Resource::RLIMIT_AS, limit, limit).expect("RLIMIT_AS");
+        if path == "growth" {
+            // A block of 1 MiB with one byte in it, grown to 256 MiB in
+            // all: `realloc` from 1 MiB to 256 MiB.
+            let mut block: Vec<u8> = Vec::with_capacity(1 << 20);
+            block.push(1);
+            let reserved = block.try_reserve_exact((256 << 20) - block.len());
+            panic!("the growth to 256 MiB came back under the limit: {reserved:?}");
+        }
+        assert_eq!(path, "zeroed", "no such path");
+        let block = std::hint::black_box(vec![0u8; 256 << 20]);
+        panic!(
+            "a zeroed 256 MiB came back under the limit: {} bytes",
+            block.len()
+        );
+    }
 }

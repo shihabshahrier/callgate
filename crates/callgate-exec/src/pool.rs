@@ -2738,6 +2738,52 @@ mod tests {
             "{metrics:?}"
         );
     }
+
+    /// #584, the ruling 8137202062 (the tester's first note in 8137058800):
+    /// a resumed run whose stored limit fits the pool goes the ordinary way,
+    /// on the place's own worker, with no worker started for it. Its limit
+    /// here is the pool's own, 64 MiB. After it, and after the next
+    /// checkout, `started` and `recycled` are what they were before it.
+    #[tokio::test]
+    async fn exe_003_a_resumed_run_that_fits_the_pool_starts_no_worker_of_its_own() {
+        const MIB: u64 = 1024 * 1024;
+        let root = tempfile::tempdir().expect("scratch root");
+        let sandbox = Sandbox::new(worker_path()).scratch_root(root.path());
+        let pool = WorkerPool::start_with(sandbox, PoolOptions::new(1).memory_mb(64))
+            .await
+            .expect("the pool");
+        let host = Host::default();
+        let stored = Limits {
+            memory_bytes: 64 * MIB,
+            ..DEFAULT_LIMITS
+        };
+        let before = pool.metrics();
+        assert_eq!((before.started, before.recycled), (1, 0), "{before:?}");
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(120),
+            pool.run_resumed_started_by(
+                RunRequest::new("run-1", Language::Python, "print(6 * 7)\n").limits(stored),
+                &host,
+                std::future::pending(),
+            ),
+        )
+        .await
+        .expect("within 120 s")
+        .expect("ran")
+        .expect("started");
+        let RunOutcome::Done { output, .. } = &outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(output, "42\n", "{outcome:?}");
+        drop(pool.checkout().await.expect("a worker"));
+        let after = pool.metrics();
+        assert_eq!(
+            (after.size, after.started, after.recycled, after.busy),
+            (1, before.started, before.recycled, 0),
+            "a worker was started or replaced for a run that fits: {after:?}"
+        );
+    }
     /// The `--memory-mb` of each live worker this test process started:
     /// its children, by `/proc` (Linux, where a worker is started as
     /// itself). A zombie is not live.
