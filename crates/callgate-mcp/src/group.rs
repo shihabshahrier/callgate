@@ -20,6 +20,14 @@
 //! two scans) still ends. Then the leader is reaped, and its exit status
 //! logged.
 //!
+//! One SIGKILL is not always enough (#673): macOS copies the group's pids
+//! and then signals each, so a child forked meanwhile gets none and runs
+//! on. (Linux signals a group and adds a forked child to it under one lock.)
+//! So the group is counted after its SIGKILL and gets another each [`POLL`]
+//! while a live member is left, for at most a further [`GRACE`]; it stays
+//! registered until then. One that still has a member then is given up,
+//! with a warning ([`given_up`]).
+//!
 //! The checks of #140 stay, as a second guard, and are the guard for a
 //! group whose leader callgate does not hold. Before each signal, callgate
 //! checks ([`ours`]) that:
@@ -61,6 +69,11 @@ pub const GRACE: Duration = Duration::from_secs(2);
 
 /// How often an ending group is checked.
 const POLL: Duration = Duration::from_millis(20);
+
+/// How many SIGKILLs [`kill_all_now`] sends at most, one each [`POLL`]: half
+/// a second of them, inside the second `serve`'s early end has to spare
+/// after its deadline (#385, #488).
+const EXIT_KILLS: usize = 25;
 
 /// One registered group: the dispatcher that started it, and the token of
 /// this registration (a later server whose group has the same id gets
@@ -316,17 +329,11 @@ impl Drop for ProcessGroup {
                 while ours(handle) && alive(handle.id) && Instant::now() < deadline {
                     std::thread::sleep(POLL);
                 }
-                kill(handle);
-                // As `end` does: the leader is reaped once nothing live is
-                // left of the group, or a further grace has passed.
-                let deadline = Instant::now() + GRACE;
-                while alive(handle.id) && Instant::now() < deadline {
-                    std::thread::sleep(POLL);
-                }
+                kill_blocking(handle);
                 reap_blocking(handle);
             });
         if spawned.is_err() {
-            kill(handle);
+            kill_blocking(handle);
             reap_blocking(handle);
         }
     }
@@ -371,10 +378,10 @@ pub async fn stop_all() {
     }
 }
 
-/// SIGTERM to each group, then SIGKILL to any left after [`GRACE`]; returns
-/// once they are gone, or a further [`GRACE`] has passed (a process blocked
-/// in the kernel ends only when it returns from there). Every one is
-/// unregistered.
+/// SIGTERM to each group, then SIGKILL to any left after [`GRACE`], again
+/// each [`POLL`] while a member is left (#673); returns once they are gone,
+/// or a further [`GRACE`] has passed (a process blocked in the kernel ends
+/// only when it returns from there). Every one is unregistered.
 async fn end(handles: impl IntoIterator<Item = Handle>) {
     let handles: Vec<Handle> = handles.into_iter().collect();
     // A group that is not ours is neither signalled nor waited for.
@@ -387,15 +394,25 @@ async fn end(handles: impl IntoIterator<Item = Handle>) {
     for handle in &signalled {
         kill(*handle);
     }
-    // None is registered now: what is left is only waited for. Every group
-    // signalled here is, whoever sent its SIGKILL: a dropped group's own
-    // thread can send it first and unregister it (#159).
+    // A member that is left gets SIGKILL again (#673). Every group signalled
+    // here is waited for, whoever sent its SIGKILL: a dropped group's own
+    // thread can end it first and unregister it (#159), and then `kill`
+    // sends nothing.
+    let mut left = signalled;
+    left.retain(|handle| alive(handle.id));
+    let deadline = Instant::now() + GRACE;
+    while !left.is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(POLL).await;
+        left.retain(|handle| alive(handle.id));
+        for handle in &left {
+            kill(*handle);
+        }
+    }
+    for handle in &left {
+        given_up(*handle);
+    }
     for handle in &handles {
         forget(*handle);
-    }
-    let deadline = Instant::now() + GRACE;
-    while signalled.iter().any(|handle| alive(handle.id)) && Instant::now() < deadline {
-        tokio::time::sleep(POLL).await;
     }
     // The groups have had their last signal: their leaders are reaped now
     // (#152), and not before.
@@ -459,15 +476,31 @@ fn registered(handle: Handle) -> bool {
         .is_some_and(|entry| entry.token == handle.token)
 }
 
-/// Unregisters `handle`, if it is still the registration of its group.
-fn forget(handle: Handle) {
+/// Unregisters `handle`, if it is still the registration of its group;
+/// whether it was.
+fn forget(handle: Handle) -> bool {
     let mut groups = groups();
-    if groups
+    let registered = groups
         .get(&handle.id)
-        .is_some_and(|entry| entry.token == handle.token)
-    {
+        .is_some_and(|entry| entry.token == handle.token);
+    if registered {
         groups.remove(&handle.id);
         ENTERED.leave(handle.id);
+    }
+    registered
+}
+
+/// Unregisters a group that still has a live member a [`GRACE`] after its
+/// first SIGKILL, and says so (#673), once: only the one that unregisters it
+/// does, when a dropped group's thread and a stop both end it.
+fn given_up(handle: Handle) {
+    if forget(handle) {
+        tracing::warn!(
+            group = handle.id,
+            "a server's process group still has a live process {} s after its \
+             SIGKILL; callgate no longer signals it",
+            GRACE.as_secs()
+        );
     }
 }
 
@@ -477,24 +510,60 @@ fn forget(handle: Handle) {
 /// nothing and awaits nothing, so it can run in a panic hook whatever lock
 /// another thread holds. Its children die with a group; a process that
 /// left the group (`setsid`) does not.
+///
+/// On macOS the signal can miss a child forked meanwhile (#673), so it is
+/// sent again each [`POLL`], at most [`EXIT_KILLS`] times, until the kernel
+/// answers that no group has a member left to signal. It does not count
+/// zombies there, so an unreaped leader does not prolong this. The members
+/// are not counted ([`alive`]): that allocates. On Linux one signal misses
+/// no child, and the kernel's answer does count zombies, so it is sent once.
 pub fn kill_all_now() {
-    ENTERED.each(kill_now);
+    let kills = if cfg!(any(target_os = "macos", test)) {
+        EXIT_KILLS
+    } else {
+        1
+    };
+    for sent in 1..=kills {
+        let mut left = false;
+        // Read again each time: a group that left the registry meanwhile may
+        // have had its leader reaped, and is not signalled.
+        ENTERED.each(|id| left |= kill_now(id));
+        if !left || sent == kills {
+            return;
+        }
+        std::thread::sleep(POLL);
+    }
 }
 
 /// SIGKILL to group `id`, without the checks of [`ours`]: a number in
-/// [`ENTERED`] is one whose leader has not been reaped.
-fn kill_now(id: i32) {
+/// [`ENTERED`] is one whose leader has not been reaped. Whether the kernel
+/// found a member to signal.
+fn kill_now(id: i32) -> bool {
     // Unit tests never signal a real group this way: a fake one records it.
     #[cfg(test)]
-    if fake::get(id).is_some() {
+    {
+        if fake::get(id).is_none() {
+            return false;
+        }
         fake::lock(&fake::SENT).push((id, "KILL-NOW"));
+        let mut missed = fake::lock(&fake::MISSED);
+        let Some(more) = missed.get_mut(&id).filter(|more| **more > 0) else {
+            return false;
+        };
+        *more -= 1;
+        true
     }
     #[cfg(all(unix, not(test)))]
-    if let Some(pid) = pid(id) {
-        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    {
+        pid(id).is_some_and(|pid| {
+            rustix::process::kill_process_group(pid, rustix::process::Signal::KILL).is_ok()
+        })
     }
     #[cfg(all(not(unix), not(test)))]
-    let _ = id;
+    {
+        let _ = id;
+        false
+    }
 }
 
 /// Whether `handle`'s group may be signalled now: the checks of the module
@@ -584,15 +653,15 @@ fn terminate(handle: Handle) -> bool {
     false
 }
 
-/// SIGKILL to what is left of the group, if it is still ours; then it is
-/// no longer registered.
+/// SIGKILL to what is left of the group, if it is still ours. It stays
+/// registered: its caller sends another while a member is left (#673), and
+/// unregisters it then.
 fn kill(handle: Handle) {
     #[cfg(test)]
     if fake::get(handle.id).is_some() {
         if ours(handle) {
             fake::lock(&fake::SENT).push((handle.id, "KILL"));
         }
-        forget(handle);
         return;
     }
     #[cfg(unix)]
@@ -600,6 +669,26 @@ fn kill(handle: Handle) {
         && let Some(pid) = pid(handle.id)
     {
         let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+    #[cfg(not(unix))]
+    let _ = handle;
+}
+
+/// [`kill`], again each [`POLL`] while a member is left, for at most
+/// [`GRACE`], from a thread outside the runtime; then the group is
+/// unregistered. As [`end`] does.
+fn kill_blocking(handle: Handle) {
+    kill(handle);
+    let deadline = Instant::now() + GRACE;
+    while alive(handle.id) {
+        if Instant::now() >= deadline {
+            given_up(handle);
+            return;
+        }
+        std::thread::sleep(POLL);
+        if alive(handle.id) {
+            kill(handle);
+        }
     }
     forget(handle);
 }
@@ -627,7 +716,11 @@ fn alive(id: i32) -> bool {
         if rustix::process::test_kill_process_group(pid).is_err() {
             return false;
         }
-        members(id).is_none_or(|count| count > 0)
+        let some = || members(id).is_none_or(|count| count > 0);
+        // On macOS the pids are listed first and each is read after: a
+        // member that forks and dies in between leaves a child that is not
+        // on the list (#673). A list made after that has it.
+        some() || (cfg!(target_os = "macos") && some())
     }
     #[cfg(not(unix))]
     {
