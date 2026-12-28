@@ -381,8 +381,8 @@ fn exe_002_sandbox_probe_takes_only_a_listed_name_and_a_loopback_port() {
 fn exe_002_sandbox_a_probe_reports_only_its_verdict() {
     // Run directly, a probe may or may not be confined (on macOS the host
     // adds Seatbelt), so this checks only what it prints: one JSON line with
-    // the probe's name, `blocked` or `allowed`, and an errno, never content
-    // it read. A probe the seccomp filter kills prints nothing.
+    // the probe's name, `blocked` or `allowed`, and error numbers, never
+    // content it read. A probe the seccomp filter kills prints nothing.
     let tcp = TcpListener::bind("127.0.0.1:0").expect("listen on loopback");
     let port = tcp
         .local_addr()
@@ -399,7 +399,7 @@ fn exe_002_sandbox_a_probe_reports_only_its_verdict() {
         &["exec"],
         &["inherited_fd"],
     ];
-    let allowed_keys: BTreeSet<&str> = ["probe", "result", "errno"].into();
+    let allowed_keys: BTreeSet<&str> = ["probe", "result", "errno", "stand_in", "left_out"].into();
     for probe in probes {
         // `write_outside` writes next to its working directory: keep that
         // inside a directory the test owns, in case nothing confines it.
@@ -454,12 +454,14 @@ fn exe_002_sandbox_a_probe_reports_only_its_verdict() {
             ),
             "{args:?}: {report}"
         );
-        assert!(
-            object
-                .get("errno")
-                .is_none_or(|errno| errno.is_null() || errno.as_i64().is_some()),
-            "{args:?}: errno must be a number: {report}"
-        );
+        for key in ["errno", "stand_in", "left_out"] {
+            assert!(
+                object
+                    .get(key)
+                    .is_none_or(|errno| errno.is_null() || errno.as_i64().is_some()),
+                "{args:?}: {key} must be a number: {report}"
+            );
+        }
     }
 }
 
