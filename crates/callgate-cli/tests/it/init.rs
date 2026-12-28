@@ -6874,3 +6874,293 @@ fn con_002_a_default_init_imports_claude_code_and_goose_together() {
     assert_eq!(client_of("notes"), "goose");
     assert_eq!(client_of("filesystem"), "claude-code");
 }
+
+// --- goose: the architect's read of the design note (8166093952) ----------------------
+
+/// A goose file run through `callgate init` under an address-space cap of
+/// 4 GiB (#349), set before the binary starts, and `limit`; `args` after
+/// `init`.
+#[cfg(target_os = "linux")]
+fn init_capped(machine: &Machine, args: &str, limit: std::time::Duration) -> Run {
+    let mut command = assert_cmd::Command::new("/bin/sh");
+    command.args([
+        "-c",
+        &format!(r#"ulimit -v 4194304 && exec "$0" init {args}"#),
+        env!("CARGO_BIN_EXE_callgate"),
+    ]);
+    crate::support::run_with_env(
+        &mut command,
+        machine.project.path(),
+        machine.home.path(),
+        &[("CALLGATE_TEST_KEYCHAIN", "mock")],
+        limit,
+    )
+}
+
+/// A goose file with an alias is refused (addition 1 of 8166093952, as
+/// 8166307938 rules it): goose reads its file with `serde_yaml`, which
+/// follows aliases as it reads, so `init` does not edit a file that uses
+/// them. `invalid_client_file`, naming the file, the line of the first alias
+/// and aliases, and saying the servers can be moved by hand; the file stays
+/// byte for byte, no backup is made and no callgate.toml is written.
+fn assert_goose_alias_refused(machine: &Machine, result: &Run, original: &str, line: usize) {
+    let document = assert_failed_with(result, "invalid_client_file");
+    let message = document["error"]["message"].as_str().expect("a message");
+    assert!(message.contains("config.yaml"), "{message}");
+    assert!(
+        message.contains(&format!("line {line}")),
+        "the first alias's line ({line}) is not named: {message}"
+    );
+    assert!(message.contains("alias"), "{message}");
+    assert!(message.contains("by hand"), "{message}");
+    assert_eq!(
+        std::fs::read_to_string(machine.goose()).expect("read"),
+        original
+    );
+    assert!(machine.backups(&machine.goose()).is_empty());
+    assert!(!machine.callgate_toml().exists());
+}
+
+/// The line (from 1) of `text` that first holds `needle`.
+fn line_of(text: &str, needle: &str) -> usize {
+    text.lines()
+        .position(|line| line.contains(needle))
+        .unwrap_or_else(|| panic!("{needle} is not in:\n{text}"))
+        + 1
+}
+
+/// Nested aliases under another top-level key: nine levels of anchors, each
+/// a list of ten aliases to the level below, which would expand to 10^9
+/// values. The file is a few hundred bytes. Under the cap and a 30 s
+/// timeout it is refused, naming the line of the first alias.
+#[cfg(target_os = "linux")]
+#[test]
+fn con_002_a_goose_file_with_nested_aliases_is_refused_without_expanding_them() {
+    let mut laughs = String::from("laughs:\n  l0: &l0 \"lol\"\n");
+    for level in 1..=9 {
+        let below = vec![format!("*l{}", level - 1); 10].join(", ");
+        laughs.push_str(&format!("  l{level}: &l{level} [{below}]\n"));
+    }
+    let original = format!("{GOOSE_BEFORE}{GOOSE_BUILTIN}{GOOSE_SERVERS}{laughs}{GOOSE_AFTER}");
+    let machine = Machine::new();
+    write_text(&machine.goose(), &original);
+
+    let result = init_capped(
+        &machine,
+        "--client goose --json",
+        std::time::Duration::from_secs(30),
+    );
+
+    assert_goose_alias_refused(&machine, &result, &original, line_of(&original, "*l0"));
+}
+
+/// One alias, under another top-level key than `extensions`, refuses the
+/// file the same way; its anchor alone, earlier, does not (an anchor with no
+/// alias to it is inert outside `extensions`, 8166307938).
+#[test]
+fn con_002_a_single_goose_alias_outside_extensions_refuses_the_file() {
+    let original = format!(
+        "{GOOSE_BEFORE}{GOOSE_SERVERS}defaults: &defaults\n  mode: smart\nprofile:\n  base: *defaults\n{GOOSE_AFTER}"
+    );
+    let machine = Machine::new();
+    write_text(&machine.goose(), &original);
+
+    let result = machine.init(&["--json"]);
+
+    assert_goose_alias_refused(
+        &machine,
+        &result,
+        &original,
+        line_of(&original, "*defaults"),
+    );
+}
+
+/// An anchor with no alias to it, outside `extensions`, is inert: the file
+/// is read and rewired, and the anchored key keeps its bytes (8166307938).
+#[test]
+fn con_002_a_goose_anchor_without_an_alias_outside_extensions_is_left_alone() {
+    const DEFAULTS: &str = "defaults: &defaults\n  mode: smart\n";
+    let original = format!("{GOOSE_BEFORE}{GOOSE_SERVERS}{DEFAULTS}{GOOSE_AFTER}");
+    let machine = Machine::new();
+    write_text(&machine.goose(), &original);
+
+    let result = machine.init(&["--json"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert!(servers(&machine.callgate_toml()).contains_key("github"));
+    let text = std::fs::read_to_string(machine.goose()).expect("read");
+    assert!(
+        text.ends_with(&format!("{DEFAULTS}{GOOSE_AFTER}")),
+        "the anchored key changed:\n{text}"
+    );
+}
+
+/// Addition 2: depth at the size bound. goose's file is exactly the client
+/// file bound (64 MiB), its other top-level key nested past what the reader
+/// takes: flow lists (`[[[[…`, the parser's flow level is a `u8`), block
+/// mappings one space deeper on each line (the parser's block depth is
+/// bounded), and, in a small file, 100 closed flow lists, past the 80
+/// levels callgate's own reader builds. Each is `invalid_client_file`
+/// naming the file, within the timeout and under the cap, and nothing
+/// changes.
+#[cfg(target_os = "linux")]
+#[rstest::rstest]
+#[case::flow_lists_to_the_bound("flow")]
+#[case::block_mappings_to_the_bound("block")]
+#[case::closed_flow_lists_past_eighty("closed")]
+fn con_002_a_goose_file_nested_past_the_readers_depth_is_invalid(#[case] shape: &str) {
+    const BOUND: usize = 64 * 1024 * 1024;
+    let head = format!("{GOOSE_BEFORE}{GOOSE_SERVERS}deep: ");
+    let text = match shape {
+        "flow" => {
+            let mut text = head.clone();
+            text.push_str(&"[".repeat(BOUND - head.len()));
+            text
+        }
+        "block" => {
+            let mut text = format!("{GOOSE_BEFORE}{GOOSE_SERVERS}deep:\n");
+            let mut depth = 1;
+            loop {
+                let line = format!("{}a:\n", " ".repeat(depth));
+                if text.len() + line.len() > BOUND {
+                    break;
+                }
+                text.push_str(&line);
+                depth += 1;
+            }
+            text.push_str(&" ".repeat(BOUND - text.len()));
+            text
+        }
+        _ => format!(
+            "{head}{}{}\n{GOOSE_AFTER}",
+            "[".repeat(100),
+            "]".repeat(100)
+        ),
+    };
+    if shape != "closed" {
+        assert_eq!(text.len(), BOUND);
+    }
+    let machine = Machine::new();
+    write_text(&machine.goose(), &text);
+
+    let result = init_capped(
+        &machine,
+        "--client goose --json",
+        std::time::Duration::from_secs(60),
+    );
+
+    let document = assert_failed_with(&result, "invalid_client_file");
+    let message = document["error"]["message"].as_str().expect("a message");
+    assert!(message.contains("config.yaml"), "{message}");
+    assert!(
+        std::fs::read(machine.goose()).expect("read") == text.as_bytes(),
+        "goose's file changed"
+    );
+    assert!(!machine.callgate_toml().exists());
+}
+
+/// Addition 3: `enabled` as goose reads it. goose v1.64.0
+/// (`360f14ee4502bc815f57a632632dd516c983e816`) reads an entry as
+/// `ExtensionEntry { enabled: bool, … }` with `serde_yaml` 0.9.34, and
+/// skips one that does not deserialize ("Skipping malformed extension
+/// config entry", `parse_extensions_map` in
+/// `crates/goose/src/config/extensions.rs`), so it never runs it.
+/// serde_yaml reads a plain `true`, `True`, `TRUE`, `false`, `False` or
+/// `FALSE` as a boolean (`parse_bool`, `src/de.rs`), and its `Value` gives
+/// a `bool` field nothing else (`deserialize_bool`, `src/value/de.rs`): `no`
+/// and `off` are strings, `0` a number, `"false"` a quoted string.
+///
+/// So goose has the entry off in every case here: as a disabled entry for
+/// the booleans, `init` skips it and lists it; as a malformed one for the
+/// rest, where `init` would read something goose does not, `init` stops,
+/// naming the server and `enabled`, and changes nothing. It never imports a
+/// server goose has off.
+#[rstest::rstest]
+#[case::false_lower("false", true)]
+#[case::false_title("False", true)]
+#[case::false_upper("FALSE", true)]
+#[case::no("no", false)]
+#[case::off("off", false)]
+#[case::zero("0", false)]
+#[case::quoted_false("\"false\"", false)]
+fn con_002_gooses_enabled_off_is_read_as_goose_reads_it(
+    #[case] written: &str,
+    #[case] disabled: bool,
+) {
+    let paused = format!(
+        "  paused:\n    type: stdio\n    name: paused\n    cmd: paused-mcp\n    args: []\n    enabled: {written}\n"
+    );
+    let original = format!("{GOOSE_BEFORE}{GOOSE_SERVERS}{paused}{GOOSE_AFTER}");
+    let machine = Machine::new();
+    write_text(&machine.goose(), &original);
+
+    let result = machine.init(&["--client", "goose", "--json"]);
+
+    if disabled {
+        assert_eq!(result.code, Some(0), "{written}: {}", result.stderr);
+        let servers = servers(&machine.callgate_toml());
+        assert!(!servers.contains_key("paused"), "{written}: {servers:?}");
+        assert!(servers.contains_key("github"), "{written}: {servers:?}");
+        let document = document(&result);
+        let skipped = document["skipped"].as_array().expect("skipped");
+        assert_eq!(skipped.len(), 1, "{written}: {document}");
+        assert_eq!(skipped[0]["name"], "paused", "{written}");
+        let text = std::fs::read_to_string(machine.goose()).expect("read");
+        assert!(text.contains(&paused), "{written}: not kept:\n{text}");
+    } else {
+        let document = assert_failed_with(&result, "invalid_server");
+        let message = document["error"]["message"].as_str().expect("a message");
+        assert!(
+            message.contains("paused") && message.contains("enabled"),
+            "{written}: server or field not named: {message}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(machine.goose()).expect("read"),
+            original,
+            "{written}"
+        );
+        assert!(!machine.callgate_toml().exists(), "{written}");
+    }
+}
+
+/// Addition 3, the other side: goose has an entry on only for a plain
+/// `true`, `True` or `TRUE`, and `init` imports it; `yes`, `on`, `1` and
+/// `"true"` are malformed to goose, which never runs it, and `init` stops
+/// naming the server and `enabled`. It never skips a server goose has on,
+/// and never imports one goose has off.
+#[rstest::rstest]
+#[case::true_title("True", true)]
+#[case::true_upper("TRUE", true)]
+#[case::yes("yes", false)]
+#[case::on("on", false)]
+#[case::one("1", false)]
+#[case::quoted_true("\"true\"", false)]
+fn con_002_gooses_enabled_on_is_read_as_goose_reads_it(#[case] written: &str, #[case] on: bool) {
+    let running = format!(
+        "  running:\n    type: stdio\n    name: running\n    cmd: running-mcp\n    args: []\n    enabled: {written}\n"
+    );
+    let original = format!("{GOOSE_BEFORE}{running}{GOOSE_AFTER}");
+    let machine = Machine::new();
+    write_text(&machine.goose(), &original);
+
+    let result = machine.init(&["--client", "goose", "--json"]);
+
+    if on {
+        assert_eq!(result.code, Some(0), "{written}: {}", result.stderr);
+        let servers = servers(&machine.callgate_toml());
+        assert_eq!(servers["running"]["command"], "running-mcp", "{written}");
+    } else {
+        let document = assert_failed_with(&result, "invalid_server");
+        let message = document["error"]["message"].as_str().expect("a message");
+        assert!(
+            message.contains("running") && message.contains("enabled"),
+            "{written}: server or field not named: {message}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(machine.goose()).expect("read"),
+            original,
+            "{written}"
+        );
+        assert!(!machine.callgate_toml().exists(), "{written}");
+    }
+}
