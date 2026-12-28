@@ -8,6 +8,7 @@
 //! `<dir>/held` says that one is. No row makes `go`, so a command that waits
 //! for its runtime's threads outlives [`LIMIT`].
 
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -76,8 +77,8 @@ async fn dx_001_682_every_command_exits_while_a_thread_of_its_runtime_is_held() 
     let mut env = crate::approval_flows::Setup::env();
     env.push(("CALLGATE_SECRET_CALLGATE_RESULT_KEY", RESULT_KEY));
 
-    // `init` and `secrets` have a project of their own: no config yet, and
-    // the mock keychain.
+    // `init`, `secrets` and `bench` have a project of their own: no config
+    // yet, the mock keychain, and the harness.
     let fresh = tempfile::tempdir().expect("dir");
     let svc = callgate_testkit::stdio::StdioMock::new(
         &callgate_testkit::stdio::Scenario::from_json(
@@ -96,7 +97,28 @@ async fn dx_001_682_every_command_exits_while_a_thread_of_its_runtime_is_held() 
         }}})
         .to_string(),
     );
-    let keychain = [("CALLGATE_TEST_KEYCHAIN", "mock")];
+    // `bench` becomes uv: a stand-in with an exit status of its own, and a
+    // harness for it to be given.
+    let bin = fresh.path().join("bin");
+    std::fs::create_dir(&bin).expect("bin");
+    std::fs::write(bin.join("uv"), "#!/bin/sh\nexit 3\n").expect("the stand-in uv");
+    std::fs::set_permissions(bin.join("uv"), std::fs::Permissions::from_mode(0o755))
+        .expect("chmod");
+    std::fs::create_dir(fresh.path().join("bench")).expect("bench");
+    std::fs::write(
+        fresh.path().join("bench/pyproject.toml"),
+        "[project]\nname = \"callgate-bench\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("pyproject.toml");
+    let search = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let own = [
+        ("CALLGATE_TEST_KEYCHAIN", "mock"),
+        ("PATH", search.as_str()),
+    ];
 
     let here: &[Case<'_>] = &[
         ("check", &[], "", 0, NO_RUNTIME),
@@ -125,6 +147,8 @@ async fn dx_001_682_every_command_exits_while_a_thread_of_its_runtime_is_held() 
         ("secrets set", &["a-682"], "a-value-for-682", 0, RUNTIME),
         ("secrets list", &[], "", 0, NO_RUNTIME),
         ("secrets rm", &["a-682"], "", 0, RUNTIME),
+        ("bench run", &["round.toml"], "", 3, NO_RUNTIME),
+        ("bench report", &["results"], "", 3, NO_RUNTIME),
     ];
 
     let mut listed: Vec<&str> = here.iter().chain(there).map(|case| case.0).collect();
@@ -143,7 +167,7 @@ async fn dx_001_682_every_command_exits_while_a_thread_of_its_runtime_is_held() 
     let mut wrong = Vec::new();
     for (at, env, cases) in [
         (setup.path(), env.as_slice(), here),
-        (fresh.path(), keychain.as_slice(), there),
+        (fresh.path(), own.as_slice(), there),
     ] {
         for (words, rest, stdin, code, runtime) in cases {
             let args: Vec<&str> = words.split(' ').chain(rest.iter().copied()).collect();
