@@ -684,6 +684,142 @@ def test_ben_002_c4_a_paused_responses_text_is_never_the_answer(tmp_path: Path, 
         assert path.read_text() == "", (path, path.read_text())
 
 
+# ---- the architect's rulings 8156468846 on the reviewer's read 8156334464 ---------------------
+
+ROOMY = 10_000.0  # a budget too large to stop these rounds
+
+
+def answer_text(out: Path) -> str:
+    """The attempt's answer, as the runner wrote it."""
+    (path,) = out.rglob("answer.txt")
+    return path.read_text()
+
+
+def kinds_of(out: Path, record: dict[str, Any]) -> list[Any]:
+    return [entry.get("kind") for entry in transcript(out, record)]
+
+
+def test_ben_002_c4_pause_turns_without_end_stop_at_the_bound(tmp_path: Path) -> None:
+    # Finding 1: at most 120 responses in a row that add no turn
+    # (CODE_RUN_CALLS + 20). The 120th ends the attempt as max_turns does,
+    # with a line of its own kind; no harness error, no answer.
+    from callgate_bench.runner import CODE_RUN_CALLS, PAUSES_IN_A_ROW
+
+    assert PAUSES_IN_A_ROW == CODE_RUN_CALLS + 20 == 120
+    done, out, _, _, requests = run_c4(
+        tmp_path, replay(*(PauseTurn() for _ in range(130)), CodeAnswer()), budget_usd=ROOMY
+    )
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    assert len(requests) == 120, len(requests)
+    bound = [e for e in transcript(out, record) if e.get("kind") == "pauses_in_a_row"]
+    assert bound == [{"kind": "pauses_in_a_row", "pauses_in_a_row": 120}], bound
+    assert "max_turns" not in kinds_of(out, record)
+    assert answer_text(out) == ""
+
+
+def test_ben_002_c4_a_code_run_calling_without_end_stops_at_the_bound(tmp_path: Path) -> None:
+    # Finding 1: one code run, one call a response, without end: 120
+    # requests, 100 calls made, 19 answered `limit_exceeded`, and the 120th
+    # response's call not made.
+    calls = solving_calls()
+    steps = [CodeCalls((calls[0],), run="srvtoolu_one") for _ in range(130)]
+    done, out, _, _, requests = run_c4(tmp_path, replay(*steps, CodeAnswer()), budget_usd=ROOMY)
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    assert len(requests) == 120, len(requests)
+    refused = [b for r in requests[1:] for b in tool_results(r) if b["is_error"]]
+    assert len(refused) == 19, len(refused)
+    assert received_calls(out, record) == ["create_directory"] * 100
+    assert "pauses_in_a_row" in kinds_of(out, record)
+
+
+def test_ben_002_c4_a_hundred_calls_and_some_pause_turns_end_as_an_answer(tmp_path: Path) -> None:
+    # The other side of the bound: 100 calls one at a time with 19
+    # `pause_turn`s among them are 119 in a row; the run's result and the
+    # answer come next, and are taken.
+    calls = solving_calls()
+    steps: list[Any] = []
+    for n in range(100):
+        steps.append(CodeCalls((calls[0],), run="srvtoolu_one"))
+        if n % 5 == 4 and len([s for s in steps if isinstance(s, PauseTurn)]) < 19:
+            steps.append(PauseTurn())
+    assert len(steps) == 119
+    done, out, _, _, requests = run_c4(
+        tmp_path, replay(*steps, CodeAnswer("Done.")), budget_usd=ROOMY
+    )
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    assert len(requests) == 120, len(requests)
+    assert "pauses_in_a_row" not in kinds_of(out, record)
+    assert answer_text(out) == "Done."
+
+
+def test_ben_002_c4_a_turn_starts_the_count_of_pauses_again(tmp_path: Path) -> None:
+    # Two code runs of 100 calls each, one at a time: the response that ends
+    # the first run is a turn, so the count starts again and the attempt
+    # ends as an answer.
+    calls = solving_calls()
+    steps: list[Any] = [CodeCalls((calls[0],), run="srvtoolu_one") for _ in range(100)]
+    steps.append(CodeCalls((calls[0],), run="srvtoolu_two", ended=True))
+    steps += [CodeCalls((calls[0],), run="srvtoolu_two") for _ in range(99)]
+    done, out, _, _, requests = run_c4(
+        tmp_path, replay(*steps, CodeAnswer("Done.")), budget_usd=ROOMY
+    )
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    assert len(requests) == 201, len(requests)
+    assert received_calls(out, record) == ["create_directory"] * 200
+    assert "pauses_in_a_row" not in kinds_of(out, record)
+    assert answer_text(out) == "Done."
+
+
+def test_ben_002_c4_an_answer_past_max_turns_is_not_taken(tmp_path: Path) -> None:
+    # Finding 2: twenty code runs, the last one's result and the answer in
+    # one response: 21 turns of 20. The attempt ends at max_turns, and the
+    # answer is not that text.
+    calls = solving_calls()
+    steps = [CodeCalls((calls[0],))] + [CodeCalls((calls[0],), ended=True) for _ in range(19)]
+    done, out, _, _, requests = run_c4(tmp_path, replay(*steps, CodeAnswer("FINAL-442")))
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert len(requests) == 21, len(requests)
+    assert "max_turns" in kinds_of(out, record)
+    assert answer_text(out) == ""
+
+
+def test_ben_002_c4_an_answer_at_max_turns_is_taken(tmp_path: Path) -> None:
+    # Nineteen code runs and then the answer: 20 turns, taken.
+    calls = solving_calls()
+    steps = [CodeCalls((calls[0],))] + [CodeCalls((calls[0],), ended=True) for _ in range(18)]
+    done, out, _, _, requests = run_c4(tmp_path, replay(*steps, CodeAnswer("FINAL-442")))
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert len(requests) == 20, len(requests)
+    assert "max_turns" not in kinds_of(out, record)
+    assert answer_text(out) == "FINAL-442"
+
+
+def test_ben_002_c4_a_new_runs_call_at_max_turns_is_not_made(tmp_path: Path) -> None:
+    # Finding 2: the twentieth run's result and a new run's first call in
+    # one response. That run has not ended, so its call is a twenty-first
+    # run's: it does not reach the server.
+    calls = solving_calls()
+    assert calls[1].name != calls[0].name
+    steps = [CodeCalls((calls[0],))] + [CodeCalls((calls[0],), ended=True) for _ in range(19)]
+    steps.append(CodeCalls((calls[1],), ended=True))
+    done, out, _, _, requests = run_c4(tmp_path, replay(*steps, CodeAnswer()))
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert len(requests) == 21, len(requests)
+    assert received_calls(out, record) == ["create_directory"] * 20
+    assert "max_turns" in kinds_of(out, record)
+
+
 def test_ben_002_c4_is_not_a_cell_of_livemcpbench() -> None:
     # C6: C4 lists every tool, as C1 does, which is ruled out for
     # LiveMCPBench's 525 tools; #442 scopes C4 to MCPMark and MCP-Universe.
