@@ -13832,6 +13832,8 @@ mod tests {
             PlanHeld,
             /// A plan's, denied, taken by the call that waited.
             PlanTaken,
+            /// A call's, denied, held by the live run that asked.
+            CallHeld,
             /// A call's, denied, taken by a sweep elsewhere.
             CallTaken,
             /// A call's, denied, taken by the live run that asked.
@@ -13846,6 +13848,7 @@ mod tests {
         let cases = [
             (Row::PlanHeld, true),
             (Row::PlanTaken, true),
+            (Row::CallHeld, false),
             (Row::CallTaken, true),
             (Row::CallTakenLive, false),
             (Row::CallApproved, false),
@@ -13887,7 +13890,7 @@ mod tests {
                 Row::PlanHeld | Row::PlanTaken => {
                     assert_eq!(suspend.store_plan(&request).await, Ok(true), "{kind:?}");
                 }
-                Row::CallTakenLive => {
+                Row::CallHeld | Row::CallTakenLive => {
                     assert_eq!(
                         suspend.store_again(&run.request, 1).await,
                         Ok(true),
@@ -13901,7 +13904,8 @@ mod tests {
             }
             let row = suspensions.peek(&run.run_id).await.expect("peek");
             let row = row.expect("the row");
-            assert_eq!(row.taken, !matches!(kind, Row::PlanHeld), "{kind:?}");
+            let held = matches!(kind, Row::PlanHeld | Row::CallHeld);
+            assert_eq!(row.taken, !held, "{kind:?}");
             // Its request stands as the case says.
             let approver = calls.approver().expect("an approver");
             let waits = suspensions.open(&row).expect("opens").waits();
