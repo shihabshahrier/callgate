@@ -3410,6 +3410,199 @@ mod tests {
         .expect("a write once the lock is free");
     }
 
+    /// What of `source` is outside its test module: each function's name and
+    /// its code, comments left out. A body ends at the brace that stands
+    /// where its `fn` does, as rustfmt sets it; a declaration has none.
+    fn functions(source: &str) -> Vec<(String, String)> {
+        let code = source
+            .split("\n#[cfg(test)]\nmod ")
+            .next()
+            .unwrap_or_default();
+        let lines: Vec<&str> = code
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect();
+        let mut found = Vec::new();
+        for (at, line) in lines.iter().enumerate() {
+            let head = line.trim_start();
+            let indent = &line[..line.len() - head.len()];
+            let Some((before, after)) = head.split_once("fn ") else {
+                continue;
+            };
+            let qualifiers = [
+                "pub",
+                "pub(crate)",
+                "pub(super)",
+                "async",
+                "const",
+                "unsafe",
+            ];
+            if !before.split_whitespace().all(|w| qualifiers.contains(&w)) {
+                continue;
+            }
+            let name: String = after
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            let opens = lines[at..]
+                .iter()
+                .find(|line| line.ends_with('{') || line.ends_with('}') || line.ends_with(';'));
+            if opens.is_none_or(|line| line.ends_with(';')) {
+                continue;
+            }
+            let end = format!("{indent}}}");
+            let mut body = Vec::new();
+            for line in &lines[at..] {
+                body.push(*line);
+                if *line == end || (body.len() == 1 && line.ends_with('}')) {
+                    break;
+                }
+            }
+            found.push((name, body.join("\n")));
+        }
+        found
+    }
+
+    /// #618: every method that writes the store takes its write turn first,
+    /// so that under the turn a busy lock is another process's, as the
+    /// checkpoints of Case 2 take it to be. A write takes any connection of
+    /// the pool, and so does a read, so the compiler cannot ask for the
+    /// turn; this test does.
+    ///
+    /// **How the lists are made.** From the source of this crate, tests left
+    /// out: every function that begins a transaction, takes a connection
+    /// from the pool, executes on it, or holds the text of a write. A new
+    /// one is on neither list and fails here. If it writes on a connection
+    /// of its own, it takes the turn before the first of these and goes in
+    /// `TAKES`; if not, it goes in `OTHERS`, with the reason.
+    #[test]
+    fn jrn_001_618_every_write_of_the_store_takes_its_turn() {
+        const TAKES: &[(&str, &str)] = &[
+            ("approvals.rs", "claim_approval"),
+            ("approvals.rs", "decide_approval"),
+            ("approvals.rs", "end_request"),
+            ("approvals.rs", "insert_approval"),
+            ("approvals.rs", "note_delivery_failure"),
+            ("approvals.rs", "seal_grant_expiry"),
+            ("approvals.rs", "spend_approval"),
+            ("approvals.rs", "unspend_approval"),
+            ("conversations.rs", "change_conversation"),
+            ("conversations.rs", "count_plan_answer"),
+            ("conversations.rs", "reset_conversation_denials"),
+            ("conversations.rs", "touch_conversation"),
+            ("grants.rs", "end_run_grants"),
+            ("grants.rs", "insert_grant"),
+            ("grants.rs", "revoke_grant"),
+            ("grants.rs", "sweep_grants"),
+            ("observed.rs", "observed_salt"),
+            ("observed.rs", "update_observed"),
+            ("pending.rs", "remove"),
+            ("pending.rs", "replace"),
+            ("store.rs", "append_held"),
+            ("store.rs", "append_with_results"),
+            ("store.rs", "charge"),
+            ("suspended.rs", "claim_suspended"),
+            ("suspended.rs", "claim_to_end_where"),
+            ("suspended.rs", "delete_suspended"),
+            ("suspended.rs", "end_lease"),
+            ("suspended.rs", "give_back"),
+            ("suspended.rs", "not_running"),
+            ("suspended.rs", "put_answer"),
+            ("suspended.rs", "put_join"),
+            ("suspended.rs", "put_refusal"),
+            ("suspended.rs", "put_script"),
+            ("suspended.rs", "put_suspended"),
+            ("suspended.rs", "set_refusal_end"),
+            ("suspended.rs", "store_waiting"),
+            ("suspended.rs", "take_kept"),
+            ("suspended.rs", "widen_claim"),
+        ];
+        const OTHERS: &[(&str, &str, &str)] = &[
+            (
+                "approvals.rs",
+                "insert_approval_on",
+                "on its caller's connection",
+            ),
+            (
+                "approvals.rs",
+                "mark_counted_on",
+                "on its caller's connection",
+            ),
+            (
+                "checkpoint.rs",
+                "write_count",
+                "under the turn of the task or of the job",
+            ),
+            (
+                "conversations.rs",
+                "change_conversation_in",
+                "on its caller's connection",
+            ),
+            ("format.rs", "check_open", "reads"),
+            (
+                "format.rs",
+                "only_read",
+                "opens the store, before there is a turn",
+            ),
+            (
+                "format.rs",
+                "prepare",
+                "opens the store, before there is a turn",
+            ),
+            ("store.rs", "append_on", "on its caller's connection"),
+            ("store.rs", "run", "reads"),
+            ("suspended.rs", "put_row_on", "on its caller's connection"),
+            (
+                "suspended.rs",
+                "put_script_on",
+                "on its caller's connection",
+            ),
+        ];
+        const WRITES: &[&str] = &[
+            "pool().acquire()",
+            "pool.acquire()",
+            ".begin()",
+            "BEGIN IMMEDIATE",
+            "INSERT ",
+            "UPDATE ",
+            "DELETE FROM",
+            "REPLACE INTO",
+            ".execute(self.pool())",
+            ".execute(&self.pool)",
+        ];
+        const TURN: &str = "self.write_turn().await?";
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let (mut takes, mut others) = (Vec::new(), Vec::new());
+        for entry in std::fs::read_dir(&src).expect("src").flatten() {
+            let file = entry.file_name().to_string_lossy().into_owned();
+            let source = std::fs::read_to_string(entry.path()).expect("a source file");
+            for (name, code) in functions(&source) {
+                // The chained calls of one statement on one line.
+                let code = code.split_whitespace().collect::<Vec<_>>().join(" ");
+                let code = code.replace(" .", ".");
+                let Some(write) = WRITES.iter().filter_map(|w| code.find(w)).min() else {
+                    continue;
+                };
+                if code.find(TURN).is_some_and(|turn| turn < write) {
+                    takes.push(format!("{file} {name}"));
+                } else {
+                    others.push(format!("{file} {name}"));
+                }
+            }
+        }
+        takes.sort();
+        others.sort();
+        let listed: Vec<String> = TAKES.iter().map(|(f, n)| format!("{f} {n}")).collect();
+        let excused: Vec<String> = OTHERS.iter().map(|(f, n, _)| format!("{f} {n}")).collect();
+        let unlisted: Vec<_> = others.iter().filter(|w| !excused.contains(w)).collect();
+        assert!(
+            unlisted.is_empty(),
+            "these write the store and do not take its turn first: {unlisted:?}"
+        );
+        assert_eq!(others, excused, "OTHERS is not what the source has");
+        assert_eq!(takes, listed, "TAKES is not what the source has");
+    }
+
     /// S4 of the design review of #376: pending tools that `serve` opens on
     /// the store's file take its write turn, so they wait for the store's
     /// writer instead of meeting it in SQLite's busy handler.

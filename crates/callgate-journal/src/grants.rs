@@ -701,6 +701,54 @@ mod tests {
 
     use super::*;
 
+    /// #618: every grant write takes the store's write turn, as every other
+    /// write of this process does (#373). With the turn held, each fails
+    /// within the busy time; with it free, each goes through.
+    #[tokio::test]
+    async fn jrn_001_618_every_grant_write_takes_the_stores_write_turn() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = crate::SqliteStore::open_busy(
+            dir.path().join("journal.db"),
+            crate::Durability::Process,
+            std::time::Duration::from_millis(250),
+        )
+        .await
+        .expect("open");
+        let row = grant("grt_1", "svc.a", None);
+        let mut went_on = Vec::new();
+        {
+            let _held = store.write_turn().await.expect("the turn");
+            let begun = std::time::Instant::now();
+            if store.insert_grant(&row).await.is_ok() {
+                went_on.push("insert_grant");
+            }
+            if store
+                .revoke_grant("grt_1", "local", 2_000, None)
+                .await
+                .is_ok()
+            {
+                went_on.push("revoke_grant");
+            }
+            if store.end_run_grants("run_1").await.is_ok() {
+                went_on.push("end_run_grants");
+            }
+            if store.sweep_grants(5_000).await.is_ok() {
+                went_on.push("sweep_grants");
+            }
+            let took = begun.elapsed();
+            assert!(
+                took < crate::store::REFUSED_WITHIN,
+                "the writes waited past {:?}: {took:?}",
+                crate::store::REFUSED_WITHIN
+            );
+        }
+        assert!(
+            went_on.is_empty(),
+            "went on while the store's writer held the turn: {went_on:?}"
+        );
+        assert_eq!(store.insert_grant(&row).await, Ok(true), "the turn is free");
+    }
+
     fn grant(id: &str, tool: &str, expires_at_ms: Option<u64>) -> GrantRow {
         GrantRow {
             grant_id: id.to_owned(),
