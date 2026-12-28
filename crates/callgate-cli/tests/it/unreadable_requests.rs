@@ -81,6 +81,22 @@ async fn stored_row(setup: &Setup, id: &str) -> (String, i64) {
     row.expect("the row")
 }
 
+/// How many requests the store holds, whatever their state.
+async fn request_rows(setup: &Setup) -> i64 {
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(setup.path().join("journal.db"))
+        .read_only(true);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .expect("open the store");
+    let rows = sqlx::query_scalar("SELECT count(*) FROM approvals");
+    let rows = rows.fetch_one(&pool).await.expect("the requests");
+    pool.close().await;
+    rows
+}
+
 /// `levels` lists, one in the other.
 fn lists(levels: usize) -> String {
     format!("{}{}", "[".repeat(levels), "]".repeat(levels))
@@ -236,6 +252,56 @@ async fn app_005_arguments_too_deep_to_ask_about_are_refused(
     stop(child, client).await;
 }
 
+/// The ruling 8131433496, point 1: such a call was answered, so it has a
+/// result as any call that failed: `failed`, with the code its caller got.
+/// Nobody was asked, so no request is recorded, and nothing was sent. A
+/// script's call cannot nest so deep, so the two ways in are these.
+#[rstest::rstest]
+#[case::direct(Path::Direct)]
+#[case::passthrough(Path::Passthrough)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_a_call_nobody_can_be_asked_about_has_its_result(#[case] path: Path) {
+    let (setup, _books) = path.setup();
+    let (child, client) = setup.serve().await;
+    let answer = answered(path.refund(&client, BOUND + 1)).await;
+    let code = answer.error_code().expect("a code");
+    stop(child, client).await;
+    let entries = crate::support::journal_entries(setup.path()).await;
+    let run_id = &entries
+        .iter()
+        .find(|entry| entry.kind.as_str() == "call")
+        .expect("the call")
+        .run_id;
+    let of = |kind: &str| -> Vec<&Value> {
+        let run = entries.iter().filter(|entry| entry.run_id == *run_id);
+        run.filter(|entry| entry.kind.as_str() == kind)
+            .map(|entry| &entry.data)
+            .collect()
+    };
+    let decisions = of("decision");
+    assert_eq!(decisions.len(), 1, "{path:?}: {decisions:?}");
+    assert_eq!(decisions[0]["verdict"], "ask", "{path:?}");
+    let results = of("result");
+    assert_eq!(results.len(), 1, "{path:?}: {entries:#?}");
+    assert_eq!(results[0]["status"], "failed", "{path:?}: {}", results[0]);
+    assert_eq!(results[0]["error_code"], json!(code), "{path:?}");
+    assert_eq!(results[0]["sequence"], decisions[0]["sequence"]);
+    assert!(results[0].get("reason").is_none(), "{}", results[0]);
+    assert!(of("approval").is_empty(), "{path:?}: a request's record");
+    let ends = of("run_finished");
+    assert_eq!(ends.len(), 1, "{path:?}: {ends:?}");
+    assert_eq!(ends[0]["state"], "rejected", "{path:?}: {}", ends[0]);
+
+    let shown = setup.callgate(&["runs", "show", run_id]);
+    assert_eq!(shown.code, Some(0), "{}", shown.stderr);
+    let line = shown.stdout.lines().find(|line| line.contains("result "));
+    assert!(
+        line.is_some_and(|line| line.contains("failed (invalid_arguments)")),
+        "{path:?}: {}",
+        shown.stdout
+    );
+}
+
 /// Criterion 2, at the bound: the request is made, listed, and what is
 /// approved is what is sent.
 #[rstest::rstest]
@@ -273,7 +339,8 @@ async fn app_005_arguments_at_the_bound_are_asked_about(#[case] path: Path) {
 
 /// The last line of criterion 1, with the reviewer's second way in: a plan
 /// literal with serde_json's own key for numbers. No row is stored that
-/// does not read back, whatever its cause.
+/// does not read back. The plan refuses the literal itself since part 2, at
+/// its line, and names the key (the ruling 8128717952).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_005_a_plan_whose_request_would_not_read_back_asks_nobody() {
     let (books, config) = books();
@@ -288,17 +355,20 @@ async fn app_005_a_plan_whose_request_would_not_read_back_asks_nobody() {
         text(&answer)
     );
     let said = text(&answer);
-    assert!(!said.contains("serde_json"), "it names a cause: {said}");
+    for part in ["line 1", "`$serde_json::private::Number`"] {
+        assert!(said.contains(part), "no {part}: {said}");
+    }
     assert_eq!(sent_to(&books), 0);
-    assert!(setup.pending().is_empty());
+    assert_eq!(request_rows(&setup).await, 0, "a request was stored");
     stop(child, client).await;
 }
 
 /// The reviewer's arguments (8113489163, point 4): the key is not first, so
 /// the request reads back, but the grant the approver is offered would hold
-/// it first, and the row their yes writes would not. It is refused when it
-/// is asked, never at the approver's answer. So is a request whose whole
-/// offer reads back, but not the part of it an approver may keep.
+/// it first, and the row their yes writes would not. So would a request whose
+/// whole offer reads back, but not the part of it an approver may keep.
+/// Since part 2 the client's message is refused for the key, before there is
+/// a call: nobody is asked, and nothing is stored or sent.
 #[rstest::rstest]
 #[case::the_whole_offer(json!({"!": [1], "$serde_json::private::Number": "x"}))]
 #[case::a_part_of_the_offer(json!({"!": 1, "$serde_json::private::Number": "x"}))]
@@ -309,17 +379,20 @@ async fn app_005_a_request_whose_yes_could_not_be_stored_is_refused_when_asked(
     let setup = terminal("60s");
     let (child, client) = setup.serve().await;
     let answer = answered(call_in_background_with(&client, "refund", arguments)).await;
-    assert_eq!(
-        answer.error_code().as_deref(),
-        Some("invalid_arguments"),
-        "{}",
-        text(&answer)
+    let Answer::Rpc(error) = &answer else {
+        panic!("it was read: {answer:?}");
+    };
+    assert_eq!(error.code.0, -32600, "{error:?}");
+    assert!(
+        error.message.contains("$serde_json::private::Number"),
+        "{error:?}"
     );
-    let said = text(&answer);
-    assert!(!said.contains("serde_json"), "it names a cause: {said}");
     assert_eq!(setup.received("refund"), 0);
-    assert!(setup.pending().is_empty());
+    assert_eq!(request_rows(&setup).await, 0, "a request was stored");
     stop(child, client).await;
+    let entries = crate::support::journal_entries(setup.path()).await;
+    let calls = entries.iter().filter(|entry| entry.kind.as_str() == "call");
+    assert_eq!(calls.count(), 0, "a call is recorded: {entries:#?}");
 }
 
 // --- a damaged row -----------------------------------------------------------------------------

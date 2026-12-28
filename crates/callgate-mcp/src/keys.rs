@@ -5,15 +5,25 @@
 //! client or server. callgate's own scans refuse such a message before
 //! rmcp reads it, so every protocol message has one reading.
 //!
+//! An object with a key serde_json keeps for itself can read as something
+//! else too: as a number, or not at all (#588,
+//! `callgate_proto::private_key`).
+//! The same scan refuses it, with a reason of its own.
+//!
 //! [`KeyScan`] reads a message one byte at a time, in one pass: it keeps
 //! the keys of each object still open, compared after JSON unescaping (so
 //! `"a"` and `"\u0061"` repeat), and nothing else. Its memory is bounded by
 //! the message's size, and the scan is linear in it.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
 use crate::LineRedactor;
 use crate::error::quoted;
+use callgate_proto::private_key::{PREFIX, private_name};
+use rmcp::RoleServer;
+use rmcp::model::{ErrorData, RequestId};
+use rmcp::service::{RxJsonRpcMessage, TxJsonRpcMessage};
+use rmcp::transport::Transport;
 
 /// Most objects and arrays a message nests (F4 of the architect's review of
 /// #339): serde_json reads at most 127 levels into a value and refuses 128,
@@ -37,6 +47,9 @@ pub enum Refusal {
         /// Whether the key was cut to its first characters.
         cut: bool,
     },
+    /// One of its objects has a key serde_json keeps for itself, named as
+    /// [`private_name`] names it (#588).
+    PrivateKey(&'static str),
     /// It nests [`MAX_NESTING`] + 1 deep or more.
     TooDeep,
 }
@@ -69,18 +82,38 @@ impl Refusal {
                     _ => quoted(key, redactor),
                 }
             }
+            Self::PrivateKey(name) => (*name).to_owned(),
             Self::TooDeep => format!("nesting deeper than {MAX_NESTING}"),
         }
     }
 
+    /// What the client that sent the message is told: callgate's own text,
+    /// with no key or value of the message in it (the ruling 8133303546 on
+    /// #588). A private key is named from callgate's list of them.
+    pub(crate) fn told(&self) -> String {
+        let reason = match self {
+            Self::RepeatedKey { .. } => {
+                "it repeats a key in one of its objects, so it reads two ways".to_owned()
+            }
+            Self::PrivateKey(_) | Self::TooDeep => self.reason(None),
+        };
+        format!("callgate refused the message: {reason}")
+    }
+
     /// Why, as one clause: "it repeats the key `k` in one of its objects, so
-    /// it reads two ways", or that it nests too deep.
+    /// it reads two ways", that it has a key serde_json keeps for
+    /// itself, or that it nests too deep.
     pub fn reason(&self, redactor: Option<&dyn LineRedactor>) -> String {
         match self {
             Self::RepeatedKey { .. } => format!(
                 "it repeats the key `{}` in one of its objects, so it reads two ways",
                 self.named(redactor)
             ),
+            Self::PrivateKey(name) => {
+                format!(
+                    "one of its objects has the key `{name}`, which serde_json keeps for itself"
+                )
+            }
             Self::TooDeep => {
                 format!("it nests deeper than {MAX_NESTING}, which callgate does not read")
             }
@@ -205,15 +238,19 @@ impl KeyScan {
         self.ids
     }
 
-    /// The top-level id, when there is exactly one and it is a string or a
-    /// number: as its JSON.
-    pub(crate) fn top_level_id(&self) -> Option<serde_json::Value> {
+    /// The message's one top-level `id`, when it is a string or a whole
+    /// number a JSON-RPC id can be ([`RequestId`]); `None` when there is
+    /// more than one, or it is anything else: an id that cannot be told is
+    /// never guessed (F1, F6; the ruling 8133303546 on #588).
+    pub(crate) fn top_level_id(&self) -> Option<RequestId> {
         if self.ids != 1 {
             return None;
         }
-        serde_json::from_slice::<serde_json::Value>(self.id.as_deref()?)
-            .ok()
-            .filter(|id| id.is_string() || id.is_number())
+        match serde_json::from_slice(self.id.as_deref()?).ok()? {
+            serde_json::Value::String(id) => Some(RequestId::String(id.into())),
+            serde_json::Value::Number(id) => id.as_i64().map(RequestId::Number),
+            _ => None,
+        }
     }
 
     /// Whether the top level has a `method` key: a request or a
@@ -403,6 +440,13 @@ impl KeyScan {
         if self.refused.is_some() {
             return;
         }
+        // The prefix is ASCII: as many units as bytes.
+        let start = key.iter().copied().take(PREFIX.len());
+        let private = start.eq(PREFIX.encode_utf16());
+        if private && let Some(name) = private_name(&String::from_utf16_lossy(&key)) {
+            self.refuse(Refusal::PrivateKey(name));
+            return;
+        }
         if let Some(Frame::Object { keys, .. }) = self.frames.last_mut()
             && let Some(repeated) = keys.replace(key)
         {
@@ -425,8 +469,9 @@ fn carried(key: &[u16]) -> Refusal {
 }
 
 /// Why `message` is refused: an object of it repeats a key, at any depth,
-/// or it nests too deep; `None` when neither (TRU-003, the ruling on #336;
-/// F4 of the review of #339).
+/// has a key serde_json keeps for itself (#588), or it nests too deep;
+/// `None` when none does (TRU-003, the ruling on #336; F4 of the review of
+/// #339).
 pub fn refusal(message: &[u8]) -> Option<Refusal> {
     let mut scan = KeyScan::new();
     for &byte in message {
@@ -439,7 +484,8 @@ pub fn refusal(message: &[u8]) -> Option<Refusal> {
 
 /// What refuses `message`, named as a log or a message names it with no
 /// redactor ([`Refusal::named`]): the repeated key, escaped and cut at 64
-/// characters, or the nesting; `None` when nothing does.
+/// characters, the key serde_json keeps for itself, or the nesting; `None`
+/// when nothing does.
 pub fn repeated_key(message: &[u8]) -> Option<String> {
     refusal(message).map(|refusal| refusal.named(None))
 }
@@ -447,7 +493,8 @@ pub fn repeated_key(message: &[u8]) -> Option<String> {
 /// What callgate's own request gets when the client's answer to it is
 /// refused (F7): the answer's content is not quoted.
 pub(crate) const REFUSED_ANSWER: &str = "callgate refused the client's answer: it repeats a key in \
-                                         one of its objects, or nests too deep, so it was not read";
+                                         one of its objects, has a key serde_json keeps for itself, or \
+                                         nests too deep, so it was not read";
 
 /// Whether `error`, a client's answer to callgate's own request, is the one
 /// callgate made of an answer it refused (F7; [`REFUSED_ANSWER`]): the
@@ -456,36 +503,38 @@ pub fn is_refused_answer(error: &rmcp::service::ServiceError) -> bool {
     matches!(error, rmcp::service::ServiceError::McpError(data) if data.message == REFUSED_ANSWER)
 }
 
-/// The method a client's message with a repeated key is replaced by, so
-/// the front end answers its request with `-32600` (invalid request).
-pub(crate) const REFUSED_METHOD: &str = "callgate/refused-repeated-key";
+/// The answers to a client's refused requests, for [`Answering`] to send:
+/// each request's id, when it can be told, and what the client is told.
+type Answers = std::sync::Arc<std::sync::Mutex<VecDeque<(Option<RequestId>, String)>>>;
 
 /// A client's stdio input, read a line at a time before rmcp: a line that
-/// repeats a key, or nests too deep, is replaced or dropped as
-/// [`refused_line`] says (TRU-003, the ruling on #336; F6 and F7 of the
-/// architect's review of #339). In short: a request becomes a request for
-/// [`REFUSED_METHOD`] with its id, which the front end refuses with
-/// `-32600`; an answer to one of callgate's own requests becomes a
-/// JSON-RPC error for that request ([`REFUSED_ANSWER`]), so it fails at
-/// once; a line whose id cannot be told becomes `[]`; a notification is
-/// dropped. A line longer than the bound on one message passes as it is,
-/// for rmcp to refuse.
+/// repeats a key, has one serde_json keeps for itself, or nests too deep, is
+/// taken out as [`refused_line`] says (TRU-003, the ruling on #336; F6 and
+/// F7 of the architect's review of #339). In short: a request is answered
+/// `-32600` by [`Answering`], and nothing of it reaches rmcp (#588); an
+/// answer to one of callgate's own requests becomes a JSON-RPC error for
+/// that request ([`REFUSED_ANSWER`]), so it fails at once; and a
+/// notification is dropped. A line longer than the bound on one message
+/// passes as it is, for rmcp to refuse.
 pub(crate) struct RefusingLines<R> {
     inner: R,
     line: Vec<u8>,
     /// Bytes ready for rmcp.
-    pending: std::collections::VecDeque<u8>,
+    pending: VecDeque<u8>,
     /// The line passed the bound: the rest of it passes as it is.
     overflow: bool,
     logged: bool,
+    /// Nothing more is read while one waits to be sent.
+    answers: Answers,
 }
 
 impl<R> RefusingLines<R> {
-    pub(crate) fn new(inner: R) -> Self {
+    fn new(inner: R, answers: Answers) -> Self {
         Self {
+            answers,
             inner,
             line: Vec::new(),
-            pending: std::collections::VecDeque::new(),
+            pending: VecDeque::new(),
             overflow: false,
             logged: false,
         }
@@ -501,7 +550,7 @@ impl<R> RefusingLines<R> {
                     self.pending.push_back(b'\n');
                 }
             }
-            Some((refusal, instead)) => {
+            Some((refusal, becomes)) => {
                 if !self.logged {
                     self.logged = true;
                     tracing::warn!(
@@ -512,9 +561,13 @@ impl<R> RefusingLines<R> {
                 } else {
                     tracing::debug!("another client message was refused");
                 }
-                if let Some(instead) = instead {
-                    self.pending.extend(instead);
-                    self.pending.push_back(b'\n');
+                match becomes {
+                    Becomes::Answered(id) => waiting(&self.answers).push_back((id, refusal.told())),
+                    Becomes::Line(instead) => {
+                        self.pending.extend(instead);
+                        self.pending.push_back(b'\n');
+                    }
+                    Becomes::Nothing => {}
                 }
             }
         }
@@ -525,68 +578,60 @@ impl<R> RefusingLines<R> {
 // serde_json's, and [`refuse_lines`], which the `repeated_keys` fuzz target
 // drives, runs the same per-line rule.
 
-/// What a client's refused line becomes: `None` when it is not refused;
-/// else why, and the line rmcp gets instead, if any (#336; F6 and F7 of the
-/// architect's review of #339). The whole line is read first, so its
-/// top-level `id`s are counted to its end:
-/// - a batch, or a message with more than one top-level `id`, or one whose
-///   id is neither a string nor a number: `[]`, which rmcp answers with
-///   `-32600` and no id, as it answers any batch: an id that cannot be told
-///   is never guessed;
-/// - a request (a top-level `method` and one string or number `id`): a
-///   request for [`REFUSED_METHOD`] with that id, which the front end
-///   refuses with `-32600`;
+/// What a client's refused line becomes.
+#[derive(Debug, PartialEq, Eq)]
+enum Becomes {
+    /// It is answered with this id, or without one, and rmcp gets nothing.
+    Answered(Option<RequestId>),
+    /// rmcp gets this line in its place.
+    Line(Vec<u8>),
+    /// It is dropped.
+    Nothing,
+}
+
+/// `None` when a client's `line` is not refused; else why, and what becomes
+/// of it (#336; F6 and F7 of the architect's review of #339; #588). The
+/// whole line is read first, so its top-level `id`s are counted to its end:
+/// - a request (a top-level `method` and an `id`): answered with its one
+///   `id`, or without one when that cannot be told
+///   ([`KeyScan::top_level_id`]);
+/// - a batch: answered without an `id`, as rmcp answers any batch;
 /// - a notification (a `method` and no `id`): dropped;
-/// - an answer (no `method`), to one of callgate's own requests: never made
-///   a request, which the front end would answer into the client's id space.
-///   With one string or number `id`, it becomes, for rmcp, a JSON-RPC error
-///   for that id (`-32600`), so callgate's request fails at once and
-///   nothing of the answer is read: an approval it answered is not
-///   approved, and expires. With no `id` that can be told, it is dropped
-///   (F7, as ruled on #339).
-fn refused_line(line: &[u8]) -> Option<(Refusal, Option<Vec<u8>>)> {
+/// - an answer (no `method`), to one of callgate's own requests: never
+///   answered, which would be into the client's id space. With one `id` that
+///   can be told, it becomes, for rmcp, a JSON-RPC error for that id
+///   (`-32600`), so callgate's request fails at once and nothing of the
+///   answer is read: an approval it answered is not approved, and expires.
+///   With none, it is dropped (F7, as ruled on #339).
+fn refused_line(line: &[u8]) -> Option<(Refusal, Becomes)> {
     let mut scan = KeyScan::new();
     for &byte in line {
         scan.byte(byte);
     }
     let refusal = scan.refused()?.clone();
     let batch = line.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[');
-    let ids = scan.top_level_ids();
-    if !batch && !scan.has_method() {
-        // An answer: none of it is passed on, only that it was refused.
-        let error = scan.top_level_id().map(|id| {
-            serde_json::json!({
+    let becomes = if batch {
+        Becomes::Answered(None)
+    } else if !scan.has_method() {
+        // None of the answer is passed on, only that it was refused.
+        scan.top_level_id().map_or(Becomes::Nothing, |id| {
+            let error = serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "error": {"code": -32600, "message": REFUSED_ANSWER},
-            })
-            .to_string()
-            .into_bytes()
-        });
-        return Some((refusal, error));
-    }
-    if batch || ids > 1 {
-        return Some((refusal, Some(b"[]".to_vec())));
-    }
-    let instead = match scan.top_level_id() {
-        Some(id) => Some(
-            serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": REFUSED_METHOD,
-                "params": {"reason": refusal.reason(None)},
-            })
-            .to_string()
-            .into_bytes(),
-        ),
-        None if ids == 1 => Some(b"[]".to_vec()),
-        None => None,
+            });
+            Becomes::Line(error.to_string().into_bytes())
+        })
+    } else if scan.top_level_ids() == 0 {
+        Becomes::Nothing
+    } else {
+        Becomes::Answered(scan.top_level_id())
     };
-    Some((refusal, instead))
+    Some((refusal, becomes))
 }
 
 /// What [`RefusingLines`] passes on for `input`, a client's stdio input,
-/// read whole: each line that repeats a key replaced or dropped
+/// read whole: each refused line taken out, or replaced when it is an answer
 /// ([`refused_line`]), every other line as it is. For the `repeated_keys`
 /// fuzz target.
 pub fn refuse_lines(input: &[u8]) -> Vec<u8> {
@@ -601,11 +646,11 @@ pub fn refuse_lines(input: &[u8]) -> Vec<u8> {
                     out.push(b'\n');
                 }
             }
-            Some((_, Some(instead))) => {
+            Some((_, Becomes::Line(instead))) => {
                 out.extend(instead);
                 out.push(b'\n');
             }
-            Some((_, None)) => {}
+            Some((_, Becomes::Answered(_) | Becomes::Nothing)) => {}
         }
     }
     out
@@ -625,6 +670,10 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for RefusingLines<R> 
                 let chunk: Vec<u8> = this.pending.drain(..take).collect();
                 buf.put_slice(&chunk);
                 return Poll::Ready(Ok(()));
+            }
+            // [`Answering`] sends it, then reads on.
+            if !waiting(&this.answers).is_empty() {
+                return Poll::Pending;
             }
             let mut read = [0u8; 8192];
             let mut read_buf = tokio::io::ReadBuf::new(&mut read);
@@ -658,32 +707,111 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for RefusingLines<R> 
     }
 }
 
+fn waiting(answers: &Answers) -> std::sync::MutexGuard<'_, VecDeque<(Option<RequestId>, String)>> {
+    answers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A client's stdio transport over [`RefusingLines`], which answers each
+/// refused request itself. rmcp never sees one: it would hold it to what a
+/// 2026-07-28 request must carry and say that is missing, or open a session
+/// on it (#588). So a refused first message chooses no kind of session.
+pub(crate) struct Answering<T> {
+    inner: T,
+    answers: Answers,
+    /// An answer still being written. It is kept here, since rmcp may drop
+    /// a [`receive`](Transport::receive) half-way and call it again.
+    sending: Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
+/// The transport of a client that writes `input` and reads `output`.
+pub(crate) fn stdio<R, W>(input: R, output: W) -> impl Transport<RoleServer, Error = std::io::Error>
+where
+    R: tokio::io::AsyncRead + Send + Unpin + 'static,
+    W: tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    let answers = Answers::default();
+    let lines = RefusingLines::new(input, answers.clone());
+    Answering {
+        inner: rmcp::transport::async_rw::AsyncRwTransport::new(lines, output),
+        answers,
+        sending: None,
+    }
+}
+
+impl<T: Transport<RoleServer>> Transport<RoleServer> for Answering<T> {
+    type Error = T::Error;
+
+    fn send(
+        &mut self,
+        item: TxJsonRpcMessage<RoleServer>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        self.inner.send(item)
+    }
+
+    async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
+        use std::task::Poll;
+        loop {
+            if let Some(sending) = &mut self.sending {
+                sending.await;
+                self.sending = None;
+            }
+            let next = waiting(&self.answers).pop_front();
+            if let Some((id, told)) = next {
+                let error = ErrorData::invalid_request(told, None);
+                let sending = self
+                    .inner
+                    .send(TxJsonRpcMessage::<RoleServer>::error(error, id));
+                // A write that fails means the client left, which ends the
+                // session where stdout is watched.
+                self.sending = Some(Box::pin(async move { drop(sending.await) }));
+                continue;
+            }
+            // The transport's own `receive` may be dropped and called again,
+            // as rmcp does.
+            let answers = &self.answers;
+            let mut receive = std::pin::pin!(self.inner.receive());
+            let received = std::future::poll_fn(|cx| match receive.as_mut().poll(cx) {
+                Poll::Ready(message) => Poll::Ready(Some(message)),
+                Poll::Pending if !waiting(answers).is_empty() => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            })
+            .await;
+            if let Some(message) = received {
+                return message;
+            }
+        }
+    }
+
+    fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        self.inner.close()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn tru_003_a_clients_refused_line_is_answered_by_its_id_or_none() {
+    fn tru_003_nothing_of_a_clients_refused_line_is_passed_on() {
         let refused = |line: &str| String::from_utf8(refuse_lines(line.as_bytes())).expect("utf-8");
-        // A request: the refusal method, with its id.
-        let request =
-            refused(r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"a":1,"a":2}}"#);
-        assert!(
-            request.contains(REFUSED_METHOD) && request.contains(r#""id":7"#),
-            "{request}"
-        );
-        // F1: its own id repeated at the top: answered with no id, never the last.
+        // A request, one with two ids and a batch: each is answered without
+        // rmcp (#588; `tru_003_a_refused_message_gets_its_own_id_back_or_none`).
+        for line in [
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"a":1,"a":2}}"#,
+            r#"{"jsonrpc":"2.0","id":31,"id":32,"method":"x"}"#,
+            r#"{"jsonrpc":"2.0","id":9,"method":"x","params":{"id":1,"id":2}}"#,
+            r#"[{"jsonrpc":"2.0","id":1,"method":"x","params":{"a":1,"a":2}}]"#,
+        ] {
+            assert_eq!(refused(line), "", "{line}");
+        }
+        // An answer: the error it becomes, with its id and nothing else of it.
+        let answer = refused(r#"{"jsonrpc":"2.0","id":3,"result":{"a":"x","a":"y"}}"#);
+        let answer: serde_json::Value = serde_json::from_str(&answer).expect("one JSON line");
         assert_eq!(
-            refused(r#"{"jsonrpc":"2.0","id":31,"id":32,"method":"x"}"#),
-            "[]\n"
-        );
-        // An `id` repeated deeper is just a key: the request keeps its id.
-        let deep = refused(r#"{"jsonrpc":"2.0","id":9,"method":"x","params":{"id":1,"id":2}}"#);
-        assert!(deep.contains(r#""id":9"#), "{deep}");
-        // F2: a batch, answered as any batch is.
-        assert_eq!(
-            refused(r#"[{"jsonrpc":"2.0","id":1,"method":"x","params":{"a":1,"a":2}}]"#),
-            "[]\n"
+            answer,
+            serde_json::json!({"jsonrpc": "2.0", "id": 3, "error": {"code": -32600, "message": REFUSED_ANSWER}})
         );
         // A notification: dropped.
         assert_eq!(
@@ -694,6 +822,54 @@ mod tests {
         let clean = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x\"}";
         let input = format!("{clean}\n{{\"a\":1,\"a\":2}}\n{clean}");
         assert_eq!(refused(&input), format!("{clean}\n{clean}"));
+    }
+
+    /// rmcp drops `receive` whenever another branch of its loop is ready. An
+    /// answer that waits then for the writer, behind another message, is
+    /// still sent by the next `receive`, whole and once (#588).
+    #[tokio::test]
+    async fn tru_003_a_refusal_that_waits_for_the_writer_outlives_a_dropped_receive() {
+        use futures_util::FutureExt as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (mut client_input, input) = tokio::io::duplex(1024);
+        // A pipe so small that the first message fills it.
+        let (output, mut client_output) = tokio::io::duplex(16);
+        let mut transport = stdio(input, output);
+        let text = "a message longer than the pipe holds";
+        let mut first = Box::pin(transport.send(TxJsonRpcMessage::<RoleServer>::error(
+            ErrorData::internal_error(text, None),
+            Some(RequestId::Number(1)),
+        )));
+        assert!(
+            first.as_mut().now_or_never().is_none(),
+            "the write is in flight"
+        );
+
+        let refused = br#"{"jsonrpc":"2.0","id":7,"method":"a","method":"b"}"#;
+        client_input.write_all(refused).await.unwrap();
+        client_input.write_all(b"\n").await.unwrap();
+        assert!(
+            transport.receive().now_or_never().is_none(),
+            "the answer waits for the writer"
+        );
+        drop(client_input);
+
+        let mut written = String::new();
+        let (read, ()) = tokio::join!(client_output.read_to_string(&mut written), async move {
+            first.await.unwrap();
+            assert!(transport.receive().await.is_none(), "the input has ended");
+        });
+        read.unwrap();
+        let lines: Vec<serde_json::Value> = written
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2, "{written}");
+        assert_eq!(lines[0]["id"], 1);
+        assert_eq!(lines[0]["error"]["message"], text);
+        assert_eq!(lines[1]["id"], 7);
+        assert_eq!(lines[1]["error"]["code"], -32600);
     }
 
     #[test]
