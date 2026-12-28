@@ -3659,9 +3659,10 @@ pub(crate) enum RowKind {
 /// that refusal, given once ([`answer_kept`]; item 1 of the review of
 /// #291's merge of #417). A run found claimed with no answer answers as
 /// `resume_run` does (F3 of the review of the race fixes on #291): once
-/// any end of it under way in this process is done, the run's end when
-/// its row is gone or keeps a refusal, and `run_resuming` while another
-/// claimer still holds it.
+/// any end of it under way in this process is done, or one another process
+/// makes on its refusal ([`after_ending`]), the run's end when its row is
+/// gone or keeps a refusal, and `run_resuming` while another claimer still
+/// holds it.
 pub(crate) async fn retried_row(
     calls: &Calls,
     suspensions: &Suspensions,
@@ -3695,7 +3696,7 @@ pub(crate) async fn retried_row(
     // from that row (N1 of the re-check at `da99bf61`).
     let row = if row.taken && row.answer.is_none() {
         hold_if_asked("claim_reread").await;
-        let row = match after_ending_here(calls, suspensions, row).await {
+        let row = match after_ending(calls, suspensions, row).await {
             Ok(row) => row,
             Err(answer) => return answer.map(Err),
         };
@@ -3786,7 +3787,7 @@ pub(crate) async fn retried_row(
     Some(Ok((row, kind)))
 }
 
-/// How often [`given_back`] reads the row again.
+/// How often [`read_while`] reads the row again.
 const GIVEN_BACK_EVERY: Duration = Duration::from_millis(100);
 
 /// Row `row` once the call whose plan waits on it has given it back (#630).
@@ -3804,7 +3805,7 @@ const GIVEN_BACK_EVERY: Duration = Duration::from_millis(100);
 async fn given_back(
     calls: &Calls,
     suspensions: &Suspensions,
-    mut row: SuspendedRow,
+    row: SuspendedRow,
 ) -> Result<Option<SuspendedRow>, callgate_journal::StoreError> {
     let held = |row: &SuspendedRow| {
         !row.taken && row.answer.is_none() && suspensions.may_run(row, suspensions.now_ms())
@@ -3817,9 +3818,20 @@ async fn given_back(
     };
     let plan = row.approval_id.clone();
     let its_row = |row: &SuspendedRow| row.approval_id == plan && held(row);
+    read_while(suspensions, approver, row, its_row).await
+}
+
+/// Row `row`, read again while `waits` says so of it: for `suspending_wait`
+/// at most and not past the stop of this `serve`. `None` once it is gone.
+async fn read_while(
+    suspensions: &Suspensions,
+    approver: &Approver,
+    mut row: SuspendedRow,
+    waits: impl Fn(&SuspendedRow) -> bool,
+) -> Result<Option<SuspendedRow>, callgate_journal::StoreError> {
     let until = Instant::now() + approver.suspending_wait();
     let wait = suspensions.live_wait(until);
-    while its_row(&row) && !wait.stopped() && Instant::now() < until {
+    while waits(&row) && !wait.stopped() && Instant::now() < until {
         tokio::select! {
             () = tokio::time::sleep(GIVEN_BACK_EVERY) => {}
             () = wait.stop() => {}
@@ -6484,6 +6496,60 @@ async fn after_ending_here(
     }
 }
 
+/// [`after_ending_here`], for a `requestState` retry, which also waits for
+/// an end another process makes (#630; the ruling 8145181558). The retry's
+/// client is owed the refusal it brought, and that end is a moment away. It
+/// marks nothing here, so the row is read again ([`read_while`]).
+///
+/// Waited for is a claim in force on a row whose every request refused its
+/// call: its claimer ends the run on that refusal. A script waiting for its
+/// plan, and a one-call run, end so under their own call's claim too. The
+/// one claim that is no end is a live script's, on the row of a call it
+/// asked for: it goes on with the denial, for as long as it runs, so it is
+/// not waited for. An approval that expired unused is not either, since the
+/// claimer may have taken it in time and run the script. Past the bound the
+/// row is still claimed, and its caller answers with `run_resuming`.
+async fn after_ending(
+    calls: &Calls,
+    suspensions: &Suspensions,
+    row: SuspendedRow,
+) -> Result<SuspendedRow, Option<CallToolResult>> {
+    let row = after_ending_here(calls, suspensions, row).await?;
+    let Some(approver) = calls.approver() else {
+        return Ok(row);
+    };
+    let request = row.approval_id.clone();
+    let claimed = |row: &SuspendedRow| {
+        row.approval_id == request
+            && row.answer.is_none()
+            && suspensions.claim_holds(row, suspensions.now_ms())
+    };
+    let now = suspensions.now_ms();
+    let Ok(stored) = suspensions.open(&row) else {
+        return Ok(row);
+    };
+    let script_runs =
+        !stored.plan && stored.snapshot.call.is_none() && suspensions.may_run(&row, now);
+    if !claimed(&row)
+        || script_runs
+        || !matches!(
+            standing(approver, &stored.waits(), now).await,
+            Ok(Standing::Refused(_, Refusal::Denied | Refusal::Expired))
+        )
+    {
+        return Ok(row);
+    }
+    let run_id = row.run_id.clone();
+    match read_while(suspensions, approver, row, claimed).await {
+        Ok(Some(row)) => Ok(row),
+        Ok(None) => Err(ended_answer(calls, &run_id).await),
+        Err(error) => {
+            tracing::warn!(run_id, error = %error, "a stored run cannot be read");
+            Err(Some(error_result(&store_unavailable(&run_id))))
+        }
+    }
+}
+
 /// For a `requestState` retry of request `approval_id`
 /// ([`retried_row`], [`take_retried`]) that lost the claim of run `run_id` to
 /// another claimer: what a `resume_run` gets then. Once any end of the
@@ -6516,7 +6582,7 @@ async fn retry_lost_claim(
             return Some(error_result(&store_unavailable(run_id)));
         }
     };
-    match after_ending_here(calls, suspensions, row).await {
+    match after_ending(calls, suspensions, row).await {
         Ok(row)
             if row.taken
                 && row.answer.is_none()
