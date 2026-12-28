@@ -1536,6 +1536,33 @@ mod tests {
         )
     }
 
+    /// Waits, no longer than a start may take, until a checker is idle, for a
+    /// check that has to end in its exchange with one. A check's budget also
+    /// covers the wait for a checker and its start, and a budget that ends
+    /// there is not counted as a failure, by design: on a loaded machine a
+    /// start can take longer than a test's short budget (#641).
+    #[cfg(target_os = "linux")]
+    async fn until_idle(checks: &TypeChecks) {
+        let by = std::time::Instant::now() + READY_LIMIT + Duration::from_secs(5);
+        while lock(&checks.idle).is_empty() {
+            assert!(
+                std::time::Instant::now() < by,
+                "no checker was idle in time"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// The budget of a check that starts its own checker and has to end in
+    /// the exchange with it: the one tried after a backoff's window, for
+    /// which no checker can be made idle first, since a start that succeeds
+    /// ends the backoff. It is longer than the longest start callgate waits
+    /// for, so no start it accepts can use it up: on a loaded machine a fake
+    /// checker's start took under 1 s in most runs, and 17 s in one of 60
+    /// (#641). The check ends only at its budget, so a test with it is slow.
+    #[cfg(target_os = "linux")]
+    const START_AND_CHECK: Duration = READY_LIMIT.saturating_add(Duration::from_secs(5));
+
     /// The lines in `starts`: one per checker started.
     #[cfg(target_os = "linux")]
     fn lines_in(starts: &std::path::Path) -> usize {
@@ -1559,11 +1586,13 @@ mod tests {
         let checks = Arc::new(TypeChecks::with_limits(
             hanging_checker(dir.path(), &starts),
             1,
-            CHECK_WALL,
+            START_AND_CHECK,
             Duration::from_millis(800),
         ));
         let budget = Duration::from_millis(300);
+        checks.warm().await;
         for n in 1..=3 {
+            until_idle(&checks).await;
             let (checked, _) = check_within(&checks, budget, Duration::from_secs(5)).await;
             assert_eq!(checked, Checked::Unchecked(Cause::Timeout), "check {n}");
         }
@@ -1585,7 +1614,9 @@ mod tests {
         assert!(took < Duration::from_millis(150), "{took:?}");
         tokio::time::sleep(Duration::from_millis(900)).await;
         let before = lines_in(&starts);
-        let (checked, _) = check_within(&checks, budget, Duration::from_secs(5)).await;
+        // Not `until_idle`: this check has to start its own checker, so its
+        // budget is long enough for the start too (`START_AND_CHECK`).
+        let (checked, _) = check_within(&checks, START_AND_CHECK, 2 * START_AND_CHECK).await;
         assert_eq!(checked, Checked::Unchecked(Cause::Timeout), "the one tried");
         assert_eq!(
             lines_in(&starts) - before,
@@ -1613,11 +1644,13 @@ mod tests {
         let checks = Arc::new(TypeChecks::with_limits(
             hanging_checker(dir.path(), &starts),
             4,
-            CHECK_WALL,
+            START_AND_CHECK,
             Duration::from_millis(400),
         ));
         let budget = Duration::from_millis(300);
+        checks.warm().await;
         for n in 1..=3 {
+            until_idle(&checks).await;
             let (checked, _) = check_within(&checks, budget, Duration::from_secs(5)).await;
             assert_eq!(checked, Checked::Unchecked(Cause::Timeout), "check {n}");
         }
@@ -1629,16 +1662,17 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let before = lines_in(&starts);
         let mut all = Vec::new();
+        // The one tried starts its own checker, as above.
         for _ in 0..4 {
             let checks = checks.clone();
             all.push(tokio::spawn(async move {
-                checks.check(&a_request(), budget).await
+                checks.check(&a_request(), START_AND_CHECK).await
             }));
         }
         let mut answers = Vec::new();
         for one in all {
             answers.push(
-                tokio::time::timeout(Duration::from_secs(5), one)
+                tokio::time::timeout(2 * START_AND_CHECK, one)
                     .await
                     .expect("a script waited past its budget")
                     .expect("task"),
@@ -1726,15 +1760,19 @@ mod tests {
             Duration::from_secs(5),
         ));
         let budget = Duration::from_millis(400);
+        checks.warm().await;
         for n in 1..=2 {
+            until_idle(&checks).await;
             let (checked, _) = check_within(&checks, budget, Duration::from_secs(5)).await;
             assert_eq!(checked, Checked::Unchecked(Cause::Timeout), "check {n}");
         }
         std::fs::write(&flag, "").expect("flag");
-        let (checked, _) = check_within(&checks, budget, Duration::from_secs(5)).await;
+        until_idle(&checks).await;
+        let (checked, _) = check_within(&checks, CHECK_WALL, Duration::from_secs(20)).await;
         assert_eq!(checked, Checked::Clean);
         std::fs::remove_file(&flag).expect("flag");
         for n in 4..=5 {
+            until_idle(&checks).await;
             let (checked, _) = check_within(&checks, budget, Duration::from_secs(5)).await;
             assert_eq!(checked, Checked::Unchecked(Cause::Timeout), "check {n}");
         }
