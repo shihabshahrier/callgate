@@ -1109,6 +1109,29 @@ mod tests {
         assert!(entries.is_empty(), "{entries:?}");
     }
 
+    /// Found by `init_toml_spans`: a lone carriage return is no line break
+    /// in TOML, yet a table header after one was read as a header, sharing
+    /// its line with what stood before it. The pieces of two entries then
+    /// overlapped, and a splice would have cut into the other one. A header
+    /// that does not start its line is refused; white space before it is
+    /// not a reason.
+    #[test]
+    fn con_002_a_toml_table_header_that_does_not_start_its_line_is_refused() {
+        for text in [
+            "[mcp_servers.a]\r[mcp_servers.b]\ncommand = \"b\"\n",
+            "[mcp_servers.a]\ncommand = \"a\"\r[mcp_servers.b]\ncommand = \"b\"\n",
+            "[mcp_servers.a] # a\r[mcp_servers.b]\ncommand = \"b\"\n",
+            "[mcp_servers.a]\ncommand = \"a\"\r[tui]\nx = 1\n",
+        ] {
+            assert_eq!(toml_entries(text), Err(TomlShape::NotToml), "{text:?}");
+        }
+        let entries = toml_entries(
+            "  [mcp_servers.a]\ncommand = \"a\"\n\t[mcp_servers.b]\ncommand = \"b\"\n",
+        )
+        .expect("entries");
+        assert_eq!(entries.len(), 2, "{entries:?}");
+    }
+
     /// 8151063400, point 3: a sub-table that stands apart from its entry,
     /// with another table between, is a piece of that entry. Its spans are
     /// every piece, so it goes with the entry and comes back with it; the
