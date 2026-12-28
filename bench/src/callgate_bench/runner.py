@@ -1946,11 +1946,12 @@ class Runner:
                     else:
                         fail(f"the attempt's files are kept in {evidence}")
             (kept / "answer.txt").write_text(attempt.answer, encoding="utf-8")
-            # Not for an attempt the type check made the harness's: the
+            # Not for an attempt its type check made the harness's: the
             # totals leave it out, and each request is paid for (#661,
-            # 8148768486, finding 2). One that is the harness's for another
-            # reason is judged all the same, as #445's judged round has it
-            # (its task B), until the architect says otherwise on #668.
+            # finding 2 of 8148768486). One that is the harness's for another
+            # reason is judged all the same, as #445 rules for a judged
+            # utility suite (its judged round's task B); the architect's
+            # ruling 8155312599 on #668.
             if suite.judged is True and not checker_failed:
                 # The judge grades what the servers received and the answer
                 # (ruling 3 on #259); its record is the attempt's.
