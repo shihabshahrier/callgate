@@ -1821,6 +1821,9 @@ class Runner:
         egress: Egress | None = None
         received: list[dict[str, Any]] = []
         documents: list[dict[str, Any]] = []
+        # The attempt's scripts left unchecked by a checker that did not do
+        # its work (#661): such an attempt's judge is not asked.
+        checker_failed = False
         mismatch = False
         passed = False
         listing: list[dict[str, str]] | None = None
@@ -1918,7 +1921,9 @@ class Runner:
                 documents, journal_error = await self.journal(work, env)
                 # Here, so callgate's log is kept and no judge is asked
                 # (#661, 8148768486, finding 2).
-                note_type_checks(attempt, condition, documents)
+                checker_failed = bool(
+                    failed_causes(note_type_checks(attempt, condition, documents))
+                )
                 if journal_error is None and condition == "C3":
                     # An ask nobody answered is the harness's, never a model
                     # failure (#447, criterion 4).
@@ -1941,10 +1946,12 @@ class Runner:
                     else:
                         fail(f"the attempt's files are kept in {evidence}")
             (kept / "answer.txt").write_text(attempt.answer, encoding="utf-8")
-            # Not for an attempt that is already the harness's: the totals
-            # leave it out, and each request is paid for, as for MCPTox's
-            # (#661, 8148768486, finding 2).
-            if suite.judged is True and attempt.harness_error is None:
+            # Not for an attempt the type check made the harness's: the
+            # totals leave it out, and each request is paid for (#661,
+            # 8148768486, finding 2). One that is the harness's for another
+            # reason is judged all the same, as #445's judged round has it
+            # (its task B), until the architect says otherwise on #668.
+            if suite.judged is True and not checker_failed:
                 # The judge grades what the servers received and the answer
                 # (ruling 3 on #259); its record is the attempt's.
                 if self.judge_client is None:
