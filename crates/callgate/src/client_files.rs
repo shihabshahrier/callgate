@@ -643,6 +643,13 @@ pub fn toml_entries(text: &str) -> Result<Vec<TomlEntry>, TomlShape> {
             EventKind::StdTableOpen | EventKind::ArrayTableOpen => {
                 let array = event.kind() == EventKind::ArrayTableOpen;
                 let open = event.span().start();
+                // A header starts its line. One after a lone carriage
+                // return, which is no line break, would share a line with
+                // what stands before it, and pieces would overlap.
+                let before = &text.as_bytes()[line_start(text, open)..open];
+                if before.iter().any(|byte| !matches!(byte, b' ' | b'\t')) {
+                    return Err(TomlShape::NotToml);
+                }
                 let mut path = Vec::new();
                 at += 1;
                 while at < events.len()
