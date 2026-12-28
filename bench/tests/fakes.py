@@ -143,9 +143,9 @@ class CodeCalls:
     # The code execution run the calls come from: a fresh one when None, so
     # one run can pause several times under the same id.
     run: str | None = None
-    # A run of the model's code ended earlier in the same response (a
-    # ``code_execution_tool_result`` before the new run).
-    ended: bool = False
+    # Runs of the model's code that ended earlier in the same response (a
+    # ``code_execution_tool_result`` each, before the new run): True is one.
+    ended: bool | int = False
     # The input tokens the response reports, in place of the request's size.
     input_tokens: int | None = None
 
@@ -407,7 +407,7 @@ def _code_body(
     content: list[dict[str, Any]] = []
     container: str | None = step.container
     if isinstance(step, CodeCalls):
-        if step.ended:
+        for _ in range(int(step.ended)):
             content.append(ran(f"srvtoolu_fake{next(_ids):06d}"))
         run = step.run or f"srvtoolu_fake{next(_ids):06d}"
         content += [{"type": "text", "text": "I'll do that in code."}, code(run)]

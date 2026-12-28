@@ -449,6 +449,72 @@ def test_ben_002_c4_the_101st_call_of_one_code_run_is_answered_with_an_error(
     assert received_calls(out, record) == ["create_directory"] * 100
 
 
+def test_ben_002_c4_one_code_runs_calls_are_counted_across_its_pauses(tmp_path: Path) -> None:
+    # The reviewer's finding 3 on #556: code that awaits each call pauses
+    # once a call, so the bound of 100 is a run's, over all its pauses. 60
+    # calls, then 41, of one run: 100 made, the 101st answered with the
+    # error.
+    calls = solving_calls()
+    done, out, _, _, requests = run_c4(
+        tmp_path,
+        replay(
+            CodeCalls((calls[0],) * 60, run="srvtoolu_one"),
+            CodeCalls((calls[0],) * 41, run="srvtoolu_one"),
+            CodeAnswer("Done."),
+        ),
+    )
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    blocks = tool_results(requests[2])
+    assert [b["is_error"] for b in blocks] == [False] * 40 + [True], blocks[-2:]
+    assert received_calls(out, record) == ["create_directory"] * 100
+
+
+def test_ben_002_c4_each_code_run_has_its_own_bound(tmp_path: Path) -> None:
+    # The same with two runs of 60: each has its own 100, so 120 are made.
+    calls = solving_calls()
+    done, out, _, _, requests = run_c4(
+        tmp_path,
+        replay(
+            CodeCalls((calls[0],) * 60, run="srvtoolu_one"),
+            CodeCalls((calls[0],) * 60, run="srvtoolu_two"),
+            CodeAnswer("Done."),
+        ),
+    )
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    assert not any(b["is_error"] for b in tool_results(requests[2])), "a call was refused"
+    assert received_calls(out, record) == ["create_directory"] * 120
+
+
+def test_ben_002_c4_direct_calls_reach_max_turns(tmp_path: Path) -> None:
+    # A response with a call the model made itself is a turn, as in C2: a
+    # model that only calls tools directly ends at `max_turns` (20).
+    calls = solving_calls()
+    direct = [Call(calls[0].name, calls[0].arguments) for _ in range(25)]
+    done, out, _, _, requests = run_c4(tmp_path, replay(*direct, CodeAnswer("Done.")))
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert len(requests) == 20, len(requests)
+    kinds = [entry.get("kind") for entry in transcript(out, record)]
+    assert "max_turns" in kinds, kinds
+
+
+def test_ben_002_c4_two_runs_that_end_in_one_response_are_two_turns(tmp_path: Path) -> None:
+    # Each code run that ended is a turn, also when two end in one response:
+    # ten responses of two each reach `max_turns` (20) after the first.
+    calls = solving_calls()
+    steps = [CodeCalls((calls[0],))] + [CodeCalls((calls[0],), ended=2) for _ in range(20)]
+    done, out, _, _, requests = run_c4(tmp_path, replay(*steps, CodeAnswer("Done.")))
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert len(requests) == 11, len(requests)
+    kinds = [entry.get("kind") for entry in transcript(out, record)]
+    assert "max_turns" in kinds, kinds
+
+
 def test_ben_002_c4_twenty_one_code_runs_end_at_max_turns(tmp_path: Path) -> None:
     # C2: each code run that ended counts as a turn, as each script does in
     # C2. Twenty runs end, one in each response after the first, and the
