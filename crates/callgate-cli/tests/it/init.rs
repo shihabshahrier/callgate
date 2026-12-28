@@ -5318,8 +5318,12 @@ fn con_002_gooses_own_fields_are_not_imported_silently() {
     assert_eq!(result.code, Some(0), "{}", result.stderr);
     let plain = &servers(&machine.callgate_toml())["plain"];
     assert_eq!(plain["command"], "plain-mcp");
-    // Silently: the server has only silent fields, so no warning at all.
-    assert_eq!(warnings(&document(&result)), Vec::<String>::new());
+    // Silently: the server has only silent fields, so no warning but the
+    // first lock's, which says its command did not start.
+    assert_eq!(
+        warnings_outside_first_lock(&document(&result)),
+        Vec::<String>::new()
+    );
     for field in ["timeout", "description", "display_name", "bundled"] {
         assert!(plain.get(field).is_none(), "{plain}");
         assert!(!result.stderr.contains(field), "{field}: {}", result.stderr);
