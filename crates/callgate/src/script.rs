@@ -13833,7 +13833,10 @@ mod tests {
             "the idle worker was taken: {metrics:?}"
         );
         journal.flush().await.expect("flush");
-        let runs = store
+        let reader = callgate_journal::JournalReader::open(dir.path().join("journal.db"))
+            .await
+            .expect("the journal, read-only");
+        let runs = reader
             .runs(&callgate_journal::RunQuery {
                 now_ms: u64::MAX,
                 since_ms: None,

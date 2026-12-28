@@ -436,7 +436,7 @@ async fn exe_003_a_workers_directory_that_cannot_be_removed_keeps_its_home() {
 /// root stays empty, with no idle worker in the pool.
 #[tokio::test]
 async fn exe_003_a_pools_replacement_after_the_release_makes_nothing() {
-    use callgate_exec::{DEFAULT_LIMITS, RunOutcome, RunRequest};
+    use callgate_exec::{DEFAULT_LIMITS, Executor as _, RunOutcome, RunRequest};
     use callgate_proto::{Language, Limits};
 
     let root = tempfile::tempdir().expect("a root");
