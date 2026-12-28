@@ -12017,6 +12017,10 @@ mod tests {
         /// Nobody answered its one request before it expired
         /// ([`Refusable::expires`]).
         Expired,
+        /// A person denied the first of its two requests and approved the
+        /// second, which no resume used before it expired
+        /// ([`Refusable::expires`]).
+        DeniedAndUnused,
     }
 
     /// A stored script run no claimer replays, over stores the test turns.
@@ -12027,7 +12031,7 @@ mod tests {
         rows: std::sync::Arc<callgate_journal::MemoryStore>,
         clock: std::sync::Arc<SetClock>,
         run_id: String,
-        /// Its request that has an approval row.
+        /// Its request that has an approval row, the first of two.
         request: String,
     }
 
@@ -12131,24 +12135,25 @@ mod tests {
                 approval_id: request.clone(),
                 sequence: 2,
             }];
+            let engine = serve.calls.approver().expect("an approver").engine();
+            let answer = async |request: &str, answer| {
+                engine
+                    .answer(request, answer, "local", "terminal", engine.now_ms())
+                    .await
+                    .expect("answered");
+            };
             match why {
                 Why::Expired => {}
-                Why::Denied | Why::Unused => {
-                    let engine = serve.calls.approver().expect("an approver").engine();
-                    engine
-                        .answer(
-                            &request,
-                            if why == Why::Denied {
-                                crate::approvals::Answer::Deny
-                            } else {
-                                crate::approvals::Answer::Approve
-                            },
-                            "local",
-                            "terminal",
-                            engine.now_ms(),
-                        )
-                        .await
-                        .expect("answered");
+                Why::Denied => answer(&request, crate::approvals::Answer::Deny).await,
+                Why::Unused => answer(&request, crate::approvals::Answer::Approve).await,
+                Why::DeniedAndUnused => {
+                    answer(&request, crate::approvals::Answer::Deny).await;
+                    let second = refund_requested(&serve.calls, &run_id).await;
+                    answer(&second, crate::approvals::Answer::Approve).await;
+                    waits.push(Waits {
+                        approval_id: second,
+                        sequence: 3,
+                    });
                 }
                 Why::Missing => waits.insert(
                     0,
@@ -13797,6 +13802,136 @@ mod tests {
         );
     }
 
+    /// The reviewer's finding on #659 (8148164538, ruled in 8148292553): a
+    /// batch of a denial and an approval stands answered when the retry
+    /// reads it, and refused once the approval expired, before the retry's
+    /// claim. Another `serve`'s sweep has the run then, to end it on that
+    /// refusal, so the retry waits for the end and is told it.
+    #[tokio::test]
+    async fn app_006_a_retry_whose_batch_turns_refused_before_its_claim_waits_for_the_end() {
+        let run = refusable(Why::DeniedAndUnused).await;
+        let (here, elsewhere) = (run.serve(), run.serve());
+        let read = retried_row(&here.calls, &here.suspensions, &run.run_id, &run.request).await;
+        let Some(Ok((row, _))) = read else {
+            panic!("the run is not answered while its approval is in force");
+        };
+        run.expires();
+        let pause = run.chain.pauses();
+        let (_, answer) = tokio::join!(claims_it(&elsewhere, &run.run_id, false), async {
+            // The sweep has claimed the run and stored none of its records.
+            pause.there.notified().await;
+            let retry = take_retried(&here.calls, &here.suspensions, &row, &run.request);
+            let end = async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                pause.go.notify_one();
+            };
+            tokio::join!(retry, end).0
+        });
+        let Some(Err(answer)) = answer else {
+            panic!("the retry goes on with a run claimed elsewhere");
+        };
+        assert_eq!(code_in(&answer), "approval_denied", "{answer:?}");
+        let ends = run.of(callgate_journal::EntryKind::RunFinished).await;
+        assert_eq!(ends.len(), 1, "{ends:?}");
+        assert_eq!(ends[0]["code"], "approval_denied", "{ends:?}");
+    }
+
+    /// The bound is the retry's as a whole (8148292553): what it waited
+    /// before its claim counts in its wait after it. A one-call run, denied,
+    /// is claimed and not ended, and the claim lapses 2 s before the bound.
+    /// The retry then cannot read the request, so it goes on to claim the
+    /// run, which another claimer has taken meanwhile. It waits those 2 s.
+    /// On a surface with scripts and on one of one-call runs.
+    #[tokio::test]
+    async fn app_006_a_retrys_wait_before_its_claim_counts_in_the_one_after() {
+        tokio::join!(waits_twice(true), waits_twice(false));
+    }
+
+    /// The row above, for a retry that [`Scripts::claim`] claims for when
+    /// `by_scripts`, else [`Calls::claim_call`].
+    async fn waits_twice(by_scripts: bool) {
+        use std::sync::Arc;
+
+        const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+        let bound = WRITE_TIMEOUT + Duration::from_secs(5);
+        let closes = Arc::new(Closes {
+            inner: Arc::new(callgate_journal::MemoryStore::new()),
+            then: std::sync::Mutex::new(None),
+            unread: std::sync::Mutex::new(None),
+        });
+        let run = Refusable::stored(Why::Denied, closes.clone()).await;
+        let Serve {
+            calls,
+            scripts,
+            suspensions,
+        } = run.serve();
+        let engine = calls.approver().expect("an approver").engine().clone();
+        let writes = callgate_journal::JournalConfig::default().write_timeout(WRITE_TIMEOUT);
+        let journal = Arc::new(callgate_journal::Journal::new(run.chain.clone(), writes));
+        let calls = calls.with_approver(Arc::new(Approver::new(engine, journal)));
+        let call = StoredCall {
+            mode: "direct".to_owned(),
+            name: "svc.refund".to_owned(),
+            server: "svc".to_owned(),
+            tool: "refund".to_owned(),
+            arguments: json!({"order": "o-1"}),
+        };
+        let conversation = Some(REFUSABLE_CONVERSATION);
+        let snapshot = Snapshot::of_call(&run.run_id, LOCAL_USER, conversation, call, 1_000);
+        let stored = RowHold::new();
+        let suspend = Suspend {
+            suspensions: &suspensions,
+            snapshot: &snapshot,
+            stored: &stored,
+            waited: &[],
+            floor: &[],
+            resume_run: true,
+        };
+        assert_eq!(suspend.claim(&run.request).await, Ok(true));
+        assert_eq!(suspend.store_again(&run.request, 1).await, Ok(true));
+        assert_eq!(suspend.claim(&run.request).await, Ok(true));
+
+        let began = Instant::now();
+        let ((answer, took), ()) = tokio::join!(
+            async {
+                let (run_id, request) = (&run.run_id, &run.request);
+                let refused = if by_scripts {
+                    let claim = scripts.claim(&calls, run_id, request).await;
+                    claim.map(Result::err)
+                } else {
+                    let claim = calls.claim_call(&suspensions, run_id, request, false).await;
+                    claim.map(Result::err)
+                };
+                (refused, began.elapsed())
+            },
+            async {
+                tokio::time::sleep(bound - Duration::from_secs(2)).await;
+                let other = run.serve().suspensions;
+                let (run_id, request) = (run.run_id.clone(), run.request.clone());
+                let takes: ThenOnce = Box::new(move || {
+                    Box::pin(async move {
+                        let taken = other.take_seen(&run_id, &request).await;
+                        taken.expect("claim").expect("the other claim");
+                    })
+                });
+                *closes.unread.lock().expect("unread") = Some(takes);
+                run.passes(Duration::from_secs(3_600));
+            }
+        );
+        assert!(
+            closes.unread.lock().expect("unread").is_none(),
+            "by scripts: {by_scripts}: the retry read its request"
+        );
+        let Some(Some(answer)) = answer else {
+            panic!("by scripts: {by_scripts}: the retry goes on with a run claimed elsewhere");
+        };
+        assert_eq!(code_in(&answer), "run_resuming", "{answer:?}");
+        assert!(
+            took + Duration::from_secs(1) >= bound && took < bound + Duration::from_secs(2),
+            "by scripts: {by_scripts}: it waited {took:?}, not {bound:?}"
+        );
+    }
+
     /// What happens between two claimers' `settle_others`, right after the
     /// first one closed a request.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13808,10 +13943,11 @@ mod tests {
     }
 
     /// An approvals store that does `then` once, right after it closed a
-    /// request.
+    /// request, and `unread` once, in a read of a request that then fails.
     struct Closes {
         inner: std::sync::Arc<dyn callgate_journal::ApprovalStore>,
         then: std::sync::Mutex<Option<ThenOnce>>,
+        unread: std::sync::Mutex<Option<ThenOnce>>,
     }
 
     /// What [`Closes`] does once.
@@ -13831,6 +13967,11 @@ mod tests {
             &self,
             id: &str,
         ) -> Result<Option<callgate_journal::ApprovalRow>, callgate_journal::StoreError> {
+            let unread = self.unread.lock().expect("unread").take();
+            if let Some(unread) = unread {
+                unread().await;
+                return Err(callgate_journal::StoreError::new("reads fail here"));
+            }
             self.inner.approval(id).await
         }
 
@@ -13948,6 +14089,7 @@ mod tests {
                 let closes = Arc::new(Closes {
                     inner,
                     then: std::sync::Mutex::new(None),
+                    unread: std::sync::Mutex::new(None),
                 });
                 let run = Refusable::stored(Why::Missing, closes.clone()).await;
                 let then: ThenOnce = match between {
