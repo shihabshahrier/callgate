@@ -810,9 +810,18 @@ fn ps(args: &[&str]) -> std::process::Output {
 /// hundredths of a second, and its name.
 type PsProcess = (u32, u32, u64, String);
 
-/// Every process `ps` lists. Panics if it cannot read the table, or reads
-/// no process from it.
-fn ps_processes() -> Vec<PsProcess> {
+/// Every process `ps` lists, for a look at `serve`'s children. Panics if
+/// it cannot read the table, reads no process from it, or cannot read a
+/// line as asked (#601, criterion 4; 8145251601 on #665):
+/// - a line that does not start with a pid and a parent pid is not the
+///   shape asked for;
+/// - a child of `serve` whose `time` or `rss` does not parse would be a
+///   worker the row cannot see, and the row would then fail with words
+///   about the product.
+///
+/// Another process's line whose `time` or `rss` does not parse is left
+/// out.
+fn ps_processes(serve: u32) -> Vec<PsProcess> {
     let out = ps(&["-A", "-o", "pid=,ppid=,time=,rss=,ucomm="]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -823,12 +832,30 @@ fn ps_processes() -> Vec<PsProcess> {
     );
     let processes: Vec<PsProcess> = stdout
         .lines()
+        .filter(|line| !line.trim().is_empty())
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
-            let pid = fields.next()?.parse().ok()?;
-            let ppid = fields.next()?.parse().ok()?;
-            let ticks = ps_ticks(fields.next()?)?;
-            let rss = fields.next()?.parse().ok()?;
+            let (Some(pid), Some(ppid)) = (
+                fields.next().and_then(|pid| pid.parse::<u32>().ok()),
+                fields.next().and_then(|ppid| ppid.parse::<u32>().ok()),
+            ) else {
+                panic!(
+                    "could not read the process table: `ps -A` gave a line that does not \
+                     start with a pid and a parent pid: {line:?}"
+                )
+            };
+            let read = fields.next().and_then(ps_ticks).and_then(|ticks| {
+                let rss = fields.next()?.parse::<u64>().ok()?;
+                Some((ticks, rss))
+            });
+            let Some((ticks, rss)) = read else {
+                assert!(
+                    ppid != serve,
+                    "could not read the process table: `ps -A` gave a line of a child of \
+                     serve ({serve}) whose time or rss does not parse: {line:?}"
+                );
+                return None;
+            };
             rss_seen(pid, rss);
             Some((pid, ppid, ticks, fields.collect::<Vec<_>>().join(" ")))
         })
@@ -853,17 +880,27 @@ fn ps_ticks(time: &str) -> Option<u64> {
 /// `serve`'s schema workers, from `ps`: its children whose name starts
 /// with `callgate-schema`, each with its CPU time.
 fn ps_schema_workers(serve: u32) -> Vec<(u32, u64)> {
-    ps_processes()
+    ps_processes(serve)
         .into_iter()
         .filter(|(_, ppid, _, name)| *ppid == serve && name.starts_with("callgate-schema"))
         .map(|(pid, _, ticks, _)| (pid, ticks))
         .collect()
 }
 
-/// One column of process `pid` from `ps -p`: `None` once it is gone (no
-/// line). Panics if `ps` cannot run.
+/// One column of process `pid` from `ps -p`: `None` once it is gone.
+/// `ps -p` ends with 1 for a pid that is not there, so its status cannot
+/// tell; gone is nothing on standard output and nothing on standard
+/// error. Panics if `ps` cannot run, or says anything on standard error
+/// (8145251601 on #665): a `ps` that could not read the table says why
+/// there, and it is not a process that is gone.
 fn ps_column(pid: u32, column: &str) -> Option<String> {
     let out = ps(&["-p", &pid.to_string(), "-o", column]);
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    assert!(
+        stderr.is_empty(),
+        "could not read the process table: `ps -p {pid} -o {column}` ended with {}: {stderr}",
+        out.status
+    );
     let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     (!text.is_empty()).then_some(text)
 }
