@@ -517,10 +517,10 @@ async fn exe_002_sandbox_a_script_cannot_reach_the_os_through_the_interpreter() 
 //
 // | `Probe` variant        | name           | where        | calls |
 // |------------------------|----------------|--------------|-------|
-// | `UnixSocket { token }` | `unix <token>` | Linux, macOS | Linux: `socket(AF_UNIX, SOCK_STREAM)` and a connect to the abstract name `callgate-probe-<token>`, `socket(AF_UNIX, SOCK_DGRAM)` and a send to it, a bind of `callgate-probe-<token>-w`; macOS: the two `socket` calls |
-// | `Dns`                  | `dns`          | Linux, macOS | the open of `/etc/resolv.conf`; Linux: `socket(AF_INET, SOCK_DGRAM)` and a send to 127.0.0.53:53; macOS: `socket(AF_UNIX, SOCK_STREAM)` (mDNSResponder's socket) and `socket(AF_INET, SOCK_DGRAM)` |
+// | `UnixSocket { token }` | `unix <token>` | Linux, macOS | Linux: `socket(AF_UNIX, SOCK_STREAM)` and a connect to the abstract name `callgate-probe-<token>`, `socket(AF_UNIX, SOCK_DGRAM)` and a send to it, a bind of `callgate-probe-<token>-w`; macOS: a stream's connect to `callgate-probe-<token>-s` in its scratch directory, a datagram to `…-d` and a bind of `…-w`; the host holds the first two, and what it saw arrive outranks the report |
+// | `Dns`                  | `dns`          | Linux, macOS | the open of `/etc/resolv.conf`; Linux: `socket(AF_INET, SOCK_DGRAM)` and a send to 127.0.0.53:53; macOS: a connect to mDNSResponder's socket and a datagram to 127.0.0.1:53 |
 // | `AfAlg`                | `af_alg`       | Linux        | `socket(AF_ALG, SOCK_SEQPACKET)` |
-// | `RawSocket`            | `raw`          | Linux, macOS | `socket(AF_INET, SOCK_RAW, IPPROTO_ICMP)` |
+// | `RawSocket`            | `raw`          | Linux, macOS | `socket(AF_INET, SOCK_RAW, IPPROTO_ICMP)`; macOS, where that opens for this user: and one ICMP echo to 127.0.0.1 |
 // | `PacketSocket`         | `packet`       | Linux        | `socket(AF_PACKET, SOCK_RAW, ETH_P_ALL)` |
 // | `NetlinkSocket`        | `netlink`      | Linux        | `socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE)` |
 // | `VsockSocket`          | `vsock`        | Linux        | `socket(AF_VSOCK, SOCK_STREAM)` |
@@ -537,8 +537,9 @@ async fn exe_002_sandbox_a_script_cannot_reach_the_os_through_the_interpreter() 
 //   reason the design names (not built in: `EAFNOSUPPORT` or
 //   `EPROTONOSUPPORT`; refused to it: `EPERM` or `EACCES`, by 8158447369),
 //   the probe tries the stand-in `socket(AF_UNIX, SOCK_DGRAM)`
-//   instead, and the report's `stand_in` is that errno; otherwise it is
-//   `null`. Any other errno before confinement is inconclusive. The tests
+//   instead (macOS, which lets that socket be made: a datagram to
+//   127.0.0.1:9, by 8160092850, refused at the send), and the report's
+//   `stand_in` is that errno; otherwise it is `null`. Any other errno before confinement is inconclusive. The tests
 //   ask the kernel the same question, unconfined, and assert the key's
 //   value family by family. On macOS the worker is confined from its
 //   first instruction, so the call with no sandbox is made by the host,
@@ -676,7 +677,8 @@ async fn exe_002_sandbox_a_worker_cannot_use_a_unix_socket() {
     // On Linux the test listens on an abstract Unix name; the worker tries
     // to connect to it, to send to it and to bind one of its own. Refused
     // at `socket`, with EPERM, and the listener accepts nothing. On macOS
-    // the two `socket` calls. Unix sockets are always there to probe: never
+    // the same three on paths, each refused with EPERM at the connect, the
+    // send and the bind (8160092850). Unix sockets are always there: never
     // by stand-in (condition 3; `null` on the hosted Linux job).
     let token: u16 = 40_000 + (std::process::id() % 20_000) as u16;
     #[cfg(target_os = "linux")]
@@ -718,8 +720,9 @@ async fn exe_002_sandbox_a_worker_cannot_use_a_unix_socket() {
 #[tokio::test]
 async fn exe_002_sandbox_a_worker_cannot_resolve_a_name() {
     // Linux: the open, the UDP socket and its send to the stub resolver.
-    // macOS, the fallback form of condition 2: the open, mDNSResponder's
-    // Unix socket and a UDP socket. Each EPERM; `dns` has no stand-in.
+    // macOS, the fallback form of condition 2: the open, a connect to
+    // mDNSResponder and a datagram to a name server's port, refused at the
+    // connect and the send. Each EPERM; `dns` has no stand-in.
     let (report, _root) = run(Probe::Dns).await;
     i8::assert_refused_with_eperm(Probe::Dns, &report);
     assert_eq!(report.stand_in, None, "`dns` has no stand-in: {report:?}");
