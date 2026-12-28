@@ -3680,7 +3680,8 @@ pub(crate) async fn retried_row(
             return Some(Err(error_result(&store_unavailable(run_id))));
         }
     };
-    let row = match given_back(calls, suspensions, row).await {
+    let mut time = RetryWait::default();
+    let row = match given_back(calls, suspensions, row, &mut time).await {
         Ok(row) => row?,
         Err(error) => {
             tracing::warn!(run_id, error = %error, "a stored run cannot be read");
@@ -3696,7 +3697,7 @@ pub(crate) async fn retried_row(
     // from that row (N1 of the re-check at `da99bf61`).
     let row = if row.taken && row.answer.is_none() {
         hold_if_asked("claim_reread").await;
-        let row = match after_ending(calls, suspensions, row).await {
+        let row = match after_ending(calls, suspensions, row, &mut time).await {
             Ok(row) => row,
             Err(answer) => return answer.map(Err),
         };
@@ -3745,7 +3746,7 @@ pub(crate) async fn retried_row(
                 {
                     return Some(Err(answer));
                 }
-                return retry_lost_claim(calls, suspensions, run_id, approval_id)
+                return retry_lost_claim(calls, suspensions, run_id, approval_id, &mut time)
                     .await
                     .map(Err);
             }
@@ -3787,6 +3788,25 @@ pub(crate) async fn retried_row(
     Some(Ok((row, kind)))
 }
 
+/// The time one retry waits for others: `suspending_wait` from its first
+/// wait on, for all its waits together (the ruling 8146382134).
+#[derive(Default)]
+struct RetryWait(Option<Instant>);
+
+impl RetryWait {
+    /// None left: the retry does not wait.
+    fn spent() -> RetryWait {
+        RetryWait(Some(Instant::now()))
+    }
+
+    /// When it ends; its first asker starts it.
+    fn until(&mut self, approver: &Approver) -> Instant {
+        *self
+            .0
+            .get_or_insert_with(|| Instant::now() + approver.suspending_wait())
+    }
+}
+
 /// How often [`read_while`] reads the row again.
 const GIVEN_BACK_EVERY: Duration = Duration::from_millis(100);
 
@@ -3806,6 +3826,7 @@ async fn given_back(
     calls: &Calls,
     suspensions: &Suspensions,
     row: SuspendedRow,
+    time: &mut RetryWait,
 ) -> Result<Option<SuspendedRow>, callgate_journal::StoreError> {
     let held = |row: &SuspendedRow| {
         !row.taken && row.answer.is_none() && suspensions.may_run(row, suspensions.now_ms())
@@ -3818,18 +3839,17 @@ async fn given_back(
     };
     let plan = row.approval_id.clone();
     let its_row = |row: &SuspendedRow| row.approval_id == plan && held(row);
-    read_while(suspensions, approver, row, its_row).await
+    read_while(suspensions, time.until(approver), row, its_row).await
 }
 
-/// Row `row`, read again while `waits` says so of it: for `suspending_wait`
-/// at most and not past the stop of this `serve`. `None` once it is gone.
+/// Row `row`, read again while `waits` says so of it: not past `until` nor
+/// the stop of this `serve`. `None` once it is gone.
 async fn read_while(
     suspensions: &Suspensions,
-    approver: &Approver,
+    until: Instant,
     mut row: SuspendedRow,
     waits: impl Fn(&SuspendedRow) -> bool,
 ) -> Result<Option<SuspendedRow>, callgate_journal::StoreError> {
-    let until = Instant::now() + approver.suspending_wait();
     let wait = suspensions.live_wait(until);
     while waits(&row) && !wait.stopped() && Instant::now() < until {
         tokio::select! {
@@ -3861,9 +3881,17 @@ pub(crate) async fn take_retried(
     hold_if_asked("claim_take").await;
     match suspensions.take_seen(run_id, &row.approval_id).await {
         Ok(Some(taken)) => Some(Ok(taken)),
-        Ok(None) => retry_lost_claim(calls, suspensions, run_id, approval_id)
-            .await
-            .map(Err),
+        // A run refused by now was ended by [`retried_row`], so there is no
+        // end elsewhere to wait for, and the retry's one bound may be over.
+        Ok(None) => retry_lost_claim(
+            calls,
+            suspensions,
+            run_id,
+            approval_id,
+            &mut RetryWait::spent(),
+        )
+        .await
+        .map(Err),
         Err(error) => {
             tracing::warn!(run_id, error = %error, "a stored run could not be claimed");
             Some(Err(error_result(&store_unavailable(run_id))))
@@ -6505,14 +6533,15 @@ async fn after_ending_here(
 /// call: its claimer ends the run on that refusal. A script waiting for its
 /// plan, and a one-call run, end so under their own call's claim too. The
 /// one claim that is no end is a live script's, on the row of a call it
-/// asked for: it goes on with the denial, for as long as it runs, so it is
-/// not waited for. An approval that expired unused is not either, since the
+/// asked for: it goes on with the denial, so it is not waited for while its
+/// row's hold says that it may run. An approval that expired unused is not either, since the
 /// claimer may have taken it in time and run the script. Past the bound the
 /// row is still claimed, and its caller answers with `run_resuming`.
 async fn after_ending(
     calls: &Calls,
     suspensions: &Suspensions,
     row: SuspendedRow,
+    time: &mut RetryWait,
 ) -> Result<SuspendedRow, Option<CallToolResult>> {
     let row = after_ending_here(calls, suspensions, row).await?;
     let Some(approver) = calls.approver() else {
@@ -6540,7 +6569,7 @@ async fn after_ending(
         return Ok(row);
     }
     let run_id = row.run_id.clone();
-    match read_while(suspensions, approver, row, claimed).await {
+    match read_while(suspensions, time.until(approver), row, claimed).await {
         Ok(Some(row)) => Ok(row),
         Ok(None) => Err(ended_answer(calls, &run_id).await),
         Err(error) => {
@@ -6564,6 +6593,7 @@ async fn retry_lost_claim(
     suspensions: &Suspensions,
     run_id: &str,
     approval_id: &str,
+    time: &mut RetryWait,
 ) -> Option<CallToolResult> {
     let row = match suspensions.peek(run_id).await {
         Ok(Some(row))
@@ -6582,7 +6612,7 @@ async fn retry_lost_claim(
             return Some(error_result(&store_unavailable(run_id)));
         }
     };
-    match after_ending(calls, suspensions, row).await {
+    match after_ending(calls, suspensions, row, time).await {
         Ok(row)
             if row.taken
                 && row.answer.is_none()
@@ -10633,8 +10663,14 @@ mod tests {
     #[tokio::test]
     async fn app_008_a_retry_that_lost_its_claim_to_a_kept_refusal_is_answered_with_it() {
         let swept = swept().await;
-        let answer =
-            retry_lost_claim(&swept.calls, &swept.suspensions, &swept.run_id, "apr_00001").await;
+        let answer = retry_lost_claim(
+            &swept.calls,
+            &swept.suspensions,
+            &swept.run_id,
+            "apr_00001",
+            &mut RetryWait::default(),
+        )
+        .await;
         let Some(answer) = answer else {
             panic!("the retry was not answered with the kept refusal: {answer:?}");
         };
