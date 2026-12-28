@@ -600,6 +600,9 @@ enum Artifact {
     /// the package's root): its license files at that root (answer 2 on
     /// #315).
     Npm,
+    /// The container image's archive, an OCI layout as `docker save` writes
+    /// it (#692): its license files in `usr/share/doc/callgate/`.
+    Image,
 }
 
 /// Which of `LICENSE` and `NOTICE`, in that order, an artifact of `kind`
@@ -647,6 +650,9 @@ fn listing_paths(names: &str) -> Vec<&str> {
         .collect()
 }
 
+/// Where the container image keeps callgate's license files (#692).
+const IMAGE_LICENSE_DIR: &str = "usr/share/doc/callgate";
+
 /// The paths among `paths`, an artifact's listing, that are `file` where an
 /// artifact of `kind` keeps license files.
 fn kept_copies<'a>(kind: Artifact, paths: &[&'a str], file: &str) -> Vec<&'a str> {
@@ -659,6 +665,7 @@ fn kept_copies<'a>(kind: Artifact, paths: &[&'a str], file: &str) -> Vec<&'a str
         }),
         Artifact::Npm => dir.is_empty(),
         Artifact::ReleaseArchive => top(dir),
+        Artifact::Image => dir == IMAGE_LICENSE_DIR,
     };
     paths
         .iter()
@@ -990,6 +997,95 @@ else:
 json.dump({"files": files, "sizes": sizes, "heads": heads}, sys.stdout)
 "#;
 
+/// Reads the container image's archive: `argv[1]` is an OCI layout in a tar
+/// that holds one image, beside the build attestations Buildx adds. Applies
+/// the image's layers in order, whiteouts and all, and prints the regular
+/// files they leave as [`READ_ARCHIVE`] prints an archive's. Every blob it
+/// reads is what its digest says. Anything else, a format it does not know
+/// among them, ends it with a reason: it never answers for an image it did
+/// not read whole (#692).
+const READ_IMAGE: &str = r#"
+import hashlib, io, json, sys, tarfile
+path, limit = sys.argv[1], int(sys.argv[2])
+archive = tarfile.open(path, "r:")
+def member(name):
+    try:
+        held = archive.extractfile(name)
+    except KeyError:
+        held = None
+    if held is None:
+        sys.exit("it has no " + name)
+    return held.read()
+def blob(entry):
+    algorithm, _, digest = entry["digest"].partition(":")
+    if algorithm != "sha256":
+        sys.exit("a digest that is not sha256: " + entry["digest"])
+    body = member("blobs/sha256/" + digest)
+    if hashlib.sha256(body).hexdigest() != digest:
+        sys.exit("a blob is not what its digest says: " + entry["digest"])
+    return body
+def images(listed):
+    for entry in listed["manifests"]:
+        if entry.get("annotations", {}).get("vnd.docker.reference.type") == "attestation-manifest":
+            continue
+        body = json.loads(blob(entry))
+        if "manifests" in body:
+            yield from images(body)
+        else:
+            yield body
+member("oci-layout")
+found = list(images(json.loads(member("index.json"))))
+if len(found) != 1:
+    sys.exit("it holds %d images, not one" % len(found))
+tree = {}
+def drop(name, itself=True):
+    for held in [held for held in tree if held.startswith(name + "/") or itself and held == name]:
+        del tree[held]
+for entry in found[0]["layers"]:
+    with tarfile.open(fileobj=io.BytesIO(blob(entry)), mode="r:*") as layer:
+        members = []
+        for info in layer.getmembers():
+            parts = [part for part in info.name.split("/") if part not in ("", ".")]
+            if ".." in parts:
+                sys.exit("a layer's member leaves the image: " + info.name)
+            if parts:
+                members.append(("/".join(parts[:-1]), parts[-1], info))
+        # A layer's whiteouts are of the layers below it, never of its own.
+        for folder, name, info in members:
+            if name == ".wh..wh..opq":
+                drop(folder, itself=False)
+            elif name.startswith(".wh."):
+                drop((folder + "/" if folder else "") + name[4:])
+        for folder, name, info in members:
+            if name.startswith(".wh."):
+                continue
+            full = (folder + "/" if folder else "") + name
+            parent = folder
+            while parent:
+                if tree.get(parent, "folder") != "folder":
+                    sys.exit("a layer's member lies under a file or a link: " + full)
+                parent = parent.rpartition("/")[0]
+            if info.isdir():
+                tree[full] = "folder"
+                continue
+            drop(full)
+            if not info.isfile():
+                tree[full] = "other"
+                continue
+            body = layer.extractfile(info)
+            wanted = name == "THIRD-PARTY-NOTICES"
+            if wanted and info.size > limit:
+                sys.exit(full + " is too large to compare")
+            head = body.read(4)
+            tree[full] = (info.size, head.hex(), (head + body.read()).hex() if wanted else None)
+held = {name: file for name, file in tree.items() if isinstance(file, tuple)}
+json.dump({
+    "files": {name: file[2] for name, file in held.items() if file[2] is not None},
+    "sizes": {name: file[0] for name, file in held.items()},
+    "heads": {name: file[1] for name, file in held.items()},
+}, sys.stdout)
+"#;
+
 /// What `verify` reads of an archive: each regular file's size and first
 /// four bytes, and the files [`READ_ARCHIVE`] takes out of it, by their path
 /// in the archive. A symbolic link, a hard link or a directory is not read:
@@ -1036,17 +1132,25 @@ fn python() -> Command {
     Command::new(name)
 }
 
-/// The archive at `path`, read by [`READ_ARCHIVE`]; `None` when it is not
-/// a zip or a tar Python can read.
-fn read_archive(path: &Path) -> Option<ArchiveContents> {
+/// The archive at `path`, read by `reader` ([`READ_ARCHIVE`] or
+/// [`READ_IMAGE`]), or the last thing the reader said when it cannot be read.
+fn read_archive(reader: &str, path: &Path) -> Result<ArchiveContents, String> {
     let output = python()
-        .args(["-I", "-c", READ_ARCHIVE])
+        .args(["-I", "-c", reader])
         .arg(path)
         .arg(VERIFY_READ_LIMIT.to_string())
         .output()
-        .ok()
-        .filter(|output| output.status.success())?;
-    let read: Value = serde_json::from_slice(&output.stdout).ok()?;
+        .map_err(|error| format!("python: {error}"))?;
+    if !output.status.success() {
+        let said = String::from_utf8_lossy(&output.stderr);
+        return Err(said.lines().last().unwrap_or("no reason given").to_owned());
+    }
+    contents(&output.stdout).ok_or_else(|| "its reader's answer is not whole".to_owned())
+}
+
+/// What a reader printed, as [`ArchiveContents`].
+fn contents(printed: &[u8]) -> Option<ArchiveContents> {
+    let read: Value = serde_json::from_slice(printed).ok()?;
     let mut files = std::collections::BTreeMap::new();
     for (name, hex) in read["files"].as_object()? {
         files.insert(name.clone(), from_hex(hex.as_str()?)?);
@@ -1088,6 +1192,7 @@ fn where_kept(kind: Artifact) -> &'static str {
         Artifact::Wheel => "in its .dist-info/licenses/",
         Artifact::ReleaseArchive => "under its top directory",
         Artifact::Npm => "at the package's root (package/)",
+        Artifact::Image => "in its usr/share/doc/callgate/",
     }
 }
 
@@ -1098,8 +1203,9 @@ fn where_kept(kind: Artifact) -> &'static str {
 /// them empty, and in an artifact that holds a binary a
 /// `THIRD-PARTY-NOTICES` there. Any copy of `THIRD-PARTY-NOTICES`, wherever
 /// it is and whatever the kind, is byte-equal to the root's. The kind comes
-/// from the file name: `.crate`, `.whl`, `.tar.gz` (a release archive) and `.tgz`
-/// (an npm package). An artifact holds a binary when it is a wheel, an npm
+/// from the file name: `.crate`, `.whl`, `.tar.gz` (a release archive), `.tgz`
+/// (an npm package) and `.oci.tar` (the container image, #692, read as its
+/// layers leave it). An artifact holds a binary when it is a wheel, an image, an npm
 /// package whose `package.json` names an `os` or a `cpu`, or one with a
 /// member whose first bytes are an executable's ([`is_executable`]): the
 /// reviewer's read of 2be87cad, finding 2, and the architect's ruling
@@ -1132,14 +1238,23 @@ fn verify_failures(root: &Path, path: &Path) -> Vec<String> {
         Artifact::Npm
     } else if name.ends_with(".tar.gz") {
         Artifact::ReleaseArchive
+    } else if name.ends_with(".oci.tar") {
+        Artifact::Image
     } else {
         return vec![format!(
             "{shown}: not an artifact `package verify` knows: a .crate, a wheel (.whl), \
-             a release archive (.tar.gz) or an npm package (.tgz)"
+             a release archive (.tar.gz), an npm package (.tgz) or a container image \
+             (.oci.tar)"
         )];
     };
-    let Some(contents) = read_archive(path) else {
-        return vec![format!("{shown}: cannot read it as a zip or a tar.gz")];
+    let (reader, form) = if kind == Artifact::Image {
+        (READ_IMAGE, "an image")
+    } else {
+        (READ_ARCHIVE, "a zip or a tar.gz")
+    };
+    let contents = match read_archive(reader, path) {
+        Ok(contents) => contents,
+        Err(error) => return vec![format!("{shown}: cannot read it as {form}: {error}")],
     };
     // An npm tarball holds the package under `package/`.
     let prefix = if kind == Artifact::Npm {
@@ -1156,7 +1271,8 @@ fn verify_failures(root: &Path, path: &Path) -> Vec<String> {
         .filter(|name| !name.is_empty())
         .collect();
     let binary = match kind {
-        Artifact::Wheel => true,
+        // An image is callgate's binaries and what they need.
+        Artifact::Wheel | Artifact::Image => true,
         Artifact::Crate | Artifact::ReleaseArchive => false,
         Artifact::Npm => {
             let manifest = contents

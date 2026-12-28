@@ -9,6 +9,8 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+# `package roots` (#692): the container image's CA roots, as PEM.
+base64.workspace = true
 # `reconcile`: the journal's decisions, read through its own API, and the
 # gate's own args_hash (docs/plan/phase-1-gate.md, "Reconciliation").
 callgate-gate.workspace = true
@@ -23,13 +25,12 @@ proc-macro2.workspace = true
 syn.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 toml.workspace = true
+webpki-root-certs.workspace = true
 
 [dev-dependencies]
-base64.workspace = true
 callgate-policy.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
-webpki-root-certs.workspace = true
 
 [lints]
 workspace = true
