@@ -1214,4 +1214,53 @@ mod tests {
         );
         assert!(!spliced.text.replace("\r\n", "").contains('\n'));
     }
+
+    /// A fuzz target's input, given in `parts`: its first byte is the
+    /// target's choice byte, and the rest the text it scans.
+    fn fuzz_input_text(parts: &[&[u8]], length: usize) -> String {
+        let data = parts.concat();
+        assert_eq!(data.len(), length);
+        let (_choice, rest) = data.split_first().expect("a choice byte");
+        String::from_utf8(rest.to_vec()).expect("UTF-8")
+    }
+
+    /// The input `init_toml_spans` crashed on first ("two pieces overlap"),
+    /// byte for byte: a lone carriage return before a table header. It is
+    /// not TOML, so it is not scanned.
+    #[test]
+    fn con_002_the_fuzz_input_where_two_pieces_overlapped_is_not_scanned() {
+        const INPUT: &[&[u8]] = &[
+            b"\x02#\r\n[mcp_servers.ca_servers.clleagao]\r\n[mcp_sergervllate]",
+            b"#\r\n[mcp_servers.clleagao]\r\n[mcp_servers.clleagao]\r\n[mcp_se",
+            b"rvers.caervers.cagate]#\r\r[mcp_servers.clleagao]\r\n[mcp_serger",
+            b"vllate]#\r\n[mcp_servers.clleagao]\r\n[mcp_servers.callgllgoae]",
+            b"\r\ntcmmand = \"\r\noctcmmand =y\"\r\n",
+        ];
+        let text = fuzz_input_text(INPUT, 264);
+        assert_eq!(toml_entries(&text), Err(TomlShape::NotToml));
+    }
+
+    /// The input `init_toml_spans` crashed on second ("undo did not give
+    /// the entries back"), byte for byte: strings with no closing quote. It
+    /// is not TOML, so it is not scanned.
+    #[test]
+    fn con_002_the_fuzz_input_where_undo_lost_the_entries_is_not_scanned() {
+        const INPUT: &[&[u8]] = &[
+            b"\x01[mcp_servers.a]\n \n\r\n[pmse_rcvers.callgate]\r\nocmmcomman",
+            b"d = \"ntcomm[mcp_servers\n[mcp_servers.callgate]\r\nocmmcommand ",
+            b"= \"ntcomm[mcp_servers.a]\n \n\r\n[mcp_servers.callgatecp_server",
+            b"s.a]\n \n\r\n[mcp_servers.callgate]\r\nocmmcommand = \"\n\r\n[mc",
+            b"p_servers.callgate]\r\nocmmcommand = \"ntcomm[mcp_servers\n[mcp_",
+            b"semcp_servers.a]\n \n\r\n[mcp_serverservers.callgate]\r\nocmmcom",
+            b"mand = \"ntcomm[mcp_servers.a]\n \n\r\n[mcp_servers.callgatecp_s",
+            b"ervers.a]\n \n\r\n[mcp_servers.callgate]\r\nocmmcommand = \"\n\r",
+            b"\n[mcp_servers.callgate]\r\nocmmcommand =\"\"\"tcomm[mcp_servers",
+            b"\n[mcp_semcp_servers.a]\n \n\r\n[mcp_servers.callgate]\r\nocmmco",
+            b"mmand = \"ntcomman#\x0e.a]\n \n\r\n[mcp_servers.cs.cal!lgate]\r",
+            b"\nocmmcommand = \"ntcomman#\x0e.a]\n \n\r\n[mcp_servers.callgate",
+            b"]\r\nocmmcommand = \"ntcomman#\x0e",
+        ];
+        let text = fuzz_input_text(INPUT, 712);
+        assert_eq!(toml_entries(&text), Err(TomlShape::NotToml));
+    }
 }
