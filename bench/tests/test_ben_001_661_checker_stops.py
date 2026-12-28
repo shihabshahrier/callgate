@@ -274,6 +274,46 @@ def test_ben_001_661_a_round_stops_when_the_second_look_at_its_checker_refuses(
     assert "no longer starts and answers" in reason, reason
 
 
+def test_ben_001_661_a_clean_attempt_between_checker_failures_does_not_reset_the_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # The reviewer's note in 8155329545, asked by the architect: a checker
+    # failure, a clean attempt, then two more failures. The round's own
+    # loop counts them over the whole round, so it stops at the third
+    # failure, its fourth attempt, as a round that reset the count on the
+    # clean attempt would not.
+    from callgate_bench import runner
+    from callgate_bench.runner import Runner
+
+    attempts = {"n": 0}
+    real_attempt = Runner.attempt
+
+    async def counted(self: Any, *args: Any, **kwargs: Any) -> Any:
+        attempts["n"] += 1
+        return await real_attempt(self, *args, **kwargs)
+
+    stopped = run(unchecked("unavailable"))
+    real = runner.type_checks
+
+    def checks(documents: Any) -> Any:
+        # Every attempt but the second ran a script left unchecked.
+        return real([*documents, *([] if attempts["n"] == 2 else [stopped])])
+
+    monkeypatch.setattr(Runner, "attempt", counted)
+    monkeypatch.setattr(runner, "type_checks", checks)
+    given = _start_checks(monkeypatch, [None])
+    done, out = _round(tmp_path, monkeypatch, run_cli, attempts=5)
+    assert done.code == HARNESS_BUGS, (done.code, done.err)
+    records = results(out)
+    assert [r["harness_error"] is not None for r in records] == [True, False, True, True], [
+        (r["task_id"], r["harness_error"]) for r in records
+    ]
+    # The start check, then a look after each of the first two failures.
+    assert given == [None, None, None], given
+    reason = json.loads((out / "stopped.json").read_text())["reason"]
+    assert "3 attempts" in reason and "not callgate's own" in reason, reason
+
+
 # ---- marked before its judge and its cleanup (finding 2) --------------------------------------
 
 
