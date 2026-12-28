@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use callgate_exec::{
-    Executor, Probe, ProbeResult, RunOutcome, RunRequest, Sandbox, ToolHost, ToolOutcome,
-    WorkerPool,
+    Executor, PoolOptions, Probe, ProbeResult, RunOutcome, RunRequest, Sandbox, ToolHost,
+    ToolOutcome, WorkerPool,
 };
 use callgate_mcp::{Dispatcher, ServerConfig};
 use callgate_proto::errors::{ErrorCode, ModelError};
@@ -157,6 +157,10 @@ pub async fn checks(flag: Option<&Path>, cwd: &Path, timeout: Duration) -> Vec<C
     // The type checker, where scripts can run (EXE-005).
     if sandbox.status != Status::Fail {
         note_type_checker(&mut sandbox).await;
+    }
+    // A macOS before 15.4 bounds no worker's address space (#584).
+    if let Some(unbounded) = unbounded_address_space() {
+        warn_unbounded_address_space(&mut sandbox, &unbounded);
     }
     checks.push(sandbox);
     match config {
@@ -451,6 +455,122 @@ async fn type_check_pause(loaded: &Loaded) -> Option<callgate_journal::PauseSeen
         .await
         .ok()?
         .filter(|pause| !pause.checked_since)
+}
+
+/// A macOS where nothing bounds what a worker holds outside its memory
+/// limit (#584): one before 15.4 (the ruling 8128469216), or a build of
+/// callgate for another architecture than aarch64 (the ruling 8130926689).
+/// What `doctor`'s sandbox check and `callgate check` each say once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnboundedAddressSpace {
+    /// The kernel's release.
+    pub release: String,
+    /// The build's architecture.
+    pub architecture: String,
+    /// Why no limit is set: `release` or `architecture`. When both would
+    /// apply, the architecture is given.
+    pub reason: &'static str,
+    /// What is not bounded there, which macOS or build bounds it, and why
+    /// callgate sets no limit here.
+    pub message: String,
+    /// The fix.
+    pub fix: &'static str,
+}
+
+/// [`UnboundedAddressSpace`] when this kernel is a macOS before 15.4
+/// (Darwin 24.4) or this build is not for aarch64, by the rule the workers
+/// confine themselves by (`callgate_confine::address_space_rule`). An
+/// aarch64 build's release that does not parse gets nothing here: the
+/// workers refuse to start on it, and the sandbox check fails with their
+/// reason. A test-hooks build takes the release from
+/// `CALLGATE_TEST_KERNEL_RELEASE` and the architecture from
+/// `CALLGATE_TEST_ARCH`, on every platform; a normal build reads macOS's
+/// own release and has none elsewhere, and goes by its own architecture.
+#[must_use]
+pub fn unbounded_address_space() -> Option<UnboundedAddressSpace> {
+    use callgate_exec::AddressSpaceRule;
+    let release = kernel_release()?;
+    let architecture = build_architecture();
+    let (reason, message, fix) = match callgate_exec::address_space_rule(&architecture, &release)? {
+        AddressSpaceRule::Bounded => return None,
+        AddressSpaceRule::UnboundedRelease => (
+            "release",
+            format!(
+                "this macOS (kernel release {release}) does not bound what a worker holds \
+                 outside its memory limit, such as the stack of code a script parses while it \
+                 runs; macOS 15.4 or later does (before it, an exec under an address-space \
+                 limit can panic the kernel, so callgate sets none)"
+            ),
+            "update to macOS 15.4 or later to bound each worker's address space",
+        ),
+        AddressSpaceRule::UnboundedArchitecture => (
+            "architecture",
+            format!(
+                "this callgate is a build for {architecture}, which does not bound what a worker \
+                 holds outside its memory limit on macOS (kernel release {release}), such as the \
+                 stack of code a script parses while it runs; an arm64 build does, on macOS \
+                 15.4 or later (under Rosetta 2 the kernel refuses the limit an x86_64 worker \
+                 sets, and none has run on an Intel Mac, so callgate sets none)"
+            ),
+            "on Apple silicon, use the darwin-arm64 build of callgate, on macOS 15.4 or later, \
+             to bound each worker's address space; no build bounds it on an Intel Mac yet",
+        ),
+    };
+    Some(UnboundedAddressSpace {
+        release,
+        architecture,
+        reason,
+        message,
+        fix,
+    })
+}
+
+/// The architecture this build is for, as the workers' rule takes it, or as
+/// `CALLGATE_TEST_ARCH` gives it in a test-hooks build.
+fn build_architecture() -> String {
+    #[cfg(feature = "test-hooks")]
+    if let Ok(architecture) = std::env::var("CALLGATE_TEST_ARCH") {
+        return architecture;
+    }
+    std::env::consts::ARCH.to_owned()
+}
+
+/// The kernel's release, where it decides the workers' address-space
+/// limit: on macOS, or as `CALLGATE_TEST_KERNEL_RELEASE` gives it in a
+/// test-hooks build.
+fn kernel_release() -> Option<String> {
+    #[cfg(feature = "test-hooks")]
+    if let Ok(release) = std::env::var("CALLGATE_TEST_KERNEL_RELEASE") {
+        return Some(release);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        callgate_exec::kernel_release().ok()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// The sandbox check, told that this macOS bounds no worker's address
+/// space: its message and fix say so and why, an `ok` becomes `warn`, and
+/// its details name the release, the architecture and the reason.
+fn warn_unbounded_address_space(check: &mut Check, unbounded: &UnboundedAddressSpace) {
+    let _ = write!(check.message, "; {}", unbounded.message);
+    if check.status == Status::Ok {
+        check.status = Status::Warn;
+    }
+    check.fix = Some(match check.fix.take() {
+        Some(earlier) => format!("{earlier}; {}", unbounded.fix),
+        None => unbounded.fix.to_owned(),
+    });
+    if let Value::Object(details) = &mut check.details {
+        details.insert("kernel_release".into(), json!(unbounded.release));
+        details.insert("architecture".into(), json!(unbounded.architecture));
+        details.insert("address_space".into(), json!("unbounded"));
+        details.insert("reason".into(), json!(unbounded.reason));
+    }
 }
 
 /// Notes `pause` on `check`, the sandbox check, at `now_ms` by the host's
@@ -910,7 +1030,9 @@ async fn sandbox_check(limits: &ScriptLimits, backend: Option<&str>) -> Check {
     drop(listener);
     details.insert("probes_refused".into(), json!(refused));
     let began = Instant::now();
-    let pool = match WorkerPool::start(Sandbox::new(&worker), 1).await {
+    // A worker for the config's memory limit, as `serve` starts (#584).
+    let options = PoolOptions::new(1).memory_mb(limits.memory_mb);
+    let pool = match WorkerPool::start_with(Sandbox::new(&worker), options).await {
         Ok(pool) => pool,
         Err(error) => {
             return fail(

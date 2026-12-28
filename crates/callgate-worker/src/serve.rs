@@ -63,24 +63,77 @@ impl Fatal {
     }
 }
 
-/// Runs the worker. Returns when the host closes stdin between runs, or on a
-/// fatal error. Everything runs on a stack of [`crate::STACK_BYTES`],
-/// grown on the main thread before the worker confines itself: a confined
-/// worker can start no thread, and the stack it inherits is whatever
-/// `serve`'s was (#495).
-pub(crate) fn main() -> ExitCode {
-    stacker::grow(crate::STACK_BYTES, confined)
+/// The stack segment the parser maps when it grows its stack: ruff's
+/// parser (`ruff_python_parser` 0.0.21, `STACK_SIZE` in `parser/mod.rs`)
+/// grows it 1 MiB at a time. Read again at a ruff bump.
+#[cfg(unix)]
+const PARSER_SEGMENT_BYTES: usize = 1024 * 1024;
+
+/// The largest memory page of any target callgate builds for: 64 KiB on
+/// some aarch64 Linux kernels (16 KiB on Apple silicon, 4 KiB elsewhere).
+#[cfg(unix)]
+const MAX_PAGE_BYTES: usize = 64 * 1024;
+
+/// The hook's probe: no smaller than a segment of the parser's stack with
+/// the guard page `stacker` maps on either side of it, on any target
+/// (condition 5 of 8115414003).
+#[cfg(unix)]
+const PROBE_BYTES: std::num::NonZeroUsize =
+    std::num::NonZeroUsize::new(PARSER_SEGMENT_BYTES + 2 * MAX_PAGE_BYTES).expect("not 0");
+
+/// What the worker exits with when the address space refuses it memory, as
+/// its allocator does for an allocation the system refuses
+/// (`monty_types::OOM_EXIT_CODE`): the host answers both as the memory
+/// limit.
+#[cfg(unix)]
+const OOM_EXIT_CODE: i32 = monty_types::OOM_EXIT_CODE;
+
+/// Runs the worker, every run with a memory limit of at most `memory_mb`
+/// MiB. Returns when the host closes stdin between runs, or on a fatal
+/// error. Everything runs on a stack of [`crate::STACK_BYTES`], grown on
+/// the main thread before the worker confines itself: a confined worker
+/// can start no thread, and the stack it inherits is whatever `serve`'s
+/// was (#495).
+pub(crate) fn main(memory_mb: u64) -> ExitCode {
+    #[cfg(unix)]
+    out_of_memory_hook();
+    stacker::grow(crate::STACK_BYTES, || confined(memory_mb))
+}
+
+/// Sends a panic that the address space caused to the end it gets when
+/// the allocator is refused: an exit with [`OOM_EXIT_CODE`] (#584,
+/// condition 5 of 8115414003). The parser maps its stack segments itself,
+/// outside the allocator, and panics when the address space refuses one
+/// ("mmap failed to allocate stack"). The hook does not read the panic's
+/// text. It asks for one mapping as large as such a segment with its guard
+/// pages ([`PROBE_BYTES`]): if the address space refuses that too, it is full, and the
+/// worker exits at once. Otherwise the panic goes on as before. The hook
+/// allocates and formats nothing on the way to the exit.
+///
+/// A segment the parser cannot use because it ran into a guard page is
+/// not this case: that ends the worker with a signal (#599).
+#[cfg(unix)]
+fn out_of_memory_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if callgate_confine::space::try_map(PROBE_BYTES)
+            == callgate_confine::space::Mapping::Refused
+        {
+            callgate_confine::space::exit_now(OOM_EXIT_CODE);
+        }
+        previous(info);
+    }));
 }
 
 /// [`main`]'s work, on the worker's own stack: its warm-up, its
 /// confinement, then its runs.
-fn confined() -> ExitCode {
+fn confined(memory_mb: u64) -> ExitCode {
     script::warm_up();
-    if let Err(error) = callgate_confine::confine(crate::LIMITS) {
+    if let Err(error) = callgate_confine::confine(crate::limits(memory_mb)) {
         eprintln!("callgate-worker: {error}");
         return ExitCode::from(EXIT_CONFINE);
     }
-    match serve() {
+    match serve(memory_mb) {
         Ok(()) => ExitCode::SUCCESS,
         Err(fatal) => {
             eprintln!("callgate-worker: {fatal}");
@@ -89,7 +142,9 @@ fn confined() -> ExitCode {
     }
 }
 
-fn serve() -> Result<(), Fatal> {
+/// The runs, each with a memory limit of at most `memory_mb` MiB.
+fn serve(memory_mb: u64) -> Result<(), Fatal> {
+    let confined_bytes = memory_mb.saturating_mul(1024 * 1024);
     send(&WorkerMessage::Ready {
         protocol: PROTOCOL_VERSION,
         engines: vec![Language::Python],
@@ -119,6 +174,16 @@ fn serve() -> Result<(), Fatal> {
         else {
             unreachable!("check_start accepts only `start`");
         };
+        // The address space was set from the limit the worker was started
+        // with: a run allowed more memory could pass it before the
+        // interpreter's own limit (condition 1 of 8115414003).
+        if limits.memory_bytes > confined_bytes {
+            return Err(Fatal::Protocol(format!(
+                "a start with a memory limit of {} bytes, more than the {memory_mb} MiB this \
+                 worker's address space was set for (--memory-mb)",
+                limits.memory_bytes
+            )));
+        }
         let ended = match language {
             Language::Python => script::run(&code, &stubs, limits, seed, clock_ms)?,
             Language::Javascript => {

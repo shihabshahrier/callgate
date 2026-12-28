@@ -34,8 +34,8 @@ use std::time::{Duration, Instant};
 
 use callgate_catalog::{Normalized, normalize_redacted};
 use callgate_exec::{
-    BatchCall, Ending, Executor, LimitKind, OutputRead, RunOutcome, RunRequest, Sandbox, ToolHost,
-    ToolOutcome, Violation, WorkerPool,
+    BatchCall, Ending, Executor, LimitKind, OutputRead, PoolOptions, RunOutcome, RunRequest,
+    Sandbox, ToolHost, ToolOutcome, Violation, WorkerPool,
 };
 use callgate_gate::Answered;
 use callgate_gate::approvals::Taint;
@@ -410,7 +410,9 @@ impl Scripts {
         if let Some(redact) = &self.redact {
             sandbox = sandbox.redacting(redact.clone());
         }
-        match WorkerPool::start(sandbox, self.size).await {
+        // Each worker's address space follows the runs' memory limit (#584).
+        let options = PoolOptions::new(self.size).memory_mb(self.limits.memory_mb);
+        match WorkerPool::start_with(sandbox, options).await {
             Ok(started) => {
                 tracing::info!(workers = self.size, "the script sandbox is ready");
                 *state = PoolState::Ready(started.clone());
@@ -734,6 +736,7 @@ impl Scripts {
             results: Results::new(self.limits.run_results_mb),
         };
         let running = self.suspensions.as_deref().map(|s| s.running_here(&run_id));
+        let held = self.limits.held(&request);
         let outcome = match start_by {
             Some((suspensions, lease_until_ms, start_by)) => {
                 match pool
@@ -767,7 +770,7 @@ impl Scripts {
             }
             None => pool.run(request, &host).await,
         };
-        let answer = self.conclude(calls, &run_id, host, outcome).await;
+        let answer = self.conclude(calls, &run_id, host, outcome, &held).await;
         self.stopped_running(calls, &run_id, &stored, running).await;
         answer
     }
@@ -2006,8 +2009,14 @@ impl Scripts {
         let run_id = row.run_id.as_str();
         let start_by = crate::suspend::start_by_ms(row.lease_until_ms, duration_ms);
         crate::approvals::terminal::hold_if_asked("worker_waiting").await;
+        // The limits it carries, which its answer names (the ruling
+        // 8138682519 on #584).
+        let held = self.limits.held(&request);
+        // A stored run keeps the memory limit it started with, on a worker
+        // started for it when `memory_mb` was lowered since (the ruling
+        // 8130567338 on #584).
         let outcome = pool
-            .run_started_by(request, &host, past_ms(suspensions, start_by))
+            .run_resumed_started_by(request, &host, past_ms(suspensions, start_by))
             .await;
         let outcome = match outcome {
             Ok(Some(outcome)) => Ok(outcome),
@@ -2018,7 +2027,7 @@ impl Scripts {
             }
             Err(error) => Err(error),
         };
-        let answer = self.conclude(calls, run_id, host, outcome).await;
+        let answer = self.conclude(calls, run_id, host, outcome, &held).await;
         self.stopped_running(calls, run_id, resumed, None).await;
         answer
     }
@@ -2299,13 +2308,15 @@ impl Scripts {
 
     /// What the model gets for a run that ended with `outcome`, journaled:
     /// its answer, or for a run stopped at a call, the wait or the error it
-    /// stopped with (APP-006).
+    /// stopped with (APP-006). A limit it passed is named as `held`, the
+    /// limits the run was held to ([`ScriptLimits::held`]).
     async fn conclude(
         &self,
         calls: &Calls,
         run_id: &str,
         host: Host<'_>,
         outcome: Result<RunOutcome, callgate_exec::ExecError>,
+        held: &ScriptLimits,
     ) -> CallToolResult {
         hold_if_asked("conclude").await;
         let run_id = run_id.to_owned();
@@ -2594,6 +2605,7 @@ impl Scripts {
                 line,
                 partial_output,
                 limit,
+                worker_out_of_memory,
                 ..
             }) => {
                 let message = failure_message(&message, calls.secrets());
@@ -2608,7 +2620,13 @@ impl Scripts {
                 drop(partial_output);
                 let partial = show(redacted_text, self.limits.output_bytes(), keep);
                 let shown = (partial.text.clone(), redacted);
-                let answer = failed(&run_id, &failure, &self.limits, partial, &summary);
+                // One answer for a worker that ran out of memory, whichever
+                // way (condition 6 of the ruling on #584).
+                let answer = if worker_out_of_memory {
+                    out_of_memory(&run_id, held, partial, &summary)
+                } else {
+                    failed(&run_id, &failure, held, partial, &summary)
+                };
                 // A limit the host enforced itself has no `LimitKind`: the
                 // results' (DAT-002) is journaled as `results`.
                 let limit = limit
@@ -8489,6 +8507,39 @@ impl ScriptLimits {
         }
     }
 
+    /// The limits `request`'s run is held to, for the words of its answer
+    /// (the ruling 8138682519 on #584): a `limit_exceeded` answer names the
+    /// value enforced on that run. Each limit a run carries is read from
+    /// its request, which for a resumed run is built from its snapshot
+    /// (data.md); a new run's request has these limits ([`apply`]). The
+    /// rest are this configuration's:
+    ///
+    /// - `wall_ms`: the run's, `limits.duration_ms`;
+    /// - `cpu_ms`: the run's, `cpu_ms`;
+    /// - `memory_mb`, in the count's words and in a worker's that ran out
+    ///   of memory: the run's, `limits.memory_bytes` in whole MiB, rounded
+    ///   up;
+    /// - `recursion`: the run's, `limits.recursion_depth`;
+    /// - `calls_per_run`, and the suspensions it allows: the run's,
+    ///   `max_calls`;
+    /// - `output_kb`, `denials_per_run` and `run_results_mb`: this
+    ///   configuration's. No `limit_exceeded` text names them from here: a
+    ///   resumed run's results and denials are counted against its own
+    ///   limits where they are counted (`Results`, `Denials`), and
+    ///   `output_kb` only cuts what is shown.
+    ///
+    /// [`apply`]: Self::apply
+    pub(crate) fn held(&self, request: &RunRequest) -> ScriptLimits {
+        ScriptLimits {
+            wall_ms: request.limits.duration_ms,
+            cpu_ms: request.cpu_ms,
+            memory_mb: request.limits.memory_bytes.div_ceil(1024 * 1024),
+            recursion: request.limits.recursion_depth,
+            calls_per_run: request.max_calls,
+            ..*self
+        }
+    }
+
     /// `request` with these limits.
     pub(crate) fn apply(&self, request: RunRequest) -> RunRequest {
         request
@@ -8502,6 +8553,20 @@ impl ScriptLimits {
             })
             .max_calls(self.calls_per_run)
             .cpu_ms(self.cpu_ms)
+    }
+
+    /// What a worker that ran out of memory means (#584, condition 6 of
+    /// 8115414003): the worker's room holds the interpreter's `memory_mb`,
+    /// and the code a script parses while it runs takes room too. Not that
+    /// the script "used more than" `memory_mb`, which is not known on this
+    /// path.
+    fn out_of_memory_text(&self) -> String {
+        format!(
+            "its worker ran out of memory. The worker has room for the script's {} MiB \
+             (`memory_mb`), and code the script parses while it runs (`eval`, `exec`, \
+             annotations written as text) takes room too.",
+            self.memory_mb
+        )
     }
 
     /// What hitting `limit` means, naming the configured value.
@@ -8757,12 +8822,56 @@ fn failed(
         ),
         FailureKind::Internal => return internal(run_id, summary, false),
     };
+    failed_answer(
+        run_id,
+        line,
+        ModelError::new(code, what, reason, next),
+        &partial_output,
+        summary,
+    )
+}
+
+/// The answer to a script whose worker ran out of memory and ended (#584,
+/// condition 6 of 8115414003), whichever way: its allocator was refused or
+/// passed its ceiling, or the address space refused a stack segment of the
+/// parser. `limit_exceeded`, naming `memory_mb`, as [`failed`] answers a
+/// limit, without the line, which is not known.
+fn out_of_memory(
+    run_id: &str,
+    limits: &ScriptLimits,
+    partial_output: Shown,
+    summary: &[Summary],
+) -> CallToolResult {
+    failed_answer(
+        run_id,
+        None,
+        ModelError::new(
+            ErrorCode::LimitExceeded,
+            format!("The script was stopped: {}", limits.out_of_memory_text()),
+            "It hit one of its run's limits, so callgate stopped it; catching the error does \
+             not save a run.",
+            "Use less memory in one script, and parse less text while it runs.",
+        ),
+        &partial_output,
+        summary,
+    )
+}
+
+/// A failed run's answer: `error` with the run's `details`, then what the
+/// script printed before it failed, then its report.
+fn failed_answer(
+    run_id: &str,
+    line: Option<u32>,
+    error: ModelError,
+    partial_output: &Shown,
+    summary: &[Summary],
+) -> CallToolResult {
     let mut base = Map::new();
     base.insert("run_id".into(), json!(run_id));
     base.insert("line".into(), json!(line));
     base.insert("truncated".into(), partial_output.truncated.clone());
     let (details, listed) = report_details(base, summary);
-    let error = ModelError::new(code, what, reason, next).details(details);
+    let error = error.details(details);
     let mut result = error_result(&error);
     let printed = if partial_output.text.is_empty() {
         "It printed nothing before it failed.".to_owned()
@@ -14351,6 +14460,69 @@ mod tests {
         assert!(
             text.contains("catching the error does not save a run"),
             "{text}"
+        );
+    }
+
+    /// Condition 6 of the ruling on #584: a script the interpreter stops at
+    /// its own memory limit keeps today's words, errors.md's first
+    /// `limit_exceeded` example, to the byte. (The worker that ran out of
+    /// memory has the second, through `serve`, in the CLI's tests.)
+    #[test]
+    fn exe_003_the_interpreters_memory_answer_is_errors_md_golden() {
+        let limits = ScriptLimits {
+            memory_mb: 64,
+            ..ScriptLimits::default()
+        };
+        let memory = Failure {
+            limit: Some(LimitKind::Memory),
+            ..failure(FailureKind::Limit, "MemoryError", None)
+        };
+        let text = texts(&failed("run_1", &memory, &limits, none_shown(&limits), &[]))[0].clone();
+        eprintln!("GOLDEN limit_exceeded (memory)\n{text}");
+        assert_eq!(text, crate::suspend::errors_md_example("limit_exceeded", 1));
+    }
+
+    /// A run is held to the five limits its request carries, each read from
+    /// the request, and to the configuration's other three (8142633143 on
+    /// #662, after 8138682519 on #584). Each of the five differs from the
+    /// configuration's, so a line of `held` left out gives the
+    /// configuration's value and fails here; `wall_ms`, `cpu_ms` and
+    /// `calls_per_run` have no resumed-run row. A `memory_bytes` that is not
+    /// a whole MiB rounds up.
+    #[test]
+    fn app_006_a_run_is_held_to_the_five_limits_its_request_carries() {
+        let configured = ScriptLimits {
+            wall_ms: 30_000,
+            cpu_ms: 20_000,
+            memory_mb: 256,
+            output_kb: 64,
+            recursion: 1000,
+            calls_per_run: 100,
+            denials_per_run: Some(7),
+            run_results_mb: 9,
+        };
+        let request =
+            callgate_exec::RunRequest::new("run_1", callgate_proto::Language::Python, "1 + 1")
+                .limits(callgate_proto::Limits {
+                    memory_bytes: 512 * 1024 * 1024 + 1,
+                    recursion_depth: 50,
+                    duration_ms: 4_000,
+                    suspensions: 3,
+                })
+                .max_calls(5)
+                .cpu_ms(2_000);
+        assert_eq!(
+            configured.held(&request),
+            ScriptLimits {
+                wall_ms: 4_000,
+                cpu_ms: 2_000,
+                memory_mb: 513,
+                recursion: 50,
+                calls_per_run: 5,
+                output_kb: 64,
+                denials_per_run: Some(7),
+                run_results_mb: 9,
+            }
         );
     }
 
