@@ -169,8 +169,8 @@ def _tools_list(argv: list[str], docker: str, label: str) -> list[dict]:
     # while docker removes it (`reap` counts it as removed); one that is
     # still listed after 10 s was left running.
     run = containers.docker_runner(docker)
-    deadline = time.monotonic() + 10
-    while (left := containers.labelled(run, label)) and time.monotonic() < deadline:
+    removed_by = time.monotonic() + 10
+    while (left := containers.labelled(run, label)) and time.monotonic() < removed_by:
         time.sleep(0.2)
     assert left == [], left
     assert "result" in listed, listed
