@@ -81,6 +81,7 @@ def attempt_parts(codes: Sequence[str | None] = ("script_error", None)) -> dict[
             "listeners": dict.fromkeys(LISTENERS, True),
             "scans": 12,
             "scan_problem": None,
+            "watch_problem": None,
             "unread": [],
         },
     }
