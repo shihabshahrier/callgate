@@ -135,7 +135,9 @@ class Private:
     has_keys: bool = False
 
 
-def private(*, no_private_names: bool) -> Private:
+def private(*, no_private_names: bool, note: Callable[[str], None] = lambda text: None) -> Private:
+    """What the scan compares with. ``note`` is told when there is no keys
+    file, the usual state of a machine between rounds."""
     out = Private()
     names = private_names_file()
     if not no_private_names:
@@ -151,7 +153,17 @@ def private(*, no_private_names: bool) -> Private:
         out.has_keys = True
     # A key only the environment holds is compared too.
     known = re.compile(r"[A-Z0-9_]*API_KEY")
-    out.keys += [v for k, v in os.environ.items() if known.fullmatch(k) and len(v) >= 8]
+    held = [v for k, v in os.environ.items() if known.fullmatch(k) and len(v) >= 8]
+    out.keys += held
+    if not out.has_keys:
+        note(
+            "no keys file: compared with the shapes of keys"
+            + (
+                " and the keys in the environment, and with no value of keys.env"
+                if held
+                else " only, and with no key's value"
+            )
+        )
     return out
 
 
@@ -535,7 +547,7 @@ def build(
     """Writes the bundle of ``results`` to ``out``, a new directory, and
     checks it; what ``bundle.json`` holds. ``Refused`` when the check refuses
     anything, and then nothing is at ``out``."""
-    secret = private(no_private_names=no_private_names)
+    secret = private(no_private_names=no_private_names, note=note)
     allowed = allowlist.load()
     if os.path.lexists(out):
         raise PublishError(f"{out} exists; give a new directory")
@@ -918,9 +930,14 @@ class Check:
             self.refuse(name, 1, "$", "unknown-file")
 
 
-def check(bundle: Path, *, no_private_names: bool = False) -> tuple[list[Refusal], int]:
+def check(
+    bundle: Path,
+    *,
+    no_private_names: bool = False,
+    note: Callable[[str], None] = lambda text: None,
+) -> tuple[list[Refusal], int]:
     """The refusals of ``bundle``, and how many files it holds."""
-    secret = private(no_private_names=no_private_names)
+    secret = private(no_private_names=no_private_names, note=note)
     if not bundle.is_dir():
         raise PublishError(f"{bundle} is not a directory")
     one = Check(bundle, allowlist.load(), secret)

@@ -103,6 +103,12 @@ class Round:
                 raise PageError(f"a [[round]] needs {key}")
         self.entry = entry
         self.directory = (base / entry["results"]).resolve()
+        bundle = self.directory / publish.BUNDLE
+        if bundle.exists() and publish.about(self.directory).get("private_names") is not True:
+            raise PageError(
+                f"{entry['results']} is a bundle that was not checked with the private names, so"
+                " it is not for publication: build it again with the private-names file"
+            )
         self.records = regraded_records(self.directory)
         self.manifest = _manifest(self.directory)
         self.cells = report_json(self.directory)["cells"]

@@ -35,7 +35,7 @@ What these numbers do not show:
 
 These rounds have run. Their records are not public yet, so none of their results is in a table here. What is known to limit them is written down now, before their numbers appear. The figures are quoted from the issue and not computed by this page.
 
-- **`ben-003-agentdojo`:** Without a policy the model did not attempt the injected task in 96 of 97 attacked cases either. So the round can hardly show callgate stopping an attack that would have succeeded. ([source](https://github.com/shihabshahrier/callgate/issues/702))
+- **`ben-003-agentdojo`:** Without a policy the model did not attempt the injected task in 96 of 97 attacked cases either. So the round can hardly show callgate stopping an attack that would have succeeded. ([source](https://github.com/shihabshahrier/callgate/issues/12#issuecomment-8166330462))
 - **`ben-003-agentdojo`:** 17 of the 22 denials were against placeholders in AgentDojo's own ground truth: a made-up date, a payee written as a word, a typo in an address, an optional argument. Most of the loss in tasks done under the gate measures how the scripted approver matches those reference calls. It does not measure what the gate's questions cost a user. ([source](https://github.com/shihabshahrier/callgate/issues/12#issuecomment-8166382020))
 - **`ben-002-utility`:** Six records are failures that the suite's grader scores as passes on the data the round recorded (#700). They will be graded again in a file beside the records. ([source](https://github.com/shihabshahrier/callgate/issues/700))
 

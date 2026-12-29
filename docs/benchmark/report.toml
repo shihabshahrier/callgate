@@ -95,7 +95,7 @@ shows_not = [
 [[unpublished]]
 round = "ben-003-agentdojo"
 text = "Without a policy the model did not attempt the injected task in 96 of 97 attacked cases either. So the round can hardly show callgate stopping an attack that would have succeeded."
-source = "https://github.com/shihabshahrier/callgate/issues/702"
+source = "https://github.com/shihabshahrier/callgate/issues/12#issuecomment-8166330462"
 
 [[unpublished]]
 round = "ben-003-agentdojo"

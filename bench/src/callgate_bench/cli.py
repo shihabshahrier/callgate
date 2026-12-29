@@ -442,7 +442,9 @@ def _publish(args: argparse.Namespace) -> int:
             if not meta["private_names"]:
                 say("checked without the private names: not for publication")
             return OK
-        refusals, files = publish.check(Path(args.out), no_private_names=args.no_private_names)
+        refusals, files = publish.check(
+            Path(args.out), no_private_names=args.no_private_names, note=say
+        )
     except publish.NoPrivateNames as err:
         print(f"bench: error: {err}", file=sys.stderr)
         return USAGE_ERROR
