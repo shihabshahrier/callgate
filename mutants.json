@@ -1,0 +1,20 @@
+[
+ [
+  "goose's runs keep the blank lines between them (the code before the fix)",
+  "crates/callgate/src/client_files/yaml.rs",
+  "        removed,\n        name,\n        false,\n    )",
+  "        removed,\n        name,\n        true,\n    )"
+ ],
+ [
+  "TOML's runs lose the blank lines between them too",
+  "crates/callgate/src/client_files.rs",
+  "        removed,\n        name,\n        true,\n    )",
+  "        removed,\n        name,\n        false,\n    )"
+ ],
+ [
+  "only scalars count",
+  "crates/callgate/src/client_files/yaml.rs",
+  "        if !span.is_empty() || matches!(event, Event::Scalar(..)) {",
+  "        if matches!(event, Event::Scalar(..)) {"
+ ]
+]
