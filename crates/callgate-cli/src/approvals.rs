@@ -124,10 +124,7 @@ fn parse_id(text: &str) -> Result<String, String> {
 pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
     let (name, sub) = args.subcommand().expect("clap requires a subcommand");
     let what = format!("callgate approvals {name}");
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
+    let runtime = match crate::runtime::current_thread() {
         Ok(runtime) => runtime,
         Err(error) => {
             return fail(

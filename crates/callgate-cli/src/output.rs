@@ -57,10 +57,7 @@ fn failed(stream: &str, error: &io::Error) -> ! {
 /// of its own, since the write that failed may be on a runtime's thread.
 fn stop_servers() {
     let stopping = std::thread::spawn(|| {
-        if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
+        if let Ok(runtime) = crate::runtime::current_thread() {
             runtime.block_on(callgate::stop_all_servers());
         }
     });
