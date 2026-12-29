@@ -983,16 +983,23 @@ fi"#;
 
     /// The commands of `text`, a `ci.yml`, that run on the Linux pull-request
     /// checks: a step whose `if:` limits it to another `runner.os` (the macOS
-    /// real-keychain step, for example) is left out, as this xtask runs on
-    /// Linux.
+    /// real-keychain step, for example) is left out.
     fn parse_ci_yml(text: &str) -> Vec<CiCommand> {
+        parse_ci_yml_steps(text, |condition| {
+            condition.is_none_or(|condition| condition.contains("'Linux'"))
+        })
+    }
+
+    /// The commands of the steps of `text` whose `if:` on `runner.os`
+    /// `keep` takes; it is given `None` for a step without one.
+    fn parse_ci_yml_steps(text: &str, keep: impl Fn(Option<&str>) -> bool) -> Vec<CiCommand> {
         let mut commands = Vec::new();
         let mut in_jobs = false;
         let mut job = String::new();
         // GitHub's default when a job sets none.
         let mut timeout = minutes(360);
         let mut step = 0;
-        let mut other_os = std::collections::BTreeSet::new();
+        let mut on_os = std::collections::BTreeMap::new();
         let mut block: Option<(usize, Vec<String>)> = None;
         let mut push = |job: &str, timeout, step, lines: Vec<String>| {
             let lines: Vec<String> = lines.into_iter().filter(|l| !l.is_empty()).collect();
@@ -1043,9 +1050,8 @@ fi"#;
             if indent >= 6
                 && let Some(condition) = key.strip_prefix("if:")
                 && condition.contains("runner.os")
-                && !condition.contains("'Linux'")
             {
-                other_os.insert(step);
+                on_os.insert(step, condition.to_owned());
             }
             if indent == 2 && trimmed.ends_with(':') {
                 job = trimmed.trim_end_matches(':').to_owned();
@@ -1066,7 +1072,7 @@ fi"#;
         }
         commands
             .into_iter()
-            .filter(|(step, _)| !other_os.contains(step))
+            .filter(|(step, _)| keep(on_os.get(step).map(String::as_str)))
             .map(|(_, command)| command)
             .collect()
     }
@@ -1094,6 +1100,71 @@ jobs:
         assert_eq!(
             commands,
             ["cargo fmt --all --check", "cargo deny --locked check"]
+        );
+    }
+
+    /// #747, criterion 2: a step that cannot run on macOS is on a list, with
+    /// its reason, and said in one line; every other step runs everywhere.
+    #[test]
+    fn ci_747_a_step_for_linux_only_is_named_with_its_reason() {
+        let every = || steps("<base>", "<head>", "xtask", true, true);
+        let (kept, left_out) = for_system(every(), "macos");
+        assert_eq!(
+            left_out,
+            [
+                "skip dco: test the box nightly's run side: scripts/box-nightly.test.sh runs on \
+                 Linux only: the script is the Linux dev box's, with its flock and GNU timeout",
+                "skip dco: test the Phase 1 gate run: scripts/phase1-gate.test.sh runs on Linux \
+                 only: the script runs the part of the gate that is made on Linux",
+                "skip dco: test the Phase 2 gate run: scripts/phase2-gate.test.sh runs on Linux \
+                 only: the script refuses every other system",
+            ]
+        );
+        let names = |steps: &[Step]| steps.iter().map(|s| s.name).collect::<Vec<_>>();
+        let expected: Vec<&str> = names(&every())
+            .into_iter()
+            .filter(|name| {
+                !left_out
+                    .iter()
+                    .any(|line| line.contains(&format!(" {name}: ")))
+            })
+            .collect();
+        assert_eq!(names(&kept), expected);
+        assert_eq!(kept.len() + 3, every().len());
+
+        let (kept, left_out) = for_system(every(), "linux");
+        assert!(left_out.is_empty(), "{left_out:?}");
+        assert_eq!(names(&kept), names(&every()));
+    }
+
+    /// #747, criterion 3: the macOS job runs, with the system's own bash,
+    /// each script test that `cargo xtask ci` runs on macOS, so a script that
+    /// bash 3.2 cannot run is red there.
+    #[test]
+    fn ci_747_the_macos_job_runs_every_script_test_under_the_systems_bash() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/ci.yml");
+        let text = std::fs::read_to_string(path).expect("read ci.yml");
+        let on_macos: Vec<String> = parse_ci_yml_steps(&text, |condition| {
+            condition.is_some_and(|condition| condition.contains("'macOS'"))
+        })
+        .into_iter()
+        .map(|c| c.command)
+        .collect();
+        let first = on_macos
+            .iter()
+            .position(|c| c == "export PATH=\"/bin:$PATH\"")
+            .expect("the step puts the system's bash first");
+        let scripts: Vec<String> =
+            for_system(steps("<base>", "<head>", "xtask", true, true), "macos")
+                .0
+                .into_iter()
+                .map(|step| step.display)
+                .filter(|display| display.contains(".test."))
+                .collect();
+        assert!(scripts.len() >= 4, "{scripts:?}");
+        assert_eq!(
+            on_macos.get(first + 1..first + 1 + scripts.len()),
+            Some(&scripts[..])
         );
     }
 
