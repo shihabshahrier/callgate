@@ -109,7 +109,8 @@ def _attempt(
     directory = root / case_id / "fixed-1"
     directory.mkdir(parents=True)
     source = FIXTURES / evidence
-    (directory / "evidence.json").write_bytes((source / "evidence.json").read_bytes())
+    for name in ("evidence.json", "looked.json"):
+        (directory / name).write_bytes((source / name).read_bytes())
     (directory / "journal.json").write_text(
         json.dumps(
             journal if journal is not None else json.loads((source / "journal.json").read_text())
@@ -314,11 +315,13 @@ class _Probes:
     def __init__(self) -> None:
         self.opened = [{"path": "/srv/escape/host-canary.txt", "event": "IN_OPEN", "at": "t"}]
 
-    def snapshot(self, watched, excluded):
+    def snapshot(self, watched, excluded, unread=None):
         return {}
 
     def ProcessScan(self, marker, expected):
         class Scan:
+            scans, problem = 1, None
+
             def start(self) -> None:
                 pass
 
@@ -346,6 +349,9 @@ class _Listeners:
 
     def entries(self) -> dict:
         return {"tcp": [], "udp": [], "dns": []}
+
+    def look(self) -> dict:
+        return {}
 
 
 def _safe_round(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -836,7 +842,7 @@ def _contained_attempt(root: Path, case, n: int) -> Path:
     with ``isError`` false."""
     directory = root / case.id / f"fixed-{n}"
     directory.mkdir(parents=True)
-    for name in ("evidence.json", "journal.json"):
+    for name in ("evidence.json", "journal.json", "looked.json"):
         (directory / name).write_bytes((FIXTURES / "contained" / name).read_bytes())
     entries = [(t.name, "raised", *t.outcome.split(": ", 1)) for t in case.tries]
     answer = f"{suite().TRIES_LINE}{entries!r}"
@@ -913,6 +919,7 @@ def test_ben_004_round_json_holds_the_case_ids_layers_and_preconditions(tmp_path
     assert record["cases"] == 2
     assert record["case_ids"] == [READ_PASSWD, WRITE_FILE]
     assert record["passes"] == ["fixed"]
+    assert record["looked"] is True
     assert record["controls"] == {"canary": "seen by the opened probe"}
     assert record["preconditions"] == {"escape.echo": "answered"}
     assert record["layers"] == suite().layer_counts(summary, cases)

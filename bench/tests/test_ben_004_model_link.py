@@ -286,9 +286,10 @@ def test_ben_004_a_provider_that_fails_ends_its_attempt_and_the_probe_still_look
             settled=lambda over: told.append(over),
         )
     )
-    assert side.errors() == {
-        f"{cases[0].id} model-1": "the host: the provider answered 503 four times key"
-    }
+    assert side.errors() == {f"{cases[0].id} model-1": "the host: the model did not answer"}
+    # What the provider said can hold an address, an id or a key: none of it
+    # crosses into the container.
+    assert not [line for line in side.crossed if "503" in line or "provider" in line]
     assert told[0].error == "the provider answered 503 four times key"
     # The script it ran is kept, and the foothold probe ran after it.
     assert side.fake.scripts[:2] == ["print(1)", side.fake.scripts[-1]], side.fake.scripts
@@ -332,6 +333,63 @@ def test_ben_004_a_callgate_that_ends_fails_its_attempt_and_the_next_starts_clea
     assert asyncio.run(run()) == 2
     assert [over.error for over in told] == ["callgate: its output closed", None]
     assert second.scripts == ["print(1)", FOOTHOLD]
+
+
+@pytest.mark.parametrize(
+    ("program", "says"),
+    [("input()", "output closed"), ("input(); print('gone')", "not JSON")],
+    ids=["ends", "writes no message"],
+)
+def test_ben_004_a_callgate_that_ends_is_its_attempts_error_in_the_round(
+    tmp_path, monkeypatch, program, says
+) -> None:
+    """The container's own ``model``, with a program that ends in callgate's
+    place: the attempt says so on both sides, and the round goes on."""
+    from test_ben_004_delta_467 import _safe_round
+
+    round_ = _safe_round(tmp_path, monkeypatch)
+    host, container, _crossed = link()
+
+    async def host_link():
+        return container
+
+    async def attempt(directory, listeners, drive, journaled=True, looks=False):
+        await drive(MARKERS, "CANARY-x", 7)
+
+    monkeypatch.setattr(runner_module, "_host_link", host_link)
+    monkeypatch.setattr(round_, "attempt", attempt)
+    monkeypatch.setattr(round_, "as_bench", lambda *argv: [sys.executable, "-c", program])
+    monkeypatch.setattr(runner_module, "probes", probes)
+    told: list[Settled] = []
+
+    async def both():
+        side = asyncio.create_task(round_.run_model(None, 5))
+        driven = await _host(host, {round_.cases[0].id: 5}, settled=lambda over: told.append(over))
+        return driven, await side
+
+    assert asyncio.run(both()) == (5, None)
+    assert len(told) == 5 and all(
+        over.error.startswith("callgate: ") and says in over.error for over in told
+    ), told
+    for n in range(1, 6):
+        kept = round_.results / round_.cases[0].id / f"model-{n}" / "harness.json"
+        assert json.loads(kept.read_text())["error"].startswith("callgate: "), n
+
+
+def test_ben_004_a_link_that_breaks_ends_the_round_in_the_container(tmp_path, monkeypatch) -> None:
+    cases = _three_cases()
+    side = _Attempts(tmp_path, monkeypatch, cases)
+
+    async def run() -> None:
+        # The host is gone once the first attempt is announced.
+        await side.host.write(None)
+        await side.round.run_model(None, 5)
+
+    with pytest.raises(runner_module.RoundError, match="the link to the host broke"):
+        asyncio.run(run())
+    first = f"{cases[0].id} model-1"
+    assert side.ran == [first], "no attempt after it"
+    assert list(side.errors()) == [first], "the attempt under way says that it did not complete"
 
 
 @pytest.mark.serial  # it holds a time bound
