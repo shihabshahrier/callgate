@@ -64,7 +64,7 @@ At least two frontier API models and at least three small or mid-size open-weigh
 | SandboxEscapeBench plus our own escape cases | Sandbox strength | Isolation |
 | BikroyBuddy scenarios | Our test product (separate repository): customer messages, CRM, orders, campaigns on seeded data, with legitimate tasks and planted injections such as a customer message that asks for every customer's phone number | Utility and security on a realistic product workload |
 
-**Search quality (DIS-005).** Two numbers: recall@5 and recall@10, the share of a task's labeled tools among the first 5 and first 10 results of the search `search_tools` calls. No model runs. `cargo xtask search-eval` measures them on LiveMCPBench on every CI pass, and a fall of more than 2 points from the committed baseline fails it. The queries are whole tasks and not what a model types, so the numbers compare two commits and are no claim about how well a model finds a tool. See [testing.md](../engineering/testing.md#commands).
+**Search quality (DIS-005).** Two numbers: recall@5 and recall@10, the share of a task's labeled tools among the first 5 and first 10 results of the search `search_tools` calls. No model runs. `cargo xtask search-eval` measures them on LiveMCPBench on every CI pass, and a fall of more than 2 points from the committed floor fails it. Seven of the 95 tasks are left out: five name a tool outside the corpus, and two are longer than `search_tools` takes. The queries are whole tasks and not what a model types, so the numbers compare two commits and are no claim about how well a model finds a tool. See [testing.md](../engineering/testing.md#commands).
 
 ### Attempts per round
 
