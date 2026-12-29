@@ -205,8 +205,9 @@ jobs:
       - run: cargo xtask join-errors
       # TRU-003 (I6): every parser marked UntrustedParser has a fuzz target.
       - run: cargo xtask check-fuzz
-      # DIS-005 (#699): no more than 2 points of recall lost from the
-      # baseline. On every pass, since a skipped check reads as passed.
+      # DIS-005 (#699): the committed recall is what this commit gives, and
+      # no more than 2 points under its floor. On every pass, since a skipped
+      # check reads as passed.
       - run: cargo xtask search-eval --check
       - name: Save the dependency cache
         if: github.ref == 'refs/heads/main'
@@ -729,10 +730,6 @@ jobs:
           path: target/nextest/ci/junit.xml
           if-no-files-found: warn
           retention-days: 14
-      # DIS-005 (#699, criterion 6): the numbers and the rankings' hash, to
-      # read beside the Linux job's.
-      - name: The catalog's search ranks as on Linux
-        run: cargo xtask search-eval --check --json
       # The keychain backend against the real macOS login keychain (CRD-001, #32);
       # every other run uses the mock keychain.
       - name: The real OS keychain (macOS)

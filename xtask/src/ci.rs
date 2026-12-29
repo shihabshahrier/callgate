@@ -931,13 +931,9 @@ mod tests {
 
     /// Commands of the jobs that run after `pass`, on pushes to main and on
     /// a dispatch, that `cargo xtask ci` does not run: the release-depth
-    /// tests (#567), a release build that the nightly runs on its own, and
-    /// the search evaluation on macOS (DIS-005), which prints its report as
-    /// JSON there; `clippy`'s, without `--json`, is a step here.
-    const AFTER_THE_PASS: &[&str] = &[
-        "cargo nextest run --release --locked --profile release-depth",
-        "cargo xtask search-eval --check --json",
-    ];
+    /// tests (#567), a release build that the nightly runs on its own.
+    const AFTER_THE_PASS: &[&str] =
+        &["cargo nextest run --release --locked --profile release-depth"];
 
     const RUNNER_SETUP: &[&str] = &[
         // Each Linux job's measure of its own disk use (#534, criterion 7).

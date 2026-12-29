@@ -34,7 +34,7 @@ pub use normalize::{
 };
 pub use observed::Observed;
 pub use plan::Plan;
-pub use search::{Catalog, Detail, Hit, MAX_RESULTS};
+pub use search::{Catalog, Detail, Hit, MAX_QUERY_CHARS, MAX_RESULTS};
 pub use stubs::{
     MAX_DEPTH, MAX_STUB_VISITS, ModuleStub, NameError, Note, ObservedType, Parameters, ToolStub,
     python_functions, python_module_stub, python_module_stub_named, python_noted_stub,

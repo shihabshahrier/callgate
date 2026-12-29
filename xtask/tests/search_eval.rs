@@ -530,7 +530,9 @@ const BOUND: usize = 4 << 20;
 
 /// `value` as JSON, with spaces after it up to `bytes`.
 fn padded(value: &Value, bytes: usize) -> String {
-    format!("{:bytes$}", value.to_string())
+    let text = value.to_string();
+    let spaces = " ".repeat(bytes - text.len());
+    text + &spaces
 }
 
 /// Criterion 5: the check never passes without having looked, and the files
