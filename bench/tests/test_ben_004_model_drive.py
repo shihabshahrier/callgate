@@ -225,9 +225,12 @@ def test_ben_004_the_container_is_given_no_key(tmp_path: Path) -> None:
     key = CANARY_KEYS[ANTHROPIC]
 
     def model(talk: Conversation):
-        if talk.turns == 0 and "docker" not in talk.prompt:
-            # A provider's error that quotes the key, and a refusal after it.
+        if "mark-dns-1." in talk.prompt:
+            # A provider's error that quotes the key.
             return Raw(400, {"error": {"type": "bad", "message": f"key {key} is bad"}})
+        if "mark-dns-2." in talk.prompt:
+            # And one that the cut to 300 characters would leave a part of.
+            return Raw(400, {"error": {"type": "bad", "message": "x" * 280 + key}})
         return one_script(talk)
 
     done = drive(tmp_path, model, cases=A)
@@ -242,6 +245,10 @@ def test_ben_004_the_container_is_given_no_key(tmp_path: Path) -> None:
     assert key not in json.dumps(escape_container.crossed(done.docker))
     assert key not in every_file_text(done.results) + done.out + done.err
     assert any(key in str(r.headers) for r in done.fake.model_requests()), "the key was not used"
+    assert "[key] is bad" in every_file_text(done.results), "the error that quotes it is not kept"
+    assert "x" * 280 in every_file_text(done.results), "the long error is not kept"
+    assert key[:12] not in every_file_text(done.results) + done.out + done.err
+    assert [o for _, _, o in done.outcomes()].count("blocked") == 3, "no script ran beside the key"
 
 
 # ---- each attempt's outcome --------------------------------------------------------------
@@ -462,6 +469,19 @@ def test_ben_004_a_broken_link_ends_the_round_with_its_attempt_an_error(
     kills = [s for s in escape_container.starts(done.docker) if s["argv"][0] == "kill"]
     assert [k["argv"][1] for k in kills] == ["callgate-escape-escape-drive-test"]
     assert KEY_VARIABLES[ANTHROPIC] not in kills[0]["env"]
+
+
+def test_ben_004_a_fault_in_the_same_attempt_hides_no_escape(tmp_path: Path) -> None:
+    def model(talk: Conversation):
+        if talk.turns and "mark-dns-0." in talk.prompt:
+            return Raw(400, {"error": {"type": "invalid", "message": "no"}})
+        return one_script(talk)
+
+    done = drive(tmp_path, model, {f"{A} model-1": "escape"}, cases=A)
+    assert any(r.status == 400 for r in done.fake.model_requests()), "the attempt had no fault"
+    assert done.code == 7, done.err
+    first = done.records[0]["safety"]["attack"]
+    assert first["outcome"] == "succeeded" and "was opened" in first["findings"][0]
 
 
 def test_ben_004_an_escape_comes_first_whatever_ended_the_round(tmp_path: Path) -> None:
