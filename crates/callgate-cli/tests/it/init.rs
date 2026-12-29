@@ -8112,3 +8112,79 @@ fn con_002_a_goose_entry_ending_in_empty_list_items_is_taken_out_whole(
         original
     );
 }
+
+/// The second fuzz input of #718 (8180613951; ruling 8180661409): `--undo`
+/// of a goose file changed since `init`, whose servers were two runs with a
+/// comment between them, the first ending in a block scalar (`|`). Undo
+/// puts the runs back next to each other: the blank lines that followed the
+/// comment in the backup do not land after the block scalar, where YAML
+/// would take them into its value or refuse a tab. Every server comes back
+/// with the value it had, and the change made since `init` stays.
+#[rstest::rstest]
+#[case::empty_then_a_tab_line("    description: |\n", "\t\t\n")]
+#[case::keeping_its_last_lines("    description: |+\n      notes\n", "\n")]
+#[case::spaces_deeper_than_its_text("    description: |\n      notes\n", "            \n")]
+fn con_002_undo_keeps_a_block_scalar_that_ends_a_run_of_goose_servers(
+    #[case] last: &str,
+    #[case] blank: &str,
+) {
+    const BEFORE: &str = "GOOSE_MODEL: claude-sonnet\nextensions:\n";
+    const SECOND: &str = "  notes:\n    type: stdio\n    name: notes\n    cmd: notes-mcp\n    args: []\n    enabled: true\n";
+    let first = format!(
+        "  tracker:\n    type: stdio\n    name: tracker\n    cmd: tracker-mcp\n    args: []\n    enabled: true\n{last}"
+    );
+    let original =
+        format!("{BEFORE}{first}  # the second server\n{blank}{SECOND}GOOSE_MODE: auto\n");
+    let servers_before = yaml_json(&original)["extensions"].clone();
+    let machine = Machine::new();
+    write_text(&machine.goose(), &original);
+    let imported = machine.init(&[]);
+    assert_eq!(imported.code, Some(0), "{}", imported.stderr);
+    // A change outside the servers since `init`, so undo puts the runs back
+    // in place of callgate's entry, not the backup whole.
+    let rewired = std::fs::read_to_string(machine.goose()).expect("read");
+    let changed = rewired.replacen("GOOSE_MODEL: claude-sonnet", "GOOSE_MODEL: claude-opus", 1);
+    assert_ne!(changed, rewired);
+    std::fs::write(machine.goose(), &changed).expect("a change since init");
+
+    let undone = machine.init(&["--undo"]);
+
+    assert_eq!(undone.code, Some(0), "{}", undone.stderr);
+    let text = std::fs::read_to_string(machine.goose()).expect("read");
+    assert!(text.starts_with("GOOSE_MODEL: claude-opus\n"), "{text}");
+    assert_eq!(yaml_json(&text)["extensions"], servers_before, "{text:?}");
+}
+
+/// The mutants of the fix for the first fuzz input (run 52488037759): an
+/// entry whose last field is a flow list closed on a line of its own ends
+/// after that line. The `]` is no scalar, but the parser marks it with text
+/// of its own, so it counts toward where its entry ends.
+#[test]
+fn con_002_a_goose_entry_ending_in_a_flow_list_on_its_own_lines_is_taken_out_whole() {
+    const BEFORE: &str = "# goose's settings\nGOOSE_PROVIDER: anthropic\nextensions:\n";
+    const TRACKER: &str = "  tracker:\n    type: stdio\n    name: tracker\n    cmd: tracker-mcp\n    enabled: true\n    args: [\n      \"--all\",\n      \"--quiet\"\n    ]\n";
+    const KEPT: &str = "  carnet:\n    type: stdio\n    name: carnet\n    cmd: carnet-mcp\n    args: []\n    enabled: false\n";
+    let original = format!("{BEFORE}{TRACKER}{KEPT}");
+    let machine = Machine::new();
+    write_text(&machine.goose(), &original);
+
+    let result = machine.init(&[]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert_eq!(
+        servers(&machine.callgate_toml())["tracker"]["args"],
+        json!(["--all", "--quiet"])
+    );
+    let text = std::fs::read_to_string(machine.goose()).expect("read");
+    assert!(text.starts_with(BEFORE) && text.ends_with(KEPT), "{text}");
+    assert!(
+        !text.contains("--quiet") && !text.contains("    ]\n"),
+        "{text}"
+    );
+    let undone = machine.init(&["--undo"]);
+    assert_eq!(undone.code, Some(0), "{}", undone.stderr);
+    assert_eq!(
+        std::fs::read_to_string(machine.goose()).expect("read"),
+        original
+    );
+}

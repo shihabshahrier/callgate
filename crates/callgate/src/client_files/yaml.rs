@@ -1314,6 +1314,45 @@ mod tests {
         assert!(yaml_file("extensions:\n  e:\n    v: \"a\\Lb\"\n").is_ok());
     }
 
+    /// The second fuzz input of #718 (ruling 8180661409): undo puts the
+    /// runs of the entries taken out next to each other, so a block scalar
+    /// that ends a run keeps its value. The blank lines between two runs in
+    /// the backup came after other text; after the block scalar, YAML would
+    /// take them into its value, or refuse a tab.
+    #[test]
+    fn con_002_unsplice_keeps_a_block_scalar_that_ends_a_run() {
+        for (last, blank) in [
+            ("    cmd: |\n", "\t\t\n"),
+            ("    cmd: |+\n      x\n", "\n"),
+            ("    cmd: |\n      x\n", "            \n"),
+        ] {
+            let backup = format!("extensions:\n  a:\n{last}  # c\n{blank}  b:\n    k: v\n");
+            let file = yaml_file(&backup).expect("read");
+            let removed: BTreeSet<String> = ["a".to_owned(), "b".to_owned()].into();
+            let step = yaml_step(&backup, &file, &removed);
+            let entry = yaml_entry(file.indent, step, "callgate", "callgate", &[]);
+            let spliced = splice_yaml(&backup, &file.entries, &removed, &entry).expect("spliced");
+            let after = yaml_file(&spliced.text).expect("still read");
+            let back = unsplice_yaml(
+                &spliced.text,
+                &after.entries,
+                &backup,
+                &file.entries,
+                &removed,
+                "callgate",
+            )
+            .expect("unspliced");
+            let restored = yaml_file(&back).expect("the restored text reads");
+            let values = |file: &YamlFile| -> Vec<(String, Value)> {
+                file.entries
+                    .iter()
+                    .map(|entry| (entry.name.clone(), entry.value.clone()))
+                    .collect()
+            };
+            assert_eq!(values(&restored), values(&file), "{back:?}");
+        }
+    }
+
     /// The fuzz run of `init_yaml_spans` at `ccb1d993` (ruling 8180033813):
     /// an empty value (`-` or `k:` with nothing after it) has no text, but
     /// its line is its entry's. Each entry ends after its last such line,
