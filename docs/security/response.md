@@ -66,7 +66,7 @@ When the two disagree, the higher one counts, and the advisory says why its CVSS
 
 **4. Which versions?** The first version that has it and the last, by running the reproduction on releases, not by reading the history alone. The advisory lists every affected version, supported or not. A 0.0.x package is listed too, but is not a release in what follows. When no release is affected, see [Before a release has it](#before-a-release-has-it).
 
-**5. When will it be fixed?** The date from [Time limits](#time-limits), or one we set.
+**5. When will it be fixed?** The date from [Time limits](#time-limits), or one we set. The date leaves room for [the full pass](#how-it-is-tested) and for one repeat of it.
 
 The reporter then hears the result: whether we agree, the severity and why, the affected versions, and the date.
 
@@ -77,16 +77,57 @@ The fix is made on the advisory's **temporary private fork** (**Start a temporar
 1. **The regression test comes first**, as for any defect: its own commit, seen to fail for the right reason. It is in the same pull request as the fix, on the private fork.
 2. **The fix** is the smallest change that closes the hole. A wider clean-up is an ordinary pull request, after publication.
 3. **One pull request for each branch it lands on:** one for `main`, and one for the release branch of each supported version that `main` no longer is. GitHub merges all of a fork's open pull requests together, and only one of them may target `main`.
-4. **The reads** are the ones every change has: the tester's, the reviewer's second read, the architect's. They are comments on the fork's pull request.
+4. **The reads** are the ones every change has: the tester's, the reviewer's second read, the architect's. They are posted as reviews of the fork's pull request: GitHub's API refuses an ordinary comment there and accepts a review.
 
-**How it is tested.** GitHub runs no workflow and no status check on a private fork, so nothing is green there by itself. Before the fix lands, the full pass is run by hand:
+### How it is tested
 
-- on a clean checkout of the fork's pull request, with the public `main` of that day merged into it;
-- the pass: `cargo xtask ci --base <the public main it was merged with>`;
-- the jobs that a push to `main` runs after the pass, with the commands of `ci.yml`. On macOS arm64: `NEXTEST_PROFILE=ci cargo insta test --workspace --test-runner nextest --check --unreferenced=reject`, then `cargo nextest run -p callgate-secrets --run-ignored only -E 'test(real_keychain)'`. On Linux: `cargo nextest run --release --locked --profile release-depth`;
+GitHub runs no workflow and no status check on a private fork, so nothing is green there by itself. Before the fix lands, the full pass is run by hand on a clean checkout of the fork's pull request, with the public `main` of that day merged into it.
+
+**What the machine needs first.** The tools that the jobs of [`ci.yml`](../../.github/workflows/ci.yml) install, at the versions it pins: the toolchain of `rust-toolchain.toml`, the pinned nightly toolchain with cargo-fuzz, cargo-nextest, cargo-insta, cargo-deny, cargo-about and uv.
+
+**What the pass costs,** as measured once, in a drill of this page, on an 8-core machine that was busy with other work:
+
+- **Time:** 2.5 hours.
+- **Disk:** about 9 GB of build output, the fuzz build's own not counted.
+- **Memory:** the fuzz build ran out of it under a limit of 12 GB. Under one of 20 GB it did not, but its time limit of 40 minutes stopped it before it was done.
+
+The release-depth run needs more disk on top, and was not measured.
+
+**The checkout:**
+
+```sh
+git clone <the fork's URL> fix && cd fix
+git fetch origin pull/<number>/head && git checkout --detach FETCH_HEAD
+git remote add public https://github.com/shihabshahrier/callgate.git
+git fetch public main
+git rev-parse public/main     # the full commit: --base takes it, and the output names it
+git merge public/main
+```
+
+**What is run:**
+
+- the pass: `cargo xtask ci --base <the full commit of the public main>`;
+- the jobs that a push to `main` runs after the pass, with the commands of `ci.yml`. On Linux: `cargo nextest run --release --locked --profile release-depth`. On macOS arm64 ([below](#macos)): `NEXTEST_PROFILE=ci cargo insta test --workspace --test-runner nextest --check --unreferenced=reject`, then `cargo nextest run -p callgate-secrets --run-ignored only -E 'test(real_keychain)'`;
 - the same, for each release branch the fix lands on.
 
-The output is attached to the advisory, with the full commit it ran on and without the machine's name, account or paths. A job that was not run is named there as not run. A fix that changes after its run is run again.
+The output is attached to the advisory, with the full commit it ran on and without the machine's name, account or paths. A fix that changes after its run is run again.
+
+**A check that failed.** Its log is read first. It may be run again alone only when the log shows a cause outside the change:
+
+- it was stopped by its time limit, with no error printed; or
+- the test has an open public issue that says it fails now and then; or
+- it fails the same way on the public `main` that was merged in, on the same machine.
+
+Both outputs are kept, the failed one and the repeat. Any other failure means that the fix is not ready: it is changed, and the whole pass is run again. A fix does not land while a check is red.
+
+**A check that was not run has not passed.** The output names it as not run, with the reason. The fix lands without it only when the architect writes on the advisory why that check cannot bear on the change. Step 2 of [section 6](#6-release) is then its first run.
+
+#### macOS
+
+Hosted runners are the only macOS this project runs, and a private fork gets none. So:
+
+- **A fix that changes nothing built only for macOS:** the two macOS commands are checks that were not run, as above, and the macOS job of step 2 of section 6 is their first run.
+- **A fix that changes code built only for macOS, the keychain store or a snapshot** needs a macOS run before it lands. No machine is set up for that, so the owner decides at that time which one it is.
 
 ## 5. Words in public, before publication
 
@@ -118,7 +159,7 @@ The diff itself is public once it lands, and people read diffs. The words only a
 
 Then, in this order:
 
-1. **The fix lands.** The architect merges it from the advisory's page. GitHub does not enforce the branch's rules on this merge, neither the required checks nor the reviews, so the architect checks first that the test output on the advisory is of exactly this commit, that all three reads are there, and that the commits are signed off.
+1. **The fix lands.** The architect merges it from the advisory's page. GitHub does not enforce the branch's rules on this merge, neither the required checks nor the reviews, so the architect checks first that the test output on the advisory is of exactly this commit, with no check red and a written reason for each one not run, that all three reads are there, and that the commits are signed off.
 2. **CI on `main` is green** for that commit, the macOS job included. If it is not, the repair is an ordinary pull request in neutral words, at once.
 3. **A patch release is cut** for each supported version (SECURITY.md, "Supported versions"), by the [release process](../engineering/release.md#release-process). An affected version that is no longer supported gets none; the advisory names the supported version to move to.
 4. **The release is checked where users get it:** the new version installs from each registry, and the reproduction no longer works on it.
