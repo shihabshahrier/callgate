@@ -1730,7 +1730,7 @@ fn dx_001_check_reads_at_most_the_size_limit() {
     // memory. The address-space limit keeps a failing implementation from
     // eating the machine's memory before the timeout kills it.
     let dir = tempfile::tempdir().expect("temporary directory");
-    let mut command = assert_cmd::Command::new("/bin/sh");
+    let mut command = std::process::Command::new("/bin/sh");
     command.args([
         "-c",
         r#"ulimit -v 4194304 && exec "$0" check /dev/zero"#,

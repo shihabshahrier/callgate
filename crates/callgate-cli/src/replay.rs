@@ -76,11 +76,7 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
     if let Err(message) = crate::reexec::without_env_secrets() {
         return fail(&Refusal::io(message), output);
     }
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-    {
+    let runtime = match crate::runtime::multi_thread_of(2) {
         Ok(runtime) => runtime,
         Err(error) => {
             return fail(
@@ -101,6 +97,11 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
             stop = crate::stop_signal() => Err(stop),
         }
     });
+    // The answer first: each write of it is flushed. Then `runtime`'s drop
+    // stops it without a wait for its threads (`crate::runtime`, #682).
+    // What can still run there then has nothing left to do for the replay,
+    // which writes nothing: the wait for its worker, already killed, and
+    // the read of the worker's stderr.
     match replayed {
         Ok(Ok(replayed)) => report(&replayed, output),
         Ok(Err(refusal)) => fail(&refusal, output),
