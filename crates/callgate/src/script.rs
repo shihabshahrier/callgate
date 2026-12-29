@@ -16096,6 +16096,35 @@ mod tests {
         assert_eq!(stopping.row().await, before, "the retry changed the row");
     }
 
+    /// #703: a variant's `instructions` reach a client that connects, in
+    /// `code` and in `hybrid` mode; none are given when it has none, as
+    /// today's two have.
+    #[tokio::test]
+    async fn dx_004_a_variants_instructions_reach_the_client() {
+        use crate::passthrough::{Hybrid, Passthrough};
+        use rmcp::ServerHandler as _;
+        let stopping = stopping_with_a_stored_run().await;
+        for told in [None, Some("Read the signature first.")] {
+            let code = || {
+                let mut mode = crate::code::CodeMode::new(
+                    stopping.calls.clone(),
+                    stopping.scripts.clone(),
+                    crate::prompts::Prompt::Compact,
+                );
+                assert_eq!(mode.instructions, None);
+                mode.instructions = told;
+                mode
+            };
+            let direct = Passthrough::new(stopping.calls.clone());
+            let surfaces: [Arc<dyn callgate_mcp::Surface>; 2] =
+                [Arc::new(code()), Arc::new(Hybrid::new(code(), direct))];
+            for surface in surfaces {
+                let front = callgate_mcp::FrontEnd::with_surface(surface);
+                assert_eq!(front.get_info().instructions.as_deref(), told);
+            }
+        }
+    }
+
     /// A of the architect's review of #388 at `52dd9d12`: a call the
     /// dispatcher refuses once its shutdown has begun is
     /// `server_unavailable` with cause `stopping`. Its text says callgate

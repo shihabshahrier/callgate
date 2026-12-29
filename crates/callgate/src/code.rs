@@ -80,7 +80,8 @@ pub(crate) struct CodeMode {
     calls: Arc<Calls>,
     scripts: Arc<Scripts>,
     tools: Vec<Tool>,
-    instructions: Option<&'static str>,
+    /// The variant's `instructions` (DX-004); a row sets others.
+    pub(crate) instructions: Option<&'static str>,
 }
 
 impl fmt::Debug for CodeMode {

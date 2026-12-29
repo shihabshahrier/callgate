@@ -16,9 +16,8 @@
 use std::process::Stdio;
 use std::time::Duration;
 
-use callgate_testkit::mock::connect_http;
 use callgate_testkit::stdio::{Scenario, StdioMock};
-use callgate_testkit::{Client, Revision};
+use callgate_testkit::{Client, Revision, connect_http};
 use rmcp::RoleClient;
 use rmcp::model::CallToolRequestParams;
 use rmcp::transport::IntoTransport;
@@ -249,7 +248,8 @@ fn without_descriptions(value: &Value) -> Value {
 }
 
 /// `value` with what differs between any two runs masked: each id's random
-/// part (26 characters of Crockford's base 32), and each time taken.
+/// part (26 characters of Crockford's base 32, 16 in a decision's), the keys
+/// made of them, and each time taken.
 fn masked(value: &Value) -> Value {
     match value {
         Value::Object(map) => map
@@ -257,6 +257,9 @@ fn masked(value: &Value) -> Value {
             .map(|(key, part)| {
                 let part = if key.ends_with("_ms") && part.is_number() {
                     json!("<ms>")
+                } else if key == "idempotency_key" && part.is_string() {
+                    // A hash of the run's id.
+                    json!("<key>")
                 } else {
                     masked(part)
                 };
@@ -270,7 +273,7 @@ fn masked(value: &Value) -> Value {
             let mut rest = text.as_str();
             while !rest.is_empty() {
                 let run = rest.find(|c| !is_id(c)).unwrap_or(rest.len());
-                if run == 26 {
+                if run == 26 || run == 16 {
                     out.push_str("<id>");
                 } else {
                     out.push_str(&rest[..run]);
@@ -335,7 +338,8 @@ async fn dx_004_compact_matches_its_golden_file() {
 /// nor a server by its tool's texts, `_meta` or result.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dx_004_nothing_but_the_config_chooses_the_variant() {
-    let served = Setup::new("compact").serve().await;
+    let setup = Setup::new("compact");
+    let served = setup.serve().await;
     let before = served.told().await;
     for (tool, arguments) in [
         (
@@ -388,7 +392,7 @@ async fn dx_004_a_variant_changes_no_answer_decision_or_record() {
             .iter()
             .map(|answer| &answer["structuredContent"]["code"])
             .collect();
-        assert_eq!(codes[1], "policy_denied", "{prompt}: {codes:?}");
+        assert_eq!(codes[1], "denied", "{prompt}: {codes:?}");
         assert_eq!(codes[2], "approval_pending", "{prompt}: {codes:?}");
         assert_eq!(codes[6], "approval_pending", "{prompt}: {codes:?}");
         drop(served);
@@ -409,7 +413,10 @@ async fn dx_004_a_variant_changes_no_answer_decision_or_record() {
     }
     assert!(seen[0].1.len() > 10, "{:?}", seen[0].1);
     assert_eq!(seen[0].0, seen[1].0, "the answers");
-    assert_eq!(seen[0].1, seen[1].1, "the journal");
+    assert_eq!(seen[0].1.len(), seen[1].1.len(), "the journal");
+    for (default, compact) in seen[0].1.iter().zip(&seen[1].1) {
+        assert_eq!(default, compact, "a journal record");
+    }
     assert_eq!(seen[0].2, seen[1].2, "the server's calls");
 }
 
@@ -518,7 +525,8 @@ fn dx_004_a_build_for_prompt_rounds_holds_the_words_the_package_check_reads() {
 /// The sentences of `compact` about finding a tool.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dx_004_what_compact_says_of_finding_a_tool_is_true() {
-    let served = Setup::new("compact").serve().await;
+    let setup = Setup::new("compact");
+    let served = setup.serve().await;
     let found = served.call("search_tools", json!({"query": "ping"})).await;
     assert!(
         text(&found).contains("svc.ping") && text(&found).contains("n: int"),
@@ -568,7 +576,8 @@ async fn dx_004_at_most_that_many_results_is_true() {
         many.args()
     );
     callgate_testkit::home::write_config(&dir.path().join("callgate.toml"), &config);
-    let served = Setup { dir, svc: many }.serve().await;
+    let setup = Setup { dir, svc: many };
+    let served = setup.serve().await;
     let found = served
         .call(
             "search_tools",
@@ -603,7 +612,8 @@ async fn dx_004_what_compact_says_of_one_call_is_true() {
 /// The sentences of `compact` about a script.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dx_004_what_compact_says_of_a_script_is_true() {
-    let served = Setup::new("compact").serve().await;
+    let setup = Setup::new("compact");
+    let served = setup.serve().await;
     // Every tool is a function, by keyword arguments only.
     let output = served.output("r = svc.ping(n=1)\nprint(r)").await;
     assert!(output.contains("pong"), "{output}");
@@ -643,7 +653,7 @@ async fn dx_004_what_compact_says_of_a_waiting_run_is_true() {
     let setup = Setup::new("compact");
     let served = setup.serve().await;
     let waits = served.run("print(svc.refund())").await;
-    let run_id = waits["structuredContent"]["run_id"]
+    let run_id = waits["structuredContent"]["details"]["run_id"]
         .as_str()
         .unwrap_or_else(|| panic!("a run id: {waits}"))
         .to_owned();
