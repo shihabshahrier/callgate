@@ -2620,6 +2620,71 @@ else:
         }
     }
 
+    /// The ruling on the SBOM (#575): a wheel that holds a file that is none
+    /// of the four binaries, the metadata and the license files is refused,
+    /// and the file is named. An SBOM is one, whoever wrote it.
+    #[test]
+    fn tru_004_verify_refuses_a_file_that_a_wheel_does_not_hold() {
+        let root = verify_root();
+        let kind = &KINDS[1];
+        let license: Vec<(&str, &str)> = kind
+            .required()
+            .into_iter()
+            .map(|file| (file, "<root>"))
+            .collect();
+        let failures = |members: &[(&str, &str)]| {
+            let dir = tempfile::tempdir().expect("an artifact directory");
+            let path = write_with(kind, root.path(), dir.path(), &license, members);
+            verify_failures(root.path(), &path)
+        };
+        let whole = [
+            ("callgate-0.0.1.data/scripts/callgate-worker", "a binary\n"),
+            (
+                "callgate-0.0.1.data/scripts/callgate-schema-worker.exe",
+                "a binary\n",
+            ),
+            (
+                "callgate-0.0.1.data/scripts/callgate-typecheck",
+                "a binary\n",
+            ),
+            ("callgate-0.0.1.dist-info/WHEEL", "Wheel-Version: 1.0\n"),
+            ("callgate-0.0.1.dist-info/RECORD", "\n"),
+        ];
+        assert_eq!(failures(&whole), Vec::<String>::new());
+        for stray in [
+            "callgate-0.0.1.dist-info/sboms/callgate-cli.cyclonedx.json",
+            "callgate-0.0.1.dist-info/sboms/auditwheel.cdx.json",
+            "callgate-0.0.1.dist-info/entry_points.txt",
+            "callgate-0.0.1.dist-info/licenses/README.md",
+            "callgate-0.0.1.data/scripts/callgate-bench",
+            "callgate-0.0.1.data/purelib/callgate.py",
+            "callgate-0.0.2.data/scripts/callgate",
+            "callgate.libs/libz.so.1",
+            "callgate/__init__.py",
+        ] {
+            let failures = failures(&[(stray, "{}\n")]);
+            assert!(
+                failures.len() == 1 && failures[0].contains(&format!(" holds {stray},")),
+                "{stray}: {failures:?}"
+            );
+        }
+        // A link is a file of the wheel too, though no license file.
+        let dir = tempfile::tempdir().expect("an artifact directory");
+        let link = "callgate-0.0.1.data/scripts/python3";
+        let path = write_odd(
+            kind,
+            root.path(),
+            dir.path(),
+            &kind.required(),
+            &[(link, "symlink", "/usr/bin/python3")],
+        );
+        let failures = verify_failures(root.path(), &path);
+        assert!(
+            failures.len() == 1 && failures[0].contains(&format!(" holds {link},")),
+            "{failures:?}"
+        );
+    }
+
     /// #451, ruling 4: the copy in an artifact that holds a binary is
     /// byte-equal to the root's; one that differs by a byte, or is empty,
     /// fails, naming the artifact and the file.
