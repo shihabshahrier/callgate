@@ -146,7 +146,14 @@ pub fn yaml_file(text: &str) -> Result<YamlFile, YamlShape> {
             return Err(lines());
         }
         indent = Some(column);
-        let end = offsets.byte(raw.end).ok_or_else(lines)?;
+        let mut end = offsets.byte(raw.end).ok_or_else(lines)?;
+        // A block scalar (`|`, `>`) ends, as the parser marks it, after the
+        // indentation of the line that follows it, which may be the next
+        // entry's key: back over those spaces to the line feed before them
+        // (found by `init_yaml_spans`).
+        while end > key && bytes[end - 1] == b' ' {
+            end -= 1;
+        }
         if end <= key {
             return Err(lines());
         }
