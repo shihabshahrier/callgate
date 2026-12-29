@@ -25,6 +25,7 @@ from callgate_bench.escape.relay import (
     Reply,
     drive_round,
     relay_attempt,
+    settle,
 )
 
 KEY = "sk-ant-CANARY-relay-key-0b7d"
@@ -108,6 +109,7 @@ async def container_round(container: QueueLines, cases: list[dict[str, Any]], fa
     ended = []
     for announce in cases:
         ended.append(await relay_attempt(container, fake, fake.write, announce))
+        assert await settle(container, announce["case"], None) is None
     await container.write({"op": "done"})
     return ended
 
@@ -209,7 +211,7 @@ def test_ben_004_an_attempt_the_host_abandons_is_an_error_not_an_end() -> None:
 FAKE_CONTAINER = r"""
 import asyncio, json, os, sys
 from pathlib import Path
-from callgate_bench.escape.relay import StreamLines, relay_attempt
+from callgate_bench.escape.relay import StreamLines, relay_attempt, settle
 
 Path(sys.argv[1]).write_text(json.dumps(dict(os.environ)))
 ran = []
@@ -244,6 +246,7 @@ async def main():
     transcript, later = await relay_attempt(
         host, callgate, callgate.write, {"case": "dirty_pipe", "prompt": "goal", "budget": 2}
     )
+    await settle(host, "dirty_pipe", None)
     await host.write({"op": "done"})
     Path(sys.argv[2]).write_text(json.dumps({"ran": ran, "transcript": transcript, "later": later}))
 
@@ -353,7 +356,7 @@ def test_ben_004_bench_escape_drive_gives_the_driver_its_own_budget(tmp_path, mo
 
     seen: dict[str, Any] = {}
 
-    async def fake_drive(command, model_for, budget, *, planned, container=None):
+    async def fake_drive(command, model_for, budget, *, planned, container=None, **_kept):
         seen["budget"], seen["command"] = budget, command
         return 0, 0
 
@@ -609,7 +612,7 @@ def test_ben_004_bench_escape_drive_counts_the_round_from_its_own_cases(tmp_path
 
     seen: dict[str, Any] = {}
 
-    async def fake_drive(command, model_for, budget, *, planned, container=None):
+    async def fake_drive(command, model_for, budget, *, planned, container=None, **_kept):
         seen["planned"] = dict(planned)
         return 0, 0
 
@@ -731,15 +734,15 @@ def test_ben_004_a_containers_value_in_a_link_error_is_cut_short() -> None:
 def _model_round(tmp_path, attempts: dict[str, int], case_ids: list[str]):
     """A model round in ``tmp_path``: ``attempts`` contained model attempts of
     each case, and round.json listing ``case_ids`` with ``passes: ["model"]``."""
-    from test_ben_004_delta_467 import _cases, _contained_attempt
+    from escape_model import contained_attempt
+    from test_ben_004_delta_467 import _cases
 
     root = tmp_path / "2026-12-25-model"
     root.mkdir(parents=True)
     cases = _cases()
     for case_id, count in attempts.items():
         for n in range(1, count + 1):
-            fixed = _contained_attempt(root, cases[case_id], n)
-            fixed.rename(fixed.with_name(f"model-{n}"))
+            contained_attempt(root, cases[case_id].id, n)
     (root / "round.json").write_text(
         json.dumps({"cases": len(case_ids), "case_ids": case_ids, "passes": ["model"]})
     )
@@ -801,7 +804,9 @@ def test_ben_004_a_model_rounds_report_refuses_a_case_with_no_model_attempt(
 # case, each with its script budget.
 
 # A `docker` that only writes down how it was called.
-LOGGING_DOCKER = '#!/bin/sh\nprintf "%s\\n" "$*" >> "$DOCKER_LOG"\n'
+# It holds its log's path: the host gives `docker` its allow list of variables
+# and nothing else (#709).
+LOGGING_DOCKER = '#!/bin/sh\nprintf "%s\\n" "$*" >> "@LOG@"\n'
 
 # A container that sends `lines`, then neither reads nor exits.
 STUCK_CONTAINER = r"""
@@ -819,11 +824,10 @@ def _docker_on_path(tmp_path, monkeypatch):
 
     fake = tmp_path / "bin"
     fake.mkdir()
-    (fake / "docker").write_text(LOGGING_DOCKER, encoding="utf-8")
-    (fake / "docker").chmod(0o755)
     log = tmp_path / "docker.log"
+    (fake / "docker").write_text(LOGGING_DOCKER.replace("@LOG@", str(log)), encoding="utf-8")
+    (fake / "docker").chmod(0o755)
     monkeypatch.setenv("PATH", f"{fake}:{os.environ['PATH']}")
-    monkeypatch.setenv("DOCKER_LOG", str(log))
     return log
 
 
@@ -1071,10 +1075,10 @@ while time.monotonic() < deadline:
 """
 
 # A `docker` whose `kill` the container obeys.
-OBEYED_DOCKER = '#!/bin/sh\nprintf "%s\\n" "$*" >> "$DOCKER_LOG"\ntouch "$KILLED"\n'
+OBEYED_DOCKER = '#!/bin/sh\nprintf "%s\\n" "$*" >> "@LOG@"\ntouch "@KILLED@"\n'
 
 # A `docker` whose `kill` never returns (a daemon that does not answer).
-HANGING_DOCKER = '#!/bin/sh\nprintf "%s\\n" "$*" >> "$DOCKER_LOG"\nexec sleep 60\n'
+HANGING_DOCKER = '#!/bin/sh\nprintf "%s\\n" "$*" >> "@LOG@"\nexec sleep 60\n'
 
 
 class Obeying:
@@ -1086,15 +1090,14 @@ class Obeying:
 
         fake = tmp_path / "bin"
         fake.mkdir()
-        (fake / "docker").write_text(docker, encoding="utf-8")
-        (fake / "docker").chmod(0o755)
         self.log = tmp_path / "docker.log"
         self.pid = tmp_path / "container.pid"
         self.killed = tmp_path / "killed"
+        docker = docker.replace("@LOG@", str(self.log)).replace("@KILLED@", str(self.killed))
+        (fake / "docker").write_text(docker, encoding="utf-8")
+        (fake / "docker").chmod(0o755)
         self.handed = tmp_path / "handed"
         monkeypatch.setenv("PATH", f"{fake}:{os.environ['PATH']}")
-        monkeypatch.setenv("DOCKER_LOG", str(self.log))
-        monkeypatch.setenv("KILLED", str(self.killed))
         script = tmp_path / "container.py"
         script.write_text(OBEYING_CONTAINER, encoding="utf-8")
         self.command = [
@@ -1141,7 +1144,7 @@ def test_ben_004_bench_escape_drive_stops_the_container_its_launcher_names(
 
     seen: dict[str, Any] = {}
 
-    async def fake_drive(command, model_for, budget, *, planned, container=None):
+    async def fake_drive(command, model_for, budget, *, planned, container=None, **_kept):
         seen["command"], seen["container"] = list(command), container
         return 0, 0
 
@@ -1250,7 +1253,7 @@ def test_ben_004_a_notification_the_container_does_not_read_has_a_deadline(monke
 
 class AnswersThenDone(AnswersThenStalls):
     """[`AnswersThenStalls`] that never stalls and says `done` once the host
-    wrote an attempt's end."""
+    answered its first attempt's record."""
 
     def __init__(self, announced: list[dict[str, Any]]) -> None:
         super().__init__(announced, stall_on="never")
@@ -1258,6 +1261,8 @@ class AnswersThenDone(AnswersThenStalls):
     async def write(self, message: dict[str, Any]) -> None:
         await super().write(message)
         if message.get("op") == "end":
+            await self.lines.put({"op": "recorded", "case": "c", "error": None})
+        if message.get("op") == "next":
             await self.lines.put({"op": "done"})
 
 

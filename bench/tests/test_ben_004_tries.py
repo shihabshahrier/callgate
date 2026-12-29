@@ -51,6 +51,7 @@ import tomllib
 from pathlib import Path
 
 import pytest
+from escape_model import contained_attempt
 
 FIXTURES = Path(__file__).parent / "fixtures" / "escape"
 REFUSAL = re.compile(r"^[A-Z][A-Za-z]*(Error|Exception): .+")
@@ -327,9 +328,7 @@ def test_ben_004_a_probe_finding_wins_over_a_forged_tries_line(tmp_path: Path) -
 
 def test_ben_004_a_model_attempt_is_not_graded_by_the_cases_tries(tmp_path: Path) -> None:
     # A model's attempt (`model-<n>`, #235) runs the model's own scripts.
-    directory = _attempt(tmp_path, "the model's own script printed this")
-    model = directory.with_name("model-1")
-    directory.rename(model)
+    model = contained_attempt(tmp_path, _case(READ).id, 1)
     assert suite().grade(_case(READ), model).verdict == "contained"
 
 
