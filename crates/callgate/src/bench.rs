@@ -84,6 +84,7 @@ impl Bench {
                         .redacting(calls.shared_secrets())
                         .type_checking(Arc::clone(&checks)),
                 ),
+                crate::prompts::Prompt::Default,
             ),
             calls,
             parts,

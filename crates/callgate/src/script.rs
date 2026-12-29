@@ -15173,7 +15173,8 @@ mod tests {
 
     #[test]
     fn exe_004_answers_match_the_declared_output_schema() {
-        let tool = crate::code::meta_tools()
+        let tool = crate::prompts::Prompt::Default
+            .meta_tools()
             .into_iter()
             .find(|tool| tool.name == "execute_code")
             .expect("execute_code");
@@ -16081,7 +16082,11 @@ mod tests {
         use crate::approvals::Resume as _;
         let stopping = stopping_with_a_stored_run().await;
         let before = stopping.row().await;
-        let mode = crate::code::CodeMode::new(stopping.calls.clone(), stopping.scripts.clone());
+        let mode = crate::code::CodeMode::new(
+            stopping.calls.clone(),
+            stopping.scripts.clone(),
+            crate::prompts::Prompt::Default,
+        );
         let replay = mode
             .claim(&stopping.run_id, "apr_00001")
             .await

@@ -343,6 +343,7 @@ impl Service {
     /// `redaction`, so what logs can redact them too (#103).
     pub async fn start_with(loaded: Loaded, redaction: Redaction) -> Result<Service, ServeError> {
         let expose = loaded.expose;
+        let prompt = loaded.prompt;
         // Every default applied once, as `config::effective` shows it (#197).
         let resolved = crate::config::resolve(&loaded);
         let limits = resolved.script;
@@ -419,11 +420,11 @@ impl Service {
                     // outputs, for a script to read (DAT-002).
                     let outputs = scripts.outputs().clone();
                     Arc::new(Hybrid::new(
-                        CodeMode::new(calls.clone(), scripts),
+                        CodeMode::new(calls.clone(), scripts, prompt),
                         Passthrough::hybrid(calls, outputs),
                     ))
                 } else {
-                    Arc::new(CodeMode::new(calls, scripts))
+                    Arc::new(CodeMode::new(calls, scripts, prompt))
                 }
             }
         };

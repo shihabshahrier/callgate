@@ -131,6 +131,10 @@ name = "counted"
 harness = false
 
 [features]
+# Takes a prompt variant that is not measured yet (DX-004, #703), for the
+# round that measures it. No shipped build has it: `cargo xtask package`
+# refuses a binary that does.
+unmeasured-prompts = []
 # OpenTelemetry export (JRN-006), on in release builds (ruling OQ1 on #223).
 # Without it, `check` refuses a set `[telemetry] otlp_endpoint`.
 default = ["telemetry"]
