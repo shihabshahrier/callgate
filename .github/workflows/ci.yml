@@ -514,13 +514,15 @@ jobs:
   site:
     name: site
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Measure the disk use from here (#534)
+        run: bash .github/scripts/disk-use.sh start
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
@@ -537,6 +539,9 @@ jobs:
           path: target/site/book
           if-no-files-found: error
           retention-days: 7
+      - name: Peak disk use
+        if: always()
+        run: bash .github/scripts/disk-use.sh report
 
   # The Rust tests, from the build job's archive, one hash partition per
   # shard. nextest.toml's setup scripts run cargo build, so a shard runs a
@@ -544,7 +549,7 @@ jobs:
   # fails a changed or a new snapshot and lists the snapshots it asserted;
   # `pass` fails a committed one that no shard asserted.
   test:
-    needs: [build, fmt, deny, advisories, conformance, protected-diff, zizmor, dco, changelog]
+    needs: [build, fmt, deny, advisories, conformance, protected-diff, zizmor, dco, changelog, site]
     if: ${{ !cancelled() && needs.build.result == 'success' }}
     name: test (${{ matrix.shard }}/${{ strategy.job-total }})
     strategy:
@@ -608,7 +613,7 @@ jobs:
   # The harness tests not marked `serial`, one shard per job, each on
   # several workers (#532).
   bench:
-    needs: [build, fmt, deny, advisories, conformance, protected-diff, zizmor, dco, changelog]
+    needs: [build, fmt, deny, advisories, conformance, protected-diff, zizmor, dco, changelog, site]
     if: ${{ !cancelled() && needs.build.result == 'success' }}
     name: bench (${{ matrix.shard }}/${{ strategy.job-total }})
     strategy:
@@ -648,7 +653,7 @@ jobs:
   # The `serial` harness tests (#532), one at a time on each runner, split
   # over runners so no two share a machine.
   bench-serial:
-    needs: [build, fmt, deny, advisories, conformance, protected-diff, zizmor, dco, changelog]
+    needs: [build, fmt, deny, advisories, conformance, protected-diff, zizmor, dco, changelog, site]
     if: ${{ !cancelled() && needs.build.result == 'success' }}
     name: bench serial (${{ matrix.shard }}/${{ strategy.job-total }})
     strategy:

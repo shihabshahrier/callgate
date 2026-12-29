@@ -1037,9 +1037,7 @@ fn link_problem(
     if !present.contains(target.as_str()) {
         return Some(format!("{link}: no {target} in the site"));
     }
-    let Some(fragment) = fragment.filter(|f| !f.is_empty()) else {
-        return None;
-    };
+    let fragment = fragment.filter(|f| !f.is_empty())?;
     let ids = if target == file {
         Some(&scan.ids)
     } else {
