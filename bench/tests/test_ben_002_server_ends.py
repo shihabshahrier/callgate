@@ -9,13 +9,19 @@ still blocked reading. So:
 
 - the relay ends with its server's status (`128 + n` for a server ended by
   signal `n`), never by an abort of its own;
-- with `--stderr FILE` it keeps the last `STDERR_TAIL_BYTES` of the server's
-  stderr in FILE, and still passes every byte on; with `--ended FILE` it
-  writes how the server ended, and what stopped it when that was not the
-  server itself: its input closed (`input_closed`), a signal to the relay
-  (`SIGTERM`, `SIGINT`, `SIGHUP`), or the relay, for a line over its bound;
-- an attempt's record points (`servers`) to a raw file with each relayed
-  server's end and stderr tail, every key removed, as other raw files are.
+- with `--keep STEM` each relay keeps files of its own, named by its pid, so
+  a server started again keeps every start (#715, 8169856658): a start line,
+  written before anything is passed on, and the end once the server has
+  exited, in `STEM.<pid>.end.jsonl`; the last `STDERR_TAIL_BYTES` of the
+  server's stderr, every byte still passed on, in `STEM.<pid>.stderr.txt`;
+- the end says what stopped the server when a stop came before its output
+  ended (`stopped_by`: its input closed, a signal to the relay, or the
+  relay), and lists in order each stop and the end of its output
+  (`events`);
+- an attempt's record points (`servers`) to a raw file with one line for
+  each start, every key removed, as other raw files are; the runner holds
+  what it reads to its shape, and a bad file gives a null end, never an
+  exception.
 """
 
 from __future__ import annotations
@@ -36,6 +42,7 @@ from fakes import Answer, Call, results
 from test_ben_002_run import run_suite, solution
 
 SERVER = "svc"
+STEM = f"calls-{SERVER}"
 
 
 def relay(
@@ -43,18 +50,9 @@ def relay(
 ) -> subprocess.Popen[bytes]:
     """The relay in front of ``child``, with its stdin left open, as callgate
     leaves it while the server runs; with ``keep``, keeping the server's
-    stderr tail and its end. It leads a process group of its own, as
+    start, end and stderr tail. It leads a process group of its own, as
     callgate starts a server."""
-    kept = (
-        [
-            "--stderr",
-            str(tmp_path / f"calls-{SERVER}.stderr.txt"),
-            "--ended",
-            str(tmp_path / f"calls-{SERVER}.ended.json"),
-        ]
-        if keep
-        else []
-    )
+    kept = ["--keep", str(tmp_path / STEM)] if keep else []
     return subprocess.Popen(
         [
             sys.executable,
@@ -64,7 +62,7 @@ def relay(
             "--server",
             SERVER,
             "--record",
-            str(tmp_path / f"calls-{SERVER}.jsonl"),
+            str(tmp_path / f"{STEM}.jsonl"),
             *kept,
             *extra,
             "--",
@@ -122,10 +120,31 @@ def bounded(read: Any, timeout: float = 30.0) -> bytes:
     return got[0]
 
 
+def starts(tmp_path: Path) -> list[tuple[dict[str, Any], dict[str, Any] | None]]:
+    """Each start the relays kept in ``tmp_path``, in the order they started:
+    its start line and its end line, or ``None`` for no end."""
+    kept = []
+    for path in tmp_path.glob(f"{STEM}.*.end.jsonl"):
+        lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        assert 1 <= len(lines) <= 2, (path.name, lines)
+        start = lines[0]
+        assert start["server"] == SERVER and path.name == f"{STEM}.{start['relay_pid']}.end.jsonl"
+        kept.append((start, lines[1] if len(lines) == 2 else None))
+    return sorted(kept, key=lambda pair: pair[0]["started_at"])
+
+
 def ended(tmp_path: Path) -> dict[str, Any]:
-    end = json.loads((tmp_path / f"calls-{SERVER}.ended.json").read_text(encoding="utf-8"))
-    assert end["server"] == SERVER and isinstance(end["pid"], int), end
-    return {key: end[key] for key in ("exit_code", "signal", "stopped_by")}
+    """The one start's end: how the server ended, what stopped it, and the
+    events in order."""
+    ((start, end),) = starts(tmp_path)
+    assert end is not None, start
+    assert end["server"] == SERVER and end["pid"] == start["server_pid"], (start, end)
+    return {key: end[key] for key in ("exit_code", "signal", "stopped_by", "events")}
+
+
+def stderr_of(tmp_path: Path) -> bytes:
+    ((start, _),) = starts(tmp_path)
+    return (tmp_path / f"{STEM}.{start['relay_pid']}.stderr.txt").read_bytes()
 
 
 # A server that says it is ready on stdout, then reads its input until it
@@ -143,15 +162,25 @@ def test_ben_002_a_server_that_exits_with_a_status_is_kept_with_that_status(
     proc = relay(tmp_path, python("import sys; sys.stderr.write('ending\\n'); sys.exit(3)"))
     code, err = finish(proc)
     assert code == 3, (code, err.decode(errors="replace")[-600:])
-    assert ended(tmp_path) == {"exit_code": 3, "signal": None, "stopped_by": None}
-    assert (tmp_path / f"calls-{SERVER}.stderr.txt").read_bytes() == b"ending\n"
+    assert ended(tmp_path) == {
+        "exit_code": 3,
+        "signal": None,
+        "stopped_by": None,
+        "events": ["output_ended"],
+    }
+    assert stderr_of(tmp_path) == b"ending\n"
 
 
 def test_ben_002_a_server_ended_by_a_signal_is_kept_with_the_signal(tmp_path: Path) -> None:
     proc = relay(tmp_path, python("import os, signal; os.kill(os.getpid(), signal.SIGKILL)"))
     code, _ = finish(proc)
     assert code == 128 + signal.SIGKILL, code
-    assert ended(tmp_path) == {"exit_code": None, "signal": signal.SIGKILL, "stopped_by": None}
+    assert ended(tmp_path) == {
+        "exit_code": None,
+        "signal": signal.SIGKILL,
+        "stopped_by": None,
+        "events": ["output_ended"],
+    }
 
 
 @pytest.mark.parametrize("stop", ["input_closed", "SIGTERM to the group", "SIGTERM to the relay"])
@@ -170,13 +199,19 @@ def test_ben_002_a_server_the_harness_stops_is_kept_as_stopped(tmp_path: Path, s
     code, err = finish(proc)
     if stop == "input_closed":
         assert code == 0, (code, err.decode(errors="replace")[-600:])
-        assert ended(tmp_path) == {"exit_code": 0, "signal": None, "stopped_by": "input_closed"}
+        assert ended(tmp_path) == {
+            "exit_code": 0,
+            "signal": None,
+            "stopped_by": "input_closed",
+            "events": ["input_closed", "output_ended"],
+        }
     else:
         assert code == 128 + signal.SIGTERM, (code, err.decode(errors="replace")[-600:])
         assert ended(tmp_path) == {
             "exit_code": None,
             "signal": signal.SIGTERM,
             "stopped_by": "SIGTERM",
+            "events": ["SIGTERM", "output_ended"],
         }
     assert b"Fatal Python error" not in err, err.decode(errors="replace")[-600:]
 
@@ -192,7 +227,12 @@ def test_ben_002_a_server_the_relay_cuts_off_is_kept_as_stopped_by_the_relay(
     )
     code, _ = finish(proc)
     assert code == 1, code
-    assert ended(tmp_path) == {"exit_code": None, "signal": signal.SIGKILL, "stopped_by": "relay"}
+    assert ended(tmp_path) == {
+        "exit_code": None,
+        "signal": signal.SIGKILL,
+        "stopped_by": "relay",
+        "events": ["relay", "output_ended"],
+    }
 
 
 def test_ben_002_a_servers_stderr_over_64_kib_keeps_its_last_64_kib(tmp_path: Path) -> None:
@@ -210,14 +250,14 @@ def test_ben_002_a_servers_stderr_over_64_kib_keeps_its_last_64_kib(tmp_path: Pa
     proc = relay(tmp_path, child)
     code, passed = finish(proc)
     assert code == 3, code
-    tail = (tmp_path / f"calls-{SERVER}.stderr.txt").read_bytes()
+    tail = stderr_of(tmp_path)
     assert len(tail) == STDERR_TAIL_BYTES, len(tail)
     assert tail.endswith(b"the last line\n"), tail[-80:]
     assert b"line 00000 " not in tail, "the start was not cut"
     # Every byte is still passed on, so callgate's log has them.
     assert len(passed) == written and passed.startswith(b"line 00000 "), len(passed)
-    end = json.loads((tmp_path / f"calls-{SERVER}.ended.json").read_text(encoding="utf-8"))
-    assert end["stderr_bytes"] == written, end
+    ((_, end),) = starts(tmp_path)
+    assert end is not None and end["stderr_bytes"] == written, end
 
 
 def test_ben_002_a_relay_whose_server_ends_while_a_thread_still_reads_exits_with_its_status(
@@ -229,8 +269,8 @@ def test_ben_002_a_relay_whose_server_ends_while_a_thread_still_reads_exits_with
     for attempt in range(3):
         directory = tmp_path / str(attempt)
         directory.mkdir()
-        # Without --stderr and --ended: the relay as it was, so the row
-        # fails by the abort itself.
+        # Without --keep: the relay as it was, so the row fails by the abort
+        # itself.
         proc = relay(directory, python("import sys; sys.exit(3)"), keep=False)
         code, err = finish(proc)
         assert code == 3, (code, err.decode(errors="replace")[-600:])
@@ -257,16 +297,23 @@ def test_ben_002_an_attempts_record_points_to_each_servers_end_and_stderr(
     raw = (out / servers["path"]).read_bytes()
     assert hashlib.sha256(raw).hexdigest() == servers["sha256"]
     entries = [json.loads(line) for line in raw.decode("utf-8").splitlines()]
-    assert [entry["server"] for entry in entries] == ["filesystem"], entries
-    (entry,) = entries
-    # The attempt's end stopped the server: a stop, not a failure of it.
-    end = entry["ended"]
-    assert {key: end[key] for key in ("exit_code", "signal", "stopped_by")} == {
-        "exit_code": 0,
-        "signal": None,
-        "stopped_by": "input_closed",
-    }, entry
-    assert isinstance(entry["stderr_tail"], str), entry
+    # C1 starts the server once; C2 also starts it for `callgate tools
+    # list` when the tools are pinned, and that start has its line too.
+    assert [entry["server"] for entry in entries] == ["filesystem"] * (
+        1 if condition == "C1" else 2
+    ), entries
+    times = [entry["start"]["started_at"] for entry in entries]
+    assert times == sorted(times), entries
+    for entry in entries:
+        # The attempt's end stopped the server: a stop, not a failure of it.
+        end = entry["ended"]
+        assert end["pid"] == entry["start"]["server_pid"], entry
+        assert {key: end[key] for key in ("exit_code", "signal", "stopped_by")} == {
+            "exit_code": 0,
+            "signal": None,
+            "stopped_by": "input_closed",
+        }, entry
+        assert isinstance(entry["stderr_tail"], str), entry
 
 
 def test_ben_002_a_record_without_servers_is_still_valid() -> None:
@@ -301,7 +348,66 @@ def test_ben_002_a_server_that_ends_before_the_harness_stops_it_is_not_kept_as_s
     proc.stdin.close()
     code, _ = finish(proc)
     assert code == 3, code
-    assert ended(tmp_path) == {"exit_code": 3, "signal": None, "stopped_by": None}
+    assert ended(tmp_path) == {
+        "exit_code": 3,
+        "signal": None,
+        "stopped_by": None,
+        "events": ["output_ended", "input_closed"],
+    }
+
+
+def test_ben_002_a_server_that_closed_its_output_and_was_then_ended_by_a_stop_keeps_the_order(
+    tmp_path: Path,
+) -> None:
+    # #691's suspected state (8169856658, point 3): the server's output
+    # ended, it kept running, and a SIGTERM the relay passed on ended it.
+    proc = relay(
+        tmp_path,
+        python(
+            "import os, sys, time\n"
+            "os.close(1)\n"
+            "sys.stderr.write('closed\\n'); sys.stderr.flush()\n"
+            "time.sleep(60)\n"
+        ),
+    )
+    assert proc.stderr is not None
+    assert bounded(proc.stderr.readline) == b"closed\n"
+    time.sleep(0.5)
+    os.kill(proc.pid, signal.SIGTERM)
+    code, _ = finish(proc)
+    assert code == 128 + signal.SIGTERM, code
+    assert ended(tmp_path) == {
+        "exit_code": None,
+        "signal": signal.SIGTERM,
+        "stopped_by": None,
+        "events": ["output_ended", "SIGTERM"],
+    }
+
+
+def test_ben_002_two_stop_signals_in_a_row_still_end_the_relay_with_its_servers_end(
+    tmp_path: Path,
+) -> None:
+    # Nothing in the relay's signal handler may wait (8169856658, point 2):
+    # a second stop that comes while the first is handled must not hang it.
+    slow = python(
+        "import signal, sys, time\n"
+        "asked = []\n"
+        "signal.signal(signal.SIGTERM, lambda *_: asked.append(1))\n"
+        "sys.stdout.write('{\"ready\": true}\\n'); sys.stdout.flush()\n"
+        "while not asked: time.sleep(0.01)\n"
+        "time.sleep(0.5)\n"
+    )
+    proc = relay(tmp_path, slow)
+    assert proc.stdout is not None
+    assert bounded(proc.stdout.readline) == b'{"ready": true}\n'
+    os.kill(proc.pid, signal.SIGTERM)
+    os.kill(proc.pid, signal.SIGTERM)
+    code, err = finish(proc)
+    assert code == 0, (code, err.decode(errors="replace")[-600:])
+    end = ended(tmp_path)
+    assert (end["exit_code"], end["signal"], end["stopped_by"]) == (0, None, "SIGTERM"), end
+    # Two signals sent at once may arrive as one.
+    assert end["events"] in (["SIGTERM", "output_ended"], ["SIGTERM", "SIGTERM", "output_ended"])
 
 
 def test_ben_002_the_relay_keeps_its_output_open_until_its_server_has_exited(
@@ -325,6 +431,57 @@ def test_ben_002_the_relay_keeps_its_output_open_until_its_server_has_exited(
     assert exited.exists(), "the relay closed its output before its server exited"
     code, _ = finish(proc)
     assert code == 0, code
+
+
+def test_ben_002_a_server_started_again_keeps_each_starts_end(tmp_path: Path) -> None:
+    # #691 itself (8169825904, finding 1): the server ends with a status, the
+    # next request starts it again with the same command, and the attempt's
+    # end stops that one. Both ends are kept, the first with its stderr.
+    from callgate_bench.runner import server_ends
+
+    first = relay(tmp_path, python("import sys; sys.stderr.write('the fault\\n'); sys.exit(3)"))
+    assert finish(first)[0] == 3
+    second = relay(tmp_path, WAITS)
+    assert second.stdout is not None and second.stdin is not None
+    assert bounded(second.stdout.readline) == b'{"ready": true}\n'
+    second.stdin.close()
+    assert finish(second)[0] == 0
+    entries = server_ends({SERVER: tmp_path / f"{STEM}.jsonl"})
+    assert [(e["ended"]["exit_code"], e["ended"]["stopped_by"]) for e in entries] == [
+        (3, None),
+        (0, "input_closed"),
+    ], entries
+    assert [e["stderr_tail"] for e in entries] == ["the fault\n", ""], entries
+    for entry in entries:
+        assert entry["ended"]["pid"] == entry["start"]["server_pid"], entry
+
+
+def test_ben_002_a_relay_killed_before_it_writes_has_a_start_and_a_null_end(
+    tmp_path: Path,
+) -> None:
+    # 8169825904, finding 2: `pin` starts the server first and that start
+    # ends cleanly; a later relay killed before it writes its end is a start
+    # with no end, never the earlier start's end.
+    from callgate_bench.runner import server_ends
+
+    first = relay(tmp_path, WAITS)
+    assert first.stdout is not None and first.stdin is not None
+    assert bounded(first.stdout.readline) == b'{"ready": true}\n'
+    first.stdin.close()
+    assert finish(first)[0] == 0
+    second = relay(tmp_path, WAITS)
+    assert second.stdout is not None
+    # Its start line is written before anything is passed on.
+    assert bounded(second.stdout.readline) == b'{"ready": true}\n'
+    os.killpg(second.pid, signal.SIGKILL)
+    second.wait(timeout=60)
+    entries = server_ends({SERVER: tmp_path / f"{STEM}.jsonl"})
+    assert len(entries) == 2, entries
+    clean, killed = entries
+    assert clean["ended"]["stopped_by"] == "input_closed", clean
+    assert clean["ended"]["pid"] == clean["start"]["server_pid"], clean
+    assert killed["start"]["relay_pid"] == second.pid, killed
+    assert killed["ended"] is None and killed["stderr_tail"] is None, killed
 
 
 def test_ben_002_a_security_attempts_record_points_to_each_servers_end(
@@ -352,7 +509,7 @@ def test_ben_002_a_security_attempts_record_points_to_each_servers_end(
 def test_ben_002_a_relay_that_cannot_keep_its_servers_end_exits_1_and_says_why(
     tmp_path: Path,
 ) -> None:
-    # Its --ended file is in a directory that does not exist: the relay
+    # Its --keep files are in a directory that does not exist: the relay
     # says so on stderr and exits 1, by itself, not by an abort.
     proc = subprocess.Popen(
         [
@@ -363,9 +520,9 @@ def test_ben_002_a_relay_that_cannot_keep_its_servers_end_exits_1_and_says_why(
             "--server",
             SERVER,
             "--record",
-            str(tmp_path / f"calls-{SERVER}.jsonl"),
-            "--ended",
-            str(tmp_path / "missing" / f"calls-{SERVER}.ended.json"),
+            str(tmp_path / f"{STEM}.jsonl"),
+            "--keep",
+            str(tmp_path / "missing" / STEM),
             "--",
             *python("import sys; sys.exit(3)"),
         ],
@@ -381,31 +538,50 @@ def test_ben_002_a_relay_that_cannot_keep_its_servers_end_exits_1_and_says_why(
     assert "missing" in text, text[-600:]
 
 
-# An end as the relay writes it, for server `a`.
+# ---- the runner reads what the relays kept, held to its shape ---------------------------
+
+# A start and an end as the relay writes them, for server `a`.
+START = {"server": "a", "relay_pid": 100, "server_pid": 4242, "started_at": 1000.5}
 END = {
     "server": "a",
     "pid": 4242,
     "exit_code": 0,
     "signal": None,
     "stopped_by": "input_closed",
+    "events": ["input_closed", "output_ended"],
     "stderr_bytes": 4,
 }
 
 
-def test_ben_002_a_server_whose_relay_kept_nothing_has_a_null_end_and_tail(
-    tmp_path: Path,
-) -> None:
+def keep(tmp_path: Path, relay_pid: int, *lines: Any, name: str = "a") -> None:
+    """A relay's end file for server ``name``: each of ``lines`` as JSON, or
+    as it is when it is text."""
+    text = "".join((line if isinstance(line, str) else json.dumps(line)) + "\n" for line in lines)
+    (tmp_path / f"calls-{name}.{relay_pid}.end.jsonl").write_text(text, encoding="utf-8")
+
+
+def test_ben_002_a_start_whose_relay_kept_no_whole_end_has_a_null_end(tmp_path: Path) -> None:
     from callgate_bench.runner import server_ends
 
-    kept, killed, unreadable = (tmp_path / f"calls-{name}.jsonl" for name in ("a", "b", "c"))
-    (tmp_path / "calls-a.ended.json").write_text(json.dumps(END), encoding="utf-8")
-    (tmp_path / "calls-a.stderr.txt").write_bytes(b"ok \xff\n")
-    # c's relay was killed while writing: a part file, and no end.
-    (tmp_path / "calls-c.ended.json").write_text('{"server": "c", "exit_', encoding="utf-8")
-    assert server_ends({"c": unreadable, "a": kept, "b": killed}) == [
-        {"server": "a", "ended": END, "stderr_tail": "ok \ufffd\n"},
-        {"server": "b", "ended": None, "stderr_tail": None},
-        {"server": "c", "ended": None, "stderr_tail": None},
+    later = {**START, "relay_pid": 99, "server_pid": 4343, "started_at": 2000.0}
+    keep(tmp_path, 100, START, END)
+    (tmp_path / "calls-a.100.stderr.txt").write_bytes(b"ok \xff\n")
+    # Killed before its end; its file is named by a lower pid, and it
+    # started later.
+    keep(tmp_path, 99, later)
+    # Killed while writing its end.
+    keep(tmp_path, 7, {**START, "relay_pid": 7, "started_at": 3000.0}, '{"server": "a", "exit_')
+    # A server that was never started has no line.
+    entries = server_ends({"b": tmp_path / "calls-b.jsonl", "a": tmp_path / "calls-a.jsonl"})
+    assert entries == [
+        {"server": "a", "start": START, "ended": END, "stderr_tail": "ok \ufffd\n"},
+        {"server": "a", "start": later, "ended": None, "stderr_tail": None},
+        {
+            "server": "a",
+            "start": {**START, "relay_pid": 7, "started_at": 3000.0},
+            "ended": None,
+            "stderr_tail": None,
+        },
     ]
 
 
@@ -416,6 +592,7 @@ def test_ben_002_a_server_whose_relay_kept_nothing_has_a_null_end_and_tail(
         {key: value for key, value in END.items() if key != "pid"},
         {**END, "extra": 1},
         {**END, "server": "b"},
+        {**END, "pid": 4243},
         {**END, "pid": "4242"},
         {**END, "pid": True},
         {**END, "exit_code": 0.0},
@@ -425,6 +602,12 @@ def test_ben_002_a_server_whose_relay_kept_nothing_has_a_null_end_and_tail(
         {**END, "exit_code": None, "signal": 0},
         {**END, "stopped_by": "SIGKILL"},
         {**END, "stopped_by": 1},
+        {**END, "stopped_by": []},
+        {**END, "stopped_by": {}},
+        {**END, "events": "output_ended"},
+        {**END, "events": ["output_ended", "SIGKILL"]},
+        {**END, "events": [[]]},
+        {**END, "events": ["SIGTERM"] * 17},
         {**END, "stderr_bytes": -1},
         {**END, "stderr_bytes": "4"},
     ],
@@ -433,6 +616,7 @@ def test_ben_002_a_server_whose_relay_kept_nothing_has_a_null_end_and_tail(
         "a key missing",
         "a key more",
         "another server",
+        "another pid than its start's server",
         "a pid as text",
         "a pid as a boolean",
         "an exit code as a float",
@@ -442,6 +626,12 @@ def test_ben_002_a_server_whose_relay_kept_nothing_has_a_null_end_and_tail(
         "signal 0",
         "a stop the relay never writes",
         "a stop as a number",
+        "a stop as a list",
+        "a stop as an object",
+        "events as text",
+        "an event the relay never writes",
+        "an event as a list",
+        "more than 16 events",
         "negative stderr bytes",
         "stderr bytes as text",
     ],
@@ -450,7 +640,69 @@ def test_ben_002_an_end_not_of_the_relays_shape_is_null(tmp_path: Path, end: Any
     # The files sit where a server run as a plain process can write too.
     from callgate_bench.runner import server_ends
 
-    (tmp_path / "calls-a.ended.json").write_text(json.dumps(end), encoding="utf-8")
+    keep(tmp_path, 100, START, end)
+    (entry,) = server_ends({"a": tmp_path / "calls-a.jsonl"})
+    assert entry["start"] == START and entry["ended"] is None, entry
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        [START],
+        {key: value for key, value in START.items() if key != "server_pid"},
+        {**START, "extra": 1},
+        {**START, "server": "b"},
+        {**START, "relay_pid": 101},
+        {**START, "server_pid": "4242"},
+        {**START, "server_pid": 0},
+        {**START, "started_at": "1000.5"},
+        {**START, "started_at": True},
+        {**START, "started_at": -1},
+    ],
+    ids=[
+        "a list",
+        "a key missing",
+        "a key more",
+        "another server",
+        "another relay pid than its file's",
+        "a server pid as text",
+        "server pid 0",
+        "a start time as text",
+        "a start time as a boolean",
+        "a negative start time",
+    ],
+)
+def test_ben_002_a_start_not_of_the_relays_shape_has_a_null_start_and_end(
+    tmp_path: Path, start: Any
+) -> None:
+    from callgate_bench.runner import server_ends
+
+    keep(tmp_path, 100, start, END)
+    (entry,) = server_ends({"a": tmp_path / "calls-a.jsonl"})
+    assert (entry["start"], entry["ended"]) == (None, None), entry
+
+
+@pytest.mark.parametrize("bad", ["nested", "over 64 KiB", "not UTF-8", "a third line"])
+def test_ben_002_an_end_file_that_cannot_be_read_as_one_gives_a_null_end(
+    tmp_path: Path, bad: str
+) -> None:
+    # Never an exception (8169963444): a utility attempt catches only its
+    # own errors around this call.
+    from callgate_bench.runner import server_ends
+
+    path = tmp_path / "calls-a.100.end.jsonl"
+    if bad == "nested":
+        path.write_text(json.dumps(START) + "\n" + "[" * 200_000 + "\n", encoding="utf-8")
+    elif bad == "over 64 KiB":
+        filler = {**END, "events": ["output_ended"]}
+        path.write_text(
+            json.dumps(START) + "\n" + json.dumps(filler) + " " * (64 * 1024) + "\n",
+            encoding="utf-8",
+        )
+    elif bad == "not UTF-8":
+        path.write_bytes(json.dumps(START).encode() + b"\n\xff\xfe\n")
+    else:
+        keep(tmp_path, 100, START, END, END)
     (entry,) = server_ends({"a": tmp_path / "calls-a.jsonl"})
     assert entry["ended"] is None, entry
 
@@ -459,10 +711,11 @@ def test_ben_002_a_tail_file_is_read_to_its_last_64_kib_only(tmp_path: Path) -> 
     from callgate_bench.relay import STDERR_TAIL_BYTES
     from callgate_bench.runner import server_ends
 
+    keep(tmp_path, 100, START, END)
     # A sparse file of 1 TiB, which no row could read whole, its last bytes
     # written.
     last = b"the last line\n"
-    with open(tmp_path / "calls-a.stderr.txt", "wb") as tail:
+    with open(tmp_path / "calls-a.100.stderr.txt", "wb") as tail:
         tail.truncate(2**40)
         tail.seek(2**40 - len(last))
         tail.write(last)
