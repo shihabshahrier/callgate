@@ -12,8 +12,8 @@ The export holds ``results.jsonl``, ``manifest.json`` and ``regrade.jsonl``
 as they are, and each record's transcript at its own path, every line that
 is not a tool's kept byte for byte. Nothing else of ``raw/`` goes with it:
 the journal export, the server-call log, the suite's state, ``egress/``,
-``postgres.json`` and ``stderr.log`` stay on the box (point 3), which
-``export.json`` lists.
+``postgres.json``, ``stderr.log`` and the servers' ends and stderr tails
+(``servers``, #707) stay on the box (point 3), which ``export.json`` lists.
 """
 
 from __future__ import annotations

@@ -474,6 +474,16 @@ async fn app_009_the_window_picks_runs_by_their_start() {
     "reason": "wrong_type"})), ("decision", json!({"at_ms": T0, "sequence": 1, "verdict": "deny",
     "tool": "crm.refund", "rules": ["ask-refunds"], "code": "approval_expired",
     "approval_id": "apr_1"}))], true, (1, 1, 0))]
+// An answer whose token authorized nothing leaves its request pending; the
+// request then expires, and is that one request.
+#[case::a_refused_answer_then_expired(&[("approval_invalid", json!({"at_ms": T0,
+    "approval_id": "apr_1", "reason": "wrong_binding"})), ("approval", json!({"at_ms": T0,
+    "approval_id": "apr_1", "kind": "call", "response": "expired", "latency_ms": 60_000,
+    "approver": "ann", "channel": "terminal", "items": [{"item": 1, "tool": "crm.refund",
+    "rules": ["ask-refunds"], "verdict": "ask", "sequence": 1}]})), ("decision", json!({
+    "at_ms": T0, "sequence": 1, "verdict": "deny", "tool": "crm.refund",
+    "rules": ["ask-refunds"], "code": "approval_expired", "approval_id": "apr_1"}))],
+    true, (1, 0, 0))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn app_009_an_ask_with_no_answer_is_open_or_unanswered(
     #[case] after: &[(&'static str, Value)],
@@ -653,6 +663,23 @@ async fn app_009_a_grants_calls_are_counted_across_runs() {
         (&json!(0), &json!(0))
     );
     assert_eq!(later["calls_covered"]["total"], 4);
+}
+
+/// A call counts as denied by its last decision. `serve` can stop between a
+/// denial and the record of its outcome; the resumed run then decides the
+/// call again, and may allow it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_009_a_denial_decided_again_counts_by_its_last_decision() {
+    let deny = json!({"verdict": "deny", "code": "denied_by_rule"});
+    let allow = json!({"verdict": "allow", "allowed_by": "rule"});
+    let mut j = Written::default();
+    j.start("run_1", T0)
+        .decision("run_1", 1, &deny)
+        .decision("run_1", 2, &deny)
+        .decision("run_1", 1, &allow)
+        .end("run_1");
+    let said = j.store().await.json(&[]);
+    assert_eq!(said["denials"]["total"], 1, "{said:#}");
 }
 
 /// Criterion 5, ruling 1: a run whose chain does not verify is counted like

@@ -141,7 +141,9 @@ Standard runners are free for public repositories. macOS runs on pushes to `main
 
 ## Security response (TRU-006)
 
+The steps, from a report to its published advisory, are in [response.md](../security/response.md). In short:
+
 - Reports arrive through private vulnerability reporting or the address in SECURITY.md.
-- Acknowledge within 3 days; fix critical issues within 14 days.
-- Publish a GitHub security advisory with a CVE for every vulnerability that affects a released version.
-- Supported versions: the latest minor release until 1.0; afterwards, the latest two minor releases.
+- Acknowledge within 3 days; fix critical issues within 14 days of the acknowledgement.
+- Publish a GitHub security advisory with a CVE for every vulnerability that affects a release, and for a critical one in a published 0.0.x package.
+- Supported versions, from v0.1 (a 0.0.x package is a snapshot, not a supported release): the latest minor release until 1.0; afterwards, the latest two minor releases.
