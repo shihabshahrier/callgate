@@ -1,0 +1,62 @@
+[
+ [
+  "an sboms/ file is let through",
+  "xtask/src/package.rs",
+  "        None => [\"METADATA\", \"WHEEL\", \"RECORD\"].contains(&info),",
+  "        None => [\"METADATA\", \"WHEEL\", \"RECORD\"].contains(&info) || info.starts_with(\"sboms/\"),"
+ ],
+ [
+  "any metadata file",
+  "xtask/src/package.rs",
+  "        None => [\"METADATA\", \"WHEEL\", \"RECORD\"].contains(&info),",
+  "        None => !info.starts_with(\"sboms/\"),"
+ ],
+ [
+  "any script",
+  "xtask/src/package.rs",
+  "        return WHEEL_BINARIES.contains(&script.strip_suffix(\".exe\").unwrap_or(script));",
+  "        return !script.is_empty();"
+ ],
+ [
+  "no .exe",
+  "xtask/src/package.rs",
+  "script.strip_suffix(\".exe\").unwrap_or(script)",
+  "script"
+ ],
+ [
+  "any license file",
+  "xtask/src/package.rs",
+  "text == THIRD_PARTY_NOTICES || licenses.iter().any(|file| file == text)",
+  "!text.is_empty()"
+ ],
+ [
+  "links not read",
+  "xtask/src/package.rs",
+  "                links.append(info.filename)\n",
+  "                pass\n"
+ ],
+ [
+  "a file outside both folders",
+  "xtask/src/package.rs",
+  "        return false;\n    };\n    match info.strip_prefix(\"licenses/\")",
+  "        return true;\n    };\n    match info.strip_prefix(\"licenses/\")"
+ ],
+ [
+  "a link is held to the name check alone",
+  "xtask/src/package.rs",
+  "        for link in &contents.links {\n",
+  "        for link in contents.links.iter().filter(|link| !wheel_may_hold(&name, link, &wanted)) {\n"
+ ],
+ [
+  "links not looked at",
+  "xtask/src/package.rs",
+  "        for link in &contents.links {\n",
+  "        for link in contents.links.iter().take(0) {\n"
+ ],
+ [
+  "the check on no wheel",
+  "xtask/src/package.rs",
+  "    if kind == Artifact::Wheel {\n        for link in",
+  "    if false {\n        for link in"
+ ]
+]
