@@ -886,3 +886,92 @@ fn panic_text(ended: Result<(), tokio::task::JoinError>) -> String {
         },
     }
 }
+
+/// The callback recipe's Python check of `Callgate-Signature` (a block the
+/// reader copies into a program that decides approvals), run as written
+/// against signatures made as callgate makes them (`approval_flows`'s
+/// `signature`, which the approval rows hold callgate's own to): a request
+/// and an answer pass; another secret, a `t` more than 5 minutes old, and a
+/// request's signature read as an answer are refused (the architect's
+/// source read of a01ba77e, 8181440060).
+#[test]
+fn dx_003_the_callback_recipes_signature_check_takes_callgates_and_refuses_others() {
+    use crate::approval_flows::{CALLBACK_SECRET, now_s, signature};
+
+    let page = "docs/recipes/approval-callback.md";
+    let text = read(&root().join(page));
+    let check = blocks(page, &text)
+        .into_iter()
+        .find(|block| block.lang == "python")
+        .expect("the page's Python check")
+        .body;
+    let dir = tempfile::tempdir().expect("a directory");
+    std::fs::write(dir.path().join("signed.py"), check).expect("signed.py");
+    let body = r#"{"id": "apr_01M6F8", "answer": "approve"}"#;
+    let now = now_s();
+    let request = signature("request", now, body.as_bytes());
+    let answer = signature("answer", now, body.as_bytes());
+    let old = signature("answer", now - 400, body.as_bytes());
+    let cases = [
+        ("a request", CALLBACK_SECRET, "request", &request, true),
+        ("an answer", CALLBACK_SECRET, "answer", &answer, true),
+        (
+            "another secret",
+            "another-secret-0000",
+            "answer",
+            &answer,
+            false,
+        ),
+        ("a t 400 s old", CALLBACK_SECRET, "answer", &old, false),
+        (
+            "a request's signature as an answer",
+            CALLBACK_SECRET,
+            "answer",
+            &request,
+            false,
+        ),
+    ];
+    let input = serde_json::to_string(
+        &cases
+            .iter()
+            .map(|(_, secret, direction, header, _)| json!([secret, direction, header, body]))
+            .collect::<Vec<_>>(),
+    )
+    .expect("json");
+    let driver = format!(
+        "import json, sys\nsys.path.insert(0, {:?})\nfrom signed import signed\n\
+         cases = json.load(sys.stdin)\n\
+         print(json.dumps([signed(s.encode(), d, h, b.encode()) for s, d, h, b in cases]))\n",
+        dir.path().display().to_string()
+    );
+    let mut python = Command::new("python3")
+        .args(["-I", "-c", &driver])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("python3");
+    {
+        use std::io::Write as _;
+        python
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(input.as_bytes())
+            .expect("the cases");
+    }
+    let output = python.wait_with_output().expect("python3's output");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "the page's check failed to run: {stderr}"
+    );
+    let got: Vec<bool> = serde_json::from_slice(&output.stdout).expect("a list of booleans");
+    let wrong: Vec<String> = cases
+        .iter()
+        .zip(&got)
+        .filter(|((_, _, _, _, want), got)| want != *got)
+        .map(|((what, _, _, _, want), got)| format!("{what}: wanted {want}, got {got}"))
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
