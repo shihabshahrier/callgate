@@ -3,8 +3,8 @@
 # every target runs once over its seeds with its own flags and `-runs=0`
 # last, the log gets one line per target and nothing the fuzzer printed, a
 # target that fails on a seed fails the step after all have run, and so do a
-# target with no seeds directory and a `cargo fuzz list` that fails or lists
-# nothing. A fake cargo stands in for `cargo fuzz list` and `cargo fuzz run`;
+# target whose seeds directory is missing or holds no file (before cargo is
+# asked) and a `cargo fuzz list` that fails or lists nothing. A fake cargo stands in for `cargo fuzz list` and `cargo fuzz run`;
 # its "fuzzer" prints a marker, which must not be printed.
 # Usage: fuzz-seeds.test.sh
 set -euo pipefail
@@ -40,7 +40,8 @@ FAKE
 chmod +x "$t/bin/cargo"
 
 # run <name> <targets> [VAR=value ...]: the script in a checkout of its own,
-# where each target has a seeds directory (but one named by NO_SEEDS) and
+# where each target has a seeds directory with one seed (but the one named by
+# NO_SEEDS has none, and the one named by EMPTY_SEEDS an empty one) and
 # target `b_c` has flags. Sets `out` and `status`.
 run() {
     local name=$1 targets=$2 target
@@ -49,7 +50,9 @@ run() {
     runner=$t/$name/runner
     mkdir -p "$checkout/fuzz/flags" "$runner"
     for target in $targets; do
-        [ "$target" = "${NO_SEEDS:-}" ] || mkdir -p "$checkout/fuzz/seeds/$target"
+        [ "$target" != "${NO_SEEDS:-}" ] || continue
+        mkdir -p "$checkout/fuzz/seeds/$target"
+        [ "$target" = "${EMPTY_SEEDS:-}" ] || echo seed > "$checkout/fuzz/seeds/$target/one"
     done
     echo "-timeout=5 -rss_limit_mb=1024" > "$checkout/fuzz/flags/b_c"
     : > "$t/$name/args"
@@ -82,14 +85,22 @@ quiet one-fails
 [ "$out" = $'seeds a: failed\nseeds b_c: ok' ] || fail "one-fails: printed '$out'"
 [ "$(wc -l < "$t/one-fails/args")" -eq 2 ] || fail "one-fails: not every target ran"
 
-# 3. A target with no seeds directory fails, and is not run; the others
-# still run.
+# 3. A target whose seeds directory is missing, or holds no file, fails by
+# the script's own check, and cargo is not asked to run it; the others still
+# run.
 NO_SEEDS=a run no-seeds "a b_c"
 quiet no-seeds
 [ "$status" -eq 1 ] || fail "no-seeds: exit $status"
 [ "$out" = $'seeds a: no seeds directory\nseeds b_c: ok' ] || fail "no-seeds: printed '$out'"
 [ "$(cat "$t/no-seeds/args")" = "+nightly-2026-10-31 fuzz run b_c fuzz/seeds/b_c -- -timeout=5 -rss_limit_mb=1024 -runs=0" ] ||
     fail "no-seeds: cargo was run as '$(cat "$t/no-seeds/args")'"
+
+EMPTY_SEEDS=a run empty-seeds "a b_c"
+quiet empty-seeds
+[ "$status" -eq 1 ] || fail "empty-seeds: exit $status"
+[ "$out" = $'seeds a: no seed in its directory\nseeds b_c: ok' ] || fail "empty-seeds: printed '$out'"
+[ "$(cat "$t/empty-seeds/args")" = "+nightly-2026-10-31 fuzz run b_c fuzz/seeds/b_c -- -timeout=5 -rss_limit_mb=1024 -runs=0" ] ||
+    fail "empty-seeds: cargo was run as '$(cat "$t/empty-seeds/args")'"
 
 # 4. `cargo fuzz list` fails, or lists no target: exit 1, nothing run.
 run list-fails "a b_c" FAKE_LIST_FAILS=1
@@ -115,6 +126,7 @@ out=$(env PATH="$t/bin:$PATH" "$seeds" 'stable; x' 2>&1) || status=$?
 # checkout, and is removed.
 checkout=$t/local/checkout
 mkdir -p "$checkout/fuzz/seeds/a"
+echo seed > "$checkout/fuzz/seeds/a/one"
 status=0
 out=$(cd "$checkout" && env -u RUNNER_TEMP PATH="$t/bin:$PATH" TMPDIR="$t/local" \
     FAKE_MARKER="$marker" FAKE_TARGETS=a FAKE_ARGS="$t/local/args" \

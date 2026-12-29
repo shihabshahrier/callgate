@@ -7,8 +7,10 @@
 # As in hosted-fuzz.sh (#621), what the fuzzer prints goes to a file outside
 # the checkout ($RUNNER_TEMP, or a temporary directory that is removed), and
 # the log gets one line per target: `seeds <target>: ok` or `failed`.
-# A target with no seeds directory fails: it does not pass by having nothing
-# to run. It runs every target, then exits 1 when any failed. It exits 1
+# A target whose fuzz/seeds/<target> is missing or holds no file fails by
+# this script's own check, before cargo is asked: it does not pass by having
+# nothing to run (8183283789 on #744). It runs every target, then exits 1
+# when any failed. It exits 1
 # before running any when `cargo fuzz list` fails or lists no target (a
 # check that could not look has not passed, 8183122865 on #744), and 2 for a
 # toolchain that is not nightly-YYYY-MM-DD or a target's name that is not
@@ -45,6 +47,11 @@ failed=0
 for target in $targets; do
     if [ ! -d "fuzz/seeds/$target" ]; then
         echo "seeds $target: no seeds directory"
+        failed=1
+        continue
+    fi
+    if [ -z "$(find "fuzz/seeds/$target" -maxdepth 1 -type f -print -quit)" ]; then
+        echo "seeds $target: no seed in its directory"
         failed=1
         continue
     fi
