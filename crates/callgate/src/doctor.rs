@@ -258,6 +258,21 @@ fn config_check(flag: Option<&Path>, cwd: &Path) -> (Check, Config) {
                 count(servers, "server"),
                 count(rules, "rule")
             );
+            // What a model is told of code mode (DX-004); `passthrough` lists
+            // none of callgate's own tools.
+            let prompt =
+                (loaded.expose != config::ExposeMode::Passthrough).then_some(loaded.prompt);
+            if let Some(prompt) = prompt {
+                let not = if prompt.measured() {
+                    ""
+                } else {
+                    " (not measured)"
+                };
+                let _ = std::fmt::Write::write_fmt(
+                    &mut message,
+                    format_args!(", prompt `{}`{not}", prompt.as_str()),
+                );
+            }
             let mut check = Check::new("config", Status::Ok, "");
             if !warnings.is_empty() {
                 let _ = std::fmt::Write::write_fmt(
@@ -297,6 +312,9 @@ fn config_check(flag: Option<&Path>, cwd: &Path) -> (Check, Config) {
             check.message = message;
             let check = check.details(json!({
                 "file": name, "servers": servers, "rules": rules, "warnings": warnings,
+                "prompt": prompt.map(|prompt| json!({
+                    "name": prompt.as_str(), "measured": prompt.measured(),
+                })),
             }));
             (
                 check,
