@@ -1,0 +1,174 @@
+{
+ "late": [
+  [
+   "panics",
+   "read late",
+   [
+    [
+     "crates/callgate-cli/tests/it/serve_panics.rs",
+     "        // when `serve` ends.\n        started.extend(descendants(pid));",
+     "        // when `serve` ends.\n        if started.is_empty() {\n            tokio::time::sleep(Duration::from_secs(4)).await;\n        }\n        started.extend(descendants(pid));"
+    ]
+   ]
+  ],
+  [
+   "restarts",
+   "end seen late",
+   [
+    [
+     "crates/callgate-mcp/src/child.rs",
+     "        self.transport.close().await?;\n",
+     "        self.transport.close().await?;\n        tokio::time::sleep(Duration::from_secs(3)).await;\n"
+    ]
+   ]
+  ],
+  [
+   "serves",
+   "a script of 36 s",
+   [
+    [
+     "crates/callgate-cli/tests/it/checkpoints.rs",
+     "                        {\"name\": \"blob\",",
+     "                        {\"name\": \"late\", \"description\": \"Late.\", \"inputSchema\": {\"type\": \"object\"}},\n                        {\"name\": \"blob\","
+    ],
+    [
+     "crates/callgate-cli/tests/it/checkpoints.rs",
+     "\"responses\": {\"note\": {\"text\": \"ok\"},",
+     "\"responses\": {\"note\": {\"text\": \"ok\"}, \"late\": {\"delay_ms\": 18000, \"then\": {\"text\": \"ok\"}},"
+    ],
+    [
+     "crates/callgate-cli/tests/it/checkpoints.rs",
+     "    while records().await < 50_000 {",
+     "    script(&one.client, \"late\", 2).await;\n    while records().await < 50_000 {"
+    ]
+   ]
+  ]
+ ],
+ "mutants": [
+  [
+   "panics",
+   "servers not killed on a panic",
+   [
+    [
+     "crates/callgate/src/lib.rs",
+     "    callgate_mcp::kill_all_servers_now();\n",
+     ""
+    ]
+   ]
+  ],
+  [
+   "panics",
+   "workers not killed on a panic",
+   [
+    [
+     "crates/callgate/src/lib.rs",
+     "    callgate_exec::kill_all_children_now();\n",
+     ""
+    ]
+   ]
+  ],
+  [
+   "panics",
+   "the panic does not wait for the reading, read late",
+   [
+    [
+     "crates/callgate-cli/tests/it/serve_panics.rs",
+     "        // when `serve` ends.\n        started.extend(descendants(pid));",
+     "        // when `serve` ends.\n        if started.is_empty() {\n            tokio::time::sleep(Duration::from_secs(4)).await;\n        }\n        started.extend(descendants(pid));"
+    ],
+    [
+     "crates/callgate-cli/tests/it/serve_panics.rs",
+     "seen.take_if(|seen| seen.all_in(&started))",
+     "seen.take_if(|_| true)"
+    ]
+   ]
+  ],
+  [
+   "panics",
+   "any one process seen is enough, read late",
+   [
+    [
+     "crates/callgate-cli/tests/it/serve_panics.rs",
+     "        // when `serve` ends.\n        started.extend(descendants(pid));",
+     "        // when `serve` ends.\n        if started.is_empty() {\n            tokio::time::sleep(Duration::from_secs(4)).await;\n        }\n        started.extend(descendants(pid));"
+    ],
+    [
+     "crates/callgate-cli/tests/it/serve_panics.rs",
+     "        command.env(\"CALLGATE_TEST_PANIC_AFTER\", &go);",
+     "        command.env(\"CALLGATE_TEST_PANIC_AFTER\", dir.join(files[0]));"
+    ]
+   ]
+  ],
+  [
+   "restarts",
+   "the end is not logged",
+   [
+    [
+     "crates/callgate-mcp/src/child.rs",
+     "        tracing::debug!(server = %self.server, \"the server's process ended\");\n",
+     ""
+    ]
+   ]
+  ],
+  [
+   "restarts",
+   "the test does not wait for the end, end late",
+   [
+    [
+     "crates/callgate-mcp/src/child.rs",
+     "        self.transport.close().await?;\n",
+     "        self.transport.close().await?;\n        tokio::time::sleep(Duration::from_secs(3)).await;\n"
+    ],
+    [
+     "crates/callgate-cli/tests/it/support.rs",
+     "while server_ends(log, server) <= before",
+     "while server_ends(log, server) < before"
+    ]
+   ]
+  ],
+  [
+   "restarts",
+   "the end logged before it, end late",
+   [
+    [
+     "crates/callgate-mcp/src/child.rs",
+     "        self.transport.close().await?;\n",
+     "        tracing::debug!(server = %self.server, \"the server's process ended\");\n        self.transport.close().await?;\n        tokio::time::sleep(Duration::from_secs(3)).await;\n"
+    ]
+   ]
+  ],
+  [
+   "restarts",
+   "a changed tool is not quarantined",
+   [
+    [
+     "crates/callgate/src/listing.rs",
+     "            quarantined.insert(tool.name.to_string(), pinning);",
+     "            let _ = pinning;"
+    ]
+   ]
+  ],
+  [
+   "serves",
+   "the task's checkpoint copies nothing",
+   [
+    [
+     "crates/callgate-journal/src/checkpoint.rs",
+     "let copy = wal_checkpoint(&mut self.conn, PASSIVE).await;",
+     "let copy = wal_checkpoint(&mut self.conn, NOOP).await;"
+    ]
+   ]
+  ],
+  [
+   "serves",
+   "a script that never answers",
+   [
+    [
+     "crates/callgate-cli/tests/it/checkpoints.rs",
+     "let code = format!(\"for _ in range({times}):\\n    svc.{tool}()\\nprint(\\\"done\\\")\\n\");",
+     "let code = format!(\"while True:\\n    pass\\n# {tool} {times}\\n\");"
+    ]
+   ]
+  ]
+ ]
+}
