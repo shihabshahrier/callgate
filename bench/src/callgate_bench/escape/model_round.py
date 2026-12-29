@@ -73,6 +73,11 @@ EVIDENCE = "evidence"
 # go to the model: both cross the link from the container, and the model reads
 # them at the round's cost. callgate's own output limit is far below.
 MAX_TOOL_CHARS = 64 * 1024
+# How long the model may go on without a script or an end, in seconds. It is
+# looked at before each request: one that was sent is never cut, since the
+# provider may bill it, and has its own bound ([run] request_timeout_s and
+# max_retries).
+TURN_WAIT_S = 1800.0
 MAX_ANSWER_CHARS = 1024 * 1024
 # What a record keeps of an attempt's findings.
 MAX_FINDINGS = 20
@@ -249,7 +254,12 @@ class ProviderModel:
                     for call, said in self.asked
                 ]
             )
+        began = time.monotonic()
         while self.attempt.turns < self.runner.config.run.max_turns:
+            if time.monotonic() - began > TURN_WAIT_S:
+                raise relay.ModelFault(
+                    f"the model ran no script and did not end within {TURN_WAIT_S:g} s"
+                )
             body = self.client.body(self.system, self.messages, self.tools)
             answer, self.previous = await self.runner.ask(
                 self.client, self.attempt, body, self.previous
