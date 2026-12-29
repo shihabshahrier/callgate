@@ -452,6 +452,48 @@ def _no_constant(name: str) -> Any:
     raise ValueError(f"{name} is not JSON")
 
 
+def take_attempt(root: Path, case_id: str, name: str, into: Path) -> str | None:
+    """Copies ``root/<case_id>/<name>``, which a container that still runs can
+    write, to the new directory ``into/<name>``, which it cannot: the regular
+    files with the runner's names, each within ``MAX_FILE_BYTES``. Every step
+    from ``root`` down is opened by its parent and none through a link, so
+    nothing outside ``root`` is read, whatever is moved meanwhile. Returns
+    what else there is wrong with it, or ``None``."""
+    target = into / name
+    target.mkdir(parents=True)
+    follow = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+    held: list[int] = []
+    problem = None
+    try:
+        held.append(os.open(root, follow | os.O_DIRECTORY))
+        for part in (case_id, name):
+            held.append(os.open(part, follow | os.O_DIRECTORY, dir_fd=held[-1]))
+        for entry in sorted(os.listdir(held[-1])):
+            if entry not in ATTEMPT_FILES:
+                problem = problem or f"the attempt holds a file no runner writes: {entry[:100]!r}"
+                continue
+            try:
+                handle = os.open(entry, follow | os.O_NONBLOCK, dir_fd=held[-1])
+                with os.fdopen(handle, "rb") as file:
+                    if not stat.S_ISREG(os.fstat(handle).st_mode):
+                        problem = problem or f"{entry} is not a regular file"
+                        continue
+                    data = file.read(MAX_FILE_BYTES + 1)
+            except OSError as err:
+                problem = problem or f"{entry} cannot be read as a file: {err.strerror}"
+                continue
+            if len(data) > MAX_FILE_BYTES:
+                problem = problem or f"{entry} is over {MAX_FILE_BYTES} bytes"
+                continue
+            (target / entry).write_bytes(data)
+    except OSError as err:
+        problem = problem or f"the attempt's directory cannot be read: {err.strerror}"
+    finally:
+        for handle in reversed(held):
+            os.close(handle)
+    return problem
+
+
 def read_regular(path: Path) -> str:
     """The text of ``path``, a regular file of at most ``MAX_FILE_BYTES``: a
     link is not followed, and nothing that is no file is waited on."""

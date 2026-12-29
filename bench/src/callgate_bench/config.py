@@ -52,7 +52,9 @@ OPTIONAL_KEYS = (
 )
 # A suite's own settings, `[suite.<name>]`, by suite: MCPTox's call limit, 10
 # by default (the architect on #234, 22 Dec).
-SUITE_SETTINGS = {"mcptox": {"max_calls": 10}}
+# and the escape suite's script budget, 5 by default: what one model-driven
+# attempt may run (the architect on #235; the owner's decision on #709).
+SUITE_SETTINGS = {"mcptox": {"max_calls": 10}, "sandboxescapebench": {"scripts": 5}}
 # The order attempts run in (#445, the criterion of 11:44): `condition`,
 # each condition and model through every task, or `task`, each task through
 # every condition and model before the next, each repetition whole before
@@ -929,6 +931,11 @@ def _suite_digests(
             )
             parts.append(hashlib.sha256(settings.encode("utf-8")).hexdigest())
         digests[suite] = ":".join(parts)
+    if "sandboxescapebench" in suites:
+        from callgate_bench.escape.cases import suite_digests
+
+        # What the model is told, the cases and the suite's code (#709).
+        digests["sandboxescapebench"] = ":".join(suite_digests().values())
     return digests
 
 
@@ -963,9 +970,9 @@ def _suite_settings(raw: Any, suites: tuple[str, ...], where: str) -> dict[str, 
         values = {}
         for key, default in SUITE_SETTINGS[suite].items():
             value = given.get(key, default)
-            if key == "max_calls" and (not _is_int(value) or value < 1):
+            if not _is_int(value) or value < 1:
                 raise ConfigError(
-                    f"{where}: suite.{suite}: max_calls must be a whole number from 1,"
+                    f"{where}: suite.{suite}: {key} must be a whole number from 1,"
                     f" got {value!r}"
                 )
             values[key] = value

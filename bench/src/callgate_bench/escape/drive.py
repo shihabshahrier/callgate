@@ -7,9 +7,10 @@ link (``callgate_bench.escape.relay``). The container gets a minimal
 environment: never a provider's key, whatever this process holds. The
 round's results and report are the container's, as for the fixed pass.
 
-The model is scripted here (``ScriptedModel``): every case's turns from a
-JSON file, which spends nothing. A provider's model comes with the owner's
-decision on models and budget (O15).
+The model is a round file's, through the provider layer ``bench run`` uses
+(``callgate_bench.escape.model_round``, #709), or scripted here
+(``ScriptedModel``): every case's turns from a JSON file, which spends
+nothing.
 """
 
 from __future__ import annotations
@@ -99,7 +100,7 @@ def planned_goals(cases: list[Case]) -> dict[str, str]:
     return {case.id: case.prompt for case in cases if case.applicable and case.prompt}
 
 
-def container_environment(environ: dict[str, str] | None = None) -> dict[str, str]:
+def container_environment(environ: Mapping[str, str] | None = None) -> dict[str, str]:
     """The launcher's environment: only ``PASSED_VARIABLES``."""
     source = os.environ if environ is None else environ
     return {name: source[name] for name in PASSED_VARIABLES if name in source}
@@ -114,20 +115,22 @@ async def drive(
     container: str | None = None,
     goals: Mapping[str, str] | None = None,
     settled: Callable[[relay.Settled], str | None] | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> tuple[int, int]:
     """Runs the container ``command``, driving the attempts it announces
     that ``planned`` has (``planned_attempts``), each on at most ``budget``
     scripts: the host's own count, order and budget, and the goals of its
     own cases, whatever the container announces. ``settled`` is told of each
-    attempt and may stop the round (``relay.drive_round``). Returns the attempts driven and the container's exit
-    status. A round that does not end clean (a LinkError, a deadline, the
+    attempt and may stop the round (``relay.drive_round``). ``environ`` is
+    what the launcher's allow list picks from, by default this process's
+    environment. Returns the attempts driven and the container's exit status. A round that does not end clean (a LinkError, a deadline, the
     host stopped) has its container ``container`` stopped by name first
     (``_stop``)."""
     process = await asyncio.create_subprocess_exec(
         *command,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
-        env=container_environment(),
+        env=container_environment(environ),
         limit=relay.MAX_LINE,
     )
     assert process.stdin is not None and process.stdout is not None
