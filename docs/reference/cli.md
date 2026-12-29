@@ -193,7 +193,7 @@ Without `--json`, one line per check, `<status> <name> <message>`, then `fix: <f
 
 ## `callgate runs`
 
-Lists and shows the runs in the journal (JRN-002). The journal is `--store sqlite:<path>` (a relative path is relative to the current directory, and a leading `~/` is the home directory), else the discovered config's `[journal] store`, else `callgate/callgate-journal.db` in the user data directory, the journal a config without `[journal] store` uses. When only a default journal from before its rename (`callgate/journal.db`) exists, `runs` reads it there and prints a note that `serve` will move it; `runs` never moves it (data.md, "Storage"). It is opened read-only: `runs` never creates a journal, never writes to one and never checkpoints it, and works while `serve` writes it. A journal is in WAL mode, which SQLite reads through two files next to it, `<journal>-wal` and `<journal>-shm`: if they are not there, the read creates them, and leaves them, empty of entries; the journal's own content is unchanged. So reading a journal needs write access to its directory: without it, `runs` fails with `io_error` and says so. (SQLite's `immutable` mode would need none, but could read a journal half-written while `serve` writes it.) Everything in it is redacted already (CRD-003), so `runs` resolves no secret and starts no server.
+Lists, shows and counts the runs in the journal (JRN-002, APP-009). The journal is `--store sqlite:<path>` (a relative path is relative to the current directory, and a leading `~/` is the home directory), else the discovered config's `[journal] store`, else `callgate/callgate-journal.db` in the user data directory, the journal a config without `[journal] store` uses. When only a default journal from before its rename (`callgate/journal.db`) exists, `runs` reads it there and prints a note that `serve` will move it; `runs` never moves it (data.md, "Storage"). It is opened read-only: `runs` never creates a journal, never writes to one and never checkpoints it, and works while `serve` writes it. A journal is in WAL mode, which SQLite reads through two files next to it, `<journal>-wal` and `<journal>-shm`: if they are not there, the read creates them, and leaves them, empty of entries; the journal's own content is unchanged. So reading a journal needs write access to its directory: without it, `runs` fails with `io_error` and says so. (SQLite's `immutable` mode would need none, but could read a journal half-written while `serve` writes it.) Everything in it is redacted already (CRD-003), so `runs` resolves no secret and starts no server.
 
 Each run is a script (`mode: code`) or one call (`direct`, through `call_tool`; `passthrough`). Its status is:
 - `ok`: it finished;
@@ -226,6 +226,45 @@ Without `--json`, a header and one line per run: the id's shortest prefix of at 
 - `client` is the name the MCP client gave (`clientInfo.name`), or `null`.
 - `calls` counts every call, refused ones included; `denials` the calls the gate did not allow. A script refused before it ran made no call, so it adds to neither. One refused for a certain deny still counts once toward its conversation's `[limits] denials_per_conversation`; one refused for a protected path does not. `runs show` lists what refused it (`refused_sites`).
 - No other field appears.
+
+### `callgate runs stats [--since <WHEN>] [--until <WHEN>] [--store <URL>] [--config <FILE>] [--json]`
+
+Counts the approvals in the journal (APP-009): how many requests, how each ended, how fast, for which tools and rules, what grants covered, and how many calls were denied. It gives numbers and no advice. It works while `serve` runs, and stores nothing.
+
+`--since` and `--until` take what `runs list --since` takes. They pick runs by their start: at or after `--since`, and before `--until`. Everything of a run picked is counted, whenever it happened. A run whose start cannot be read is counted in every window.
+
+The report is safe to paste. The only text in it that comes from the journal is tool names and rule ids: no argument, result, client, approver, run id or request text.
+
+```json
+{"since_ms": null, "until_ms": null,
+ "runs": {"total": 40, "with_requests": 6, "chain_broken": 0, "too_many_denials": 1, "refused_at_preview": 0},
+ "requests": {"total": 9, "call": 7, "plan": 2, "approved": 6, "denied": 1, "expired": 1, "unanswered": 0, "open": 1,
+              "approve_rate": 0.857,
+              "per_run": {"mean": 0.225, "median": 0, "max": 3},
+              "per_asking_run": {"mean": 1.5, "median": 1, "max": 3}},
+ "time_to_decide_ms": {"count": 7, "median": 4200, "p90": 31008, "max": 31020},
+ "by_tool": [{"tool": "github.create_issue", "requests": 9, "approved": 6, "denied": 1, "approve_rate": 0.857}],
+ "by_rule": [{"rule": "ask-writes", "requests": 9, "approved": 6, "denied": 1, "approve_rate": 0.857}],
+ "grants": {"given": 1, "covered_none": 0, "calls_covered": {"total": 4, "mean": 4.0, "median": 4, "max": 4}},
+ "denials": {"total": 3, "per_run": {"mean": 0.075, "median": 0, "max": 2}},
+ "fatigue": {"approved_under_2s": 1, "longest_approval_row": 4}}
+```
+
+These fields do not change their meaning, and none is taken away; a later version may add some. A mean, a median, a percentile, a largest value or a rate over nothing is `null`. Means and rates are rounded to three decimals.
+
+- `since_ms` and `until_ms` are the window, in milliseconds since 1970, or `null`.
+- `runs.with_requests` counts runs that asked at least once; `chain_broken`, those whose journal does not verify (below); `too_many_denials`, those that code ended; `refused_at_preview`, those whose script was refused at its plan preview.
+- `requests` counts each request once: a `plan` request is one, however many calls it lists. `approved`, `denied` and `expired` are what the journal recorded. A request with no recorded answer is `open` while its run has not ended and `unanswered` once it has: its run was cancelled or cut off, or the request could not be read. An ask that ended `approval_unavailable` or `not_sent` is neither, because no request was made. `approve_rate` is approved over approved and denied.
+- `time_to_decide_ms` is from the request to a person's answer, approved or denied. The two times can come from different processes: an answer stamped before its request counts as 0, and so as under 2 seconds.
+- `by_tool` and `by_rule` count a request once for each tool and each rule its asks name, most requests first. The rules are every rule that matched the call, so a rule that allows can be listed beside the one that asked.
+- `grants.given` counts the grants given in these runs. `calls_covered` is over those and any earlier grant that covered a call of these runs. `covered_none` is how many covered none.
+- `denials` counts calls whose last decision is a denial, as `runs list` does.
+- `fatigue.approved_under_2s` counts requests approved in under 2 seconds. `longest_approval_row` is the longest row of approvals one approver gave with no denial between them, in the order the journal recorded them; an expiry neither ends a row nor adds to it. A run records an answer when it acts on it, so for runs that waited at the same time this can differ from the order the person answered in.
+- A median or percentile is exact up to 1,023 and within 0.1% above that. For an even count the median is the lower of the middle two. The mean and the largest are always exact.
+
+A run whose stored entries do not verify (`runs show`, `chain`) is counted like any other, by the entries that can be read. The report is printed in full, **the exit status is 1**, and one line on stderr gives the count and the first ten run ids under the code `results_unreadable`. The text view's first line gives the count too.
+
+`runs stats` reads the journal in short pages, so it does not hold up `serve`'s checkpoints, and a run that ends while it reads may be counted as it was before or after.
 
 ### `callgate runs show <ID> [--store <URL>] [--config <FILE>] [--json]`
 
