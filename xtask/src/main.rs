@@ -95,14 +95,16 @@ commands:
                                          allowlist in xtask/data/typecheck-dependencies.txt
   schema-deps                            check that neither callgate nor callgate-cli links
                                          jsonschema: only the schema worker does (ADR-019)
-  search-eval [--check] [--json] [--data <dir>] [--baseline <file>]
+  search-eval [--check | --write [--move-floor]] [--json] [--data <dir>] [--baseline <file>]
               [--broken reversed|no-descriptions]
                                          recall@5 and recall@10 of the catalog's search on
-                                         LiveMCPBench (DIS-005); --check fails when one fell
-                                         by more than 2 points from bench/search/baseline.json
-                                         or the data is not the baseline's; --broken searches
-                                         with a ranking broken on purpose, which --check
-                                         must fail
+                                         LiveMCPBench (DIS-005); --check fails unless
+                                         bench/search/baseline.json holds exactly this
+                                         report, and when a number is more than 2 points
+                                         under the file's floor; --write writes the report
+                                         there and keeps the floor, which --move-floor sets
+                                         to this report's numbers; --broken searches with a
+                                         ranking broken on purpose, which --check must fail
   bench-ab-build <dir>                   build this checkout's bench binaries and workers in
                                          release into <dir> (#347, criterion 10)
   bench-ab <base-dir> <head-dir>         alternate two bench-ab-build directories, three

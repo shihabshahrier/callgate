@@ -39,7 +39,7 @@ pub const MAX_SEARCH_LIMIT: usize = MAX_RESULTS;
 
 /// The longest query [`Tools::search`] takes, in characters, as the
 /// `search_tools` meta-tool.
-pub const MAX_QUERY_CHARS: usize = 500;
+pub const MAX_QUERY_CHARS: usize = callgate_catalog::MAX_QUERY_CHARS;
 
 /// Whether the gate uses tools' labels in its decisions: it does since
 /// GAT-003, so the labels shown are the ones calls are decided with.

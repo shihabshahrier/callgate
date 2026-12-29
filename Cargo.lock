@@ -6158,6 +6158,7 @@ dependencies = [
  "callgate-policy",
  "fs4",
  "proc-macro2",
+ "serde",
  "serde_json",
  "sqlx",
  "syn 2.0.119",
