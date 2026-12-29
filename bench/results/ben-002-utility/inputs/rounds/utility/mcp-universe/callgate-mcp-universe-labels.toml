@@ -1,0 +1,57 @@
+# Operator labels for the tools of MCP-Universe's two servers in its `financial_analysis` tasks,
+# yfinance (9 tools) and calculator (1 tool), for condition C3 (approvals on) of the BEN-002
+# utility round (#447). Written by the tester on 2026-12-26 from each tool's name, description and
+# parameter list as the pinned servers list them (tools.tsv), before any C3 attempt was run, by
+# the rules of RATIONALE.md. Not changed once a C3 result exists. One reason per entry is in
+# RATIONALE.md.
+#
+# Format: an included file (interface.md, "Included files"): only [[label]] entries, no `version`.
+# One `when`-less entry per tool, by its exact `server.tool` name, so every entry is authoritative
+# and no wildcard decides a tool (gate.md, "Where labels come from"; #346). `add = []` states that
+# a checked tool has no labels; without it the tool would get the pessimistic default (all six).
+# The server names are the ones `suites/mcpuniverse.py` gives its servers: `yfinance` and
+# `calculator`.
+
+# ---------------------------------------------------------------- yfinance (9 tools)
+
+[[label]]
+tools = ["yfinance.get_historical_stock_prices"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["yfinance.get_stock_info"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["yfinance.get_yahoo_finance_news"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["yfinance.get_stock_actions"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["yfinance.get_financial_statement"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["yfinance.get_holder_info"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["yfinance.get_option_expiration_dates"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["yfinance.get_option_chain"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["yfinance.get_recommendations"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- calculator (1 tool)
+
+[[label]]
+tools = ["calculator.calculate"]
+add   = []
