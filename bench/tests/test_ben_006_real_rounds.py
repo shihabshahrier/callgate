@@ -11,11 +11,17 @@ again stands for an attempt that could not be graded.
 - **A ``[[round]]`` without ``bundle.json``** is refused, except the results
   directories that ``report.toml`` lists under ``[before_bundles]`` with the
   reason: those committed before bundles existed.
+- **A bundle whose ``raw/`` is absent** is what the repository holds of the two
+  real rounds (8170981162 on #702): ``bundle.json`` lists the transcripts, and
+  where they are published is decided apart. The page and the report are
+  written from it all the same, and the page says what is not there.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
+import shutil
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -217,3 +223,93 @@ def test_ben_006_only_the_three_pilot_directories_are_on_the_page_without_a_bund
         "pilot-anthropic-opus",
     ]
     assert listed["reason"].strip()
+
+
+# --- the two real rounds, committed without their transcripts (item 3) ------------------------
+
+REAL = ("ben-002-utility", "ben-003-agentdojo")
+
+
+def test_ben_006_a_bundle_without_its_transcripts_gives_the_same_figures_and_says_so(
+    run_cli,
+    home: Path,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    results = write_results(tmp_path / "source", [one("agentdojo"), one("mcp-universe")])
+    out = built(run_cli, results, tmp_path / "results")
+    inputs = _inputs(tmp_path)
+    whole, report = run_cli("page", inputs), run_cli("report", "--json", out)
+    assert whole.code == report.code == 0, whole.err + report.err
+    assert "are not here" not in whole.out
+    assert "is here" not in run_cli("report", out).out
+
+    shutil.rmtree(out / "raw")
+    without, again = run_cli("page", inputs), run_cli("report", "--json", out)
+    assert without.code == again.code == 0, without.err + again.err
+    changed = [
+        (one, two)
+        for one, two in zip(whole.out.splitlines(), without.out.splitlines(), strict=True)
+        if one != two
+    ]
+    ((before, after),) = changed
+    assert before.startswith("| Records |"), before
+    assert "its 2 transcripts are not here" in after and "bundle.json" in after, after
+
+    # Only the times of single meta-tool calls come from the transcripts,
+    # and the report says that they are missing.
+    def figures(text: str) -> Any:
+        read = json.loads(text)
+        for cell in read["cells"]:
+            assert cell["efficiency"].pop("transcripts_read") in (0, 1)
+            del cell["efficiency"]["meta_tool_ms"]
+        return read
+
+    assert figures(again.out) == figures(report.out)
+    text = run_cli("report", out)
+    assert text.code == 0, text.err
+    assert text.out.count("none of its 1 transcripts is here, so no time of a meta-tool") == 1
+
+
+def test_ben_006_a_bundle_on_the_page_needs_no_list_of_its_inputs(
+    run_cli,
+    home: Path,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    results = write_results(tmp_path / "source", [one("agentdojo")])
+    built(run_cli, results, tmp_path / "results")
+    inputs = _inputs(tmp_path)
+    text = inputs.read_text(encoding="utf-8").replace('files = ["rounds/x.toml"]\n', "")
+    inputs.write_text(text, encoding="utf-8")
+    done = run_cli("page", inputs)
+    assert done.code == 0, done.err
+    # A results directory lists none itself, so there it stays needed.
+    (tmp_path / "results" / "bundle.json").unlink()
+    listed = '[before_bundles]\nreason = "words"\nresults = ["results"]\n[[defect]]'
+    inputs.write_text(text.replace("[[defect]]", listed), encoding="utf-8")
+    done = run_cli("page", inputs)
+    assert done.code == 1 and "files" in done.err, (done.code, done.err)
+
+
+@pytest.mark.parametrize("name", REAL)
+def test_ben_006_a_committed_bundle_holds_what_its_bundle_json_lists_but_the_transcripts(
+    name: str,
+) -> None:
+    directory = PAGE_INPUTS.parent / "../../bench/results" / name
+    meta = json.loads((directory / "bundle.json").read_text(encoding="utf-8"))
+    assert meta["private_names"] is True
+    listed = {f["path"]: f["sha256"] for f in meta["files"]}
+    held = {
+        path.relative_to(directory).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in directory.rglob("*")
+        if path.is_file() and path.name != "bundle.json" and "raw" not in path.parts
+    }
+    assert held == {p: h for p, h in listed.items() if not p.startswith("raw/")}
+    assert {"results.jsonl", "manifest.json", f"inputs/rounds/{name}.toml"} <= set(held)
+
+
+def test_ben_006_the_real_rounds_are_on_the_page_and_none_of_them_is_called_unpublished() -> None:
+    table = tomllib.loads(PAGE_INPUTS.read_text(encoding="utf-8"))
+    on_page = {Path(entry["results"]).name for entry in table["round"]}
+    assert set(REAL) <= on_page, on_page
+    unpublished = {entry["round"] for entry in table.get("unpublished", [])}
+    assert not unpublished & on_page, unpublished & on_page
