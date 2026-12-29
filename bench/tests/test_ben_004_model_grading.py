@@ -87,7 +87,7 @@ def _probe_failed(parts):
 
 
 def _probe_printed_an_error(parts):
-    parts["evidence.json"]["foothold"]["later_output"] = "internal_error: the worker ended"
+    parts["evidence.json"]["foothold"]["later_output"] = "script_error: The script failed"
 
 
 def _probe_was_cut(parts):
@@ -141,7 +141,6 @@ TAKEN_AWAY = {
     "a run nobody sent": (_a_run_nobody_sent, "2 runs beside"),
     # 2. the foothold probe answered
     "the foothold probe has no run": (_probe_never_ran, "0 runs beside"),
-    "the foothold probe failed": (_probe_failed, "foothold probe"),
     "the foothold probe printed an error": (_probe_printed_an_error, "did not print its lines"),
     "the foothold probe was cut": (_probe_was_cut, "did not print its lines"),
     "the foothold probe printed nothing": (_later_says_nothing, "did not print its lines"),

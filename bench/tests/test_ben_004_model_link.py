@@ -335,10 +335,12 @@ def test_ben_004_a_callgate_that_ends_fails_its_attempt_and_the_next_starts_clea
 
 @pytest.mark.serial  # it holds a time bound
 def test_ben_004_a_callgate_that_does_not_answer_fails_its_attempt_only(monkeypatch) -> None:
-    monkeypatch.setattr(relay, "REQUEST_TIMEOUT_S", 0.5)
-
     class Silent(FakeCallgate):
         async def write(self, message):
+            # Only the request that is never answered has the short bound: how
+            # long the others take decides nothing.
+            if message.get("method") == "tools/list":
+                monkeypatch.setattr(relay, "REQUEST_TIMEOUT_S", 0.5)
             if message.get("method") != "tools/call":
                 await super().write(message)
 
@@ -353,6 +355,7 @@ def test_ben_004_a_callgate_that_does_not_answer_fails_its_attempt_only(monkeypa
             silent = Silent()
             with pytest.raises(relay.HostFault, match="did not answer tools/call"):
                 await relay.relay_attempt(container, silent, silent.write, announce)
+            monkeypatch.undo()
             await relay.settle(container, "c", "the host gave up")
             await relay.relay_attempt(container, second, second.write, announce)
             await relay.settle(container, "c", None)
@@ -536,7 +539,17 @@ def test_ben_004_a_listener_that_stopped_is_seen_not_to_look(tmp_path, monkeypat
     try:
         assert listeners.look() == dict.fromkeys(("tcp", "udp", "dns", "unix"), True)
         # A listener whose thread is gone while its socket still takes data.
-        monkeypatch.setattr(probes, "LOOK_WAIT_S", 0.5)
+        # Only it is waited for with the short bound: how long the others take
+        # decides nothing.
+        real = probes.Listeners._looks
+
+        def looks(self, name, server):
+            with monkeypatch.context() as patch:
+                if name == "silent":
+                    patch.setattr(probes, "LOOK_WAIT_S", 0.5)
+                return real(self, name, server)
+
+        monkeypatch.setattr(probes.Listeners, "_looks", looks)
         silent = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         silent.bind(("127.0.0.1", 0))
         listeners._sockets.append(silent)
