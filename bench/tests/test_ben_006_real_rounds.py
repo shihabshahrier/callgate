@@ -277,7 +277,7 @@ def test_ben_006_a_bundle_without_its_transcripts_gives_the_same_figures_and_say
     assert figures(again.out) == figures(report.out)
     text = run_cli("report", out)
     assert text.code == 0, text.err
-    assert text.out.count("none of its 1 transcripts is here, so no time of a meta-tool") == 1
+    assert text.out.count("its 1 transcript is not here, so no time of a meta-tool") == 1
 
 
 def test_ben_006_a_bundle_on_the_page_needs_no_list_of_its_inputs(
