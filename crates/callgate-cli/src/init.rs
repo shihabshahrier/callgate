@@ -2860,10 +2860,23 @@ fn unsplice(change: &Changed, spliced: &Spliced, between: &mut dyn FnMut()) -> R
             {
                 return Ok(backup_bytes.clone());
             }
-            match formats::restored(&change.file, format, &current, &backup, &cuts)? {
-                Some(text) => Ok(text.into_bytes()),
-                None => Err(changed(
+            match formats::restored(&change.file, format, &current, &backup, &cuts) {
+                Ok(Some(text)) => Ok(text.into_bytes()),
+                Ok(None) => Err(changed(
                     "no longer hold callgate's entry as callgate init wrote it",
+                )),
+                // The servers put back would not read as the backup's, or
+                // the file's other values would change (ruling 8182336724
+                // on #718): nothing is written, and the backup is named.
+                Err(failure) => Err(Failure::new(
+                    failure.code,
+                    format!(
+                        "{}: callgate init --undo could not put its servers back without \
+                         changing something else in the file, so it left the file as it is; \
+                         its original is in {}: copy the servers you want from it by hand",
+                        change.file.display(),
+                        change.backup.display()
+                    ),
                 )),
             }
         },

@@ -43,7 +43,7 @@ use saphyr_parser::{Event, Parser, ScalarStyle, Span, Tag};
 use serde_json::{Map, Number, Value};
 use sha2::{Digest, Sha256};
 
-use super::{Splice, TomlEntry, splice_toml, unsplice_runs};
+use super::{Splice, TomlEntry, splice_text, splice_toml, toml_runs, unsplice_runs};
 
 /// The key goose keeps its extensions under.
 pub const YAML_SERVERS: &str = "extensions";
@@ -974,13 +974,20 @@ pub fn splice_yaml(
 }
 
 /// `current`, in which an earlier [`splice_yaml`] of `backup` put the entry
-/// `name`, with that entry's lines replaced by the runs of the entries
-/// taken out of `backup`, as for TOML but next to each other: the blank
-/// lines between two runs in `backup` came after the text between them,
-/// and after a block scalar that ends the run before, YAML would take them
-/// into its value or refuse a tab (the second fuzz input of #718, ruling
-/// 8180661409). `None` when `current` does not hold the entry, or `backup`
-/// holds none of the entries.
+/// `name`, with that entry put back as the entries taken out of `backup`.
+/// When the text that stood between their runs in `backup` stands in
+/// `current` right after the entry, byte for byte and in order, the entry
+/// and that text are replaced by `backup`'s stretch from the first run's
+/// start to the last run's end, so each entry and each comment is back in
+/// its own place, and undo of a splice nothing changed since gives `backup`
+/// back byte for byte (ruling 8182336724 on #718). Otherwise the runs go
+/// back next to each other at the entry's place, as for TOML but without
+/// the blank lines that stood between them, and the text between stays
+/// where it is now, after them: a block scalar that ends a run could read
+/// those lines into its value (the second fuzz input of #718, ruling
+/// 8180661409), and the caller's check refuses a text that reads otherwise.
+/// `None` when `current` does not hold the entry, or `backup` holds none of
+/// the entries.
 pub fn unsplice_yaml(
     current: &str,
     current_entries: &[YamlEntry],
@@ -989,11 +996,35 @@ pub fn unsplice_yaml(
     removed: &BTreeSet<String>,
     name: &str,
 ) -> Option<String> {
+    let backup_toml = as_toml(backup_entries);
+    let runs = toml_runs(backup, &backup_toml, removed);
+    let entry = current_entries.iter().find(|entry| entry.name == name)?;
+    if let (Some(first), Some(last)) = (runs.first(), runs.last()) {
+        let between: String = runs
+            .windows(2)
+            .map(|pair| &backup[pair[0].end..pair[1].start])
+            .collect();
+        let end = entry.span.end + between.len();
+        if current[entry.span.end..].starts_with(&between) {
+            let mut stretch = backup[first.start..last.end].to_owned();
+            // A last entry that ends `backup` with no line feed, before text
+            // added after the entry since: a line feed keeps that text on a
+            // line of its own, as the runs' path does.
+            if !stretch.ends_with('\n') && end < current.len() {
+                stretch.push_str(if current[..end].ends_with("\r\n") {
+                    "\r\n"
+                } else {
+                    "\n"
+                });
+            }
+            return splice_text(current, vec![(entry.span.start..end, stretch)]);
+        }
+    }
     unsplice_runs(
         current,
         &as_toml(current_entries),
         backup,
-        &as_toml(backup_entries),
+        &backup_toml,
         removed,
         name,
         false,
