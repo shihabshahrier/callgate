@@ -609,7 +609,10 @@ impl Scanner {
         let attribute = |wanted: &str| {
             tag.attrs
                 .iter()
-                .find(|a| a.name.local.eq_ignore_ascii_case(wanted))
+                .find(|a| {
+                    let local: &str = &a.name.local;
+                    local.eq_ignore_ascii_case(wanted)
+                })
                 .map(|a| a.value.to_string())
         };
         let is_policy = name == "meta"
@@ -639,7 +642,9 @@ impl Scanner {
             self.problem(format!("<{name}> is refused"));
         }
         for attr in &tag.attrs {
-            let key = attr.name.local.to_ascii_lowercase();
+            // The name as text: an atom's own `to_ascii_lowercase` gives an atom.
+            let local: &str = &attr.name.local;
+            let key = local.to_ascii_lowercase();
             let value: &str = &attr.value;
             if key.starts_with("on") {
                 self.problem(format!("<{name} {key}=…>: an event handler in a page"));
