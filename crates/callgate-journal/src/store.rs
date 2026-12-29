@@ -1195,6 +1195,18 @@ fn checked(id: &str, rows: &[sqlx::sqlite::SqliteRow]) -> Result<CheckedEntries,
     Ok(found)
 }
 
+/// An `approval` record in the order it was stored
+/// ([`JournalReader::approvals_after`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredApproval {
+    /// Its place in the store, to read on from.
+    pub row: i64,
+    /// The record; `None` for one that is left out.
+    pub entry: Option<Entry>,
+    /// Its run's `run_started`, when it was asked for and can be read.
+    pub start: Option<serde_json::Value>,
+}
+
 /// What a journal's store of suspended runs holds (APP-006), by its tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StoredRuns {
@@ -1828,6 +1840,116 @@ impl JournalReader {
             return Ok(CheckedEntries::default());
         }
         checked(run_id, &Self::rows_on(&self.pool, run_id).await?)
+    }
+
+    /// Reads the next `limit` runs whose ids come after `after`, in id
+    /// order, and gives `each` one run's entries at a time, with whether they
+    /// are an intact chain (`runs stats`, APP-009). The id of the last chain
+    /// read, or `None` past the last. One call is one read of the store, so a
+    /// caller that reads a page at a time holds no snapshot of a journal
+    /// `serve` is writing for longer than a page. A grant's chain is no
+    /// run's, and is passed over.
+    pub async fn each_run(
+        &self,
+        after: &str,
+        limit: u32,
+        mut each: impl FnMut(&str, &CheckedEntries),
+    ) -> Result<Option<String>, StoreError> {
+        use futures_util::TryStreamExt as _;
+        if !self.has_journal().await? {
+            return Ok(None);
+        }
+        let mut rows = sqlx::query(
+            "SELECT rowid, run_id, idx, kind, data, prev_hash, hash FROM journal_entries
+             WHERE run_id > ?1 AND run_id <= (
+                 SELECT MAX(run_id) FROM (SELECT DISTINCT run_id FROM journal_entries
+                                          WHERE run_id > ?1 ORDER BY run_id LIMIT ?2))
+             ORDER BY run_id, idx",
+        )
+        .bind(after)
+        .bind(i64::from(limit))
+        .fetch(&self.pool);
+        let mut give = |id: &str, rows: &[sqlx::sqlite::SqliteRow]| {
+            if !is_grant_id(id) {
+                each(id, &checked(id, rows)?);
+            }
+            Ok::<(), StoreError>(())
+        };
+        let mut read: Option<(String, Vec<sqlx::sqlite::SqliteRow>)> = None;
+        while let Some(row) = rows.try_next().await.map_err(sql)? {
+            let id: String = column(&row, "run_id")?;
+            match &mut read {
+                Some((run, held)) if *run == id => held.push(row),
+                _ => {
+                    if let Some((run, held)) = read.replace((id, vec![row])) {
+                        give(&run, &held)?;
+                    }
+                }
+            }
+        }
+        let Some((run, held)) = read else {
+            return Ok(None);
+        };
+        give(&run, &held)?;
+        Ok(Some(run))
+    }
+
+    /// The next `limit` `approval` records stored after row `after`, in the
+    /// order they were stored, whichever runs they are in (`runs stats`,
+    /// APP-009). One that does not decode is left out, and so is one that
+    /// repeats an earlier record of its run's request. `starts`: each with
+    /// its run's start, which a window is judged by.
+    pub async fn approvals_after(
+        &self,
+        after: i64,
+        limit: u32,
+        starts: bool,
+    ) -> Result<Vec<StoredApproval>, StoreError> {
+        if !self.has_journal().await? {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            "SELECT e.rowid, e.run_id, e.idx, e.kind, e.data, e.prev_hash, e.hash,
+                    CASE WHEN ?3 THEN (SELECT s.data FROM journal_entries AS s
+                        WHERE s.run_id = e.run_id AND s.idx = 0 AND s.kind = 'run_started')
+                    END AS start,
+                    EXISTS (SELECT 1 FROM journal_entries AS d
+                        WHERE d.run_id = e.run_id AND d.idx < e.idx AND d.kind = 'approval'
+                          AND CASE WHEN json_valid(d.data) AND json_valid(e.data)
+                              THEN json_extract(d.data, '$.approval_id')
+                                   = json_extract(e.data, '$.approval_id') END) AS repeated
+             FROM journal_entries AS e
+             WHERE e.kind = 'approval' AND e.rowid > ?1 ORDER BY e.rowid LIMIT ?2",
+        )
+        .bind(after)
+        .bind(i64::from(limit))
+        .bind(starts)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(sql)?;
+        rows.iter()
+            .map(|row| {
+                let shown = match entry(row) {
+                    Ok(entry) if !is_grant_id(&entry.run_id) => Some(entry),
+                    Ok(_) => None,
+                    Err(error) if error.is_undecodable() => None,
+                    Err(error) => return Err(error),
+                };
+                let repeated: bool = column(row, "repeated")?;
+                // A start whose text is not callgate's is not read, as
+                // `checked` leaves it out.
+                let start = row
+                    .try_get::<Option<String>, _>("start")
+                    .ok()
+                    .flatten()
+                    .and_then(|text| EntryText::parse(&text).ok());
+                Ok(StoredApproval {
+                    row: column(row, "rowid")?,
+                    entry: shown.filter(|_| !repeated),
+                    start: start.map(EntryText::into_data),
+                })
+            })
+            .collect()
     }
 
     /// The rows of chain `run_id`, in index order.
