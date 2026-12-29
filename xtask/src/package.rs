@@ -1364,7 +1364,12 @@ fn verify_failures(root: &Path, path: &Path) -> Vec<String> {
     }
     let mut failures = Vec::new();
     if kind == Artifact::Wheel {
-        for member in contents.sizes.keys().chain(&contents.links) {
+        for link in &contents.links {
+            failures.push(format!(
+                "{shown} holds {link}, a symbolic link, and a wheel of ours holds none"
+            ));
+        }
+        for member in contents.sizes.keys() {
             if !wheel_may_hold(&name, member, &wanted) {
                 failures.push(format!(
                     "{shown} holds {member}, which no wheel of ours does: only the four \
