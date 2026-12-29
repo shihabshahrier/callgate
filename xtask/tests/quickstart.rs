@@ -403,7 +403,7 @@ fn dx_003_the_quickstart_fails_on_a_refused_initialize_and_ends_serve() {
     ]);
     let run = quickstart(dir.path(), &html, &[]);
     let left = odd_left(dir.path());
-    fails(&run, "initialize");
+    fails(&run, "refused the client's initialize");
     assert!(!left, "the stand-in for serve is still running");
 }
 
