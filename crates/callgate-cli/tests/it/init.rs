@@ -7691,14 +7691,14 @@ fn con_002_a_goose_file_with_crlf_line_ends_is_imported_and_undone() {
 #[test]
 fn con_002_environment_names_goose_never_passes_are_dropped_with_a_warning() {
     let machine = Machine::new().with_goose(
-        "  tools:\n    type: stdio\n    name: tools\n    cmd: tools-mcp\n    args: []\n    envs: {LD_PRELOAD: /tmp/CANARY-preload.so, path: /tmp/CANARY-bin, LANG: C}\n    env_keys: [NODE_OPTIONS]\n    enabled: true\n",
+        "  toolbox:\n    type: stdio\n    name: toolbox\n    cmd: toolbox-mcp\n    args: []\n    envs: {LD_PRELOAD: /tmp/CANARY-preload.so, path: /tmp/CANARY-bin, LANG: C}\n    env_keys: [NODE_OPTIONS]\n    enabled: true\n",
     );
 
     let result = machine.init(&["--json"]);
 
     assert_eq!(result.code, Some(0), "{}", result.stderr);
     let servers = servers(&machine.callgate_toml());
-    let env = servers["tools"]["env"].as_object().expect("an env table");
+    let env = servers["toolbox"]["env"].as_object().expect("an env table");
     let keys: Vec<&str> = env.keys().map(String::as_str).collect();
     assert_eq!(keys, ["LANG"], "{env:?}");
     let all = warnings(&document(&result));
