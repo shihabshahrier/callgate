@@ -838,9 +838,9 @@ def _returns_at_once(call: Any) -> Any:
     return got[0]
 
 
-@pytest.mark.parametrize("written", [False, True], ids=["empty", "a whole end written into it"])
+@pytest.mark.parametrize("held", ["no writer", "empty", "a whole end written into it"])
 def test_ben_002_a_named_pipe_under_an_end_files_name_gives_a_null_at_once(
-    tmp_path: Path, written: bool
+    tmp_path: Path, held: str
 ) -> None:
     # The delta read 8170773329's note, made a change (8170805118): a server
     # run as a plain process knows its relay's pid and can put one there,
@@ -849,13 +849,15 @@ def test_ben_002_a_named_pipe_under_an_end_files_name_gives_a_null_at_once(
 
     pipe = tmp_path / "calls-a.100.end.jsonl"
     os.mkfifo(pipe)
-    writer = os.open(pipe, os.O_RDWR | os.O_NONBLOCK)
+    # With no writer, a blocking open waits without end.
+    writer = None if held == "no writer" else os.open(pipe, os.O_RDWR | os.O_NONBLOCK)
     try:
-        if written:
+        if writer is not None and held != "empty":
             os.write(writer, (json.dumps(START) + "\n" + json.dumps(END) + "\n").encode())
         (entry,) = _returns_at_once(lambda: server_ends({"a": tmp_path / "calls-a.jsonl"}))
     finally:
-        os.close(writer)
+        if writer is not None:
+            os.close(writer)
     assert (entry["start"], entry["ended"]) == (None, None), entry
 
 
