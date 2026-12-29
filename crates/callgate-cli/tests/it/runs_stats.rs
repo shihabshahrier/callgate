@@ -608,7 +608,8 @@ async fn app_009_the_signs_of_fatigue_are_counted() {
 }
 
 /// A grant covers calls of other runs of its conversation too; one record
-/// written twice is one grant.
+/// written twice is one grant. A call decided again, as a resumed run does,
+/// counts by its last decision: once, or not at all when that is another.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn app_009_a_grants_calls_are_counted_across_runs() {
     let covered = json!({"verdict": "allow", "allowed_by": "grant", "grant_id": "grt_1"});
@@ -621,6 +622,11 @@ async fn app_009_a_grants_calls_are_counted_across_runs() {
         j.start(run, T0 + 1_000)
             .decision(run, 1, &covered)
             .decision(run, 2, &covered)
+            .decision(run, 1, &covered)
+            .decision(run, 3, &covered)
+            .decision(run, 3, &json!({"verdict": "deny"}))
+            .decision(run, 4, &covered)
+            .ask(run, 4)
             .end(run);
     }
     // A revocation has a chain of its own, which is no run's.
