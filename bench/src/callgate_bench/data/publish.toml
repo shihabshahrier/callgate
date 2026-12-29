@@ -241,6 +241,10 @@ harness_detail = "cut"
 "journal.sha256" = "keep"
 "server_calls.path" = "keep"
 "server_calls.sha256" = "keep"
+# Each start of each relayed server and its stderr tail (#707): the file
+# stays under raw/, so its path and hash are all that is published.
+"servers.path" = "keep"
+"servers.sha256" = "keep"
 "serves.path" = "keep"
 "serves.sha256" = "keep"
 "attempt_files.path" = "keep"
