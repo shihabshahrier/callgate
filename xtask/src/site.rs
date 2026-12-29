@@ -85,7 +85,8 @@ pub fn run(root: &Path, args: &[&str]) -> ExitCode {
                 .map_or_else(|| site.join("book"), |b| PathBuf::from(*b));
             let default_theme = flags
                 .get("--default-theme")
-                .map_or_else(|| site.join("default-theme"), |d| PathBuf::from(*d));
+                // `mdbook init <dir> --theme` writes the theme into <dir>/theme.
+                .map_or_else(|| site.join("default-theme/theme"), |d| PathBuf::from(*d));
             site_check(&root, &book, &default_theme)
         }
         _ => return usage(),
