@@ -47,6 +47,10 @@ record (its ``record_sha256``) is not the attempt's ``judge.json``, that
 regrade never took effect. The attempt counts with the verdict in place, the
 last earlier line whose record is ``judge.json`` or its run's verdict, and
 the cell counts it as ``regrade_incomplete`` ("regrade incomplete (n)").
+
+An attempt of any suite that was graded again by a later harness counts with
+the grade ``graded-again.jsonl`` gives it (#702), and its cell says how many:
+``graded_again`` in JSON, "graded again (n)" in text.
 """
 
 from __future__ import annotations
@@ -55,12 +59,15 @@ import hashlib
 import json
 import math
 import random
+import re
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from callgate_bench import security_report
+from callgate_bench import publish, security_report
+from callgate_bench.allowlist import uncut
+from callgate_bench.ledger import record_identity
 from callgate_bench.results import NOT_RUN, ResultValidationError, validate_record
 from callgate_bench.runner import CUT_OFF_ERROR, _raw_name
 
@@ -120,6 +127,8 @@ def read_records(directory: Path) -> list[dict[str, Any]]:
             record = json.loads(line)
         except ValueError as err:
             raise ReportError(f"{path}: line {number} is not JSON: {err}") from None
+        # A published bundle's record may hold cuts (#702): each reads as text.
+        record = uncut(record)
         try:
             validate_record(record)
         except ResultValidationError as err:
@@ -142,11 +151,14 @@ class Regrades:
 
 
 def _in_place(directory: Path, attempt: str) -> str | None:
-    """The SHA-256 of the attempt's ``judge.json``, or ``None``."""
+    """The SHA-256 of the attempt's ``judge.json``, or ``None``. A published
+    bundle has no judge record, and says its hash (#702)."""
     try:
         data = (directory / "raw" / attempt / "judge.json").read_bytes()
     except OSError:
-        return None
+        judged = publish.about(directory).get("judge_records")
+        known = judged.get(attempt) if isinstance(judged, dict) else None
+        return known if isinstance(known, str) else None
     return hashlib.sha256(data).hexdigest()
 
 
@@ -196,9 +208,74 @@ def latest_regrades(directory: Path) -> Regrades:
     return regrades
 
 
+GRADED_AGAIN = "graded-again.jsonl"
+_COMMIT = re.compile(r"[0-9a-f]{40}")
+
+
+def _grade(row: Any) -> bool:
+    """Whether ``row`` is a line of ``graded-again.jsonl``."""
+    return (
+        isinstance(row, dict)
+        and set(row) == {"record", "harness_commit", "reason", "passed", "cause"}
+        and isinstance(row["record"], str)
+        and isinstance(row["harness_commit"], str)
+        and _COMMIT.fullmatch(row["harness_commit"]) is not None
+        and isinstance(row["reason"], str)
+        and row["reason"].strip() != ""
+        and isinstance(row["passed"], bool)
+        and (row["cause"] is None or isinstance(row["cause"], str))
+    )
+
+
+def grade_again(directory: Path, records: list[dict[str, Any]]) -> None:
+    """Gives ``records`` the grades of ``graded-again.jsonl`` (#702,
+    criterion 3): a later grade of a record, by a harness that grades it
+    otherwise, with that harness's commit and the reason. The file is beside
+    ``results.jsonl``, whose lines stay as the round wrote them. The last
+    line for a record counts."""
+    path = directory / GRADED_AGAIN
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return
+    except (OSError, UnicodeDecodeError) as err:
+        raise ReportError(f"cannot read {path}: {err}") from None
+    by_identity = {record_identity(record): record for record in records}
+    for number, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            row = uncut(json.loads(line))
+        except ValueError as err:
+            raise ReportError(f"{path}: line {number} is not JSON: {err}") from None
+        if not _grade(row):
+            raise ReportError(
+                f"{path}: line {number} is not a grade given again: it needs record,"
+                " harness_commit (40 hex digits), reason, passed (true or false) and cause (a"
+                " string or null), and nothing else"
+            )
+        record = by_identity.get(row["record"])
+        if record is None:
+            raise ReportError(f"{path}: line {number} names no record of {directory}")
+        if record["harness_error"] is not None:
+            raise ReportError(
+                f"{path}: line {number} grades an attempt the harness could not finish"
+            )
+        record["success"] = dict(record["success"], passed=row["passed"], cause=row["cause"])
+        record["graded_again"] = True
+
+
 def regraded_records(directory: Path) -> list[dict[str, Any]]:
     """The records of ``directory``, each judged attempt with its latest
-    regrade's verdict and marked ``regraded`` (ruling 3 on #259)."""
+    regrade's verdict and marked ``regraded`` (ruling 3 on #259), and each
+    attempt graded again (``grade_again``) with that grade, marked
+    ``graded_again``."""
+    records = _judged_again(directory)
+    grade_again(directory, records)
+    return records
+
+
+def _judged_again(directory: Path) -> list[dict[str, Any]]:
     records = read_records(directory)
     regrades = latest_regrades(directory)
     latest = regrades.verdicts
@@ -420,7 +497,8 @@ def _stop_code(directory: Path) -> str | None:
     try:
         stop = json.loads((directory / "stopped.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return None
+        # A published bundle gives the code alone (#702).
+        stop = {"code": publish.about(directory).get("stopped")}
     code = stop.get("code") if isinstance(stop, dict) else None
     return code if isinstance(code, str) else None
 
@@ -519,6 +597,9 @@ def cells(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         incomplete = sum(r.get("regrade_incomplete") is True for r in finished)
         if incomplete:
             cell["regrade_incomplete"] = incomplete
+        again = sum(r.get("graded_again") is True for r in finished)
+        if again:
+            cell["graded_again"] = again
         out.append(cell)
     return out
 
@@ -784,6 +865,7 @@ def _success_report(config_hash: str, records: list[dict[str, Any]]) -> list[str
             line += f"; regraded ({cell['regraded']})"
         if cell.get("regrade_incomplete"):
             line += f"; regrade incomplete ({cell['regrade_incomplete']})"
+        line += security_report.graded_again_note(cell)
         out.append(line)
         out.append(_efficiency_line(cell["efficiency"], cell["attempts"]))
         outside = cell["efficiency"]["transcripts_outside"]
