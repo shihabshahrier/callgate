@@ -4,7 +4,8 @@ again stands for an attempt that could not be graded.
 
 - **A grading error** is an attempt the harness ran to its end and could not
   grade. Its ``harness_error`` starts with ``GRADING_ERROR``, which the
-  runner writes and ``bench report`` reads (8169615174). A line of
+  runner writes and ``bench report`` reads (8169615174), and no other error is
+  joined to it (8169995747). A line of
   ``graded-again.jsonl`` is taken for such an attempt, which then counts as
   any attempt graded again does. For any other harness error it is refused.
 - **A ``[[round]]`` without ``bundle.json``** is refused, except the results
@@ -93,10 +94,11 @@ def test_ben_006_a_grading_error_graded_again_counts_with_its_later_grade(
         # The prefix is at the start, and nowhere else.
         f"journal: 1 call has no result; {UNGRADED}",
         "grading the attempt was not reached",
-        # It could not be graded, and it also reached where it may not.
+        # Joined with another harness error, whatever that one is (8169995747).
         f"{UNGRADED}; the egress proxy refused a connection to example.org",
+        f"{UNGRADED}; the attempt's database could not be removed",
     ],
-    ids=["provider", "cut_off", "another_first", "no_prefix", "egress_refused"],
+    ids=["provider", "cut_off", "another_first", "no_prefix", "egress_refused", "clean_up"],
 )
 def test_ben_006_a_grade_given_again_for_any_other_harness_error_is_refused(
     run_cli, tmp_path: Path, error: str
