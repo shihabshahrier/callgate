@@ -1078,6 +1078,44 @@ mod tests {
         assert!(refused.is_empty(), "{refused:?}");
     }
 
+    /// The scan reads an `id` of at most [`MAX_ID`] bytes in its JSON form
+    /// and drops a longer one, as [`keeps_id`] says: a whole answer over the
+    /// bound whose id is at the limit is given with its id, as an answer or
+    /// as a refused line; one byte longer, it is neither an answer nor a
+    /// refusal with an id (8182336143 on #744). The fuzz target's seed
+    /// `answer_id_over_scan_limit` is the answer one byte longer.
+    #[test]
+    fn tru_003_scan_lines_keeps_an_id_up_to_the_scans_limit() {
+        for chars in [MAX_ID - 2, MAX_ID - 1] {
+            let text = "a".repeat(chars);
+            let form = format!("{text:?}");
+            assert_eq!(form.len(), chars + 2);
+            let kept = form.len() <= MAX_ID;
+            assert_eq!(keeps_id(form.as_bytes()), kept, "{} bytes", form.len());
+            let id = kept.then(|| RequestId::String(text.as_str().into()));
+            let answer = format!(r#"{{"jsonrpc":"2.0","id":{form},"result":{{}}}}"#);
+            // The key repeats before the bound: the line is refused, and the
+            // id after it is still read.
+            let refused_line = format!(r#"{{"jsonrpc":"2.0","result":1,"result":2,"id":{form}}}"#);
+            for line in [&answer, &refused_line] {
+                assert!(line.len() + 1 > 80);
+            }
+            let ScannedLines {
+                answers, refused, ..
+            } = scan_lines(format!("{answer}\n").as_bytes(), 80);
+            assert!(refused.is_empty(), "{refused:?}");
+            match &id {
+                Some(id) => assert_eq!(answers, [(0, id.clone())]),
+                None => assert!(answers.is_empty(), "{answers:?}"),
+            }
+            let ScannedLines {
+                answers, refused, ..
+            } = scan_lines(format!("{refused_line}\n").as_bytes(), 80);
+            assert!(answers.is_empty(), "{answers:?}");
+            assert_eq!(refused, [(0, id.clone())]);
+        }
+    }
+
     #[tokio::test]
     async fn con_001_the_reader_passes_cut_lines_and_never_an_empty_read() {
         use tokio::io::AsyncReadExt as _;

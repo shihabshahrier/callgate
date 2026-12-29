@@ -5572,23 +5572,28 @@ verdict = "allow"
     /// name: what the `stub_sections` fuzz target leaves out is exactly what
     /// `check` refuses, for each of the refusals (`__`, a reserved module,
     /// one identifier for two servers, and the name's characters and
-    /// length). The first three names are the target's seed
-    /// `one_identifier_two_servers` (H11 of the Phase 2 gate, 8179914587 on
-    /// #206).
+    /// length), in the order of the names in the file, and of a name's
+    /// refusals (`a__b`, after `a--b`, has two). The first three names are
+    /// the target's seed `one_identifier_two_servers` (H11 of the Phase 2
+    /// gate, 8179914587 on #206; 8182336143 on #744).
     #[test]
     fn tru_003_server_name_refusals_are_the_configs_refusals_name_by_name() {
         use ServerNameRefusal as R;
         let long = "x".repeat(MAX_SERVER_NAME + 1);
-        let cases: Vec<(&str, Vec<R>, &str)> = vec![
-            ("2epobug__", vec![R::Separator], "`2epobug__` contains `__`"),
-            ("from", vec![], ""),
+        let cases: Vec<(&str, Vec<R>, Vec<&str>)> = vec![
+            (
+                "2epobug__",
+                vec![R::Separator],
+                vec!["`2epobug__` contains `__`"],
+            ),
+            ("from", vec![], vec![]),
             (
                 "from_",
                 vec![R::SameIdentifier {
                     first: "from".into(),
                     identifier: "from_".into(),
                 }],
-                "servers `from` and `from_` are both `from_`",
+                vec!["servers `from` and `from_` are both `from_`"],
             ),
             (
                 "tools",
@@ -5596,7 +5601,7 @@ verdict = "allow"
                     module: "tools",
                     what: RESERVED_MODULES[1].1,
                 }],
-                "server name `tools` is reserved",
+                vec!["server name `tools` is reserved"],
             ),
             (
                 "callgate",
@@ -5604,24 +5609,43 @@ verdict = "allow"
                     module: "callgate",
                     what: RESERVED_MODULES[0].1,
                 }],
-                "server name `callgate` is reserved",
+                vec!["server name `callgate` is reserved"],
             ),
-            ("a-b", vec![], ""),
+            ("a-b", vec![], vec![]),
             (
                 "a_b",
                 vec![R::SameIdentifier {
                     first: "a-b".into(),
                     identifier: "a_b".into(),
                 }],
-                "servers `a-b` and `a_b` are both `a_b`",
+                vec!["servers `a-b` and `a_b` are both `a_b`"],
             ),
-            (&long, vec![R::TooLong], "is longer than 64 characters"),
+            ("a--b", vec![], vec![]),
+            (
+                "a__b",
+                vec![
+                    R::SameIdentifier {
+                        first: "a--b".into(),
+                        identifier: "a__b".into(),
+                    },
+                    R::Separator,
+                ],
+                vec![
+                    "servers `a--b` and `a__b` are both `a__b`",
+                    "`a__b` contains `__`",
+                ],
+            ),
+            (
+                &long,
+                vec![R::TooLong],
+                vec!["is longer than 64 characters"],
+            ),
             (
                 "bad.name",
                 vec![R::Characters],
-                "invalid server name `bad.name`",
+                vec!["invalid server name `bad.name`"],
             ),
-            ("ok", vec![], ""),
+            ("ok", vec![], vec![]),
         ];
         let names: Vec<&str> = cases.iter().map(|(name, _, _)| *name).collect();
         let expected: Vec<Vec<R>> = cases
@@ -5630,7 +5654,7 @@ verdict = "allow"
             .collect();
         assert_eq!(server_name_refusals(&names), expected);
         // The config, its servers in the same order, refuses those names
-        // with those reasons, and nothing else.
+        // with those reasons, in that order, and nothing else.
         let mut text = String::from("version = 1\n");
         for name in &names {
             text.push_str(&format!("\n[server.{name:?}]\ncommand = \"x\"\n"));
@@ -5638,15 +5662,11 @@ verdict = "allow"
         let found = problems(&text);
         let messages: Vec<&str> = cases
             .iter()
-            .map(|(_, _, message)| *message)
-            .filter(|message| !message.is_empty())
+            .flat_map(|(_, _, messages)| messages.iter().copied())
             .collect();
         assert_eq!(found.len(), messages.len(), "{found:?}");
-        for message in messages {
-            assert!(
-                found.iter().any(|m| m.contains(message)),
-                "{message}: {found:?}"
-            );
+        for (found, message) in found.iter().zip(&messages) {
+            assert!(found.contains(message), "{message}: {found}");
         }
         // Each name the check takes loads.
         let taken: Vec<&str> = names
