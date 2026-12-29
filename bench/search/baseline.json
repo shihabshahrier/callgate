@@ -1,84 +1,111 @@
 {
-  "livemcpbench": {
-    "files": {
-      "annotated_data/all_annotations.json": "0e8db4c5abf4eb0b666f4cc4c1b1bd5cd6b8741ade7abb0fbc51526ae8b058b8",
-      "tools/LiveMCPTool/tools.json": "55068b6009d4933a41fe227d982d404328b9837dc405645578a88f62a128809c"
-    },
-    "left_out": [
-      {
-        "task": "6b7fc66e-fe96-4403-9a52-df5afa53ab68",
-        "tools": [
-          "trial_references"
-        ]
+  "floor": {
+    "livemcpbench": {
+      "recall_at_10": 37.6353,
+      "recall_at_5": 30.0866,
+      "subsets": {}
+    }
+  },
+  "report": {
+    "livemcpbench": {
+      "files": {
+        "annotated_data/all_annotations.json": "0e8db4c5abf4eb0b666f4cc4c1b1bd5cd6b8741ade7abb0fbc51526ae8b058b8",
+        "tools/LiveMCPTool/tools.json": "55068b6009d4933a41fe227d982d404328b9837dc405645578a88f62a128809c"
       },
-      {
-        "task": "a984d31b-f3e9-47d4-8726-19a06e6babc5",
-        "tools": [
-          "ddg-search"
-        ]
+      "left_out": {
+        "too_long": {
+          "count": 2,
+          "tasks": [
+            {
+              "characters": 18686,
+              "task": "3a5cfe49-72e3-48ec-885a-39d62f8f1904"
+            },
+            {
+              "characters": 631,
+              "task": "b84fbf2e-2e19-4cc4-ab86-8a32bd0d33ed"
+            }
+          ]
+        },
+        "unknown_tool": {
+          "count": 5,
+          "tasks": [
+            {
+              "task": "6b7fc66e-fe96-4403-9a52-df5afa53ab68",
+              "tools": [
+                "trial_references"
+              ]
+            },
+            {
+              "task": "a984d31b-f3e9-47d4-8726-19a06e6babc5",
+              "tools": [
+                "ddg-search"
+              ]
+            },
+            {
+              "task": "4d7582c4-5013-4275-9621-1e7fbb5fb0c1",
+              "tools": [
+                "execute_command"
+              ]
+            },
+            {
+              "task": "de75630e-b91e-4cc7-85b1-5d02c2455392",
+              "tools": [
+                "get_maven_latest_version"
+              ]
+            },
+            {
+              "task": "71a7a42a-54af-4552-ad9b-d36f4912cc1c",
+              "tools": [
+                "open_document"
+              ]
+            }
+          ]
+        }
       },
-      {
-        "task": "4d7582c4-5013-4275-9621-1e7fbb5fb0c1",
-        "tools": [
-          "execute_command"
-        ]
+      "queries": 88,
+      "rankings": "fb3dae064105dbe4a0de7bc734eede827eeee715058345af15667fd6975e7d5a",
+      "recall_at_10": 37.6353,
+      "recall_at_5": 30.0866,
+      "subsets": {
+        "Finance": {
+          "compared": false,
+          "queries": 14,
+          "recall_at_10": 32.1429,
+          "recall_at_5": 25.0
+        },
+        "Leisure": {
+          "compared": false,
+          "queries": 13,
+          "recall_at_10": 34.6154,
+          "recall_at_5": 34.6154
+        },
+        "Lifestyle": {
+          "compared": false,
+          "queries": 15,
+          "recall_at_10": 40.5556,
+          "recall_at_5": 28.8889
+        },
+        "Office": {
+          "compared": false,
+          "queries": 26,
+          "recall_at_10": 47.4359,
+          "recall_at_5": 36.859
+        },
+        "Shopping": {
+          "compared": false,
+          "queries": 9,
+          "recall_at_10": 27.7778,
+          "recall_at_5": 22.2222
+        },
+        "Travel": {
+          "compared": false,
+          "queries": 11,
+          "recall_at_10": 29.1126,
+          "recall_at_5": 23.2684
+        }
       },
-      {
-        "task": "de75630e-b91e-4cc7-85b1-5d02c2455392",
-        "tools": [
-          "get_maven_latest_version"
-        ]
-      },
-      {
-        "task": "71a7a42a-54af-4552-ad9b-d36f4912cc1c",
-        "tools": [
-          "open_document"
-        ]
-      }
-    ],
-    "queries": 90,
-    "rankings": "744158b504e83b3a571c2f351db1d66525206ae4dbdce4bf0a75732e962267e6",
-    "recall_at_10": 37.3545,
-    "recall_at_5": 29.9735,
-    "subsets": {
-      "Finance": {
-        "compared": false,
-        "queries": 14,
-        "recall_at_10": 32.1429,
-        "recall_at_5": 25.0
-      },
-      "Leisure": {
-        "compared": false,
-        "queries": 14,
-        "recall_at_10": 32.1429,
-        "recall_at_5": 32.1429
-      },
-      "Lifestyle": {
-        "compared": false,
-        "queries": 15,
-        "recall_at_10": 40.5556,
-        "recall_at_5": 28.8889
-      },
-      "Office": {
-        "compared": false,
-        "queries": 26,
-        "recall_at_10": 47.4359,
-        "recall_at_5": 36.859
-      },
-      "Shopping": {
-        "compared": false,
-        "queries": 9,
-        "recall_at_10": 27.7778,
-        "recall_at_5": 22.2222
-      },
-      "Travel": {
-        "compared": false,
-        "queries": 12,
-        "recall_at_10": 30.8532,
-        "recall_at_5": 25.496
-      }
-    },
-    "tasks": 95,
-    "tools": 525
+      "tasks": 95,
+      "tools": 525
+    }
   }
 }
