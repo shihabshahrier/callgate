@@ -266,20 +266,25 @@ fn client_entry(home: &Path) -> Result<(String, Vec<String>), String> {
 /// the server `init` pointed the client at. Its answer must be `ok`.
 fn client_call(home: &Path) -> Result<(), String> {
     let (command, args) = client_entry(home)?;
-    let mut child = Command::new(&command)
+    let child = Command::new(&command)
         .args(&args)
         .current_dir(home)
         .env_clear()
         .env("HOME", home)
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("LANG", "C.UTF-8")
+        // Its workers' scratch stays in the temporary home, as the blocks'.
+        .env("TMPDIR", home.join("tmp"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
         .map_err(|e| format!("{command}: {e}"))?;
-    let mut input = child.stdin.take().ok_or("no stdin")?;
-    let output = child.stdout.take().ok_or("no stdout")?;
+    // Ended on every way out of here, after `input` closes (it is dropped
+    // first, being declared later).
+    let mut serve = Serve(child);
+    let mut input = serve.0.stdin.take().ok_or("no stdin")?;
+    let output = serve.0.stdout.take().ok_or("no stdout")?;
     let (lines, read) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for line in BufReader::new(output).lines() {
@@ -308,10 +313,20 @@ fn client_call(home: &Path) -> Result<(), String> {
     };
     send(serde_json::json!({
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
-        "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+        "params": {"protocolVersion": REVISION, "capabilities": {},
                    "clientInfo": {"name": "quickstart", "version": "0"}}
     }))?;
-    answer(1)?;
+    let initialized = answer(1)?;
+    if let Some(error) = initialized.get("error") {
+        return Err(format!("callgate refused the client's initialize: {error}"));
+    }
+    let revision = &initialized["result"]["protocolVersion"];
+    if revision != REVISION {
+        return Err(format!(
+            "callgate answered initialize with protocol version {revision}, not the {REVISION} \
+             the client offered"
+        ));
+    }
     send(serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))?;
     send(serde_json::json!({
         "jsonrpc": "2.0", "id": 2, "method": "tools/call",
@@ -319,9 +334,6 @@ fn client_call(home: &Path) -> Result<(), String> {
                    "arguments": {"tool": "github.get_issue", "arguments": {}}}
     }))?;
     let called = answer(2)?;
-    drop(send);
-    drop(input);
-    let _ = child.wait();
     let result = &called["result"];
     let text: Vec<&str> = result["content"]
         .as_array()
@@ -333,6 +345,31 @@ fn client_call(home: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// The revision the client offers: one interface.md lists for clients.
+const REVISION: &str = "2025-11-25";
+
+/// How long `serve` has to exit once its input closes, before it is killed.
+const END_S: u64 = 10;
+
+/// The `serve` the client started: on drop, it is given [`END_S`] to exit
+/// after its input closed, then killed, and reaped either way.
+struct Serve(std::process::Child);
+
+impl Drop for Serve {
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(END_S);
+        while Instant::now() < deadline {
+            if matches!(self.0.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 /// The throwaway Claude Code config: one server, `github`, the test kit's
@@ -390,6 +427,46 @@ fn pipx_needs(wheels: &Path) -> Result<(), String> {
     }
 }
 
+/// On macOS the keychain follows `HOME`: the temporary home gets one of its
+/// own before the blocks run, with an empty password, unlocked, as that
+/// home's default, and gone with the home. Nothing of the account's own
+/// keychain is read, written or made the default: every `security` here
+/// runs with `HOME` the temporary home. Not timed.
+fn temporary_keychain(home: &Path) -> Result<(), String> {
+    let keychain = home.join("Library/Keychains/quickstart.keychain-db");
+    fs::create_dir_all(keychain.parent().expect("a directory"))
+        .map_err(|e| format!("{}: {e}", keychain.display()))?;
+    let path = keychain.display().to_string();
+    for args in [
+        vec!["create-keychain", "-p", "", &path],
+        vec!["unlock-keychain", "-p", "", &path],
+        vec!["set-keychain-settings", &path],
+        vec!["list-keychains", "-d", "user", "-s", &path],
+        vec!["default-keychain", "-d", "user", "-s", &path],
+    ] {
+        let output = Command::new("security")
+            .args(&args)
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("security {}: {e}", args[0]))?;
+        if !output.status.success() {
+            return Err(format!(
+                "security {} failed: {}",
+                args[0],
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+    }
+    println!(
+        "quickstart: the temporary home has a keychain of its own, {} (not timed)",
+        keychain.display()
+    );
+    Ok(())
+}
+
 fn seconds(duration: Duration) -> String {
     format!("{:.1} s", duration.as_secs_f64())
 }
@@ -400,8 +477,13 @@ pub fn run(args: &[&str]) -> ExitCode {
     let mut wheels = None;
     let mut secrets = "file".to_string();
     let mut limit = LIMIT_S;
+    let mut from_index = false;
     let mut args = args.iter();
     while let Some(flag) = args.next() {
+        if *flag == "--from-index" {
+            from_index = true;
+            continue;
+        }
         let Some(value) = args.next() else {
             return usage();
         };
@@ -434,6 +516,15 @@ pub fn run(args: &[&str]) -> ExitCode {
     let (Some(page), Some(mock)) = (page, mock) else {
         return usage();
     };
+    // Without the wheels a release build made, block 1 installs whatever
+    // the package index holds under that name: only when asked for.
+    if wheels.is_none() && !from_index {
+        eprintln!(
+            "quickstart: give --wheels <dir>, the wheels prerelease-build made, or --from-index \
+             to let block 1 install from the package index"
+        );
+        return usage();
+    }
     match quickstart(
         &page,
         &mock,
@@ -452,7 +543,10 @@ pub fn run(args: &[&str]) -> ExitCode {
 fn usage() -> ExitCode {
     eprintln!(
         "usage: cargo xtask quickstart --page <quickstart.html> --mock <mock-mcp-server> \
-         [--wheels <dir>] [--secrets file|keychain] [--limit-s <seconds>]"
+         (--wheels <dir> | --from-index) [--secrets file|keychain] [--limit-s <seconds>]\n\
+         --wheels <dir>    the install block takes its packages from <dir> only\n\
+         --from-index      the install block installs from the package index\n\
+         --secrets keychain  on macOS, a keychain is made in the temporary home first"
     );
     ExitCode::from(2)
 }
@@ -476,6 +570,9 @@ fn quickstart(
         client_config(&home, mock)?;
         if let Some(wheels) = wheels {
             pipx_needs(wheels)?;
+        }
+        if secrets == "keychain" && cfg!(target_os = "macos") {
+            temporary_keychain(&home)?;
         }
         let run = Run {
             home: &home,
