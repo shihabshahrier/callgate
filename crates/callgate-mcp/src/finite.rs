@@ -319,4 +319,52 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"a","arguments":{"n":1e300}}}"#
         )));
     }
+
+    /// TRU-003 (#742; the reviewer's second read of 8acf6ece, 8187235865):
+    /// rmcp writes a request's params through a JSON value, where an infinite
+    /// float is already `null`, so a float in a server's sampling request,
+    /// in its model preferences, in a content block of its messages, and in
+    /// such a request inside an answer's `inputRequests` is found too.
+    #[test]
+    fn tru_003_a_float_in_a_requests_params_is_found() {
+        let server = |text: &str| -> ServerJsonRpcMessage {
+            serde_json::from_str(text).unwrap_or_else(|e| panic!("{text}: {e}"))
+        };
+        let request = |params: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"sampling/createMessage","params":{params}}}"#
+            )
+        };
+        let block = r#"{"type":"text","text":"t","annotations":{"priority":1e39}}"#;
+        let cases = [
+            (
+                "temperature",
+                request(r#"{"messages":[],"maxTokens":1,"temperature":1e39}"#),
+            ),
+            (
+                "a model priority",
+                request(
+                    r#"{"messages":[],"maxTokens":1,"modelPreferences":{"costPriority":1e39}}"#,
+                ),
+            ),
+            (
+                "a content block of its messages",
+                request(&format!(
+                    r#"{{"messages":[{{"role":"user","content":{block}}}],"maxTokens":1}}"#
+                )),
+            ),
+            (
+                "a request in an answer's inputRequests",
+                r#"{"jsonrpc":"2.0","id":2,"result":{"resultType":"input_required","inputRequests":{"a":{"method":"sampling/createMessage","params":{"messages":[],"maxTokens":1,"temperature":1e39}}}}}"#
+                    .to_owned(),
+            ),
+        ];
+        for (what, text) in &cases {
+            assert!(non_finite(&server(text)), "{what}: {text}");
+        }
+        let finite = server(&request(
+            r#"{"messages":[],"maxTokens":1,"temperature":0.7,"modelPreferences":{"costPriority":0.5}}"#,
+        ));
+        assert!(!non_finite(&finite), "finite numbers");
+    }
 }

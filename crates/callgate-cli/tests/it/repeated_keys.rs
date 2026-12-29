@@ -969,3 +969,27 @@ async fn tru_003_an_http_answer_with_a_number_its_float_cannot_hold_is_a_protoco
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tru_003_a_servers_request_with_a_number_its_float_cannot_hold_is_refused() {
+    // The reviewer's second read of 8acf6ece (8187235865): rmcp writes a
+    // request's params through a JSON value, so a float there is already
+    // `null` when callgate's walk would see it. A server's sampling request
+    // with `temperature` 1e39, sent before its answer, is refused, logged
+    // once with its reason; the call is answered as before.
+    let sampling = r#"{"jsonrpc":"2.0","id":999,"method":"sampling/createMessage","params":{"messages":[],"maxTokens":1,"temperature":1e39}}"#;
+    let (project, _scripts) = stdio_project(&[sampling.to_owned(), answer_line(CLEAN)]);
+    let serve = Serve::start(&project).await;
+    let (answer, _) = serve.call("svc__big").await;
+    let log = serve.stop().await;
+    assert_eq!(text(&answer), "pong", "the call: {}", text(&answer));
+    let refused: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("a message was refused"))
+        .collect();
+    assert_eq!(refused.len(), 1, "{log}");
+    assert!(
+        refused[0].contains("it holds a number its field cannot hold"),
+        "{log}"
+    );
+}
