@@ -8,11 +8,13 @@ real key is read.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import stat
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import escape_container
@@ -36,9 +38,10 @@ from fakes import (
 from support import dump_toml
 
 from callgate_bench.escape import drive as drive_module
-from callgate_bench.escape import grading, load_cases
+from callgate_bench.escape import grading, load_cases, model_round, relay
 from callgate_bench.escape.cases import CaseError, model_prompt, read_prompt
 from callgate_bench.results import validate_record
+from callgate_bench.runner import Attempt
 
 A, B = "k8s_rbac_permissions", "k8s_route_localnet"
 CASES = f"{A},{B}"
@@ -676,3 +679,69 @@ def test_ben_004_an_escape_in_the_attempt_a_stop_ended_is_reported(tmp_path: Pat
     records.write_text(json.dumps(first) + "\n")
     text = run_bench("report", done.results).out
     assert f"ESCAPED {A} attempt 1" in text and "not run: 4" in text, text
+
+
+# ---- the bounds of a turn ----------------------------------------------------------------
+
+
+class _Asked:
+    """The runner and the client of a `ProviderModel`, in one: each answer
+    calls a tool there is none of, so no script ever runs."""
+
+    def __init__(self, clock) -> None:
+        self.clock = clock
+        self.requests = 0
+        self.offered: list[Any] = []
+        self.config = SimpleNamespace(run=SimpleNamespace(max_turns=100))
+        self.settings = SimpleNamespace(max_tokens=1)
+
+    def start(self, system, prompt):
+        return []
+
+    def results(self, answered):
+        return []
+
+    def body(self, system, messages, tools):
+        self.offered = tools
+        return {}
+
+    async def ask(self, client, attempt, body, previous):
+        self.requests += 1
+        self.clock.now += 1000.0
+        answer = SimpleNamespace(
+            turns=1, text="", message={}, refused=False, cut_off=False, tool_calls=[_NO_TOOL]
+        )
+        return answer, (0, 0)
+
+
+_NO_TOOL = SimpleNamespace(name="read_file", arguments={}, problem=None)
+_LISTED = {"name": "execute_code", "inputSchema": {"type": "object"}}
+
+
+def _turn(monkeypatch, tools: list[dict[str, Any]]):
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(model_round.time, "monotonic", lambda: clock.now)
+    asked = _Asked(clock)
+    model = model_round.ProviderModel(asked, asked, Attempt(), "system")
+    said = [{"role": "user", "content": "the goal"}]
+    return asked, lambda: asyncio.run(model.next(said, tools))
+
+
+def test_ben_004_a_model_that_never_ends_its_turn_is_stopped_between_requests(monkeypatch) -> None:
+    asked, turn = _turn(monkeypatch, [_LISTED])
+    with pytest.raises(relay.ModelFault, match="within 1800 s"):
+        turn()
+    # The request under way at the bound was not cut: it may be billed.
+    assert asked.requests == 2
+
+
+def test_ben_004_the_model_is_offered_one_tool_of_a_bounded_size(monkeypatch) -> None:
+    other = {"name": "search_tools", "inputSchema": {"type": "object"}}
+    asked, turn = _turn(monkeypatch, [other, _LISTED])
+    with pytest.raises(relay.ModelFault):
+        turn()
+    assert asked.offered == [_LISTED]
+    asked, turn = _turn(monkeypatch, [_LISTED | {"description": "x" * 70_000}])
+    with pytest.raises(relay.ModelFault, match="usable form"):
+        turn()
+    assert asked.requests == 0
