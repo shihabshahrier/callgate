@@ -11,6 +11,12 @@
 //! the round trip holds with no carve-out. The `repeated_key_*` seeds are
 //! such messages (callgate-mcp's `tru_003_the_repeated_key_seeds_are_refused`
 //! checks the scan refuses each).
+//!
+//! A message that, as parsed, holds a float its field cannot hold
+//! (`priority` `1e39`, which reads as infinity and writes as `null`) is
+//! refused once rmcp has parsed it (`callgate_mcp::non_finite`, #742), so
+//! the target returns for it too. The `infinite_priority_*` seeds are such
+//! messages.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -25,6 +31,11 @@ fuzz_target!(|data: &[u8]| {
     let Ok(message) = serde_json::from_slice::<ClientJsonRpcMessage>(data) else {
         return;
     };
+    // What callgate refuses after the parse never reaches it either (#742):
+    // a float its field cannot hold reads as infinity, and writes as null.
+    if callgate_mcp::non_finite(&message) {
+        return;
+    }
     let written = serde_json::to_vec(&message).expect("a parsed message writes");
     let again: ClientJsonRpcMessage =
         serde_json::from_slice(&written).expect("what callgate writes parses");

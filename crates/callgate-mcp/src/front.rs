@@ -1283,7 +1283,8 @@ fn dns_rebinding_checked(
 }
 
 /// A client's POST whose JSON repeats a key in one of its objects, has a key
-/// serde_json keeps for itself (#588), or nests too deep, is refused as an
+/// serde_json keeps for itself (#588), nests too deep, or, as rmcp parses
+/// it, holds a number its field cannot hold (#742), is refused as an
 /// invalid request (`-32600`, HTTP 400) before rmcp reads it, and nothing of
 /// it reaches a server (TRU-003, the ruling on #336). The `Host` and `Origin`
 /// are checked first, as rmcp checks them, so no web page the Origin check
@@ -1323,7 +1324,17 @@ async fn refuse_repeated_keys(
     for &byte in bytes.iter() {
         scan.byte(byte);
     }
-    if let Some(refused) = scan.refused().cloned() {
+    // TRU-003 (#742): what the scan passes is parsed as rmcp's service
+    // parses it, and a float that is not finite there refuses it as the scan
+    // would. The service parses the same bytes again; this parse is only
+    // looked at.
+    let refused = scan.refused().cloned().or_else(|| {
+        serde_json::from_slice::<rmcp::model::ClientJsonRpcMessage>(&bytes)
+            .ok()
+            .filter(crate::non_finite)
+            .map(|_| crate::keys::Refusal::NotFinite)
+    });
+    if let Some(refused) = refused {
         if LOGGED.swap(true, Ordering::Relaxed) {
             tracing::debug!("another client message was refused");
         } else {

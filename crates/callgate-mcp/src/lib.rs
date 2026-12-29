@@ -13,6 +13,7 @@ mod child;
 mod connection;
 mod dispatcher;
 mod error;
+mod finite;
 mod front;
 mod group;
 mod http;
@@ -33,6 +34,7 @@ pub use dispatcher::{
     Answer, Dispatcher, Listed, NOT_PASSED_ON, Page, TtlHint, inheritable, page_of,
 };
 pub use error::DispatchError;
+pub use finite::non_finite;
 pub use front::{
     CONVERSATION_HEADER, CONVERSATION_META_KEY, CallContext, ClientAsk, Conversation,
     ConversationSource, FrontEnd, FrontEndError, HTTP_PATH, HttpFrontEnd, InputSender,

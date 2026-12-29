@@ -1,0 +1,322 @@
+//! Numbers a parsed protocol message holds that are not finite (TRU-003,
+//! #742). rmcp reads a 32-bit float field (`annotations.priority` in a
+//! content block; `temperature` and the model priorities of a sampling
+//! request) by narrowing the 64-bit number it read, so a number beyond what
+//! 32 bits hold, such as `1e39`, becomes infinity. serde_json writes
+//! infinity as `null`, so the message callgate would act on, and write on,
+//! is not the one it read. Such a message is refused where it is read, as
+//! one that does not parse is.
+//!
+//! [`non_finite`] walks the parsed message with a serializer that writes
+//! nothing and stops at the first float that is not finite, so a float
+//! field rmcp adds later is covered with no list of field names here.
+
+use std::fmt;
+
+use serde::Serialize;
+use serde::ser;
+
+/// Whether `message`, as parsed, holds a float that is not finite: one that
+/// would be written as `null` in place of the number that was read.
+pub fn non_finite<T: Serialize + ?Sized>(message: &T) -> bool {
+    matches!(message.serialize(Walk), Err(Stop::NotFinite))
+}
+
+/// Why the walk stopped.
+#[derive(Debug)]
+enum Stop {
+    /// A float that is not finite.
+    NotFinite,
+    /// The value's own `Serialize` failed: not this check's to judge.
+    Other,
+}
+
+impl fmt::Display for Stop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NotFinite => "a float that is not finite",
+            Self::Other => "the value did not serialize",
+        })
+    }
+}
+
+impl std::error::Error for Stop {}
+
+impl ser::Error for Stop {
+    fn custom<T: fmt::Display>(_: T) -> Self {
+        Self::Other
+    }
+}
+
+/// The serializer: it writes nothing, and fails on a float that is not
+/// finite.
+struct Walk;
+
+fn float(value: f64) -> Result<(), Stop> {
+    if value.is_finite() {
+        Ok(())
+    } else {
+        Err(Stop::NotFinite)
+    }
+}
+
+impl ser::Serializer for Walk {
+    type Ok = ();
+    type Error = Stop;
+    type SerializeSeq = Self;
+    type SerializeTuple = Self;
+    type SerializeTupleStruct = Self;
+    type SerializeTupleVariant = Self;
+    type SerializeMap = Self;
+    type SerializeStruct = Self;
+    type SerializeStructVariant = Self;
+
+    fn serialize_bool(self, _: bool) -> Result<(), Stop> {
+        Ok(())
+    }
+    fn serialize_i8(self, _: i8) -> Result<(), Stop> {
+        Ok(())
+    }
+    fn serialize_i16(self, _: i16) -> Result<(), Stop> {
+        Ok(())
+    }
+    fn serialize_i32(self, _: i32) -> Result<(), Stop> {
+        Ok(())
+    }
+    fn serialize_i64(self, _: i64) -> Result<(), Stop> {
+        Ok(())
+    }
+    fn serialize_i128(self, _: i128) -> Result<(), Stop> {
+        Ok(())
+    }
+    fn serialize_u8(self, _: u8) -> Result<(), Stop> {
+        Ok(())
+    }
+    fn serialize_u16(self, _: u16) -> Result<(), Stop> {
+        Ok(())
+    }
+    fn serialize_u32(self, _: u32) -> Result<(), Stop> {
+        Ok(())
+    }
+    fn serialize_u64(self, _: u64) -> Result<(), Stop> {
+        Ok(())
+    }
+    fn serialize_u128(self, _: u128) -> Result<(), Stop> {
+        Ok(())
+    }
+    fn serialize_f32(self, value: f32) -> Result<(), Stop> {
+        float(f64::from(value))
+    }
+    fn serialize_f64(self, value: f64) -> Result<(), Stop> {
+        float(value)
+    }
+    fn serialize_char(self, _: char) -> Result<(), Stop> {
+        Ok(())
+    }
+    fn serialize_str(self, _: &str) -> Result<(), Stop> {
+        Ok(())
+    }
+    fn serialize_bytes(self, _: &[u8]) -> Result<(), Stop> {
+        Ok(())
+    }
+    fn serialize_none(self) -> Result<(), Stop> {
+        Ok(())
+    }
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<(), Stop> {
+        value.serialize(Walk)
+    }
+    fn serialize_unit(self) -> Result<(), Stop> {
+        Ok(())
+    }
+    fn serialize_unit_struct(self, _: &'static str) -> Result<(), Stop> {
+        Ok(())
+    }
+    fn serialize_unit_variant(self, _: &'static str, _: u32, _: &'static str) -> Result<(), Stop> {
+        Ok(())
+    }
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(
+        self,
+        _: &'static str,
+        value: &T,
+    ) -> Result<(), Stop> {
+        value.serialize(Walk)
+    }
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        value: &T,
+    ) -> Result<(), Stop> {
+        value.serialize(Walk)
+    }
+    fn serialize_seq(self, _: Option<usize>) -> Result<Self, Stop> {
+        Ok(Walk)
+    }
+    fn serialize_tuple(self, _: usize) -> Result<Self, Stop> {
+        Ok(Walk)
+    }
+    fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Self, Stop> {
+        Ok(Walk)
+    }
+    fn serialize_tuple_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self, Stop> {
+        Ok(Walk)
+    }
+    fn serialize_map(self, _: Option<usize>) -> Result<Self, Stop> {
+        Ok(Walk)
+    }
+    fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self, Stop> {
+        Ok(Walk)
+    }
+    fn serialize_struct_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self, Stop> {
+        Ok(Walk)
+    }
+}
+
+impl ser::SerializeSeq for Walk {
+    type Ok = ();
+    type Error = Stop;
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Stop> {
+        value.serialize(Walk)
+    }
+    fn end(self) -> Result<(), Stop> {
+        Ok(())
+    }
+}
+
+impl ser::SerializeTuple for Walk {
+    type Ok = ();
+    type Error = Stop;
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Stop> {
+        value.serialize(Walk)
+    }
+    fn end(self) -> Result<(), Stop> {
+        Ok(())
+    }
+}
+
+impl ser::SerializeTupleStruct for Walk {
+    type Ok = ();
+    type Error = Stop;
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Stop> {
+        value.serialize(Walk)
+    }
+    fn end(self) -> Result<(), Stop> {
+        Ok(())
+    }
+}
+
+impl ser::SerializeTupleVariant for Walk {
+    type Ok = ();
+    type Error = Stop;
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Stop> {
+        value.serialize(Walk)
+    }
+    fn end(self) -> Result<(), Stop> {
+        Ok(())
+    }
+}
+
+impl ser::SerializeMap for Walk {
+    type Ok = ();
+    type Error = Stop;
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), Stop> {
+        key.serialize(Walk)
+    }
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Stop> {
+        value.serialize(Walk)
+    }
+    fn end(self) -> Result<(), Stop> {
+        Ok(())
+    }
+}
+
+impl ser::SerializeStruct for Walk {
+    type Ok = ();
+    type Error = Stop;
+    fn serialize_field<T: Serialize + ?Sized>(
+        &mut self,
+        _: &'static str,
+        value: &T,
+    ) -> Result<(), Stop> {
+        value.serialize(Walk)
+    }
+    fn end(self) -> Result<(), Stop> {
+        Ok(())
+    }
+}
+
+impl ser::SerializeStructVariant for Walk {
+    type Ok = ();
+    type Error = Stop;
+    fn serialize_field<T: Serialize + ?Sized>(
+        &mut self,
+        _: &'static str,
+        value: &T,
+    ) -> Result<(), Stop> {
+        value.serialize(Walk)
+    }
+    fn end(self) -> Result<(), Stop> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rmcp::model::{ClientJsonRpcMessage, ServerJsonRpcMessage};
+
+    fn client(text: &str) -> ClientJsonRpcMessage {
+        serde_json::from_str(text).expect("a client message")
+    }
+
+    /// TRU-003 (#742): the walk finds a float that is not finite wherever
+    /// the message holds it, and passes one that narrowed to a finite value.
+    #[test]
+    fn tru_003_a_float_that_is_not_finite_is_found_wherever_it_is() {
+        let block =
+            |p: &str| format!(r#"{{"type":"text","text":"t","annotations":{{"priority":{p}}}}}"#);
+        for p in ["1e39", "-1e39", "3.5e38"] {
+            let b = block(p);
+            for result in [
+                format!(r#"{{"model":"m","role":"assistant","content":{b}}}"#),
+                format!(
+                    r#"{{"model":"m","role":"assistant","content":[{{"type":"text","text":"a"}},{b}]}}"#
+                ),
+                format!(
+                    r#"{{"model":"m","role":"user","content":{{"type":"tool_result","toolUseId":"u","content":[{b}]}}}}"#
+                ),
+            ] {
+                let message = client(&format!(r#"{{"jsonrpc":"2.0","id":1,"result":{result}}}"#));
+                assert!(non_finite(&message), "{p}: {result}");
+            }
+            let server: ServerJsonRpcMessage = serde_json::from_str(&format!(
+                r#"{{"jsonrpc":"2.0","id":1,"result":{{"content":[{b}]}}}}"#
+            ))
+            .expect("a server message");
+            assert!(non_finite(&server), "{p}: a tool result");
+        }
+        for p in ["0", "0.5", "1e38", "-3.4e38"] {
+            let message = client(&format!(
+                r#"{{"jsonrpc":"2.0","id":1,"result":{{"model":"m","role":"assistant","content":{}}}}}"#,
+                block(p)
+            ));
+            assert!(!non_finite(&message), "{p}");
+        }
+        assert!(!non_finite(&client(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"a","arguments":{"n":1e300}}}"#
+        )));
+    }
+}
