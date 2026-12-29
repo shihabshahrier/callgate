@@ -1,0 +1,24 @@
+/* Colours and sizes, light and dark, as the reader's system asks. */
+:root {
+  --text: #1d1f24;
+  --muted: #5a606b;
+  --page: #ffffff;
+  --panel: #f4f5f7;
+  --rule: #d9dce1;
+  --link: #1f5fbf;
+  --code: #f1f2f4;
+  --width: 46rem;
+  --side: 16rem;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --text: #e3e5e8;
+    --muted: #9aa1ac;
+    --page: #16181c;
+    --panel: #1d2026;
+    --rule: #2e323a;
+    --link: #7fb0ff;
+    --code: #22262d;
+  }
+}

@@ -1,0 +1,26 @@
+# The documentation site (DX-003, #693). `cargo xtask site build` stages the
+# pages next to this file and runs mdBook 0.5.4 on them (site/README.md).
+
+[book]
+title = "callgate"
+language = "en"
+src = "src"
+
+[build]
+create-missing = false
+
+[output.html]
+# The theme is the site's own (site/theme): no search, no highlighting, no
+# web fonts, and nothing loaded from another host (#693).
+no-section-label = true
+smart-punctuation = false
+
+[output.html.search]
+enable = false
+
+[output.html.print]
+enable = true
+
+[output.html.playground]
+copyable = false
+runnable = false

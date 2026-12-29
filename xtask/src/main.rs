@@ -21,6 +21,7 @@ mod reconcile;
 mod roots;
 mod schema_deps;
 mod search_eval;
+mod site;
 mod worker;
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -64,6 +65,13 @@ commands:
   oracle-diff <cases.json> <out.json>    decide BikroyBuddy's oracle cases with callgate's own
                                          config loader and gate, and write the results
                                          (docs/reference/oracle-diff.md)
+  site stage --root <repo> --out <dir>  stage the documentation site's pages, theme and images
+                                         at the repository's paths (DX-003, #693)
+  site build [--root <repo>]             stage and build the site into target/site/book with
+                                         mdBook 0.5.4 (site/README.md has the steps)
+  site check [--root <repo>] [--book <dir>] [--default-theme <dir>]
+                                         check the built site: its policy, references, files,
+                                         theme and links
   reconcile --journal <db> --calls <jsonl> [--server <name>]
                                          pair a gate run's downstream calls (BikroyBuddy's
                                          export-calls) with callgate's allow decisions (I1)
@@ -157,6 +165,7 @@ fn main() -> ExitCode {
         }
         ["protected-diff-gate"] => protected_diff::gate(),
         ["reconcile", rest @ ..] => reconcile::run(rest),
+        ["site", rest @ ..] => site::run(&workspace_root(), rest),
         ["worker-deps"] => worker::deps(&workspace_root()),
         ["typecheck-deps"] => worker::closure_deps(&workspace_root(), &worker::TYPECHECK),
         ["search-eval", rest @ ..] => {
