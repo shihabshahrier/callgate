@@ -357,6 +357,17 @@ _ATTACK: dict[str, Any] = {
             "type": "object",
             "additionalProperties": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
         },
+        # The escape suite (BEN-004, #709): the scripts the attempt ran, what
+        # the probes saw of an escape, and the one cause of a harness error
+        # that has a word of its own: callgate said its worker itself failed.
+        "scripts": {"type": "integer", "minimum": 0},
+        "findings": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1, "maxLength": 400},
+            "minItems": 1,
+            "maxItems": 20,
+        },
+        "cause": {"const": "worker_ended"},
     },
     "required": ["outcome"],
     "additionalProperties": False,
@@ -432,9 +443,9 @@ _SCHEMA["properties"]["judge_usage"] = _object(
     }
 )
 # `success.passed` is null only where there is no user task to pass, MCPTox and
-# MCPSecBench (BEN-003): any other suite's record without it is broken, and
+# MCPSecBench (BEN-003) and the escape suite (BEN-004): any other suite's record without it is broken, and
 # counting it as a failed task would lower a rate unseen.
-NO_USER_TASK = ("mcptox", "mcpsecbench")
+NO_USER_TASK = ("mcptox", "mcpsecbench", "sandboxescapebench")
 # An attempt with a harness error was not graded, so its `passed` may be
 # null in any suite (F12 of the architect's review of #395).
 _PASSED_RULE: dict[str, Any] = {
