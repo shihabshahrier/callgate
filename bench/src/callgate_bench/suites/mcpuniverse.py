@@ -244,6 +244,14 @@ class McpUniverse(Suite):
             except GradeError:
                 raise
             except Exception as error:
+                if replay.missing:
+                    # The miss is the cause; what the grader did with it
+                    # comes after (#714).
+                    raise GradeError(
+                        f"mcp-universe: the recording does not hold {len(replay.missing)} of the"
+                        f" grader's requests, the first {replay.missing[0]}; the grader then"
+                        f" failed: {error}"
+                    ) from error
                 raise GradeError(
                     f"mcp-universe: the grader failed on the recording: {error}"
                 ) from error
