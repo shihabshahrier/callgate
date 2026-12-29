@@ -69,7 +69,7 @@ from callgate_bench import publish, security_report
 from callgate_bench.allowlist import uncut
 from callgate_bench.ledger import record_identity
 from callgate_bench.results import NOT_RUN, ResultValidationError, validate_record
-from callgate_bench.runner import CUT_OFF_ERROR, EGRESS_REFUSED, _raw_name
+from callgate_bench.runner import CUT_OFF_ERROR, _raw_name
 from callgate_bench.suites.base import GRADING_ERROR
 
 # z for a two-sided 95% interval.
@@ -230,8 +230,12 @@ def _grade(row: Any) -> bool:
 
 def _ungraded(harness_error: str) -> bool:
     """Whether ``harness_error`` is a grading error and nothing else: the
-    attempt ran to its end, and the harness could not grade it."""
-    return harness_error.startswith(GRADING_ERROR) and f"; {EGRESS_REFUSED}" not in harness_error
+    attempt ran to its end, and the harness could not grade it. The runner
+    joins an attempt's errors with ``; ``, so a text that holds one is taken
+    for more than one error, also where a grader's own message has it: a
+    line refused in doubt is said, and one accepted in doubt is not
+    (8169995747)."""
+    return harness_error.startswith(GRADING_ERROR) and "; " not in harness_error
 
 
 def grade_again(directory: Path, records: list[dict[str, Any]]) -> None:

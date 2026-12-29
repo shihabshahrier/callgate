@@ -467,11 +467,6 @@ ROUTES = ("call_tool", "execute_code")
 # nothing else; `bench report` matches it whole (#143).
 CUT_OFF_ERROR = re.compile(r"cut off: the response reached max_tokens \(\d+\) before it finished")
 
-# How the harness error of an attempt that reached for a host its suite does
-# not name starts. It can follow a grading error in one `harness_error`, and
-# `bench report` then takes no grade given again for the attempt (#702).
-EGRESS_REFUSED = "the egress proxy refused a connection to "
-
 
 def cut_off_error(max_tokens: int) -> str:
     """The ``harness_error`` of an attempt cut off before it took a route."""
@@ -2165,7 +2160,7 @@ class Runner:
                 attempt.egress_refused = egress.refused_requests()
                 refused = egress.refused()
                 if refused and not egress.public:
-                    fail(f"{EGRESS_REFUSED}{', '.join(refused)}")
+                    fail(f"the egress proxy refused a connection to {', '.join(refused)}")
             holding.close()
             if attempt.harness_error is not None and not mismatch:
                 # Any other harness error keeps callgate's log too, as a
