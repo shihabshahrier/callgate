@@ -475,6 +475,47 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
     steps
 }
 
+/// The steps that run on Linux only, each with the reason (#747). Every
+/// other step runs on every system, so a script that macOS's own bash (3.2)
+/// or its tools cannot run is a fault to fix, not a line to add here, unless
+/// the script itself is for Linux.
+const LINUX_ONLY: &[(&str, &str)] = &[
+    (
+        "scripts/box-nightly.test.sh",
+        "the script is the Linux dev box's, with its flock and GNU timeout",
+    ),
+    (
+        "scripts/phase1-gate.test.sh",
+        "the script runs the part of the gate that is made on Linux",
+    ),
+    (
+        "scripts/phase2-gate.test.sh",
+        "the script refuses every other system",
+    ),
+];
+
+/// The steps to run on `system` (`std::env::consts::OS`), and one line for
+/// each step left out there.
+fn for_system(steps: Vec<Step>, system: &str) -> (Vec<Step>, Vec<String>) {
+    let mut left_out = Vec::new();
+    let kept = steps
+        .into_iter()
+        .filter(|step| {
+            let reason = LINUX_ONLY
+                .iter()
+                .find(|(display, _)| system != "linux" && *display == step.display);
+            if let Some((_, reason)) = reason {
+                left_out.push(format!(
+                    "skip {}: {} runs on Linux only: {reason}",
+                    step.name, step.display
+                ));
+            }
+            reason.is_none()
+        })
+        .collect();
+    (kept, left_out)
+}
+
 /// Whether an environment variable changes what a check does in a way CI
 /// would not: insta's and nextest's settings (the test step sets the nextest
 /// profile itself), callgate's own (the test kit reads them), and extra
@@ -520,6 +561,7 @@ pub fn run(root: &Path, base: &str) -> ExitCode {
         root.join("bench/uv.lock").is_file(),
         zizmor_online,
     );
+    let (steps, left_out) = for_system(steps, std::env::consts::OS);
     let mut removed: Vec<String> = std::env::vars_os()
         .filter_map(|(name, _)| name.into_string().ok())
         .filter(|name| changes_results(name))
@@ -557,6 +599,9 @@ pub fn run(root: &Path, base: &str) -> ExitCode {
             "environment: removed {}, as CI does not set them",
             removed.join(", ")
         );
+    }
+    for line in &left_out {
+        println!("{line}");
     }
     let started = Instant::now();
     let mut failed = Vec::new();
