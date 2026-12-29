@@ -775,6 +775,10 @@ fn read_clients(options: &Options, home: &Path, project: &Path) -> Result<Client
             // callgate's own under any name: its name, and whether it is
             // callgate's own (8158499372).
             let mut disabled_entry = None;
+            // An entry `init` leaves as it is under the id it writes its own
+            // under: what that entry is (the architect's read of #718, items
+            // 3 and 6).
+            let mut left_entry = None;
             for (original, entry) in map {
                 let own = if goose {
                     is_goose_callgate_entry(entry)
@@ -786,9 +790,11 @@ fn read_clients(options: &Options, home: &Path, project: &Path) -> Result<Client
                     // goose's `type` and `enabled`, as goose reads them
                     // (8166093952, addition 3).
                     Dialect::Goose => match fields::goose_state(original, entry)? {
-                        fields::GooseState::Own => continue,
-                        fields::GooseState::Sse(warning) => {
-                            clients.warnings.push(warning);
+                        fields::GooseState::Left { what, warning } => {
+                            if original == formats::ENTRY && left_entry.is_none() {
+                                left_entry = Some(what);
+                            }
+                            clients.warnings.extend(warning);
                             continue;
                         }
                         fields::GooseState::Disabled => true,
@@ -851,6 +857,18 @@ fn read_clients(options: &Options, home: &Path, project: &Path) -> Result<Client
                     name,
                     transport: read.transport,
                 });
+            }
+            // `init` would put its entry next to one it leaves as it is: say
+            // so, rather than leave it to the re-read's refusal (the
+            // architect's read of #718, item 3).
+            if any && let Some(what) = left_entry {
+                return Err(Failure::client_file(format!(
+                    "{}: server `{}` is {what}, which callgate init leaves as it is, and callgate \
+                     init writes its own entry under that id, so it left the file as it is; give \
+                     that entry another id, or remove it, and run callgate init again",
+                    source.path.display(),
+                    formats::ENTRY
+                )));
             }
             // `init` would put its entry next to the disabled one, which it
             // neither turns on nor removes (second read of #678, finding 1;
@@ -2633,21 +2651,14 @@ fn undo_with(between: &mut dyn FnMut(), report: &mut Report) -> Result<(), Failu
     for change in &changed {
         match plan_undo(change)? {
             Some(plan) => plans.push((change, plan)),
-            None => refused.push(format!(
-                "{} (its original is in {})",
-                change.file.display(),
-                change.backup.display()
-            )),
+            None => refused.push(change),
         }
     }
     if !refused.is_empty() {
+        let others: Vec<&Changed> = plans.iter().map(|(change, _)| *change).collect();
         return Err(Failure::new(
             codes::SERVERS_CHANGED,
-            format!(
-                "the servers in {} changed since callgate init (by you or another tool), so \
-                 nothing was restored; copy the servers you want from the backup by hand",
-                refused.join(", ")
-            ),
+            refused_undo(&refused, &others),
         ));
     }
 
@@ -2729,6 +2740,57 @@ fn restore(
         },
         between,
     )
+}
+
+/// Why `--undo` restores nothing: the files whose servers changed since
+/// `init`, with their backups. `--undo` restores every file or none, so the
+/// `others` it would have restored are named too, with the way to restore
+/// them: put the changed files' servers back by hand, and `--undo` takes
+/// those as already restored (the architect's read of #718, item 4).
+fn refused_undo(refused: &[&Changed], others: &[&Changed]) -> String {
+    let named: Vec<String> = refused
+        .iter()
+        .map(|change| {
+            format!(
+                "{} (its original is in {})",
+                change.file.display(),
+                change.backup.display()
+            )
+        })
+        .collect();
+    let mut message = format!(
+        "the servers in {} changed since callgate init (by you or another tool), so nothing was \
+         restored",
+        named.join(", ")
+    );
+    if others.is_empty() {
+        message.push_str("; copy the servers you want from the backup by hand");
+        return message;
+    }
+    let files = |changes: &[&Changed]| {
+        changes
+            .iter()
+            .map(|change| change.file.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let one = refused.len() == 1;
+    let _ = write!(
+        message,
+        ": callgate init --undo restores every file or none, so {} {} not restored either. Put \
+         the servers in {} back as {} by hand, and callgate init --undo then restores the \
+         others; or copy the servers you want from the {} by hand",
+        files(others),
+        if others.len() == 1 { "was" } else { "were" },
+        files(refused),
+        if one {
+            "its backup has them"
+        } else {
+            "their backups have them"
+        },
+        if one { "backup" } else { "backups" },
+    );
+    message
 }
 
 /// Puts the entries `init` took out of `change`'s file back from its backup,

@@ -832,12 +832,16 @@ fn inheritable(name: &str) -> bool {
 /// What `init` does with one goose entry, by its `type` and `enabled`.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum GooseState {
-    /// goose's own extension (`builtin`, `platform`): left, and not listed
-    /// (answer 3 of 8109468138).
-    Own,
-    /// `sse`, which goose no longer runs: left, and warned about with this
-    /// warning (8111388586).
-    Sse(String),
+    /// An entry `init` leaves as it is and does not list: goose's own
+    /// extension (`builtin`, `platform`; answer 3 of 8109468138), one of
+    /// type `sse`, which goose no longer runs (8111388586), or one whose
+    /// `type` goose v1.64.0 does not have, or that has none (8172932587).
+    /// `what` says what it is, for the message when it stands under the id
+    /// `callgate`; `warning` is the warning about it, where there is one.
+    Left {
+        what: String,
+        warning: Option<String>,
+    },
     /// `enabled: false`: left, and listed as skipped.
     Disabled,
     /// `enabled: true`: imported.
@@ -852,7 +856,9 @@ pub(super) enum GooseState {
 /// `parse_extensions_map`), so it never runs it. Where `init` would read an
 /// entry goose does not, it stops, naming the server and the field: it never
 /// imports a server goose has off, and never skips one goose has on
-/// (8166093952, addition 3).
+/// (8166093952, addition 3). A `type` is where goose's versions differ, so
+/// an entry whose `type` this one does not have, or that has none, is left
+/// as it is with a warning, whatever its `enabled` (8172932587).
 pub(super) fn goose_state(original: &str, entry: &Value) -> Result<GooseState, Failure> {
     let shown = original;
     let Some(map) = entry.as_object() else {
@@ -860,34 +866,58 @@ pub(super) fn goose_state(original: &str, entry: &Value) -> Result<GooseState, F
             "server `{shown}` is not a mapping"
         )));
     };
+    // An entry of a type this goose does not have: left, with a warning
+    // that does not claim the user's goose never runs it (8172932587).
+    let unknown = |what: String, has: String| GooseState::Left {
+        warning: Some(format!(
+            "server `{shown}` {has}; callgate did not import it and left it in the file as it \
+             is. If your goose runs it, its calls do not pass through callgate"
+        )),
+        what,
+    };
     match map.get("type") {
         Some(Value::String(kind)) => match kind.as_str() {
-            "builtin" | "platform" => return Ok(GooseState::Own),
+            "builtin" | "platform" => {
+                return Ok(GooseState::Left {
+                    what: format!("goose's own `{kind}` extension"),
+                    warning: None,
+                });
+            }
             "sse" => {
-                return Ok(GooseState::Sse(format!(
-                    "server `{shown}` is an `sse` extension, which goose no longer runs (\"SSE is \
-                     not supported\"); it is not imported and stays in the file as it is. If the \
-                     server speaks Streamable HTTP, make it a `streamable_http` extension and run \
-                     callgate init again"
-                )));
+                return Ok(GooseState::Left {
+                    what: "an `sse` extension".to_owned(),
+                    warning: Some(format!(
+                        "server `{shown}` is an `sse` extension, which goose no longer runs \
+                         (\"SSE is not supported\"); it is not imported and stays in the file as \
+                         it is. If the server speaks Streamable HTTP, make it a \
+                         `streamable_http` extension and run callgate init again"
+                    )),
+                });
             }
             "stdio" | "streamable_http" => {}
             other => {
-                return Err(Failure::server(format!(
-                    "server `{shown}` has the type `{other}`, which callgate cannot import: goose \
-                     runs `stdio` and `streamable_http` servers, and its own `builtin` and \
-                     `platform` extensions"
-                )));
+                let kind = shown_type(other);
+                return Ok(unknown(
+                    format!("an extension of the type `{kind}`"),
+                    format!(
+                        "has the type `{kind}`, which goose v1.64.0 (the version callgate init \
+                         reads) does not have"
+                    ),
+                ));
             }
         },
         None | Some(Value::Null) => {
-            return Err(Failure::server(format!(
-                "server `{shown}` has no `type`; goose skips an entry it cannot read and never \
-                 runs it, so callgate init stops; give it `type: stdio` or `type: \
-                 streamable_http` and run it again"
-            )));
+            return Ok(unknown(
+                "an extension with no `type`".to_owned(),
+                "has no `type`".to_owned(),
+            ));
         }
-        Some(_) => return Err(malformed(shown, "type", "text")),
+        Some(_) => {
+            return Ok(unknown(
+                "an extension whose `type` is not text".to_owned(),
+                "has a `type` that is not text".to_owned(),
+            ));
+        }
     }
     match map.get("enabled") {
         Some(Value::Bool(true)) => Ok(GooseState::On),
@@ -899,6 +929,17 @@ pub(super) fn goose_state(original: &str, entry: &Value) -> Result<GooseState, F
              false` and run it again"
         ))),
     }
+}
+
+/// A `type` from goose's file, for a message: at most 64 characters, and
+/// each character a terminal would not show as itself written as an escape,
+/// as text from a client's file is.
+fn shown_type(kind: &str) -> String {
+    let mut cut: String = kind.chars().take(64).collect();
+    if cut.len() < kind.len() {
+        cut.push('…');
+    }
+    crate::escape::line(&cut)
 }
 
 /// A field of goose's entry that goose's types refuse, so it skips the
@@ -1102,38 +1143,59 @@ fn goose_whole_reference(text: &str) -> bool {
     matches!(goose_references(text).as_slice(), [(range, _)] if *range == (0..text.len()))
 }
 
-/// `text` with each reference to an `envs` entry replaced by its value, as
-/// goose does (`substitute_env_vars`); a reference to anything else is left
-/// as written. The `envs` and `env_keys` names it uses go into `used`, and
-/// the `env_keys` names it holds, whose values goose keeps itself, are
-/// returned.
+/// `text`, the field `field` of server `shown`, with each reference to an
+/// `envs` entry replaced by its value, as goose does (`substitute_env_vars`);
+/// a reference to anything else is left as written. The `envs` and
+/// `env_keys` names it uses go into `used`, and the `env_keys` names it
+/// holds, whose values goose keeps itself, are returned. The result has the
+/// field's own bound, 64 KiB, checked as it is built, so references cannot
+/// make it larger than that (the architect's read of #718, item 2).
 fn goose_substitute(
     text: &str,
+    field: &str,
+    shown: &str,
     envs: &[(String, String)],
     env_keys: &[String],
     used: &mut BTreeSet<String>,
-) -> (String, Vec<String>) {
+) -> Result<(String, Vec<String>), Failure> {
+    let too_long = || {
+        Failure::server(format!(
+            "`{field}` of server `{shown}` is longer than 64 KiB"
+        ))
+    };
     let mut out = String::new();
     let mut keys = Vec::new();
     let mut last = 0;
     for (range, name) in goose_references(text) {
-        out.push_str(&text[last..range.start]);
-        if let Some((_, value)) = envs.iter().find(|(key, _)| key == name) {
-            out.push_str(value);
-            used.insert(name.to_owned());
-        } else {
-            out.push_str(&text[range.clone()]);
-            if env_keys.iter().any(|key| key == name) {
+        let before = &text[last..range.start];
+        let filled = match envs.iter().find(|(key, _)| key == name) {
+            Some((_, value)) => {
                 used.insert(name.to_owned());
-                if !keys.iter().any(|key| key == name) {
-                    keys.push(name.to_owned());
-                }
+                value.as_str()
             }
+            None => {
+                if env_keys.iter().any(|key| key == name) {
+                    used.insert(name.to_owned());
+                    if !keys.iter().any(|key| key == name) {
+                        keys.push(name.to_owned());
+                    }
+                }
+                &text[range.clone()]
+            }
+        };
+        if out.len() + before.len() + filled.len() > super::MAX_TEXT {
+            return Err(too_long());
         }
+        out.push_str(before);
+        out.push_str(filled);
         last = range.end;
     }
-    out.push_str(&text[last..]);
-    (out, keys)
+    let rest = &text[last..];
+    if out.len() + rest.len() > super::MAX_TEXT {
+        return Err(too_long());
+    }
+    out.push_str(rest);
+    Ok((out, keys))
 }
 
 /// An enabled goose entry (`stdio` or `streamable_http`), checked field by
@@ -1143,7 +1205,8 @@ fn goose_substitute(
 /// `env_keys` name a secret `init` cannot fill. An HTTP entry's `uri` and
 /// headers take the values of the `envs` entries they name; one naming an
 /// `env_keys` entry makes the header a secret to add, and the `uri` cannot
-/// hold one. `cwd`, a socket and OAuth fields stop the import;
+/// hold one, nor an `envs` value long enough to be a secret. Filled text has
+/// its field's bound. `cwd`, a socket and OAuth fields stop the import;
 /// `available_tools` is warned about; goose's own handling (`name`,
 /// `description`, `timeout`, `bundled`) is left out silently.
 pub(super) fn goose(
@@ -1282,8 +1345,23 @@ pub(super) fn goose(
             ));
         }
     }
+    // callgate.toml is a project file, and a URL in it is not a secret: a
+    // `uri` cannot take an `envs` value that would be one anywhere else (the
+    // architect's read of #718, item 1). A shorter one is filled in.
+    for (_, reference) in goose_references(uri) {
+        if let Some((key, value)) = envs.iter().find(|(key, _)| key == reference)
+            && value.chars().count() >= MIN_SECRET_CHARS
+        {
+            return Err(Failure::server(format!(
+                "the `uri` of server `{shown}` names goose's `envs` entry `{key}`, whose value \
+                 is a secret by callgate's rule ({MIN_SECRET_CHARS} characters or more); a URL \
+                 is not a secret, so callgate.toml cannot hold it; write the value into the \
+                 `uri` in goose's file, or send it in a header, and run callgate init again"
+            )));
+        }
+    }
     let mut used = BTreeSet::new();
-    let (url, keys) = goose_substitute(uri, &envs, &env_keys, &mut used);
+    let (url, keys) = goose_substitute(uri, "uri", shown, &envs, &env_keys, &mut used)?;
     if let Some(key) = keys.first() {
         return Err(Failure::server(format!(
             "the `uri` of server `{shown}` names goose's `env_keys` entry `{key}`, whose value \
@@ -1295,7 +1373,8 @@ pub(super) fn goose(
     check_header_names(shown, given.iter().map(|(header, _)| header.as_str()))?;
     let mut headers = Vec::new();
     for (header, value) in given {
-        let (text, keys) = goose_substitute(&value, &envs, &env_keys, &mut used);
+        let field = format!("headers.{header}");
+        let (text, keys) = goose_substitute(&value, &field, shown, &envs, &env_keys, &mut used)?;
         let text = if keys.is_empty() {
             Text::Plain(text)
         } else {

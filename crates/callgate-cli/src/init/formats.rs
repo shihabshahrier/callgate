@@ -198,6 +198,13 @@ pub(super) fn yaml_shape(path: &Path, shape: &YamlShape) -> String {
              never a carriage return alone, which YAML reads as a line break), so callgate init \
              left the file as it is; fix the indentation or the line endings and run it again"
         ),
+        YamlShape::LineBreak { line, mark } => format!(
+            "{shown} holds U+{:04X} on line {line}, which goose's YAML reader takes as a line \
+             break and callgate init's does not, so the two would not agree where a line, a \
+             comment or a server ends; callgate init left the file as it is; replace it with a \
+             line feed or a space and run it again",
+            u32::from(*mark)
+        ),
     }
 }
 

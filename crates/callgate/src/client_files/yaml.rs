@@ -120,10 +120,29 @@ pub enum YamlShape {
     /// different columns, or its lines hold a carriage return alone: its
     /// lines cannot be shown to be its own.
     Lines(String),
+    /// A character that ends a line in YAML 1.1, which goose reads, and
+    /// not in YAML 1.2, which this reader reads: U+0085, U+2028 or U+2029,
+    /// the first one in the text and its line (from 1, counting line feeds).
+    LineBreak { line: usize, mark: char },
 }
 
 /// goose's file `text`, read for editing.
 pub fn yaml_file(text: &str) -> Result<YamlFile, YamlShape> {
+    // goose reads YAML 1.1, where U+0085, U+2028 and U+2029 end a line, and
+    // this reader YAML 1.2, where they do not: with one in the file, the two
+    // disagree on where a line, a comment or an entry ends (the architect's
+    // read of #718, item 5).
+    if let Some((at, mark)) = text
+        .char_indices()
+        .find(|(_, c)| matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}'))
+    {
+        let line = text.as_bytes()[..at]
+            .iter()
+            .filter(|byte| **byte == b'\n')
+            .count()
+            + 1;
+        return Err(YamlShape::LineBreak { line, mark });
+    }
     let read = read_events(text, Mode::Edit)?;
     let mut offsets = Offsets::new(text);
     let bytes = text.as_bytes();
@@ -1248,6 +1267,37 @@ mod tests {
         }
         let file = yaml_file("extensions:\r\n  e:\r\n    v: 2\r\nother: 1\r\n").expect("CR LF");
         assert_eq!(file.entries.len(), 1);
+    }
+
+    /// The architect's read of #718, item 5: U+0085, U+2028 and U+2029 end a
+    /// line in YAML 1.1, which goose reads, and not in YAML 1.2, which this
+    /// reader reads. In a comment inside an entry, one starts a line of
+    /// goose's own that a splice would take out with the entry. A file that
+    /// holds any of the three, anywhere, is refused, naming the first one and
+    /// its line.
+    #[test]
+    fn con_002_a_yaml_1_1_line_break_anywhere_refuses_the_file() {
+        for mark in ['\u{85}', '\u{2028}', '\u{2029}'] {
+            for (text, line) in [
+                (
+                    format!("extensions:\n  e:\n    v: 2 # note{mark}other: 1\n"),
+                    3,
+                ),
+                (
+                    format!("# a comment{mark}\nextensions:\n  e:\n    v: 2\n"),
+                    1,
+                ),
+                (format!("extensions:\n  e:\n    v: \"a{mark}b\"\n"), 3),
+                (format!("extensions: {{}}\r\nnote: x{mark}\n"), 2),
+            ] {
+                assert_eq!(
+                    yaml_file(&text),
+                    Err(YamlShape::LineBreak { line, mark }),
+                    "{text:?}"
+                );
+            }
+        }
+        assert!(yaml_file("extensions:\n  e:\n    v: \"a\\Lb\"\n").is_ok());
     }
 
     /// Found by `init_yaml_spans`: a block scalar (`|`, `>`) ends, as the
