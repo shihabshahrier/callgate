@@ -7805,15 +7805,19 @@ fn con_002_a_goose_layer_with_a_yaml_1_1_line_break_cannot_be_read(#[case] mark:
 /// Past it `init` stops with `invalid_client_file`, naming the file and the
 /// bound, and nothing changes. The file here is about 300 KB: five servers,
 /// each with one `envs` value of 60,000 characters and 240 headers that name
-/// it, which fill 72,000,000 bytes in all.
+/// it, which fill 72,000,000 bytes in all. Each header also names an
+/// `env_keys` entry, whose value goose keeps, so the row tests the bound
+/// without stored secrets.
 #[test]
 fn con_002_text_filled_over_one_goose_file_has_the_bound_of_a_client_file() {
     let value = "v".repeat(60_000);
-    let headers: Vec<String> = (0..240).map(|h| format!("X-H{h:03}: $K")).collect();
+    let headers: Vec<String> = (0..240)
+        .map(|h| format!("X-H{h:03}: \"${{K}}${{S}}\""))
+        .collect();
     let mut entries = String::new();
     for server in 0..5 {
         entries.push_str(&format!(
-            "  remote-{server}:\n    type: streamable_http\n    name: remote-{server}\n    uri: \"https://example.com/mcp\"\n    headers: {{{}}}\n    envs: {{K: {value}}}\n    enabled: true\n",
+            "  remote-{server}:\n    type: streamable_http\n    name: remote-{server}\n    uri: \"https://example.com/mcp\"\n    headers: {{{}}}\n    envs: {{K: {value}}}\n    env_keys: [S]\n    enabled: true\n",
             headers.join(", ")
         ));
     }
