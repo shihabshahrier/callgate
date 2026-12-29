@@ -7967,3 +7967,83 @@ fn con_002_a_left_callgate_entry_with_nothing_to_import_from_goose_does_not_stop
     );
     assert!(machine.backups(&machine.goose()).is_empty());
 }
+
+/// An enabled entry goose cannot read, for a field other than `enabled`,
+/// stops the import, naming the server and the field (addition 3 of
+/// 8166093952, point 2 of 8172932587): goose skips such an entry and never
+/// runs it, so importing it would start what goose does not. The reviewer's
+/// row read of #718 (8175229304), as written there.
+#[rstest::rstest]
+#[case::no_cmd("type: stdio\n    args: []", "cmd")]
+#[case::no_args("type: stdio\n    cmd: broken-mcp", "args")]
+#[case::no_uri("type: streamable_http", "uri")]
+#[case::cmd_not_text("type: stdio\n    cmd: 5\n    args: []", "cmd")]
+#[case::args_not_a_list("type: stdio\n    cmd: broken-mcp\n    args: --all", "args")]
+#[case::an_arg_not_text("type: stdio\n    cmd: broken-mcp\n    args: [5]", "args")]
+#[case::an_env_value_not_text(
+    "type: stdio\n    cmd: broken-mcp\n    args: []\n    envs: {PORT: 80}",
+    "envs.PORT"
+)]
+#[case::a_header_not_text(
+    "type: streamable_http\n    uri: \"https://example.com/mcp\"\n    headers: {X-Team: 7}",
+    "headers.X-Team"
+)]
+fn con_002_a_goose_entry_goose_cannot_read_stops_the_import(
+    #[case] fields: &str,
+    #[case] field: &str,
+) {
+    let machine = Machine::new().with_goose(&format!(
+        "{GOOSE_SERVERS}  broken:\n    {fields}\n    enabled: true\n"
+    ));
+    let before = std::fs::read(machine.goose()).expect("read");
+
+    let result = machine.init(&["--json"]);
+
+    let document = assert_failed_with(&result, "invalid_server");
+    let message = document["error"]["message"].as_str().expect("a message");
+    assert!(
+        message.contains("broken") && message.contains(&format!("`{field}`")),
+        "{message}"
+    );
+    assert_eq!(std::fs::read(machine.goose()).expect("read"), before);
+    assert!(!machine.callgate_toml().exists());
+}
+
+/// Point 3 of 8174381135, its other half: goose's entries are compared as
+/// written, in the backup's order. Put back in another order, with the
+/// `callgate` entry taken out, they are refused, and the message says how
+/// they are compared; in the backup's order, `--undo` restores every file.
+#[test]
+fn con_002_undo_compares_gooses_entries_in_the_backups_order() {
+    let machine = Machine::new().with_claude_code().with_goose(GOOSE_SERVERS);
+    let originals = machine.client_files();
+    let goose_original = std::fs::read_to_string(machine.goose()).expect("read");
+    let imported = machine.init(&[]);
+    assert_eq!(imported.code, Some(0), "{}", imported.stderr);
+    let rewired = machine.client_files();
+    let at = GOOSE_SERVERS.find("  remote-tools:").expect("two entries");
+    let (github, remote) = GOOSE_SERVERS.split_at(at);
+    let swapped = format!("{GOOSE_BEFORE}{remote}{github}{GOOSE_AFTER}");
+    std::fs::write(machine.goose(), &swapped).expect("put back in another order");
+
+    let undone = machine.init(&["--undo", "--json"]);
+
+    let document = assert_failed_with(&undone, "servers_changed");
+    let message = document["error"]["message"].as_str().expect("a message");
+    assert!(message.contains("config.yaml"), "{message}");
+    assert!(
+        message.contains("as written") && message.contains("order"),
+        "{message}"
+    );
+    assert_eq!(machine.client_files(), rewired);
+    assert_eq!(
+        std::fs::read_to_string(machine.goose()).expect("read"),
+        swapped
+    );
+
+    std::fs::write(machine.goose(), &goose_original).expect("in the backup's order");
+    let again = machine.init(&["--undo"]);
+
+    assert_eq!(again.code, Some(0), "{}", again.stderr);
+    assert_eq!(machine.client_files(), originals);
+}
