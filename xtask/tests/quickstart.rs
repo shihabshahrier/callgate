@@ -285,7 +285,7 @@ fn dx_003_the_quickstart_gives_the_client_the_mock_as_an_absolute_path() {
         (None, &import),
         (Some("client"), SHOWS_THE_RUN),
     ]);
-    let run = quickstart_from(dir.path(), &html, &["--mock", "mock"]);
+    let run = quickstart_from(dir.path(), &html, &["--mock", "mock", "--from-index"]);
     assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
 }
 
