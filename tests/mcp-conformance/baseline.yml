@@ -3,12 +3,13 @@
 # "everything" server 2.1.0 (#19; docs/plan/phase-1-gate.md, S6). Used for
 # both revisions (`--requirements 2025-11-25` and `2026-07-28`).
 #
-# Only fixture scenarios are listed: ones that need a tool, prompt or
-# resource that callgate does not forward, or that the conformance suite's
-# own test server has and the everything server lacks. Protocol scenarios
-# are scored without exceptions and are never listed here. Where a scenario
-# mixes both, only its fixture checks are listed (`<scenario>:<check-id>`).
-# The runner fails on a new failure and on an entry that now passes.
+# Only fixture scenarios are listed: ones that need a tool, prompt,
+# resource or completion that callgate does not forward, or that the
+# conformance suite's own test server has and the everything server lacks.
+# Protocol scenarios are scored without exceptions and are never listed
+# here. Where a scenario mixes both, only its fixture checks are listed
+# (`<scenario>:<check-id>`). The runner fails on a new failure and on an
+# entry that now passes.
 
 server:
   # Prompts and resources are not forwarded in Phase 1 (#16). Removed by the
@@ -34,6 +35,11 @@ server:
   # resources not forwarded, callgate answers -32601 (no such method).
   - sep-2164-resource-not-found:sep-2164-error-code
   - sep-2164-resource-not-found:sep-2164-data-uri
+  # Completions are not passed on either (#381): callgate declares no
+  # `completions` and answers `completion/complete` with -32601, since an
+  # empty result would tell a client that completions exist. Only the
+  # scenario's completion check is listed; its wire-schema check passes.
+  - completion-complete:completion-complete
 
   # Fixture tools of the conformance suite's own test server
   # (`test_image_content`, `test_audio_content`, `test_tool_with_progress`,
