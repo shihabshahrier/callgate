@@ -18,6 +18,13 @@ SYSTEM = (
 )
 
 
+# How the `harness_error` of an attempt the harness ran to its end and could
+# not grade starts. The runner and the grader's child write it, and `bench
+# report` takes a grade given again for such an attempt and for no other
+# harness error (#702, 8169615174).
+GRADING_ERROR = "grading: "
+
+
 class GradeError(RuntimeError):
     """An attempt cannot be graded: its recording is missing or does not
     match. The runner records it as a ``harness_error``, never a pass

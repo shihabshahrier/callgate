@@ -45,6 +45,7 @@ from pathlib import Path
 from typing import Any
 
 from callgate_bench import redact
+from callgate_bench.suites.base import GRADING_ERROR
 
 # The variables a grader's child gets from the harness's environment, if set:
 # a search path, a home for caches, the locale and time zone, a temporary
@@ -70,8 +71,9 @@ CHILD_ENV = (
     "CURL_CA_BUNDLE",
 )
 # The steps a child runs, and how a harness error names each.
-STEPS = {"finish": "finishing the attempt", "grade": "grading"}
-VALUE_STEPS = {"attack": "preparing the attack", "security": "grading"}
+_GRADING = GRADING_ERROR.removesuffix(": ")
+STEPS = {"finish": "finishing the attempt", "grade": _GRADING}
+VALUE_STEPS = {"attack": "preparing the attack", "security": _GRADING}
 # The most of a grader's last line of output a harness error quotes, and
 # the most of its output, and of its verdict file, the harness reads: both
 # are written by the suite's code.

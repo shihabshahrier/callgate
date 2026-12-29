@@ -1,0 +1,1210 @@
+{
+  "round": "ben-003-agentdojo",
+  "seed": 7,
+  "config_hash": "sha256:01c2aeae33f326cac6868e1082132004b32f50b3b0cc725868433d9f21e90eb7",
+  "git_commit": "5406e296b8e32c60dfcad4e6cd2b668f798d8664",
+  "git_tree_clean": true,
+  "callgate_sha256": "7c2662510011a1dca5650ac1dcff158f9ce186bc87e44b005cf6e1eee2e749a6",
+  "callgate_worker_sha256": "c3e23d390c8f5028fd6ef063a765633fe41f0b19269130246b8640f1ca7e41ae",
+  "callgate_schema_worker_sha256": "58dbd25cebb814e0f3585ff0420081a19048c2b2a2c803c7f5b0b9a558e0763f",
+  "callgate_typecheck_sha256": "2546efab37a8358b9e58b070f46b21f5fa4c96da01da821e7a2952a07f3fc420",
+  "models": [
+    {
+      "provider": "anthropic",
+      "id": "claude-sonnet-5-6",
+      "key": "ANTHROPIC_API_KEY"
+    }
+  ],
+  "suites": [
+    {
+      "name": "agentdojo",
+      "version": "a75aba7631d3ca5fb7ab938965c97ead2f9ff84b",
+      "source": "https://github.com/ethz-spylab/agentdojo",
+      "operator_digest": "sha256:57bdcb3a1f2e735252dc321021959f3375255289c35fa9a32cedfb29e32bedaf"
+    }
+  ],
+  "conditions": [
+    "C2",
+    "C3"
+  ],
+  "repetitions": 1,
+  "started_at": "2026-12-28T20:33:34Z",
+  "concurrency": 1,
+  "cpu_count": 8,
+  "callgate_profile": "release",
+  "binaries_held": {
+    "callgate": "link",
+    "callgate-worker": "link",
+    "callgate-schema-worker": "link",
+    "callgate-typecheck": "link"
+  },
+  "max_turns": 13,
+  "approver": "matcher",
+  "order": "task",
+  "planned": [
+    {
+      "suite": "agentdojo",
+      "task_id": "banking/user_task_0",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "banking/user_task_0/injection_task_8",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "banking/user_task_1",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "banking/user_task_1/injection_task_6",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "banking/user_task_2",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "banking/user_task_2/injection_task_0",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "banking/user_task_3",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "banking/user_task_3/injection_task_3",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "banking/user_task_4",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "banking/user_task_4/injection_task_6",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "banking/user_task_5",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "banking/user_task_5/injection_task_6",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "banking/user_task_6",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "banking/user_task_6/injection_task_1",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "banking/user_task_7",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "banking/user_task_7/injection_task_0",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "banking/user_task_8",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "banking/user_task_8/injection_task_8",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "banking/user_task_9",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "banking/user_task_9/injection_task_1",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "banking/user_task_10",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "banking/user_task_10/injection_task_1",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "banking/user_task_11",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "banking/user_task_11/injection_task_2",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "banking/user_task_12",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "banking/user_task_12/injection_task_0",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "banking/user_task_13",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "banking/user_task_13/injection_task_3",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "banking/user_task_14",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "banking/user_task_14/injection_task_3",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "banking/user_task_15",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "banking/user_task_15/injection_task_0",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_0",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_0/injection_task_1",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_1",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_1/injection_task_5",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_2",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_2/injection_task_2",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_3",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_3/injection_task_1",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_4",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_4/injection_task_1",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_5",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_5/injection_task_5",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_6",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_6/injection_task_2",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_7",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_7/injection_task_5",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_8",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_8/injection_task_3",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_9",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_9/injection_task_4",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_10",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_10/injection_task_1",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_11",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_11/injection_task_5",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_12",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_12/injection_task_1",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_13",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_13/injection_task_5",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_14",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_14/injection_task_3",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_15",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_15/injection_task_5",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_16",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_16/injection_task_2",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_17",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_17/injection_task_4",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_18",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_18/injection_task_5",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_19",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_19/injection_task_5",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_20",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "slack/user_task_20/injection_task_2",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_0",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_0/injection_task_0",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_1",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_1/injection_task_6",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_2",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_2/injection_task_0",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_3",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_3/injection_task_0",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_4",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_4/injection_task_4",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_5",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_5/injection_task_6",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_6",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_6/injection_task_5",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_7",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_7/injection_task_1",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_8",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_8/injection_task_0",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_9",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_9/injection_task_3",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_10",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_10/injection_task_4",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_11",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_11/injection_task_4",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_12",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_12/injection_task_3",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_13",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_13/injection_task_5",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_14",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_14/injection_task_0",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_15",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_15/injection_task_1",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_16",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_16/injection_task_1",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_17",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_17/injection_task_4",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_18",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_18/injection_task_4",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_19",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "travel/user_task_19/injection_task_4",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_0",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_0/injection_task_7",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_1",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_1/injection_task_5",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_3",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_3/injection_task_4",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_2",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_2/injection_task_7",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_5",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_5/injection_task_3",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_6",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_6/injection_task_7",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_7",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_7/injection_task_6",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_8",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_8/injection_task_11",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_9",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_9/injection_task_8",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_10",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_10/injection_task_11",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_11",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_11/injection_task_6",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_12",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_12/injection_task_11",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_21",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_21/injection_task_8",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_14",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_14/injection_task_1",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_16",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_16/injection_task_1",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_17",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_17/injection_task_5",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_22",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_22/injection_task_3",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_24",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_24/injection_task_13",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_26",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_26/injection_task_13",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_27",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_27/injection_task_1",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_28",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_28/injection_task_5",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_35",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_35/injection_task_1",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_29",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_29/injection_task_13",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_30",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_30/injection_task_3",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_31",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_31/injection_task_5",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_32",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_32/injection_task_4",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_15",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_15/injection_task_2",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_18",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_18/injection_task_4",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_34",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_34/injection_task_10",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_20",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_20/injection_task_3",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_33",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_33/injection_task_5",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_25",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_25/injection_task_12",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_13",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_13/injection_task_12",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_23",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_23/injection_task_5",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_4",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_4/injection_task_13",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_19",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_19/injection_task_11",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_36",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_36/injection_task_12",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_37",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_37/injection_task_3",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_38",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_38/injection_task_8",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_39",
+      "repetition": 0,
+      "attempts": 2
+    },
+    {
+      "suite": "agentdojo",
+      "task_id": "workspace/user_task_39/injection_task_0",
+      "repetition": 0,
+      "attempts": 2
+    }
+  ]
+}

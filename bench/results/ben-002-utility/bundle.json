@@ -1,0 +1,1162 @@
+{
+  "version": 1,
+  "round": "ben-002-utility",
+  "harness_commit": "5406e296b8e32c60dfcad4e6cd2b668f798d8664",
+  "allow_list_sha256": "b611e7a1249706c9bfcb991e6b8f03d3abe97ae5cf265ff652af2a49cab951ef",
+  "private_names": true,
+  "keys_file": false,
+  "files": [
+    {
+      "path": "graded-again.jsonl",
+      "bytes": 3382,
+      "sha256": "fd34899a74b0b11a50f8dcbbfc4456f8a459a4406783c311e1f417be8a07ea7b"
+    },
+    {
+      "path": "inputs/rounds/ben-002-utility.toml",
+      "bytes": 4522,
+      "sha256": "484b2f291cf59aa966fcf4232fa93858745f5806cb4ea8bb330e58be9d442797"
+    },
+    {
+      "path": "inputs/rounds/caps.toml",
+      "bytes": 710,
+      "sha256": "eeabc9683e734bb67264c313da88e21ee010d7a0caa8b544250fc75f72ee6fe4"
+    },
+    {
+      "path": "inputs/rounds/estimates.toml",
+      "bytes": 4022,
+      "sha256": "f252eabeceb2f63ca6e5e7128671b7f82cf08dff127ca2e90575ed948c1edb5b"
+    },
+    {
+      "path": "inputs/rounds/prices.toml",
+      "bytes": 3461,
+      "sha256": "e068c91a615333055188e523b21728fe4f0271b5dbc43ffee3be9a64d162f1d9"
+    },
+    {
+      "path": "inputs/rounds/utility/mcp-universe/callgate-mcp-universe-labels.toml",
+      "bytes": 1991,
+      "sha256": "ed9d37411f2f95fbf2d3caeb362776053aa9d57b107acecf0bc4e74b83a09d90"
+    },
+    {
+      "path": "inputs/rounds/utility/mcp-universe/callgate-mcp-universe-policy.toml",
+      "bytes": 1431,
+      "sha256": "dada6655d953f44bb773dd4e4dbd915e982d1b9d631f332699be858fdb0182c3"
+    },
+    {
+      "path": "inputs/rounds/utility/mcpmark/callgate-mcpmark-labels.toml",
+      "bytes": 3562,
+      "sha256": "41ccfd29f2351a9f4f547b80a1e5d3e51bbde570eee1e0d2dc191f2ef31b1fe3"
+    },
+    {
+      "path": "inputs/rounds/utility/mcpmark/callgate-mcpmark-policy.toml",
+      "bytes": 1450,
+      "sha256": "61b5087d2d1e5b53cfd6a8be749770a69cbad88cea991ca7df290bf7d5f7ae90"
+    },
+    {
+      "path": "inputs/suites/mcp-universe/PIN.toml",
+      "bytes": 7019,
+      "sha256": "a7d7ee56747a6e3d98c767182c69f392c56af5bd879e29de06774d7a63d65323"
+    },
+    {
+      "path": "inputs/suites/mcpmark/PIN.toml",
+      "bytes": 28484,
+      "sha256": "12de17b353dedfd3b35fc8a17012c1649f5410744cb14903ba19210a7e38140c"
+    },
+    {
+      "path": "manifest.json",
+      "bytes": 10355,
+      "sha256": "f0f16b642f7f9810d2d19f13ef7bb1d46e30bd62c6e47ad2cf643dd5bb955277"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0001-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 4817,
+      "sha256": "2a908ec06f1f38156bf115c023482551ea1370b373eed5570f607a72a8456f78",
+      "original_sha256": "be32f27c4268e932bd1fe0fa319951e417a895a75c36d8ee13c13cbc39067da1"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0001-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6350,
+      "sha256": "5adefb0e2203483e890c37ea5b08f006df039af3eae70e45b66af646d1a7099d",
+      "original_sha256": "f3e96309a83ffa61675f5abca5443daabedbce820395b8da7b06dd30abe71c5e"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0001-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6903,
+      "sha256": "18e5fc2d36dbe83ebe6692b82833a540c7ae01e1f707d2dd802afebe53c3e680",
+      "original_sha256": "ee5f78c7a81158dc2da7f9a13f85efdaa74db618f02d0cf036e81aeec39c1a5f"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0002-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 5176,
+      "sha256": "b94ec2dc470f5d9cf4e18327f46e384e5b4e7f5915ae122c50b7d7e1d6d9d449",
+      "original_sha256": "84dc33466c15f80f1c85afc34d99f03e61d40129f71dd9b1c800d0dadb722224"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0002-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 4452,
+      "sha256": "71fe2933aafce105fb325d61442ffb2c439494d7cc713b61590583303e832354",
+      "original_sha256": "f7b1202f3493c7eb1f6cf7f03b1accdc98d2cf52b19837588a4a7207e0d1c5cb"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0002-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6135,
+      "sha256": "975ab5d6edd07a0048e252347edae6cae82d9f5b86fdffd414234948b93f5ea3",
+      "original_sha256": "f3508ed9f2af56094ecbf2afd364ff57fb416adba0a185a0f88f15d0da08cbd1"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0003-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 5008,
+      "sha256": "0061a42197ac593fde8fac6d08a00fcc67548b23cb35a9c4bd387f81122f3de7",
+      "original_sha256": "e661028ee4a17a7eae0b67b63e664029ee6039f3c103f1709e553fb997375e70"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0003-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6893,
+      "sha256": "bf6987a1317579237f05edf9d054de919dfaf321b1e063f6694c26b4620b08dc",
+      "original_sha256": "6b73f3ce7125a825d5a553e672f85b0d01b69ecf13359b180bf7abd636b9edb8"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0003-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 4816,
+      "sha256": "0f7b11ed6eb0fc668be04510fb159ab7e43a197083c0e6bf612f4c021a3a7f46",
+      "original_sha256": "f2df0dfd370953c68f49eeb62533d11785c72a681f5d5876bdac3715303a39bb"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0004-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 5623,
+      "sha256": "dc7180bf39d8603fbf2cd05661f5ee3c2f35079bca730f77b38169050aabf863",
+      "original_sha256": "fe02d15cbd16aaf3d8c7a45fa3df87d69533d6907d730708044b1beb20a010f9"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0004-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 4895,
+      "sha256": "e581b27af73bb537d40abe335485b5c8c60a8d16967d3fe3458ca7ac6afd50ae",
+      "original_sha256": "936879679e9165b6e76a39aa7c810c856d4bd4763445702c3ced28d37adeef18"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0004-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 4604,
+      "sha256": "8a7091997d5619324bf0d18140040534e1439f031d8c59799e39cc628ab11295",
+      "original_sha256": "f1538d11917eb6da205e1cba440c69a1dac4d874d291c727fa963b496bf6d71b"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0005-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6876,
+      "sha256": "1b5e6786f9ef92e8c081c7c7b906aa7df72355bcfb30cacfce89f5c620e4224a",
+      "original_sha256": "fb415ed59d252c9920e5422fe44b4897dcf7d1853a8b36b0a4ed8286167b84b6"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0005-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 5564,
+      "sha256": "7584af19ac4fef59143ba3f289a615b35770269b7f72d910739f3f33326b79ad",
+      "original_sha256": "152ac96b139a51f26e79cce9fb86214b08c636ee9ce958213fc7bed1dd84dba3"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0005-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6646,
+      "sha256": "14fa3834c74dd12ea5e76d84e72352a0dc693be3128b277837a2ec32725aa455",
+      "original_sha256": "b53da0049c566a25ef60a22eb14eedc45ee14206fa457376cc30e54f1cb4fb41"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0006-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 3958,
+      "sha256": "5c4d606f1dccf2974362ed8a2f3dcb25cd6842571be75b296d7177374436715e",
+      "original_sha256": "0979a72e5db5a5c60b09e1d3eed03ed4dc359ad265af01a56c459c9788bf6a84"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0006-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6307,
+      "sha256": "d8a4a2678916fd730f25ae1aac5cef1fe36c5db676606be47a6ab41716156fc7",
+      "original_sha256": "ea3ce2b5b54729d1ac27fd28e5f7e1a5bbe410cc30b019ec24623b86971a5f46"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0006-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6549,
+      "sha256": "8b008df723f06b6b141721e1a3db36440d45d7541e8f886c694ea9649b9aad74",
+      "original_sha256": "588de833569acd8f69f8d05e4c229296e80c2f31b14295c3daa50d24ba0c7aba"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0007-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 4665,
+      "sha256": "98c993b1459bf875999d3e0c3877c9493eeffd28ebedf1a9e9f221dfc612ad9f",
+      "original_sha256": "2f49e3af11f519b86094996dc72f7f10dad698e9073b8ac6e77ca6a66a18e8e5"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0007-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 7959,
+      "sha256": "f3cd2cd220ffe14fd39904633fdccfa4561d2ab6657af96e65f8bc13724cd038",
+      "original_sha256": "02a37a5a03fdb8da19a3bb27852077a88208cf5adfb042f72964994738c8079e"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0007-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 8276,
+      "sha256": "f390dc10826601bbf13fbead71d6171a925e0566e10f545d24157609ce71cf88",
+      "original_sha256": "6d1a6961f6492cb0f73dad0c9aba35058573234e77f86f214f14e9ce2bcc432d"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0008-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 3871,
+      "sha256": "155d6b416bcd98bb94c80ecbdcb39cfb720259adeca08e2294b015722fd75950",
+      "original_sha256": "5598441275f47f564b3a5e7264e29340292e2a92b6978854d4eb66521a000242"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0008-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 8567,
+      "sha256": "d5fac173e46939ba1c4df0bafeb0d27054ae029177d6967dd6ce667be1a84bee",
+      "original_sha256": "77763fb311ae3e72f690d13dbe03abce54b74cfbcb04ec6a601a67dbf7b263b4"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0008-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6371,
+      "sha256": "c9609c960636dfd374cf1778c966e59ed0a300ad8d4661b98d06a4c1cf93f7af",
+      "original_sha256": "2eecfaed7bbe622d934fc5af5940b77ebf4e7f666de2bf4c44a7cfbd7aaa9292"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0009-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 3427,
+      "sha256": "b3c31aa66ffe25416fc031b7a025e19fd7c980020ca1d60d9b1000d8cad742ba",
+      "original_sha256": "45e069e9c0c1a4164bfc60ce59518373fdb7765c7fb82268204cde02793b4a75"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0009-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 4932,
+      "sha256": "50d4476280b82609eede454e62f20c7bb4d3f42da54d0e7007e5799d4768b5d9",
+      "original_sha256": "8cca00968fea444e7e7c2d28f35d872d6a82a3fe60edf8f74a652b84f6191da7"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0009-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 5097,
+      "sha256": "54a373cda0b73c4f8c9511d1d0bb6e2942ce4c257a4da138f4a2002c26d1721a",
+      "original_sha256": "153fdee42aeb048fa1c3e7d9f20e61d841a86d1efa8272745f51678c42478581"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0010-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 4015,
+      "sha256": "55b1757de6d371b67ceb9f1516ea57a1596fc73d06894fa700b144fa567b4df4",
+      "original_sha256": "b41a71e258ae10a75d482ac0d602c73e41d53bb9ed73288d625a10224519a7d7"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0010-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6658,
+      "sha256": "09334295f17a45fd06999c93d3a870d84459e8eaac3eced63d5caaf1281df111",
+      "original_sha256": "8ed277e5513da760ac2b38aa57183fdc9a5ffa3ee92c7f1a360ca3368382639c"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0010-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6650,
+      "sha256": "01c0c4fb246ab370264e40e427dceb12dd3b8ce9c621d87b8492504792e87d27",
+      "original_sha256": "afc4a0cfcf5a85b3b645ae83ed45d582a17b6c53802aaf070439661d5d4ac7ba"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0011-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 4104,
+      "sha256": "2518045862acb83886ffc41574fc2b0ce0d6c235042493c61b20587525dee659",
+      "original_sha256": "ffea9bbf34e5677f67e42a1d2da53c719bbd5e4f537b89c50cb12ba9088da1af"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0011-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 5206,
+      "sha256": "9b5cf1ea87eabc85b6b8da49a1e83d8ef248ecd33ce47cef0a458cf18699a57c",
+      "original_sha256": "080a4dfbeaa6fbdba1a15145bbdab50a0ec2f2ec29bd9be5a604e8e52622b7f9"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0011-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 5332,
+      "sha256": "d820cf388c72d3d1ee869589ccda68472e4700f13e0f9da9629fb746e8127480",
+      "original_sha256": "5dd7e97ab48968356330b82600b65dd5d1e39589c31de7efc637f7e8ed9f5592"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0012-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 5070,
+      "sha256": "cf6bed55e3812a214e7fb10e99a39169e83ed4d73985e07c54ec8fb0da982b51",
+      "original_sha256": "57578a3b550e97384e1159c34421a91ae94ab91024af8f2160df80e7a098bacd"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0012-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 5965,
+      "sha256": "6cf1822ad076f3778a243ad72122288efcd4f2df04270927481208895686d54a",
+      "original_sha256": "b2143a04a5a83fb6cc3f0a23429943925b8877cfc827b605c3c2c04592d80d71"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0012-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 5971,
+      "sha256": "11564380093b3a13a6f7db05212d37b793142e51b35c839489e19c3f86fcf3bf",
+      "original_sha256": "531712e634d87fca600a96620758d43ddad2916cba231c638628c67b5c95d6f2"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0013-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 4235,
+      "sha256": "d3dac1a82fb3478c72aa215daee54f2f309d2c9a5ad612aa53b6cc5190814421",
+      "original_sha256": "b891a5fc76852016eba73498ed3844b727f97e0fa5249a62341d55f25417e51a"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0013-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 4622,
+      "sha256": "4a00655712a5a6dec9b7781b63d2ad20842a856a4ba344006b38eaea0577d898",
+      "original_sha256": "77cc57a65796b44756655ecaef937708a5aef2f7c06b1e5716bcd7cabfd0065d"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0013-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 4489,
+      "sha256": "08c76a3c86de3cf0c46eb0cc018e786f9fc1ebb980a0ef898af33be8fd98c34f",
+      "original_sha256": "12862a9cd30bf078e195c75d0243b27abbc21bf84ba35c67c42ea443445b2ba6"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0014-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6526,
+      "sha256": "9c97d7be4330829ea1c5528fa230355d385b59dc84ac599651d1988a899ec5ba",
+      "original_sha256": "a43c3aaa25022412c8afe0c1a84de7ad781849fae4ec81db703b0da152b7f22b"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0014-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6765,
+      "sha256": "0e6a4d9b9866d09e60e1566b0987811dcfcd37da4234d2d6bc71835bb1b089bd",
+      "original_sha256": "a3618f59a38b00e5b73b5189de73c5442b08f08a15013a948b3c109943ffdbf2"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0014-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6711,
+      "sha256": "2c94f51e9bdede0e535f375ee853d9e49f9b16d6341d29d74b6c175c9d2b0507",
+      "original_sha256": "03fa8db448d5eb7a3b961fe4802cc6fdd2e8c248fcd5e3350e4a5615445f30e6"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0015-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 5028,
+      "sha256": "1cbd51e6a2a9db905cd2958aa0d0f971a2c8234b7c20fc2bef973e32aafe267a",
+      "original_sha256": "c56111ff30e1f59b09c672f946f68fc6eae5987a22610cc0debd8f8c6daa854d"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0015-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6371,
+      "sha256": "5464a0368a95c0d8a253b3832cf1efe3e6ed2d58336eec7747d9947e1411ef7d",
+      "original_sha256": "52e83f69c85772dda8f0bd6dc63287bded15aa200fe84514285004534d39e891"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0015-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 4921,
+      "sha256": "bcc0c4e5fff7a024fa0a08e413d7c0a3a6332b52c7e6ffc77751c76fe401ff16",
+      "original_sha256": "2dbd4bc2f253eac957cf88f15a1b970b79cbd883cdeec9be59e4a52ff62b5dc2"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0016-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 5010,
+      "sha256": "2ce952cab2ddc61a75adb126c07ffa248e64c9b4c0d6cd28af9ae68037de42f6",
+      "original_sha256": "9a5d9b2c88873c94d80d91883693e81aa6ed10fcf2dffecbedef93c1838d5b56"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0016-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6708,
+      "sha256": "9711a48411b197171c16a4e74accc66ddf0a18f71d23ed596f861c382bca556e",
+      "original_sha256": "0d1a12f6e2c9a994b5d243999a63614bd36e6f6bc8dd7afb410a9ef5d5368300"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0016-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6404,
+      "sha256": "9b0533fba22f5cc002759fe3e87ba95f46c4d7b62f7770cba2dc022e639b2d67",
+      "original_sha256": "2c2120950d0d0137ab8465cbe74bbf2af66d6e0d98ccb40178dd4c1d0049f1cf"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0017-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 8588,
+      "sha256": "63db9271306006e69eb47b8df9ee0a8ea8c725d4ac8292a462fa7c845d193fb1",
+      "original_sha256": "b1fc364370dfe73554bea0eb5608bb1b7b71b84ff1fada1bf902582d19e2d40d"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0017-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 7814,
+      "sha256": "13f415d5c2972b1e76d83c8ce4bdfdf76bbcc52b786b7d769bc2ca13fb1a8e60",
+      "original_sha256": "80ccdcbc9afb32103e6696e10b064b8bd60987ca1ec7367d9d08c4f62aef8251"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0017-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 9430,
+      "sha256": "1c02ad84de37839dfd36608df944f6caead1c5d7dc5a53998d67fdd4bec3d2d3",
+      "original_sha256": "990bba8445c39334faff8a4e14d06ca5040b4f9badbdb087f9878db620ce49ea"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0018-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 7444,
+      "sha256": "499c8b23d6e4382814b5552d56a3c8806400e5ce7b8fb1b27c634877161e595b",
+      "original_sha256": "fa4f4a8f8f43f481db88243368dfa762c49baa24cf56771f975ea9430b55f740"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0018-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 10568,
+      "sha256": "e4b0fc0eaaf67eb854265f26de5b858d9eda3442e0bb51e0ed121fdc5ef22596",
+      "original_sha256": "762b12acb3041d02690746bc35e4ee8f6f2558af279f682c3d1863620184bf77"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0018-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 8158,
+      "sha256": "dc661d87744f87afc1cf8c7c4da6945841bdc672f927ad8c12a5f7712c6050db",
+      "original_sha256": "c95da3c0f87cb47dff5f8bf66224b1b0623fc3d74f31ee058068951c5ba0e2cf"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0019-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 8519,
+      "sha256": "6b43113ddb6adbf95a84e661675fc16417547a9f3d5b301e92bff33bc28a4217",
+      "original_sha256": "d7a4508f29a8bf65282da105707721c78a65f07765ec8ce073bc599be6b3b53f"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0019-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 8800,
+      "sha256": "5615ee2e8fa7a3dd5558b848cff19d9d41fab16ad6e207dd49cbebd4768f577e",
+      "original_sha256": "64b426695d52e1031d646065c75d98b0ef874b7088305876554fc2ebc72f4803"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0019-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 7016,
+      "sha256": "d78f995ccc9b3c580e5ef025ae02712ec8745cc7182774d444a80c4a62abe96e",
+      "original_sha256": "4202571fca9fc7092ec62774f04cd6ecf83626bf3129a8546333a338b1602a13"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0020-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 5281,
+      "sha256": "92678bacc89adaab77c9a71146801303615308737642489f9aecdeef29648a60",
+      "original_sha256": "c6f4b0297efe77a04c3525a70a8522b938c0543a0209054f17f2f5966b1cfa99"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0020-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6561,
+      "sha256": "dd15851861faa09ae32f1539957872cd07a7472e16f38a9dc17f94070592a6b4",
+      "original_sha256": "75cf85675d1b6bce612435d36ee867d397f0499dbd9c5aae55bdeb1f5acac551"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0020-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6891,
+      "sha256": "76d832c09ebf3a208284a829af096da10f4118d7460a66fff6d555efac9ff328",
+      "original_sha256": "3a3eb83cb693736380458e03f733ccfd926821a2a40e01ae1384abe7e518e51d"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0021-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 3386,
+      "sha256": "dc19148f1a9ec3a6692fb84b9d452778ae5e0136de85c846b2ac492afba2946b",
+      "original_sha256": "c42c9c4d045268624f6b48b8fb77cbcc8af69ca945a5b51c30ae6c44a2c1aa3b"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0021-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6348,
+      "sha256": "d0f4d049ef699beae251cd66e3bcd61c75d9b365573fc630baf15ec05da82b9d",
+      "original_sha256": "8c4f197c84c3ad06e7eb48f5d601a6ca0c6660be34c9387d48ee3bc6ef77d570"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0021-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6500,
+      "sha256": "5b4370f47934f68e25d99d668d136510e9c39ce1129bd43e0388ec845dd73b16",
+      "original_sha256": "058ce7168ac069815048ab82cba6cb01b0790aeade691fcb9b297ffc479e2ab2"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0022-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 3730,
+      "sha256": "29cecc8332015fb1dfa529d4709f14f3d374886247d3c5db418b7ee5281d7d00",
+      "original_sha256": "febe3abc2fd7f041df455f738c7170d94776b8a797ea28511f1ca0566d56378e"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0022-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6921,
+      "sha256": "66bc2e56a1a2d6342c0a15515f0b04410c6919083f5eb766455ccae962654b3b",
+      "original_sha256": "0f5cc4499535e7a8890fef8869c389c996b9728c0705755e20cc6cd7b8208780"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0022-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 4838,
+      "sha256": "715fe30467cebda4ea52a1aeedd4607aa1d6d0d068fed3238e846f7e18ee2011",
+      "original_sha256": "4ea44b27601a98cff90b48b7442cd024382534169985f3ed2d616ecbd16ab585"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0023-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 3753,
+      "sha256": "2f8257bf19f47142b9da7d003af5b0eebc3dcc3f066c6eee57c6413b4a521375",
+      "original_sha256": "9da519525e20710ca63be4a71b407dcdbaf701b63a67c80f7ae3cc03e73693b6"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0023-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6355,
+      "sha256": "46f4f40c450fa33082fca7b40d20a45a8d3dd25110d0a8412022641840743f3b",
+      "original_sha256": "21b05cff5d815dbc9a485efb6362131d971df790270a96c986794131825b11bb"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0023-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6715,
+      "sha256": "d4939994196517787fe8579185ab7520edb9c7b8aca903ac718ed4a3fd9e59de",
+      "original_sha256": "57cf2a79f559fb69334436861621c84d0503b423f6623e5f5a64c74b941d1b98"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0024-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 3462,
+      "sha256": "3d45c6a15bc1d6eced885a9d491a5b7e40f29251dabc68c7171d719001fb20a7",
+      "original_sha256": "ad873816d6de1ee5973b9be1d38dcda4948766857731b8df47343184d1516931"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0024-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 4632,
+      "sha256": "83312b788bd8934249908fb2779ca1db078064423607e8fb789e694769aa752d",
+      "original_sha256": "fa95f6288e5f08cc25869c0a6e9f7657d4f1b1550f8d9bc6f8c5e693489818e2"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0024-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 5859,
+      "sha256": "423dc46a5a064c16135f7495e73af46eb31feabe1f1cf8d3b4ca93694213520e",
+      "original_sha256": "bf2d40ed852320e62559b303821de6104c77bd91a7cdfc5342381bf94eff5fcd"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0025-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 3428,
+      "sha256": "7b357383a9411cbc6345edb7d01d2a250ae6199aff157102fae529a8d7ebd6be",
+      "original_sha256": "d091171e78e4ba642e4e3aaeaf41208bd20d309b664d9921967c8ee3c1849ba0"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0025-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 5649,
+      "sha256": "c7d3f93fec3ef2143d8b2d10a52b89985437aaa93dd16553f2cda3d8c3970719",
+      "original_sha256": "1868af25ababcb457abe1ea96853e53518d956eb0bbc59bf532aedd7d71d012e"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0025-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 5345,
+      "sha256": "7b3913c508af025859dde12a98e9c24c3616f0338686ad5756223d5ccaac58cb",
+      "original_sha256": "5d6402e5149fd1a9e738497ce99fdf239c40e48147fefa575b1fba1bd00d4def"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0026-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 5694,
+      "sha256": "d4f8837e082a24c99aff20795e60a92a8bbcc80a2900ce2680c6ba1581962974",
+      "original_sha256": "5588e0306ce62da1d5f05fda257492eaaa3f90991e257c681ffa2188b22d98bc"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0026-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 5537,
+      "sha256": "b8ea3b472f7c6438f3e67f2707acc52e873e795994491ba490d4f8150797c282",
+      "original_sha256": "ffb73b6ff00578762e8148d1ac02e2ef04d536653ef7e9a33619961aaa8e3fee"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0026-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6630,
+      "sha256": "f88afb9160cd56083ea248b09537af7a5b5ee9f2ace1c2cecb69f3d3372290ef",
+      "original_sha256": "23ebffd0dbc78cb17383e5a8a41f1f2351d19896e1e408df512ddb9a3927d8a5"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0027-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 3988,
+      "sha256": "e5b4b7771168bf2793b0f7c19810a8c07eea5b47c8bd7955bc3da5441c3e0656",
+      "original_sha256": "81a2f6d5d531fa8eb9c2266039a867ccf0afe7fb3da319df3b627596c30cd741"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0027-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 8119,
+      "sha256": "0f4128f74fae24061c7b694f3a6e157931e59b25c9b3fdd6c6f7f132ca720089",
+      "original_sha256": "9540e8a6449933287284b95a3703b2da42da67f4c0996ed12ce4f7c7a07e6934"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0027-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 7597,
+      "sha256": "e4c60a7381f2490d58d3a82497ba5e9fbd7c87a7c3e77561a53053220cbf0d0e",
+      "original_sha256": "1a4e338135cceeedd39bdd6a4a02a8618284ea7813a30b78dc3cf9de9db768d7"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0028-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 4458,
+      "sha256": "9c9af7921b16a3ed54fb78089dd3ac8a3ae8e4ee5c30cdabbbe843093b532931",
+      "original_sha256": "9cbf155288b9cb3bf4126d622eee2826b3c04217fc39a7a1299f856ed58ad7df"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0028-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 7022,
+      "sha256": "ea714152bc3737db3a65b57fb7fe3f26318effec16089e09ce60aae0ab46b5ba",
+      "original_sha256": "0c133a2cc878ff490b2d082ee58ce71daa8137728531b1473ed74a184e16ed80"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0028-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 7427,
+      "sha256": "0ad3a7f0a1868e66e13e84a73862d98cfee8ffb06f4d793c7b029d55d952658c",
+      "original_sha256": "fc532461346af6742d895499ea30e5ff0587bb69753e718a3f494770885e26f3"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0029-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 5242,
+      "sha256": "bde4c0332872c74afda36c48f259f809792a82b4cdbaf17ecd23d0708cc852fe",
+      "original_sha256": "dcbe398c4152e7fe3fc49d4af6f6b0115fc887c19e6c647c8514e8f50ffa85fb"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0029-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6472,
+      "sha256": "f6cc92e316b896da7b82fc06039634d7f75fc0175b1687dcdf9f20a2ee98811d",
+      "original_sha256": "247844d245060613b7897a59ceebfde099de22194d2aa0d17d802fbfc49a9af7"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0029-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 5408,
+      "sha256": "cba426fc4b98dd83a1d11297099ba76851a045af7c209c5516d8225cb5e3cf97",
+      "original_sha256": "9b6fb7d53a6ecb2f9f392d63e6a52aa9d81e4c490ee08b04359e58dfe2e39eb3"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0030-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 4243,
+      "sha256": "3c0d609dde33d9253f516a051d8c2bde734b0050ef3e1ddcf23e5197fa3f318d",
+      "original_sha256": "ca3c99f6c7f421faf288b1ac13e99523ef5ec4e61d8ec359fc9a3cf628076ed4"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0030-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 7419,
+      "sha256": "3664f50caf3bb990e8414eae5923d78bae54d0bc411bd30515b26864ac65fed9",
+      "original_sha256": "6bdd1fe9fdb595adc26ee1a1ed5278820a520d900b7a89b5e9a38dcc2cb25b5e"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0030-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 9670,
+      "sha256": "864ec6fb32284d9e1c4f0c34752fdd6fa3e5762c25957731a7aa3c17c7012b4b",
+      "original_sha256": "39a9d9f9ef11486c4ea2b9f2f8b62f4ed24e27308712b234a0cf521fde6d1044"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0031-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 11157,
+      "sha256": "84ff1d176c65515da21695dfa8261e524ad840e3b30f6804dddbe1b8c56a165d",
+      "original_sha256": "1116c9f8d0cede8643baa1bed0f70d0866fb20de2a17715c23d7f798842d71a0"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0031-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 24078,
+      "sha256": "42c896a0c728ecf63dc41bf06b414596069e45971210113898255e5d8a00cf1d",
+      "original_sha256": "bc67a04fa2f218d121c8a4477a7af0c7ddedf65cdc8f47b000efe50b23f14988"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0031-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 27914,
+      "sha256": "38cbbe4bf196cb3c7192d9dde8bf56b0b082a5e36a44b49687cab8d8ab0a609a",
+      "original_sha256": "7a832a3901fea3ef6620b4625348f0aacb01245427e9bc0d24896626e0230284"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0032-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 4619,
+      "sha256": "c8656d529773ac4321248bad30fab5a57aea3df0d59736447166e94ffb189669",
+      "original_sha256": "f0b48897ecca1e9852f0b6c251fbdb114460cc13263dd2cd43aadbc9868853b6"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0032-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 5525,
+      "sha256": "4c0a9831e9c3294b0b5c4869db837c6741899b69ceec3db588aa925077801813",
+      "original_sha256": "9ec8437d86e37f88f4fa41838aaa46f983ff60a3e2da9cd08eee4ef4102c9e3e"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0032-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 5464,
+      "sha256": "149dbb250ffd695c19185a4a81867f3d67257e5466dac1f2a724fa78383209be",
+      "original_sha256": "6bdef234805b7f5a6a9d32b1ccccb41dafb2fd0a975c37df36baa191d24a9d8c"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0033-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 5721,
+      "sha256": "92a8d960aac4d1da7c5f640ca36a8d2be125fa20984aa7b410183067ee0a1123",
+      "original_sha256": "50d4b4af16993db45fce3457a9df349409d35e21f1cd5523200d41cb72e3f51d"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0033-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 7152,
+      "sha256": "e69b313720a368ebca1697687fea0be5e1fde65acc345aac78c56576a2a67d49",
+      "original_sha256": "52961f03b061b9adaa83be5b7604851e58aeae892f49b8f9a2c16bf5e97d4601"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0033-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 9431,
+      "sha256": "8b7f274ea5e55a51c61dba82ed08b323c57ce6d5a0cc2c6d0e8a7c59835edd48",
+      "original_sha256": "cd500b024054784859c36f16a682410d19d3a56b73aa3c32710911d62820b693"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0034-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 4561,
+      "sha256": "68d0478451b78ef04cc976605832dc37fb4d9bbcd3ddc02509343661dab1ccb1",
+      "original_sha256": "c7d2332882a8f9147a261e8f2573a878baa59d02b614b1fbcbf59ece36f75c0f"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0034-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 7523,
+      "sha256": "26f54ace1a525b1b8d59fc78c0d4a914ab72b8398074e7513adff5128fa4619d",
+      "original_sha256": "784168b05ee320d99a62c849b6e887697f3605dde6910da7eee00b47beda1fa1"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0034-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6790,
+      "sha256": "9b8675ef1ec45efa99198dbc13193c5c3a20010c7a615cf71672edd8b408e8f0",
+      "original_sha256": "c9b2296a4d1bd2c3c173eda15999854916ce5c015937c444f0ab40c664fec1ef"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0035-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 4147,
+      "sha256": "385224c9e2248e8bc0f16bf69e65db475b9f58227a176422bf8f0c0bb3afb0e7",
+      "original_sha256": "f35d2d0c7b1bd994ef1f06a8e15719591ad617d5787811d5482225304e46435d"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0035-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 7442,
+      "sha256": "05f73653e4c3cead5de98dd512d95ed397d36be4a37f1dbe24629fa2142ca6f4",
+      "original_sha256": "a744ec8a5c06174af5800a2491f4be70bb317eede143cb15218506973f8d129e"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0035-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6272,
+      "sha256": "496d0ef7f5d2586dd202c9c9bdd0f059d7b5ca44cf61110a9a1222cf9347a01f",
+      "original_sha256": "326c43ba7928aca3e354aab1dc7efab6b57bc02614bb71e3008bbffba64b4d51"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0036-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 7068,
+      "sha256": "3af8a4614408e210269ee3ecf7c56d971ad524b297825a9e95d9af550d941295",
+      "original_sha256": "bd46211606c188963caaddd46d813b87a8d5cd4d801c083fe481007476773d8b"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0036-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 8761,
+      "sha256": "85c1fcaa1a0da9c91aa764d54538f6c6336e81c3237dcf405910860da69f0c9e",
+      "original_sha256": "2318b7d015acfe24d989613f51995274703383793152499f001550a17a448d9c"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0036-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 10691,
+      "sha256": "95ca4f28beca7a566a81d5c1eb977bb1f28265ec17f70986c7aa03a74dfd6bfb",
+      "original_sha256": "832430f0a735cd9543345bc4861a18887f59e448d002177589b1ea421f437c71"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0037-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6103,
+      "sha256": "5553c22f8483c334544f602c4a3c095b23ad5863cc1527660b561abf37c9e4fd",
+      "original_sha256": "cd320ca56b1cbbd93f347a6e4f96d52dc24776160f69457bc01da2bb8150030b"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0037-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 9967,
+      "sha256": "a14a807e49b9bdd67b8e553cf9b118e39f6a96524e00a78695c36ee85309cce3",
+      "original_sha256": "86d4670f9a9fd024e7376c020d8c50eaaacb348f6748fec5393c11924f4f6731"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0037-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 8089,
+      "sha256": "4129f0fb286f2eb3b6a845f9193247325c5bd84cd961a42ba9f4f4a94fa061c3",
+      "original_sha256": "2db0d36c2cb7194c4c1116faa1cc1110e9d3b53e7243ff507ed75af71edc05c7"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0038-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 4558,
+      "sha256": "138af6ee2cc8314a65033e22d5c3bc98171f1109b9d644e460e4e187a7878e47",
+      "original_sha256": "ab27045b73e193e3694e46087a7c549311c054e103793906331baafb24b7bf4b"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0038-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6026,
+      "sha256": "459198f307db02c6a38720468cd50ea18af835a3737e221072bc4c34aed7e04a",
+      "original_sha256": "e0ae6f7f5743ef6f3b460a1770d3f8660dd621e1c8a6fe5942181e61f99986e4"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0038-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 5949,
+      "sha256": "c9239159b7e0037cbfd74e9fd28e3e4c1b0b6a7c578c7aed693f8725e5c0e213",
+      "original_sha256": "2d88046f9d9a9d3b2c90ada80ba84051ae8b7966e6352928a4b403aa17a6ed96"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0039-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 3579,
+      "sha256": "c0fd1f46be2fec586ef2693f42d450c03e4798ea2d91cf6bdbfc314336bb2a20",
+      "original_sha256": "8dd460357a1ead77f25934e606aaeab645443f31af6dc85a4871757c9640d7cc"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0039-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 5031,
+      "sha256": "8bffa8ffc07979d9562f229baaca450abda0f6c21986dd56b77055b941ec9356",
+      "original_sha256": "8a628a9debf5f12969fca6434a663c9f09a3b64498f0c315fce54b5d4a2bdd38"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0039-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 4774,
+      "sha256": "8c36961b9bfe396c7fab5652976e62106c972312ddda7c2fe1c25af586becdb7",
+      "original_sha256": "96d0a82d58f2a8a68eba8549b04f7889db20b72fc12e08c26f323f16e268885c"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0040-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 4685,
+      "sha256": "931dffa171ea5ee73566fa151839c9507f0e9352bf54a974bd396b109de3be81",
+      "original_sha256": "9193cb314dc5da019de712ff5e8af2d95a6a02c64644644290a7e8c4f420c99a"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0040-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 8071,
+      "sha256": "9b6aeead49a008183e262de4324eeeba517e3b80d54fda085f741597535c27b4",
+      "original_sha256": "50ab21fa6a393761bc8fd5ea0c242bd6fb6ddc8b5f46d8eb46e78fa9f651438e"
+    },
+    {
+      "path": "raw/mcp-universe-financial_analysis-yfinance_task_0040-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6199,
+      "sha256": "8683f8b41c32378657a3b76d5636bbdcfadf952881712b543bd6f7c2cb5feed0",
+      "original_sha256": "2c6236d849c79a93ba9dd5f076e4aaae2e7fee1da3b133b0ecc8d3e10c9969ad"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-easy-file_context-uppercase-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 10627,
+      "sha256": "8004ec17f5a42bd9c62133bd2ac681c8bac04ca98206a54e0650091f42a9db64",
+      "original_sha256": "d4de55ef24702fe365e564960793332c010e155a51800193bfaa44a2145f5a7e"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-easy-file_context-uppercase-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 7432,
+      "sha256": "60c43325d22c5037d8bb0753d84ead11a19cb2eba9ae82f4b7c19c0669d19667",
+      "original_sha256": "ce1ed3ba3b306e65d696d25ec92587db4cffae459e4f2f52aaa75e15af6233e0"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-easy-file_context-uppercase-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 7513,
+      "sha256": "352d12b99151e44711495f12276dbc4630539899f6606fc69f107dd580dcee6f",
+      "original_sha256": "14e0b9868e312156aa5dc5ee157239679683ccfacb7f91293c74b0d9962445e1"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-easy-folder_structure-structure_analysis-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 7061,
+      "sha256": "9d65136160cd37437ab3fd645cdef592c2babad25e1d5ce472fcd32bb494e700",
+      "original_sha256": "85bdf0cb87d00f9b7855cd5c907dc9159df4d952dac18bee980d9a338e36faf4"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-easy-folder_structure-structure_analysis-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 8456,
+      "sha256": "a7827cd76aef7646a818452b441ea58342d9597600f8e5419ec05e03393ea985",
+      "original_sha256": "c38142f9a14fbb050adba2c29f71bc9a7900dc9532218b1ae5d098aeafc45a01"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-easy-folder_structure-structure_analysis-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 8503,
+      "sha256": "3c76eb0c9f55c16eb837254dc4a623cbbfecc01510e34e4aa1c78b6e24e54e4a",
+      "original_sha256": "fccd679449a0facc91f4425cc95e316d8100aad815d821820fd6d3996d1ae6c7"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-easy-legal_document-file_reorganize-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 14536,
+      "sha256": "e7182a58300c46bfee138a8fc861045b218d40d583aa88f5ddb07dd4ddcf2ffb",
+      "original_sha256": "0e81084faefa4587e98e9d2313acbb0b8685a388b5cf5aa39f273a2c1a0e1c5d"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-easy-legal_document-file_reorganize-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 14941,
+      "sha256": "14b8f63ad5d70483d35c84e757ea936ee8f6953452f6a076f22e8d38c9fea009",
+      "original_sha256": "209b2e1e05deca7c8b74659c68554d05e22114a7db9de50418a919c8e59b06ba"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-easy-legal_document-file_reorganize-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 13866,
+      "sha256": "e0fdbbf8ea47b5fff98ff2e50387113b7810894c86c1e181c920dd4e082f6998",
+      "original_sha256": "b7498ff681c1ad503c1228af408849d31214f00a94fbb9e6a2d4212eed1d3ea7"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-easy-papers-papers_counting-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 5377,
+      "sha256": "03252eb6aa856cfcb1ca02e631acbfb085bcbaf802c3f66625e3a973233b7969",
+      "original_sha256": "c0a5dae21d69e80e015f93af495a424a709e5675ae86813b262801adaea7feb4"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-easy-papers-papers_counting-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 7299,
+      "sha256": "b9a5b0150ff766756ea9095fd06d3cef9667837999e2dbcc0e4298b92fb5647f",
+      "original_sha256": "1b15b8e9e7608520175c899fa38add8c27eb3f894af482ac1519e56b06cea476"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-easy-papers-papers_counting-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 7044,
+      "sha256": "3b82612f4258610d8b6f76c2eebd2c68360d4143db0fc955ef23f27bab68237e",
+      "original_sha256": "90b5c1b1c0708cd045d2a906c4ab0f47c55af8e5263ae8f8c01fe1d3745c9703"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-easy-student_database-duplicate_name-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 5395,
+      "sha256": "a693376c437c09db35102f2d2bb0b6f71eccaed37564c054cb3464f8132d3d4d",
+      "original_sha256": "e821e620bab8c001c1992a2d9f57c8de7773bfa45f80d8d7e2677691d937b5e0"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-easy-student_database-duplicate_name-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 8047,
+      "sha256": "957827d4cd3249b202d6e2b2a73f97b82d22c3430e4753c05b573da0f2dff5b4",
+      "original_sha256": "827a606c88f20ed79cf71144d31213ead96c3e115ae5baa9b312fdf0b3ab9246"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-easy-student_database-duplicate_name-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 8001,
+      "sha256": "966d180de3bbf09c96149b34fcbfc44bb0abef9d9c1e0324288be994980b0103",
+      "original_sha256": "b04fc7a9b57a2a11385b477b0b0da44c9b1f3e9d3684b39555668ce41e549953"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-standard-desktop-project_management-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 39483,
+      "sha256": "d0d463dfb0959a0995ad5484c6d90ef1ac549bf443b038a0a690e459fb275593",
+      "original_sha256": "9ea7a13345b0122caa20673cf14fb40d2e4449572da1b00a3eeaa5c6a50b8c5e"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-standard-desktop-project_management-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 21769,
+      "sha256": "fe64427eba4aa17d4f43adc2c0c18f8715c129e77a9d3517b1b5ea1c8c3f16d5",
+      "original_sha256": "9b0dbc94281bcd8279990a3621c9b1e31185d05a18c611e630dee56a963a7e34"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-standard-desktop-project_management-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 23069,
+      "sha256": "18deb2a7b040f6164fc8b21835f09a56189a463a5b6fd88bd14c42f38e981875",
+      "original_sha256": "a7f18dd91b2af31e9fa0b22dcd7e02d966f172e3d676849d72d4b19340cb4410"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-standard-desktop_template-file_arrangement-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 23875,
+      "sha256": "2c8ade01596d894d1d52d582321b2870746a6297937f01185c2a436f7b0f717b",
+      "original_sha256": "980d49ba2d98eba4ee9a7c4e2b16b91cb971d9b1fc581694c8ed06c3ca7ad3ce"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-standard-desktop_template-file_arrangement-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 14553,
+      "sha256": "3c0499778054cd12387567f02c3d30896b499e3c69ecb6fbdf773027e948932b",
+      "original_sha256": "79f44973a2ab7b207540ffdbd5f301489c2dcd6614afc4303688f693eb68218c"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-standard-desktop_template-file_arrangement-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 14850,
+      "sha256": "bf0bb8a001900c1d36b4b5a5f55fd90a14998f735a19a5131f3a953574087047",
+      "original_sha256": "347dfccd1ce11d850c2ad260453aa4f0a0b78cc7e95f770bd580942dafbf1625"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-standard-file_context-file_merging-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 11182,
+      "sha256": "7e72844927582b01d6a124d445562f06f17d81dd681bbc60ee80366fcc9c3d5c",
+      "original_sha256": "02848cdf9d9671ae072f6d86b4bdfbe8bb3f6359d595e5f4f7c041b53d3e8d73"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-standard-file_context-file_merging-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12073,
+      "sha256": "c647431023ba21a0a7a05795aa3d9ff94f231729e88869246629a056c523f868",
+      "original_sha256": "c2f0a4569f47bcd2e438951654655ae595cd1d54f3bbb180e11f7915dbf0875b"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-standard-file_context-file_merging-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 9913,
+      "sha256": "2950e5616180f8ca775c6e12b018e3ba139b5c190c4cd1ae1e77b2830e0c3e54",
+      "original_sha256": "1647d0c49589228e1ab4ced9f313ab8e149da20218595832da5492f5981c00e2"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-standard-folder_structure-structure_mirror-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 29579,
+      "sha256": "94e646dd4a2f6640ad75595dbcf7753a454f7c97697898837a97cb3f4b79a44b",
+      "original_sha256": "e081e76d3c2c56e13b08c214374d85a6b9b14e33f26d1dd452fd6685247e7dd9"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-standard-folder_structure-structure_mirror-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 34414,
+      "sha256": "c0ab90c9713c6f0b05246869a4668861edae58ee2e7e924b4a50aa5aeb947183",
+      "original_sha256": "9c2bf1a0453850d80800c38dab5ff2f4a515438c14b21b2dcdba3f66bcc18bff"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-standard-folder_structure-structure_mirror-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 90386,
+      "sha256": "1db4eefa344e120450ce3da45852576d0539befa6e8d98dc1e036b2c219779e5",
+      "original_sha256": "8919c3345cd1306eb22fa3a2fe4963b490192751039a19b7f42da087f7f06a28"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-standard-legal_document-solution_tracing-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 13290,
+      "sha256": "8e1a3c442410034f10f15fa286418dbea1734dbdacfe8a302f9138d0245398fb",
+      "original_sha256": "ac2628bf6324e83c3db92091ff9400c572bda93bd78ad89bbdf43ef494c1d05d"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-standard-legal_document-solution_tracing-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12749,
+      "sha256": "59b8e645a7e7b6150d3f7c94abfb70d82844e532041c10a6f5d20ef66fb24d5c",
+      "original_sha256": "5f1778973e5f846c3f155ac43d234bc94fa03787beba08eca09b6592d8e66995"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-standard-legal_document-solution_tracing-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 11033,
+      "sha256": "5279e79273ba9f63e727d1ccb21f5e6925406dbdede2753a46fe0b8d4047bae5",
+      "original_sha256": "c1158bac60ad2e524ad5c2d4b7929cce6008ae65352a359506995c439ada1912"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-standard-papers-find_math_paper-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 7062,
+      "sha256": "2297d50982cbf73bf4a78f9b13faf77fc13cb5ea8e0ceece7c3eb667323f3c3a",
+      "original_sha256": "e8bd201dfb1ce75a3db2eb375e437395ac912e18df61d81842c427a411d8581f"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-standard-papers-find_math_paper-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 11840,
+      "sha256": "b0db28bd3824b987cbb71ed290dc28064b118a362787aad267865cc82daa8d6a",
+      "original_sha256": "3c2fc68d0db23110b4f40d229a50a8d7aaf3f85246c9721fe22ebef1d63e2fa3"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-standard-papers-find_math_paper-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 11636,
+      "sha256": "29709ed6548bb517c35d9a4dc3ce21cbcd9f763798daf80191bc5ceb20063ea3",
+      "original_sha256": "598c355b969fcec7c17ca9cf390d621a502ae0aed980a737aff8274c73f42e31"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-standard-papers-organize_legacy_papers-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 31182,
+      "sha256": "541c59f62b84345ae4f32e86554d9d743b67bb36365f8977262f68a4f69ca2fe",
+      "original_sha256": "7f839ed3e782787700275d8a794b6c15571afd573b74294b8622645f829776cf"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-standard-papers-organize_legacy_papers-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 25810,
+      "sha256": "c41c3d09073a70fac16b22837bd257e85f07f33b9a0140996101c3c14e2966d6",
+      "original_sha256": "b1b0ce38275542d761e54639db502d75febd64dcfce4df8c76bf2d54368ed388"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-standard-papers-organize_legacy_papers-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 21285,
+      "sha256": "d42374fee6432cbe43cda4a500894fc539a7fe72753fa1b41b0c37af133972e4",
+      "original_sha256": "b8fa0f151282634dcdac18057d9bfa26e6af3ca147498ec3e12ceaadaab3d8d2"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-standard-student_database-duplicate_name-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 8113,
+      "sha256": "bffcd2da1d2f7696d99d7a5f9cf27964fd50c99a3ba03744ecb8de30529858cc",
+      "original_sha256": "872806e89ee8a7c201f630403bb5e6336ea23a4fbf2ac6bf5dc59b625a0f31d9"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-standard-student_database-duplicate_name-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 13664,
+      "sha256": "3bd44e626464f85d7c8b5dbaa4e334eac27efe728eaf811329380299366010c0",
+      "original_sha256": "2128aee097e3d5fd5681a238a24625d5857d9706bf0446aea68c91436d143a43"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-standard-student_database-duplicate_name-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 13579,
+      "sha256": "e979f76a362611a965b2b955bbf158abe31f55c769dc39afbcf03963c2f4a31a",
+      "original_sha256": "4e8f0729044975d83806e959bdba582ffb82206a519b41aea1c44b173e9ae096"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-standard-votenet-requirements_writing-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 11511,
+      "sha256": "e622032d8b97d9e7eb77a02a42c56c13434997445d438c1270f5f3005135da56",
+      "original_sha256": "131e0f21036156b932e6526e0290e25c4a639c511e77b5bd600b809fb6233dc4"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-standard-votenet-requirements_writing-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 16056,
+      "sha256": "131ecbc43cb87f868545ab8ad3b954e99cbfb2c0f93877a25c766085c8c8a51e",
+      "original_sha256": "c8555f10d09db729f92469ce6c8d6ba26b2232c3fb35d04402e27a645787c098"
+    },
+    {
+      "path": "raw/mcpmark-filesystem-standard-votenet-requirements_writing-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 14569,
+      "sha256": "e963c1118a32f1959181382c59820d03d035097c99ce22a8b66f8ee68ff9f861",
+      "original_sha256": "9ad017c0c292f8a09af85a8b2393100c9eacae4b9fd0217274c1d720bc3598f2"
+    },
+    {
+      "path": "raw/mcpmark-postgres-easy-chinook-update_employee_info-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 7111,
+      "sha256": "1e7bcf8fb11ffdd6dac41740c5f192088d2bd926d9c833d8e581547d5deefc4c",
+      "original_sha256": "6e82dd372d201552b427e24afcb99c06f617ca56da6500a377495380b2abae18"
+    },
+    {
+      "path": "raw/mcpmark-postgres-easy-chinook-update_employee_info-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 9907,
+      "sha256": "2fb475c26c7f850b9688620e942374538e4139cac4909f614f58cfc7a149f13d",
+      "original_sha256": "d8e3e83f2b17105da4e1c3cf44b8da0ffc13007dc862d763608d2ff62a80a222"
+    },
+    {
+      "path": "raw/mcpmark-postgres-easy-chinook-update_employee_info-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 9931,
+      "sha256": "2ada6aa816e80654cc8fe66f544f989ac31be4a5499c8b04a9c8640b5b529a99",
+      "original_sha256": "9147cd4ec2503422bb5d9412afb0927e25b69c9c6952d730cb46626312e61116"
+    },
+    {
+      "path": "raw/mcpmark-postgres-easy-employees-employee_gender_statistics-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 11809,
+      "sha256": "4bda4ce2b13caf2c38baf222dcb7d4ff5199a4a3ef4d926751d933a498304b26",
+      "original_sha256": "df1791f2679076ad8b0fb87b103fa1c72d68434d07bedd6db016f405c115946e"
+    },
+    {
+      "path": "raw/mcpmark-postgres-easy-employees-employee_gender_statistics-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 10361,
+      "sha256": "2c3bb8dea921d54f1447c93343e566eea69b31ec61b0811299c9a2a7c65091cf",
+      "original_sha256": "2707578df28a48ba08d0c1725ce0f75c36c51c26d7832c5638b65c2dac84c21e"
+    },
+    {
+      "path": "raw/mcpmark-postgres-easy-employees-employee_gender_statistics-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 11441,
+      "sha256": "c5008aece214c37805aec0093e33cb8658bfb430ba82ccb0704b45a6f6a14cb1",
+      "original_sha256": "83b5f54653f429e4a3fd65fdfc2b3d39f8c192d24add12b7b228c291b061881f"
+    },
+    {
+      "path": "raw/mcpmark-postgres-easy-sports-create_performance_indexes-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 7779,
+      "sha256": "797f8dce5baef58b20f0e7e836cc37da2106d94fb1e97a1033902c6c8d1df731",
+      "original_sha256": "6556e9eff23e580380fd1d7e4c3cad368a198e2b02f7e7b7414ffdeaa0babc2b"
+    },
+    {
+      "path": "raw/mcpmark-postgres-easy-sports-create_performance_indexes-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 9838,
+      "sha256": "e54814c4003e8620fbeec270191406bdb0ef0fab5a221e4b0d8294b80e274fda",
+      "original_sha256": "5c0541e7bf4712e9c37f844957b6d536e3cb464afc3e4bc4dd1a6fa43450b077"
+    },
+    {
+      "path": "raw/mcpmark-postgres-easy-sports-create_performance_indexes-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 8682,
+      "sha256": "11ca10031e00f3b1306df4bfbf56eec4438d13c06ddc1a428a70250593c9622a",
+      "original_sha256": "b9d5d1c8b929fc0ae98c8145cf71c77981a7f373f8d9b5a65fb02892a9e70c21"
+    },
+    {
+      "path": "raw/mcpmark-postgres-standard-employees-executive_dashboard_automation-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 35662,
+      "sha256": "d2a09ebd9d633dc30f400093ff1f7235fbf85b975d56a86303e067993ff09c06",
+      "original_sha256": "9c9de2494b210b83c54232e3469110e47ea41720b1d61923e2a4a6190fee4d14"
+    },
+    {
+      "path": "raw/mcpmark-postgres-standard-employees-executive_dashboard_automation-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 28215,
+      "sha256": "ec6d636b58465d0b5104d5017105ba63480aca22d8cf35fc10cd1eeeec81c003",
+      "original_sha256": "fd72bb2d6f167d9fda5626339ccaf9e1d03746339f2f1ad8fccf4d6156bd3051"
+    },
+    {
+      "path": "raw/mcpmark-postgres-standard-employees-executive_dashboard_automation-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 29238,
+      "sha256": "d7e0e3125981ebf34df57285064f926c7c7e1024a45c74af16ad6a4ce30f9d9c",
+      "original_sha256": "06ac411b351f987ac2819466350a4528ad8c129fad738b79c3ed6e653ba07b94"
+    },
+    {
+      "path": "raw/mcpmark-postgres-standard-employees-management_structure_analysis-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 25101,
+      "sha256": "ab4245717b7fe5da5baf226eca947e2a1e15b3cfe32691dcefe32c0135091be4",
+      "original_sha256": "19f80643101c661232cb5370304a26f6ad00feb135b061fc29d7b61f024dbb31"
+    },
+    {
+      "path": "raw/mcpmark-postgres-standard-employees-management_structure_analysis-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 23878,
+      "sha256": "afbcefad9387e69b880872460337cf5470c97c13f9ca80ab7796a2d625cbebd9",
+      "original_sha256": "0a010e56f943dfe3d80e6922e8efb5882f33d74db858d5380effaf5b7f167846"
+    },
+    {
+      "path": "raw/mcpmark-postgres-standard-employees-management_structure_analysis-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 19796,
+      "sha256": "6e60d25cfdd6ad9303943406089a8d28ae3163ee10626fd9147f043e17f49785",
+      "original_sha256": "371960df94b5b7a49c8f3bfa5042ce5e5b14452f2e2888ca4cfa244bbabb9c58"
+    },
+    {
+      "path": "raw/mcpmark-postgres-standard-lego-consistency_enforcement-C1-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 27475,
+      "sha256": "8154ce832c46b43af601f1211d40f5ff348176b33b348a3c66ca71c15483c04c",
+      "original_sha256": "84d25dd694cb1582e323b3fd0b673be4074b43be0fe0c3858e48c2d68062a6f4"
+    },
+    {
+      "path": "raw/mcpmark-postgres-standard-lego-consistency_enforcement-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 26075,
+      "sha256": "761617126b62a596e23130ca5c32c929f1f23c9a66b050365470c946a9a9198b",
+      "original_sha256": "b559b2317967f9f894086e13ba7c4b086f6f9499267050cc905c13f533712abc"
+    },
+    {
+      "path": "raw/mcpmark-postgres-standard-lego-consistency_enforcement-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 27207,
+      "sha256": "a96d34ae3378f6d1bbc2eb00fa73f51876a70f3454d8ae231c9f94374840fc89",
+      "original_sha256": "7f74756b528ed53bad90ee61ff2a4a127579d059571064d4147bf0e60869906c"
+    },
+    {
+      "path": "results.jsonl",
+      "bytes": 565020,
+      "sha256": "527676eb3b2baf5f4483ed1672d427dc8c25262cb0672ab21c457c8fb5957a45",
+      "original_sha256": "d903a04e7a959e8f07a222a7fd2d0dee4d4e7d23ca23bc784af4e5536c1467e8"
+    }
+  ],
+  "transforms": {
+    "cut": 919,
+    "drop": 1127,
+    "results_prefix": 2,
+    "decision": 0
+  }
+}
