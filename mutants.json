@@ -1,0 +1,11 @@
+[
+ ["an empty value does not count (the code before the fix)", "crates/callgate/src/client_files/yaml.rs",
+  "        if !span.is_empty() || matches!(event, Event::Scalar(..)) {",
+  "        if !span.is_empty() {"],
+ ["only scalars count", "crates/callgate/src/client_files/yaml.rs",
+  "        if !span.is_empty() || matches!(event, Event::Scalar(..)) {",
+  "        if matches!(event, Event::Scalar(..)) {"],
+ ["every event counts, the ends of collections too", "crates/callgate/src/client_files/yaml.rs",
+  "        if !span.is_empty() || matches!(event, Event::Scalar(..)) {",
+  "        if !matches!(event, Event::Nothing) {"]
+]
