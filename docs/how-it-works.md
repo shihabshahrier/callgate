@@ -51,13 +51,13 @@ Rules can name tools, but most of what matters is what a call does with data. So
 
 Labels come from `[[label]]` entries in the config, from the server's MCP annotations when you mark the server trusted, or else from the worst case: a tool nothing labels has all six.
 
-A run's **taint** is the set of source labels it has read. It grows with each result and never shrinks within the run, and the conversation keeps one too. Rules read it: `run.seen("untrusted")`. The `no-trifecta` preset uses it to stop the pattern behind most real leaks: a conversation that has read untrusted text and private data, and then sends something out ([Labels and no-trifecta](recipes/labels-and-no-trifecta.md)).
+A run's **taint** is the set of source labels it has read. It grows with each result and never shrinks within the run, and the conversation keeps one too, for `[taint] conversation_ttl` after its last activity. A stdio client's conversation is kept in `serve`'s memory, so it starts clean when the client restarts callgate. Rules read it: `run.seen("untrusted")`. The `no-trifecta` preset uses it to stop the pattern behind most real leaks: a conversation that has read untrusted text and private data, and then sends something out ([Labels and no-trifecta](recipes/labels-and-no-trifecta.md)).
 
 The design: [gate.md](architecture/gate.md#where-labels-come-from).
 
 ## Approvals
 
-When the verdict is `ask`, the call waits while a person decides. The request shows the exact arguments, and an approval is bound to them: the same tool with other arguments is a new request. A script asks once, for its whole plan.
+When the verdict is `ask`, the call waits while a person decides. An approval is bound to the call's exact arguments, by their hash: the same tool with other arguments is a new request. The request shows them as [gate.md](architecture/gate.md#binding) says, redacted, at most 50, each key and value cut at 200 characters, and says what it cut. A script asks once, before it runs, for the calls whose arguments it writes out; a call whose arguments are known only when it runs asks when it is reached.
 
 The config names where requests go (`[approvals] channels`):
 
@@ -71,10 +71,10 @@ The design: [gate.md](architecture/gate.md#approvals).
 
 ## The journal
 
-callgate records every run, call, decision, approval and result in a journal on your machine (SQLite by default), before and after each call. Its entries are chained by hashes, so a change to a recorded run shows.
+callgate records every run, call, decision and approval in a journal on your machine, a SQLite file, before and after each call, with each result's hash. A script's results themselves are kept when approvals are in use, or when `[journal] record_results` is set (it is off by default). The entries are chained by hashes, so an entry edited, removed, reordered or inserted breaks its run's chain. The chain is not keyed: whoever can write the store can rewrite a run and chain it again ([threat model](security/threat-model.md#b5-store)).
 
 - `callgate runs list` and `callgate runs show <ID>` read it, and `runs show` checks the run's chain.
-- A script's run can be replayed against its recorded results, with no server started: `callgate replay <RUN>`.
+- A script's run whose results were kept can be replayed against them, with no server started: `callgate replay <RUN>`.
 - Secrets are redacted before anything is recorded.
 
 See [The journal](recipes/journal.md). The design: [data.md](architecture/data.md#journal).

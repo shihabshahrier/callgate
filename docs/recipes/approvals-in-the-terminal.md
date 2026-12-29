@@ -54,7 +54,7 @@ callgate approvals approve <ID>
 apr_…  call  run run_…  expires …  github.create_pull_request
 ```
 
-`approvals list` shows each request's id, its kind (`call`, or `plan` for a script), its run, when it expires and its tools; `--json` gives every field. Approved within 30 seconds, the call is made at once, with the arguments you were shown, and the agent gets its result. Approved later, it is made when the agent resumes the run ([below](#when-you-answer-late)). The approval covers that call only: the same tool with other arguments asks again.
+`approvals list` shows each request's id, its kind (`call`, or `plan` for a script), its run, when it expires and its tools; `--json` gives every field. Approved within 30 seconds, the call is made at once, with the exact arguments the request was for (bound by their hash, all of them, whatever the request showed), and the agent gets its result. Approved later, it is made when the agent resumes the run ([below](#when-you-answer-late)). The approval covers that call only: the same tool with other arguments asks again.
 
 ## Saying no
 

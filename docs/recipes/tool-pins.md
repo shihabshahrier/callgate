@@ -79,4 +79,4 @@ callgate tools diff github.create_issue
 callgate tools accept github.create_issue --hash <PIN>
 ```
 
-`--hash` takes the pending pin `tools diff` showed, and refuses (`stale_pin`) if the server listed something else since: you accept what you read, not what came after. A tool whose definition holds one of your secrets' values is never pinned, since the lock may be shared. `serve` never writes the lock; nothing a model or a server sends can.
+`--hash` takes the pending pin `tools diff` showed, and refuses (`stale_pin`) if the server listed something else since: you accept what you read, not what came after. A tool whose definition holds one of your secrets' values is never pinned, since the lock may be shared. `serve` never writes the lock, and no call through callgate may name it: the gate refuses such a call before its policy.

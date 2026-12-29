@@ -10,7 +10,7 @@ A config never holds a secret's value. It names one: `secret:github-token`. call
 | `env` | `CALLGATE_SECRET_<NAME>` variables | No |
 | `file` | A TOML file that only you can read | No |
 
-callgate keeps four keys of its own in the same backend: `callgate.journal-mac`, which signs the journal, and the approval, resume and result keys. With the keychain, `serve` makes them. With `env` and `file` it cannot, so you add them, once: a journal written under one key does not verify under another.
+callgate keeps four keys of its own in the same backend: `callgate.journal-mac`, and the approval, resume and result keys. The journal key stands in for a plain hash of a call's arguments where something in them was redacted, so a short secret cannot be guessed from the journal. With the keychain, `serve` makes the keys. With `env` and `file` it cannot, so you add them, once, and keep them: under another journal key, a redacted call's recorded result is not served when its run resumes. The journal's chain does not use the key.
 
 ## The keychain
 
@@ -89,4 +89,4 @@ chmod 600 ~/.config/callgate/secrets.toml
 callgate secrets list
 ```
 
-Back the file up as you would any key: without it, the journal does not verify.
+Back the file up as you would any key: without the journal key it holds, a redacted call's recorded result is not served on resume.

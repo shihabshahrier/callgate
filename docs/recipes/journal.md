@@ -1,6 +1,6 @@
 # The journal
 
-The job: see what an agent did, check that the record was not changed, and run a script again against what it got the first time.
+The job: see what an agent did, check that its record still chains, and run a script again against what it got the first time.
 
 callgate journals every run: a script (`code`) or one direct call (`direct`), each call in it, the gate's decision, any approval, and the result. It journals before and after each call, so a run that crashed still shows how far it went. Secrets are redacted before anything is written. The journal is a SQLite file in your data directory unless `[journal] store` says otherwise, readable only by you.
 
@@ -60,7 +60,7 @@ callgate runs show <RUN>
 
 `runs show` prints the run in full: its script, each call with its arguments, the gate's decision and the rules behind it, the result, the output and the status. A prefix of the id of 6 characters or more is enough.
 
-The run's entries are chained: each holds the hash of the one before. `runs show` checks the chain of the run it shows. If an entry was changed, or one is missing, it still prints the run, says where the chain breaks and why, and exits 1.
+The run's entries are chained: each holds the hash of the one before. `runs show` checks the chain of the run it shows. If an entry was changed, or one is missing, it still prints the run, says where the chain breaks and why, and exits 1. The chain is not keyed, so it shows an entry edited, removed, reordered or inserted by someone who did not chain the run again; whoever can write the store can rewrite a run and chain it anew, and that it does not show ([threat model](../security/threat-model.md#b5-store)).
 
 ## Replay
 

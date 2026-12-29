@@ -125,6 +125,6 @@ run taint:          private, untrusted
 
 ## In a real conversation
 
-The taint is not a fixture's: callgate keeps it. Each result adds its tool's source labels to the run, and to the conversation, for `[taint] conversation_ttl` (24 hours by default) after its last activity. A script's calls count the same as direct calls, so splitting the work between them changes nothing.
+The taint is not a fixture's: callgate keeps it. Each result adds its tool's source labels to the run, and to the conversation, for `[taint] conversation_ttl` (24 hours by default) after its last activity. A stdio client's conversation, as every client page here wires, is kept in `serve`'s memory: it starts clean when the client restarts callgate. A script's calls count the same as direct calls, so splitting the work between them changes nothing.
 
 `no-trifecta` is a floor, not a whole policy. Narrow it with rules of your own, such as an `ask` for any email to an address outside your domain.
