@@ -16,6 +16,7 @@ mod approval_wall_time;
 mod bench_wrapper;
 mod budgets;
 mod calling_modes;
+mod cancelled_server;
 mod catalog_cache;
 mod check;
 #[cfg(unix)]
