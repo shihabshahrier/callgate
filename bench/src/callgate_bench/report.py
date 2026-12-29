@@ -922,7 +922,8 @@ def _efficiency_line(efficiency: dict[str, Any], attempts: int) -> str:
     if timed and read < of:
         timed[-1] += f", from {read} of {of} transcripts"
     parts += timed
-    if of and not read:
+    # Only where callgate ran: C1 has no meta-tool to time.
+    if not read and efficiency["callgate_ms"]["median"] is not None:
         parts.append(f"none of its {of} transcripts is here, so no time of a meta-tool")
     if efficiency["first_load"]:
         parts.append(
