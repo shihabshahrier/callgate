@@ -256,6 +256,11 @@ fn dx_003_a_page_without_the_policy_first_in_its_head_fails() {
 fn dx_003_an_inline_script_or_an_on_attribute_fails() {
     for (case, body) in [
         ("an inline script", "<script>window.print()</script>"),
+        ("an empty script with no src", "<script></script>"),
+        (
+            "a script with a src and text",
+            "<script src=\"book-456789ab.js\">go()</script>",
+        ),
         ("an on attribute", "<button onclick=\"go()\">go</button>"),
     ] {
         let repo = repo();
@@ -332,12 +337,13 @@ fn dx_003_a_reference_that_is_not_relative_fails() {
 
 #[test]
 fn dx_003_a_base_a_frame_an_embed_or_an_object_fails() {
+    // Each to a file the site has, so only the element itself is refused.
     for element in [
-        "<base href=\"https://example.com/\">",
-        "<iframe src=\"a.html\"></iframe>",
-        "<frame src=\"a.html\">",
-        "<embed src=\"a.svg\">",
-        "<object data=\"a.svg\"></object>",
+        "<base href=\"index.html\">",
+        "<iframe src=\"index.html\"></iframe>",
+        "<frame src=\"index.html\">",
+        "<embed src=\"favicon-89abcdef.svg\">",
+        "<object data=\"favicon-89abcdef.svg\"></object>",
     ] {
         let repo = repo();
         edit(
@@ -422,6 +428,12 @@ fn dx_003_every_shipped_file_comes_from_the_theme_or_the_docs() {
             "searchindex.json",
             b"{}".as_slice(),
         ),
+        // A kind the site never ships, even when the theme has the file.
+        (
+            "a font the theme holds",
+            "fonts/a.woff2",
+            b"wOF2".as_slice(),
+        ),
         (
             "the not-found page",
             "404.html",
@@ -430,6 +442,9 @@ fn dx_003_every_shipped_file_comes_from_the_theme_or_the_docs() {
     ] {
         let repo = repo();
         write(&repo.book.join(path), bytes);
+        if case == "a font the theme holds" {
+            write(&repo.root.join("site/theme").join(path), bytes);
+        }
         let run = check(&repo);
         assert_eq!(run.code, Some(1), "{case}:\n{}\n{}", run.stdout, run.stderr);
         assert!(run.says(path.rsplit('/').next().expect("a name")), "{case}");
