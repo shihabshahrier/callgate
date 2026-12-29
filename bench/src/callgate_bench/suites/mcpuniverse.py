@@ -245,6 +245,12 @@ class McpUniverse(Suite):
                 raise GradeError(
                     f"mcp-universe: the grader failed on the recording: {error}"
                 ) from error
+        if replay.unread:
+            # A grader that could not read has not graded (#700).
+            names = ", ".join(sorted(set(replay.unread)))
+            raise GradeError(
+                f"mcp-universe: the grader read what the replayed response does not have: {names}"
+            )
         if replay.missing:
             raise GradeError(
                 f"mcp-universe: the recording does not hold {len(replay.missing)} of the grader's"

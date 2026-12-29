@@ -91,27 +91,65 @@ def _key(method: str, url: str, params: Any, body: Any) -> str:
 
 
 class _Response:
-    """What yfinance reads of a response: its status, text and JSON."""
+    """The recorded response, as yfinance (0.2.61) reads a live one, which is
+    ``curl_cffi.requests``' own ``Response``: ``status_code``, ``reason``,
+    ``text``, ``content``, ``headers``, ``ok`` (a 2xx or 3xx), ``json()``, and
+    ``raise_for_status()``, which raises curl_cffi's own ``HTTPError`` for any
+    other status and does nothing for these, as the live response does (#700).
 
-    def __init__(self, status: int, text: str) -> None:
+    ``reason`` is the one recorded beside the status, never guessed from it:
+    curl_cffi takes it from the status line, which has none over HTTP/2. An
+    entry recorded without one replays an empty reason (the ruling 8168008394
+    on #704).
+
+    A read of anything else is kept in ``unread`` and then fails, as it would
+    on a response without it. A grader may catch that, so ``_replayed`` makes
+    such an attempt a grading error that names what was read, never a
+    ``failed`` (#700, criterion 4).
+    """
+
+    def __init__(
+        self, status: int, text: str, unread: list[str] | None = None, reason: str = ""
+    ) -> None:
         self.status_code = status
+        self.reason = reason
         self.text = text
         self.content = text.encode("utf-8")
         self.headers: dict[str, str] = {}
         self.ok = 200 <= status < 400
+        self._unread = unread if unread is not None else []
 
     def json(self) -> Any:
         return json.loads(self.text)
 
+    def raise_for_status(self) -> None:
+        """As curl_cffi's: its ``HTTPError`` unless the status is 2xx or 3xx."""
+        if not self.ok:
+            from curl_cffi.requests.exceptions import HTTPError
+
+            raise HTTPError(f"HTTP Error {self.status_code}: {self.reason}", 0, self)
+
+    def __getattr__(self, name: str) -> Any:
+        # Called only for a name the response does not have.
+        if name.startswith("__") or name == "_unread":
+            raise AttributeError(name)
+        self._unread.append(name)
+        raise AttributeError(
+            f"'_Response' object has no attribute {name!r}: the replayed response has no such"
+            " field (#700)"
+        )
+
 
 class Replay:
     """What the graders' requests met: those a replay's recording did not
-    hold, and those a recording's live request failed in transport (#551).
-    A grader may catch either, so both are kept."""
+    hold, those a recording's live request failed in transport (#551), and
+    what a grader read of a replayed response that it does not have (#700).
+    A grader may catch any of them, so each is kept."""
 
     def __init__(self) -> None:
         self.missing: list[str] = []
         self.failed: list[str] = []
+        self.unread: list[str] = []
 
 
 @contextmanager
@@ -162,6 +200,8 @@ def yahoo(mode: str, path: Path) -> Iterator[Replay]:
                         "params": {k: v for k, v in (params or {}).items() if k != "crumb"},
                         "body": body,
                         "status": response.status_code,
+                        # As the status line carried it (#704).
+                        "reason": response.reason,
                         "text": response.text,
                     }
                 )
@@ -203,7 +243,9 @@ def yahoo(mode: str, path: Path) -> Iterator[Replay]:
                     # As when it was recorded, so a regrade agrees.
                     if failed_status(status):
                         state.failed.append(url)
-                    return _Response(status, str(entry["text"]))
+                    return _Response(
+                        status, str(entry["text"]), state.unread, str(entry.get("reason", ""))
+                    )
             # A grader may catch the error, so the miss is also kept.
             with lock:
                 state.missing.append(f"{url} {params}")
