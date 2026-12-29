@@ -28,4 +28,4 @@ jobs:
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - name: The mutants of the wheel check
-        run: python3 -I mutants.py mutants.json cargo test --locked -p xtask --bin xtask --no-fail-fast package::
+        run: python3 -I mutants.py mutants.json cargo test --locked -p xtask --bin xtask --no-fail-fast package
