@@ -120,6 +120,15 @@ jobs:
       # same paths, and the harness tests run the build that ships.
       - name: Pack the binaries the harness tests start
         run: tar -cf callgate-binaries.tar -C target/debug callgate callgate-worker callgate-schema-worker callgate-typecheck
+      # The official MCP conformance suite against `callgate serve`, on both
+      # protocol revisions, before the archive's build turns the test hooks on
+      # (#738). Its own build of callgate asks for a subset of the binaries
+      # above with the same features, so it finds them built. `npm ci
+      # --ignore-scripts` installs the suite from its lock file, which names
+      # only the npm registry. A failure the baseline does not list, or a
+      # baseline entry that now passes, fails the job.
+      - name: The official MCP conformance suite on both revisions
+        run: cargo xtask mcp-conformance
       - name: Archive the tests
         run: cargo nextest archive --workspace --locked --profile ci --archive-file nextest-archive.tar.zst
       # The compile-fail tests run here, once, after the archive: this job

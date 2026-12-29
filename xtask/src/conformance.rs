@@ -182,6 +182,14 @@ struct Built {
 /// but for `PATH`, `HOME`, and CALLGATE_SCHEMA_WORKER, the worker the
 /// suite's build made (the architect's finding on #639).
 fn callgate(built: &Built, dir: &Path) -> Command {
+    callgate_with_tmpdir(built, dir, std::env::var_os("TMPDIR"))
+}
+
+/// `callgate` in `dir` with only the variables it needs, and `tmpdir` as its
+/// TMPDIR when there is one: the workers `serve` starts keep their scratch
+/// there, where the caller checks that nothing is left (EXE-003, #422;
+/// `cargo xtask ci` gives this suite's step a TMPDIR of its own, #738).
+fn callgate_with_tmpdir(built: &Built, dir: &Path, tmpdir: Option<std::ffi::OsString>) -> Command {
     let mut command = Command::new(&built.callgate);
     command
         .current_dir(dir)
@@ -190,6 +198,9 @@ fn callgate(built: &Built, dir: &Path) -> Command {
         .env("HOME", dir)
         .env("CALLGATE_SCHEMA_WORKER", &built.schema_worker)
         .env("CALLGATE_TYPECHECK", &built.typecheck);
+    if let Some(tmpdir) = tmpdir {
+        command.env("TMPDIR", tmpdir);
+    }
     command
 }
 
@@ -522,6 +533,52 @@ mod tests {
                 format!("tools {worker} {checker}"),
                 format!("serve {worker} {checker}"),
             ],
+        );
+    }
+
+    #[test]
+    fn exe_003_callgate_runs_with_the_callers_tmpdir_and_no_other_variable() {
+        // The suite clears callgate's environment; the caller's TMPDIR is
+        // handed on, so the workers `serve` starts keep their scratch where
+        // `cargo xtask ci` checks it (#738), and none is set without one.
+        let tmp = tempfile::tempdir().expect("dir");
+        let built = Built {
+            callgate: tmp.path().join("bin/callgate"),
+            schema_worker: tmp.path().join("bin/callgate-schema-worker"),
+            typecheck: tmp.path().join("bin/callgate-typecheck"),
+        };
+        let set = |tmpdir: Option<&str>| -> Vec<(String, String)> {
+            callgate_with_tmpdir(&built, tmp.path(), tmpdir.map(Into::into))
+                .get_envs()
+                .filter_map(|(key, value)| {
+                    Some((key.to_str()?.to_owned(), value?.to_str()?.to_owned()))
+                })
+                .filter(|(key, _)| key != "PATH")
+                .collect()
+        };
+        let home = tmp.path().display().to_string();
+        let worker = built.schema_worker.display().to_string();
+        let checker = built.typecheck.display().to_string();
+        let mut given = set(Some("/run-tmp"));
+        given.sort();
+        assert_eq!(
+            given,
+            [
+                ("CALLGATE_SCHEMA_WORKER".to_owned(), worker.clone()),
+                ("CALLGATE_TYPECHECK".to_owned(), checker.clone()),
+                ("HOME".to_owned(), home.clone()),
+                ("TMPDIR".to_owned(), "/run-tmp".to_owned()),
+            ]
+        );
+        let mut none = set(None);
+        none.sort();
+        assert_eq!(
+            none,
+            [
+                ("CALLGATE_SCHEMA_WORKER".to_owned(), worker),
+                ("CALLGATE_TYPECHECK".to_owned(), checker),
+                ("HOME".to_owned(), home),
+            ]
         );
     }
 }

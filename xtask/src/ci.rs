@@ -217,6 +217,24 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
             step.own_tmpdir = true;
             step
         },
+        // The build job's run of the official MCP conformance suite (#738):
+        // `callgate serve` in front of the reference server, on both
+        // revisions. Needs Node and npm on the PATH; it builds the binaries
+        // it starts. `serve` starts the schema worker and the type checker
+        // (#661), so the step runs with the run's own TMPDIR (EXE-003), which
+        // the xtask hands on to callgate.
+        {
+            let mut step = command(
+                "build: the official MCP conformance suite on both revisions",
+                minutes(60),
+                "cargo",
+                &["xtask", "mcp-conformance"],
+                None,
+                &[],
+            );
+            step.own_tmpdir = true;
+            step
+        },
         // Advisories are their own job (#343).
         command(
             "cargo-deny",
