@@ -5,8 +5,12 @@
 //! an answer over the bound on one message, and cuts such a line at the
 //! bound. Any byte stream must scan without panics or unbounded allocation,
 //! pass on no line longer than the bound (its `\n` included), report each
-//! line at most once and only when it does not fit, and, for an answer
-//! serde reads unambiguously, report the id serde reads.
+//! answer over the bound at most once and only when it does not fit, and
+//! each refused line (a repeated key or nesting too deep, #336) at most
+//! once, never both. A whole answer over the bound that serde reads
+//! unambiguously is reported once, as an answer or as a refusal, with the
+//! id serde reads: never dropped (H11 of the Phase 2 gate, 8179914587 on
+//! #206).
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -22,8 +26,13 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let bound = usize::from(bound);
-    let ((passed, reports), peak) =
+    let (scanned, peak) =
         callgate_fuzz::peak_during(|| callgate_mcp::scan_stdio_lines(bytes, bound));
+    let callgate_mcp::ScannedStdioLines {
+        passed,
+        answers: reports,
+        refused,
+    } = scanned;
     // What it passes on is at most the input, and each report an id.
     assert!(
         peak <= 4 * bytes.len() + 64 * 1024,
@@ -42,6 +51,15 @@ fuzz_target!(|data: &[u8]| {
         let length = lines[*line].len() + 1;
         assert!(length > bound, "line {line} of {length} bytes is within {bound}");
     }
+    let mut last = None;
+    for (line, _) in &refused {
+        assert!(last < Some(*line), "line {line} was refused twice");
+        last = Some(*line);
+        assert!(
+            reports.iter().all(|(at, _)| at != line),
+            "line {line} was reported as an answer and refused"
+        );
+    }
     for (index, line) in lines.iter().enumerate() {
         // Whole lines only, and only where no key could be read twice or
         // differently: serde keeps the last of a repeated key, the scan the
@@ -58,8 +76,11 @@ fuzz_target!(|data: &[u8]| {
             && !message.contains_key("method");
         let id = message.get("id").filter(|id| id.is_string() || id.is_i64());
         if let Some(id) = id.filter(|_| answer && line.len() + 1 > bound) {
-            let reported = reports.iter().find(|(at, _)| *at == index);
-            let reported = reported.map(|(_, id)| serde_json::to_value(id).expect("an id"));
+            // As an answer, or as a refusal with the id: one of them.
+            let reported = reports.iter().find(|(at, _)| *at == index).map(|(_, id)| id);
+            let refusal = refused.iter().find(|(at, _)| *at == index);
+            let reported = reported.or(refusal.and_then(|(_, id)| id.as_ref()));
+            let reported = reported.map(|id| serde_json::to_value(id).expect("an id"));
             assert_eq!(reported.as_ref(), Some(id), "line {index}");
         }
     }
