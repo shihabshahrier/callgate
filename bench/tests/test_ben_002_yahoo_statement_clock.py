@@ -174,6 +174,21 @@ def test_ben_002_a_statement_request_to_a_host_the_suite_does_not_list_is_matche
         _replay(tmp_path, entries, _url(period2=RECORDED + DAY, host=other))
 
 
+def test_ben_002_a_statement_request_with_two_period2_fields_is_matched_only_exactly(
+    tmp_path: Path, network_guard
+) -> None:
+    # The query must hold exactly one period2 (8170104260 on #717): a URL with
+    # two is served as recorded and not on a later day.
+    from callgate_bench.suites.base import GradeError
+
+    twice = _url(more=f"&period2={RECORDED}")
+    entries = [_entry(twice)]
+    assert _replay(tmp_path, entries, twice).status_code == 200
+    later = _url(period2=RECORDED + DAY, more=f"&period2={RECORDED + DAY}")
+    with pytest.raises(GradeError, match="which the recording does not hold"):
+        _replay(tmp_path, entries, later)
+
+
 def test_ben_002_a_statement_request_with_another_body_is_still_missing(
     tmp_path: Path, network_guard
 ) -> None:
