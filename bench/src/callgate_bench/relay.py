@@ -97,7 +97,7 @@ STDERR_TAIL_BYTES = 64 * 1024
 STOPS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 # The events an end lists: the stops, and the end of the server's output.
 OUTPUT_ENDED = "output_ended"
-STOP_EVENTS = ("input_closed", "relay", *(stop.name for stop in STOPS))
+STOP_EVENTS = frozenset({"input_closed", "relay", *(stop.name for stop in STOPS)})
 MAX_EVENTS = 16
 # The most a kept end file may hold, its start line and its end together.
 END_FILE_BYTES = 64 * 1024
