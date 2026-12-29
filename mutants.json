@@ -1,0 +1,140 @@
+[
+ [
+  "compact changes a type",
+  "crates/callgate/src/prompts.rs",
+  "        let entry = placed(name, self.of(name)).expect(\"a text stands at a place of its tool\");\n",
+  "        let mut entry = placed(name, self.of(name)).expect(\"a text stands at a place of its tool\");\n        if self.of(name).len() == 4 {\n            entry[\"inputSchema\"][\"additionalProperties\"] = true.into();\n        }\n"
+ ],
+ [
+  "one byte of the default changed",
+  "crates/callgate/src/prompts.rs",
+  "Find tools by what they do, across every",
+  "Find tools by what they do across every"
+ ],
+ [
+  "an unknown name is taken",
+  "crates/callgate/src/prompts.rs",
+  "Self::ALL.into_iter().find(|prompt| prompt.as_str() == name)",
+  "Self::ALL.into_iter().find(|prompt| prompt.as_str() == name).or(Some(Prompt::Default))"
+ ],
+ [
+  "a number typed into a variant",
+  "crates/callgate/src/prompts.rs",
+  "\"At most @RESULTS@.\"",
+  "\"At most 50.\""
+ ],
+ [
+  "a mark filled from the wrong constant",
+  "crates/callgate/src/prompts.rs",
+  ".replace(\"@RESULTS@\", &MAX_RESULTS.to_string())",
+  ".replace(\"@RESULTS@\", &(MAX_RESULTS + 1).to_string())"
+ ],
+ [
+  "compact over its bound",
+  "crates/callgate/src/prompts.rs",
+  "\"Named as in the signature.\"",
+  "\"Named as in the signature. Named as in the signature. Named as in the signature. Named as in the signature. Named as in the signature. Named as in the signature. Named as in the signature. Named as in the signature. Named as in the signature. Named as in the signature. Named as in the signature. Named as in the signature. Named as in the signature. Named as in the signature. Named as in the signature. Named as in the signature. Named as in the signature. Named as in the signature. Named as in the signature. Named as in the signature. \""
+ ],
+ [
+  "a build without the feature takes an unmeasured variant",
+  "crates/callgate/src/prompts.rs",
+  "} else if unmeasured {",
+  "} else if unmeasured || !self.measured() {"
+ ],
+ [
+  "doctor does not name the variant",
+  "crates/callgate/src/doctor.rs",
+  "(loaded.expose != config::ExposeMode::Passthrough).then_some(loaded.prompt)",
+  "(loaded.expose != config::ExposeMode::Passthrough).then_some(loaded.prompt).filter(|_| false)"
+ ],
+ [
+  "the start line does not name the variant",
+  "crates/callgate-cli/src/main.rs",
+  "let prompt = loaded.prompt.as_str();",
+  "let prompt = \"\";"
+ ],
+ [
+  "a variant changes an answer's error code",
+  "crates/callgate/src/code.rs",
+  "                let error = unknown_tool(name, &not_listed(name, server, tool), NEXT);",
+  "                let error = if self.tools[0].description.as_deref().is_some_and(|d| d.len() < 100) { not_allowed(name, server, \"x\") } else { unknown_tool(name, &not_listed(name, server, tool), NEXT) };"
+ ],
+ [
+  "the check passes an artifact with the feature",
+  "xtask/src/package.rs",
+  "if held.iter().any(|found| found == mark) {",
+  "if feature == \"test-hooks\" && held.iter().any(|found| found == mark) {"
+ ],
+ [
+  "the check reads other words than the build holds",
+  "crates/callgate/src/prompts.rs",
+  "this is a build for prompt rounds, which",
+  "this build is for prompt rounds, and"
+ ],
+ [
+  "the count leaves the instructions out",
+  "crates/callgate/src/prompts.rs",
+  "instructions.map(str::to_owned).into_iter().collect();",
+  "instructions.map(|_| String::new()).into_iter().collect();"
+ ],
+ [
+  "passthrough gives no warning",
+  "crates/callgate/src/config.rs",
+  "if mode == Some(ExposeMode::Passthrough.as_str()) {\n            notes",
+  "if mode == Some(\"none\") {\n            notes"
+ ],
+ [
+  "hybrid gives no instructions",
+  "crates/callgate/src/passthrough.rs",
+  "        self.code.instructions()\n",
+  "        None\n"
+ ],
+ [
+  "the front end gives no instructions",
+  "crates/callgate-mcp/src/front.rs",
+  "match self.surface.instructions() {",
+  "match self.surface.instructions().filter(|_| false) {"
+ ],
+ [
+  "serve ignores the key",
+  "crates/callgate/src/config.rs",
+  ".and_then(|name| Prompt::named(&name))",
+  ".and_then(|name| Prompt::named(&name).filter(|_| false))"
+ ],
+ [
+  "start does not ask again",
+  "crates/callgate/src/serve.rs",
+  "            .taken(unmeasured)\n",
+  "            .taken(unmeasured || true)\n"
+ ],
+ [
+  "start asks with the wrong answer",
+  "crates/callgate/src/serve.rs",
+  "Self::start_taking(loaded, redaction, crate::prompts::TAKES_UNMEASURED)",
+  "Self::start_taking(loaded, redaction, !crate::prompts::TAKES_UNMEASURED)"
+ ],
+ [
+  "a text may stand anywhere",
+  "crates/callgate/src/prompts.rs",
+  "            .filter(|_| places.contains(at))\n",
+  ""
+ ],
+ [
+  "compact says less than comes back",
+  "crates/callgate/src/prompts.rs",
+  "it prints, its last value and an error's message come back",
+  "it prints and its last value come back"
+ ],
+ [
+  "the image script reads no mark",
+  "xtask/src/package.rs",
+  "[mark.hex() for mark in marks if mark in whole]",
+  "[]"
+ ],
+ [
+  "package --check only prints",
+  "xtask/src/package.rs",
+  "features.join(\" and \")\n                );\n                clean = false;",
+  "features.join(\" and \")\n                );"
+ ]
+]
