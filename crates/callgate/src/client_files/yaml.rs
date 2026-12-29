@@ -1203,6 +1203,26 @@ mod tests {
         assert_eq!(back, FILE);
     }
 
+    /// Owed row 1 of the architect's read of #718: the parser's marks count
+    /// characters and the spans count bytes. Non-ASCII text before and inside
+    /// the entries gives each entry its own lines, byte for byte, and its
+    /// value.
+    #[test]
+    fn con_002_yaml_entries_after_non_ascii_text_have_their_own_lines() {
+        let text = "# réglages — 設定\nextensions:\n  a:\n    description: \"日本語 🚀\"\n    cmd: a\n  b:\n    cmd: \"é\"\nautre: ü\n";
+        let file = yaml_file(text).expect("read");
+        assert_eq!(file.entries.len(), 2);
+        assert_eq!(
+            &text[file.entries[0].span.clone()],
+            "  a:\n    description: \"日本語 🚀\"\n    cmd: a\n"
+        );
+        assert_eq!(
+            &text[file.entries[1].span.clone()],
+            "  b:\n    cmd: \"é\"\n"
+        );
+        assert_eq!(file.entries[1].value, json!({"cmd": "é"}));
+    }
+
     /// Found by `init_yaml_spans`: a carriage return alone is a line break
     /// in YAML, but an entry's lines were found by their line feeds, so its
     /// span ran on past such a break into what follows, here a top-level

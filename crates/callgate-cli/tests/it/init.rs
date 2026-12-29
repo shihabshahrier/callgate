@@ -7567,3 +7567,195 @@ fn con_002_a_goose_entry_of_a_type_goose_does_not_have_stays_and_is_warned_about
         original
     );
 }
+
+// --- goose: rows owed by the architect's read of #718 (8172812761) ---------------------
+
+/// Owed row 1: non-ASCII text before and inside goose's entries. The
+/// reader's marks count characters and the splice counts bytes. The
+/// imported entry is taken out whole, every other byte stays, and `--undo`
+/// gives the file back byte for byte.
+#[test]
+fn con_002_a_goose_file_with_non_ascii_text_is_imported_and_undone() {
+    const BEFORE: &str = "# réglages de goose, édités à la main — 設定\nGOOSE_PROVIDER: anthropic   # le fournisseur\nextensions:\n";
+    const KEPT: &str = "  carnet:\n    type: stdio\n    name: Carnet ✍\n    description: \"Notes en français, 日本語 🚀\"\n    cmd: carnet-mcp\n    args: []\n    enabled: false\n";
+    const NOTES: &str = "  notes:\n    type: stdio\n    name: notes\n    description: \"Ünïcödé ü\"\n    cmd: notes-mcp\n    args: [\"--titre\", \"été\"]\n    enabled: true\n";
+    const AFTER: &str = "GOOSE_MODE: auto   # gardé ✓\n";
+    let original = format!("{BEFORE}{KEPT}{NOTES}{AFTER}");
+    let machine = Machine::new();
+    write_text(&machine.goose(), &original);
+
+    let result = machine.init(&[]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let servers = servers(&machine.callgate_toml());
+    assert_eq!(servers["notes"]["command"], "notes-mcp");
+    assert_eq!(servers["notes"]["args"], json!(["--titre", "été"]));
+    let text = std::fs::read_to_string(machine.goose()).expect("read");
+    assert!(text.starts_with(&format!("{BEFORE}{KEPT}")), "{text}");
+    assert!(text.ends_with(AFTER), "{text}");
+    assert!(!text.contains("notes-mcp"), "{text}");
+    let whole = yaml_json(&text);
+    let mut ids: Vec<&String> = whole["extensions"]
+        .as_object()
+        .expect("a mapping")
+        .keys()
+        .collect();
+    ids.sort();
+    assert_eq!(ids, ["callgate", "carnet"], "{text}");
+
+    let undone = machine.init(&["--undo"]);
+    assert_eq!(undone.code, Some(0), "{}", undone.stderr);
+    assert_eq!(
+        std::fs::read_to_string(machine.goose()).expect("read"),
+        original
+    );
+}
+
+/// Owed row 1, a byte order mark: goose's file that starts with one is
+/// refused with `invalid_client_file` naming the mark, as every other
+/// client's file is, and nothing changes.
+#[test]
+fn con_002_a_goose_file_that_starts_with_a_byte_order_mark_is_refused_naming_the_mark() {
+    let original = format!("\u{feff}{GOOSE_BEFORE}{GOOSE_SERVERS}{GOOSE_AFTER}");
+    let machine = Machine::new();
+    write_text(&machine.goose(), &original);
+
+    let result = machine.init(&["--json"]);
+
+    let document = assert_failed_with(&result, "invalid_client_file");
+    let message = document["error"]["message"].as_str().expect("a message");
+    assert!(
+        message.contains("config.yaml") && message.contains("byte order mark"),
+        "{message}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(machine.goose()).expect("read"),
+        original
+    );
+    assert!(machine.backups(&machine.goose()).is_empty());
+    assert!(!machine.callgate_toml().exists());
+}
+
+/// Owed row 1, CR LF: goose's file with CR LF line ends is imported,
+/// callgate's entry takes the file's line ends, and `--undo` gives the file
+/// back byte for byte.
+#[test]
+fn con_002_a_goose_file_with_crlf_line_ends_is_imported_and_undone() {
+    let crlf = |text: &str| text.replace('\n', "\r\n");
+    let original = crlf(&format!(
+        "{GOOSE_BEFORE}{GOOSE_BUILTIN}{GOOSE_SERVERS}{GOOSE_AFTER}"
+    ));
+    let machine = Machine::new();
+    write_text(&machine.goose(), &original);
+
+    let result = machine.init(&[]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert_eq!(
+        servers(&machine.callgate_toml())["github"]["command"],
+        "npx"
+    );
+    let text = std::fs::read_to_string(machine.goose()).expect("read");
+    assert_eq!(
+        text.matches('\n').count(),
+        text.matches("\r\n").count(),
+        "a line ends without CR: {text:?}"
+    );
+    assert!(
+        text.starts_with(&crlf(&format!("{GOOSE_BEFORE}{GOOSE_BUILTIN}"))),
+        "{text:?}"
+    );
+    assert!(text.ends_with(&crlf(GOOSE_AFTER)), "{text:?}");
+    let whole = yaml_json(&text);
+    let mut ids: Vec<&String> = whole["extensions"]
+        .as_object()
+        .expect("a mapping")
+        .keys()
+        .collect();
+    ids.sort();
+    assert_eq!(ids, ["callgate", "developer"], "{text:?}");
+
+    let undone = machine.init(&["--undo"]);
+    assert_eq!(undone.code, Some(0), "{}", undone.stderr);
+    assert_eq!(
+        std::fs::read_to_string(machine.goose()).expect("read"),
+        original
+    );
+}
+
+/// Owed row 2: the environment names goose never passes to a server
+/// (`Envs::DISALLOWED_KEYS`, compared without case) are dropped from
+/// `envs` and `env_keys` with one warning each, naming the key and never
+/// its value. They are not imported, and no secret is asked for; the other
+/// entries are imported.
+#[test]
+fn con_002_environment_names_goose_never_passes_are_dropped_with_a_warning() {
+    let machine = Machine::new().with_goose(
+        "  tools:\n    type: stdio\n    name: tools\n    cmd: tools-mcp\n    args: []\n    envs: {LD_PRELOAD: /tmp/CANARY-preload.so, path: /tmp/CANARY-bin, LANG: C}\n    env_keys: [NODE_OPTIONS]\n    enabled: true\n",
+    );
+
+    let result = machine.init(&["--json"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let servers = servers(&machine.callgate_toml());
+    let env = servers["tools"]["env"].as_object().expect("an env table");
+    let keys: Vec<&str> = env.keys().map(String::as_str).collect();
+    assert_eq!(keys, ["LANG"], "{env:?}");
+    let all = warnings(&document(&result));
+    for key in ["LD_PRELOAD", "path", "NODE_OPTIONS"] {
+        let named = all
+            .iter()
+            .filter(|w| w.contains(&format!("`{key}`")))
+            .count();
+        assert_eq!(named, 1, "{key}: {all:?}");
+    }
+    assert!(!result.stdout.contains("CANARY") && !result.stderr.contains("CANARY"));
+    let toml = std::fs::read_to_string(machine.callgate_toml()).expect("callgate.toml");
+    assert!(!toml.contains("CANARY"), "{toml}");
+}
+
+/// Owed row 3: a `streamable_http` entry with `socket` connects through a
+/// Unix socket, which callgate cannot: `invalid_server`, naming the server
+/// and the field, and nothing changes.
+#[test]
+fn con_002_a_goose_socket_stops_the_import() {
+    let machine = Machine::new().with_goose(
+        "  local-http:\n    type: streamable_http\n    name: local-http\n    uri: \"https://example.com/mcp\"\n    socket: /run/tools.sock\n    enabled: true\n",
+    );
+    let before = std::fs::read(machine.goose()).expect("read");
+
+    let result = machine.init(&["--json"]);
+
+    let document = assert_failed_with(&result, "invalid_server");
+    let message = document["error"]["message"].as_str().expect("a message");
+    assert!(
+        message.contains("local-http") && message.contains("socket"),
+        "{message}"
+    );
+    assert_eq!(std::fs::read(machine.goose()).expect("read"), before);
+    assert!(!machine.callgate_toml().exists());
+}
+
+/// Owed row 3, its other half: an `envs` entry shadows the `env_keys` entry
+/// of the same name, as in goose. The server's variable takes the value in
+/// the file, stored as a secret, and no secret is asked for.
+#[test]
+fn con_002_a_goose_envs_value_shadows_the_env_keys_entry_of_its_name() {
+    let machine = Machine::new().with_goose(
+        "  tracker:\n    type: stdio\n    name: tracker\n    cmd: tracker-mcp\n    args: []\n    envs: {TRACKER_TOKEN: tt-CANARY-in-the-file}\n    env_keys: [TRACKER_TOKEN]\n    enabled: true\n",
+    );
+
+    let result = machine.init(&[]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert_eq!(
+        servers(&machine.callgate_toml())["tracker"]["env"]["TRACKER_TOKEN"],
+        "secret:tracker-tracker-token"
+    );
+    assert_eq!(
+        mock_keychain(&machine)
+            .get("tracker-tracker-token")
+            .map(String::as_str),
+        Some("tt-CANARY-in-the-file")
+    );
+}
