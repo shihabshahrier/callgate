@@ -4373,23 +4373,63 @@ def relay_errors(record: Path) -> Path:
 def server_ends(records: dict[str, Path]) -> list[dict[str, Any]]:
     """Each relayed server, by name, with how it ended and the end of its
     stderr, as its relay kept them beside its record (#707): ``ended`` is
-    null when the relay wrote none (it was killed before its server ended),
-    and ``stderr_tail`` when it kept none. The tail is the server's own
-    text, so it stays under ``raw/``, as the transcripts' tool results do."""
-    from callgate_bench.relay import ended_path, stderr_path
+    null when the relay wrote none (it was killed before its server ended)
+    or what is there is not an end of the relay's shape (``_relay_end``),
+    and ``stderr_tail`` is null when it kept none. The files sit where a
+    server run as a plain process can write too, so neither is taken on
+    trust: a tail file is read to its last ``STDERR_TAIL_BYTES`` at most,
+    whatever its size. The tail is the server's own text, so it stays under
+    ``raw/``, as the transcripts' tool results do."""
+    from callgate_bench.relay import STDERR_TAIL_BYTES, ended_path, stderr_path
 
     ends = []
     for server, record in sorted(records.items()):
         try:
-            ended = json.loads(ended_path(record).read_text(encoding="utf-8"))
+            ended = _relay_end(json.loads(ended_path(record).read_text(encoding="utf-8")), server)
         except (OSError, ValueError):
             ended = None
         try:
-            tail = stderr_path(record).read_bytes().decode("utf-8", errors="replace")
+            with open(stderr_path(record), "rb") as kept:
+                size = os.fstat(kept.fileno()).st_size
+                kept.seek(max(0, size - STDERR_TAIL_BYTES))
+                tail = kept.read(STDERR_TAIL_BYTES).decode("utf-8", errors="replace")
         except OSError:
             tail = None
         ends.append({"server": server, "ended": ended, "stderr_tail": tail})
     return ends
+
+
+def _relay_end(value: Any, server: str) -> dict[str, Any] | None:
+    """``value`` when it is an end as the relay writes it for ``server``
+    (``relay``'s docstring): exactly its six keys, each of its type, with
+    one of an exit code (0 or more) and a signal (1 or more), and a stop the
+    relay writes; ``None`` otherwise."""
+    from callgate_bench.relay import STOPS
+
+    def whole(item: Any, least: int) -> bool:
+        return isinstance(item, int) and not isinstance(item, bool) and item >= least
+
+    stops = {"input_closed", "relay", *(stop.name for stop in STOPS)}
+    if not isinstance(value, dict) or set(value) != {
+        "server",
+        "pid",
+        "exit_code",
+        "signal",
+        "stopped_by",
+        "stderr_bytes",
+    }:
+        return None
+    code, number = value["exit_code"], value["signal"]
+    shaped = (
+        value["server"] == server
+        and whole(value["pid"], 1)
+        and (code is None or whole(code, 0))
+        and (number is None or whole(number, 1))
+        and (code is None) != (number is None)
+        and (value["stopped_by"] is None or value["stopped_by"] in stops)
+        and (value["stderr_bytes"] is None or whole(value["stderr_bytes"], 0))
+    )
+    return value if shaped else None
 
 
 def relayed(
