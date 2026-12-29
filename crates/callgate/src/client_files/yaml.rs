@@ -43,7 +43,7 @@ use saphyr_parser::{Event, Parser, ScalarStyle, Span, Tag};
 use serde_json::{Map, Number, Value};
 use sha2::{Digest, Sha256};
 
-use super::{Splice, TomlEntry, splice_toml, unsplice_toml};
+use super::{Splice, TomlEntry, splice_toml, unsplice_runs};
 
 /// The key goose keeps its extensions under.
 pub const YAML_SERVERS: &str = "extensions";
@@ -975,8 +975,12 @@ pub fn splice_yaml(
 
 /// `current`, in which an earlier [`splice_yaml`] of `backup` put the entry
 /// `name`, with that entry's lines replaced by the runs of the entries
-/// taken out of `backup`, as for TOML. `None` when `current` does not hold
-/// the entry, or `backup` holds none of the entries.
+/// taken out of `backup`, as for TOML but next to each other: the blank
+/// lines between two runs in `backup` came after the text between them,
+/// and after a block scalar that ends the run before, YAML would take them
+/// into its value or refuse a tab (the second fuzz input of #718, ruling
+/// 8180661409). `None` when `current` does not hold the entry, or `backup`
+/// holds none of the entries.
 pub fn unsplice_yaml(
     current: &str,
     current_entries: &[YamlEntry],
@@ -985,13 +989,14 @@ pub fn unsplice_yaml(
     removed: &BTreeSet<String>,
     name: &str,
 ) -> Option<String> {
-    unsplice_toml(
+    unsplice_runs(
         current,
         &as_toml(current_entries),
         backup,
         &as_toml(backup_entries),
         removed,
         name,
+        false,
     )
 }
 

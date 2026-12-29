@@ -878,6 +878,32 @@ pub fn unsplice_toml(
     removed: &BTreeSet<String>,
     name: &str,
 ) -> Option<String> {
+    unsplice_runs(
+        current,
+        current_entries,
+        backup,
+        backup_entries,
+        removed,
+        name,
+        true,
+    )
+}
+
+/// [`unsplice_toml`], with the blank lines that stood before each run
+/// after the first put back before it when `blank_lines` is set. YAML
+/// leaves them out (`unsplice_yaml`): there they came after the text
+/// between the runs, and next to a block scalar that ends the run before,
+/// YAML would take them into its value, or refuse a tab (the second fuzz
+/// input of #718, ruling 8180661409).
+fn unsplice_runs(
+    current: &str,
+    current_entries: &[TomlEntry],
+    backup: &str,
+    backup_entries: &[TomlEntry],
+    removed: &BTreeSet<String>,
+    name: &str,
+    blank_lines: bool,
+) -> Option<String> {
     let entry = current_entries.iter().find(|entry| entry.name == name)?;
     let [piece] = entry.pieces.as_slice() else {
         return None;
@@ -888,7 +914,7 @@ pub fn unsplice_toml(
         .into_iter()
         .enumerate()
     {
-        if n > 0 {
+        if n > 0 && blank_lines {
             // The blank lines before the run: its white space, less the end
             // of the line before.
             let space = &backup[space_before(bytes, run.start)..run.start];
