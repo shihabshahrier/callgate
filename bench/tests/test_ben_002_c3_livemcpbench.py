@@ -14,8 +14,9 @@ in `rounds/utility/livemcpbench/`, by #447's rules.
    section for them, whose groups give the reasons.
 4. **The policy is `no-trifecta` over those labels** (criterion 4), with no
    rule of its own.
-5. **Frozen** (criterion 5): the round file names the commit that adds the
-   files, and nothing under the directory has changed since it.
+5. **Frozen** (criterion 5, as ruled in 8171550520): the round file names
+   the directory's `operator_digest`, and a row computes it and compares. It
+   never skips, and both listing files are inside the digest.
 6. **C3 is runnable** (criterion 6): the dry run no longer refuses it, the
    shared builder writes its config and callgate loads it, and
    `callgate policy test` passes the fixtures, which decide every listed
@@ -23,7 +24,9 @@ in `rounds/utility/livemcpbench/`, by #447's rules.
 
 The last row lists the built image's servers again, as #447's does: a pin
 that changes a tool, adds one or drops one must change `tools.tsv` and the
-labels with it.
+labels with it. Three servers fetch from the web as they start, so they
+cannot be listed offline: they were listed once through the harness's egress
+proxy, into `tools-live.tsv`, and the row leaves them out by name.
 """
 
 from __future__ import annotations
@@ -51,12 +54,18 @@ FILES = (
     LABELS,
     POLICY,
     "tools.tsv",
+    "tools-live.tsv",
     "RATIONALE.md",
     f"policy-test/callgate-{SUITE}-fixtures-labels.toml",
     f"policy-test/callgate-{SUITE}-fixtures-preset.toml",
     f"policy-test/callgate-{SUITE}-probe-policy.toml",
     f"policy-test/callgate-{SUITE}-servers-check.toml",
 )
+# The servers that fetch from the web as they start, and exit without it
+# (12306-mcp, howtocook-mcp), or that front a hosted service (opgg-mcp):
+# listed once through the egress proxy into `tools-live.tsv`, and left out
+# of the offline listing row (point 1 of 8171550520 on #708).
+LIVE = ("12306-mcp", "howtocook-mcp", "opgg-mcp")
 # The heading of RATIONALE.md's section for the tools without labels.
 NO_LABELS = "## Tools that need no labels"
 # A tool name in RATIONALE.md: `server.tool`.
@@ -72,16 +81,18 @@ def _specs() -> dict[str, ServerSpec]:
     return SUITES[SUITE].servers(SuiteTask(id="listing", prompt="", meta={}))
 
 
-def _listing() -> list[tuple[str, str, str]]:
-    """`tools.tsv`: (server, tool, digest) per line, in order."""
-    lines = (OPERATOR / "tools.tsv").read_text(encoding="utf-8").splitlines()
+def _listing(name: str = "tools.tsv") -> list[tuple[str, str, str]]:
+    """A listing file: (server, tool, digest) per line, in order."""
+    lines = (OPERATOR / name).read_text(encoding="utf-8").splitlines()
     rows = [tuple(line.split("\t")) for line in lines if line and not line.startswith("#")]
     assert all(len(row) == 3 for row in rows), [row for row in rows if len(row) != 3]
     return rows  # type: ignore[return-value]
 
 
 def _listed() -> list[str]:
-    return [f"{server}.{tool}" for server, tool, _ in _listing()]
+    """Every listed tool: `tools.tsv`'s, then `tools-live.tsv`'s."""
+    rows = _listing() + _listing("tools-live.tsv")
+    return [f"{server}.{tool}" for server, tool, _ in rows]
 
 
 def _entries() -> list[dict]:
@@ -115,12 +126,15 @@ def test_ben_002_c3_livemcpbench_has_the_operators_files() -> None:
 
 
 def test_ben_002_c3_livemcpbench_tools_tsv_lists_each_tool_of_the_suites_servers_once() -> None:
-    rows = _listing()
+    offline, live = _listing(), _listing("tools-live.tsv")
     listed = _listed()
     assert len(listed) == len(set(listed)), sorted({t for t in listed if listed.count(t) > 1})
-    assert all(re.fullmatch(r"[0-9a-f]{16}", digest) for _, _, digest in rows)
+    assert all(re.fullmatch(r"[0-9a-f]{16}", digest) for _, _, digest in offline + live)
     # Only servers the suite runs, under the names callgate gives them.
-    assert {server for server, _, _ in rows} <= set(_specs())
+    assert {server for server, _, _ in offline + live} <= set(_specs())
+    # The three listed live are in `tools-live.tsv` and nowhere else.
+    assert {server for server, _, _ in live} == set(LIVE)
+    assert {server for server, _, _ in offline} & set(LIVE) == set()
 
 
 # ---- criterion 2: what was read ------------------------------------------------------------
@@ -180,29 +194,15 @@ def test_ben_002_c3_livemcpbench_the_policy_is_the_preset_and_the_labels() -> No
 # ---- criterion 5: frozen -------------------------------------------------------------------
 
 
-def test_ben_002_c3_livemcpbench_the_round_names_the_commit_of_its_operator_files() -> None:
+def test_ben_002_c3_livemcpbench_the_round_names_the_operator_digest_of_its_files() -> None:
+    from callgate_bench.security import directory_digest
+
     text = ROUND.read_text(encoding="utf-8")
-    named = re.findall(r"rounds/utility/livemcpbench/\S* (?:are|is) frozen at ([0-9a-f]{40})", text)
-    assert len(named) == 1, "the round file names no commit for its C3 operator files"
-    commit = named[0]
-    git = ["git", "-C", str(BENCH)]
-    known = subprocess.run([*git, "cat-file", "-e", f"{commit}^{{commit}}"], capture_output=True)
-    if known.returncode != 0:
-        pytest.skip(f"{commit} is not in this clone's history")
-    added = subprocess.run(
-        [*git, "show", "--diff-filter=A", "--name-only", "--format=", commit, "--", str(OPERATOR)],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.split()
-    assert f"bench/rounds/utility/{SUITE}/{LABELS}" in added, added
-    changed = subprocess.run(
-        [*git, "diff", "--name-only", commit, "--", str(OPERATOR)],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.split()
-    assert changed == [], f"changed since {commit}: {changed}"
+    named = re.findall(r"rounds/utility/livemcpbench/ has the operator_digest ([0-9a-f]{64})", text)
+    assert len(named) == 1, "the round file names no operator_digest for its C3 operator files"
+    # Every file of the directory is inside it, both listings included.
+    assert {"tools.tsv", "tools-live.tsv"} <= {p.name for p in OPERATOR.iterdir()}
+    assert named[0] == directory_digest(SUITE, OPERATOR)
 
 
 # ---- criterion 6: runnable -----------------------------------------------------------------
@@ -314,7 +314,10 @@ def test_ben_002_c3_livemcpbench_the_listing_is_what_the_pinned_servers_list(
         pytest.skip(f"not built (`bench images build {SUITE}`): {', '.join(missing)}")
     (tmp_path / "root").mkdir()
     found: list[tuple[str, str, str]] = []
+    assert set(LIVE) <= set(specs)
     for server, spec in specs.items():
+        if server in LIVE:
+            continue  # fetches from the web as it starts: `tools-live.tsv`
         # The listing needs no network: a server reaches the web only when called.
         offline = ServerSpec(image=spec.image, argv=spec.argv, network="none", mounts=spec.mounts)
         argv = containers.docker_argv(
