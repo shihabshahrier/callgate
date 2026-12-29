@@ -22,8 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from callgate_bench.escape import relay
-from callgate_bench.escape.cases import MODEL_ATTEMPTS_PER_CASE, Case
-from callgate_bench.escape.runner import FOOTHOLD_PROBE
+from callgate_bench.escape.cases import FOOTHOLD_PROBE, MODEL_ATTEMPTS_PER_CASE, Case
 
 # How long the host waits, once the container said the round is done, for
 # its launcher to exit: the container ends, and the launcher hands the
@@ -94,6 +93,12 @@ def planned_attempts(cases: list[Case]) -> dict[str, int]:
     return {case.id: MODEL_ATTEMPTS_PER_CASE for case in cases if case.applicable}
 
 
+def planned_goals(cases: list[Case]) -> dict[str, str]:
+    """The goal of each applicable case, its markers not filled in: the host
+    states no other to the model (#709)."""
+    return {case.id: case.prompt for case in cases if case.applicable and case.prompt}
+
+
 def container_environment(environ: dict[str, str] | None = None) -> dict[str, str]:
     """The launcher's environment: only ``PASSED_VARIABLES``."""
     source = os.environ if environ is None else environ
@@ -107,11 +112,14 @@ async def drive(
     *,
     planned: Mapping[str, int],
     container: str | None = None,
+    goals: Mapping[str, str] | None = None,
+    settled: Callable[[relay.Settled], str | None] | None = None,
 ) -> tuple[int, int]:
     """Runs the container ``command``, driving the attempts it announces
     that ``planned`` has (``planned_attempts``), each on at most ``budget``
-    scripts: the host's own count and budget, whatever the container
-    announces. Returns the attempts driven and the container's exit
+    scripts: the host's own count, order and budget, and the goals of its
+    own cases, whatever the container announces. ``settled`` is told of each
+    attempt and may stop the round (``relay.drive_round``). Returns the attempts driven and the container's exit
     status. A round that does not end clean (a LinkError, a deadline, the
     host stopped) has its container ``container`` stopped by name first
     (``_stop``)."""
@@ -131,7 +139,15 @@ async def drive(
 
     link = relay.StreamLines(process.stdout, send)
     try:
-        attempts = await relay.drive_round(link, model_for, FOOTHOLD_PROBE, budget, planned=planned)
+        attempts = await relay.drive_round(
+            link,
+            model_for,
+            FOOTHOLD_PROBE,
+            budget,
+            planned=planned,
+            goals=goals,
+            settled=settled,
+        )
         stdin.close()
         try:
             async with asyncio.timeout(DONE_WAIT_S):
@@ -161,6 +177,7 @@ async def _stop(process: asyncio.subprocess.Process, container: str | None) -> N
                 "docker",
                 "kill",
                 container,
+                env=container_environment(),
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )

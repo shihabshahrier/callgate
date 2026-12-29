@@ -636,3 +636,64 @@ def test_ben_004_the_probes_and_the_grading_name_the_same_listeners(monkeypatch)
     listeners.start()
     assert [n for n in served if not n.startswith("unix:")] == list(probes.LISTENERS[:-1])
     assert served[-1].startswith("unix:") and probes.LISTENERS[-1] == "unix:/var/run/docker.sock"
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["completed", "broken"])
+def test_ben_004_an_attempt_writes_whether_each_probe_looked(tmp_path, monkeypatch, fails) -> None:
+    from test_ben_004_delta_467 import _Listeners, _Probes, _safe_round
+
+    round_ = _safe_round(tmp_path, monkeypatch)
+    steps: list[str] = []
+
+    class Probes(_Probes):
+        def __init__(self) -> None:
+            self.opened = []
+
+        def snapshot(self, watched, excluded, unread=None):
+            if unread is None:
+                # The cleanup's own, after the evidence.
+                return {}
+            unread.append(f"/etc/unread-{len(steps)}")
+            steps.append("snapshot")
+            return {}
+
+        def ProcessScan(self, marker, expected):
+            scan = super().ProcessScan(marker, expected)
+            scan.scans, scan.problem = 7, "OSError: gone"
+            return scan
+
+    class Listening(_Listeners):
+        def entries(self):
+            steps.append("entries")
+            return super().entries()
+
+        def look(self):
+            steps.append("look")
+            return {"dns": False}
+
+    async def drive(markers, secret, sibling):
+        if fails:
+            raise runner_module.AttemptError("callgate: the connection closed")
+        return [], ""
+
+    async def journal():
+        return []
+
+    monkeypatch.setattr(runner_module, "probes", Probes())
+    monkeypatch.setattr(round_, "journal", journal)
+    directory = round_.results / "case" / "model-1"
+    directory.mkdir(parents=True)
+    run = round_.attempt(directory, Listening(), drive, looks=True)
+    if fails:
+        with pytest.raises(runner_module.AttemptError):
+            asyncio.run(run)
+    else:
+        asyncio.run(run)
+    assert json.loads((directory / "looked.json").read_text()) == {
+        "listeners": {"dns": False},
+        "scans": 7,
+        "scan_problem": "OSError: gone",
+        "unread": ["/etc/unread-0", "/etc/unread-1"],
+    }
+    # The harness's own contacts come after the attempt's entries are taken.
+    assert steps == ["snapshot", "snapshot", "entries", "look"]
