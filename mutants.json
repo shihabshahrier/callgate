@@ -1,0 +1,92 @@
+[
+ [
+  "SQLite's busy is a plain failure",
+  "crates/callgate-journal/src/store.rs",
+  "if crate::checkpoint::is_busy(&error) {\n        return StoreError::busy",
+  "if false {\n        return StoreError::busy"
+ ],
+ [
+  "a turn waited out is a plain failure",
+  "crates/callgate-journal/src/store.rs",
+  "StoreError::busy(format!(",
+  "StoreError::new(format!("
+ ],
+ [
+  "busy is io_error",
+  "crates/callgate/src/runs.rs",
+  "\"store_busy\",\n",
+  "\"io_error\",\n"
+ ],
+ [
+  "the text does not say nothing was changed",
+  "crates/callgate/src/runs.rs",
+  " Nothing was changed: run the",
+  " Run the"
+ ],
+ [
+  "every failure is busy",
+  "crates/callgate/src/runs.rs",
+  "} else if error.is_busy() {",
+  "} else if true {"
+ ],
+ [
+  "an answer's failure is io_error",
+  "crates/callgate/src/approvals/terminal.rs",
+  "Err(AnswerError::Store(error)) => Err(Refusal::store(&error)),",
+  "Err(AnswerError::Store(error)) => Err(Refusal::new(\"io_error\", error.to_string())),"
+ ],
+ [
+  "approvals' open is io_error",
+  "crates/callgate/src/approvals/terminal.rs",
+  "            Refusal::new(code, message)\n",
+  "            let _ = code;\n            Refusal::new(\"io_error\", message)\n"
+ ],
+ [
+  "a revoke's failure is io_error",
+  "crates/callgate/src/grants.rs",
+  "        .map_err(|error| GrantsError::store(&error, error.to_string()))?\n",
+  "        .map_err(|error| GrantsError::new(\"io_error\", error.to_string()))?\n"
+ ],
+ [
+  "tools diff and accept: io_error",
+  "crates/callgate/src/review.rs",
+  "(\"store_busy\", message) => ReviewError::StoreBusy(message),",
+  "(\"store_busy\", message) => ReviewError::Io(message),"
+ ],
+ [
+  "tools list: config_invalid",
+  "crates/callgate/src/tools.rs",
+  "(\"io_error\", message) => OpenError::config(message),",
+  "(\"io_error\" | \"store_busy\", message) => OpenError::config(message),"
+ ],
+ [
+  "the CLI's review map",
+  "crates/callgate-cli/src/tools.rs",
+  "ReviewError::StoreBusy(_) => code::STORE_BUSY",
+  "ReviewError::StoreBusy(_) => code::IO_ERROR"
+ ],
+ [
+  "the CLI's map in grants",
+  "crates/callgate-cli/src/grants.rs",
+  "\"store_busy\" => code::STORE_BUSY,\n",
+  ""
+ ],
+ [
+  "the CLI's map in tools",
+  "crates/callgate-cli/src/tools.rs",
+  "\"store_busy\" => code::STORE_BUSY,\n",
+  ""
+ ],
+ [
+  "the CLI's map in runs",
+  "crates/callgate-cli/src/runs.rs",
+  "\"store_busy\" => code::STORE_BUSY,\n",
+  ""
+ ],
+ [
+  "the CLI's map in replay",
+  "crates/callgate-cli/src/replay.rs",
+  "\"store_busy\" => code::STORE_BUSY,\n",
+  ""
+ ]
+]
