@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import select
 import subprocess
 import time
@@ -94,36 +95,47 @@ def _digest(tool: dict) -> str:
 
 
 def _tools_list(argv: list[str]) -> list[dict]:
-    """The server's `tools/list` over stdio: initialize, then list."""
+    """The server's `tools/list` over stdio: initialize, then list.
+
+    The descriptor is read here and split into lines. A buffered
+    `readline()` after `select()` can take two lines into its buffer and
+    return one, and `select()` then never sees the other (8171823058 on
+    #708). A line that is not JSON is skipped, as callgate skips it."""
     process = subprocess.Popen(
         argv,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         env=containers.docker_environment(),
-        text=True,
     )
     assert process.stdin is not None and process.stdout is not None
     deadline = time.monotonic() + 120
+    output = process.stdout.fileno()
+    pending = b""
 
     def send(message: dict) -> None:
-        process.stdin.write(json.dumps(message) + "\n")  # type: ignore[union-attr]
+        process.stdin.write((json.dumps(message) + "\n").encode())  # type: ignore[union-attr]
         process.stdin.flush()  # type: ignore[union-attr]
 
     def answer(request_id: int) -> dict:
-        while time.monotonic() < deadline:
-            ready, _, _ = select.select([process.stdout], [], [], 1)
-            if not ready:
-                continue
-            line = process.stdout.readline()  # type: ignore[union-attr]
-            assert line, f"{argv[-1]}: the server closed its output"
-            try:
-                message = json.loads(line)
-            except ValueError:
-                continue
-            if message.get("id") == request_id:
-                return message
-        raise AssertionError(f"{argv}: no answer to request {request_id} in 120 s")
+        nonlocal pending
+        while True:
+            while b"\n" in pending:
+                line, pending = pending.split(b"\n", 1)
+                try:
+                    message = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(message, dict) and message.get("id") == request_id:
+                    return message
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise AssertionError(f"{argv}: no answer to request {request_id} in 120 s")
+            ready, _, _ = select.select([output], [], [], min(left, 1))
+            if ready:
+                chunk = os.read(output, 65536)
+                assert chunk, f"{argv[-1]}: the server closed its output"
+                pending += chunk
 
     try:
         send(
