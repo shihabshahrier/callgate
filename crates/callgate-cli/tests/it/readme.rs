@@ -3,13 +3,16 @@
 //!
 //! The steps come from README.md's `## Quickstart` section, not from a copy:
 //! each line of a `sh` block runs through `sh -c` exactly as the README
-//! writes it, in order, on a scratch HOME (Linux paths, as the README's
-//! commands use), with this build's `callgate` first on `PATH`. The
-//! `toml` block is the rule a user adds to the config. Between them, the
-//! test does only what the README's prose tells the user to do:
+//! writes it, in order, on a scratch HOME, with this build's `callgate`
+//! first on `PATH`. A `case … esac`, a `for … done` and a here-document
+//! (the rule a user adds to the config) each run as one command. The
+//! config directory is the one the README's `case` block chooses on Linux,
+//! given to each step as `dir` (#693: the quickstart's blocks run as written
+//! on Linux and macOS). Between them, the test does only what the README's
+//! prose tells the user to do:
 //!
-//! - the install block (`git clone`, `cargo install`) is not run: the
-//!   binaries are this build's;
+//! - the install block (`pipx install`) is not run: the binaries are this
+//!   build's;
 //! - the keychain `init` is not run: the scratch machine has no keychain,
 //!   and the README's `--secrets file` path follows it;
 //! - "`init` then lists the lines to add ... and stops; add them and run it
@@ -18,7 +21,8 @@
 //!   block adds the journal key's);
 //! - "Restart the client": the client entry `init` wrote is started as the
 //!   client would, and one call goes through it;
-//! - `runs show <ID>` gets the id `runs list --json` gives.
+//! - `runs show <ID>`, which the README names after its last block, is not
+//!   a step of it.
 //!
 //! The client is Claude Code, whose one server is a testkit mock named
 //! `github` with the README rule's tools; its token is a literal in the
@@ -164,8 +168,17 @@ impl Machine {
         }
     }
 
-    /// `~/` in a README path, on this machine.
+    /// The config directory the README's `case` block chooses on Linux.
+    fn dir(&self) -> PathBuf {
+        self.home.join(".config/callgate")
+    }
+
+    /// `~/` or `"$dir/…"` in a README path, on this machine.
     fn expand(&self, path: &str) -> PathBuf {
+        let path = path.trim_matches('"');
+        if let Some(rest) = path.strip_prefix("$dir/") {
+            return self.dir().join(rest);
+        }
         match path.strip_prefix("~/") {
             Some(rest) => self.home.join(rest),
             None => PathBuf::from(path),
@@ -186,6 +199,7 @@ impl Machine {
             .env("HOME", &self.home)
             .env("TMPDIR", &self.home)
             .env("PATH", &self.path)
+            .env("dir", self.dir())
             .stdin(Stdio::null())
             .output()
             .unwrap_or_else(|e| panic!("cannot run `{line}`: {e}"));
@@ -223,6 +237,38 @@ impl Machine {
             panic!("README step `{json_line}`: not one JSON document ({e}):\n{stdout}")
         })
     }
+}
+
+/// A block's commands: each line, but a `case … esac`, a `for … done` and
+/// a here-document (`<<'EOF'` to `EOF`) each as one command.
+fn commands(lines: &[String]) -> Vec<String> {
+    let mut commands = Vec::new();
+    let mut lines = lines.iter();
+    while let Some(line) = lines.next() {
+        let end = if line.trim_start().starts_with("case ") {
+            Some("esac")
+        } else if line.trim_start().starts_with("for ") {
+            Some("done")
+        } else if line.contains("<<'EOF'") {
+            Some("EOF")
+        } else {
+            None
+        };
+        let Some(end) = end else {
+            commands.push(line.clone());
+            continue;
+        };
+        let mut command = line.clone();
+        for next in lines.by_ref() {
+            command.push('\n');
+            command.push_str(next);
+            if next.trim() == end {
+                break;
+            }
+        }
+        commands.push(command);
+    }
+    commands
 }
 
 /// The value after `--config` in an `init` line.
@@ -426,22 +472,8 @@ async fn quickstart_runs(mut machine: Machine) -> Machine {
     let mut done: Vec<&str> = Vec::new();
     let mut not_run: Vec<String> = Vec::new();
     for block in &blocks {
-        match block.lang.as_str() {
-            "sh" => {}
-            "toml" => {
-                // "Add rules to it": the README's rule, appended to the config.
-                let config = config
-                    .as_ref()
-                    .unwrap_or_else(|| fail("```toml", "a rule before any config", ""));
-                let mut text = std::fs::read_to_string(config).expect("the config");
-                text.push('\n');
-                text.push_str(&block.lines.join("\n"));
-                text.push('\n');
-                std::fs::write(config, text).expect("add the rule");
-                done.push("rule");
-                continue;
-            }
-            _ => continue,
+        if block.lang != "sh" {
+            continue;
         }
         // "init then lists the lines to add ... and stops; add them and run
         // it again" (the prose before the `--secrets file` block).
@@ -493,13 +525,20 @@ async fn quickstart_runs(mut machine: Machine) -> Machine {
             }
             done.push("init --secrets file, first run");
         }
-        for line in &block.lines {
-            let line = line.trim();
+        for command in commands(&block.lines) {
+            let line = command.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            if line.starts_with("git clone") || line.starts_with("cargo install") {
+            if line.starts_with("pipx install") || line.starts_with("cargo install") {
                 not_run.push(format!("`{line}`: the binaries are this build's"));
+                continue;
+            }
+            // "Add a rule": the README's here-document appends it to the
+            // config `init` wrote.
+            if line.starts_with("cat >>") && line.contains("[[rule]]") {
+                machine.step(line, 0);
+                done.push("rule");
                 continue;
             }
             if let Some(path) = config_of(line).filter(|_| line.starts_with("callgate init")) {
@@ -646,9 +685,13 @@ async fn quickstart_runs(mut machine: Machine) -> Machine {
                         );
                     }
                     // The rule is in the config `check` reads.
-                    let recheck = machine.step(&format!("callgate check {}", shown), 0);
+                    let recheck = machine.step(&format!("callgate check '{shown}'"), 0);
                     if !recheck.contains("ok (1 server, 1 rule)") {
-                        fail("```toml", "the rule is not in the config", &recheck);
+                        fail(
+                            "cat >> … [[rule]]",
+                            "the rule is not in the config",
+                            &recheck,
+                        );
                     }
                     done.push("call");
                 }
@@ -741,7 +784,6 @@ async fn quickstart_runs(mut machine: Machine) -> Machine {
         "rule",
         "call",
         "runs list",
-        "runs show",
     ];
     assert_eq!(
         done, wanted,
