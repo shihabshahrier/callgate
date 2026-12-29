@@ -14,6 +14,7 @@ The `callgate` commands that exist today, with their flags, exit status and `--j
 | `config_invalid` | 1 | The config is not valid; its problems are printed first, as `callgate check` prints them |
 | `io_error` | 1 | A file or directory callgate needs cannot be read, or one of its own files (a new `callgate.toml`, `init`'s undo record) cannot be written |
 | `store_newer` | 1 | The journal's store has a newer format than this callgate reads (data.md, "Storage"). Nothing in it was read or changed, but for one thing: when the last write to it was cut off by a kill, SQLite undoes that write as the store is opened. The message names the store, its format and the highest format this callgate reads: use the callgate that wrote the store, or a newer one |
+| `store_busy` | 1 | The store was busy: another process held its write lock for longer than the 5 s a command waits for it, as a `serve` suspended in the middle of a write does. The command changed nothing, so the same command can be run again. Every command that writes the store can give it (`approvals approve`, `deny` and `watch`, `grants revoke`), and so can any command that is the first to open an earlier callgate's store, which it makes ready |
 | `interrupted` | 130, or 143 | Ctrl-C (130) or SIGTERM (143) stopped the command before it finished, and it cleaned up first (#138). The document has none of the command's own fields. `doctor` and `tools` use it; `serve` does not, because a signal is its normal shutdown |
 
 - **`--quiet`** (`-q`) prints nothing on stdout on success. With `--json`, the document is still printed: it is what was asked for. Problems still go to stderr.
@@ -342,6 +343,7 @@ Without `--json`: the run, its script (redacted), each call in order with its ar
 | `journal_missing` | 1 | No journal is at the path, or none is known (no config, no user data directory) |
 | `io_error` | 1 | The journal cannot be read, for example a file that is not a callgate journal |
 | `store_newer` | 1 | As in "Shared conventions" |
+| `store_busy` | 1 | As in "Shared conventions" |
 | `config_invalid` | 1 | The discovered config is not valid; `--store` reads a journal without it |
 | `run_not_found` | 1 | `show`: no run starts with the id |
 | `ambiguous_run` | 1 | `show`: several runs start with the prefix; the message names them |
@@ -381,6 +383,7 @@ Re-runs a recorded script against its recorded results and compares its output w
 | `config_invalid` | 1 | No config is found, or it is not valid |
 | `io_error` | 1 | The journal or the secrets backend cannot be read, or the sandbox cannot start |
 | `store_newer` | 1 | As in "Shared conventions" |
+| `store_busy` | 1 | As in "Shared conventions" |
 | `interrupted` | 130 or 143 | Ctrl-C (130) or SIGTERM (143) stopped the replay; its worker was ended |
 
 **Ctrl-C and SIGTERM** (#629). The worker replay starts leads a process group of its own, so a terminal's Ctrl-C reaches replay only. Replay then ends its worker and exits `130` (`143` on SIGTERM), with the shared `interrupted` error: on stderr, and as the `--json` document. What it printed before stays, and it prints no result for the replay it did not finish; it never writes to the journal.
@@ -431,6 +434,7 @@ On both failing ends, `io_error` and `interrupted`, the error document `{"error"
 | `config_invalid` | 1 | The discovered config is not valid |
 | `io_error` | 1 | The store or the approval key cannot be read, or `watch --json`'s stdin |
 | `store_newer` | 1 | As in "Shared conventions" |
+| `store_busy` | 1 | As in "Shared conventions" |
 | `interrupted` | 130, 143 | `watch --json`: Ctrl-C (130) or SIGTERM (143) stopped it |
 
 A malformed `ID` (anything but letters, digits and `_`) is a usage error, exit 2.
@@ -456,6 +460,7 @@ Revokes the live grant `ID` (`grt_…`) by the local user, and prints the id. It
 | `config_invalid` | 1 | The discovered config is not valid |
 | `io_error` | 1 | The store cannot be read or written, or the revocation could not be journaled (the grant is revoked) |
 | `store_newer` | 1 | As in "Shared conventions" |
+| `store_busy` | 1 | As in "Shared conventions" |
 
 ## `callgate tools`
 
@@ -546,6 +551,7 @@ Pins `TOOL` in `callgate.lock` at its recorded pending pin, the definition `tool
 |---|---|---|
 | `io_error` | 1 | No config is found, or it cannot be read |
 | `store_newer` | 1 | As in "Shared conventions" |
+| `store_busy` | 1 | As in "Shared conventions" |
 | `config_invalid` | 1 | The discovered config is not valid |
 | `listing_failed` | 1 | `list`, `search`: a server could not list its tools (it did not start or answer, or a secret it refers to cannot be resolved), and the others' are shown; `show`: the tool's server could not list its tools |
 | `listing_too_large` | 1 | `list`, `search`: every server that could not list its tools was over a listing limit in `[limits]` or the 16 MiB bound on one message (#162), and the others' are shown; `show`: the tool's server was |

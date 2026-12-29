@@ -24,7 +24,8 @@ use crate::config::Loaded;
 /// and what to say.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrantsError {
-    /// `journal_missing`, `unknown_grant`, `store_newer` or `io_error`.
+    /// `journal_missing`, `unknown_grant`, `store_newer`,
+    /// `store_busy` or `io_error`.
     pub code: &'static str,
     /// What is wrong.
     pub message: String,
@@ -36,6 +37,13 @@ impl GrantsError {
             code,
             message: message.into(),
         }
+    }
+
+    /// The store did not do this command's work
+    /// ([`store_failure`](crate::runs::store_failure)).
+    fn store(error: &callgate_journal::StoreError, message: impl Into<String>) -> Self {
+        let (code, message) = crate::runs::store_failure(error, message);
+        Self::new(code, message)
     }
 }
 
@@ -74,8 +82,8 @@ async fn store(loaded: &Loaded) -> Result<Arc<SqliteStore>, GrantsError> {
         .await
         .map(Arc::new)
         .map_err(|error| {
-            GrantsError::new(
-                crate::runs::open_code(&error),
+            GrantsError::store(
+                &error,
                 format!("cannot open the journal at {}: {error}", path.display()),
             )
         })
@@ -108,7 +116,7 @@ pub async fn list(loaded: &Loaded) -> Result<Listing, GrantsError> {
     let read = store
         .live_grants(now)
         .await
-        .map_err(|error| GrantsError::new("io_error", error.to_string()))?;
+        .map_err(|error| GrantsError::store(&error, error.to_string()))?;
     // Rows copied under another key or that do not parse grant nothing,
     // with or without the ring (N2, N3 of the re-check of #289).
     let mut invalid = read.invalid;
@@ -177,7 +185,7 @@ pub async fn revoke(loaded: &Loaded, grant_id: &str) -> Result<Revoked, GrantsEr
     let revoked = store
         .revoke_grant(grant_id, LOCAL_USER, now, sealing)
         .await
-        .map_err(|error| GrantsError::new("io_error", error.to_string()))?
+        .map_err(|error| GrantsError::store(&error, error.to_string()))?
         .ok_or_else(|| {
             GrantsError::new(
                 "unknown_grant",

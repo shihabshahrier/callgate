@@ -360,6 +360,7 @@ fn code_of(refusal: &Refusal) -> &'static str {
         "run_not_found" => code::RUN_NOT_FOUND,
         "ambiguous_run" => code::AMBIGUOUS_RUN,
         "store_newer" => code::STORE_NEWER,
+        "store_busy" => code::STORE_BUSY,
         _ => code::IO_ERROR,
     }
 }

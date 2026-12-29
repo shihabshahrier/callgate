@@ -19,6 +19,7 @@ use super::body::request_body;
 use super::{Answer, AnswerError, Approvals, Found};
 use crate::clock::Clock;
 use crate::config::Loaded;
+use crate::runs::store_failure;
 
 /// Who answers through the terminal, until team mode (ruling 5 on #217).
 const APPROVER: &str = "local";
@@ -31,7 +32,7 @@ const CHANNEL: &str = "terminal";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
     /// `unknown_approval`, `approval_decided`, `invalid_answer`,
-    /// `store_newer` or `io_error`.
+    /// `store_newer`, `store_busy` or `io_error`.
     pub code: &'static str,
     /// What went wrong.
     pub message: String,
@@ -46,6 +47,12 @@ impl Refusal {
             message: message.into(),
             hint: None,
         }
+    }
+
+    /// The store did not do this command's work ([`store_failure`]).
+    fn store(error: &callgate_journal::StoreError) -> Self {
+        let (code, message) = store_failure(error, error.to_string());
+        Self::new(code, message)
     }
 
     fn hint(mut self, hint: impl Into<String>) -> Self {
@@ -133,10 +140,9 @@ impl Terminal {
         crate::protected::journal_access(&path, Some(&loaded.path), &cwd)
             .map_err(|problem| Refusal::new("io_error", problem))?;
         let store = SqliteStore::open(&path).await.map_err(|error| {
-            Refusal::new(
-                crate::runs::open_code(&error),
-                format!("cannot open the journal at {}: {error}", path.display()),
-            )
+            let shown = format!("cannot open the journal at {}: {error}", path.display());
+            let (code, message) = store_failure(&error, shown);
+            Refusal::new(code, message)
         })?;
         let ring = crate::serve::read_approval_key_ring(loaded)
             .await
@@ -182,7 +188,7 @@ impl Terminal {
         engine
             .unreadable(self.now_ms())
             .await
-            .map_err(|error| Refusal::new("io_error", error.to_string()))
+            .map_err(|error| Refusal::store(&error))
     }
 
     /// Every pending request whose seals verify, to show a person: a request
@@ -220,7 +226,7 @@ impl Terminal {
                 });
             }
             Ok(None) => return Err(self.not_found(&form.id).await),
-            Err(error) => return Err(Refusal::new("io_error", error.to_string())),
+            Err(error) => return Err(Refusal::store(&error)),
         };
         form.check(&row, self.conversation_ttl)
             .map_err(|refused| Refusal::new(refused.code(), refused.message()))?;
@@ -247,7 +253,7 @@ impl Terminal {
             )),
             Err(AnswerError::Refused(why)) => Err(Refusal::new("invalid_answer", why)),
             Err(AnswerError::Unreadable) => Err(unreadable(&form.id)),
-            Err(AnswerError::Store(error)) => Err(Refusal::new("io_error", error.to_string())),
+            Err(AnswerError::Store(error)) => Err(Refusal::store(&error)),
         }
     }
 
@@ -266,7 +272,7 @@ impl Terminal {
         engine
             .pending(self.now_ms())
             .await
-            .map_err(|error| Refusal::new("io_error", error.to_string()))
+            .map_err(|error| Refusal::store(&error))
     }
 
     /// `unknown_approval` for `id`, with the pending approval to answer

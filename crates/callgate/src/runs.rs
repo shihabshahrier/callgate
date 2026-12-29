@@ -44,19 +44,32 @@ impl RunsError {
         }
     }
 
-    /// `io_error`, or `store_newer` for a store of a newer format (#531;
-    /// cli.md, "Shared conventions").
+    /// `io_error`, or `store_newer` for a store of a newer format (#531) and
+    /// `store_busy` for a busy one (#638; cli.md, "Shared conventions").
     pub fn code(&self) -> &'static str {
         self.code
     }
 }
 
-/// The CLI code of a store that did not open, by its error's type (#531).
-pub(crate) fn open_code(error: &StoreError) -> &'static str {
+/// The CLI code and the message of a store that did not open, or did not do
+/// one command's work, by its error's type (#531, #638). `message` is what a
+/// failure says. A busy store has its own words: nothing of what met it was
+/// written, so a command that wrote something before it does not use this.
+pub(crate) fn store_failure(
+    error: &StoreError,
+    message: impl Into<String>,
+) -> (&'static str, String) {
     if error.is_newer() {
-        "store_newer"
+        ("store_newer", message.into())
+    } else if error.is_busy() {
+        (
+            "store_busy",
+            "the store was busy: another process, such as `callgate serve`, was writing to it \
+             for longer than this command waits. Nothing was changed: run the same command again"
+                .to_owned(),
+        )
     } else {
-        "io_error"
+        ("io_error", message.into())
     }
 }
 
@@ -70,10 +83,8 @@ impl std::error::Error for RunsError {}
 
 impl From<StoreError> for RunsError {
     fn from(error: StoreError) -> Self {
-        Self {
-            code: open_code(&error),
-            message: error.to_string(),
-        }
+        let (code, message) = store_failure(&error, error.to_string());
+        Self { message, code }
     }
 }
 
@@ -90,9 +101,10 @@ pub async fn open(path: &Path, config: Option<&Path>) -> Result<JournalReader, R
     }
     let cwd = std::env::current_dir().unwrap_or_default();
     crate::protected::journal_access(path, config, &cwd).map_err(RunsError::io)?;
-    let reader = JournalReader::open(path).await.map_err(|error| RunsError {
-        code: open_code(&error),
-        message: format!("cannot read the journal {}: {error}", path.display()),
+    let reader = JournalReader::open(path).await.map_err(|error| {
+        let shown = format!("cannot read the journal {}: {error}", path.display());
+        let (code, message) = store_failure(&error, shown);
+        RunsError { message, code }
     })?;
     Ok(proving_gone(reader, path).await)
 }

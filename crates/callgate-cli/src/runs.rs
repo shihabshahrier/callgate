@@ -305,6 +305,7 @@ async fn open(args: &ArgMatches, output: Output) -> Result<(Reader, PathBuf), Fa
         .map_err(|error| {
             let code = match error.code() {
                 "store_newer" => code::STORE_NEWER,
+                "store_busy" => code::STORE_BUSY,
                 _ => code::IO_ERROR,
             };
             Failure::new(code, error.to_string())

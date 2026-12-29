@@ -251,6 +251,9 @@ enum StoreErrorKind {
     /// The store's format is newer than this build reads
     /// ([`newer`](StoreError::newer)).
     Newer,
+    /// A write waited for the write lock for as long as the store waits
+    /// ([`busy`](StoreError::busy)).
+    Busy,
 }
 
 /// Why the store at `path` may not be opened (#299, as ruled): one of its
@@ -424,6 +427,18 @@ impl StoreError {
     /// CLI's `store_newer`.
     pub fn is_newer(&self) -> bool {
         self.kind == StoreErrorKind::Newer
+    }
+
+    /// A store whose write lock another writer held for longer than this one
+    /// waits (#638). Nothing of the transaction that met it was written.
+    pub(crate) fn busy(message: impl Into<String>) -> Self {
+        Self::of(message, StoreErrorKind::Busy)
+    }
+
+    /// Whether the store was busy ([`busy`](Self::busy)): the CLI's
+    /// `store_busy`. The same write can be made again.
+    pub fn is_busy(&self) -> bool {
+        self.kind == StoreErrorKind::Busy
     }
 }
 
@@ -734,7 +749,7 @@ impl WriteTurn {
         tokio::time::timeout(self.busy, self.lock.lock())
             .await
             .map_err(|_| {
-                StoreError::new(format!(
+                StoreError::busy(format!(
                     "database is locked: this process's earlier write waited for the write \
                      lock and this one waited {} ms for its turn",
                     self.busy.as_millis()
@@ -1025,6 +1040,9 @@ pub(crate) fn sql(error: sqlx::Error) -> StoreError {
             "{error}: reading a journal in WAL mode needs write access to its directory, \
              where SQLite keeps the shared-memory file (`<journal>-shm`) it reads through"
         ));
+    }
+    if crate::checkpoint::is_busy(&error) {
+        return StoreError::busy(error.to_string());
     }
     StoreError::new(error.to_string())
 }
@@ -3509,7 +3527,10 @@ mod tests {
             .collect();
         for writer in writers {
             let written = writer.await.expect("the writer ran");
-            assert!(written.is_err(), "a write went through the other's lock");
+            // #638: which every caller can tell from a store that failed,
+            // whether the wait was for the lock or for this process's turn.
+            let error = written.expect_err("a write went through the other's lock");
+            assert!(error.is_busy(), "{error}");
         }
         let took = begun.elapsed();
         assert!(
