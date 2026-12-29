@@ -85,7 +85,8 @@ use task::{Ended, Watched};
 pub use store::{
     CheckedEntries, CounterCharge, CounterState, Counters, DEFAULT_WALL_MS, DecodedEntries,
     Durability, EntryText, GRACE_MS, JournalReader, MemoryStore, PauseSeen, RunEntries, RunQuery,
-    RunRow, SqliteStore, Store, StoreError, UNDECODABLE_HASH, store_privacy, wal_path,
+    RunRow, SqliteStore, Store, StoreError, StoredApproval, UNDECODABLE_HASH, store_privacy,
+    wal_path,
 };
 pub use suspended::{
     AlsoWaits, Claim, ConversationRun, Held, LEASE_GRACE_MS, MAX_JOIN_CANDIDATES, MAX_JOINS_SHOWN,
@@ -823,7 +824,8 @@ pub struct ApprovalRecord {
     pub channel: Option<String>,
     /// Who answered, when someone did.
     pub approver: Option<String>,
-    /// `approved`, `denied`, `granted` or `expired`.
+    /// `approved`, `denied` or `expired`. An approval that gives a grant is
+    /// `approved`, with a `grant` record beside it.
     pub response: String,
     /// From the request to its answer or expiry, in milliseconds.
     pub latency_ms: u64,

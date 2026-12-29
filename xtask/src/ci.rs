@@ -154,6 +154,14 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
             None,
             &[],
         ),
+        command(
+            "clippy: the catalog's search has not lost recall",
+            minutes(40),
+            "cargo",
+            &["xtask", "search-eval", "--check"],
+            None,
+            &[],
+        ),
         // `cargo fuzz build` resolves fuzz/Cargo.lock again when it no
         // longer matches the manifests: a stale lock fails here first.
         command(

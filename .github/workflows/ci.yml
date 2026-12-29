@@ -43,6 +43,5 @@ jobs:
         with:
           tool: mdbook@0.5.4
           fallback: none
-      - name: The build's mutants, against the real site's check (done in 52451024726)
-        if: false
+      - name: The build's mutants, against the real site's check
         run: python3 -I mutants_build.py mutants-build.json bash -c 'cargo xtask site build && cargo xtask site check'

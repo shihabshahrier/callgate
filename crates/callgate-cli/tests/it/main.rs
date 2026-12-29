@@ -91,6 +91,7 @@ mod retry_past_wait;
 mod run_taint;
 mod runs;
 mod runs_show_deciders;
+mod runs_stats;
 mod runtime_ask;
 // Every command ends with a bounded stop of its runtime (#682).
 mod runtime_stop;

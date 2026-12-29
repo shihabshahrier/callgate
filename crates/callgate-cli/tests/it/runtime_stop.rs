@@ -131,6 +131,7 @@ async fn dx_001_682_every_command_exits_while_a_thread_of_its_runtime_is_held() 
         ("tools accept", &["svc.ping"], "", 1, RUNTIME),
         ("runs list", &[], "", 0, RUNTIME),
         ("runs show", &[&run_id], "", 0, RUNTIME),
+        ("runs stats", &[], "", 0, RUNTIME),
         ("replay", &[&run_id], "", 0, RUNTIME),
         ("approvals list", &[], "", 0, RUNTIME),
         ("approvals approve", &["apr_0000000001"], "", 1, RUNTIME),
