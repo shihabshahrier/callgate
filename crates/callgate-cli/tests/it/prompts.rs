@@ -146,7 +146,7 @@ impl Setup {
         Served {
             client,
             stderr,
-            _child: child,
+            child,
         }
     }
 
@@ -172,7 +172,7 @@ impl Setup {
         Served {
             client,
             stderr,
-            _child: child,
+            child,
         }
     }
 }
@@ -180,7 +180,7 @@ impl Setup {
 struct Served {
     client: Client,
     stderr: ServeStderr,
-    _child: Child,
+    child: Child,
 }
 
 impl Served {
@@ -212,6 +212,16 @@ impl Served {
             serde_json::to_value(answer).expect("JSON")
         })
         .await
+    }
+
+    /// Ends `serve` as a client does, by closing its input, and waits until
+    /// it has gone, so that the last record of the journal is written.
+    async fn stop(mut self) {
+        drop(self.client);
+        tokio::time::timeout(LIMIT, self.child.wait())
+            .await
+            .expect("serve ends in time")
+            .expect("its status");
     }
 
     async fn run(&self, code: &str) -> Value {
@@ -395,7 +405,7 @@ async fn dx_004_a_variant_changes_no_answer_decision_or_record() {
         assert_eq!(codes[1], "denied", "{prompt}: {codes:?}");
         assert_eq!(codes[2], "approval_pending", "{prompt}: {codes:?}");
         assert_eq!(codes[6], "approval_pending", "{prompt}: {codes:?}");
-        drop(served);
+        served.stop().await;
         let entries: Vec<Value> = journal_entries(setup.dir.path())
             .await
             .iter()
