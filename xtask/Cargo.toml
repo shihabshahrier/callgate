@@ -25,6 +25,10 @@ proc-macro2.workspace = true
 syn.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 toml.workspace = true
+# `site` (DX-003, #693): the built site's HTML, by html5ever's tokenizer, and
+# the staged pages' Markdown links, by pulldown-cmark, the parser mdBook uses.
+html5ever.workspace = true
+pulldown-cmark.workspace = true
 webpki-root-certs.workspace = true
 
 [dev-dependencies]

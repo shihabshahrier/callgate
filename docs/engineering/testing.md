@@ -259,7 +259,7 @@ debug = false
 
 | Pipeline | Trigger | Jobs |
 |---|---|---|
-| `ci` | Pull request (drafts too), push to `main`, dispatch | build (test archive, binaries, doctests); test, bench and bench serial shards; fmt; clippy (`-D warnings`), join-errors, check-fuzz; fuzz build; cargo-deny (bans, licenses, sources), worker-deps, schema-deps; advisories (below); conformance and the harnesses' lint; protected-path differential; zizmor; dco; changelog; pass. On `main` and a dispatch, after pass: macOS arm64 and Windows x64, and release-depth |
+| `ci` | Pull request (drafts too), push to `main`, dispatch | build (test archive, binaries, doctests); test, bench and bench serial shards; fmt; clippy (`-D warnings`), join-errors, check-fuzz; fuzz build; cargo-deny (bans, licenses, sources), worker-deps, schema-deps; advisories (below); conformance and the harnesses' lint; protected-path differential; zizmor; dco; changelog; site (the documentation site built with mdBook 0.5.4 and `cargo xtask site check`, uploaded as the `site` artifact; DX-003); pass. On `main` and a dispatch, after pass: macOS arm64 and Windows x64, and release-depth |
 | `nightly` | Manual dispatch only: where the nightly runs each night is the owner's open question (#621). By hand on the box until the box schedule exists (#83) | Fuzz targets (30 min each; one allow-listed result line per target, nothing the fuzzer prints or writes, #621), full mutation run (weekly), coverage, performance benchmarks against budgets |
 | `release` | Manual dispatch | See [release.md](release.md) |
 
@@ -288,6 +288,7 @@ cargo test --doc --workspace                  # doctests (nextest does not run t
 cargo xtask mcp-conformance                   # official MCP conformance, both revisions
 cargo xtask bench-check                       # G7 benches against their budgets (box only)
 cargo xtask check-fuzz                        # every UntrustedParser has a fuzz target (I6)
+cargo xtask site build && cargo xtask site check   # the documentation site and its checks (site/README.md)
 cargo +nightly-2026-10-31 fuzz run <target> fuzz/corpus/<target> fuzz/seeds/<target> -- -max_total_time=300   # one fuzz target, 5 minutes
 cargo mutants -p callgate-policy --in-diff origin/main
 cargo llvm-cov nextest --workspace --lcov --output-path lcov.info

@@ -1,0 +1,11 @@
+/* On paper: the text only. */
+nav.pages,
+nav.pager,
+button.copy {
+  display: none;
+}
+
+main {
+  max-width: none;
+  padding: 0;
+}
