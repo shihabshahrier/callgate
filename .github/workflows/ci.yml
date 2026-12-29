@@ -74,7 +74,8 @@ jobs:
           before-script-linux: .github/scripts/stage-schema-worker.sh
           args: --release --locked --out dist -m crates/callgate-cli/Cargo.toml
       - name: What the wheel holds
-        run: python3 -I -m zipfile -l dist/*.whl | sed 's/^/MAP wheel: /'
+        run: |
+          python3 -I -m zipfile -l dist/*.whl | sed 's/^/MAP wheel: /'
       - name: Read the maps
         if: always()
         run: python3 -I linkmap/read.py linkmap/maps
