@@ -575,3 +575,23 @@ fn dx_003_a_link_to_a_path_that_does_not_exist_fails_the_stage() {
         run.stderr
     );
 }
+
+#[test]
+fn dx_003_a_link_in_the_text_from_the_hosts_root_fails() {
+    // The reviewer's finding 3 of 8172816509 on #726: a browser takes it to
+    // the host's root, and the site may be served from a path below it.
+    let repo = repo();
+    edit(
+        &repo.book.join("index.html"),
+        "</main>",
+        "<a href=\"/index.html\">home</a></main>",
+    );
+    let run = check(&repo);
+    assert_eq!(run.code, Some(1), "{}\n{}", run.stdout, run.stderr);
+    assert!(
+        run.says("index.html") && run.says("/index.html"),
+        "{}\n{}",
+        run.stdout,
+        run.stderr
+    );
+}
