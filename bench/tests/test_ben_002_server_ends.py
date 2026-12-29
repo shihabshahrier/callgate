@@ -381,20 +381,91 @@ def test_ben_002_a_relay_that_cannot_keep_its_servers_end_exits_1_and_says_why(
     assert "missing" in text, text[-600:]
 
 
+# An end as the relay writes it, for server `a`.
+END = {
+    "server": "a",
+    "pid": 4242,
+    "exit_code": 0,
+    "signal": None,
+    "stopped_by": "input_closed",
+    "stderr_bytes": 4,
+}
+
+
 def test_ben_002_a_server_whose_relay_kept_nothing_has_a_null_end_and_tail(
     tmp_path: Path,
 ) -> None:
     from callgate_bench.runner import server_ends
 
     kept, killed, unreadable = (tmp_path / f"calls-{name}.jsonl" for name in ("a", "b", "c"))
-    (tmp_path / "calls-a.ended.json").write_text(
-        json.dumps({"server": "a", "exit_code": 0}), encoding="utf-8"
-    )
+    (tmp_path / "calls-a.ended.json").write_text(json.dumps(END), encoding="utf-8")
     (tmp_path / "calls-a.stderr.txt").write_bytes(b"ok \xff\n")
     # c's relay was killed while writing: a part file, and no end.
     (tmp_path / "calls-c.ended.json").write_text('{"server": "c", "exit_', encoding="utf-8")
     assert server_ends({"c": unreadable, "a": kept, "b": killed}) == [
-        {"server": "a", "ended": {"server": "a", "exit_code": 0}, "stderr_tail": "ok �\n"},
+        {"server": "a", "ended": END, "stderr_tail": "ok \ufffd\n"},
         {"server": "b", "ended": None, "stderr_tail": None},
         {"server": "c", "ended": None, "stderr_tail": None},
     ]
+
+
+@pytest.mark.parametrize(
+    "end",
+    [
+        [END],
+        {key: value for key, value in END.items() if key != "pid"},
+        {**END, "extra": 1},
+        {**END, "server": "b"},
+        {**END, "pid": "4242"},
+        {**END, "pid": True},
+        {**END, "exit_code": 0.0},
+        {**END, "exit_code": -1},
+        {**END, "exit_code": None, "signal": None},
+        {**END, "exit_code": 0, "signal": 15},
+        {**END, "exit_code": None, "signal": 0},
+        {**END, "stopped_by": "SIGKILL"},
+        {**END, "stopped_by": 1},
+        {**END, "stderr_bytes": -1},
+        {**END, "stderr_bytes": "4"},
+    ],
+    ids=[
+        "a list",
+        "a key missing",
+        "a key more",
+        "another server",
+        "a pid as text",
+        "a pid as a boolean",
+        "an exit code as a float",
+        "a negative exit code",
+        "neither exit code nor signal",
+        "both exit code and signal",
+        "signal 0",
+        "a stop the relay never writes",
+        "a stop as a number",
+        "negative stderr bytes",
+        "stderr bytes as text",
+    ],
+)
+def test_ben_002_an_end_not_of_the_relays_shape_is_null(tmp_path: Path, end: Any) -> None:
+    # The files sit where a server run as a plain process can write too.
+    from callgate_bench.runner import server_ends
+
+    (tmp_path / "calls-a.ended.json").write_text(json.dumps(end), encoding="utf-8")
+    (entry,) = server_ends({"a": tmp_path / "calls-a.jsonl"})
+    assert entry["ended"] is None, entry
+
+
+def test_ben_002_a_tail_file_is_read_to_its_last_64_kib_only(tmp_path: Path) -> None:
+    from callgate_bench.relay import STDERR_TAIL_BYTES
+    from callgate_bench.runner import server_ends
+
+    # A sparse file of 1 TiB, which no row could read whole, its last bytes
+    # written.
+    last = b"the last line\n"
+    with open(tmp_path / "calls-a.stderr.txt", "wb") as tail:
+        tail.truncate(2**40)
+        tail.seek(2**40 - len(last))
+        tail.write(last)
+    (entry,) = server_ends({"a": tmp_path / "calls-a.jsonl"})
+    text = entry["stderr_tail"]
+    assert len(text) == STDERR_TAIL_BYTES and text.endswith("the last line\n"), len(text)
