@@ -478,7 +478,16 @@ pub(super) fn goose_layer_ids(path: &Path) -> Result<Option<Vec<String>>, String
         ));
     }
     let text = std::str::from_utf8(&bytes).map_err(|_| format!("{shown} is not UTF-8"))?;
-    let names = yaml::yaml_servers(text).map_err(|shape| yaml_shape(path, &shape))?;
+    let names = yaml::yaml_servers(text).map_err(|shape| match shape {
+        // A layer is not edited, so its reason names the character and its
+        // line, without a fix to run again (8174381135, point 1).
+        YamlShape::LineBreak { line, mark } => format!(
+            "{shown} holds U+{:04X} on line {line}, which goose's YAML reader takes as a line \
+             break and callgate init's does not, so the two would not agree on its servers",
+            u32::from(mark)
+        ),
+        shape => yaml_shape(path, &shape),
+    })?;
     if names.len() > super::MAX_SERVERS {
         return Err(format!(
             "{shown} holds more than {} servers, past what callgate init reads",

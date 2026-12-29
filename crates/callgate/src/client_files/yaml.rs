@@ -128,21 +128,7 @@ pub enum YamlShape {
 
 /// goose's file `text`, read for editing.
 pub fn yaml_file(text: &str) -> Result<YamlFile, YamlShape> {
-    // goose reads YAML 1.1, where U+0085, U+2028 and U+2029 end a line, and
-    // this reader YAML 1.2, where they do not: with one in the file, the two
-    // disagree on where a line, a comment or an entry ends (the architect's
-    // read of #718, item 5).
-    if let Some((at, mark)) = text
-        .char_indices()
-        .find(|(_, c)| matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}'))
-    {
-        let line = text.as_bytes()[..at]
-            .iter()
-            .filter(|byte| **byte == b'\n')
-            .count()
-            + 1;
-        return Err(YamlShape::LineBreak { line, mark });
-    }
+    no_yaml_1_1_line_break(text)?;
     let read = read_events(text, Mode::Edit)?;
     let mut offsets = Offsets::new(text);
     let bytes = text.as_bytes();
@@ -228,7 +214,30 @@ pub fn yaml_file(text: &str) -> Result<YamlFile, YamlShape> {
 /// of goose's other layers. A key that is not text is not an id; goose
 /// skips it too. A file with an alias is not read.
 pub fn yaml_servers(text: &str) -> Result<Vec<String>, YamlShape> {
+    no_yaml_1_1_line_break(text)?;
     read_events(text, Mode::Names).map(|read| read.names)
+}
+
+/// goose reads YAML 1.1, where U+0085, U+2028 and U+2029 end a line, and
+/// this reader YAML 1.2, where they do not: with one in the text, the two
+/// disagree on where a line, a comment or an entry ends. So both readers
+/// refuse such a text, naming the first one and its line (the architect's
+/// read of #718, item 5, and its delta read 8174381135, point 1).
+fn no_yaml_1_1_line_break(text: &str) -> Result<(), YamlShape> {
+    match text
+        .char_indices()
+        .find(|(_, c)| matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}'))
+    {
+        Some((at, mark)) => {
+            let line = text.as_bytes()[..at]
+                .iter()
+                .filter(|byte| **byte == b'\n')
+                .count()
+                + 1;
+            Err(YamlShape::LineBreak { line, mark })
+        }
+        None => Ok(()),
+    }
 }
 
 /// How a file is read.

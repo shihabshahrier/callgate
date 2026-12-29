@@ -779,6 +779,9 @@ fn read_clients(options: &Options, home: &Path, project: &Path) -> Result<Client
             // under: what that entry is (the architect's read of #718, items
             // 3 and 6).
             let mut left_entry = None;
+            // The text goose's references fill over this file (8174381135,
+            // point 2).
+            let mut filled = fields::Filled::new(&source.path);
             for (original, entry) in map {
                 let own = if goose {
                     is_goose_callgate_entry(entry)
@@ -845,7 +848,7 @@ fn read_clients(options: &Options, home: &Path, project: &Path) -> Result<Client
                         fields::copilot(original, &name, entry, secrets, &fields::Copilot(&lookup))?
                     }
                     Dialect::Codex => fields::codex(original, &name, entry, secrets, &lookup)?,
-                    Dialect::Goose => fields::goose(original, &name, entry, secrets)?,
+                    Dialect::Goose => fields::goose(original, &name, entry, secrets, &mut filled)?,
                 };
                 clients.warnings.extend(read.warnings);
                 any = true;
@@ -2775,11 +2778,19 @@ fn refused_undo(refused: &[&Changed], others: &[&Changed]) -> String {
             .join(", ")
     };
     let one = refused.len() == 1;
+    // goose's entries are compared as written, so pasted back they must be
+    // written as the backup writes them (8174381135, point 3).
+    let goose = refused.iter().any(|change| {
+        change
+            .splice
+            .as_ref()
+            .is_some_and(|spliced| matches!(spliced.format, Format::Yaml))
+    });
     let _ = write!(
         message,
         ": callgate init --undo restores every file or none, so {} {} not restored either. Put \
-         the servers in {} back as {} by hand, and callgate init --undo then restores the \
-         others; or copy the servers you want from the {} by hand",
+         the servers in {} back by hand as {}{}, take the `callgate` entry out, and callgate \
+         init --undo then restores the others; or copy the servers you want from the {} by hand",
         files(others),
         if others.len() == 1 { "was" } else { "were" },
         files(refused),
@@ -2787,6 +2798,12 @@ fn refused_undo(refused: &[&Changed], others: &[&Changed]) -> String {
             "its backup has them"
         } else {
             "their backups have them"
+        },
+        if goose {
+            " (goose's entries are compared as written, so as the backup writes them and in its \
+             order)"
+        } else {
+            ""
         },
         if one { "backup" } else { "backups" },
     );

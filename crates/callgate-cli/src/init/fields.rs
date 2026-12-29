@@ -8,7 +8,7 @@
 
 use std::collections::BTreeSet;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use callgate::secrets::{ExposeSecret, MIN_SECRET_CHARS, SecretName, SecretString};
 use serde_json::{Map, Value};
@@ -1143,6 +1143,37 @@ fn goose_whole_reference(text: &str) -> bool {
     matches!(goose_references(text).as_slice(), [(range, _)] if *range == (0..text.len()))
 }
 
+/// The text `envs` references fill into one goose file's `uri` and header
+/// values, summed as each field is filled: at most the bound of a client
+/// file, 64 MiB, so one file cannot ask for more however many fields it has
+/// (the architect's delta read of #718, 8174381135, point 2).
+pub(super) struct Filled<'a> {
+    file: &'a Path,
+    bytes: u64,
+}
+
+impl<'a> Filled<'a> {
+    pub(super) fn new(file: &'a Path) -> Self {
+        Filled { file, bytes: 0 }
+    }
+
+    /// Counts one field's filled `text`; past the bound, `init` stops
+    /// before the next field is filled.
+    fn add(&mut self, text: &str) -> Result<(), Failure> {
+        let length = u64::try_from(text.len()).unwrap_or(u64::MAX);
+        self.bytes = self.bytes.saturating_add(length);
+        if self.bytes > super::MAX_CLIENT_FILE {
+            return Err(Failure::client_file(format!(
+                "{}: the text goose's `envs` references fill into its servers' `uri` and \
+                 header values comes to more than 64 MiB, the bound of a client file, so \
+                 callgate init left the file as it is",
+                self.file.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// `text`, the field `field` of server `shown`, with each reference to an
 /// `envs` entry replaced by its value, as goose does (`substitute_env_vars`);
 /// a reference to anything else is left as written. The `envs` and
@@ -1214,6 +1245,7 @@ pub(super) fn goose(
     name: &str,
     entry: &Value,
     secrets: &mut Names,
+    filled: &mut Filled<'_>,
 ) -> Result<Read, Failure> {
     let shown = original;
     let Some(map) = entry.as_object() else {
@@ -1362,6 +1394,7 @@ pub(super) fn goose(
     }
     let mut used = BTreeSet::new();
     let (url, keys) = goose_substitute(uri, "uri", shown, &envs, &env_keys, &mut used)?;
+    filled.add(&url)?;
     if let Some(key) = keys.first() {
         return Err(Failure::server(format!(
             "the `uri` of server `{shown}` names goose's `env_keys` entry `{key}`, whose value \
@@ -1375,6 +1408,7 @@ pub(super) fn goose(
     for (header, value) in given {
         let field = format!("headers.{header}");
         let (text, keys) = goose_substitute(&value, &field, shown, &envs, &env_keys, &mut used)?;
+        filled.add(&text)?;
         let text = if keys.is_empty() {
             Text::Plain(text)
         } else {
