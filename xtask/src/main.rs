@@ -18,6 +18,7 @@ mod oracle;
 mod package;
 mod protected_diff;
 mod reconcile;
+mod roots;
 mod schema_deps;
 mod worker;
 
@@ -68,9 +69,12 @@ commands:
   package --check                        build and validate the crates.io, PyPI and npm
                                          packages without publishing anything
   package verify <artifact>...           check that each built artifact (.crate, wheel,
-                                         release archive, npm tarball) holds the license
+                                         release archive, npm tarball, image) holds the license
                                          files its kind keeps, and THIRD-PARTY-NOTICES
                                          where a binary is (#451)
+  package roots <file>                   write the container image's CA roots, those of
+                                         webpki-root-certs at its locked version, as one
+                                         PEM bundle (#692)
   package notices [--check]              write THIRD-PARTY-NOTICES with cargo-about from
                                          Cargo.lock and about.toml; --check compares it
                                          with the committed file and names the crates
@@ -123,6 +127,7 @@ fn main() -> ExitCode {
         ["package", "verify", artifacts @ ..] if !artifacts.is_empty() => {
             package::verify(&workspace_root(), artifacts)
         }
+        ["package", "roots", out] => roots::run(&workspace_root(), Path::new(out)),
         ["package", "notices"] => notices::run(&workspace_root(), false),
         ["package", "notices", "--check"] => notices::run(&workspace_root(), true),
         ["protected-diff"] => protected_diff::run(

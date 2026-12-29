@@ -177,6 +177,9 @@ ruff_text_size = "=0.0.21"
 # inherits only stdin, stdout and stderr (EXE-002). Already in the lockfile.
 rustix = { version = "1.1.6", default-features = false, features = ["std"] }
 tempfile = "3.27.0"
+# The container image's CA roots (#692): Mozilla's, as data. Already in the lock
+# through rustls-platform-verifier; no shipped binary links it.
+webpki-root-certs = "1.0.11"
 # OpenAI's o200k_base, only to check that 20 `signature` lines fit in 1,000
 # tokens (DIS-002, #23); the product never depends on a tokenizer.
 tiktoken-rs = "0.12.1"

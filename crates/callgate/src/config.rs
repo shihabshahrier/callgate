@@ -427,13 +427,22 @@ pub enum ConfigSource {
 ///
 /// A path given by the flag or the variable is used as given, whether or not
 /// it exists, so a typo is reported rather than skipped. `Err` lists the
-/// places looked at when no config was found.
+/// places looked at when no config was found. A place that cannot be looked
+/// at (a directory this user may not enter) is taken as the config's, so
+/// that reading it names the file and the system's error, rather than
+/// skipped as if nothing were there (#692).
 pub fn discover(flag: Option<&Path>) -> Result<(PathBuf, ConfigSource), Vec<PathBuf>> {
     discover_with(
         flag,
         &|name| std::env::var_os(name),
         Path::new("."),
-        &|path| path.is_file(),
+        &|path| match fs::metadata(path) {
+            Ok(found) => found.is_file(),
+            Err(error) => !matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ),
+        },
     )
 }
 
