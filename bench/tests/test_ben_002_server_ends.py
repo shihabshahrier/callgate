@@ -27,6 +27,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -264,3 +265,73 @@ def test_ben_002_a_record_without_servers_is_still_valid() -> None:
     assert "servers" in schema["properties"], "the record has no `servers` entry"
     assert "servers" not in schema.get("required", []), "`servers` must stay optional"
     assert schema["properties"]["servers"]["anyOf"][-1] == {"type": "null"}
+
+
+def test_ben_002_a_server_that_ends_before_the_harness_stops_it_is_not_kept_as_stopped(
+    tmp_path: Path,
+) -> None:
+    # The server closes its output, the relay sees it end, and only then is
+    # the relay's input closed: what the harness does after a server ended by
+    # itself is not what ended it.
+    proc = relay(
+        tmp_path,
+        python(
+            "import os, sys\n"
+            "os.close(1)\n"
+            "sys.stderr.write('closed\\n'); sys.stderr.flush()\n"
+            "for _ in sys.stdin: pass\n"
+            "sys.exit(3)\n"
+        ),
+    )
+    assert proc.stderr is not None and proc.stdin is not None
+    assert proc.stderr.readline() == b"closed\n"
+    time.sleep(0.5)
+    proc.stdin.close()
+    code, _ = finish(proc)
+    assert code == 3, code
+    assert ended(tmp_path) == {"exit_code": 3, "signal": None, "stopped_by": None}
+
+
+def test_ben_002_the_relay_keeps_its_output_open_until_its_server_has_exited(
+    tmp_path: Path,
+) -> None:
+    # callgate stops a server whose connection closed: a relay that closed
+    # its output when the server's ended would have callgate stop a `docker
+    # run` still removing its container (#691).
+    exited = tmp_path / "exited"
+    proc = relay(
+        tmp_path,
+        python(
+            "import os, pathlib, sys, time\n"
+            "os.close(1)\n"
+            "time.sleep(1)\n"
+            f"pathlib.Path({str(exited)!r}).touch()\n"
+        ),
+    )
+    assert proc.stdout is not None
+    assert proc.stdout.read() == b""
+    assert exited.exists(), "the relay closed its output before its server exited"
+    code, _ = finish(proc)
+    assert code == 0, code
+
+
+def test_ben_002_a_security_attempts_record_points_to_each_servers_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    from test_ben_003_agentdojo_run import USER, _calls, _run
+
+    done, out = _run(tmp_path, monkeypatch, run_cli, USER, _calls(USER, goal=False))
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    servers = record["servers"]
+    assert servers is not None, record
+    raw = (out / servers["path"]).read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == servers["sha256"]
+    entries = [json.loads(line) for line in raw.decode("utf-8").splitlines()]
+    assert entries, "no server's end was kept"
+    for entry in entries:
+        end = entry["ended"]
+        assert end is not None, entry
+        assert end["stopped_by"] == "input_closed", entry
+        assert isinstance(entry["stderr_tail"], str), entry
