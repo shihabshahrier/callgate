@@ -8,7 +8,7 @@
 # shard on its own runner. `pass` needs every job of a pull request's pass and
 # is the one check that says whether the pass is green.
 #
-# Jobs at once (#534, criterion 8): the first stage is the 11 jobs that need
+# Jobs at once (#534, criterion 8): the first stage is the 12 jobs that need
 # nothing. The shards wait for `build` and every first-stage job but `clippy`
 # and `fuzz-build`, so at most those 2 and the 12 shards run together. `pass`
 # waits for all of them, and the platforms and release-depth (main and
@@ -510,13 +510,50 @@ jobs:
         if: always()
         run: bash .github/scripts/disk-use.sh report
 
+  # The documentation site (DX-003, #693): built from the README and docs/
+  # with the pinned mdBook, then checked: each page's policy and references,
+  # every file it ships, the theme against mdBook's default, and every link
+  # and anchor (external links are not fetched, #465). The built site is
+  # uploaded; nothing is deployed.
+  site:
+    name: site
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Measure the disk use from here (#534)
+        run: bash .github/scripts/disk-use.sh start
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: mdbook@0.5.4
+          fallback: none
+      - name: Build the site
+        run: cargo xtask site build
+      - name: Check the site
+        run: cargo xtask site check
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: site
+          path: target/site/book
+          if-no-files-found: error
+          retention-days: 7
+      - name: Peak disk use
+        if: always()
+        run: bash .github/scripts/disk-use.sh report
+
   # The Rust tests, from the build job's archive, one hash partition per
   # shard. nextest.toml's setup scripts run cargo build, so a shard runs a
   # copy without them (the archive has what they build). Each shard's insta
   # fails a changed or a new snapshot and lists the snapshots it asserted;
   # `pass` fails a committed one that no shard asserted.
   test:
-    needs: [build, fmt, deny, advisories, conformance, protected-diff, zizmor, dco, changelog]
+    needs: [build, fmt, deny, advisories, conformance, protected-diff, zizmor, dco, changelog, site]
     if: ${{ !cancelled() && needs.build.result == 'success' }}
     name: test (${{ matrix.shard }}/${{ strategy.job-total }})
     strategy:
@@ -580,7 +617,7 @@ jobs:
   # The harness tests not marked `serial`, one shard per job, each on
   # several workers (#532).
   bench:
-    needs: [build, fmt, deny, advisories, conformance, protected-diff, zizmor, dco, changelog]
+    needs: [build, fmt, deny, advisories, conformance, protected-diff, zizmor, dco, changelog, site]
     if: ${{ !cancelled() && needs.build.result == 'success' }}
     name: bench (${{ matrix.shard }}/${{ strategy.job-total }})
     strategy:
@@ -620,7 +657,7 @@ jobs:
   # The `serial` harness tests (#532), one at a time on each runner, split
   # over runners so no two share a machine.
   bench-serial:
-    needs: [build, fmt, deny, advisories, conformance, protected-diff, zizmor, dco, changelog]
+    needs: [build, fmt, deny, advisories, conformance, protected-diff, zizmor, dco, changelog, site]
     if: ${{ !cancelled() && needs.build.result == 'success' }}
     name: bench serial (${{ matrix.shard }}/${{ strategy.job-total }})
     strategy:
@@ -660,7 +697,7 @@ jobs:
   # was skipped by its own condition (dco on Dependabot), and every committed
   # snapshot was asserted by some test shard.
   pass:
-    needs: [build, fmt, clippy, fuzz-build, deny, advisories, conformance, protected-diff, zizmor, dco, changelog, test, bench, bench-serial]
+    needs: [build, fmt, clippy, fuzz-build, deny, advisories, conformance, protected-diff, zizmor, dco, changelog, site, test, bench, bench-serial]
     # Always, so a run cancelled by hand or a failed need leaves a red `pass`,
     # never a skipped one, which a required check reads as passed.
     if: always()

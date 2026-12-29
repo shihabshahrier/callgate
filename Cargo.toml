@@ -83,6 +83,10 @@ regex-syntax = { version = "0.8.11", default-features = false, features = ["std"
 # proc-macro2's span locations. Both already in the tree through derives.
 syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "visit"] }
 proc-macro2 = { version = "1.0.107", default-features = false, features = ["span-locations"] }
+# `xtask site` (DX-003, #693): the built site's HTML read for its references,
+# policy and anchors (the tokenizer only), and the staged pages' links.
+html5ever = { version = "0.40.1", default-features = false }
+pulldown-cmark = { version = "0.13.6", default-features = false }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 futures-util = { version = "0.3.34", default-features = false }
 # Chunks of an HTTP body or SSE stream, bounded per message (#170). Already in
