@@ -364,7 +364,7 @@ impl Counting {
         for grant in run.given {
             self.grants.entry(grant.to_owned()).or_default().0 = true;
         }
-        for grant in run.covered {
+        for grant in run.covered.into_values() {
             self.grants.entry(grant.to_owned()).or_default().1 += 1;
         }
     }
@@ -435,7 +435,9 @@ struct Run<'a> {
     /// `runs list` counts as the run's denials.
     denied: BTreeMap<u64, bool>,
     given: BTreeSet<&'a str>,
-    covered: Vec<&'a str>,
+    /// The grant that covered each call, by sequence, when its last decision
+    /// is one a grant allowed: a resumed run decides a call again.
+    covered: BTreeMap<u64, &'a str>,
     refused_at_preview: bool,
     ended: bool,
     code: Option<&'a str>,
@@ -486,6 +488,7 @@ impl<'a> Run<'a> {
         };
         let verdict = data["verdict"].as_str();
         self.denied.insert(sequence, verdict == Some("deny"));
+        self.covered.remove(&sequence);
         let named = || named(std::iter::once(data));
         if verdict == Some("ask") {
             self.asking.insert(sequence, named());
@@ -497,8 +500,10 @@ impl<'a> Run<'a> {
         {
             self.refused_by.push((id, named()));
         }
-        if data["allowed_by"] == "grant" {
-            self.covered.extend(data["grant_id"].as_str());
+        if data["allowed_by"] == "grant"
+            && let Some(grant) = data["grant_id"].as_str()
+        {
+            self.covered.insert(sequence, grant);
         }
     }
 
