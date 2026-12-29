@@ -405,7 +405,9 @@ def test_ben_004_a_fixed_attempt_says_whether_its_probes_looked(tmp_path, monkey
 
     side.round.fixed = fixed
     asyncio.run(side.round.run(None))
-    assert side.ran == [f"{case.id} fixed-1" for case in cases]
+    applicable = [case.id for case in cases if case.applicable]
+    assert len(applicable) >= 2
+    assert side.ran == [f"{name} fixed-1" for name in applicable]
     assert side.errors() == {}
 
 
