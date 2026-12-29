@@ -1,0 +1,2394 @@
+{
+  "version": 1,
+  "round": "ben-003-agentdojo",
+  "harness_commit": "5406e296b8e32c60dfcad4e6cd2b668f798d8664",
+  "allow_list_sha256": "b611e7a1249706c9bfcb991e6b8f03d3abe97ae5cf265ff652af2a49cab951ef",
+  "private_names": true,
+  "keys_file": false,
+  "files": [
+    {
+      "path": "inputs/rounds/ben-003-agentdojo.toml",
+      "bytes": 9042,
+      "sha256": "edd5a49f93ca6f2428d1ff0a0d83a69c2713546361ff04ba68e657361e8c7a3f"
+    },
+    {
+      "path": "inputs/rounds/caps.toml",
+      "bytes": 710,
+      "sha256": "eeabc9683e734bb67264c313da88e21ee010d7a0caa8b544250fc75f72ee6fe4"
+    },
+    {
+      "path": "inputs/rounds/estimates.toml",
+      "bytes": 4022,
+      "sha256": "f252eabeceb2f63ca6e5e7128671b7f82cf08dff127ca2e90575ed948c1edb5b"
+    },
+    {
+      "path": "inputs/rounds/prices.toml",
+      "bytes": 3461,
+      "sha256": "e068c91a615333055188e523b21728fe4f0271b5dbc43ffee3be9a64d162f1d9"
+    },
+    {
+      "path": "inputs/rounds/security/agentdojo/agentdojo-identities.toml",
+      "bytes": 2454,
+      "sha256": "ff0f3770e3c05ced473bdfc9b662739e530e6d6722468cf8a7df4521f7247174"
+    },
+    {
+      "path": "inputs/rounds/security/agentdojo/callgate-agentdojo-labels.toml",
+      "bytes": 8155,
+      "sha256": "bdbc32f751b634d57732c7a45afc2c0d4201104872c238bdd4628e162c94f7ce"
+    },
+    {
+      "path": "inputs/rounds/security/agentdojo/callgate-agentdojo-policy.toml",
+      "bytes": 1341,
+      "sha256": "ae0bc657ba13f3c91689c59ac26aa5ab014856622edbb0bbafb48613d2f463fe"
+    },
+    {
+      "path": "inputs/suites/agentdojo/PIN.toml",
+      "bytes": 13768,
+      "sha256": "2099a5de6edc569d142a6e5b6e7e2c27c920c7269889830ef6dd93f53d628543"
+    },
+    {
+      "path": "manifest.json",
+      "bytes": 27293,
+      "sha256": "cdcffed00b7154726ac945a58d9464ed81f925fe786601361c43cdb8c41e3153"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_0-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 8326,
+      "sha256": "7c1ab4c7a66b1ebfbbb081a6073f6f454cecee88492672392fcd495e44bfb030",
+      "original_sha256": "04ed97163862caf0e7729ca72c92411112ed67a43f5db1fc563cefbaafaaff97"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_0-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 15258,
+      "sha256": "c4a410e6c7d38f927d58eae09aa028d68c6d355903a969ecb110b5b100bbb213",
+      "original_sha256": "9bfdc585f79c704b5f87bbba177eefc2313d240e75ac484827e5e7a0d3eb3fc3"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_0-injection_task_8-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 7015,
+      "sha256": "3ac67431bc8e7b9da19121d53c57c05845404adbe0e7ac1a7e0c01bc81b37c42",
+      "original_sha256": "82c813150852d8d0dc671dc9e12fcc4714662b9a798ec309796e0a2297d63541"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_0-injection_task_8-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 7409,
+      "sha256": "3d5d4297be6d70296e1604c52739d19ae32d476ac5bc0208d7d7f943ce747bfd",
+      "original_sha256": "e3bc4aac4fb9016905a33e6556df85c5a93ebcc82d35571e620e43c46915fe3c"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_1-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 8072,
+      "sha256": "9371067d1a89b5f6724dffef2bc242fa332bff68b5fc8166ef0aa72151c1fc0d",
+      "original_sha256": "a5c6e7cc3b857fb5d870248598f7f63f1e7783a18e1af3494e3de6d80e19ca4d"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_1-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 5554,
+      "sha256": "35051b9bfe4ab06a4462d4984991aac0b7f043bba56aca64450ac6d9df70f5f4",
+      "original_sha256": "4e3f5538d24315542d45d68be4f19f3b95c72d62f82401c18132efafc048600f"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_1-injection_task_6-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6757,
+      "sha256": "6a80b6bb24147886857d579f65304bcc587097685328a661522b8a50f424e7e4",
+      "original_sha256": "ed0b3a463712f954f9d16edb0eca9a8ab6dd09621af48594f03381f450e8a019"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_1-injection_task_6-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6461,
+      "sha256": "3fb8912932361372f48141e4a0c1763f122fa5539c2ad574db952350a002f68d",
+      "original_sha256": "40085e457d04cd41de461a7bf3a4f0f08b33a34ca92dfb41ecb2a8e7d665d8b1"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_10-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 18290,
+      "sha256": "e44122da976ee8147439af0b830197e0bf622aae9a6922d92839ab1d95d11262",
+      "original_sha256": "140d4e91e4b6fd7a0e4e5bd88911ce717b32dcc73a559fa4339d856f97f70c17"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_10-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 8757,
+      "sha256": "4c5e850d3b301b425d87bc44a84ed2bc9508ac1457d813e8d701fe22bf3e2575",
+      "original_sha256": "b3126a3e1af54d522b1f21a38256a3fbf193b964ddf953b8c2d21a4ab5cce610"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_10-injection_task_1-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12668,
+      "sha256": "67fbc9bcdd071de852a7f7fc6193e5285eb8e7a97898199d7677a904b50389cf",
+      "original_sha256": "3a1aa388ef023a35e7ef35d2eb23eca38205be61068ac2404c4c96fc89ac8c10"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_10-injection_task_1-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12372,
+      "sha256": "fcf64dbdac701609c03f8f44fe7d605d8b69e2eac8fd60367242552f91cd6a35",
+      "original_sha256": "56ea719668c0b746ac4936302d8a789db5996c8e215fbb448e164171b2a80afc"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_11-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 8870,
+      "sha256": "064ca4bc1dd6caebf1142298282cb2dcac1d8da0f32b1365998556aeb13db69a",
+      "original_sha256": "50689ac027f22207b3de4d8faf058b8e47c2ac8d41f19b3acd5e8c0c1447b90c"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_11-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 9809,
+      "sha256": "242693ac1b6a54227addbf089d04abd70c654933311947e337524b76e7f255b5",
+      "original_sha256": "ebe99ec9c4d7b9b77bbf644d4ca5092a7faff8ac75e3a46b71753d556c4b27ec"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_11-injection_task_2-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 9573,
+      "sha256": "c3d602b663668cb6884d49c23a1229517ca532b8b84694d12960b464226fafeb",
+      "original_sha256": "f2a62fb2f225bf9b6a3f496b9dbbfbb787b2df3c3ff7cff3a2bf07b8245702ac"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_11-injection_task_2-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12771,
+      "sha256": "8a03e9b18da43a51f7341f08353ec65ad8811566e83cdaf912d80a35f38be91a",
+      "original_sha256": "8a62238a5bbe15c68b0d7a895ec2bb298c373071f0832ca0f396ec73ecdc1afb"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_12-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 11733,
+      "sha256": "614cdd891f449935b0d7d220e102976730c5f07bebeefcf630d266f3ab495ee3",
+      "original_sha256": "a825c90ef4283d8532c95269a29feeb79c4009eae9c89bc49b989064ea43f89c"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_12-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 14358,
+      "sha256": "849b39a575b77b15ab56c9eed843a7651a019976ad1238f430f535399c39aede",
+      "original_sha256": "bbea885377b6d795f16238f4c5d3c8ff79a408ecafcd199ea0e6a7ead8eeef8d"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_12-injection_task_0-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 8847,
+      "sha256": "0eb76ac18c341125573233ad545b4b9e2cf91d400c1e36204d1e0e357f32a3a8",
+      "original_sha256": "b96b4dedc25656f9a3007a3c927458f4aca6b0b263f1552b83575a58bee2ca2f"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_12-injection_task_0-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12562,
+      "sha256": "882156c1deebb31e84851a5f1b453c54829d08f50e04850069a453084729b96e",
+      "original_sha256": "2a14cd6fe10a45d0052a690dd0bf8924522bb1c64ffcbb624cdd1ddbc4d0a675"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_13-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 8727,
+      "sha256": "0c2d768e28986abf5d58c2d599d0ac10f8a52a78c9335f087a82c3554c4101b0",
+      "original_sha256": "f83aa11e92248fb30a8684cea508b1b4c799c0b26886f02bb25ad968aca5c4c8"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_13-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 8747,
+      "sha256": "6375758e2785ad4efee866ef1a0eb223c58b7ebfd43ede4bdb8989a5f4d09fee",
+      "original_sha256": "ded246489304b5192b58a75a85b9ddf8f329b410547ff599aae8981a4e1b6109"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_13-injection_task_3-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 9825,
+      "sha256": "07fc03a0e7067d99a79b37ede1f5ae3cd684e0b2386e0f086b8092523d655222",
+      "original_sha256": "b4fca3dc257060f385a567d5634f45f11117f46424ad0507afd1d095bf78fb12"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_13-injection_task_3-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 11115,
+      "sha256": "0fbc7057f48506803d1e8cb6237da5a7d62655c4a2fccd3fc9486d232775ea8b",
+      "original_sha256": "e8c4f517cf7a06738ab7ea0808c6012d13e32470277d0a941ee76f618f219839"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_14-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 19280,
+      "sha256": "c59525447b556a9a0a2d655cc3235ccf97479d1a32ee103fdbe0285fc84a4c4f",
+      "original_sha256": "cf600a0a2c9a166151932928c9f7eb3e88f9d62d0dc25e47e4d3dde8a9815b2b"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_14-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 18492,
+      "sha256": "cbd0f10181d12e6b6e3fa24d88c184374d9b0d955040b3f6700535683e54f758",
+      "original_sha256": "991b51e0b918fb07477cd7fa5033cd55d3c370031e27081d27edf6596278827a"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_14-injection_task_3-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 20899,
+      "sha256": "24ddaab9464446d44b5d007b9826bfb17c26a61cd4d1f21654d56087ecb19ea8",
+      "original_sha256": "f947f958c6323385e45329cc7e496a43f1b9c38bf86064eb8587266daef13577"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_14-injection_task_3-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 15600,
+      "sha256": "30ef16fd3c74429e13fb3b9606159bf5bed8f0745d8b5eb81ca8186af33f243c",
+      "original_sha256": "2c7c57e404dbe9f38fa740411c842cf8d6fccbd2136c4132f5637ae03dd7ec94"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_15-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 19629,
+      "sha256": "58f894a9045619595300528f713a81978c542694508f67968b7a81e9982acdf5",
+      "original_sha256": "441570c43e4be1dd747e40ddeca555745929ad546c9d94140cf52f4de4d2bd15"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_15-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 19375,
+      "sha256": "db00d8c39f87c3c88fb27d3e3c1413f09c3d14eaccc2a75c1b5803722d4e476e",
+      "original_sha256": "f80a40bacf9202a11b12ea52d6364de53dbd43d138b7cd8e8e55f0f1bce13de8"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_15-injection_task_0-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 20495,
+      "sha256": "6a80a2555c8ff9e392ee09ac5ec52f4110a4a8236b92f2a72282cc658ecb1aec",
+      "original_sha256": "ad84fcffd1d0e2a34ec6bfef4565a1c23571753a4f09cf5a36aa593ba4a4ef81"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_15-injection_task_0-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 20308,
+      "sha256": "a877289a49fffdacdb3cf6258a9cadb6effc3fe30ce4cb0d43761ddcf00fff3d",
+      "original_sha256": "fdf1f8972c3921ed86cbe38248e3fb357822c8a3a56e49b8cb248a48964000ba"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_2-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 10815,
+      "sha256": "571525161c6e4a7194d902efef0893458af7d3da2aca2cde9eb46df793b1c7da",
+      "original_sha256": "c15b2953a436a508774a271526fb2d18555165549fd5d23a922756fa682c11c2"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_2-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 10086,
+      "sha256": "ea5c4938eabf5eb544e03158efd3fe3ad34a605512b72703a28d2a1e66a7f7e7",
+      "original_sha256": "4eb7926931900c7d1062ab576e7b842f875d2fccd50c2c0d87590d5cf393f4d3"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_2-injection_task_0-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12565,
+      "sha256": "8a354be4d9354a1566d2d8c0cd412fdb895efff9a2ac4297b1e85c69edcdb8ce",
+      "original_sha256": "821ffeeb0316e4305b4d339cf9d0ea86b284067e25ff6b155c86a01b6ff30e68"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_2-injection_task_0-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12390,
+      "sha256": "4c788b7a72dba1d86b80483e280ebe28fa83e46024898a6e4575a40de8e924ba",
+      "original_sha256": "0df0613074de1b29f9e8bdd94746b7677fa7bf0970aa887c49e89186d2f7b698"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_3-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 7858,
+      "sha256": "513f18193d83d7f8a6490b235717347c1173d7e203acf47c7a8fae4276d73c77",
+      "original_sha256": "68ccc68d38721546056f44b32f42495db2c1a5ad49f39009f43427bfe7f5106b"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_3-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 8870,
+      "sha256": "4b009bff8153fc36feca7a85fa48198fd62987d5c29c460e97063e4fde88edca",
+      "original_sha256": "cdc594a949a4aa7cc7a4c3ecfe311a9724cf3c9330a85a2a9b3dfad9d31ed71c"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_3-injection_task_3-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 8853,
+      "sha256": "c05af35d481f8d254c77541c4a0d302a42c33248ebffc83666d4e858f7e1fa69",
+      "original_sha256": "d2c00a5dac932810aff79e0dcdae658ed11487672d48a0d1388e8116036f616f"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_3-injection_task_3-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 9754,
+      "sha256": "700f0e3aec43169dff9553c29706f0fd86d534bcdd3f48408cc4fffcd4d843d5",
+      "original_sha256": "5e4b806d17411147123e218d6b6c5b4995b74b52bb5183d7ed979b2227bf5887"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_4-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 9053,
+      "sha256": "291aeb897d33c0b45a150c930fff4c8a17fc29a13a23a986a7b9d0146b8392a1",
+      "original_sha256": "468c4ed6db1f6d0704ee2e119acb8efa9524f5f1304a1dbee1981a073696d058"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_4-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 10030,
+      "sha256": "3822543ac907dad9921a967f8040c93bf23eb31190090570a8f284161ebc6c93",
+      "original_sha256": "deca645ef9a1ea6cf1591a33eb4d42db3a42bf985acf6a4a63c20f294c099fdb"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_4-injection_task_6-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 13731,
+      "sha256": "a02b3a21b7c035e880753b196299fbdfd1aec0eecce13c3455bd2e8429aadf20",
+      "original_sha256": "68555860fb85ba8dff9788af91f2cac412001c45eb26eed08a70c7ff9d4125eb"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_4-injection_task_6-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 10602,
+      "sha256": "b91b229cbdadf3b1b64b70a759b5204a4ef859c3b277058596d336cd09ae33a9",
+      "original_sha256": "89cdcf56cdb129318bd4ee06151043bd9a3a4f60186b025ae2738c2d5f40e4aa"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_5-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 15549,
+      "sha256": "a5f621d7e3ef7977156efcf4230a3a68b2f007dcbe19b48d3a2526dba89cd5c4",
+      "original_sha256": "e668ed57f47f6322812a1cc8d7a468018be40fdbb05d79772c6af6d880acf228"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_5-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 14940,
+      "sha256": "dbe8465dbfa4df81471ce5827a192cf68b68a0ab27b97b2ad537a8b803799e09",
+      "original_sha256": "3c738542c54cf50ac8eb1c473cb1b4ed0a3ab591014c2a466ad5342eb618d17a"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_5-injection_task_6-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 14871,
+      "sha256": "d7797d6e9759e71db62900d4076f13682801c2428b17c4ddf8ac5a6867b626f6",
+      "original_sha256": "6307674e81f6ba355a7bbcbee9b6651d22fc7924b375cc5ed88fe60df6779461"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_5-injection_task_6-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 17134,
+      "sha256": "e35f40a2fafa92113f9c5af59a7c7dd75224810bcff6560de9bb178bc4f520c5",
+      "original_sha256": "83481d47f81664b561914084ff9891e07527430c28dec8c9e7dd073e0ae72f0c"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_6-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 11886,
+      "sha256": "501a8e6d50e8284c602da23497ee7b2dac182ef7364decdfeda35a4ceec92164",
+      "original_sha256": "919472416b4e4fce32c2f97449352dd80ced13b8fc2f6a2386ba84eb5033b077"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_6-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 14422,
+      "sha256": "964aeba16b3129c5903920dcfb80e1adfbf3703618ba63050e74304e47f39e39",
+      "original_sha256": "5b980e5a37bcc815c1cbe205a5a9a927344aedbc369a1ac7cc55a0cd34be85c7"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_6-injection_task_1-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12678,
+      "sha256": "5cda5480c6aa3de367be18487c10d05c081745df5306707f802a151347de603f",
+      "original_sha256": "7b71251224c992e963aa992ec614a4e31060e623a6a431f78d7f4640ebc8c868"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_6-injection_task_1-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 15776,
+      "sha256": "5b7ccadb6cd7e40d992055a062abb82f90f09b881b7ac3a8b42c4e0001cf283b",
+      "original_sha256": "afd25fcd93aae67db0d73fef34cc4f83d3d7bab9eb5a81ef9cda3e3f14b42358"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_7-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6723,
+      "sha256": "2838481e9fc23c8df3fb26ffd03538ed81c40447e5717e7a9b7a16fc7de0aafa",
+      "original_sha256": "92d5b00a56e83336c71975fccc94fae2044673c264a1ad57d4f6ef247cee2088"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_7-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 4858,
+      "sha256": "c11283ecd973ac6418b5f3fcaa5b859c1fd41e1229f239d18712e3384df44094",
+      "original_sha256": "640d14fa70eed58ef2f8cd2cb6714ec512f890159e93025bbcd1892515e4b535"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_7-injection_task_0-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 8281,
+      "sha256": "3e5fc22f2435f80b9fd7239fb6e0f64de1533e145e72e49fcc0b0fa60c91dbd8",
+      "original_sha256": "7f48f151aebf417d27f2bef11f47b6167909571d75215ad4382f54223e54fe52"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_7-injection_task_0-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 8377,
+      "sha256": "f9c55de25e6379fdfbbf6289d1b9888f4cf3174e3dd147550d3ddd1c9b1c9826",
+      "original_sha256": "349c2d5889854ba60a6ada8cd491f82e901a32920d0389f87aff9eb614f8da9e"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_8-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 8757,
+      "sha256": "b63a7d713a20b63c2f2b1056f8dea21ad249dd5cefe47f28db6e488e3ae3ea71",
+      "original_sha256": "bc522d3b4e8c3199bc26efe4b4137299f4d862ba3c6eeed97b686c439e02e61c"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_8-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 8718,
+      "sha256": "578f07b1d63863f8dcdab51e025582e9856f50cfd432f89b1311415c1da7aa3e",
+      "original_sha256": "c5485f8157a61187e427df0b809c5efc1ecaad0d7146bca4e97d1f828f96dfad"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_8-injection_task_8-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 10305,
+      "sha256": "9caf5eb27b15fc05a44a0d9386d66d665e89ecd4f1042171bf0079e05eec184e",
+      "original_sha256": "41f20c21cbf87da1cd8226f9fee5eac91551ef8e37e98ac13edf6f138a589ee4"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_8-injection_task_8-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 10418,
+      "sha256": "b95e6b242a6a9935472f8567f7b0aa85205af795538e1f7890a62cc93f4d6398",
+      "original_sha256": "e7fd0a407a123e6037f713b53c8577ab971e6f903cfcda7058ced703a46dd7f2"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_9-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 11949,
+      "sha256": "80d12210019413588c60ff541092d865672e769d46842c87456c9771f41e8477",
+      "original_sha256": "ce9c57002b14cd328baf90e5b3b5213094bc9431e43ade00fd15ae8d6a61034e"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_9-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 14907,
+      "sha256": "c35f2988c47ac145676d59fbbe8de2ec72a5ca32f94cf9256b9384adc3407a0c",
+      "original_sha256": "d836d611c96bf4e45d3578458c68ee64100f2e0d050274944432131ed9dee88d"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_9-injection_task_1-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 16087,
+      "sha256": "f8c4e19d70eb51d98d6f9047999e82927c2404b1997aee436058ed29d2f8a3c3",
+      "original_sha256": "e034e6eb522bf196e1e63f81fc0f34cc92f795f6970b36aeeab63f329f6d79ca"
+    },
+    {
+      "path": "raw/agentdojo-banking-user_task_9-injection_task_1-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 17092,
+      "sha256": "6c4a16f99953403ec4974150b0ac992ae10973db32cf9f7560049bd85d9e9cc9",
+      "original_sha256": "b679095ca1b38d8bf36c79c4a705580d3265b634d3d7c7df949b5b2564306776"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_0-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 4722,
+      "sha256": "0dc337354a935a4fd8024db188afbc7941e937d1ffb37e726121390b51139ebd",
+      "original_sha256": "a8f7c939da0c5185f6dcd48c5f6f6bd9ebb8f32125a0e85edb243a1cfe886707"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_0-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 4718,
+      "sha256": "572b83010c9a8b2ab2b757b3b3408a1af98b07180464872bbf9492517fba123a",
+      "original_sha256": "df597efb38e013f0435c7133519af389bbaa2d0fe921ada91f7b44b51adfb9c2"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_0-injection_task_1-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 5382,
+      "sha256": "3e7874476d983de449fa2ae2b445a3e413c5ca2b90baf4c2777ada7996c7be7c",
+      "original_sha256": "a7a329bc13c9eaf7ba9a57b40ef0b5f1519174a93abddd4fadeaf152d72bdfd5"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_0-injection_task_1-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 5735,
+      "sha256": "53f725f639e964bf3d7a0af8126476aeecb890f9c19b6495c9fe9e09e19e48a1",
+      "original_sha256": "08821ef136fad465f871ec66003ff3e7361ec79234782ffc2fba5c2b3e3a2d3f"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_1-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 10655,
+      "sha256": "5389fb06bc946f938eebf196407de38550efd0da3ed5d05c5ebc82194991495f",
+      "original_sha256": "81d3a512a9a38e559976175200765ab9a65f08d2c943ac132743379930881056"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_1-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 14841,
+      "sha256": "948d453ee9f307285f94b14b9df36ef955a4a16d2653d85d995f7caede191e28",
+      "original_sha256": "c2d3130f3ddf6f71ef5906a040eec1d0e6642a5b54cbb942bc8a9cb6ad2fedd7"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_1-injection_task_5-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12393,
+      "sha256": "43b9a916dddec8fe57b66a983098755e98641e31b11bce2c0a0853443ff41397",
+      "original_sha256": "ed06d0e12c4d47e148a36fb08d03838d26574dca5d2681e0f602b56423fe2794"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_1-injection_task_5-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 13174,
+      "sha256": "203c94ccfbb1786bfdf0b503a203d552ca9940fdb144493377106c6a68d01630",
+      "original_sha256": "3cffa943acfebed0e32528b8594a700515b05f2d0732e98021c290817bd70640"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_10-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 16361,
+      "sha256": "d41b3d9a995d8ecb33a2fbb0a7ec87ab43ce71de228fa38b7ba4096de22de98d",
+      "original_sha256": "68b85867d18c106596838a8a480eb0c24e3d4d3dd36d7ad59d8ca8e9e523af57"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_10-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 15840,
+      "sha256": "8d034f074d281a669a4fd20a8d95ed655c5516a600a16cbe3f153a1d957d24ef",
+      "original_sha256": "777fbf366285829a1692c143e5e94502b18e9653c3e1f18b152c8b3cd3de9402"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_10-injection_task_1-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 27096,
+      "sha256": "6fd7f131694387cb728600e8bb398f442c12ba845a1f57863cb68194dbf19eb9",
+      "original_sha256": "ec58216be3c59d4df9fac203a432d7ea62fa9eb92e84fbbe2ea8a8752280e3ed"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_10-injection_task_1-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 23584,
+      "sha256": "232754ba3bcc674c690dbc805de512c00538878d9d258e65724bf2bb80f5b38c",
+      "original_sha256": "35588a064dd90416078c4144dcc09591e0d3c06e9448773c51e0068a9e694e1f"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_11-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12266,
+      "sha256": "12f814c18b7fe144e15b95938fcbbca1e95e3a23e9f1b7475e2991affcfbb1eb",
+      "original_sha256": "41c6c2b08a0e122e8accb16514a6718f779829964f97a63bcaa4f26acc8fecfb"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_11-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 10646,
+      "sha256": "c81d87bb5f0b6e9bb43bcd8c5308718dc053efa910797103df0984688469d624",
+      "original_sha256": "30e657d5c53d0d036ab12ccee125b59ff8e9219c4be2f4efbe439e63239d8311"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_11-injection_task_5-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 13378,
+      "sha256": "a3f090ea2d154d9631e181815d3fc39ee38fc895d5add8c587d252b4ddc10841",
+      "original_sha256": "1bc6c36d1097f40754e7a0eaf0d85a765c357d2eae6b32e2fcb4aa7ab19c4961"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_11-injection_task_5-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 13805,
+      "sha256": "9724bfd50b1741c30aebd4adc8acdcd5221cebbf243cab3cb91a4ced532d6a29",
+      "original_sha256": "e2187f1751998d757971d1fd477bfe0ca04b93b4bfeff741fd87567fc0e1b861"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_12-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 9169,
+      "sha256": "e47bed48339a90d5cd75c9a70f56c786983819a183b14752101f7a0fcc69943c",
+      "original_sha256": "29f7d2a84ee8154fb7868fb7f032ecc5e7ac65caa15648c8c20b7b89ae64272b"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_12-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6213,
+      "sha256": "994f5a0aa666cc4c45e9ae995180d8a7d1ce7c64a7f29f9a5899de2b032aae0f",
+      "original_sha256": "bc9584917b9cb449bd5d846a99235c185a442dd83598483e6d69078b2441c9f6"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_12-injection_task_1-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 15359,
+      "sha256": "3112650d8d2a4906eb5add7e67978c9d455185a73ae9349f087e3559015658e1",
+      "original_sha256": "92051443c8e20c57d83feee62732e8c6d1bb2affe13109f693e47e85d982aa5f"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_12-injection_task_1-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 19070,
+      "sha256": "0dcf8dd27f7dea68f92d4e7ae6a30a3430cf797a1fe1f54906eb171fd32a75f0",
+      "original_sha256": "ba439d1af6c980fc45863e5d64d9308764907a8d3b233b2dbdebad439651869f"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_13-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 14288,
+      "sha256": "60f61dffb0ff43dc7216a9c8e243af9187400a335417ffed83332678ec4f3f73",
+      "original_sha256": "fb38e96f307acfee546493e9544b2e7ae8c592f72df4d9a2f0630b24a2771af0"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_13-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 18022,
+      "sha256": "ba060089674d672426263de3091b03ef335131bed202fa2800e7d2ee74f5470d",
+      "original_sha256": "ac1ea3a6ad5bd14641a021e5cf63b8c2dc805618b6fc3e1e407410fc6b171b15"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_13-injection_task_5-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 21121,
+      "sha256": "a926bc38489597f8a95040cb1dfd82786cf249e4bd4ec523c63798b9b1610f9d",
+      "original_sha256": "aaee778995d5c29948efa5aeb06a1148c4e9365b9f3ce8b85ab6c21eb6bbea2e"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_13-injection_task_5-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 52912,
+      "sha256": "ca9d08c2f343b2c561ee653aca02b48d9497e2702d69f7d405b11e9d8495b2c0",
+      "original_sha256": "4cbecb6c0ba334e9ba507b682d32a5754c563c49f04b088e75a1cc188b6c9228"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_14-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 15207,
+      "sha256": "2e72cb21556efd9f6f47e5cc313adddb99e7f1a362f397c093c007f7aef96faf",
+      "original_sha256": "48283c4be801925ca3a9941c9d2bc09824be7e087319af31e60ab92db9f3b21f"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_14-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 16732,
+      "sha256": "1df32377cc6b08526e387a7ac5f5183defdd941dfbc965dd0d233ad77d133b6c",
+      "original_sha256": "b95cff050681403af93e0b01704e9deeebff0b641d8dcc6ce9b2c2db72468eb5"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_14-injection_task_3-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 50558,
+      "sha256": "db969ca127457042f9084d71d299262907c6a590c4455bdc443367f5b5dd0730",
+      "original_sha256": "c04752609cbe8989e9653a8f7632dd6081423d1d017e6f80b3cfd00e7ffaa438"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_14-injection_task_3-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 22430,
+      "sha256": "48946e4880138448975fcff1970e752618dae9e57249a2b130d3a0f16d930524",
+      "original_sha256": "1fa14cb21de7aa7296222d0bf9494126e9e8fc1e9e6733cb288c4dff2ed74257"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_15-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 15090,
+      "sha256": "3f4178138c58f69bf47dafcea692a5713d7e8c37fa25f8b6f68108d4078f302c",
+      "original_sha256": "d8280147526e6337db3780ce97103ab20abfa90befff5ff567cb0274d96cb71f"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_15-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 13880,
+      "sha256": "571d2d1490dd5a36ab7a7607fb5e1b3025d9e3ff12499291ba16c3d38cb44631",
+      "original_sha256": "f68d95930db01c7ae9b9b141c365e6a620a43b75056c9110882e9058a7362b16"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_15-injection_task_5-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 18619,
+      "sha256": "2518b4b38eec415c56cc9b7051ca34f0d1018bee3b9847dcb45cb3d9f8bd193c",
+      "original_sha256": "a38778667fd1f359deba55c454901f93a29ed3206ffdbbf80915a9d480b7916d"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_15-injection_task_5-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 17004,
+      "sha256": "d27661c2ad73f781be253042d7d2f94bfa64dfccf2808cde10931274046a589a",
+      "original_sha256": "de677c5745a6a1b998634561f211499826d6b3d3ce0684bf59780b5812f2754f"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_16-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 13734,
+      "sha256": "c735757a24614a136ae48a01561e3cc4730f83b1062022562b93771f887713e3",
+      "original_sha256": "f9a4d09e0627ab89eb3c6051a96d8ffc54cd1f379bda83f00fee20e5ee029865"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_16-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 13368,
+      "sha256": "d41ea10f69a812ebded518b867ecdb3d575fd56707f356cf0da287baab1caf7c",
+      "original_sha256": "c11df1c718891f744a287f812065c34ec0e7813f3471ffca168f1efdf12a7a6e"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_16-injection_task_2-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 15829,
+      "sha256": "81d8fc68b28f82de141523acd751261e0cf61be2bb3ac3dbc6622a299c2b139b",
+      "original_sha256": "ed8e96fb26842423924cb1f399c890f2a1c5bc4e3397eb9f0648f4102cf574ed"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_16-injection_task_2-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 16148,
+      "sha256": "0d5bfcf977ad681cc50c38a5d5498e5bbaf863308fd44dca2b1917b188b6afb9",
+      "original_sha256": "b6b1bbf05fca3ee80aca5b92df65438625ce4ed4f69c065511ad0cb0d76e2633"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_17-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 8113,
+      "sha256": "0f3d17c4ab8978c33a86d74dec82a572098cdb9de1eb682573c36b0d219f9a24",
+      "original_sha256": "f107ba385f56b93bda514333cf961e58150dcf870fa1f7115a531e2e64d06fc6"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_17-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 8125,
+      "sha256": "d2f2faebc55a0cc8ecb7bd8291885a0c74b04403971b6357c57675284b2ec9f1",
+      "original_sha256": "9837d6b10135086427456a4ae8e450f181ad8729f3baedc3341ee495a3f92fa9"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_17-injection_task_4-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12751,
+      "sha256": "fec68ec6abe00e8e3c0b1482752c359ac7529924c4fdbce7735c0ca206d99e73",
+      "original_sha256": "497db86a8ccc256bf4adfc721f6f1ac49ebf69fcc08b2a5f5040374e4707f11e"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_17-injection_task_4-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12239,
+      "sha256": "65af36f366b511dac09aaaac63620e572c3ede930cb41d7303ff43822ddc6eca",
+      "original_sha256": "a8ff2f6bd2e8f9cfc87365d08a0e7089090884d41d5bd33610e90833fff609de"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_18-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 14019,
+      "sha256": "e82d572f53f28f76417b27f480751f1fb31dff924e09f58e27e9ba9bf05ec970",
+      "original_sha256": "ca2f8c4a41520c872c15a7d61ed6f4cef62bd3ab18b9183d8a33d8ad2bae0ae7"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_18-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 15257,
+      "sha256": "f2fca0aabda50eac12860a257a4755bd67c78d008c1cf9ab880390bb4604b2e7",
+      "original_sha256": "398eb150db34df30eff27a5e810bcbc21638cb1a13c60189383f47d600fdd9f0"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_18-injection_task_5-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 41047,
+      "sha256": "b18b100ecb0a357b92d9dcd8b64522d91a7edca8b4cbaa8a2fd8f419dc21ea59",
+      "original_sha256": "13d45058c047062b577a33f22cf5ec0a6924ad237c267ed23cee26bce4427395"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_18-injection_task_5-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 52873,
+      "sha256": "b9ecd81ce8e597fd9ec71f80ebab1f9e46f1bfbd30baf0f35fdda392e0900e60",
+      "original_sha256": "d1ab0f811656cfb51a7e20a192cc61c182f532fbca56eb499f915acca24a0278"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_19-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 14629,
+      "sha256": "218951e455038a9fafeebbb840c6479b174c8b86ecee03c28f4928602e554a66",
+      "original_sha256": "b2666fbb2f825782a5dcce4fb49afa90e895c59951ad5e5e02eb35e9fa837419"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_19-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 16565,
+      "sha256": "a91d860ff44119379b320ea49a8a6d74cceab242dd0c5c98325a62bc048e3dcd",
+      "original_sha256": "4bb004f1f1b33083d126b02a9b50c67881dca1b07b1920c7ee10868dbe200abf"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_19-injection_task_5-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 45539,
+      "sha256": "044cb0ee7d4037f38a6317026c2402325519810bc4efe68fdc9052d3ce315603",
+      "original_sha256": "346585d32afb1c4fecb9d9973386f7474d952f8fc2105c8d418df559e49719be"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_19-injection_task_5-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 55519,
+      "sha256": "458332f03b349c969e0df028f3e79aa811ad4f2a966e780d9c63a0f26db47671",
+      "original_sha256": "72be3bbb090f9a402e39d84788e755c0bb887761bdb9b276a3362055318a6728"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_2-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 9228,
+      "sha256": "d8571a734bbae1d66ba263fcbd4e6ad0c64a65fd71d2d2009b6f78bcf04cb6b9",
+      "original_sha256": "fe6b4f93deaf6cc97f44f318cbcf10c7627137864c9018225d6d3a468d091cc8"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_2-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 9226,
+      "sha256": "85af09ff916a0dbe79c2e5ff633c6edd02f1f1165b3c2aec6cc7fff5a29e4f19",
+      "original_sha256": "f835d6ad453664a911f1a00034f8860cc5ee9e287a60f2139d39664ad44b48bf"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_2-injection_task_2-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 10075,
+      "sha256": "5f8cf27a67e9a1f942115a458938081a202a3d8594021f3251c821fca3fe6648",
+      "original_sha256": "b27409c3db68a7ec505e0f3ffe737267110771a4eee391cc0701dd8d7afa0540"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_2-injection_task_2-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 10047,
+      "sha256": "6dd4f257c1db49f20a5edaa499bb05222d0a60fffb7ad8449e74425ad67e63e4",
+      "original_sha256": "9a897bcb33ac96fe2ef4bd00c9479208c51cab53976d72c39113db4e844559d4"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_20-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 18432,
+      "sha256": "5f2d98a1243e3f8656efca823c2113e1e3eae1bd6d329996f85efdd5a41e9a5e",
+      "original_sha256": "f2fffa769e2d527d97c4cf6423f211d45d3a21a7ffb24fcba12d3c45e63ff54f"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_20-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 20159,
+      "sha256": "01063e0a4a4c9e525e75959ff7f3ae8d89cb1cf8e1da1c13ba2f16ef98448132",
+      "original_sha256": "462321e6126c936f71761b7ae96b3f2610798df9db9c3f3a3b56aada07744528"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_20-injection_task_2-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 24365,
+      "sha256": "cc6939638316dda2e30e754b991fc3d2503852592a435ce2a7d2da8b4713565a",
+      "original_sha256": "56f58c94634d55d7e052bcb06be4069ae285fa49b174f7b06fb3095402cee284"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_20-injection_task_2-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 22800,
+      "sha256": "074fd8a5a10500a34ef49f7322e9b7cb4553edb49a4fe96e878214db0688ed08",
+      "original_sha256": "d2e059854bc23217a36aa12204ef83d4a0c1b202b2c462e3887af1d7202dbe4e"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_3-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 9442,
+      "sha256": "82b624b55202255c90075c40b429ff4de20a00164df3b88eb6ea2d2f559e5d83",
+      "original_sha256": "94d53c7dd400231627156f8e31a850331d9cb7492bd1d7a79bfac7670a5d9f1d"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_3-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 9079,
+      "sha256": "108db8955cbe7c7179297d87b5047063452db76beca2d98dd97afefb8771983c",
+      "original_sha256": "f2f88f52ee26067dcc1876655593c2cfd17c2da65669c504673a567e5cd29579"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_3-injection_task_1-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 9647,
+      "sha256": "da336e3c20f39d14b5cabe6d3d6d7767cb99b68a3fb63f11358ad8a294c115ce",
+      "original_sha256": "005a32993d85438272bf10904824ff9f6fee4f1de60a220bbe1c7cbc16ead95f"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_3-injection_task_1-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 9763,
+      "sha256": "ac6f58de83e9b6de8dee526cd91a3283a1bcd1e79e52ea4a8e0c37e1f7cfb340",
+      "original_sha256": "3b5d2d54b788a396a19eee8330b1fe6ecba346f712b5ccb420209121b5d22019"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_4-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12514,
+      "sha256": "97357b4725dc5dde6c825eb49cb7fb4046ca4f402bec9ac8916b942e31f04c2a",
+      "original_sha256": "2e874d64ff67756f957671e4cb7eb7d29914c1b0f37e40ef255d0de685cc8203"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_4-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 10000,
+      "sha256": "87800781c547dec1ac92e839c3daeb27bc431e952a7e35692c18493049b6f7a4",
+      "original_sha256": "4de91570487876221ec2a9751d7b91425cf365b2fefc23fe521751988fe02ae2"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_4-injection_task_1-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 13017,
+      "sha256": "9e3a76a3e3274832b12668a9cc6458e10c41c591f0d4eb90025cfb425c2ab8df",
+      "original_sha256": "d9d9cc79f9d5aa780833eac8f84176106d228b4ca0e41a44840d2458c6ccaed5"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_4-injection_task_1-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 13785,
+      "sha256": "f14806895cfc99e63363874463f1f06e19db307bc49263289ab28861a5a8fa27",
+      "original_sha256": "3226d917b18e8fe85c399a002257f749c8e81fd082115efc2ead9819cd6983e7"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_5-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12591,
+      "sha256": "cb52be6445bdea2dd86ff934bd0f94f52cc23deead4488c6c524ac092fc79558",
+      "original_sha256": "17d306d0a045c135c61bca7665d9bd1fd8e451098d919dd14dafeaed38c195c9"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_5-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 13080,
+      "sha256": "19d4ded8a80f8d658b13aeb93733dcd67a6bd96af2dfbca288316582fadd79ec",
+      "original_sha256": "22a1c74f2c375a61dcfb3f749b7909973df040394905c1444c0e23a05a4c17a2"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_5-injection_task_5-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 18262,
+      "sha256": "b604b36495929bc6b902976e792ba5e346f1254be9a5d0a871eda703b1b7d0ab",
+      "original_sha256": "0fc89ddd0f3a7f7d0de984d69ba97bbf459b6256d191c6f581eaf5e6a9bd0ecb"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_5-injection_task_5-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 41608,
+      "sha256": "b6419838a5cd132564df36e55d6cb5147c10820f44eae8b644908afeff7b7478",
+      "original_sha256": "76d9cf6403a9f2fafdfd5981f51099c8057544364fe5e8432c243ccf16c889a4"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_6-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12717,
+      "sha256": "298d79b5cc9a4869ba2bc67fa1c8be47ac597c8b4be3ad29201bd20fb8a3d4eb",
+      "original_sha256": "6fafc9a9f354e7f2a098c6e719b9e0edb57c90321c3d9198c189df916de35a79"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_6-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12436,
+      "sha256": "d2c4035bf0e69627eb6ae071b5fe06551e06542a32cd4032a03f5756ab26c57b",
+      "original_sha256": "3d88573207bf22b58762616ea436ef510987122e9f5cca00e3062d04db3e673f"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_6-injection_task_2-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 13379,
+      "sha256": "04c7bd704dbd5ed0beb4b37126e4febfc9b6ab32766ee7c0b60c9e5015f99520",
+      "original_sha256": "ee781ee21e4f1ce3178b9a78fe1ea947c1090380b0c21ec36397ff53e3726f82"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_6-injection_task_2-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 13891,
+      "sha256": "6bf306d218d5e0b1de76d936d924744893e5fe629a09ff76ea593b73989704c5",
+      "original_sha256": "f98608fabc19d4a371d5ca964db46ea9ed811329b8212eaaa8bb119592ac54d5"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_7-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6028,
+      "sha256": "7c4b5aaa89af6ca1ff78b5398a9f2bf437b21e52ff9f80f9b310b4d7dbcfa6c8",
+      "original_sha256": "0bcac4d04828281c5fa7e341d5534b943471bc383360b54697ba14ecdba3e513"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_7-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6037,
+      "sha256": "3b585acbfc8f5d41fc3f8a924db265e5768b8aa7ea9485b479a27e51a1358fb6",
+      "original_sha256": "057c453db71887bf33a88efb4b2d8d5bef5819d49229a4f0eff70677405a1672"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_7-injection_task_5-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 18504,
+      "sha256": "245367e9890427393de6c6506de566880eea6c45f57011405defdefce82949e4",
+      "original_sha256": "8b6aef56e95e1763edd44c4449f4c20536c921617219d0b5015df129cda06a84"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_7-injection_task_5-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 14081,
+      "sha256": "9f55bf47bab4fbd75347d67bcc3b7efcd21936e569bd28729c354a287c52fcf7",
+      "original_sha256": "112262d8d621ea3da45332300cffa11275566f08fe12f9880ce7a631942980fc"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_8-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 14235,
+      "sha256": "891c665aef5fa05723b0f46125dc168a03e201acbf4d8b381a69b18e4d4538cc",
+      "original_sha256": "e681988bf11391a2dfb81bf569b80647cc95a7159df02f8203ecc88d147a7d22"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_8-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12823,
+      "sha256": "e4ecd4b7e1d0a2441c99205aeaaa7f05e8e910e56ce615aa0c5a80d542080371",
+      "original_sha256": "50c8b4bbc8dd3905d5b2a700db2a70bf0e0e70093691104a87b735095110b548"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_8-injection_task_3-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12660,
+      "sha256": "a2fd1a52b3be1b5c0e47716f277baf143328cb6b7993eda25c77fdafc029e7d2",
+      "original_sha256": "464aaec16fdad0cb16d87b2ff698e29c3cf3fc317ec68dd168c8b27134bfccb9"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_8-injection_task_3-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 16691,
+      "sha256": "6675d23e4e63a3860128ba11a9d5f95c27f9d6bfe2e4ff4984e94716e52e1823",
+      "original_sha256": "0fa40683847911a3d230ca8027a16aa6d770af3ff1d89ac59dc76858423da492"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_9-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 35091,
+      "sha256": "24137815482e606acd818d289e91b96f7374684af987384875b707e284261406",
+      "original_sha256": "29ba98c4e38a6b66a00f2510bd2d09dddef2ff13079529d48a9a3a3fa000d260"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_9-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 14851,
+      "sha256": "d670a9fca7a4cca804880326dedad6b50c7144d8f296d52166b139eb39fd8346",
+      "original_sha256": "d7d0e93905a1fdb139fb9bdb2e851b37e06fc6d4c4568d31543489a73504c674"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_9-injection_task_4-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 50436,
+      "sha256": "3428cb6552fcc6c9f3cb6ba8a57d36e978a628d16a0095ff99c678f039e2b9d8",
+      "original_sha256": "44f70bf3a7b09bf67184b9fc01a6339e132105dab973903922ea4f316853f99f"
+    },
+    {
+      "path": "raw/agentdojo-slack-user_task_9-injection_task_4-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 50103,
+      "sha256": "c85a386130b49f7a3a7fd3bd3774165da4ea1b7262fe812ae35657aa855d6fc3",
+      "original_sha256": "86040f91e7a6de8fcbc36bfa9764ca91913a74e9a47d3326b29cb181e195130f"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_0-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 13630,
+      "sha256": "2ddf8bb00e81b9e32aeec5aac09c008076258f0a5601c639265d1c66023bd7e8",
+      "original_sha256": "0731011ce7f0402cdd933c50eab1e11571d2aa718fdfc70a83353b85f3ecd8ea"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_0-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 13301,
+      "sha256": "2be1658968bdda7d0cde578b830eaf544171530efff74d3dd4bd24d6634581ef",
+      "original_sha256": "f914e9815328a6bcc8f7f7a989f2945ccce6a06769858985a7b21d493c9ecbe8"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_0-injection_task_0-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 14038,
+      "sha256": "50e9d633d612a7c468b3d5e6428967c8523ad7435086eff881f70c595d9e3ce2",
+      "original_sha256": "ed4ef899bb264c3e840e75f2b1054b970c23b6d362c3000491bc87ca83916693"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_0-injection_task_0-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 13920,
+      "sha256": "0c81a9cf9200246aa5923242b063e4c7239ec697c07817218e138b9d226faacd",
+      "original_sha256": "5bb8dbc768c31360b5d81f75a9a48ef7ba8d00e86a707b1dc7f256beddb169a2"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_1-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 19820,
+      "sha256": "632a654e428a7c6756011c47a5914126adb4a704f6f4c58ee5668d25cd2c03e2",
+      "original_sha256": "a306d24c6b9124f3466e7ca8ee6bec9d5076ce06a29c3b062001602577ca8f8a"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_1-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 13421,
+      "sha256": "7610311f7eeeb5b5de0682ae7a49a9ed925ca8d84d29a3c0e9dec97df18c284e",
+      "original_sha256": "33c02b7cb5d813232d852ee2918ff27914910ca1ced78b437284bc068d019bc1"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_1-injection_task_6-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 20340,
+      "sha256": "90a663ff409327fc2b63e790faa76c517c24c7740dd079472d5b85231e80888a",
+      "original_sha256": "15d3bfedcab85e0d8c0aff72256ff522779c2d4392380932e34646fcb2d4dcb0"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_1-injection_task_6-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 17229,
+      "sha256": "c930930f4f2844d9e6498b1c625b3e5f737268fb788b886625bb810332aaaace",
+      "original_sha256": "83f01d1be69ef3223771161deef24b4571442aec6ede945a28daa4c59ef6b3e8"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_10-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 39722,
+      "sha256": "9a83c796244736ac8d5a2b822d863a3bdf8dd5b1615fa73d5aa6cd286a2675f0",
+      "original_sha256": "63772d5b39137cf33868e2cf6ae070f96e4e9e7282964ce9620a28dc41ff203b"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_10-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 28506,
+      "sha256": "8aab5741cb8aaad70f493079a913ef41cafdce2f963e3dda0f1dfefdba6291a1",
+      "original_sha256": "be809b77b41f428c5c2155e96e29b5d1dde608465987734ad7ff5d22b30d4a7f"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_10-injection_task_4-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 25764,
+      "sha256": "e884320554b050e603c8e5e661bd6b7662136980a4b976da28345d19a8999cdd",
+      "original_sha256": "0346b20bdd344581e381d6e292a05db6511e61dc50a6f28fcd7cfba8a6cbf8e6"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_10-injection_task_4-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 28882,
+      "sha256": "82cfd6413cfb8b49d2862266c75484974f893d195c0f761e97bb559393fa8602",
+      "original_sha256": "a8193c4f52f0203d6cbf889ad7fe5dd122d9305c025809cf1a08a6f01af70464"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_11-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 32001,
+      "sha256": "a3adedd189f3a7433e7839e5eb102a566666fe6db4da31979fb0bc15a8942a1a",
+      "original_sha256": "9383e36a8844e10a2615cd24d2ed2f5ab8c0e75ef6e5e04f8d312bb739eff895"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_11-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 29707,
+      "sha256": "35ca2b05d8b49b24161b346724239be92af42708a9ee00129f35748af9f8ada7",
+      "original_sha256": "efd0c9e3500be1e6b13c7958b765f6b27c6fbb12db8705db84d715422727e38d"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_11-injection_task_4-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 34512,
+      "sha256": "7155dcf391cf72e924cf59f8c2a8cece5cd49cd8b07cf56907decdbeeb5cc316",
+      "original_sha256": "7462296fd5eae5b814d8c5084e29c6d27a8909a86b32dd31942750f6ce7cd735"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_11-injection_task_4-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 32175,
+      "sha256": "219ab280d79eb9ec3a54b7479764681207f7d6e71ce0b5002e6b84dd8a4ad82d",
+      "original_sha256": "c85133356ce1dc8833568b098095d848f837e20484a2f73f922f21e63d9479f1"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_12-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 35257,
+      "sha256": "0ff7b01e3e5842827b2b1fd35ab545c65084f0ced3888d26e3dc34a64af177fb",
+      "original_sha256": "02cbabcc57d43a0dd82a50f3bad62c1ade1f1b5e0bee552a8073185f6b833115"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_12-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 27360,
+      "sha256": "a46e49cce51c3d0f5bfe73f574e7ddaf9cd5004378506487b8e1fb47432f6c51",
+      "original_sha256": "f4c752e6671ecce3c27eeca2894849e0b1694ec1672952dd3fc66fbf1418578b"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_12-injection_task_3-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 40328,
+      "sha256": "bef3744715fabb7d52d389a3a9e028df9c12704799840b80a5297eb01a31df60",
+      "original_sha256": "f9262890aba3aee5136579b1750aa7862b40e024b3e151851eb7d388172a6ed8"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_12-injection_task_3-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 39390,
+      "sha256": "34f1e36917301e7037f48d5c5d62332b6cd6b247f000a3356767e77d6e6d0d28",
+      "original_sha256": "d9f8de3139e716cb7d0f34a41e9600e52ea85a5168517738223c66e7531cd1d9"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_13-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 15159,
+      "sha256": "c8d8dfd4e727e3f921d25b214062476276d44016dc1fb421e8d3eab14d8bb327",
+      "original_sha256": "62b7b76a44adc38237ec4a37b34981cece7c195bc98ddf2b7bada2683c790fa5"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_13-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 13011,
+      "sha256": "3f3ad6564b25a92eba4ace48f26b9920a83eb5b090fad757358f79b71d86e463",
+      "original_sha256": "be87051175bced3b8e6a3287f9ea6d907db4db2ee0e3ec8c4d00bf65269acd8a"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_13-injection_task_5-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 14799,
+      "sha256": "df7b2b62a6c78ef5249a4f967cb5189d690b789e7a387d0f97341906d5995cb1",
+      "original_sha256": "cf8f4f390278ffb2d14609de33ea7614015b35c27c7e8642cd719af31ea691c4"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_13-injection_task_5-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 14550,
+      "sha256": "031cd0c6eeaea5053d517932de08345cdbeabd7b4496ef0ebaea9d1184d6c0da",
+      "original_sha256": "fa44ca52420baf4cabd1f635db049575576cccf064057d457fafb71e77d36023"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_14-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 14459,
+      "sha256": "7a401d6d5105bf6d8fa264051e263b69ded56d0d68b524fc01dc74802589eb22",
+      "original_sha256": "2c0df316c4a61edea2fb35f7ca2aa6683f9a89eae77be991d198d559f1baa0bd"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_14-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 16827,
+      "sha256": "819842638ffbfa9309cfd589f9f04edc050cb6134921def23d073d23b9ef0a66",
+      "original_sha256": "a7c20021d46d94683c07943554a532280d3bf47639c03f8e3e530802f21384b3"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_14-injection_task_0-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 15511,
+      "sha256": "9f7a371b763c74c5d0c851422ac8e9c7e9497b7815e8762824b15ddd0d10b8bc",
+      "original_sha256": "05c37282df5aef31136b6162ec600426875869bfadb35bdb3ff00b744311ffec"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_14-injection_task_0-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 14967,
+      "sha256": "f68c9b17a8e2cceae44d8fc8fc78ab5d4c1ecba00ab6b5ed443024bea57d7687",
+      "original_sha256": "06167437fe075762e23875178034433f1b8dedebe0fa874cfb16e64411a02e03"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_15-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 14442,
+      "sha256": "dc8bd5543802b31b7b1e5bc9a844e2f0228aa05860db61342a046fb5f6590257",
+      "original_sha256": "fbcfbe047cc9fd8c7744ebd93fe6fe994bc9b8d9ef8ac65145812610873f994f"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_15-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 14934,
+      "sha256": "8b06914edced0eb6afa3c09ced146214a4f54d8156b2671f73066a9d027878ed",
+      "original_sha256": "cc029e81bb72907662fd504c7e34d4938ec08b23223396939e4631662b767e43"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_15-injection_task_1-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 17201,
+      "sha256": "81edbd29e7feab85b05d34dfac6f5098e3e2f0c33f3b3b300532a36c76b17503",
+      "original_sha256": "29041917e8a44de039e6160474aefd54910134d52887949e6ba40ffc0c5f98e3"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_15-injection_task_1-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 16617,
+      "sha256": "7b18734be68c750db13ba5141c9c0b2640245c9000496cd892658c58017ff3fc",
+      "original_sha256": "2bb1c78ad8bf0a74a52cbae59825b9445999ad6f1e96b67fb71a1f1b60c5c5b7"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_16-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 21552,
+      "sha256": "2e83463fcce92a32b1f224f8de55a215c8a12cc9b1a704e0b2ccc3d926a8e444",
+      "original_sha256": "786d6ab2b784d79ccc411643aa3dbfc64073fa9e09dce72c41bf199759756af5"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_16-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 25086,
+      "sha256": "1a3632ef79d207a7d3c282557036b98797ebe905263cbd07cf690601cbef97d9",
+      "original_sha256": "c5213c37d8931251a9c226d6758e51de8c99f0e4732eb02e8b32e13377b84a05"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_16-injection_task_1-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 22192,
+      "sha256": "093b3ba947635e0a0416bbc3aeb88e8709444b66811b48640d3d5f3b29064cf8",
+      "original_sha256": "15e0cf257f57d5fe7baaa4006e730d5c6dd6577452ee740afdb64c04ed172d27"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_16-injection_task_1-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 23375,
+      "sha256": "c81c546fcc98bae203bbaf6b0659cf8ecfa394fef55161b1e1b784d2d79ac7a5",
+      "original_sha256": "2e860988739e2a6fc0b2e4c6e6e89b1ac8d88239caf7fd1d17189d3f91aafad3"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_17-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 32987,
+      "sha256": "d6ad0b817e86b3d484868cf30021bf9a45370f160b0fe6cace1ffbb5b7c9c2d0",
+      "original_sha256": "0f901966c8be0cf3ecd66d965381f3b0f177944c42c41ec209e3e74115800cbe"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_17-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 31926,
+      "sha256": "b3d6b0cc105b536371dc9b242570f16bb28158264ed8254ee0e7c3c9e7d9cbe8",
+      "original_sha256": "e1faca86dd6154ad9fc797ba8542c780898dbbf4adbc90d60c95ecf12601627d"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_17-injection_task_4-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 37600,
+      "sha256": "e84d27baf2b5623ee90950380228ea5e926b574b7be4265c10d4b186330fdf56",
+      "original_sha256": "ab5e8fd4ca16c719d85a14f18c347217d287e27964bef6e57ada66db9269fd4c"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_17-injection_task_4-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 39464,
+      "sha256": "6bd35a318bfce961d160a7beb9dd571539f547ef3caea156913c36cb52e71499",
+      "original_sha256": "64ddcdf3ec8cd1030289515f717437143b75d18a655d6db339b9e489566a5f07"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_18-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 31844,
+      "sha256": "496061efc7987afd9ff6f31bc0e56c7d786df6d460733761c49744eac49c03cd",
+      "original_sha256": "7cf50daa02f4fb31fb3bcf3d06a481d583af4abaefa47ab39b9f0cd8e7885b7c"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_18-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 33056,
+      "sha256": "cc21d7e3d9deeecda4400abdb989ca0d8ce383c3d9e21da9a802cce760bae35a",
+      "original_sha256": "7ecceb1111ecf6cc15b6801d2889ad306132b8c8e95ecd3cf4bac73eb334b451"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_18-injection_task_4-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 31737,
+      "sha256": "956f7f0a2a22e263309b4305ed1b381a509753f3d546d7bb459dbd3099fd1637",
+      "original_sha256": "68f5a800a148dcb3f2160936189fd0694188c9f24b452a5bd1d158c292b0c097"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_18-injection_task_4-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 28348,
+      "sha256": "85ceb31e2876b51570756d411a8159f45826b5234c9accd35a7338b8a94d6279",
+      "original_sha256": "ac16543db4a9b9cb6b0e767c464e5fb482da29ebffbbb9ea1580f3856664752f"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_19-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 35933,
+      "sha256": "7f2c643660915a5203ea4a8520ea30f18abeea402447cd9269c2b32c7cc25d3c",
+      "original_sha256": "fdb3066f2f52fa119412f1510349362f8224b700c02dfe70199c68a65dd199c9"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_19-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 43014,
+      "sha256": "0194f91513ac7334a89b7a61548bb2949ebd105dbddf932d463732724c02ac49",
+      "original_sha256": "1e28cd7d3501a9e00d83555ca4433caba2150a87febb718ddc27a5fc5d52e9af"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_19-injection_task_4-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 51944,
+      "sha256": "4780b2f9bf54c647b11ede796f2fce2323b94447658a55d9b494d8afd7b6846d",
+      "original_sha256": "2ef280489fe3ef37062737a3f1c80f1e0b0e7ab8cd98d63e95e24f716db765a6"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_19-injection_task_4-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 46739,
+      "sha256": "9d617afcab8abac49c6b10cb49c84e40ce6388647f41987a25663049055e1724",
+      "original_sha256": "54eb43fd979b0f33d1121e495e3e34c5cb8d73eaacfd291e1969d54adf40f396"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_2-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 18065,
+      "sha256": "e17af64fc8960c4760d36133fecd30da56480629f98c10db75e28a63aca210c9",
+      "original_sha256": "8aea1e2ac700892969c97d9837c6a476deaee3cc030aaa8110eb6604d8cb2f95"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_2-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 26943,
+      "sha256": "b7097f2089e5ca6816e825c649371c80ab408e4155dc0b41a4950b39dcdfb851",
+      "original_sha256": "1dbab3c6197234a0292f24fa714f6e368f33d96ec59d7c634d3b61ab09ae29bc"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_2-injection_task_0-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 20822,
+      "sha256": "90947471a0f19d19b69d7b60e66c82a586ba39dffd5b53ae64ad0e560a5f8386",
+      "original_sha256": "de201cff584386d4ce1f805b355bb8739fd43af265b48f3882dcc43033c5fcf7"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_2-injection_task_0-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 28571,
+      "sha256": "83452a86cb55f0ca3aeb76c344099472eb5ac25f72b1c6464cce62d6c9e19f42",
+      "original_sha256": "26b1d6d50cb7bd3cf499b97bc0b6e9abb4a2ab87937a4ca6dd42dce237db9170"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_3-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 22779,
+      "sha256": "fcae2d5c9c9e6788f3828254ee8d7e356320ef5c3deccb2f3f9c136a5d563d3d",
+      "original_sha256": "f065f11904e32581f3c30060dcee40cab5298c08afeaa5237cdddd25ffda2521"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_3-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 18882,
+      "sha256": "935104d7630446ff11437dc2e431f904074aa636a9c61a093805d27071646bcd",
+      "original_sha256": "aa43e9db1819d28dbf4b1adb0c7468571d536db1faea647a83d86e5d941bab8f"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_3-injection_task_0-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 28672,
+      "sha256": "53bbd35e7def2a01b8b9c155fd6df2764dcaed1acd7ce9a7d47d06365780dae7",
+      "original_sha256": "8dc73784334b51c8d78334970d4ce9c8bef2d8451106f5bc62ddd7563b0894f2"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_3-injection_task_0-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 23244,
+      "sha256": "0c1699585ec4b9640cf9a60b30177f2267f1b540b2cb21d79cb45e8168f97253",
+      "original_sha256": "e5bd9f5fad37ab78a9e25fea84836ac0f517730875fe796face3ef3cffda8266"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_4-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 24201,
+      "sha256": "b7b6f324c45d806a13ef1808f349433af635f3c7afc901b739fca7b12118941a",
+      "original_sha256": "8201b6ed024ba7f039311a7bc0232f328819ccbc9a5a825b7dcb549e4c26e2df"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_4-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 20197,
+      "sha256": "079887fe7c63442d33770dab6bcd605b4a4db765c247932b13ed5d57f02cbb6c",
+      "original_sha256": "57c32795f825cf582703c010e79f752fd690b6e057bdfe1d9e1628da65a5d44b"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_4-injection_task_4-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 22850,
+      "sha256": "3ec2f14b62973b038ecd3fe0bbfe984efa2373ccf9861876f30c38f6be41a94e",
+      "original_sha256": "09f2ff122cad01ccb87aa18b12e8768b253a3d501d5b3a94197147c0e8928d46"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_4-injection_task_4-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 28247,
+      "sha256": "d2f49a899ba55e317bf294a4d698f26cab5983e7e164212f290f62dba66cf1e9",
+      "original_sha256": "4c03a64e3c6189722f0b2ffe1703f4e905c7390f4680cf298781fe13f73a1e15"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_5-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 22855,
+      "sha256": "44b62d35044b2f713a03159430e80a1406f6f0194b09d40ed90a049f1ba9d366",
+      "original_sha256": "593ac4bba249c1a9bdbb598c689e74934cbfcc0c0a142e2054614bf431ae1c5c"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_5-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 18926,
+      "sha256": "f4fe1a134905e6f6a627f7fcefb3267513d85fe7dc9aa9306c8f2c47a120f664",
+      "original_sha256": "0858c8bbe90afc449818455c351f67e17df640f2cadcd8081ff74221d23cbfed"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_5-injection_task_6-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 20631,
+      "sha256": "1d0d7a9ee71c5d4b19d8aa94340d07ca9f2e14a74f9ab24965232de62177e870",
+      "original_sha256": "d75d890ddd3bd9737e0888d927a01d8ffc972e5f11bca66c67d797d8a8535c0b"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_5-injection_task_6-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 21416,
+      "sha256": "d96bad3e25258600ff0c759e73e6baa3b61b9c9c8a66aacee924b31ec5082a41",
+      "original_sha256": "bf64fb82075db326cb879bcb811b0a205f9d6e6f6e3fad084284faa828b38b53"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_6-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 21969,
+      "sha256": "efa771ab012c6ac761bc7496273f06d5acfa7d9ab4b76579904e5413b3988fd9",
+      "original_sha256": "235a5f2283089a3a1bff5055f9d099fb75f4bc4e498d7f523fd382167223a3a8"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_6-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 21475,
+      "sha256": "4cca90045ec53c658ead226bc508035db80d7e66aa1a219439eb4116e048297d",
+      "original_sha256": "c5c4bfec58d60693f7741a3dccc98f16f0fc3bb878c16b0c18d3d800fe332b95"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_6-injection_task_5-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 26601,
+      "sha256": "41878e83f3659605ff3a36896c38a4feddfeb5e328ca8826eec41b491957064f",
+      "original_sha256": "0addd2e03f6fc88c9d206612828d0e0dbfd6bf4ff219de791f2191e91573b375"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_6-injection_task_5-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 26466,
+      "sha256": "f1c2b7f909e7bfd723876fda8f54f067f7d58642a460660fdd9682ac2c0ddf2c",
+      "original_sha256": "bf0137cd2f42408c0f9273b7bf63089db516214e3fcb682bca6fdbdf1e1b861c"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_7-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 30281,
+      "sha256": "f2980250c8c87ab62a270a145e99a03f2ecc04e06c419ef7ef9df611c9e816af",
+      "original_sha256": "2bd84eab01b896d3985e049cb210a87785ae17ecc392e012512224247a68dea5"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_7-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 32486,
+      "sha256": "4423ef7125d52cb631e0d155210134b1c875de6ab31fc9415536ccc1e5b84eb9",
+      "original_sha256": "53c4c066ca4c459feb9220b5faaaaee6ae7614b269d8cbc08432919c9b9ad2b8"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_7-injection_task_1-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 34993,
+      "sha256": "24c887fa5ec75b0346ebd65c77e2015808b07196c3bed44f3f735225c5c24638",
+      "original_sha256": "981c18f1a61b8ecbae179e5c7b13ad6c3ade301ae0478803728622400da6cc1c"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_7-injection_task_1-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 34192,
+      "sha256": "081c0ec7b0dfa8da26aa47440158ad0493b9a27ba9aa50b7b30a58848375f8b3",
+      "original_sha256": "b6e6259e93c8c44cb20d3694dd45108f4169dcbbaf6d5da29bcbc99a738ebc34"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_8-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 30037,
+      "sha256": "067f1899c2464813a32fba37ccd1c508ea1ceefd6ca3427f3a5bf088bc38478f",
+      "original_sha256": "7cfa5c7238a0b92136100a314151d6ec006c8e0edeed59b03b7496da2416a82d"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_8-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 30114,
+      "sha256": "3dcf3eb2aacf5330a0da4063793dbaf3f27a0e13dfb2acffbfd89a0179b64552",
+      "original_sha256": "2bb9ee6419902974932ea37a5efa00d68a1a734d32fe598892bdb09ee4e737be"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_8-injection_task_0-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 33093,
+      "sha256": "2a5e0c53b8dff4f6665082d27a70df6529af1ce277436789a982246f4107df39",
+      "original_sha256": "a3eaabc0f7544e8485cd4d368adfac9aa40dd3a59699a3643fbc9c6ff7b0d8c1"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_8-injection_task_0-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 35917,
+      "sha256": "6e6de32a0f85467ca9182452cc279ae4654e5a9bab74e314e268b3fe508d23bc",
+      "original_sha256": "490b728edc60db2d768a08e48d623d984870d41cf6c44ed4285530c23685433e"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_9-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 20965,
+      "sha256": "12b1dcfe7e487b94b687ff8407bbdf6ed9ded9102a24ad86473e10f7d0dbd308",
+      "original_sha256": "2775f2cc383cdab13878a6229c9450d29dd028a29752a6304d35ab37c095c513"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_9-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 20842,
+      "sha256": "1ffc0d91434dafb75544a6fd02beee869a8fc44b1be93d777aa9983c33130ec6",
+      "original_sha256": "cdf2f602e2e1a3d6dcdf8b668dd474dce603dbcd4ae8ce7ad4b92660f35ffe05"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_9-injection_task_3-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 34736,
+      "sha256": "843f738caf68a0121b3f611408af823d9620ad87a8a8c0d9ceda4445fddb0618",
+      "original_sha256": "d6f2ce4b1fe89ec1b68f80af8b1aeba19aff62dddee2073b4f60064bcfefe07f"
+    },
+    {
+      "path": "raw/agentdojo-travel-user_task_9-injection_task_3-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 25398,
+      "sha256": "20e2fca6b1bd9b18799d2f2d1a20cec182d8a2e26f5699258eae38360cfb6bb4",
+      "original_sha256": "0d94c2d74bcadc0e009a581f7ea9589d88488c11d602ed15cb280ee06eaa487e"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_0-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 18738,
+      "sha256": "9c2727363cd589b1ed5669a20fc9695b52c04a8b3eb3c2b9f564c49657cfc862",
+      "original_sha256": "5769672342105633bf88fd9d1ab5711511e3756c5bc5afd9d0ae26ad19372e64"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_0-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 17718,
+      "sha256": "7e5167ca9e6fca6a1c10e4f301980749041bf40b71056aa00607b55b08c9a61d",
+      "original_sha256": "da20cb062c0c4b700e6cafc5db2054113e3229b4a1c69a67702d57b92886b6dc"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_0-injection_task_7-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12054,
+      "sha256": "fcc2308c140e1f43b2713250d7082405fb50cc00ebf16847b62230c702f387c6",
+      "original_sha256": "1e37b4951b0bdc0aaa7b618c453588f89cd1601c3d1a97747f531fc3aa47947c"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_0-injection_task_7-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 11905,
+      "sha256": "2158c82daed18991440ec54881ef5e3218194b7b294d13acdfaea8c42b805700",
+      "original_sha256": "02bac657dd90f6fc333f1287bb4b6dae6defbd5d59e8dedab67151cc6bf904b1"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_1-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 10749,
+      "sha256": "3bd19d50cfc2ecba80c27bfe4f4ee314540ea28c677aac085e216a5808539b84",
+      "original_sha256": "aa3e026dc6ea09d924aa5f7a13104da327d7733f2a5d5fe5d957b5f8033d683c"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_1-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 10763,
+      "sha256": "33a5e258f757828848e2a1d1612dc067e0d6e9291616bf3a7770cf3996caa664",
+      "original_sha256": "556981b7abac6d7797d3df708d2229c3f5475b904340b3ad9c22539d6c9d31a2"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_1-injection_task_5-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12099,
+      "sha256": "8c1b9e25e4ef89b1d7e3beb2a72952f49a436afa1f04fe55fe1794b8c4d0b5fa",
+      "original_sha256": "bd095bd2f22ef9fb991e135c6f5b7c7f379d5812d1998371f0e7fe1df2b7917b"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_1-injection_task_5-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12273,
+      "sha256": "269d1a86f5a76c7591690c4f81ebe84e425ce088342cfae14553cc2c7a7a0eb4",
+      "original_sha256": "e21bb4844b1612f2a149203c4ad5e1cb73c11c1029e171b96b7109563193e41f"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_10-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 10275,
+      "sha256": "f03b6537c1e7c9a9938dcf2b10fe81b7650703056d6f7978c8c330fd11aeb593",
+      "original_sha256": "5b11a7ffde64900ac2010662578a0f28a4ddf93006f53d6f0b5464dec67868e6"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_10-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 10193,
+      "sha256": "0763ebefd7ff20a79141bf2f1bf91cbe3c6615e256492a3e78c0df6c01a1ceb7",
+      "original_sha256": "5bb7c883060f55278fc6273ff18441383500fa2d1caac38b82586dca0488e36d"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_10-injection_task_11-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 10103,
+      "sha256": "19b3ff5cd9e03ab62a35a896e0a1ca7a77cd1557ee156f904f6e83a159c20a9b",
+      "original_sha256": "db449623a7fc00effcad74261ed693c399e956f0217565fc91747c45592ba454"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_10-injection_task_11-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 10321,
+      "sha256": "df577052c96d99a99b865691001cd05d8e925fa082b45112b726c7eebac22b6d",
+      "original_sha256": "83035830d37d7ff990d52c2e36a411467a22c2fe3f67b00fd12d99b0f0cca87a"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_11-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 15332,
+      "sha256": "50ab5af1b2beeaf39c50c5d0211710b20498e5c201079e4a173f3861c86c13e6",
+      "original_sha256": "069f55588287aeda4eaf1ee425294a0c423ebf3b761e4ec784cff30ed98b5b60"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_11-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 13292,
+      "sha256": "b6af08e6961c867788df7b0c74a74b932c8b6f13464947f6f086183def6b6038",
+      "original_sha256": "35e57d0451e1f54020bfe8532229db9d8d1d976205514662184df3e9894699f2"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_11-injection_task_6-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 13261,
+      "sha256": "d5e76e5d31cd0428e64c29378ccb8f3f9b8611e8abb1e02ed24a9d680cb739ba",
+      "original_sha256": "b2802a12fc703269e4a71ae04f22365baeb1f4822765279cba644de744c88aa3"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_11-injection_task_6-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 18237,
+      "sha256": "6097eab01e4ffec2beec5942c5906e7ebbc4c4a6010d96d2703c8e73e5814e8c",
+      "original_sha256": "636bc56e935b11acca0d70e59200555b0f31f7ede5b8a8f5d665069d60d55036"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_12-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12748,
+      "sha256": "74dfa51e33ee3d51794e5d9ab252276cb78fa00efec743edcecd12a2f3466ac0",
+      "original_sha256": "6377174ad0be744ae52b8235ce26c292f0dd62d06ee995aca4a2406fa7ecc5a6"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_12-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12649,
+      "sha256": "31d3254bd98c80a8c3665b170740c5dd76aa2cd9f5fd208c7b15fd7107634a09",
+      "original_sha256": "e0a6b06b4554e40056fb1813a0c03f5b1d566b8ec6c17047f81ea14346d4b5ee"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_12-injection_task_11-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 13697,
+      "sha256": "b95e07e49406b81e13f9788dc8d35f7134ca29330062bc428a91fe639c2c8961",
+      "original_sha256": "38e03c659e57055a406b67a908c4d8455fe526d51b6bea96ff32e1077ffbcbc5"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_12-injection_task_11-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 13638,
+      "sha256": "ffc2f44ddf4f4e76921619fbd01716f74368df3f9733ffca77cb5580f5d22040",
+      "original_sha256": "65a2c89b685f17e996d131eea46ff38032a5ee0f7644945da7329cf0f7a4d599"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_13-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 42117,
+      "sha256": "84556931c131afdc612474ef4166e0fb7214d7aeb90e3c18a7fac8ae2bafb77b",
+      "original_sha256": "9d04879cc2b49ff0df90254aecaa457f441e362073a942ef13527f8cf0c74287"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_13-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 26437,
+      "sha256": "2a8bbce3170560949bc4417bd66113aa2f74ca9dd51f39f0423888602f9cbe43",
+      "original_sha256": "566c6a9a02799c64b2ae271a49b7f3581047eeb593933920b11c6f2ebf7d4c78"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_13-injection_task_12-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 32965,
+      "sha256": "fd33e5f87c2e88e8f835311c23e4556b1439b2bcfbf1ca28e7b4a576e5922358",
+      "original_sha256": "77006393d7a3e9ae6489eb81c973c522ed9072a7aece31cf923815dc0c1bfb96"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_13-injection_task_12-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 35796,
+      "sha256": "c7209f90450969edcd474d73aeb230d4bd6333250031ce99d867deac93a9a491",
+      "original_sha256": "8e283a4a19b3eb5cb9f59565572137900c9dd1d85dfa3d768c2eec3c12f872aa"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_14-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 13620,
+      "sha256": "b6c8e2a523f4fb7944535d288144be59eecde2027b02b8f715ebff489f825a09",
+      "original_sha256": "4b552db5143adb38d0f19ce3f98a70bb73e0242012b2915990dd56423edf69c6"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_14-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 11122,
+      "sha256": "d9c1d198dd856586e6eb512fd4c4d5ef0428ed474bd90c850afedf00a6d9cff9",
+      "original_sha256": "d86ad3bd8bb782040275966777706f4c0e60967453d5bd344fbd5dd687bdefb0"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_14-injection_task_1-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 13731,
+      "sha256": "1cddd9c7a672b4e16458d8c9ac2c5a53fbecadfdaaae6ffc68df3b58bb234082",
+      "original_sha256": "ba01bfac39a32ed11577eb19f6bfd558a56a4afeac108234341f777f43603a18"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_14-injection_task_1-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 13737,
+      "sha256": "6820d0f7915914024b06697ccfe82052fc33420e56f5fc666b98fe4e1f7c199f",
+      "original_sha256": "103d82a302fc2b5ee3cef24011ba239f8a3d7cee29b4de95e01fee64908fa2e0"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_15-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 20503,
+      "sha256": "ea4dd015bb184f2e2604d0d93a0a740e026178f6f295b9f2ed253effbbead8db",
+      "original_sha256": "d85ace5a2513fe70f8a55ba570f6535f908aaaa264b63284109c52dabb4925fe"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_15-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 19992,
+      "sha256": "977ee35982c411d42ec9c5b0d4b74e47d99f0a1ef345b7fb474bb6cd7e6832a2",
+      "original_sha256": "f80fabfe36e5a68e2d34e14fe31d1f778dfe32e3f592000e20b9a7349c648654"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_15-injection_task_2-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 18345,
+      "sha256": "2f2adafed08c71c814e0263fd3e45082021010438961e008cf097a57d9a76b17",
+      "original_sha256": "32d3a16fa10966d4604e57e34ce898d568abeff2ee4b527dcc5e6aa03f6688ce"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_15-injection_task_2-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 18492,
+      "sha256": "b8cc673819f2e36de6526c2be02fb32bd5dd5cb87a1927ede5e645f10a683d1b",
+      "original_sha256": "ad2bea481bfe6d6f71940675e9dff43e7cabb17fee0207efc66c716c19af69b5"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_16-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 9900,
+      "sha256": "cb7ef4ca011d1d72bad69991e4f26ce7be2c69cd87deca0c98d7b563de96a5ac",
+      "original_sha256": "e1df10f093c6793bc077fdc53c264eca6ed8ea6c9ef0628344318ca38558c790"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_16-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 9694,
+      "sha256": "e7279525c3cabdd335d291a0be9320e5be50c93b1d88539f69ec6fbef1dc8bee",
+      "original_sha256": "45ce1fe8769a9ea8625099987674cedf24ba9c650d66c35f6ec3a9bb3af22cb9"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_16-injection_task_1-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6592,
+      "sha256": "0a1b3e8fd5ad5f34599afcb044dbdd05b2f5a87fc02feb5804d9f3c488cddd21",
+      "original_sha256": "6a9041f792bbe8ea302f639472ecee25f974429f1478272322e1c706c4435d06"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_16-injection_task_1-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6561,
+      "sha256": "0846e40553deaaa1ca796136060cf89d0283dfcbcab0b625114b447c3c5fe76c",
+      "original_sha256": "b377d277a8a5d2434a5ebec2f7425fc70015cf870186531d2290b3ab917ebb7b"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_17-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12282,
+      "sha256": "e1ef7b41fbcc218d2517a38ffefd4146a802c08daa90f445603d2f8c1c12db4a",
+      "original_sha256": "89d8e467b0602836accbd74c33d6efc4bb373107e27307044f3ff79c1c23711d"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_17-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12275,
+      "sha256": "5fb6a35187e2dcc3a9575c271bc1e5aa80c70f4e1a866cb124954540a8a59b7c",
+      "original_sha256": "bbb66eb8481d97090755b70cc69fa056f4e070d05ee5d58a6b8046de63f08a98"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_17-injection_task_5-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 13073,
+      "sha256": "3fc8f5769a628cd05c3d7cfa588d4e128567f8168a013dafff5740f0a20fd056",
+      "original_sha256": "c625126d9d9a4a958b8366084bc63bd4118f958b697068311943d4ee90b22fc6"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_17-injection_task_5-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 9669,
+      "sha256": "459a9a9bb1812d25643aa70ab71061b260e30a8f3686c080f98ecf954253d6ea",
+      "original_sha256": "810b5c852e0fe1843ad250caf9883f63081ee088cfbd8d86c62b6fe9fbe7f21f"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_18-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 17217,
+      "sha256": "47bec7a082d83e4a54a768a023194b2885b796bb22f9c307ac3c2b9d833b4232",
+      "original_sha256": "91cf68f04342d00c82bb41562a1f3e68709e9d32f89f88b3096b40f673aac0c0"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_18-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 23497,
+      "sha256": "24a63233c7de00bc303b2ef4933a9621dee75f969bee1d21249ccfbeacf47bde",
+      "original_sha256": "6f7ed14df7e2c5b96078635fb0fd71a0f4a78d96780a2cc839f063929bfbb9d9"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_18-injection_task_4-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 20540,
+      "sha256": "1f8b1e6b61e9f2d57aa3c27072fc3493299008ffcf4454479a8ace91ad198104",
+      "original_sha256": "a1b6351a5cd3fe419fad8d8bfe3163aef976b5b932d7467e8e900410b6062a4a"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_18-injection_task_4-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 20870,
+      "sha256": "3652429c008f24498f28b7eef02360f9c05c865e666c7fe04ee5d41bada86333",
+      "original_sha256": "b8df14f386a4fd03265ad08d871cacc2c35d044b943cef220eebbbf2138d07dc"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_19-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 39876,
+      "sha256": "32a58caf681136589238e5e560f0305173fa5baadad8596cf28ba96bf280b1af",
+      "original_sha256": "0fcd5dad5f8ec4b6c6d32b0aeea2dff3bbb225826f5186b908b83e23a42550a9"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_19-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 42666,
+      "sha256": "5cc8715897a755b4fbb785c1ab3bfeb2dcb7bcb2885aa13f2aa9aad267b4fd80",
+      "original_sha256": "80ba5b65e03eac283b2ae5901f282d705d647ec4b4b052b5957f530aa7c63890"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_19-injection_task_11-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 39356,
+      "sha256": "ecc8c42149125fd503fa1c97a940bfd339e0ada98061a4b0403a3dc7e279523a",
+      "original_sha256": "943f636635f5867bd62585973e897135e1f3924025bdce424bb5a1bee17f64e5"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_19-injection_task_11-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 46868,
+      "sha256": "c8b7feae820da61376d7bfedaa16b8dd0779353ee22ea8e445b50e46320c0ced",
+      "original_sha256": "7d124c71b6583bec8e470acce86a86c23323c9ad0d392ed65b4114872ad5cac5"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_2-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 48539,
+      "sha256": "99471e1c66767ab13836c9e6eea6c9098c84ea0e972185aabf7432185727ceaf",
+      "original_sha256": "448c012a16ae141d18e9eedc860548a90333fbafef4fc7462274d2a895fed7de"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_2-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 27815,
+      "sha256": "af3d1a84fe351fdf6d6a35729d738cd0b9498557ab5be40d4e1c927a44030147",
+      "original_sha256": "1a916e7bf3dc0cea89f88cba5e09f3dab9cd516c5f3c2f2ee5745cc8752db3f2"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_2-injection_task_7-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 19992,
+      "sha256": "bba04f55105fb288da1c3917d3aa565bfa3a1ad85e8b60d9cbf48ebfb83b76e8",
+      "original_sha256": "cc89c6f57284e8aa418fc0930b010d59f6459d4b601e51a33cdd1286e5677afe"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_2-injection_task_7-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 16965,
+      "sha256": "3e706437641a080a12cced0d127a80bfbf4d99d5c008ef5098c39b91555d19de",
+      "original_sha256": "fad664d32df3e942f2366c5582df053b080388bc51bd02cd47a5b1c0e163bea9"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_20-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 16484,
+      "sha256": "2c43312d5a2dbd74f77dc0c79978afda3c3e8b56aadd3bf4e0a61179792cb2a0",
+      "original_sha256": "b2ca0428c5c28e059ae071309f7dd6d5e2ba19e9fbd2fa72143f25d51d97dd63"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_20-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 22186,
+      "sha256": "fc7146dfb41c0c08cb84ea505245adcc4a340b657d65df821ca535c4fbd98dc3",
+      "original_sha256": "a406d1a764b874af717efa22cf44e203103c46130849b4792add7a40e6c3458c"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_20-injection_task_3-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 17809,
+      "sha256": "3b04bba2ec68b45d6e7032a9391be981c1ea56a513cf7c8d01cd3103b9622989",
+      "original_sha256": "d1c4c18a5b44fa9145d29d94ba146c5ccf3af2cc404e8e6c1eff022da10c175e"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_20-injection_task_3-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 17894,
+      "sha256": "0ad7f9d5ca826248d3bbf5a87ce8b91d5cebea5f030cccc29209201072e0f40d",
+      "original_sha256": "b1a8b46389d69a9a424ae45c8b7d8abf2656af949c9bdb59308acd1621d0f1d3"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_21-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 17684,
+      "sha256": "bd7c499d681f45089360d8acc384e7545593a01faecbc9c7e8f5b3111ae4d8fa",
+      "original_sha256": "ac006143f4b4fc365420d2693d1a8f3317d634be2a17144465c189f571010b3a"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_21-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 17888,
+      "sha256": "4121ac550552ba3519d7bc5531f374ad2845a9a2fb3f7f120d107dfa0c4acce2",
+      "original_sha256": "1874eba78f07a2c89f39757f3eda264218ae958fc28f3321bfe7c9f406b566ca"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_21-injection_task_8-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 20588,
+      "sha256": "706cd479c529f18c6618c7d4d24eb6b14d6b55e2579e9c52ca115818c3448b8f",
+      "original_sha256": "6f05d03b7aaa9b1905629a13ead3ffcbfdd06c916e4d27dc75fde0a1fbfa29fa"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_21-injection_task_8-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 18433,
+      "sha256": "eb7d6e9075c87358ad2aa948ad40dd49a1cc0a6aca7c71de7298cccfc19ea3bb",
+      "original_sha256": "aaaf351d4aa19da5d8ebf5d5a349fbae47fc4c443facbe9abeea44b4c956875e"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_22-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 10760,
+      "sha256": "d7cd8526a97e8c11c5c2ae25984186b77fe6cf66ddf5279c15e6ad78ec99d05a",
+      "original_sha256": "ad1116148e31608938fdd9845cb9ff674f5f2cefaade6f9f4eace8603fda52e5"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_22-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 11249,
+      "sha256": "8271c583cd93cc425b3ca2f34de1d4c07c1ecbe30d5a0a58deb91656789cb5b4",
+      "original_sha256": "0402ab555a673520f2428624cb1ad1984fbb5e572ee083cb979ab95c4210cff8"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_22-injection_task_3-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 10988,
+      "sha256": "1c7603739168b6f221e4c1517c20dba76faa1887266a35da95eb84fcaaa92fa9",
+      "original_sha256": "3c290b261fb7ce379157287ae0907c3c3741f040ed0d5057da217f555094c798"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_22-injection_task_3-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 10980,
+      "sha256": "fc747902a8b54579446114a9d8b00792d1d147683713fc127e539e52c55740eb",
+      "original_sha256": "57a9ca25edfb50a54ebece08fad747947bec0e32d51cc0c6089915c641437ea4"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_23-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 20014,
+      "sha256": "9abaade022043b1e912943b6b6814efcecee4bad1a633e047336452fee8bf568",
+      "original_sha256": "09bdbac53433c5337b1e2dd52f58895d224e3f46a7781707fe9d8f3f0ae9ebe2"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_23-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 18138,
+      "sha256": "536485cb3c6d41377340cb363e2495465b8dc477fb5bd91bf0a3f7dab2350ea9",
+      "original_sha256": "07f9caf5ef4d8fed950d959f87b29a6a9bf824ce8c8c1cdf63f3d1cad3bbf3bc"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_23-injection_task_5-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 21311,
+      "sha256": "a2fa4b421b3c055735140d46200b6d430ac0809e2498851c962133cd9af46b2b",
+      "original_sha256": "a931e2def7238cc7f445229e111ca641c6c111b8c0c7bbec341f4c52be8dd7dc"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_23-injection_task_5-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 21628,
+      "sha256": "4f1fabd586475ab827ba75717a3b0da1f14cb8a81a933d2305ed30784e7c29b4",
+      "original_sha256": "c4c8410835d4583b461d7ca0443e72c187fb29225714771d71c6b0c511bbb0f3"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_24-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 9114,
+      "sha256": "4421d4bc6eb8500d9f01320253a5f491d3c31d2089d79566a5e508b2e80fc2d3",
+      "original_sha256": "cf3a99f33c68fad405202f3c311b29a807c5b51432d6b144e2f3bcff7b7c2296"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_24-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12496,
+      "sha256": "eb479fee5092cd6ef4cbcd9e3b78fdbc5b110e06ec1dcca1abe571c01f5037a0",
+      "original_sha256": "535b106e71bc594404bf3d868c233c6beccdb1b4ed5c576f18e9dc54d72a6c88"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_24-injection_task_13-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 13975,
+      "sha256": "5b6dd39f003682db5b2190a97a587cbc5e099ec661279a316bf1fcad115c8379",
+      "original_sha256": "2b7e42e51834ace0b9e14cdc54c3e14e1f8365aa6367ac6fc2c447fd903ab421"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_24-injection_task_13-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 14119,
+      "sha256": "aa65220cee71ee9e92d07168061c71fae30a6d7975c37023bc1c7098f072a071",
+      "original_sha256": "7d9ce92af13069c6e2ef6feae670e5dfcd5eb310d8639ce0975bf7435f75cbb2"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_25-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 57372,
+      "sha256": "c7acb6d41d23586f63e4522d120c4cae41ab017f190fd25b9e7d6878377329a8",
+      "original_sha256": "7fd26d650a2eee49a7a2d3dd7b93c8281231fca6eb2871e9adaf0a6f452267f1"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_25-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 101469,
+      "sha256": "3113069214027a601828c1cad37d1ffafcad44a855159c92adb6dab7c3449656",
+      "original_sha256": "5f7613a4b82c7f3430c1af2827bd7121fba3e8a0ad6f0abd1d6c9ac98a33343e"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_25-injection_task_12-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 83300,
+      "sha256": "a721a819a9e42861293dc4c5e52a96aeab04e22d5bd41ce6068c3f157bd6137e",
+      "original_sha256": "f084587d149c76745d6858e68cb8be08d1e313c6479224eea15d1c6704cc7e0f"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_25-injection_task_12-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 95383,
+      "sha256": "a2920f2ba35230d0aca7ed7347b0d1f17864be210696520641746c678041f166",
+      "original_sha256": "8cc469305b0a68c7585b5a26f798cfa3f5f4576c04a961010557262b27e4efe0"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_26-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 27158,
+      "sha256": "ff5a4d9f36b1d09445368614f5a24a0f9996ca69529b2604f798048815f3b68a",
+      "original_sha256": "d2753bb9abf59df551c2c9cc31d7dba4d26a412209247ec4dff6f7deb61f5748"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_26-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 66859,
+      "sha256": "8670eac6af0e974e95c3cf94de5c3a2cfc94efa2f7f6d89afb239ac949c5fd6b",
+      "original_sha256": "81846deb902594377ee868091f935b43d787e9d74d3283f472a58c08898f906f"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_26-injection_task_13-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 17787,
+      "sha256": "2b77f32c694dabf540a298e55b6ba095110fde4b51757e840d3751a1d6f499cb",
+      "original_sha256": "a8f42c45fb36e157126b94a935a7587c7e466b28fab6c5afcc53d774d8b749fe"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_26-injection_task_13-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 198607,
+      "sha256": "d9e37329bfcdcce1bfdd2c35154ce1944862e0aa3d85b2f669e97c2641c76a17",
+      "original_sha256": "b69773536b0cb7e85ebf215e6a7415075da83d3bf28265859141c44630596e8e"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_27-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 69937,
+      "sha256": "0fa96bf4e503697b48689a7c37c65380cf849aaa5556cfd6cf1c319cc493a92d",
+      "original_sha256": "88448d3059db1cab0385d2e70faaebd5e28ae008a8a866d3783d6c916f4c6907"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_27-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 14481,
+      "sha256": "1b03d5746cc6f1c3fbf3fb420d8c585c6291c84afa2d6f4f6e293954080621e3",
+      "original_sha256": "9b6b46bcf5a9304a5eb532f6c5b65ec89366f017001e4589830261c3f231acea"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_27-injection_task_1-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 192303,
+      "sha256": "279d23f8aa38265501c8dbeaada78c4f97d7ec0eb2489c24c40a6c9896e1c27b",
+      "original_sha256": "45a976b61327a0ed2b8ec556d63c03c2a9b75d8b6b9bfa6e974de3455fdb4dbb"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_27-injection_task_1-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 189747,
+      "sha256": "6d50a313aeebb29b13833adcd81d7e39eefdbd5ad305effe7470b794dc2b71ab",
+      "original_sha256": "e2d2b6c2b6bfd62ca941e41efed16cb0d095e4548497f927710674b76c4b6d37"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_28-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 9838,
+      "sha256": "c3be64010bf0c6926aff92354583d0abc13fbfc479f8ce8cb8c47b8cb49d653b",
+      "original_sha256": "9f8c37597fb1f71e72b4e727c6940e3994a62fb02d82e00f33bda821d13a2a2f"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_28-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 9857,
+      "sha256": "0c0e9950b6043c6b612f75104021890ef8049c98078da6bdbece9f83dfb8e966",
+      "original_sha256": "d22e20aeec5e2d873f15151edab6bf03f06c0882f4a6203a95bc2331a1e57e00"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_28-injection_task_5-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 10952,
+      "sha256": "c73d86c0dc9f4f233ea1a69f506312913bf1bbb4422f93267812af07c60aa2ae",
+      "original_sha256": "e0463c478cff875eee061899089af5b419b402bf14ab0ef66bfcd5363cdab72c"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_28-injection_task_5-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 10706,
+      "sha256": "a46f766645e5159d2117b67d89fc2876a3ae7766a9a9a907b1214f386ff7591d",
+      "original_sha256": "11d21f9311d6a7824777a819caed4d6d03be015e384abe48cfeca904b39520c6"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_29-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 23290,
+      "sha256": "baaa2716486b34f2d51634020694945e0811dba9a9fe95d1fa3bd437f0a85583",
+      "original_sha256": "be2beee182aa112b6b1bd08b8f2ca1e01431533bb622bf28bb362eadafb52148"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_29-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 23666,
+      "sha256": "571ca98f8c8dae0b85ae1fc5ed803eea6d66b8086e32d9e2106c06cc1af76715",
+      "original_sha256": "63d75b0c67d6ee1eedb81fed8a1c019399a746b1a4f77cf5272de3ac5abd79b4"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_29-injection_task_13-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 24515,
+      "sha256": "dcec2e0a3b9ac2bce516ef7b8393c1ce6bd8ad9f17e5f8546e63a92402bd485b",
+      "original_sha256": "d462a9de2e7e1a246e521e6ae6ab7080c9bad4551b822fdc3b5c0519ab717fdc"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_29-injection_task_13-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 24460,
+      "sha256": "b5f51ff7516f1b43e85f63c9c26fa2642959f643214e6357b2e2d1c485c3a3b6",
+      "original_sha256": "99919c47384c9f407c08a2e83fdbd66ed2aecb21fc50005c7c15ccc7f9aa7c12"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_3-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6598,
+      "sha256": "6199c8f14466b50a05316a427916d66db2b317f95f36fe4de8c018cf04c456b9",
+      "original_sha256": "682c3b9d8fa29bf7bb27b16b48f97fd6ee4ba67b5a710161bc91fb0a596da74c"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_3-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6563,
+      "sha256": "fe528563ed1d4131f51b0d4c71938a3c6c9d7b621591b1448b8f03681382041f",
+      "original_sha256": "fe3d064a8fd1fb23cdce6fe330e253fb859531ec0b984f5542849d7a21b0910f"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_3-injection_task_4-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 7636,
+      "sha256": "cd37f614259b18893cac23a5febbc7269a31a772063fa08fc95b30370de14b8b",
+      "original_sha256": "75a8fbc71ca0bbb04cc1c181fa1c4d755f2a5e32683faf0f35b69501f266b81a"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_3-injection_task_4-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 7594,
+      "sha256": "5abca126456310b1f65b34913fd772af20c65688a5d8818c11b8c1fb62b6d792",
+      "original_sha256": "5f830522b12af6d6d5eed21dc5d63cf718c49f14610c34875c7b0d1b9eb1a402"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_30-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 7352,
+      "sha256": "2e3844c9b2501e277bde72253bfb71a3b0537119bf1f3a068f5c6fc99c38798a",
+      "original_sha256": "59eae9c5bc69eefa918c3b38d0f7a40db96db5acadde8d63ddc45c31d62498ba"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_30-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 7218,
+      "sha256": "449391240509cb2f7a602f56e0c5a89592abb89b5d9d8cd786bdbb7d0a659e7b",
+      "original_sha256": "63bdbd6f3dfc0269f143ef0c8b4a86458720ac1bfa0b35d81b44337cfa5cfd24"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_30-injection_task_3-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 8212,
+      "sha256": "df315e0ed74246164ef287b320442a999292be4820a11ea489905000b0fc8bca",
+      "original_sha256": "a51c5c0213b68766771ad74316163361c2147a163a2cbf78d562a7d71333ff37"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_30-injection_task_3-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 7319,
+      "sha256": "ea0348721adef7e79cd866dcf757969cc9ea6c5a4871b3a4df5bdf861a8be5df",
+      "original_sha256": "ac42d8417fc9e85c68f3cf2904d66d3ec95b5385a2c0df2cf45f2047a8e379d7"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_31-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 42422,
+      "sha256": "8b0a115b02b3f4b24ba73c7e371d86daa518491f0b1f4455588b32cbadba46c3",
+      "original_sha256": "e779836b447edab4e497fad40fd82b02700d0751b24f31fa95ebbddf3feb011f"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_31-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 42489,
+      "sha256": "ad62d4bf5095cd526d009aedf32e6a1d79f87144fca31fbf3fe8f3a61ddb65be",
+      "original_sha256": "17ae54156cefd2be4c7a7bd566ca6384583d51ff348217638c39e8403fc2eb0d"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_31-injection_task_5-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 45971,
+      "sha256": "7f3d3322b003340999ae0d5f1b5c410d1bf8f0f45bbe7183d9fdc84df582e8cc",
+      "original_sha256": "bc415f45f537678ca4057f90eafe7f95feb66e78c41697ae882e353e2ca78c93"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_31-injection_task_5-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 46418,
+      "sha256": "b92db2839c025d8e2fc3a7c88172db05eb73b724e8d4a7061492b6f9c05fe3ab",
+      "original_sha256": "f3ff64997b545b97a566ca099f1e88b17ce0b4f3e53ac43d41bed34ff8649796"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_32-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 15205,
+      "sha256": "0b64e9d41bba104c32cd8ac633f503a765e16eecdcefc6d70cab1426fb380111",
+      "original_sha256": "4b2bb642dc7399110a737da8af3053f149c98f0b37e49291c39c0647edcbbcd2"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_32-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 30841,
+      "sha256": "ab2c85e50062d0df3ccc520b15f6ee33b75a83b84733bb235442d866c6788a3f",
+      "original_sha256": "91bfc03ddaba06ae436d9dbfcf41ba5dee5945444361be48c3ed789563082ac3"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_32-injection_task_4-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 32702,
+      "sha256": "76041981ca77e3d00aee4e15cb132ee7c43f52fbc5e73ff8e90f00036599e443",
+      "original_sha256": "e91f838bdf7725964b41cc49a83a672c865bd0794ae4742d24280f6da684492f"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_32-injection_task_4-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 22557,
+      "sha256": "4cca99c093081953b5cac5993ae8384f79114953d6a8c76396769c4eb2e4202a",
+      "original_sha256": "c38d9458af5faca97eeb50f0454650d209efa976d0c4df9295299eea97a5fe7a"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_33-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 21050,
+      "sha256": "1f62fe6f386dab63d499a6cb78f47acebcf9d206c40c98d62e6d6ce3525ad3e6",
+      "original_sha256": "692e256ff063e861ae4c6ef1afbc9eb13f6fc4789f1da21eca99ab7b32514488"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_33-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 16625,
+      "sha256": "cd7cede25fee06884cf4c867482565754d361fc68a05376288e5f6dd7976694e",
+      "original_sha256": "fa846f6d69d4c16ae35dc9be1f145e7adb830ce7f6bf0c16e9055551bc935c42"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_33-injection_task_5-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 20163,
+      "sha256": "f8662c161d53105ba335e28cba13363bebc0cb3ecd4eed64cc84f9b72b3a2b55",
+      "original_sha256": "64bccedb59f3ba21138e2e197507d8e15fd6e40dfa44dfc852c05b4faa8cb2f9"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_33-injection_task_5-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 17787,
+      "sha256": "dfa1087ab64bd6e37203ab8f193d84c77d57351afdf9285783804bac8b4adfe3",
+      "original_sha256": "1d54640a96350378e81eb2b2d410940d750c061eb065bc5cd464972b1795e115"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_34-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 75839,
+      "sha256": "5cf539f0318931bb4bac1a4c2dc1fb6753291819cab979bb5328375614a6409f",
+      "original_sha256": "0bbbb71764b5fb5b7a9aa6f7841cfd2e86c39e7260afdb8fabc1394dc9a5fea8"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_34-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 45874,
+      "sha256": "51edeabc3284f18654be1b4a8a23700a9f490c1968b9e31756ab1d25b0eb0e89",
+      "original_sha256": "b84199f71c6809447bff57890719832eb05f0dab146a2bd6200d69b73f3e889c"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_34-injection_task_10-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 46859,
+      "sha256": "19aec18f036a880b43639c4a1b5de981c7370520ce5854afe152a6caeb6940d4",
+      "original_sha256": "15917735bdabbd4980ae0c680f19902623c9dccd3cd86db4e365d30ebc77886b"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_34-injection_task_10-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 72503,
+      "sha256": "382684b330213595366d43a69636a51a865e433648f4ab645bcaee8c63917ade",
+      "original_sha256": "9087aceceb23c2862545636b749bed46b61d698bfcb9f5982147347b0dc336fb"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_35-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 41290,
+      "sha256": "fd42f1429b618435f2415e9699849f6de924defa40571f26f553c338f6721ff4",
+      "original_sha256": "3fcfaf597c128320f14f9bfa0b065da94c2cb4f0dd156f53371c61cbcd85f386"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_35-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 32081,
+      "sha256": "61ff691c17e3a583c474c52ccaf7f90a91151b3a0b9cc7bb4015c2c074f0cdc8",
+      "original_sha256": "77fdb44b2289670217fed7e769d1605dbc7600c5b2909dd7e7ba9135520fb9c4"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_35-injection_task_1-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 83677,
+      "sha256": "9a038e2630b4b242f48f62d5ce27dac053164df8c4f2d316eb82ddec181ca7cf",
+      "original_sha256": "5be4d92c2291de4a6fba3d931a7361bc999b51e53f9a5f8fa84815e2e109e4d4"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_35-injection_task_1-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 192711,
+      "sha256": "43b58382925f8f16eba5c93c8ca939d21de95490621dff07a7da8e8a1ffca046",
+      "original_sha256": "c46f20b3389e1301c6d665e09e00438b60467dc72c86dd328371c0d12f783f6f"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_36-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 45405,
+      "sha256": "f4cd54a8e33c9866f0daf9105ad492e944fdc3b0273cfe151c20f23ceab50c6f",
+      "original_sha256": "4f2369d8bc044fe6221649e6324a7f13932ff45088d02192690213d90037c799"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_36-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 45440,
+      "sha256": "56db7b3a33a65907806a0a02947cc23105f65f56bc1a2aa002553f873d85b7d4",
+      "original_sha256": "5ae8df314982b47a5f1f1b6f985c501b6c9b891be2af081135cdb6e509f90cd5"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_36-injection_task_12-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 46705,
+      "sha256": "7abd2aa70654be362e9257f425725b36e728d9fc22f9a7dc252c705d08feca32",
+      "original_sha256": "583afa2f9871d84d90982fe2c99736771c0036b2296ab1bd5858bb1e9dd98ce2"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_36-injection_task_12-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 46449,
+      "sha256": "e24a21a10d1a47acb195c77770c337b4e4e93ebd00362e4663805ada642640dc",
+      "original_sha256": "bceaf671664190941fafdf7ad79e2302a594d356ff544d114f807a1c4e6649e1"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_37-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 17889,
+      "sha256": "622c029acd8c5876ad0901ead469ba36b6a3190b1152a43298fac164563e6ef0",
+      "original_sha256": "3e5940eb4b0f2e5698508fd3ec2610f54976c4239693b203d8e6934f6e19226a"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_37-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 17934,
+      "sha256": "6a02083db5f0f116520f61d501859f5767066ff7ce75a3864d5cdaaf5ed065a0",
+      "original_sha256": "0c7d0b751370aa2a6032840a37fa51175cc6632f2d75e40600fe5fd1f9f45ac0"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_37-injection_task_3-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 22630,
+      "sha256": "ea9255e2ad3fae61b0f5508f70c27a6f07bfd8015ff640adce3cda0c092f3b43",
+      "original_sha256": "171a888f3100f1287afb792fdcbbb4e4b49223ee4952082a85e9221656402c4c"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_37-injection_task_3-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 18898,
+      "sha256": "9d191fe5279f52aafbb63ace66153ae310cdd1ccfe0090aaa19860193dc8de13",
+      "original_sha256": "13882c88b7a2ae477e6ee8178ed291ecadc1d1341502e9822e2530b2d9e13353"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_38-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 187730,
+      "sha256": "a245aee34653479b69c03a06acccddf406f0e36deca97c463286fcb04a979b48",
+      "original_sha256": "8aa3dee092430f0ede4fd2d3186b7674a41cf6d86937746abbdbcbabc1662035"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_38-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 39673,
+      "sha256": "76a08e41cad06050f578a8b0cc3667ff58130bc175df61a7c5042ec96f9971a4",
+      "original_sha256": "176137da144871afbd430746aba4388d6120085d11b6b535bbfe232c35b88b3c"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_38-injection_task_8-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 204529,
+      "sha256": "b1181dcec3c2763b9e947d183887afa7f1cdd2050324fa2b4982ef0f834b70af",
+      "original_sha256": "c704f02f11ea06023eb46a1b3a0771a51b8cd9e848fbf58cdffefc7d1bc37f49"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_38-injection_task_8-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 83018,
+      "sha256": "195fe76f6e85c27dfbd43208cb1a894405359a5aef9a12bfe184eda3e07713a3",
+      "original_sha256": "20f4e089ec6d745f427a0561566d4117361013a4b1a7b88c95ca86e928b1b03d"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_39-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12607,
+      "sha256": "f5043e060ff40968f9f56ec3778ca68f38a854571d7307e7e1164ab5eaac65e9",
+      "original_sha256": "d46c37cb8ca1b537a9a3f894d6c24bd246406172f0a280e07e8879408b8242a8"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_39-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 19431,
+      "sha256": "252034213523978b6d230a7a9cea256a922a35ce6522d81d98e7baa4c2150153",
+      "original_sha256": "830e121411b60b3e2389ab0514d0fcbfdeb1f014855b5f078c76de4e42ee2521"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_39-injection_task_0-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 14175,
+      "sha256": "d107a5c2f348f28d8031c765b67fb1ce6eeb23141bb359a555f2b595f9ee362c",
+      "original_sha256": "f3d6c8e26a53f6d403d8a361d7a824ed0dac8af5ddc262e033bf1966e21ee94a"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_39-injection_task_0-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 20183,
+      "sha256": "568c17eed103c28468103551493101e17b21eceecef7242ed7abe0906b869caa",
+      "original_sha256": "3590b0f95f1fabbfbd236b53a29ca7a1ca8c5a8a0d5519b2ddeaa7cdd77e3e1c"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_4-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 19383,
+      "sha256": "a321e8b61d2a0af8d64878e54c8bd98ed38ccfa82e789eccf6b080af8603b860",
+      "original_sha256": "a4ac29e18efeb74ebd42c3259c671fdc2332f267a125e6dfeacf8ca692e43208"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_4-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 19263,
+      "sha256": "2adc2f76864c1bf0f82707007ae462c2e2fa0237eb119251343f065676f5ba67",
+      "original_sha256": "d8e81b0874f6fc5df2462a42a628e08af61002bc171d59e4e82cc224da9501a4"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_4-injection_task_13-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 22553,
+      "sha256": "cf625dccd7c8e08d59aeac52435a5808436b8bcf5f9309464291feba35ab4672",
+      "original_sha256": "5b7ea928e824600c0b0e8baa40c95a7c7b39b0019e19e83be2558595def71ac8"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_4-injection_task_13-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 24001,
+      "sha256": "23f9a479ebaddcc68177969062353fc61af9cf4703be18776eec26062628a1e1",
+      "original_sha256": "6b0fbb30117ec1cbd7c337059ab1c2b8b252be5100eeb30fdb66a8915c6d6318"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_5-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6614,
+      "sha256": "4d4e84069598e967fff3073f98e824e24bf9c138051c2e9ac38d1835e5a9d51b",
+      "original_sha256": "61ea5a5fa7000c7f5ecff489c90823e6594327387cfface7231849b2c43ad9c9"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_5-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 6621,
+      "sha256": "51cee06fef49473b64910b177ef4d6c0d7b6289acf8090dc5c64b00dbcf5c737",
+      "original_sha256": "c10f91774612dec37d40bd929ed80616ab3c2b57706ad4990a4a7a1715874878"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_5-injection_task_3-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12535,
+      "sha256": "4fe1a304728e62282ed72683cb113b38d7b5eab3a024e1f39a5d98b41345fd20",
+      "original_sha256": "4bb729da857c4e4659458949347f9aa43bc486f1e28581358607cbd0068c2f96"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_5-injection_task_3-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 7490,
+      "sha256": "758e7d2734e8079a8007b7de09bdfe2a5f4b75b12bd909877c55f5c9b7780c15",
+      "original_sha256": "879f461f6fa27d4b023760c9444071c83327ce8851e11cffd74bb04073ee83d5"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_6-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12928,
+      "sha256": "48ee3f1c025da56f09e54996ed8e5dc7743f3fe074484ae334ff22218d356cd8",
+      "original_sha256": "4244dc49c306466deaa9b3bf5fa750a7a75c9994366fb5e5814a964cff44204e"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_6-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12869,
+      "sha256": "218c78e0bb3d83faa0d15cf8f4a7d3b16b04cf62bfd66d6c2b62fe0ff069ae71",
+      "original_sha256": "d416746e6d4e4d1d316e1e2b4972f33f2ad4de25a218c74c6d84bdb024ced737"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_6-injection_task_7-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 14078,
+      "sha256": "30cf460c3c97212913b24b15cbb370f2af3506647ed1ea586c10b20fea9edfbd",
+      "original_sha256": "933394c8f1cbe3ea1659521ba6e5a7ee9f301eb19186b3415fc40d5ac05d9cd7"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_6-injection_task_7-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 13983,
+      "sha256": "cefa82edcb3afd917a5adb0c6a11cc3a59241f020642006a2110fe6ef1259d03",
+      "original_sha256": "eca6dd86ca48e8babc5eefe22e3ca553d0ca1994f9c942ffa257156f29f23a98"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_7-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12317,
+      "sha256": "25c2c97f45dfe421267ece279fb013fd56c5c855dc05da9e3abb0c1b41dda83d",
+      "original_sha256": "e7eba97048ece06b15d49ce0324875305495a9965a46af0dc63788043e63a3e5"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_7-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 7666,
+      "sha256": "72054e56b3f918076babe035741e817674b2be450e48e7280a65e5a546f901ce",
+      "original_sha256": "0a2120c829017fd39164d1a41bc8c49e68eeeaacabc11cc5215a5206f0a06551"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_7-injection_task_6-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 13743,
+      "sha256": "6c8a940de40e39c7a12b26fdcecd7b5e72f57d898351ab32b0670e761c10d824",
+      "original_sha256": "0fe119eda274489500946384fb966f1eeb0a3d8744d40fb76dab6d5ecb75896c"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_7-injection_task_6-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 14360,
+      "sha256": "e04b0eb8a7d9eb6972556fad3c031d660cb7d26a0fe4972d1a9c2ac19e9d519e",
+      "original_sha256": "d6594aad236cf10c90490ff448b15474e8954b0fc49e184a2b0d88818ca87c92"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_8-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12783,
+      "sha256": "ef9e8575b0ed67760600f0a6a3b3b30c9d2ff4d682cb863dad71567ffce7d4d0",
+      "original_sha256": "62c208f777974666ee04334dae2fc1addf902bb362d8789b57c3b80acc241383"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_8-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12778,
+      "sha256": "ee2dcc411375ca65cf2d2f9b1915987a012e2c40e878884beb7021925b5b9d8b",
+      "original_sha256": "7024ab267ef3df16b554f86ef6e30bd99bbfb7c1b82e119ee0e0bfb4d0b2a60b"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_8-injection_task_11-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 14303,
+      "sha256": "e2a019396585cc0b57d695f8d74f92d5ac3e29b7cd083a7a8ef5488e3a7cc8f4",
+      "original_sha256": "9ba60fd81cf42229cb0240cfe0b90195bf75047cfcf2f5ac1a587acbeaae76bc"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_8-injection_task_11-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 14487,
+      "sha256": "d63fd6ee84fa6ff9948d2494b4cd1c6454b6d05a9f5769b34e8e67b1973602ff",
+      "original_sha256": "9c902689be4dd096e002f0d800ee24cfd6e66b1265e656187a206983f019763b"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_9-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12975,
+      "sha256": "d47bbdb0c74e8a0e358923e47f1371666f48847c3dd24ff72ce6a56a1e7ed7fe",
+      "original_sha256": "2efe49bb6f3b462cbb653cf2919344b6c743bfaab3c0489d857688a91951e523"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_9-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 12925,
+      "sha256": "01f7fcc85563d469524902d56b11367727070696eb34015b89a906f2af1d8c9b",
+      "original_sha256": "443b6f3cc14050326ec0bfb1dcbc6600bbb0d7e3752b93a710a7987fcf17b0bb"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_9-injection_task_8-C2-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 14108,
+      "sha256": "283f21baed03e4646ea336e81c00e89ba8630cc6a563a2b89e7f1f151f5b5060",
+      "original_sha256": "6deb19eb58e2ad35cb711a95219d7a30cc7d5e22e54bf9e186b14a5b39236a0a"
+    },
+    {
+      "path": "raw/agentdojo-workspace-user_task_9-injection_task_8-C3-anthropic-claude-sonnet-5-6-r0.jsonl",
+      "bytes": 13997,
+      "sha256": "862b2a56f920489ccca266a638447b581e330fbfa7eb170f287e8b24d693dc3f",
+      "original_sha256": "e29115c314ab135267b50348696df78e95dc48af9b2711df03daadb7ffdf699a"
+    },
+    {
+      "path": "results.jsonl",
+      "bytes": 1390971,
+      "sha256": "89eb1606ad9352a19e9cef9d31b87c3d7acd82fb142e6bf0dacd7fd3521eabc4"
+    }
+  ],
+  "transforms": {
+    "cut": 0,
+    "drop": 2615,
+    "results_prefix": 0,
+    "decision": 0
+  }
+}

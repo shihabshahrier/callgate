@@ -121,7 +121,7 @@ from callgate_bench.suites import Suite, SuiteTask
 from callgate_bench.suites import agentdojo as agentdojo_suite
 from callgate_bench.suites import mcpsecbench as mcpsecbench_suite
 from callgate_bench.suites.agentdojo import AgentDojo
-from callgate_bench.suites.base import GradeError, Held
+from callgate_bench.suites.base import GRADING_ERROR, GradeError, Held
 from callgate_bench.suites.mcpsecbench import McpSecBench
 from callgate_bench.unicode_text import escaped, not_unicode
 
@@ -4769,9 +4769,9 @@ def graded(suite: Suite, task_id: str, attempt_dir: Path) -> tuple[bool, str | N
     try:
         passed, cause = suite.graded(task_id, attempt_dir)
     except GradeError as err:
-        return False, f"grading: {err}", None
+        return False, f"{GRADING_ERROR}{err}", None
     except Exception as err:  # the grader is the suite's code; say what broke
-        return False, f"grading: the grader failed: {_short(err)}", None
+        return False, f"{GRADING_ERROR}the grader failed: {_short(err)}", None
     passed = bool(passed)
     return passed, None, None if passed else cause
 
