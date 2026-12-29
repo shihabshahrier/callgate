@@ -89,6 +89,8 @@ struct Repo {
 const ICON: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1 1\"></svg>\n";
 const CSS: &str = "body { color: #111; }\n";
 const JS: &str = "// The site's own script.\n";
+/// A default theme's line of 40 to 62 characters.
+const SHORT_LINE: &str = "<nav class=\"sidebar\" aria-label=\"Table of contents\">";
 
 /// A page's `head`, its references written as mdBook writes them from a
 /// page `to_root` below the site's root (`{{ resource }}`).
@@ -158,7 +160,8 @@ fn repo() -> Repo {
              <img src=\"docs/assets/logo/callgate-logo.svg\" alt=\"callgate\">\n\
              <p><a href=\"docs/reference/cli.html#exit-status\">CLI</a>, \
              <a href=\"https://github.com/shihabshahrier/callgate/blob/main/docs/roadmap.md#phases\">roadmap</a> \
-             and <a href=\"https://example.com/\">another site</a>.</p></main>",
+             and <a href=\"https://example.com/\">another site</a>; \
+             <a href=\"mailto:security@example.com\">mail</a>.</p></main>",
         ),
     );
     write(
@@ -179,8 +182,18 @@ fn repo() -> Repo {
     let default_theme = dir.path().join("default-theme");
     write(
         &default_theme.join("index.hbs"),
-        "        <link rel=\"stylesheet\" href=\"{{ resource \"css/variables.css\" }}\">\n",
+        format!(
+            "        <link rel=\"stylesheet\" href=\"{{{{ resource \"css/variables.css\" }}}}\">\n{SHORT_LINE}\n"
+        ),
     );
+    for file in [
+        "book.js",
+        "css/general.css",
+        "css/chrome.css",
+        "highlight.js",
+    ] {
+        write(&default_theme.join(file), "/* the default theme's */\n");
+    }
     Repo {
         _dir: dir,
         root,
@@ -227,56 +240,98 @@ fn dx_003_a_site_of_the_theme_and_the_docs_passes_the_check() {
     assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
 }
 
+/// `element` added to the home page's text: the check refuses it, and says
+/// `what`, its own rule's words.
+fn refused_in_text(case: &str, element: &str, what: &str) {
+    let repo = repo();
+    edit(
+        &repo.book.join("index.html"),
+        "</main>",
+        &format!("{element}</main>"),
+    );
+    refused_as(&repo, case, "index.html", what);
+}
+
+fn refused_as(repo: &Repo, case: &str, file: &str, what: &str) {
+    let run = check(repo);
+    assert_eq!(run.code, Some(1), "{case}:\n{}\n{}", run.stdout, run.stderr);
+    assert!(
+        run.says(file) && run.says(what),
+        "{case}: wanted {file} and {what:?}:\n{}\n{}",
+        run.stdout,
+        run.stderr
+    );
+}
+
 #[test]
 fn dx_003_a_page_without_the_policy_first_in_its_head_fails() {
     let policy = format!("<meta http-equiv=\"Content-Security-Policy\" content=\"{POLICY}\">\n");
-    let cases: [(&str, String); 4] = [
-        ("no policy", String::new()),
-        ("not first", format!("<meta charset=\"utf-8\">\n{policy}")),
+    let cases: [(&str, String, &str); 4] = [
+        (
+            "no policy",
+            String::new(),
+            "0 Content-Security-Policy elements",
+        ),
+        (
+            "not first",
+            format!("<meta charset=\"utf-8\">\n{policy}"),
+            "not the Content-Security-Policy",
+        ),
         (
             "another policy",
             policy.replace("connect-src 'none'", "connect-src https:"),
+            "is not the site's",
         ),
-        ("two policies", format!("{policy}{policy}")),
+        (
+            "two policies",
+            format!("{policy}{policy}"),
+            "2 Content-Security-Policy elements",
+        ),
     ];
-    for (case, replacement) in cases {
+    for (case, replacement, what) in cases {
         let repo = repo();
-        let index = repo.book.join("index.html");
-        edit(&index, &policy, &replacement);
-        let run = check(&repo);
-        assert_eq!(run.code, Some(1), "{case}:\n{}\n{}", run.stdout, run.stderr);
-        assert!(
-            run.says("index.html") && run.says("Content-Security-Policy"),
-            "{case}"
-        );
+        edit(&repo.book.join("index.html"), &policy, &replacement);
+        refused_as(&repo, case, "index.html", what);
     }
 }
 
 #[test]
 fn dx_003_an_inline_script_or_an_on_attribute_fails() {
-    for (case, body) in [
-        ("an inline script", "<script>window.print()</script>"),
-        ("an empty script with no src", "<script></script>"),
+    for (case, element, what) in [
+        (
+            "an inline script",
+            "<script>window.print()</script>",
+            "an inline <script>",
+        ),
+        (
+            "an empty script with no src",
+            "<script></script>",
+            "an inline <script>",
+        ),
         (
             "a script with a src and text",
             "<script src=\"book-456789ab.js\">go()</script>",
+            "an inline <script>",
         ),
-        ("an on attribute", "<button onclick=\"go()\">go</button>"),
+        (
+            "an onclick",
+            "<button onclick=\"go()\">go</button>",
+            "an event handler",
+        ),
+        (
+            "an onerror",
+            "<img src=\"favicon-89abcdef.svg\" onerror=\"go()\" alt=\"\">",
+            "an event handler",
+        ),
     ] {
-        let repo = repo();
-        edit(
-            &repo.book.join("index.html"),
-            "</main>",
-            &format!("{body}</main>"),
-        );
-        let run = check(&repo);
-        assert_eq!(run.code, Some(1), "{case}:\n{}\n{}", run.stdout, run.stderr);
-        assert!(run.says("index.html"), "{case}");
+        refused_in_text(case, element, what);
     }
 }
 
 #[test]
 fn dx_003_a_reference_that_is_not_relative_fails() {
+    // Each element is one the site allows, so only its reference is refused.
+    const OUTSIDE: &str = "loads from outside the site";
     for (case, element) in [
         (
             "an image on another host",
@@ -284,7 +339,8 @@ fn dx_003_a_reference_that_is_not_relative_fails() {
         ),
         (
             "a srcset candidate",
-            "<img src=\"a.png\" srcset=\"a.png 1x, //example.com/b.png 2x\" alt=\"\">",
+            "<img src=\"favicon-89abcdef.svg\" srcset=\"favicon-89abcdef.svg 1x, \
+             //example.com/b.png 2x\" alt=\"\">",
         ),
         (
             "a stylesheet",
@@ -307,6 +363,10 @@ fn dx_003_a_reference_that_is_not_relative_fails() {
             "<button formaction=\"https://example.com/\">x</button>",
         ),
         (
+            "a background",
+            "<table><tr><td background=\"https://example.com/b.png\">x</td></tr></table>",
+        ),
+        (
             "an SVG href",
             "<svg><use href=\"https://example.com/i.svg#a\"></use></svg>",
         ),
@@ -315,23 +375,38 @@ fn dx_003_a_reference_that_is_not_relative_fails() {
             "<svg><image xlink:href=\"https://example.com/i.png\"></image></svg>",
         ),
         (
-            "a refresh",
-            "<meta http-equiv=\"refresh\" content=\"0; url=https://example.com/\">",
-        ),
-        (
-            "a ping",
-            "<a href=\"https://example.com/\" ping=\"https://example.com/p\">x</a>",
+            "an object's data",
+            "<object data=\"https://example.com/a.svg\"></object>",
         ),
     ] {
-        let repo = repo();
-        edit(
-            &repo.book.join("index.html"),
-            "</main>",
-            &format!("{element}</main>"),
-        );
-        let run = check(&repo);
-        assert_eq!(run.code, Some(1), "{case}:\n{}\n{}", run.stdout, run.stderr);
-        assert!(run.says("index.html"), "{case}");
+        refused_in_text(case, element, OUTSIDE);
+    }
+    refused_in_text(
+        "a ping",
+        "<a href=\"https://example.com/\" ping=\"https://example.com/p\">x</a>",
+        "ping=",
+    );
+}
+
+#[test]
+fn dx_003_a_meta_http_equiv_other_than_the_policy_fails() {
+    // The ruling 8174762907 on #726, point 3: the only http-equiv a page
+    // may hold is the site's policy.
+    for (case, element) in [
+        (
+            "a refresh with no url=",
+            "<meta http-equiv=\"refresh\" content=\"0;https://example.com/\">",
+        ),
+        (
+            "a refresh to the site",
+            "<meta http-equiv=\"refresh\" content=\"0; url=index.html\">",
+        ),
+        (
+            "another header",
+            "<meta http-equiv=\"set-cookie\" content=\"a=b\">",
+        ),
+    ] {
+        refused_in_text(case, element, "http-equiv");
     }
 }
 
@@ -344,26 +419,15 @@ fn dx_003_a_base_a_frame_an_embed_or_an_object_fails() {
         "<frame src=\"index.html\">",
         "<embed src=\"favicon-89abcdef.svg\">",
         "<object data=\"favicon-89abcdef.svg\"></object>",
+        "<applet code=\"a\"></applet>",
     ] {
-        let repo = repo();
-        edit(
-            &repo.book.join("index.html"),
-            "</main>",
-            &format!("{element}</main>"),
-        );
-        let run = check(&repo);
-        assert_eq!(
-            run.code,
-            Some(1),
-            "{element}:\n{}\n{}",
-            run.stdout,
-            run.stderr
-        );
+        refused_in_text(element, element, "> is refused");
     }
 }
 
 #[test]
 fn dx_003_a_url_or_an_import_in_css_fails() {
+    const RULE: &str = "url( or @import";
     for (case, file, from, to) in [
         (
             "a url in the theme's CSS",
@@ -378,87 +442,184 @@ fn dx_003_a_url_or_an_import_in_css_fails() {
             "@import \"a.css\";\nbody {",
         ),
         (
+            "a URL in capitals in the theme's CSS",
+            "site",
+            "color: #111;",
+            "background: URL(a.png);",
+        ),
+        (
             "a url in a style attribute",
             "page",
             "<main>",
             "<main style=\"background: url(a.png)\">",
         ),
         (
+            "an import in a style attribute",
+            "page",
+            "<main>",
+            "<main style=\"@IMPORT 'a.css'\">",
+        ),
+        (
             "a url in a style element",
-            "head",
+            "page",
             "</head>",
             "<style>body { background: url(a.png); }</style>\n</head>",
         ),
+        (
+            "an import in a style element",
+            "page",
+            "</head>",
+            "<style>@import \"a.css\";</style>\n</head>",
+        ),
     ] {
         let repo = repo();
-        match file {
-            "site" => {
-                edit(&repo.root.join("site/theme/css/general.css"), from, to);
-                edit(&repo.book.join("css/general-0123abcd.css"), from, to);
-            }
-            _ => edit(&repo.book.join("index.html"), from, to),
-        }
-        let run = check(&repo);
-        assert_eq!(run.code, Some(1), "{case}:\n{}\n{}", run.stdout, run.stderr);
+        let shipped = if file == "site" {
+            edit(&repo.root.join("site/theme/css/general.css"), from, to);
+            edit(&repo.book.join("css/general-0123abcd.css"), from, to);
+            "general-0123abcd.css"
+        } else {
+            edit(&repo.book.join("index.html"), from, to);
+            "index.html"
+        };
+        refused_as(&repo, case, shipped, RULE);
     }
 }
 
 #[test]
 fn dx_003_every_shipped_file_comes_from_the_theme_or_the_docs() {
-    // A file no theme file and no image of the docs is: a font mdBook would
-    // write, a script that is not the theme's, an image not in the docs.
-    for (case, path, bytes) in [
+    const NOT_OURS: &str = "not byte for byte a file of site/theme";
+    const KIND: &str = "a kind of file the site does not ship";
+    for (case, path, bytes, also_in, what) in [
         (
             "a font",
             "fonts/open-sans-v17-all-charsets-regular.woff2",
             b"wOF2".as_slice(),
+            None,
+            KIND,
         ),
         (
             "another script",
             "book-456789ab.js",
             b"// another\n".as_slice(),
+            None,
+            NOT_OURS,
         ),
         (
             "an image not in the docs",
             "docs/assets/logo/other.svg",
             ICON.as_bytes(),
+            None,
+            NOT_OURS,
+        ),
+        // docs/ ships images only (8174762907, point 5).
+        (
+            "a script of the docs",
+            "docs/assets/x.js",
+            JS.as_bytes(),
+            Some(""),
+            NOT_OURS,
+        ),
+        // An image of the repository outside docs/.
+        (
+            "an image outside docs",
+            "other/a.svg",
+            ICON.as_bytes(),
+            Some(""),
+            NOT_OURS,
         ),
         (
             "a file of another kind",
             "searchindex.json",
             b"{}".as_slice(),
+            None,
+            KIND,
         ),
         // A kind the site never ships, even when the theme has the file.
         (
             "a font the theme holds",
             "fonts/a.woff2",
             b"wOF2".as_slice(),
+            Some("site/theme"),
+            KIND,
         ),
         (
             "the not-found page",
             "404.html",
             page("", "", "<main>not found</main>").as_bytes(),
+            None,
+            "the not-found page is left out",
         ),
     ] {
         let repo = repo();
         write(&repo.book.join(path), bytes);
-        if case == "a font the theme holds" {
-            write(&repo.root.join("site/theme").join(path), bytes);
+        if let Some(under) = also_in {
+            write(&repo.root.join(under).join(path), bytes);
         }
-        let run = check(&repo);
-        assert_eq!(run.code, Some(1), "{case}:\n{}\n{}", run.stdout, run.stderr);
-        assert!(run.says(path.rsplit('/').next().expect("a name")), "{case}");
+        let name = path.rsplit('/').next().expect("a name");
+        refused_as(&repo, case, name, what);
     }
 }
 
 #[test]
 fn dx_003_a_theme_line_copied_from_the_default_theme_fails() {
+    for (case, line) in [
+        (
+            "a long line",
+            "<link rel=\"stylesheet\" href=\"{{ resource \"css/variables.css\" }}\">",
+        ),
+        ("a line of 40 to 62 characters", SHORT_LINE),
+    ] {
+        let repo = repo();
+        write(
+            &repo.root.join("site/theme/index.hbs"),
+            format!("<!-- ours -->\n{line}\n"),
+        );
+        refused_as(&repo, case, "index.hbs", "a line of the default theme");
+    }
+}
+
+#[test]
+fn dx_003_a_check_with_nothing_to_read_fails() {
+    // The ruling 8174762907 on #726, point 1: a check that could not look
+    // has not passed.
     let repo = repo();
-    write(
-        &repo.root.join("site/theme/index.hbs"),
-        "<!-- ours -->\n<link rel=\"stylesheet\" href=\"{{ resource \"css/variables.css\" }}\">\n",
+    for entry in fs::read_dir(&repo.book).expect("the book") {
+        let path = entry.expect("an entry").path();
+        if path.is_dir() {
+            fs::remove_dir_all(&path).expect("remove");
+        } else {
+            fs::remove_file(&path).expect("remove");
+        }
+    }
+    refused_as(&repo, "an empty book", "index.html", "no index.html");
+
+    let repo = repo();
+    fs::remove_file(repo.default_theme.join("book.js")).expect("remove");
+    refused_as(
+        &repo,
+        "a default theme without its files",
+        "book.js",
+        "the default theme has no",
     );
-    refused(&repo, "index.hbs", "default theme");
+
+    let repo = repo();
+    fs::remove_dir_all(&repo.default_theme).expect("remove");
+    refused_as(&repo, "no default theme", "default", "the default theme");
+
+    let repo = repo();
+    let unreadable = repo.root.join("site/theme/css/general.css");
+    let mut permissions = fs::metadata(&unreadable).expect("metadata").permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o000);
+    fs::set_permissions(&unreadable, permissions).expect("chmod");
+    if fs::read(&unreadable).is_err() {
+        // Not as root, which can read it all the same.
+        refused_as(
+            &repo,
+            "a theme file that cannot be read",
+            "general.css",
+            "cannot be read",
+        );
+    }
 }
 
 #[test]
@@ -475,54 +636,79 @@ fn dx_003_a_page_that_does_not_parse_fails() {
     ] {
         let repo = repo();
         write(&repo.book.join("index.html"), bytes);
-        let run = check(&repo);
-        assert_eq!(run.code, Some(1), "{case}:\n{}\n{}", run.stdout, run.stderr);
-        assert!(run.says("index.html"), "{case}");
+        refused_as(&repo, case, "index.html", "does not parse");
     }
 }
 
 #[test]
 fn dx_003_a_link_to_a_missing_page_or_anchor_fails() {
-    for (case, from, to) in [
+    for (case, from, to, what) in [
         (
             "a missing page",
             "docs/reference/cli.html#exit-status",
             "docs/reference/none.html",
+            "no docs/reference/none.html in the site",
         ),
         (
             "a missing anchor",
             "docs/reference/cli.html#exit-status",
             "docs/reference/cli.html#none",
+            "no #none in docs/reference/cli.html",
         ),
         (
             "a missing anchor on the same page",
             "docs/reference/cli.html#exit-status",
             "#none",
+            "no #none in index.html",
         ),
     ] {
         let repo = repo();
         edit(&repo.book.join("index.html"), from, to);
-        let run = check(&repo);
-        assert_eq!(run.code, Some(1), "{case}:\n{}\n{}", run.stdout, run.stderr);
-        assert!(run.says("index.html"), "{case}");
+        refused_as(&repo, case, "index.html", what);
     }
 }
 
 #[test]
 fn dx_003_a_repository_link_to_a_missing_path_or_heading_fails() {
     let link = format!("{REPOSITORY}docs/roadmap.md#phases");
-    for (case, to) in [
-        ("a missing path", format!("{REPOSITORY}docs/none.md")),
+    for (case, to, what) in [
+        (
+            "a missing path",
+            format!("{REPOSITORY}docs/none.md"),
+            "no docs/none.md in the repository",
+        ),
+        (
+            "a path through ..",
+            format!("{REPOSITORY}docs/../README.md"),
+            "in the repository",
+        ),
         (
             "a missing heading",
             format!("{REPOSITORY}docs/roadmap.md#none"),
+            "no heading #none in docs/roadmap.md",
         ),
     ] {
         let repo = repo();
         edit(&repo.book.join("index.html"), &link, &to);
-        let run = check(&repo);
-        assert_eq!(run.code, Some(1), "{case}:\n{}\n{}", run.stdout, run.stderr);
-        assert!(run.says("index.html"), "{case}");
+        refused_as(&repo, case, "index.html", what);
+    }
+}
+
+#[test]
+fn dx_003_a_link_of_a_scheme_other_than_https_or_mailto_fails() {
+    // The ruling 8174762907 on #726, point 4: https and mailto only.
+    for (case, link) in [
+        ("javascript", "javascript:go()"),
+        ("data", "data:text/html,x"),
+        ("http", "http://example.com/"),
+        ("ftp", "ftp://example.com/"),
+        ("from another host, any scheme", "//example.com/"),
+    ] {
+        refused_in_text(
+            case,
+            &format!("<a href=\"{link}\">x</a>"),
+            "a link of a scheme other than https or mailto",
+        );
     }
 }
 
