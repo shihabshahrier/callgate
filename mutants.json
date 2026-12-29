@@ -1,0 +1,32 @@
+[
+ [
+  "the stretch is never put back (the code before the fix)",
+  "crates/callgate/src/client_files/yaml.rs",
+  "        if current[entry.span.end..].starts_with(&between) {",
+  "        if false && current[entry.span.end..].starts_with(&between) {"
+ ],
+ [
+  "the stretch is put back whatever stands after the entry",
+  "crates/callgate/src/client_files/yaml.rs",
+  "        if current[entry.span.end..].starts_with(&between) {",
+  "        if true || current[entry.span.end..].starts_with(&between) {"
+ ],
+ [
+  "the text between stays after the stretch too",
+  "crates/callgate/src/client_files/yaml.rs",
+  "        let end = entry.span.end + between.len();",
+  "        let end = entry.span.end;"
+ ],
+ [
+  "no line feed before text added after the entry",
+  "crates/callgate/src/client_files/yaml.rs",
+  "            if !stretch.ends_with('\\n') && end < current.len() {",
+  "            if false && !stretch.ends_with('\\n') && end < current.len() {"
+ ],
+ [
+  "the refusal names the file twice and not the backup",
+  "crates/callgate-cli/src/init.rs",
+  "                        change.file.display(),\n                        change.backup.display()\n                    ),\n                )),",
+  "                        change.file.display(),\n                        change.file.display()\n                    ),\n                )),"
+ ]
+]
