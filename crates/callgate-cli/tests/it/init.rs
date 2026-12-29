@@ -7168,3 +7168,25 @@ fn con_002_gooses_enabled_on_is_read_as_goose_reads_it(#[case] written: &str, #[
         assert!(!machine.callgate_toml().exists(), "{written}");
     }
 }
+
+/// Found by `init_yaml_spans` (#17): a carriage return alone is a line break
+/// in YAML, so an entry's lines that hold one cannot be told from what
+/// follows them, here goose's own setting. The file is refused, the message
+/// says why, and nothing changes.
+#[test]
+fn con_002_a_goose_entry_with_a_lone_carriage_return_is_refused() {
+    let machine = Machine::new().with_goose(
+        "  plain:\n    type: stdio\n    cmd: plain-mcp\n    args: []\n    enabled: true\rGOOSE_TEMPERATURE: 0.5\n",
+    );
+    let original = std::fs::read(machine.goose()).expect("read");
+
+    let result = machine.init(&["--json"]);
+
+    let document = assert_failed_with(&result, "invalid_client_file");
+    let message = document["error"]["message"].as_str().expect("a message");
+    assert!(message.contains("config.yaml"), "{message}");
+    assert!(message.contains("carriage return"), "{message}");
+    assert_eq!(std::fs::read(machine.goose()).expect("read"), original);
+    assert!(machine.backups(&machine.goose()).is_empty());
+    assert!(!machine.callgate_toml().exists());
+}

@@ -1183,4 +1183,31 @@ mod tests {
         .expect("unspliced");
         assert_eq!(back, FILE);
     }
+
+    /// Found by `init_yaml_spans`: a carriage return alone is a line break
+    /// in YAML, but an entry's lines were found by their line feeds, so its
+    /// span ran on past such a break into what follows, here a top-level
+    /// key. A splice that took the entry out took that key with it (the
+    /// edit's check, which reads the result again, refused it). An entry
+    /// whose lines hold a carriage return alone is refused; CR LF is one
+    /// line break both ways, and stays.
+    #[test]
+    fn con_002_a_lone_carriage_return_in_a_yaml_entry_is_refused() {
+        for text in [
+            // The fuzz input, byte for byte after its choice byte.
+            "extensions:\r\n  e:\r\n    v: 2\rxtensions:\r\n  f:\r\n    w: [1, 2]",
+            "extensions:\n  e:\n    v: 2\rother: 1\n",
+            "extensions:\n  e:\n    v: 2 # a comment\rother: 1\n",
+            "extensions:\n  e:\r    v: 2\n",
+            "extensions:\n  e:\n    v: 2\r",
+        ] {
+            assert_eq!(
+                yaml_file(text).map(|file| file.entries.len()),
+                Err(YamlShape::Lines("e".to_owned())),
+                "{text:?}"
+            );
+        }
+        let file = yaml_file("extensions:\r\n  e:\r\n    v: 2\r\nother: 1\r\n").expect("CR LF");
+        assert_eq!(file.entries.len(), 1);
+    }
 }
