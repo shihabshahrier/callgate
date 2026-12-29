@@ -460,11 +460,15 @@ fn build(root: &Path, site: &Path) -> Outcome {
     let book = site.join("book");
     let default_theme = site.join("default-theme");
     mdbook(&["build", &utf8(site)?, "--dest-dir", &utf8(&book)?]).map_err(|e| vec![e])?;
-    // The not-found page's links resolve only at the site's root (#693).
-    let not_found = book.join("404.html");
-    if not_found.exists() {
-        fs::remove_file(&not_found).map_err(|e| vec![format!("{}: {e}", not_found.display())])?;
+    // The not-found page's links resolve only at the site's root, and
+    // `.nojekyll` is mdBook's own text, for one host (#693).
+    for left_out in ["404.html", ".nojekyll"] {
+        let path = book.join(left_out);
+        if path.exists() {
+            fs::remove_file(&path).map_err(|e| vec![format!("{}: {e}", path.display())])?;
+        }
     }
+    relink_pages(&book).map_err(|e| vec![e])?;
     mdbook(&[
         "init",
         &utf8(&default_theme)?,
@@ -476,6 +480,56 @@ fn build(root: &Path, site: &Path) -> Outcome {
     ])
     .map_err(|e| vec![e])?;
     Ok(format!("built {}", book.display()))
+}
+
+/// mdBook's `{{#toc}}` writes each page's link relative to the site's root,
+/// for a `<base>` the site refuses (its default theme sets one). So in each
+/// page below the root, the links of that list (from its `<ol
+/// class="chapter">` to the end of its `<nav>`) are made relative to the
+/// page, as the template's own links are (`path_to_root`).
+fn relink_pages(book: &Path) -> Result<(), String> {
+    for file in files(book)? {
+        let depth = file.matches('/').count();
+        if depth == 0 || !file.ends_with(".html") {
+            continue;
+        }
+        let path = book.join(&file);
+        let text = fs::read_to_string(&path).map_err(|e| format!("{file}: {e}"))?;
+        let relinked = relink(&text, &"../".repeat(depth));
+        if relinked != text {
+            fs::write(&path, relinked).map_err(|e| format!("{file}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// `html` with each relative link of its list of pages prefixed with
+/// `to_root`.
+fn relink(html: &str, to_root: &str) -> String {
+    let Some(start) = html.find("<ol class=\"chapter\"") else {
+        return html.to_string();
+    };
+    let end = html[start..]
+        .find("</nav>")
+        .map_or(html.len(), |at| start + at);
+    let mut out = String::with_capacity(html.len() + 256);
+    out.push_str(&html[..start]);
+    let mut rest = &html[start..end];
+    while let Some(at) = rest.find("href=\"") {
+        let value_at = at + "href=\"".len();
+        out.push_str(&rest[..value_at]);
+        rest = &rest[value_at..];
+        let value_end = rest.find('"').unwrap_or(rest.len());
+        let value = &rest[..value_end];
+        if !value.is_empty() && !value.starts_with('#') && is_relative(value) {
+            out.push_str(to_root);
+        }
+        out.push_str(value);
+        rest = &rest[value_end..];
+    }
+    out.push_str(rest);
+    out.push_str(&html[end..]);
+    out
 }
 
 // ---- the check ----------------------------------------------------------------------------
@@ -513,16 +567,20 @@ fn files(dir: &Path) -> Result<Vec<String>, String> {
 /// is `book.js`, `clipboard-1a2b3c4d.min.js` is `clipboard.min.js`.
 fn unhashed(path: &str) -> Option<String> {
     let (dir, name) = path.rsplit_once('/').map_or(("", path), |(d, n)| (d, n));
-    let dash = name.find('-')?;
-    let hash = name.get(dash + 1..dash + 9)?;
-    let after = name.get(dash + 9..)?;
-    (hash.bytes().all(|b| b.is_ascii_hexdigit()) && after.starts_with('.')).then(|| {
-        let plain = format!("{}{after}", &name[..dash]);
-        if dir.is_empty() {
-            plain
-        } else {
-            format!("{dir}/{plain}")
-        }
+    let dash = name.char_indices().rev().map(|(at, _)| at).find(|&at| {
+        name.as_bytes()[at] == b'-'
+            && name
+                .get(at + 1..at + 9)
+                .is_some_and(|hash| hash.bytes().all(|b| b.is_ascii_hexdigit()))
+            && name
+                .get(at + 9..)
+                .is_some_and(|after| after.starts_with('.'))
+    })?;
+    let plain = format!("{}{}", &name[..dash], &name[dash + 9..]);
+    Some(if dir.is_empty() {
+        plain
+    } else {
+        format!("{dir}/{plain}")
     })
 }
 
@@ -870,7 +928,13 @@ fn site_check(root: &Path, book: &Path, default_theme: &Path) -> Outcome {
             }
         }
         let plain = unhashed(file).unwrap_or_else(|| file.clone());
-        let mut candidates = vec![theme.join(&plain), theme.join(file)];
+        // A file mdBook renders from a theme template (`toc.js` from
+        // `toc.js.hbs`) is compared with the template.
+        let mut candidates = vec![
+            theme.join(&plain),
+            theme.join(file),
+            theme.join(format!("{plain}.hbs")),
+        ];
         if plain == "favicon.svg" {
             candidates.push(root.join(ICON));
         }
@@ -1009,7 +1073,45 @@ mod tests {
             unhashed("tomorrow-night-0123abcd.css").as_deref(),
             Some("tomorrow-night.css")
         );
+        assert_eq!(
+            unhashed("ayu-highlight-a6d15659.css").as_deref(),
+            Some("ayu-highlight.css")
+        );
         assert_eq!(unhashed("index.html"), None);
+        assert_eq!(unhashed("open-sans-v17.woff2"), None);
+    }
+
+    #[test]
+    fn dx_003_the_list_of_pages_is_made_relative_to_its_page() {
+        let html = "<nav class=\"pages\"><p><a href=\"../../index.html\">callgate</a></p>\
+                    <ol class=\"chapter\"><li><a href=\"index.html\">Home</a></li>\
+                    <li><a href=\"docs/reference/cli.html\">CLI</a></li>\
+                    <li><a href=\"https://example.com/\">x</a></li></ol></nav>\
+                    <main><a href=\"config.html\">config</a></main>";
+        let relinked = relink(html, "../../");
+        assert!(
+            relinked.contains("<a href=\"../../index.html\">Home"),
+            "{relinked}"
+        );
+        assert!(
+            relinked.contains("<a href=\"../../docs/reference/cli.html\">CLI"),
+            "{relinked}"
+        );
+        assert!(
+            relinked.contains("<a href=\"https://example.com/\">x"),
+            "{relinked}"
+        );
+        // The template's own link, before the list, and the page's text,
+        // after the list, are left as they are.
+        assert!(
+            relinked.contains("<p><a href=\"../../index.html\">callgate"),
+            "{relinked}"
+        );
+        assert!(
+            relinked.contains("<main><a href=\"config.html\">"),
+            "{relinked}"
+        );
+        assert_eq!(relink("<p>no list</p>", "../"), "<p>no list</p>");
     }
 
     #[test]
