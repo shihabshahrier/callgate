@@ -81,12 +81,15 @@ fn quickstart(dir: &Path, html: &str, extra: &[&str]) -> Run {
     fs::write(dir.join("server.py"), SERVER).expect("the stand-in");
     let page = dir.join("quickstart.html");
     fs::write(&page, html).expect("the page");
+    // These rows install nothing, so they run "from the index": without
+    // `--wheels` or `--from-index` the runner refuses to start.
     let mut args = vec![
         "quickstart".to_string(),
         "--page".into(),
         page.display().to_string(),
         "--mock".into(),
         "/bin/true".into(),
+        "--from-index".into(),
     ];
     args.extend(extra.iter().map(|a| a.to_string()));
     let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
