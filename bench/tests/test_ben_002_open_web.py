@@ -69,10 +69,12 @@ def test_ben_002_only_a_suite_on_the_open_web_list_may_ask_for_public_hosts() ->
 
 
 def test_ben_002_livemcpbench_says_public_and_mcp_universe_names_its_hosts() -> None:
+    from callgate_bench import allowlist, export
     from callgate_bench.suites import SUITES
 
     assert SUITES["livemcpbench"].egress_hosts == PUBLIC
-    assert SUITES["livemcpbench"].results_redistributable is False
+    assert allowlist.load().suites["livemcpbench"]["tool_result"] == "cut"
+    assert not export.redistributable("livemcpbench")
     assert isinstance(SUITES["mcp-universe"].egress_hosts, tuple)
 
 

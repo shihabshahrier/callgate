@@ -6886,7 +6886,7 @@ fn con_002_a_default_init_imports_claude_code_and_goose_together() {
 /// `init`.
 #[cfg(target_os = "linux")]
 fn init_capped(machine: &Machine, args: &str, limit: std::time::Duration) -> Run {
-    let mut command = assert_cmd::Command::new("/bin/sh");
+    let mut command = std::process::Command::new("/bin/sh");
     command.args([
         "-c",
         &format!(r#"ulimit -v 4194304 && exec "$0" init {args}"#),

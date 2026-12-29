@@ -613,6 +613,15 @@ def validate_record(record: dict[str, Any]) -> None:
     _to_line(record, version if version in READABLE_VERSIONS else SCHEMA_VERSION)
 
 
+def invalid_at(record: Any) -> list[str | int] | None:
+    """Where ``record`` breaks its schema, as the path to it, or ``None`` when
+    it is valid: for a caller that must not print what a record holds."""
+    version = record.get("schema_version") if isinstance(record, dict) else None
+    readable = isinstance(version, int) and version in READABLE_VERSIONS
+    error = best_match(_validator(version if readable else SCHEMA_VERSION).iter_errors(record))
+    return None if error is None else list(error.absolute_path)
+
+
 def append_result(path: str | PathLike[str], record: dict[str, Any]) -> None:
     """Validate ``record`` as the current schema and append it to the JSON
     Lines file at ``path``."""

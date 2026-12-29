@@ -585,6 +585,8 @@ The tool's server could not be started or reached, or its connection closed duri
 server_unavailable: The call to `repo__list_issues` failed: server `repo` is unavailable. callgate could not start or reach the server, or the connection closed. The call may or may not have taken effect; check before you repeat it.
 ```
 
+A server can end when a call to it is cancelled. callgate cancels a call still out at its run's wall time, and a call past the server's `timeout`, by sending the server `notifications/cancelled`; a server that does not survive that ends. callgate starts it again at the next call, and the calls that were out to it fail with `server_unavailable` and may or may not have taken effect (#691). If it happens again, give a slow server more time, with a longer `[execute.limits] wall_ms` or its `timeout`, or send it fewer calls at once, with its `concurrency`.
+
 It also covers a server whose tool listing is over one of callgate's listing limits (`listing_too_large`, #162; data.md, "Listing limits"). callgate does not offer such a server's tools, so a call to one is refused before anything is sent: the call was not sent, and cannot have taken effect. `details` is `{"server", "cause": "listing_too_large", "limit"}`, where `limit` is the `[limits]` key the listing went over (`listing_mb`, `listing_tools`, `tool_description_kb` or `tool_schema_kb`), or `message` when one message of the listing was over the MCP transport's 16 MiB bound.
 
 ```text
