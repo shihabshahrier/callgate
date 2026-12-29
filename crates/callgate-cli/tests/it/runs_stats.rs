@@ -583,6 +583,7 @@ async fn app_009_the_signs_of_fatigue_are_counted() {
         ("expired", 100, "ann"),
         ("denied", 100, "bob"),
         ("approved", 9_000, "ann"),
+        ("approved", 9_000, "ann"),
         ("denied", 100, "ann"),
         ("approved", 9_000, "ann"),
         ("approved", 9_000, "ann"),
@@ -590,13 +591,18 @@ async fn app_009_the_signs_of_fatigue_are_counted() {
     .into_iter()
     .enumerate()
     {
-        let (run, id) = (format!("run_{}", 9 - n), format!("apr_{n}"));
-        j.asked_run(&run, T0, (&id, response, ms, approver));
+        let (run, id) = (format!("run_{}", (n * 3 + 1) % 10), format!("apr_{n}"));
+        let answer = (id.as_str(), response, ms, approver);
+        j.asked_run(&run, T0, answer);
+        if n == 5 {
+            // Recorded by a second process too: still one approval.
+            j.answered(&run, 1, answer);
+        }
     }
     let said = j.store().await.json(&[]);
     assert_eq!(
         said["fatigue"],
-        json!({"approved_under_2s": 2, "longest_approval_row": 3}),
+        json!({"approved_under_2s": 2, "longest_approval_row": 4}),
         "{said:#}"
     );
 }
@@ -617,7 +623,18 @@ async fn app_009_a_grants_calls_are_counted_across_runs() {
             .decision(run, 2, &covered)
             .end(run);
     }
+    // A revocation has a chain of its own, which is no run's.
+    j.entry(
+        "grt_1",
+        "grant_revoked",
+        &json!({"at_ms": T0, "grant_id": "grt_1", "revoker": "ann"}),
+    );
     let journal = j.store().await;
+    let runs = journal.json(&[])["runs"].clone();
+    assert_eq!(
+        (&runs["total"], &runs["chain_broken"]),
+        (&json!(3), &json!(0))
+    );
     assert_eq!(
         journal.json(&[])["grants"],
         json!({"given": 1, "covered_none": 0,
@@ -890,7 +907,9 @@ async fn app_009_a_hundred_thousand_runs_are_read_in_bounded_time_and_memory() {
                     let run = format!("run_{n:06}");
                     let at = T0 + n as u64;
                     match (n % 100, n % 4) {
-                        (0, _) => {
+                        // The last denial is left out, so the longest row
+                        // is the journal's last 49 approvals.
+                        (0, _) if n != RUNS - 100 => {
                             let id = format!("apr_{n}");
                             j.asked_run(&run, at, (&id, "denied", 3_000, "ann"));
                         }
@@ -981,8 +1000,8 @@ async fn app_009_a_hundred_thousand_runs_are_read_in_bounded_time_and_memory() {
     let said: Value = serde_json::from_str(&said).expect("JSON");
     assert_eq!(said["runs"]["total"], RUNS);
     assert_eq!(said["requests"]["total"], RUNS / 4);
-    assert_eq!(said["requests"]["denied"], RUNS / 100);
-    assert_eq!(said["fatigue"]["longest_approval_row"], 24);
+    assert_eq!(said["requests"]["denied"], RUNS / 100 - 1);
+    assert_eq!(said["fatigue"]["longest_approval_row"], 49);
     assert_eq!(said["runs"]["refused_at_preview"], RUNS / 100);
     assert_eq!(said["runs"]["too_many_denials"], RUNS / 100);
     assert_eq!(said["grants"]["calls_covered"]["total"], RUNS / 100);
