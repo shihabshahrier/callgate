@@ -383,7 +383,8 @@ def test_ben_004_a_link_that_breaks_ends_the_round_in_the_container(tmp_path, mo
     async def run() -> None:
         # The host is gone once the first attempt is announced.
         await side.host.write(None)
-        await side.round.run_model(None, 5)
+        # A round that goes on would wait for that host for ever.
+        await asyncio.wait_for(side.round.run_model(None, 5), 20)
 
     with pytest.raises(runner_module.RoundError, match="the link to the host broke"):
         asyncio.run(run())
