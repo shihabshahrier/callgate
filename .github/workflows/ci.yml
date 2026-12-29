@@ -56,8 +56,8 @@ jobs:
           status=0; cargo xtask package verify with/*.tgz > said.txt 2>&1 || status=$?
           cat said.txt
           test "$status" = 1
-          test "$(grep -c '^  ' said.txt)" = 1
-          grep '^  ' said.txt | grep -q 'unmeasured-prompts'
+          test "$(grep -c '^  with/' said.txt)" = 1
+          grep '^  with/' said.txt | grep -q 'unmeasured-prompts'
       - name: Build without the feature and pack
         run: |
           cargo build --release --locked -p callgate-cli -p callgate-schema --target "$TARGET"
