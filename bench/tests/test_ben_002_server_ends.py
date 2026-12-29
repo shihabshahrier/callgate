@@ -410,6 +410,11 @@ def test_ben_002_a_client_that_closes_the_relays_output_is_kept_as_a_stop_of_its
         "stopped_by": "output_closed",
         "events": ["output_closed", "SIGTERM"],
     }
+    # And the runner reads that end as the relay's.
+    from callgate_bench.runner import server_ends
+
+    (entry,) = server_ends({SERVER: tmp_path / f"{STEM}.jsonl"})
+    assert entry["ended"] is not None and entry["ended"]["stopped_by"] == "output_closed", entry
 
 
 def test_ben_002_two_stop_signals_in_a_row_still_end_the_relay_with_its_servers_end(
@@ -693,7 +698,9 @@ def test_ben_002_an_end_not_of_the_relays_shape_is_null(tmp_path: Path, end: Any
         {**START, "server_pid": 0},
         {**START, "started_at": "1000.5"},
         {**START, "started_at": True},
-        {**START, "started_at": -1},
+        {**START, "started_at": -1.0},
+        {**START, "started_at": 1000},
+        {**START, "started_at": 10**400},
     ],
     ids=[
         "a list",
@@ -706,6 +713,8 @@ def test_ben_002_an_end_not_of_the_relays_shape_is_null(tmp_path: Path, end: Any
         "a start time as text",
         "a start time as a boolean",
         "a negative start time",
+        "a start time as a whole number",
+        "a start time too large for a float",
     ],
 )
 def test_ben_002_a_start_not_of_the_relays_shape_has_a_null_start_and_end(
@@ -816,3 +825,37 @@ def test_ben_002_a_record_with_servers_builds_and_checks_and_its_raw_file_stays_
     assert record["servers"] == kept, record
     assert kept["path"] not in files_of(out), sorted(files_of(out))
     assert run_cli("publish", "check", out).code == 0
+
+
+def _returns_at_once(call: Any) -> Any:
+    """``call()``'s value, or a failed row when it has not returned in 5 s."""
+    got: list[Any] = []
+    worker = threading.Thread(target=lambda: got.append(call()), daemon=True)
+    worker.start()
+    worker.join(5)
+    if not got:
+        pytest.fail("server_ends did not return within 5 s")
+    return got[0]
+
+
+def test_ben_002_a_named_pipe_under_an_end_files_name_gives_a_null_at_once(
+    tmp_path: Path,
+) -> None:
+    # The delta read 8170773329's note, made a change (8170805118): a server
+    # run as a plain process knows its relay's pid and can put one there.
+    from callgate_bench.runner import server_ends
+
+    os.mkfifo(tmp_path / "calls-a.100.end.jsonl")
+    (entry,) = _returns_at_once(lambda: server_ends({"a": tmp_path / "calls-a.jsonl"}))
+    assert (entry["start"], entry["ended"]) == (None, None), entry
+
+
+def test_ben_002_a_link_under_a_tails_name_gives_no_tail(tmp_path: Path) -> None:
+    from callgate_bench.runner import server_ends
+
+    keep(tmp_path, 100, START, END)
+    elsewhere = tmp_path / "elsewhere.txt"
+    elsewhere.write_text("not the server's\n", encoding="utf-8")
+    (tmp_path / "calls-a.100.stderr.txt").symlink_to(elsewhere)
+    (entry,) = _returns_at_once(lambda: server_ends({"a": tmp_path / "calls-a.jsonl"}))
+    assert entry["ended"] == END and entry["stderr_tail"] is None, entry
