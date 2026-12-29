@@ -8162,7 +8162,7 @@ fn con_002_undo_keeps_a_block_scalar_that_ends_a_run_of_goose_servers(
 #[test]
 fn con_002_a_goose_entry_ending_in_a_flow_list_on_its_own_lines_is_taken_out_whole() {
     const BEFORE: &str = "# goose's settings\nGOOSE_PROVIDER: anthropic\nextensions:\n";
-    const TRACKER: &str = "  tracker:\n    type: stdio\n    name: tracker\n    cmd: tracker-mcp\n    enabled: true\n    args: [\n      \"--all\",\n      \"--quiet\"\n    ]\n";
+    const TRACKER: &str = "  tracker:\n    type: stdio\n    name: tracker\n    cmd: tracker-mcp\n    enabled: true\n    args: [\n      \"--all\",\n      \"--quiet\"\n      ]\n";
     const KEPT: &str = "  carnet:\n    type: stdio\n    name: carnet\n    cmd: carnet-mcp\n    args: []\n    enabled: false\n";
     let original = format!("{BEFORE}{TRACKER}{KEPT}");
     let machine = Machine::new();
@@ -8178,7 +8178,7 @@ fn con_002_a_goose_entry_ending_in_a_flow_list_on_its_own_lines_is_taken_out_who
     let text = std::fs::read_to_string(machine.goose()).expect("read");
     assert!(text.starts_with(BEFORE) && text.ends_with(KEPT), "{text}");
     assert!(
-        !text.contains("--quiet") && !text.contains("    ]\n"),
+        !text.contains("--quiet") && !text.contains("      ]\n"),
         "{text}"
     );
     let undone = machine.init(&["--undo"]);
