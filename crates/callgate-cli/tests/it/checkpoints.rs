@@ -59,7 +59,8 @@ use serde_json::{Map, Value, json};
 use tokio::process::{Child, Command};
 
 /// The most one call, one script or one exit may take: a hang bound only,
-/// inside nextest's 300 s for a test. A call that waits for something that
+/// inside nextest's 300 s for a test (600 s for the row of two `serve`s,
+/// which makes many). A call that waits for something that
 /// never comes, such as a lock the test holds, meets it at any size, and
 /// none that is only slow on a loaded machine does (#736).
 const LIMIT: Duration = Duration::from_secs(240);
