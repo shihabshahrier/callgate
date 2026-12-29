@@ -7284,3 +7284,286 @@ fn con_002_the_secret_of_a_goose_header_with_an_env_keys_name_is_described_as_it
         );
     }
 }
+
+// --- goose: the architect's read of #718 at 5b35c027 (8172812761, 8172932587) ----------
+
+/// Item 1: a `uri` that names an `envs` entry whose value is a secret by
+/// today's rule (four characters or more) stops that server's import with
+/// `invalid_server`. The message names the server, `uri` and the entry, never
+/// the value, and says to write the value into the `uri` in goose's file or
+/// to send it in a header: callgate.toml is a project file, and a URL in it
+/// is not a secret. A shorter value is filled in, as today.
+#[rstest::rstest]
+#[case::two_characters("eu", false)]
+#[case::three_characters("eu1", false)]
+#[case::four_characters("wxyz", true)]
+#[case::a_key("sk-live-CANARY-0123456789", true)]
+fn con_002_a_goose_uri_naming_an_envs_entry_that_is_a_secret_stops_the_import(
+    #[case] value: &str,
+    #[case] refused: bool,
+) {
+    let machine = Machine::new().with_goose(&format!(
+        "  remote-tools:\n    type: streamable_http\n    name: remote-tools\n    uri: \"https://example.com/mcp?key=${{API_KEY}}\"\n    envs: {{API_KEY: \"{value}\"}}\n    enabled: true\n"
+    ));
+    let before = std::fs::read(machine.goose()).expect("read");
+
+    let result = machine.init(&["--json"]);
+
+    if refused {
+        let document = assert_failed_with(&result, "invalid_server");
+        let message = document["error"]["message"].as_str().expect("a message");
+        assert!(
+            message.contains("remote-tools")
+                && message.contains("`uri`")
+                && message.contains("`API_KEY`")
+                && message.contains("header"),
+            "{message}"
+        );
+        assert!(
+            !result.stdout.contains(value) && !result.stderr.contains(value),
+            "the value was printed"
+        );
+        assert_eq!(std::fs::read(machine.goose()).expect("read"), before);
+        assert!(!machine.callgate_toml().exists());
+    } else {
+        assert_eq!(result.code, Some(0), "{}", result.stderr);
+        assert_eq!(
+            servers(&machine.callgate_toml())["remote-tools"]["url"],
+            format!("https://example.com/mcp?key={value}")
+        );
+    }
+}
+
+/// Item 2: the text goose's references fill has the field's own bound, 64
+/// KiB, checked while it is built. A `uri` or a header whose references
+/// would fill it past that stops the import with the field's "longer than
+/// 64 KiB", naming the server and the field, and nothing changes. Each file
+/// here is far below every bound; only its filled text is past 64 KiB.
+#[rstest::rstest]
+#[case::uri("uri")]
+#[case::header("headers.X-Big")]
+fn con_002_a_goose_field_filled_past_its_bound_stops_the_import(#[case] field: &str) {
+    let fields = if field == "uri" {
+        // 32,000 references of two characters to a value of three.
+        format!(
+            "    uri: \"https://example.com/mcp?r={}\"\n    envs: {{R: abc}}\n",
+            "$R".repeat(32_000)
+        )
+    } else {
+        // 200 references to a value of 400 characters.
+        format!(
+            "    uri: \"https://example.com/mcp\"\n    headers: {{X-Big: \"{}\"}}\n    envs: {{K: {}}}\n",
+            "$K".repeat(200),
+            "k".repeat(400)
+        )
+    };
+    let machine = Machine::new().with_goose(&format!(
+        "  remote-tools:\n    type: streamable_http\n    name: remote-tools\n{fields}    enabled: true\n"
+    ));
+    let before = std::fs::read(machine.goose()).expect("read");
+
+    let result = machine.init(&["--json"]);
+
+    let document = assert_failed_with(&result, "invalid_server");
+    let message = document["error"]["message"].as_str().expect("a message");
+    assert!(
+        message.contains("remote-tools")
+            && message.contains(&format!("`{field}`"))
+            && message.contains("64 KiB"),
+        "{message}"
+    );
+    assert_eq!(std::fs::read(machine.goose()).expect("read"), before);
+    assert!(!machine.callgate_toml().exists());
+}
+
+/// Item 3, and item 6 of 8172932587 for an entry under this id: an entry
+/// `init` leaves as it is, under the id `callgate`, where `init` writes its
+/// own. It is goose's own `builtin` or `platform` extension, an `sse` one,
+/// or one whose `type` goose v1.64.0 does not have or that has none. `init`
+/// stops before it writes anything, with `invalid_client_file` naming the
+/// file, the server and what the entry is, as for a disabled one, and not
+/// with the re-read's "plain layout". The dry run stops the same way.
+#[rstest::rstest]
+#[case::builtin(
+    "    type: builtin\n    bundled: true\n    enabled: true\n",
+    "`builtin`"
+)]
+#[case::platform(
+    "    type: platform\n    bundled: true\n    enabled: true\n",
+    "`platform`"
+)]
+#[case::sse(
+    "    type: sse\n    uri: \"https://old.example/sse\"\n    enabled: true\n",
+    "`sse`"
+)]
+#[case::unknown_type("    type: frontend\n    enabled: true\n", "`frontend`")]
+#[case::no_type("    cmd: other-mcp\n    args: []\n    enabled: true\n", "no `type`")]
+fn con_002_a_goose_entry_init_leaves_under_the_id_callgate_stops_init(
+    #[case] body: &str,
+    #[case] said: &str,
+) {
+    let original = format!(
+        "{GOOSE_BEFORE}  callgate:\n    name: callgate\n{body}{GOOSE_SERVERS}{GOOSE_AFTER}"
+    );
+    let machine = Machine::new();
+    write_text(&machine.goose(), &original);
+
+    let dry = machine.init(&["--dry-run", "--json"]);
+    let result = machine.init(&["--json"]);
+
+    for run in [&dry, &result] {
+        let document = assert_failed_with(run, "invalid_client_file");
+        let message = document["error"]["message"].as_str().expect("a message");
+        assert!(
+            message.contains("config.yaml")
+                && message.contains("server `callgate`")
+                && message.contains(said),
+            "{message}"
+        );
+        assert!(!message.contains("plain layout"), "{message}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(machine.goose()).expect("read"),
+        original
+    );
+    assert!(machine.backups(&machine.goose()).is_empty());
+    assert!(!machine.callgate_toml().exists());
+}
+
+/// Item 4: `--undo` restores every file or none. When goose's servers
+/// changed since `init`, the refusal names goose's file, says the other
+/// clients' files were not restored either, and says that `--undo` restores
+/// them once goose's servers are put back by hand; nothing changes. Once
+/// goose's file holds its servers again, `--undo` restores the others.
+#[test]
+fn con_002_a_refused_undo_says_the_other_clients_files_were_not_restored_either() {
+    let machine = Machine::new().with_claude_code().with_goose(GOOSE_SERVERS);
+    let originals = machine.client_files();
+    let goose_original = std::fs::read(machine.goose()).expect("read");
+    let imported = machine.init(&[]);
+    assert_eq!(imported.code, Some(0), "{}", imported.stderr);
+    let rewired = machine.client_files();
+    let goose_rewired = std::fs::read_to_string(machine.goose()).expect("read");
+    let edited = goose_rewired.replacen("--stdio", "--stdout", 1);
+    assert_ne!(edited, goose_rewired);
+    std::fs::write(machine.goose(), &edited).expect("the user edits goose's servers");
+
+    let undone = machine.init(&["--undo", "--json"]);
+
+    let document = assert_failed_with(&undone, "servers_changed");
+    let message = document["error"]["message"].as_str().expect("a message");
+    assert!(message.contains("config.yaml"), "{message}");
+    assert!(
+        message.contains(".claude.json") && message.contains(".mcp.json"),
+        "the other clients' files are not named: {message}"
+    );
+    assert!(message.contains("not restored either"), "{message}");
+    assert!(
+        message.contains("by hand") && message.contains("--undo"),
+        "{message}"
+    );
+    assert_eq!(machine.client_files(), rewired);
+    assert_eq!(
+        std::fs::read_to_string(machine.goose()).expect("read"),
+        edited
+    );
+
+    // goose's servers put back by hand, as its backup has them.
+    std::fs::write(machine.goose(), &goose_original).expect("put back");
+    let again = machine.init(&["--undo"]);
+
+    assert_eq!(again.code, Some(0), "{}", again.stderr);
+    assert_eq!(machine.client_files(), originals);
+}
+
+/// Item 5: goose reads YAML 1.1, where U+0085, U+2028 and U+2029 end a
+/// line, and callgate's reader YAML 1.2, where they do not. In a comment
+/// inside an entry, one of them starts a line of goose's own (here its
+/// setting `GOOSE_TEMPERATURE`) that `init` would take out with the entry. A
+/// file that holds any of the three is refused with `invalid_client_file`,
+/// naming the file and the line, and nothing changes.
+#[rstest::rstest]
+#[case::next_line('\u{85}')]
+#[case::line_separator('\u{2028}')]
+#[case::paragraph_separator('\u{2029}')]
+fn con_002_a_goose_file_with_a_yaml_1_1_line_break_is_refused(#[case] mark: char) {
+    let machine = Machine::new().with_goose(&format!(
+        "  plain:\n    type: stdio\n    cmd: plain-mcp\n    args: []\n    enabled: true # note{mark}GOOSE_TEMPERATURE: 0.5\n"
+    ));
+    let original = std::fs::read_to_string(machine.goose()).expect("read");
+    let line = line_of(&original, &mark.to_string());
+
+    let result = machine.init(&["--json"]);
+
+    let document = assert_failed_with(&result, "invalid_client_file");
+    let message = document["error"]["message"].as_str().expect("a message");
+    assert!(message.contains("config.yaml"), "{message}");
+    assert!(message.contains(&format!("line {line}")), "{message}");
+    assert!(message.contains("line break"), "{message}");
+    assert_eq!(
+        std::fs::read_to_string(machine.goose()).expect("read"),
+        original
+    );
+    assert!(machine.backups(&machine.goose()).is_empty());
+    assert!(!machine.callgate_toml().exists());
+}
+
+/// Item 6 (8172932587): an entry whose `type` goose v1.64.0 does not have,
+/// that has none, or whose `type` is not text, stays in goose's file as it
+/// is, whatever its `enabled` says. It is not imported and not listed as
+/// skipped. One warning names it, with its type or what is wrong with it,
+/// and says callgate did not import it and that if goose runs it, its calls
+/// do not pass through callgate. The run goes on: the file's other servers
+/// and Claude Code's are imported, and `--undo` gives goose's file back.
+#[rstest::rstest]
+#[case::unknown_enabled("    type: frontend\n    enabled: true\n", "`frontend`")]
+#[case::unknown_disabled(
+    "    type: inline_python\n    code: print(1)\n    enabled: false\n",
+    "`inline_python`"
+)]
+#[case::no_type("    cmd: other-mcp\n    args: []\n    enabled: true\n", "no `type`")]
+#[case::type_not_text(
+    "    type: [stdio]\n    cmd: other-mcp\n    args: []\n    enabled: true\n",
+    "not text"
+)]
+fn con_002_a_goose_entry_of_a_type_goose_does_not_have_stays_and_is_warned_about(
+    #[case] body: &str,
+    #[case] said: &str,
+) {
+    let other = format!("  other:\n    name: other\n{body}");
+    let original = format!("{GOOSE_BEFORE}{other}{GOOSE_SERVERS}{GOOSE_AFTER}");
+    let machine = Machine::new().with_claude_code();
+    write_text(&machine.goose(), &original);
+
+    let result = machine.init(&["--json"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let servers = servers(&machine.callgate_toml());
+    assert!(!servers.contains_key("other"), "{servers:?}");
+    assert_eq!(servers["filesystem"]["command"], "npx");
+    assert_eq!(servers["remote-tools"]["url"], "https://example.com/mcp");
+    let text = std::fs::read_to_string(machine.goose()).expect("read");
+    assert_goose_entry_alone(&text, &[other.as_str()], &machine.callgate_toml());
+    let document = document(&result);
+    assert!(
+        document["skipped"]
+            .as_array()
+            .is_none_or(|skipped| skipped.is_empty()),
+        "{document}"
+    );
+    let named: Vec<String> = warnings(&document)
+        .into_iter()
+        .filter(|w| w.contains("`other`"))
+        .collect();
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert!(named[0].contains(said), "{}", named[0]);
+    assert!(named[0].contains("not import"), "{}", named[0]);
+    assert!(named[0].contains("through callgate"), "{}", named[0]);
+
+    let undone = machine.init(&["--undo"]);
+    assert_eq!(undone.code, Some(0), "{}", undone.stderr);
+    assert_eq!(
+        std::fs::read_to_string(machine.goose()).expect("read"),
+        original
+    );
+}
