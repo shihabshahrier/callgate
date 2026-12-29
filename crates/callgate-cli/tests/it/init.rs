@@ -7217,3 +7217,70 @@ fn con_002_a_goose_entry_that_ends_with_a_block_scalar_is_imported() {
     assert_eq!(undo.code, Some(0), "{}", undo.stderr);
     assert_eq!(std::fs::read(machine.goose()).expect("read"), original);
 }
+
+/// The reviewer's second read of #718 (finding 1): a header that holds an
+/// `env_keys` name beside other text becomes one secret, the whole value
+/// with that name filled in, as goose sends it. The line that says to add it
+/// says so, naming the header and the name; only where the secret is that
+/// name's value alone (a header that is only the name, or the token after
+/// `Bearer `) does it ask for the value given to goose. No value is printed.
+#[rstest::rstest]
+#[case::token_prefix(
+    "Authorization",
+    "token ${GITHUB_TOKEN}",
+    "GITHUB_TOKEN",
+    "the whole value of the header `Authorization`"
+)]
+#[case::key_prefix(
+    "X-Api-Key",
+    "key-$SHOP_KEY",
+    "SHOP_KEY",
+    "the whole value of the header `X-Api-Key`"
+)]
+#[case::bearer_prefix(
+    "Authorization",
+    "Bearer app-${TOKEN}",
+    "TOKEN",
+    "the token after `Bearer ` in the header `Authorization`"
+)]
+#[case::bearer_alone(
+    "Authorization",
+    "Bearer ${TOKEN}",
+    "TOKEN",
+    "the value you gave goose for it"
+)]
+#[case::name_alone(
+    "X-Api-Key",
+    "${ SHOP_KEY }",
+    "SHOP_KEY",
+    "the value you gave goose for it"
+)]
+fn con_002_the_secret_of_a_goose_header_with_an_env_keys_name_is_described_as_it_is_sent(
+    #[case] header: &str,
+    #[case] value: &str,
+    #[case] key: &str,
+    #[case] described: &str,
+) {
+    let machine = Machine::new().with_goose(&format!(
+        "  remote-tools:\n    type: streamable_http\n    uri: \"https://example.com/mcp\"\n    headers: {{\"{header}\": \"{value}\"}}\n    env_keys: [{key}]\n    enabled: true\n"
+    ));
+
+    let result = machine.init(&["--json"]);
+
+    let document = assert_failed_with(&result, "secret_missing");
+    let message = document["error"]["message"].as_str().expect("a message");
+    let lines: Vec<&str> = message
+        .lines()
+        .filter(|line| line.contains("callgate secrets set remote-tools-"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{message}");
+    assert!(lines[0].contains(described), "{}", lines[0]);
+    assert!(lines[0].contains(&format!("`{key}`")), "{}", lines[0]);
+    if described != "the value you gave goose for it" {
+        assert!(
+            !lines[0].contains("the value you gave goose for it"),
+            "{}",
+            lines[0]
+        );
+    }
+}
