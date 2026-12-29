@@ -384,7 +384,7 @@ diagnostics = "null"
 "usage.server_tool_use.web_search_requests" = "number"
 "usage.server_tool_use.web_fetch_requests" = "number"
 "usage.service_tier" = { one_of = ["standard", "priority", "batch"] }
-"usage.inference_geo" = { one_of = ["global", "us", "not_available"] }
+"usage.inference_geo" = { one_of = ["global", "us"] }
 "usage.speed" = { one_of = ["standard", "fast"] }
 
 [block.anthropic.text]
