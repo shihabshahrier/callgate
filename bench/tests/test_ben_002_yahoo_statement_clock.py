@@ -189,6 +189,20 @@ def test_ben_002_a_statement_request_with_two_period2_fields_is_matched_only_exa
         _replay(tmp_path, entries, later)
 
 
+def test_ben_002_a_statement_request_with_a_fragment_is_matched_only_exactly(
+    tmp_path: Path, network_guard
+) -> None:
+    # The statement shape refuses a fragment, as #687's does (8170104260 on
+    # #717): such a URL is served as recorded and not on a later day.
+    from callgate_bench.suites.base import GradeError
+
+    fragment = "#statement"
+    entries = [_entry(_url() + fragment)]
+    assert _replay(tmp_path, entries, _url() + fragment).status_code == 200
+    with pytest.raises(GradeError, match="which the recording does not hold"):
+        _replay(tmp_path, entries, _url(period2=RECORDED + DAY) + fragment)
+
+
 def test_ben_002_a_statement_request_with_another_body_is_still_missing(
     tmp_path: Path, network_guard
 ) -> None:
