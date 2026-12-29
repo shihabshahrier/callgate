@@ -91,7 +91,7 @@ def finish(proc: subprocess.Popen[bytes]) -> tuple[int, bytes]:
     readers = [
         threading.Thread(target=read, args=(name, stream), daemon=True)
         for name, stream in (("stdout", proc.stdout), ("stderr", proc.stderr))
-        if stream is not None
+        if stream is not None and not stream.closed
     ]
     for reader in readers:
         reader.start()
@@ -384,6 +384,34 @@ def test_ben_002_a_server_that_closed_its_output_and_was_then_ended_by_a_stop_ke
     }
 
 
+def test_ben_002_a_client_that_closes_the_relays_output_is_kept_as_a_stop_of_its_own(
+    tmp_path: Path,
+) -> None:
+    # The delta read 8170595997, change 1: callgate closes its end of the
+    # relay's stdout while the server still runs and writes, then stops the
+    # group. That is not the server's output ending.
+    writes = python(
+        "import sys, time\n"
+        "sys.stdout.write('{\"ready\": true}\\n'); sys.stdout.flush()\n"
+        "while True:\n"
+        "    sys.stdout.write('{}\\n'); sys.stdout.flush(); time.sleep(0.01)\n"
+    )
+    proc = relay(tmp_path, writes)
+    assert proc.stdout is not None
+    assert bounded(proc.stdout.readline) == b'{"ready": true}\n'
+    proc.stdout.close()
+    time.sleep(0.5)
+    os.kill(proc.pid, signal.SIGTERM)
+    code, err = finish(proc)
+    assert code == 128 + signal.SIGTERM, (code, err.decode(errors="replace")[-600:])
+    assert ended(tmp_path) == {
+        "exit_code": None,
+        "signal": signal.SIGTERM,
+        "stopped_by": "output_closed",
+        "events": ["output_closed", "SIGTERM"],
+    }
+
+
 def test_ben_002_two_stop_signals_in_a_row_still_end_the_relay_with_its_servers_end(
     tmp_path: Path,
 ) -> None:
@@ -612,6 +640,9 @@ def test_ben_002_a_start_whose_relay_kept_no_whole_end_has_a_null_end(tmp_path: 
         {**END, "events": ["SIGTERM"] * 17},
         {**END, "stderr_bytes": -1},
         {**END, "stderr_bytes": "4"},
+        {**END, "stopped_by": "SIGTERM"},
+        {**END, "stopped_by": None},
+        {**END, "stopped_by": "input_closed", "events": ["output_ended", "input_closed"]},
     ],
     ids=[
         "a list",
@@ -636,6 +667,9 @@ def test_ben_002_a_start_whose_relay_kept_no_whole_end_has_a_null_end(tmp_path: 
         "more than 16 events",
         "negative stderr bytes",
         "stderr bytes as text",
+        "a stop that is not the first event",
+        "no stop where the first event is one",
+        "a stop where the output ended first",
     ],
 )
 def test_ben_002_an_end_not_of_the_relays_shape_is_null(tmp_path: Path, end: Any) -> None:
