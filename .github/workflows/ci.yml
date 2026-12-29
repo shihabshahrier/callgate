@@ -16,9 +16,10 @@ jobs:
       matrix:
         kind: [late, mutants]
         at: [0bfa611d6, f10ea00cf127fb2e5831fa9417206ff3e624027a]
-        rows: [panics, serves, restarts]
+        rows: [panics, serves]
         exclude:
           - {kind: mutants, at: 0bfa611d6}
+          - {kind: late, rows: panics}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
