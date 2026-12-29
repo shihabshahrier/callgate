@@ -79,6 +79,23 @@ def test_dx_004_the_hash_changes_only_with_a_variant_that_is_not_the_default(
     assert compact.config_hash != before.config_hash
 
 
+def test_dx_004_what_a_round_of_the_default_hashes_does_not_name_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """So a round that ran before there were variants keeps its hash: what is
+    hashed has no part that was not there."""
+    from callgate_bench import config as module
+
+    hashed: list[dict[str, Any]] = []
+    real = module.config_hash
+    monkeypatch.setattr(module, "config_hash", lambda c: hashed.append(c) or real(c))
+    _load(tmp_path / "none", conditions=["C2"])
+    _load(tmp_path / "default", {"prompt": "default"}, conditions=["C2"])
+    _load(tmp_path / "compact", {"prompt": "compact"}, conditions=["C2"])
+    assert "callgate" not in hashed[0] and "callgate" not in hashed[1]
+    assert hashed[2] == {**hashed[0], "callgate": {"prompt": "compact"}}
+
+
 def test_dx_004_a_round_without_callgate_takes_no_variant(tmp_path: Path) -> None:
     """Nothing in C1 or C4 reads it, so a round of those alone that names one
     measures something else than its file says."""
