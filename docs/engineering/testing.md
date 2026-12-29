@@ -259,7 +259,7 @@ debug = false
 
 | Pipeline | Trigger | Jobs |
 |---|---|---|
-| `ci` | Pull request (drafts too), push to `main`, dispatch | build (test archive, binaries, doctests); test, bench and bench serial shards; fmt; clippy (`-D warnings`), join-errors, check-fuzz; fuzz build; cargo-deny (bans, licenses, sources), worker-deps, schema-deps; advisories (below); conformance and the harnesses' lint; protected-path differential; zizmor; dco; changelog; pass. On `main` and a dispatch, after pass: macOS arm64 and Windows x64, and release-depth |
+| `ci` | Pull request (drafts too), push to `main`, dispatch | build (test archive, binaries, doctests); test, bench and bench serial shards; fmt; clippy (`-D warnings`), join-errors, check-fuzz, search-eval; fuzz build; cargo-deny (bans, licenses, sources), worker-deps, schema-deps; advisories (below); conformance and the harnesses' lint; protected-path differential; zizmor; dco; changelog; pass. On `main` and a dispatch, after pass: macOS arm64 and Windows x64, and release-depth |
 | `nightly` | Manual dispatch only: where the nightly runs each night is the owner's open question (#621). By hand on the box until the box schedule exists (#83) | Fuzz targets (30 min each; one allow-listed result line per target, nothing the fuzzer prints or writes, #621), full mutation run (weekly), coverage, performance benchmarks against budgets |
 | `release` | Manual dispatch | See [release.md](release.md) |
 
@@ -288,12 +288,20 @@ cargo test --doc --workspace                  # doctests (nextest does not run t
 cargo xtask mcp-conformance                   # official MCP conformance, both revisions
 cargo xtask bench-check                       # G7 benches against their budgets (box only)
 cargo xtask check-fuzz                        # every UntrustedParser has a fuzz target (I6)
+cargo xtask search-eval --check               # recall of the catalog's search against its baseline (DIS-005)
 cargo +nightly-2026-10-31 fuzz run <target> fuzz/corpus/<target> fuzz/seeds/<target> -- -max_total_time=300   # one fuzz target, 5 minutes
 cargo mutants -p callgate-policy --in-diff origin/main
 cargo llvm-cov nextest --workspace --lcov --output-path lcov.info
 ```
 
 `cargo xtask ci [--base <rev>]` runs the `ci` workflow's pull-request checks on this machine, in its job order: no committed pending snapshots, fmt, clippy, `cargo insta test` with the nextest `ci` profile (tests, doctests and snapshots), cargo-deny, the advisories (reported apart from the other checks, with whether the change from `<rev>` touches dependencies), the bench harness tests and lint, zizmor, the DCO script's lint and tests and the DCO check of `<rev>..HEAD`, and both changelog checks. It runs every step even after one fails. For each step it prints `ok` or `FAIL`, the command and the time, and for a failing step the end of its output. The full output of each step is in `target/xtask-ci/`. It exits non-zero if any step failed or the tree has uncommitted or untracked changes.
+
+`cargo xtask search-eval` (DIS-005) gives recall@5 and recall@10 of the catalog's search, the one `search_tools` calls, over LiveMCPBench's vendored tools and tasks (`bench/suites/livemcpbench`). `--json` prints the report as JSON.
+- **What the numbers mean.** The queries are whole tasks, not what a model types into `search_tools`. The numbers compare two commits, and say little about how well a model finds a tool.
+- **What counts.** A task's labels name tools and no server, so a tool of that name counts on any server. A task that names a tool outside the corpus is left out, and the report lists it.
+- **What fails.** `--check` compares with `bench/search/baseline.json`. It fails when recall fell by more than 2 points, and when the two are not comparable: other data (by SHA-256), other counts, or a file that is missing, too large or not in the expected shape. A subset of fewer than 50 queries is reported and not compared, since one query can move it by more than 2 points.
+- **Where it runs.** On every pass, in the `clippy` job, with no path condition; in `cargo xtask ci`; and in the macOS job.
+- **Moving the baseline.** Only on purpose, in a commit of its own that gives the old and new numbers and the reason: `cargo xtask search-eval --json > bench/search/baseline.json`. A rise does not move it by itself; the check says that it rose.
 
 `cargo xtask bench-check` builds `callgate-worker` in release mode and runs the `callgate` crate's criterion benches `gate_overhead`, `tier0_latency` and `gate_check` (`crates/callgate/benches/`, through the facade's `bench` feature).
 - **What they measure.** `gate_overhead` times `Calls::call` for one allowed call against an in-process downstream server that answers at once (`mock_alone` is the same call straight to that server, and is subtracted), with the default `[journal] durability = "process"`. It also times the call with `durability = "fsync"`, which `bench-check` reports as `gate_overhead_fsync` with no budget (decision on #122), and with telemetry on, exporting to an in-process collector that answers every export, which `bench-check` reports as `gate_overhead_telemetry` against the gate's own budget (JRN-006, criterion 6). `tier0_latency` runs a one-call script through `execute_code` on a warm pool, minus the same call through passthrough. `gate_check` times `Gate::check` alone on a call that carries its labels, against 200 rules that all apply to its tool, with a decision log that keeps nothing (GAT-003). Every rule reads the call's arguments; 120 read its labels too, and 80 (40%) read only arguments, so label tests cannot decide them: p99, and p50, under 100 µs. Its `labels` (reported as `label_resolution`) times a call's labels resolved from 100 operator entries and 10 `when` entries: p99, and p50, under 50 µs.
