@@ -48,8 +48,6 @@ YAHOO_RATE_LIMITED = "Too Many Requests. Rate limited. Try after a while."
 class McpUniverse(Suite):
     name = "mcp-universe"
     parts = ("servers",)
-    # Yahoo Finance's data: never redistributed (ruling 8010989528, point 3).
-    results_redistributable = False
     # What its yfinance server reaches: the hosts the pilot's attempts
     # reached, as ruled (8010989528, point 5).
     egress_hosts = (
@@ -244,9 +242,23 @@ class McpUniverse(Suite):
             except GradeError:
                 raise
             except Exception as error:
+                if replay.missing:
+                    # The miss is the cause; what the grader did with it
+                    # comes after (#714).
+                    raise GradeError(
+                        f"mcp-universe: the recording does not hold {len(replay.missing)} of the"
+                        f" grader's requests, the first {replay.missing[0]}; the grader then"
+                        f" failed: {error}"
+                    ) from error
                 raise GradeError(
                     f"mcp-universe: the grader failed on the recording: {error}"
                 ) from error
+        if replay.unread:
+            # A grader that could not read has not graded (#700).
+            names = ", ".join(sorted(set(replay.unread)))
+            raise GradeError(
+                f"mcp-universe: the grader read what the replayed response does not have: {names}"
+            )
         if replay.missing:
             raise GradeError(
                 f"mcp-universe: the recording does not hold {len(replay.missing)} of the grader's"

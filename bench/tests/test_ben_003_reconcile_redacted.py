@@ -31,7 +31,15 @@ def _received(arguments: Any = ARGUMENTS) -> list[dict[str, Any]]:
 
 
 def _journal(verdict: str = "allow", **digest: str) -> list[dict[str, Any]]:
-    call = {"tool": "fs.read_file", "redacted": True, "decision": {"verdict": verdict}, **digest}
+    # An allowed call answered `ok`, and a refused one with no result.
+    result = {"status": "ok"} if verdict == "allow" else None
+    call = {
+        "tool": "fs.read_file",
+        "redacted": True,
+        "decision": {"verdict": verdict},
+        "result": result,
+        **digest,
+    }
     return [{"calls": [call]}]
 
 

@@ -181,6 +181,31 @@ async fn con_003_a_killed_stdio_server_is_restarted_on_the_next_call() {
     within(dispatcher.shutdown()).await;
 }
 
+/// #691: a stdio server that prints a line that is not JSON on its stdout,
+/// before each result, as MCP-Universe's `yfinance` server does on an error.
+/// callgate drops the line (rmcp logs it at `debug` only: "Ignoring
+/// unparsable incoming message"), the call gets the server's answer, and the
+/// connection stays: no code, no restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_003_a_line_on_a_servers_stdout_that_is_not_json_is_dropped() {
+    let mock = github_scenario(|s| {
+        s.stdout_before_results = Some("Error: getting the issue: not found".into());
+    });
+    let dispatcher = Dispatcher::new(vec![stdio_config("github", &mock)]).expect("a valid config");
+
+    let first = get_issue(&dispatcher, 1)
+        .await
+        .expect("the first call is answered");
+    let second = get_issue(&dispatcher, 2)
+        .await
+        .expect("the second call is answered");
+
+    assert_eq!(first.structured_content, Some(issue()));
+    assert_eq!(second.structured_content, Some(issue()));
+    assert_eq!(mock.pids().len(), 1, "the server was started again");
+    within(dispatcher.shutdown()).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn con_003_a_crash_during_a_call_fails_that_call_without_retrying_it() {
     let mock = github_scenario(|s| {

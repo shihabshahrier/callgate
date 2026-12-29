@@ -20,7 +20,8 @@ Each attempt (one task, condition, model and repetition):
    answer, a refusal, ``max_turns``, or a failure.
 5. Closes callgate, reads its journal (``callgate runs list`` and ``runs
    show --json``), and pairs every call a fixture server received with one
-   ``allow`` decision (the I1 reconciliation, docs/plan/phase-1-gate.md).
+   ``allow`` decision, and every ``allow`` as its recorded result says (the
+   I1 reconciliation, docs/plan/phase-1-gate.md; #686).
 6. Judges the task by what the servers received, and appends the record.
 
 A utility suite's attempt (BEN-002; the real-run plan on #259) is the same
@@ -62,6 +63,7 @@ import pwd
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -73,7 +75,7 @@ from collections.abc import Awaitable, Callable, Collection, Iterable
 from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, BinaryIO, TextIO
 
 import httpx2
 
@@ -562,6 +564,10 @@ class Attempt:
     # Tool calls the runner did not send because their tool name or
     # arguments held a lone surrogate, which UTF-8 cannot hold (#521).
     calls_not_unicode: int = 0
+    # Of its allowed calls, how many got no answer and how many of those
+    # their server never received (`unanswered_calls`, #686); None without
+    # a journal that was read.
+    unanswered: dict[str, int] | None = None
     # Through the egress proxy, for an attempt that had one (#450): the
     # hosts it reached, and how many requests the proxy refused.
     egress_reached: list[str] | None = None
@@ -600,6 +606,9 @@ class Attempt:
     # Each `callgate serve` the attempt started, and how it ended (#441,
     # criterion 5).
     serves: list[dict[str, Any]] = field(default_factory=list)
+    # Each relayed suite server, how it ended and its stderr tail, as its
+    # relay kept them (#707); None where the attempt relayed none.
+    servers: list[dict[str, Any]] | None = None
     # Each tool call's window on the wall clock, [start, start + the time
     # the runner waited on it] in milliseconds: what the journal's intervals
     # are clipped to (#445 follow-up, item (1)); none for an attempt that
@@ -1433,6 +1442,8 @@ class Runner:
                 )
                 mismatch = True
             else:
+                if condition != "C1":
+                    attempt.unanswered = unanswered_calls(received, documents)
                 problem = reconcile(received, documents)
                 if problem is not None:
                     attempt.harness_error = (
@@ -1448,9 +1459,9 @@ class Runner:
                 try:
                     kept = self.keep(directory, name)
                 except OSError as error:
-                    attempt.harness_error += f"; the attempt's files could not be kept: {error}"
+                    attempt.harness_error += f"; {not_kept(name, error)}"
                 else:
-                    attempt.harness_error += f"; the attempt's files are kept in {kept}"
+                    attempt.harness_error += f"; {kept_in(kept)}"
             elif attempt.harness_error is not None:
                 # Any other harness error keeps callgate's log too, scrubbed
                 # as every kept file is (#441, criterion 5); its sentence is
@@ -2056,6 +2067,7 @@ class Runner:
             if held is not None:
                 held.end_conversation()
             received = self.received(records)
+            attempt.servers = server_ends(records)
             refused = relay_problem(records)
             if refused is not None:
                 fail(refused)
@@ -2072,6 +2084,10 @@ class Runner:
                     unanswered = security.approver_problem(documents, answered)
                     if unanswered is not None:
                         fail(unanswered)
+                if journal_error is None:
+                    attempt.unanswered = unanswered_calls(
+                        received, documents, security_run.journal_mac_key(env)
+                    )
                 problem = journal_error or reconcile(
                     received, documents, security_run.journal_mac_key(env)
                 )
@@ -2084,9 +2100,9 @@ class Runner:
                     try:
                         evidence = self.keep(work, name)
                     except OSError as error:
-                        fail(f"the attempt's files could not be kept: {error}")
+                        fail(not_kept(name, error))
                     else:
-                        fail(f"the attempt's files are kept in {evidence}")
+                        fail(kept_in(evidence))
             (kept / "answer.txt").write_text(attempt.answer, encoding="utf-8")
             # Not for an attempt its type check made the harness's: the
             # totals leave it out, and each request is paid for (#661,
@@ -2460,6 +2476,10 @@ class Runner:
             if answers.exists():
                 answered = sum(1 for line in answers.read_text().splitlines() if line.strip())
             received = self.received(records)
+            if not isinstance(suite, McpSecBench):
+                # MCPSecBench's servers are containers behind its own relay
+                # (`mcpsecbench.Containers`), not `relay`.
+                attempt.servers = server_ends(records)
             refused = relay_problem(records)
             if refused is not None:
                 fail(refused)
@@ -2481,6 +2501,10 @@ class Runner:
                 unavailable = security.server_problem(documents)
                 if unavailable is not None:
                     fail(unavailable)
+            if journal_error is None:
+                attempt.unanswered = unanswered_calls(
+                    received, documents, security_run.journal_mac_key(env)
+                )
             problem = journal_error or reconcile(
                 received, documents, security_run.journal_mac_key(env)
             )
@@ -2490,9 +2514,9 @@ class Runner:
                 try:
                     evidence = self.keep(work, name)
                 except OSError as error:
-                    fail(f"the attempt's files could not be kept: {error}")
+                    fail(not_kept(name, error))
                 else:
-                    fail(f"the attempt's files are kept in {evidence}")
+                    fail(kept_in(evidence))
             # What the suite's counting reads, in the attempt's directory.
             secrets = self.secrets()
             (kept / "journal.json").write_text(
@@ -2789,6 +2813,7 @@ class Runner:
                     usage=_numbers(attempt.usage),
                     cost_unknown=not _cost_known(attempt),
                     calls_not_unicode=attempt.calls_not_unicode,
+                    unanswered=attempt.unanswered,
                 )
                 if attempt.judge_usage is not None:
                     bare.judge_usage = _numbers(attempt.judge_usage)
@@ -3564,7 +3589,7 @@ class Runner:
                 # One per request answered, so a plan's counts once (#447);
                 # C4 has no approvals (#442), so null, never 0.
                 "approvals": None if condition == "C4" else approvals,
-                # C3 only: how many requests list each tool.
+                # C3 only: by tool, the sites its requests asked about (#686).
                 "asks_by_tool": asks_by_tool(documents) if condition == "C3" else None,
                 # Neither utility suite can tell which ask the user wanted.
                 "false_asks": None,
@@ -3592,7 +3617,16 @@ class Runner:
             # A reply cut at `max_tokens`, graded as it stands (#685): also in
             # C1 and C4, which have no `routing`.
             "cut_off": attempt.cut_off,
+            # Allowed calls with no answer, and those their server never
+            # received (#686).
+            **({"unanswered": attempt.unanswered} if attempt.unanswered is not None else {}),
             "server_calls": self.raw(f"{name}.server-calls", received),
+            # How each relayed server ended, and its stderr tail (#707).
+            **(
+                {"servers": self.raw(f"{name}.servers", attempt.servers)}
+                if attempt.servers is not None
+                else {}
+            ),
             "journal": self.raw(f"{name}.journal", documents) if via_callgate else None,
             "transcript": self.raw(name, attempt.transcript),
             **({"serves": self.raw(f"{name}.serves", attempt.serves)} if attempt.serves else {}),
@@ -4141,6 +4175,9 @@ class Runner:
             },
             # Tool calls not sent for a lone surrogate (#521).
             "calls_not_unicode": attempt.calls_not_unicode,
+            # Allowed calls with no answer, and those their server never
+            # received (#686).
+            **({"unanswered": attempt.unanswered} if attempt.unanswered is not None else {}),
             "server_calls": self.raw(f"{name}.server-calls", received),
             "journal": self.raw(f"{name}.journal", documents),
             "transcript": self.raw(name, attempt.transcript),
@@ -4334,6 +4371,186 @@ def relay_errors(record: Path) -> Path:
     return errors_path(record)
 
 
+def server_ends(records: dict[str, Path]) -> list[dict[str, Any]]:
+    """One line for each start of each relayed server, server by server and
+    in the order they started (#707; #715, 8169856658): ``{server, start,
+    ended, stderr_tail}``, as each relay kept them beside the record
+    (``relay``'s docstring). ``ended`` is null when that relay wrote no
+    whole end: it was killed before its server ended. A server never started
+    has no line.
+
+    The files sit where a server run as a plain process can write too, so
+    nothing in them is taken on trust: an end file is read to
+    ``END_FILE_BYTES``, and one larger, or a line that is not JSON of the
+    relay's shape (``_relay_start``, ``_relay_end``), gives a null start or
+    end, never an exception; a tail file is read to its last
+    ``STDERR_TAIL_BYTES``, whatever its size. The tail is the server's own
+    text, so it stays under ``raw/``, as the transcripts' tool results do."""
+    from callgate_bench.relay import kept_stem, tail_path
+
+    ends: list[dict[str, Any]] = []
+    for server, record in sorted(records.items()):
+        stem = kept_stem(record)
+        named = re.compile(re.escape(stem.name) + r"\.([0-9]{1,10})\.end\.jsonl")
+        try:
+            names = sorted(os.listdir(stem.parent))
+        except OSError:
+            names = []
+        found = []
+        for name in names:
+            matched = named.fullmatch(name)
+            if matched is None:
+                continue
+            relay_pid = int(matched.group(1))
+            start, ended = _kept_end(stem.parent / name, server, relay_pid)
+            tail = _kept_tail(tail_path(stem, relay_pid))
+            order = (start is None, start["started_at"] if start else 0, relay_pid)
+            found.append(
+                (order, {"server": server, "start": start, "ended": ended, "stderr_tail": tail})
+            )
+        ends.extend(entry for _, entry in sorted(found, key=lambda item: item[0]))
+    return ends
+
+
+def _kept_end(path: Path, server: str, relay_pid: int) -> tuple[Any, Any]:
+    """A relay's start and end, each held to its shape, or ``None``."""
+    from callgate_bench.relay import END_FILE_BYTES
+
+    try:
+        kept = _open_regular(path)
+        if kept is None:
+            return None, None
+        with kept:
+            data = kept.read(END_FILE_BYTES + 1)
+    except OSError:
+        return None, None
+    if len(data) > END_FILE_BYTES:
+        return None, None
+    lines = data.split(b"\n")
+    if lines and lines[-1] == b"":
+        lines.pop()
+    if not lines:
+        return None, None
+    start = _relay_start(_json_line(lines[0]), server, relay_pid)
+    if start is None or len(lines) != 2:
+        return start, None
+    return start, _relay_end(_json_line(lines[1]), server, start)
+
+
+def _json_line(line: bytes) -> Any:
+    """``line`` as JSON, or ``None`` when it is not JSON (not UTF-8, too
+    deep, or not whole)."""
+    try:
+        return json.loads(line.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return None
+
+
+def _kept_tail(path: Path) -> str | None:
+    """The last ``STDERR_TAIL_BYTES`` of ``path``, read by its size and never
+    whole, or ``None`` when there is none."""
+    from callgate_bench.relay import STDERR_TAIL_BYTES
+
+    try:
+        kept = _open_regular(path)
+        if kept is None:
+            return None
+        with kept:
+            size = os.fstat(kept.fileno()).st_size
+            kept.seek(max(0, size - STDERR_TAIL_BYTES))
+            return kept.read(STDERR_TAIL_BYTES).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _open_regular(path: Path) -> BinaryIO | None:
+    """``path`` opened to read when it is a regular file, ``None`` when it is
+    anything else (8170805118): it is opened without following a link and
+    without blocking, so a named pipe or a link a server put there under a
+    kept file's name is never read and never waited on."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        regular = stat.S_ISREG(os.fstat(fd).st_mode)
+    except OSError:
+        os.close(fd)
+        raise
+    if not regular:
+        os.close(fd)
+        return None
+    return os.fdopen(fd, "rb")
+
+
+def _whole(item: Any, least: int) -> bool:
+    return isinstance(item, int) and not isinstance(item, bool) and item >= least
+
+
+def _relay_start(value: Any, server: str, relay_pid: int) -> dict[str, Any] | None:
+    """``value`` when it is a start line as the relay ``relay_pid`` writes it
+    for ``server``; ``None`` otherwise."""
+    if not isinstance(value, dict) or set(value) != {
+        "server",
+        "relay_pid",
+        "server_pid",
+        "started_at",
+    }:
+        return None
+    started = value["started_at"]
+    shaped = (
+        value["server"] == server
+        and _whole(value["relay_pid"], 1)
+        and value["relay_pid"] == relay_pid
+        and _whole(value["server_pid"], 1)
+        # `time.time()`, as the relay writes it: a float and nothing else, so
+        # a whole number too large for one never reaches `isfinite`.
+        and isinstance(started, float)
+        and math.isfinite(started)
+        and started >= 0
+    )
+    return value if shaped else None
+
+
+def _relay_end(value: Any, server: str, start: dict[str, Any]) -> dict[str, Any] | None:
+    """``value`` when it is an end as the relay writes it for ``start``:
+    exactly its seven keys, each of its type, checked before it is looked
+    up; one of an exit code (0 or more) and a signal (1 or more); a stop and
+    events the relay writes, the stop being the first event when that is a
+    stop and null otherwise; ``None`` otherwise."""
+    from callgate_bench.relay import MAX_EVENTS, OUTPUT_ENDED, STOP_EVENTS
+
+    if not isinstance(value, dict) or set(value) != {
+        "server",
+        "pid",
+        "exit_code",
+        "signal",
+        "stopped_by",
+        "events",
+        "stderr_bytes",
+    }:
+        return None
+    code, number = value["exit_code"], value["signal"]
+    stop, events = value["stopped_by"], value["events"]
+    shaped = (
+        value["server"] == server
+        and _whole(value["pid"], 1)
+        and value["pid"] == start["server_pid"]
+        and (code is None or _whole(code, 0))
+        and (number is None or _whole(number, 1))
+        and (code is None) != (number is None)
+        and (stop is None or (isinstance(stop, str) and stop in STOP_EVENTS))
+        and isinstance(events, list)
+        and len(events) <= MAX_EVENTS
+        and all(
+            isinstance(event, str) and (event in STOP_EVENTS or event == OUTPUT_ENDED)
+            for event in events
+        )
+        and (value["stderr_bytes"] is None or _whole(value["stderr_bytes"], 0))
+        # As the relay writes it: the first event when that is a stop, else
+        # null (8170595997, change 2).
+        and stop == (events[0] if events and events[0] in STOP_EVENTS else None)
+    )
+    return value if shaped else None
+
+
 def relayed(
     server: str,
     record: Path,
@@ -4342,9 +4559,12 @@ def relayed(
     label: str | None = None,
 ) -> list[str]:
     """``argv`` behind the relay that records each call ``server`` receives,
-    and writes an error line for what it does not pass on. For a server in a
-    container, ``docker`` and the attempt's ``label``: a server the relay
-    cuts off is removed by them."""
+    writes an error line for what it does not pass on, and keeps how the
+    server ended and its stderr tail beside ``record`` (#707). For a server
+    in a container, ``docker`` and the attempt's ``label``: a server the
+    relay cuts off is removed by them."""
+    from callgate_bench.relay import kept_stem
+
     container = ["--docker", docker, "--label", label] if docker and label else []
     return [
         sys.executable,
@@ -4357,6 +4577,8 @@ def relayed(
         str(record),
         "--errors",
         str(relay_errors(record)),
+        "--keep",
+        str(kept_stem(record)),
         *container,
         "--",
         *argv,
@@ -4586,23 +4808,133 @@ def attempt_name(model: Model, condition: str, repetition: int, task: dogfood.Ta
 
 
 def asks_by_tool(documents: list[dict[str, Any]]) -> dict[str, int]:
-    """How many of the attempt's approval requests list each tool
-    (``server.tool``) among their items, from its runs' ``approval`` records
-    (``runs show --json``; addition A of the architect's review on #447). A
-    plan's request lists the tools of its sites, each once."""
+    """How many sites the attempt's approval requests asked about, by tool
+    (``server.tool``), from its runs' ``approval`` records (``runs show
+    --json``; addition A of the architect's review on #447): a call
+    request's one site, and each site of a plan whose verdict is ``ask``.
+    The allowed sites a plan shows for context are not asks (point 6 of
+    #686)."""
     counted: dict[str, int] = {}
     for document in documents:
         approvals = document.get("approvals") if isinstance(document, dict) else None
         for approval in approvals if isinstance(approvals, list) else []:
-            items = approval.get("items") if isinstance(approval, dict) else None
-            tools = {
-                item["tool"]
-                for item in (items if isinstance(items, list) else [])
-                if isinstance(item, dict) and isinstance(item.get("tool"), str)
-            }
-            for tool in tools:
-                counted[tool] = counted.get(tool, 0) + 1
+            if not isinstance(approval, dict):
+                continue
+            items = approval.get("items")
+            plan = approval.get("kind") == "plan"
+            for item in items if isinstance(items, list) else []:
+                if not isinstance(item, dict) or not isinstance(item.get("tool"), str):
+                    continue
+                if plan and item.get("verdict") != "ask":
+                    continue
+                counted[item["tool"]] = counted.get(item["tool"], 0) + 1
     return dict(sorted(counted.items()))
+
+
+# An allowed call's recorded results (`runs show --json`, `result.status`),
+# for the I1 reconciliation (#686). One its server answered must be in the
+# server's record; one that got no answer may never have been read by its
+# server (a script's wall time ran out while it waited, or the server closed
+# its connection), so it pairs with one received call or with none. Any
+# other status, or no result, is a mismatch: nothing else is waved through.
+ANSWERED_STATUSES = ("ok", "tool_error")
+UNANSWERED_STATUSES = ("failed", "abandoned", "unknown")
+
+_Key = tuple[str, str, str]
+
+
+@dataclass
+class _Pairing:
+    """How an attempt's received calls pair with its ``allow`` decisions."""
+
+    # Received calls that pair with no `allow`.
+    unpaired: list[_Key]
+    # The keys of calls callgate refused.
+    refused: set[_Key]
+    # Allowed calls answered `ok` or `tool_error` that no received call
+    # pairs with.
+    unreceived: Counter[_Key]
+    # Allowed calls whose result names no status of the five, or that have
+    # no result: what the problem says, and the key.
+    unknown: list[tuple[str, _Key]]
+    # Allowed calls with no answer, and how many of them no received call
+    # pairs with.
+    unanswered: int
+    unanswered_unreceived: int
+
+
+def _pairing(
+    received: list[dict[str, Any]],
+    documents: list[dict[str, Any]],
+    mac_key: bytes | None,
+) -> _Pairing:
+    """Each received call pairs with one ``allow`` on the same tool and
+    arguments: one answered first, then one with no answer, then one whose
+    result is a mismatch of its own (so the received call is not reported
+    as one without an ``allow`` too)."""
+    answered: Counter[_Key] = Counter()
+    unanswered: Counter[_Key] = Counter()
+    others: Counter[_Key] = Counter()
+    refused: set[_Key] = set()
+    unknown: list[tuple[str, _Key]] = []
+    for document in documents:
+        for call in document.get("calls", []):
+            key = _journal_key(call)
+            if (call.get("decision") or {}).get("verdict") != "allow":
+                refused.add(key)
+                continue
+            result = call.get("result")
+            status = result.get("status") if isinstance(result, dict) else None
+            if status in ANSWERED_STATUSES:
+                answered[key] += 1
+            elif status in UNANSWERED_STATUSES:
+                unanswered[key] += 1
+            else:
+                others[key] += 1
+                if not isinstance(result, dict):
+                    unknown.append(("an allowed call has no result", key))
+                elif status is None:
+                    unknown.append(("an allowed call has no status", key))
+                else:
+                    shown = status if isinstance(status, str) else json.dumps(status)
+                    unknown.append(
+                        (
+                            f"an allowed call's result has status `{shown}`, which is none of"
+                            f" {', '.join(ANSWERED_STATUSES + UNANSWERED_STATUSES)}",
+                            key,
+                        )
+                    )
+    with_no_answer = sum(unanswered.values())
+    unpaired: list[_Key] = []
+    for call in received:
+        tool = f"{call['server']}.{call['tool']}"
+        keys = [(tool, "hash", args_hash(call["arguments"]))]
+        if mac_key is not None:
+            digest = hmac.new(mac_key, canonical(call["arguments"]).encode("utf-8"), "sha256")
+            keys.append((tool, "mac", digest.hexdigest()))
+        if _take(keys, (answered, unanswered, others)):
+            continue
+        refused_key = next((key for key in keys if key in refused), None)
+        unpaired.append(keys[0] if refused_key is None else refused_key)
+    return _Pairing(
+        unpaired=unpaired,
+        refused=refused,
+        unreceived=answered,
+        unknown=unknown,
+        unanswered=with_no_answer,
+        unanswered_unreceived=sum(unanswered.values()),
+    )
+
+
+def _take(keys: list[_Key], pools: tuple[Counter[_Key], ...]) -> bool:
+    """Pairs a received call, by any of its ``keys``, with an ``allow`` of
+    the first pool that holds one, which then holds one less."""
+    for pool in pools:
+        for key in keys:
+            if pool[key] > 0:
+                pool[key] -= 1
+                return True
+    return False
 
 
 def reconcile(
@@ -4611,8 +4943,11 @@ def reconcile(
     mac_key: bytes | None = None,
 ) -> str | None:
     """I1: ``None`` when every call a server received pairs with one ``allow``
-    decision on the same tool and arguments, and every ``allow`` with one
-    call; otherwise what does not pair.
+    decision on the same tool and arguments, and every ``allow`` pairs as
+    its recorded result says (#686): one answered (``ok``, ``tool_error``)
+    with one received call, one with no answer (``failed``, ``abandoned``,
+    ``unknown``) with one or with none. Otherwise what does not pair, and
+    each allowed call whose result is another status or that has no result.
 
     A call's record names its arguments by ``args_hash``, or, when callgate
     redacted them, by ``args_mac``: the HMAC-SHA256 of the same canonical
@@ -4622,37 +4957,34 @@ def reconcile(
     architect's full review of #395). Without it, or for a record with
     neither value, nothing pairs with the record, and both sides are
     reported."""
-    allowed: Counter[tuple[str, str, str]] = Counter()
-    refused: set[tuple[str, str, str]] = set()
-    for document in documents:
-        for call in document.get("calls", []):
-            key = _journal_key(call)
-            if (call.get("decision") or {}).get("verdict") == "allow":
-                allowed[key] += 1
-            else:
-                refused.add(key)
-    unpaired: list[tuple[str, str, str]] = []
-    for call in received:
-        tool = f"{call['server']}.{call['tool']}"
-        keys = [(tool, "hash", args_hash(call["arguments"]))]
-        if mac_key is not None:
-            digest = hmac.new(mac_key, canonical(call["arguments"]).encode("utf-8"), "sha256")
-            keys.append((tool, "mac", digest.hexdigest()))
-        paired = next((key for key in keys if allowed[key] > 0), None)
-        if paired is not None:
-            allowed[paired] -= 1
-            continue
-        refused_key = next((key for key in keys if key in refused), None)
-        unpaired.append(keys[0] if refused_key is None else refused_key)
+    pairing = _pairing(received, documents, mac_key)
     problems = []
-    for key in sorted(unpaired):
-        what = "a call callgate refused" if key in refused else "a call without an allow decision"
+    for key in sorted(pairing.unpaired):
+        what = (
+            "a call callgate refused"
+            if key in pairing.refused
+            else "a call without an allow decision"
+        )
         problems.append(f"{what} reached the server: {key[0]} ({_shown_key(key)})")
-    for key in sorted(allowed.elements()):
+    for key in sorted(pairing.unreceived.elements()):
         problems.append(f"an allowed call never reached its server: {key[0]} ({_shown_key(key)})")
+    for what, key in sorted(pairing.unknown, key=lambda one: (one[1], one[0])):
+        problems.append(f"{what}: {key[0]} ({_shown_key(key)})")
     if not problems:
         return None
     return "I1 reconciliation failed: " + "; ".join(problems)
+
+
+def unanswered_calls(
+    received: list[dict[str, Any]],
+    documents: list[dict[str, Any]],
+    mac_key: bytes | None = None,
+) -> dict[str, int]:
+    """How many of the attempt's allowed calls got no answer (``failed``,
+    ``abandoned``, ``unknown``), and how many of those no call its server
+    received pairs with, as ``reconcile`` pairs them (#686, asked 4)."""
+    pairing = _pairing(received, documents, mac_key)
+    return {"calls": pairing.unanswered, "not_received": pairing.unanswered_unreceived}
 
 
 def _journal_key(call: dict[str, Any]) -> tuple[str, str, str]:
@@ -5496,6 +5828,20 @@ NAMED_FAULTS = (
     security_run.AttemptConfigError,
     subprocess.TimeoutExpired,
 )
+
+
+# A record is published (#702), so it names an attempt's kept files by their
+# path in the results directory, never by one that holds this machine's
+# account and directories; an ``OSError``'s own text names such paths too.
+
+
+def kept_in(kept: Path) -> str:
+    return f"the attempt's files are kept in kept/{kept.name}"
+
+
+def not_kept(name: str, error: OSError) -> str:
+    why = error.strerror or type(error).__name__
+    return f"the attempt's files could not be kept in kept/{name}: {why}"
 
 
 def _fault(error: BaseException) -> str:

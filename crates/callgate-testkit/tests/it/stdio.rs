@@ -895,3 +895,63 @@ async fn adds_its_list_result_fields_to_every_listing() {
     }
     stop(&mut child, client).await;
 }
+
+/// #692 (OPS-004), criterion 7: a mock in a container of its own listens on
+/// another address than loopback, and then only for the host name it is
+/// given; the default is unchanged.
+#[rstest]
+#[case::no_host(&["--http", "0.0.0.0:0"], "--http-host")]
+#[case::no_http(&["--http-host", "mock"], "--http")]
+#[case::not_an_address(&["--http", "mock:80", "--http-host", "mock"], "--http")]
+#[case::empty_host(&["--http", "0.0.0.0:0", "--http-host", ""], "--http-host")]
+fn ops_004_a_wider_address_needs_a_host_name(#[case] args: &[&str], #[case] needle: &str) {
+    let (code, stderr) = run_scenario(r#"{"name": "x"}"#, args);
+
+    assert_eq!(code, Some(2), "{stderr}");
+    let error = stderr.lines().next().unwrap_or_default();
+    assert!(error.contains(needle), "{stderr}");
+}
+
+/// #692 (OPS-004), criterion 7: it answers a request for that host, and
+/// refuses one for any other, as it does on loopback.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ops_004_a_mock_on_a_wider_address_answers_to_its_host_name() {
+    let mock = StdioMock::new(&github_scenario());
+    let mut child = mock
+        .command()
+        .args(["--http", "0.0.0.0:0", "--http-host", "mock"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn");
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().expect("stdout")).lines();
+    let first = tokio::time::timeout(LIMIT, lines.next_line())
+        .await
+        .expect("the URL line")
+        .expect("read")
+        .expect("a line");
+    let port = first
+        .strip_prefix("listening http://0.0.0.0:")
+        .and_then(|rest| rest.strip_suffix("/mcp"))
+        .expect("listening http://0.0.0.0:<port>/mcp");
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-11-25", "capabilities": {},
+        "clientInfo": {"name": "t", "version": "0"}}})
+    .to_string();
+    let client = reqwest::Client::new();
+    let mut statuses = Vec::new();
+    for host in [format!("mock:{port}"), format!("other:{port}")] {
+        let response = client
+            .post(format!("http://127.0.0.1:{port}/mcp"))
+            .header("host", host)
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(body.clone())
+            .send()
+            .await
+            .expect("an answer");
+        statuses.push(response.status().as_u16());
+    }
+    assert_eq!(statuses, [200, 403]);
+}

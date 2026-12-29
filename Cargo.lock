@@ -717,6 +717,7 @@ dependencies = [
  "rmcp",
  "rpassword",
  "rstest",
+ "rustix",
  "serde_json",
  "sha2 0.11.1",
  "sqlx",
@@ -737,6 +738,7 @@ dependencies = [
  "nix",
  "seccompiler",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -905,12 +907,14 @@ dependencies = [
  "callgate-proto",
  "futures-util",
  "insta",
+ "libc",
  "opentelemetry-proto",
  "proptest",
  "prost",
  "reqwest",
  "rmcp",
  "rstest",
+ "seccompiler",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -2914,6 +2918,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]
@@ -6146,6 +6151,7 @@ dependencies = [
 name = "xtask"
 version = "0.0.1"
 dependencies = [
+ "base64 0.23.1",
  "callgate-gate",
  "callgate-journal",
  "callgate-policy",
@@ -6157,6 +6163,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "webpki-root-certs",
 ]
 
 [[package]]

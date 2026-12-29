@@ -14,6 +14,10 @@
 //! mock-mcp-server --scenario github.json --record calls.jsonl --http 127.0.0.1:0
 //! ```
 //!
+//! `--http <address>:<port> --http-host <name>` listens on another address
+//! than loopback, for a mock in a container of its own (#692), and answers
+//! requests for that host name only.
+//!
 //! With `--http` it prints `listening <url>` on its first stdout line and
 //! serves until its stdin closes. On Unix the process also exits when its
 //! parent does, so a mock never outlives the test (or the callgate) that
@@ -25,6 +29,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Write as _;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -54,6 +59,17 @@ pub struct Scenario {
     /// stdio only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crash: Option<Crash>,
+    /// Exit the process with this code, 1 to 255, when a `tools/call` arrives
+    /// after the process has received a `notifications/cancelled`: a server
+    /// whose session ends on a cancellation, as MCP-Universe's `yfinance`
+    /// server's can (#691), which the next call finds gone. Over stdio only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crash_after_cancel: Option<i32>,
+    /// A line written to stdout before each `tools/call` result, over stdio
+    /// only: a server that prints what is not JSON on its stdio transport,
+    /// as MCP-Universe's `yfinance` server does on an error (#691).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout_before_results: Option<String>,
     /// Environment variables whose SHA-256 (or absence) is recorded at start.
     #[serde(default)]
     pub record_env: Vec<String>,
@@ -314,6 +330,13 @@ impl Scenario {
                 crash.exit_code
             ));
         }
+        if let Some(code) = self.crash_after_cancel
+            && !(1..=255).contains(&code)
+        {
+            return Err(format!(
+                "scenario: `crash_after_cancel` must be 1 to 255, not {code}"
+            ));
+        }
         let mut builder = MockServer::builder(self.name.clone())
             .tools_from_json(Value::Array(self.tools.clone()))
             .map_err(|e| format!("scenario: tools: {e}"))?;
@@ -401,12 +424,14 @@ pub async fn run_mock_process(args: Vec<String>) -> ExitCode {
     let mut scenario_path = None;
     let mut record_path = None;
     let mut http = None;
+    let mut http_host = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--scenario" => scenario_path = args.next(),
             "--record" => record_path = args.next(),
             "--http" => http = args.next(),
+            "--http-host" => http_host = args.next(),
             other => return usage(&format!("unknown argument {other:?}")),
         }
     }
@@ -426,16 +451,23 @@ pub async fn run_mock_process(args: Vec<String>) -> ExitCode {
     };
     if http.is_some()
         && (scenario.crash.is_some()
+            || scenario.crash_after_cancel.is_some()
+            || scenario.stdout_before_results.is_some()
             || scenario.freeze_after_calls.is_some()
             || scenario.list_result.is_some()
             || scenario.list_result_last_page.is_some()
             || scenario.list_changed_with_each_listing)
     {
         return usage(
-            "`crash`, `freeze_after_calls`, `list_result`, `list_result_last_page` and \
-             `list_changed_with_each_listing` work over stdio only, not with --http",
+            "`crash`, `crash_after_cancel`, `stdout_before_results`, `freeze_after_calls`, \
+             `list_result`, `list_result_last_page` and `list_changed_with_each_listing` work \
+             over stdio only, not with --http",
         );
     }
+    let http = match http_listener(http, http_host) {
+        Ok(http) => http,
+        Err(error) => return usage(error),
+    };
     exit_when_orphaned();
     let file = match std::fs::OpenOptions::new()
         .create(true)
@@ -483,13 +515,27 @@ pub async fn run_mock_process(args: Vec<String>) -> ExitCode {
         true,
     ));
 
-    if let Some(address) = http {
-        return serve_http(&server, &address).await;
+    if let Some((address, host)) = http {
+        return serve_http(&server, address, host).await;
     }
-    let on_call: Option<CallHook> = scenario.crash.clone().map(|crash| {
+    let crash = scenario.crash.clone();
+    let after_cancel = scenario.crash_after_cancel;
+    // This process's own requests: a restarted server starts with none.
+    let recorder = server.recorder().clone();
+    let on_call: Option<CallHook> = (crash.is_some() || after_cancel.is_some()).then(|| {
         let hook: CallHook = Arc::new(move |calls: u64| {
-            if calls > crash.after_calls {
+            if let Some(crash) = &crash
+                && calls > crash.after_calls
+            {
                 std::process::exit(crash.exit_code);
+            }
+            if let Some(code) = after_cancel
+                && recorder
+                    .requests()
+                    .iter()
+                    .any(|request| request.method == "notifications/cancelled")
+            {
+                std::process::exit(code);
             }
         });
         hook
@@ -498,6 +544,7 @@ pub async fn run_mock_process(args: Vec<String>) -> ExitCode {
         fields: scenario.list_result.clone().unwrap_or_default(),
         last_page: scenario.list_result_last_page.clone(),
         notify: scenario.list_changed_with_each_listing,
+        before_results: scenario.stdout_before_results.clone(),
     };
     if !rewrite.applies() {
         let transport = rmcp::transport::IntoTransport::<
@@ -547,11 +594,17 @@ struct ListRewrite {
     /// A `list_changed` notification before each result
     /// ([`Scenario::list_changed_with_each_listing`]).
     notify: bool,
+    /// Written before each `tools/call` result
+    /// ([`Scenario::stdout_before_results`]).
+    before_results: Option<String>,
 }
 
 impl ListRewrite {
     fn applies(&self) -> bool {
-        !self.fields.is_empty() || self.last_page.is_some() || self.notify
+        !self.fields.is_empty()
+            || self.last_page.is_some()
+            || self.notify
+            || self.before_results.is_some()
     }
 
     /// `line`, a JSON-RPC message: a `tools/list` result (a result with a
@@ -564,6 +617,12 @@ impl ListRewrite {
         let Some(result) = message.get_mut("result").and_then(Value::as_object_mut) else {
             return line.to_owned();
         };
+        // A `tools/call` result: its `content` (#691).
+        if let Some(before) = &self.before_results
+            && result.contains_key("content")
+        {
+            return format!("{before}\n{line}");
+        }
         if !result.get("tools").is_some_and(Value::is_array) {
             return line.to_owned();
         }
@@ -586,11 +645,32 @@ impl ListRewrite {
     }
 }
 
-async fn serve_http(server: &MockServer, address: &str) -> ExitCode {
-    if address != "127.0.0.1:0" {
-        return usage("--http supports only 127.0.0.1:0 (a free local port)");
+/// Where to listen, and the host name to answer to, from `--http` and
+/// `--http-host`: a free loopback port, or, for a mock in a container of its
+/// own (#692), any address together with the name it is reached by.
+fn http_listener(
+    address: Option<String>,
+    host: Option<String>,
+) -> Result<Option<(SocketAddr, Option<String>)>, &'static str> {
+    match (address, host) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err("--http-host needs --http <address>:<port>"),
+        (Some(_), Some(host)) if host.is_empty() => Err("--http-host needs a host name"),
+        (Some(address), Some(host)) => match address.parse() {
+            Ok(address) => Ok(Some((address, Some(host)))),
+            Err(_) => Err("--http needs an IP address and a port, such as 0.0.0.0:8080"),
+        },
+        (Some(address), None) if address == "127.0.0.1:0" => {
+            Ok(Some((SocketAddr::from(([127, 0, 0, 1], 0)), None)))
+        }
+        (Some(_), None) => {
+            Err("--http supports only 127.0.0.1:0 (a free local port) without --http-host <name>")
+        }
     }
-    let http = match server.serve_http().await {
+}
+
+async fn serve_http(server: &MockServer, address: SocketAddr, host: Option<String>) -> ExitCode {
+    let http = match server.serve_http_at(address, host).await {
         Ok(http) => http,
         Err(error) => return usage(&format!("cannot serve HTTP: {error}")),
     };
@@ -623,7 +703,7 @@ fn exit_when_orphaned() {
 
 fn usage(error: &str) -> ExitCode {
     eprintln!(
-        "mock-mcp-server: {error}\nusage: mock-mcp-server --scenario <file.json> --record <file.jsonl> [--http 127.0.0.1:0]"
+        "mock-mcp-server: {error}\nusage: mock-mcp-server --scenario <file.json> --record <file.jsonl> [--http 127.0.0.1:0 | --http <address>:<port> --http-host <name>]"
     );
     ExitCode::from(2)
 }
@@ -881,6 +961,7 @@ mod tests {
             last_page: last_page
                 .map(|v| serde_json::from_value::<Map<String, Value>>(v).expect("fields")),
             notify,
+            before_results: None,
         }
     }
 

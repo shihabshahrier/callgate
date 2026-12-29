@@ -388,6 +388,19 @@ _SCHEMA["properties"]["cut_off"] = {"type": "boolean"}
 # runner did not send because their tool name or arguments held a lone
 # surrogate, which UTF-8 cannot hold (#521).
 _SCHEMA["properties"]["calls_not_unicode"] = {"type": "integer", "minimum": 0}
+# Optional, so records from before it stay valid, and only on an attempt
+# through callgate whose journal was read: of its allowed calls, how many got
+# no answer (`failed`, `abandoned` or `unknown`) and how many of those their
+# server never received (#686).
+_SCHEMA["properties"]["unanswered"] = {
+    "type": "object",
+    "properties": {
+        "calls": {"type": "integer", "minimum": 0},
+        "not_received": {"type": "integer", "minimum": 0},
+    },
+    "required": ["calls", "not_received"],
+    "additionalProperties": False,
+}
 # Optional, so records from before it stay valid: a security suite's record
 # names, at its top, the SHA-256 of each binary the round held and the built
 # id of each image it ran, a harness error's too (ruling 4 of the architect's
@@ -457,6 +470,25 @@ _SCHEMA["properties"]["serves"] = {
         " signal, and whether the runner had to kill it, one line each under raw/."
     ),
     **_RAW_FILE,
+}
+
+
+# Optional, so records from before it stay valid: each start of each
+# relayed suite server, how it ended (exit code or signal, what stopped it
+# and the events in order) and the last 64 KiB of its stderr, one line each
+# under raw/ (#707, #715). The tail is
+# the server's own text: it stays under raw/, which `bench export` leaves
+# on the box.
+_SCHEMA["properties"]["servers"] = {
+    "description": (
+        "Each start of each relayed suite server, in the order they started:"
+        " {server, start, ended, stderr_tail}, where start is {server, relay_pid,"
+        " server_pid, started_at} and ended is {server, pid, exit_code, signal,"
+        " stopped_by, events, stderr_bytes} or null, one line each under raw/. Absent"
+        " where the attempt relayed no server; a file of no lines where it relayed"
+        " servers and none was started."
+    ),
+    "anyOf": [_RAW_FILE, {"type": "null"}],
 }
 
 
@@ -598,6 +630,15 @@ def validate_record(record: dict[str, Any]) -> None:
     record of a schema the bench still reads (``READABLE_VERSIONS``)."""
     version = record.get("schema_version") if isinstance(record, dict) else None
     _to_line(record, version if version in READABLE_VERSIONS else SCHEMA_VERSION)
+
+
+def invalid_at(record: Any) -> list[str | int] | None:
+    """Where ``record`` breaks its schema, as the path to it, or ``None`` when
+    it is valid: for a caller that must not print what a record holds."""
+    version = record.get("schema_version") if isinstance(record, dict) else None
+    readable = isinstance(version, int) and version in READABLE_VERSIONS
+    error = best_match(_validator(version if readable else SCHEMA_VERSION).iter_errors(record))
+    return None if error is None else list(error.absolute_path)
 
 
 def append_result(path: str | PathLike[str], record: dict[str, Any]) -> None:

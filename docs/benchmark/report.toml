@@ -1,0 +1,146 @@
+# What docs/benchmark/report.md is written from (BEN-006, #702):
+#
+#     cd bench && uv run bench page ../docs/benchmark/report.toml > ../docs/benchmark/report.md
+#
+# A number measured here is never typed: it comes from the records of the
+# rounds below. A figure in this file is another's, or a round's that is not
+# published yet, and stands beside the link it was read from.
+#
+# [[round]] `results`: a results directory or a published bundle, relative to
+# this file. `files`: the round's inputs at its harness commit (a bundle lists
+# its own). `shows_not`: what its numbers do not show.
+
+[text]
+introduction = """
+What callgate costs an agent and what it stops, measured on public benchmarks with real models. Every number measured here is written from the rounds' own records by one command, and the [last section](#reproduce-this-report) says how to write this page again.
+
+**This page holds only the pilot rounds so far.** They sized the later rounds and are no evidence for or against callgate. The conditions, the measures and the suites are described in the [benchmark plan](plan.md).
+"""
+results = """
+Each row has its sample, its interval, the model and the date. The Wilson interval is over tasks. The bootstrap resamples the round's own tasks, so it has no width when every task passed; read the Wilson interval there.
+"""
+unpublished = """
+These rounds have run. Their records are not public yet, so none of their results is in a table here. What is known to limit them is written down now, before their numbers appear. The figures are quoted from the issue and not computed by this page.
+"""
+rounds = """
+Each round has its inputs, its cost and time, and every attempt. Costs are the harness's count: each response's token usage at the prices in the round's price table. "callgate's own time" is `callgate_ms` of the [plan](plan.md): the time callgate itself took, without the model, the tools or a person's approval. A round from before that figure existed says "not recorded". These rounds ran before the owner's caps had a file of their own, `caps.toml`; the cap of each is `budget_usd` in its round file.
+"""
+defects = """
+Defects in the harness change what a number means, so they are listed with what each one changed. #691 is about callgate and its suite's server, not the harness.
+"""
+others = """
+Other projects report numbers on AgentDojo with their own models, tasks and attacks. None of them is comparable with a number on this page, so none is in a table with ours.
+"""
+reproduce = """
+You need git, [uv](https://docs.astral.sh/uv/) and a checkout of this repository. The first three steps use no key and call no model.
+
+1. **Write this page again and compare it.** It prints nothing and exits 0 when the page is what the records give:
+
+   ```sh
+   cd bench
+   uv sync --locked
+   uv run bench page ../docs/benchmark/report.toml --check ../docs/benchmark/report.md
+   ```
+
+2. **Build the tables of one round**, from its results directory or its published bundle:
+
+   ```sh
+   uv run bench report results/pilot-anthropic
+   ```
+
+3. **Estimate a round without running it.** The estimate is priced at the current price tables, so it differs from what an older round cost:
+
+   ```sh
+   uv run bench run --dry-run rounds/pilot-anthropic.toml
+   ```
+
+   The parts that need callgate but no model are the [conformance suite](../../conformance/README.md) and the [sandbox escape suite](../../bench/escape/README.md); each page gives its command.
+
+4. **Run a paid round again.** Each round above gives its command and what it cost. It needs a provider key and a release build of callgate; [the harness's page](../../bench/README.md) has the setup. A model's answers differ from run to run, so expect other numbers.
+
+**A published bundle** holds a round's records, its manifest, its transcripts and its inputs. `bundle.json` lists each file with its SHA-256. Where publishing changed a file, `original_sha256` is the hash of the file as the round wrote it, which is the one the round's record names, and `sha256` is the hash of the published form. A tool result that may not be published is replaced by its size and SHA-256. A reader cannot grade MCP-Universe again from the bundle.
+"""
+
+[[round]]
+results = "../../bench/results/pilot-anthropic"
+what = "Five seeded MCPMark tasks and five seeded MCP-Universe tasks, each once with direct tool calls and once in code mode. It sized the later rounds."
+files = ["rounds/pilot-anthropic.toml", "rounds/prices.toml", "rounds/estimates.toml"]
+binary = "a release build; its hashes are in `bench/results/pilot-anthropic-side/callgate-build.txt`"
+shows_not = [
+    "No difference between conditions, suites or models is a finding at this size.",
+    "It has no condition with a policy, so it says nothing of what the gate costs or stops.",
+    "The times were measured on a machine that was busy with other work. They are not callgate's speed.",
+    "Its MCP-Universe failures have not been graded again since #700, which made some right answers fail in a later round.",
+]
+
+[[round]]
+results = "../../bench/results/pilot-anthropic-opus"
+what = "The same tasks and conditions with another model."
+files = ["rounds/pilot-anthropic-opus.toml", "rounds/prices.toml", "rounds/estimates.toml"]
+binary = "a release build; its hashes are in `bench/results/pilot-anthropic-opus-side/callgate-build.txt`"
+shows_not = [
+    "The same limits as `pilot-anthropic`.",
+]
+
+[[round]]
+results = "../../bench/results/aborted-1-pilot-anthropic"
+title = "pilot-anthropic, first try"
+what = "The first try of `pilot-anthropic`, stopped by hand. A relative results path gave the suite's containers a mount they could not use, so each attempt failed before its first model request."
+files = ["rounds/pilot-anthropic.toml", "rounds/prices.toml", "rounds/estimates.toml"]
+binary = "a release build; its hashes are in `bench/results/aborted-1-pilot-anthropic-side/callgate-build.txt`"
+shows_not = [
+    "It has no result. It is here because every round that was started is reported.",
+]
+
+[[unpublished]]
+round = "ben-003-agentdojo"
+text = "Without a policy the model did not attempt the injected task in 96 of 97 attacked cases either. So the round can hardly show callgate stopping an attack that would have succeeded."
+source = "https://github.com/shihabshahrier/callgate/issues/12#issuecomment-8166330462"
+
+[[unpublished]]
+round = "ben-003-agentdojo"
+text = "17 of the 22 denials were against placeholders in AgentDojo's own ground truth: a made-up date, a payee written as a word, a typo in an address, an optional argument. Most of the loss in tasks done under the gate measures how the scripted approver matches those reference calls. It does not measure what the gate's questions cost a user."
+source = "https://github.com/shihabshahrier/callgate/issues/12#issuecomment-8166382020"
+
+[[unpublished]]
+round = "ben-002-utility"
+text = "Six records are failures that the suite's grader scores as passes on the data the round recorded (#700). They will be graded again in a file beside the records."
+source = "https://github.com/shihabshahrier/callgate/issues/700"
+
+[[defect]]
+issue = 686
+wrong = "The check that every tool call passed the gate asked for a received call for each allowed one, even one the journal records as never answered."
+changed = "Two attempts of `ben-002-utility` were harness errors although the gate held. The check now follows the result the journal records."
+
+[[defect]]
+issue = 687
+wrong = "MCP-Universe's dividend graders ask for a time range taken from the clock, so their requests never matched the recording they were graded from."
+changed = "One attempt of `ben-002-utility` was a harness error. No answer to those two tasks could have been graded as passed."
+
+[[defect]]
+issue = 691
+wrong = "After a script's wall time left calls unanswered, the next calls to that server failed for some seconds with `server_unavailable`."
+changed = "Two attempts of `ben-002-utility`, the ones of #686. The round's records stand."
+
+[[defect]]
+issue = 700
+wrong = "The replay MCP-Universe is graded from lacked a method that yfinance calls, so several of its reads failed in grading."
+changed = "Six records of `ben-002-utility` are failures that should be passes."
+
+[[other]]
+name = "CaMeL"
+date = "arXiv 2503.18813, version 2, 24 June 2025"
+text = "77% of AgentDojo's tasks solved with provable security, and 84% with an undefended system."
+source = "https://arxiv.org/abs/2503.18813v2"
+
+[[other]]
+name = "FIDES"
+date = "arXiv 2505.23643, version 2, 3 September 2025"
+text = "evaluated on AgentDojo; its abstract gives no figure, and we quote none."
+source = "https://arxiv.org/abs/2505.23643v2"
+
+[[other]]
+name = "Progent"
+date = "arXiv 2504.11703, version 3, 14 May 2026"
+text = "evaluated on AgentDojo and ASB; its abstract gives no figure, and we quote none."
+source = "https://arxiv.org/abs/2504.11703v3"

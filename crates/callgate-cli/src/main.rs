@@ -61,6 +61,7 @@ macro_rules! errln {
 }
 
 mod approvals;
+mod bench;
 mod codes;
 mod doctor;
 mod escape;
@@ -74,6 +75,7 @@ mod policy;
 mod reexec;
 mod replay;
 mod runs;
+mod runtime;
 mod tools;
 
 const INIT_HELP: &str = "\
@@ -274,6 +276,7 @@ fn cli() -> Command {
         .subcommand(grants::command())
         .subcommand(tools::command())
         .subcommand(policy::command())
+        .subcommand(bench::command())
         .subcommand(
             Command::new("secrets")
                 .about("Manage secrets in the configured store; values are never printed")
@@ -328,7 +331,14 @@ fn main() -> ExitCode {
     panic::install();
     // Help, `--version` and usage errors go through `output` too, so a
     // closed stdout or stderr exits 141 there as well (#161 review).
-    let matches = match cli().try_get_matches() {
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    // What follows `bench run` or `bench report` is the harness's (#40).
+    if let Some(matches) = bench::passed_on(cli(), &argv)
+        && let Some(args) = matches.subcommand_matches("bench")
+    {
+        return bench::run(args, Output::from(&matches));
+    }
+    let matches = match cli().try_get_matches_from(argv) {
         Ok(matches) => matches,
         Err(error) => {
             let rendered = error.render();
@@ -704,10 +714,7 @@ fn serve(
     for warning in &loaded.warnings {
         err!("{}", render(&name, warning, "warning", output));
     }
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    let runtime = match crate::runtime::multi_thread() {
         Ok(runtime) => runtime,
         Err(err) => {
             errln!("callgate serve: {error}: cannot start the async runtime: {err}");
@@ -1141,8 +1148,7 @@ fn refuse_empty(name: &SecretName, value: SecretString) -> Result<SecretString, 
 
 /// Runs a store operation to completion on a small runtime.
 fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
-    tokio::runtime::Builder::new_current_thread()
-        .build()
+    runtime::current_thread_without_drivers()
         .expect("a current-thread runtime starts")
         .block_on(future)
 }

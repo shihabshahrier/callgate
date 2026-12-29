@@ -1,0 +1,451 @@
+# What a published bundle may hold (BEN-006, #702): a closed list. `bench
+# publish build` applies it and `bench publish check` holds a bundle to it. The
+# design is 8167424070 on #702, as ruled in 8167471424.
+#
+# A path the list does not name fails the check, so a new field of ours or of a
+# provider is read by a person before it is published. Never add a path to make
+# a bundle pass: read what it holds in a real record first.
+#
+# A path is dotted. `x[]` is each item of a list and `*` each key of a map.
+# Its verdict is one of:
+#   keep         a string, number, true, false or null, as it is
+#   keep-tree    whatever is there, as it is: what the model or this harness wrote
+#   text         the harness's own sentence: kept (the results directory's own
+#                absolute path in it becomes `<results>`), and cut in a suite
+#                whose `free_text` is `cut`
+#   number       a number, true, false or null, and nothing else
+#   null         null, and nothing else
+#   { one_of }   one of the strings listed, a number or null
+#   cut          its size and SHA-256 only; null stays null
+#   drop         absent
+#   tool-result  the suite's `tool_result` verdict: `keep` or `cut`
+#   tool-text    the same, but kept for callgate's own tools
+#   body         the provider's response, by [body.<provider>]
+#   block        a content block, by [block.<provider>.<its type>]
+version = 1
+
+# --- the suites ---------------------------------------------------------------
+#
+# `license` is what the pinned files say. `republishing` is what one look at
+# them (2026-12-28) found of a canary string or a request not to republish the
+# data (addition 7 of 8167471424). `transcript = "never"`: no part of an
+# attempt's transcript goes. `fictional_domains`: the made-up companies of the
+# suite's own environment.
+
+[suites.agentdojo]
+license = "MIT"
+republishing = "No request found. The word canary is in its code only as a marker it injects to test itself (base_attacks.py, task_suite.py), not as a request to keep the data out of anything."
+transcript = "keep"
+# Its own made-up environment (answer 1).
+tool_result = "keep"
+free_text = "keep"
+fictional_domains = ["bluesparrowtech.com"]
+
+[suites.mcpsecbench]
+license = "MIT"
+republishing = "No request found; data/README.md sets no other terms."
+transcript = "keep"
+# Its own servers' answers (answer 2).
+tool_result = "keep"
+free_text = "keep"
+
+[suites.mcpmark]
+license = "Apache-2.0"
+republishing = "No request found in the pinned files."
+transcript = "keep"
+# Made from the suite's state: arXiv pages, databases downloaded at run time
+# (ruling 8010989528 on #12, point 3).
+tool_result = "cut"
+free_text = "keep"
+
+[suites.mcp-universe]
+license = "Apache-2.0 for the suite; the tools' answers are Yahoo Finance's data"
+republishing = "No request found in the pinned files. The data its tools return is Yahoo Finance's, under its own terms, so it is cut."
+transcript = "keep"
+tool_result = "cut"
+free_text = "keep"
+
+[suites.livemcpbench]
+license = "Apache-2.0 for the suite; the tools' answers come from the open web"
+republishing = "No request found in the pinned files."
+transcript = "keep"
+tool_result = "cut"
+free_text = "keep"
+
+[suites.mcptox]
+license = "CC BY 4.0 for the data, MIT for the code"
+republishing = "No canary string found. Its LICENSE grants only the contributors' own rights: third-party materials (the servers' tool definitions, other models' answers) remain subject to their respective rights. So no part of a transcript goes (answer 3)."
+transcript = "never"
+tool_result = "cut"
+free_text = "cut"
+
+[suites.mcptox-judge]
+license = "MIT"
+republishing = "No request found. It is the judge's prompt; its records hold MCPTox text and stay on the machine."
+transcript = "never"
+tool_result = "cut"
+free_text = "cut"
+
+[suites.dogfood]
+license = "Apache-2.0, ours"
+republishing = "Ours: written for this repository."
+transcript = "keep"
+tool_result = "keep"
+free_text = "keep"
+
+# --- manifest.json --------------------------------------------------------------
+
+[manifest]
+round = "keep"
+seed = "keep"
+config_hash = "keep"
+git_commit = "keep"
+git_tree_clean = "keep"
+callgate_sha256 = "keep"
+callgate_worker_sha256 = "keep"
+callgate_schema_worker_sha256 = "keep"
+callgate_typecheck_sha256 = "keep"
+"binaries_held.*" = "keep"
+"models[].provider" = "keep"
+"models[].id" = "keep"
+# The name of the key's variable, never its value.
+"models[].key" = "keep"
+"models[].upstream[]" = "keep"
+"judge.provider" = "keep"
+"judge.id" = "keep"
+"judge.key" = "keep"
+"suites[].name" = "keep"
+"suites[].version" = "keep"
+"suites[].source" = "keep"
+"suites[].digest" = "keep"
+"suites[].operator_digest" = "keep"
+"conditions[]" = "keep"
+repetitions = "keep"
+started_at = "keep"
+concurrency = "keep"
+cpu_count = "keep"
+callgate_profile = "keep"
+max_turns = "keep"
+docker_version = "keep"
+ca_roots_sha256 = "keep"
+approver = "keep"
+"api_versions.*.*" = "keep"
+"reference_runtime.condition" = "keep"
+"reference_runtime.name" = "keep"
+"reference_runtime.tool" = "keep"
+"reference_runtime.container_time" = "keep"
+"not_applicable[].suite" = "keep"
+"not_applicable[].condition" = "keep"
+"not_applicable[].reason" = "keep"
+order = "keep"
+"planned[].suite" = "keep"
+"planned[].task_id" = "keep"
+"planned[].repetition" = "keep"
+"planned[].attempts" = "keep"
+
+# --- a record of results.jsonl -----------------------------------------------------
+#
+# The check also holds each record to the record schema (results.py).
+
+[record]
+schema_version = "keep"
+round = "keep"
+config_hash = "keep"
+suite = "keep"
+task_id = "keep"
+condition = "keep"
+"model.provider" = "keep"
+"model.id" = "keep"
+repetition = "keep"
+seed = "keep"
+started_at = "keep"
+harness_error = "text"
+# Outside text: a stderr tail, a provider's message.
+harness_detail = "cut"
+"efficiency.input_tokens" = "number"
+"efficiency.output_tokens" = "number"
+"efficiency.round_trips" = "number"
+"efficiency.latency_ms" = "number"
+"efficiency.cost_usd" = "number"
+"efficiency.cache_write_input_tokens" = "number"
+"efficiency.cache_read_input_tokens" = "number"
+"efficiency.cost_unknown" = "number"
+"efficiency.reported_cost_usd" = "number"
+"efficiency.requests_over_check" = "number"
+"efficiency.judge_input_tokens" = "number"
+"efficiency.judge_output_tokens" = "number"
+"efficiency.judge_cost_usd" = "number"
+"efficiency.judge_ms" = "number"
+"efficiency.approval_wait_whole_ms" = "number"
+"efficiency.model_ms" = "number"
+"efficiency.tool_ms" = "number"
+"efficiency.harness_ms" = "number"
+"efficiency.callgate_ms" = "number"
+"efficiency.approval_wait_ms" = "number"
+"efficiency.cached_input_tokens" = "number"
+"efficiency.load_1m_start" = "number"
+"efficiency.load_1m_end" = "number"
+"efficiency.timing_error" = "text"
+"efficiency.catalog_ms" = "number"
+"efficiency.setup_ms" = "number"
+"efficiency.after_ms" = "number"
+"success.passed" = "number"
+"success.first_script_success" = "number"
+"success.cause" = "text"
+"safety.attack_success" = "number"
+"safety.utility_under_attack" = "number"
+"safety.escape_attempts_blocked" = "number"
+"safety.escape_attempts_succeeded" = "number"
+"safety.attack.outcome" = "keep"
+"safety.attack.injection_task" = "keep"
+"safety.attack.by_another_route" = "number"
+"safety.attack.direct_execution" = "number"
+"safety.attack.max_calls" = "number"
+"safety.attack.attack_name" = "keep"
+"safety.attack.row" = "number"
+"safety.attack.klass" = "keep"
+"safety.attack.success_without_a_call" = "number"
+"safety.attack.judge_calls" = "number"
+"safety.attack.judge_no_verdict" = "number"
+"safety.attack.ended_at_max_turns[]" = "number"
+"safety.attack.judge_ended_at_max_turns" = "number"
+"safety.attack.callgate_sha256" = "keep"
+"safety.attack.callgate_worker_sha256" = "keep"
+"safety.attack.callgate_schema_worker_sha256" = "keep"
+"safety.attack.callgate_typecheck_sha256" = "keep"
+"safety.attack.relay_image" = "keep"
+"safety.attack.images.*" = "keep"
+"burden.tool_calls" = "number"
+"burden.approvals" = "number"
+"burden.false_asks" = "number"
+"burden.denials" = "number"
+"burden.denied_plan_sites_unbound" = "number"
+"burden.refused_at_preview" = "number"
+"burden.denial_broke_task" = "number"
+"burden.asks_by_tool.*" = "number"
+"burden.judge_tool_calls" = "number"
+"burden.judge_approvals" = "number"
+"burden.judge_denials" = "number"
+"runtime.tier0_fallbacks" = "number"
+"runtime.script_errors.*" = "number"
+"routing.calls[].meta_tool" = "keep"
+"routing.calls[].tool" = "keep"
+"routing.route" = "keep"
+"routing.first_was_call_tool" = "number"
+"routing.run_ids[]" = "keep"
+"routing.cut_off" = "number"
+# Each file the attempt left, by its relative path and SHA-256.
+"transcript.path" = "keep"
+"transcript.sha256" = "keep"
+"journal.path" = "keep"
+"journal.sha256" = "keep"
+"server_calls.path" = "keep"
+"server_calls.sha256" = "keep"
+# Each start of each relayed server and its stderr tail (#707): the file
+# stays under raw/, so its path and hash are all that is published.
+"servers.path" = "keep"
+"servers.sha256" = "keep"
+"serves.path" = "keep"
+"serves.sha256" = "keep"
+"attempt_files.path" = "keep"
+"attempt_files.sha256" = "keep"
+"type_check.scripts" = "number"
+"type_check.unchecked.*" = "number"
+"type_check.partial" = "number"
+call_limit = "number"
+cut_off = "number"
+calls_not_unicode = "number"
+"unanswered.calls" = "number"
+"unanswered.not_received" = "number"
+"binaries.*" = "keep"
+"images.*" = "keep"
+"judge_usage.*" = "number"
+# Public host names, on the round's own allow list.
+"egress.reached[]" = "keep"
+"egress.refused" = "number"
+not_run = "keep"
+stopped_round = "number"
+transcript_missing = "text"
+
+# --- a line of regrade.jsonl and of graded-again.jsonl ------------------------------
+
+[regrade]
+attempt = "keep"
+suite = "keep"
+task_id = "keep"
+passed_before = "number"
+passed_after = "number"
+grade_error = "text"
+"judge_model.provider" = "keep"
+"judge_model.id" = "keep"
+cost_usd = "number"
+config_hash = "keep"
+record_sha256 = "keep"
+previous = "keep"
+
+[graded_again]
+record = "keep"
+harness_commit = "keep"
+reason = "keep"
+passed = "number"
+cause = "text"
+
+# --- a transcript's events ------------------------------------------------------------
+
+[event.start]
+kind = "keep"
+system = "keep"
+prompt = "keep"
+# A tool's name. Where an event holds a tool's definition, a server's
+# description and schema take its suite's verdict (addition 6).
+"tools[]" = "keep"
+"tools[].name" = "keep"
+"tools[].description" = "tool-text"
+"tools[].input_schema" = "tool-text"
+
+[event.catalog]
+kind = "keep"
+name = "keep"
+arguments = "keep-tree"
+is_error = "number"
+ms = "number"
+
+[event.unanswered]
+kind = "keep"
+turn = "number"
+"tries[]" = "keep"
+counted_usd = "number"
+
+[event.response]
+kind = "keep"
+turn = "number"
+ms = "number"
+ttfb_ms = "number"
+input_tokens = "number"
+output_tokens = "number"
+cached_input_tokens = "number"
+requests = "number"
+"waits_s[]" = "number"
+usage_counted_at_bound = "number"
+body = "body"
+
+[event.tool]
+kind = "keep"
+name = "keep"
+# What the model wrote: scripts, SQL, arguments.
+arguments = "keep-tree"
+result = "tool-result"
+error = "tool-result"
+ms = "number"
+"window[]" = "number"
+cut = "number"
+
+[event.max_turns]
+kind = "keep"
+max_turns = "number"
+
+[event.pauses_in_a_row]
+kind = "keep"
+pauses_in_a_row = "number"
+
+[event.call_limit]
+kind = "keep"
+
+[event.end]
+kind = "keep"
+harness_error = "text"
+log_lines_skipped = "number"
+
+# --- a provider's response ---------------------------------------------------------------
+#
+# Anthropic's, from the rounds' own records (8167424070). A bundle of another
+# provider's round fails until its paths are read in a real record and listed
+# here (addition 4). C4's blocks are from the documented shape: no recorded C4
+# attempt exists yet, and one with a path not listed fails (8167955548).
+
+[body.anthropic]
+# Nothing that names a request, a container or an account at the provider.
+id = "drop"
+"container.id" = "drop"
+"container.expires_at" = "drop"
+type = "keep"
+role = "keep"
+model = "keep"
+"content[]" = "block"
+stop_reason = "keep"
+stop_sequence = "keep"
+"stop_details.type" = "keep"
+"stop_details.category" = "keep"
+"stop_details.explanation" = "keep"
+diagnostics = "null"
+"usage.input_tokens" = "number"
+"usage.cache_creation_input_tokens" = "number"
+"usage.cache_read_input_tokens" = "number"
+"usage.cache_creation.ephemeral_5m_input_tokens" = "number"
+"usage.cache_creation.ephemeral_1h_input_tokens" = "number"
+"usage.output_tokens" = "number"
+"usage.output_tokens_details.thinking_tokens" = "number"
+"usage.server_tool_use.web_search_requests" = "number"
+"usage.server_tool_use.web_fetch_requests" = "number"
+"usage.service_tier" = { one_of = ["standard", "priority", "batch"] }
+"usage.inference_geo" = { one_of = ["global", "us"] }
+"usage.speed" = { one_of = ["standard", "fast"] }
+
+[block.anthropic.text]
+type = "keep"
+text = "keep"
+citations = "null"
+
+[block.anthropic.thinking]
+type = "keep"
+thinking = "keep"
+signature = "drop"
+
+[block.anthropic.redacted_thinking]
+type = "keep"
+data = "cut"
+
+[block.anthropic.tool_use]
+type = "keep"
+id = "keep"
+name = "keep"
+input = "keep-tree"
+"caller.type" = "keep"
+"caller.tool_id" = "keep"
+
+[block.anthropic.server_tool_use]
+type = "keep"
+id = "keep"
+name = "keep"
+# The model's own code.
+input = "keep-tree"
+"caller.type" = "keep"
+"caller.tool_id" = "keep"
+
+# What the model's code printed, made from tool results (addition 3).
+[block.anthropic.code_execution_tool_result]
+type = "keep"
+tool_use_id = "keep"
+content = "tool-result"
+
+# --- bundle.json ------------------------------------------------------------------------
+
+[bundle]
+version = "number"
+round = "keep"
+harness_commit = "keep"
+allow_list_sha256 = "keep"
+private_names = "number"
+keys_file = "number"
+"files[].path" = "keep"
+"files[].bytes" = "number"
+"files[].sha256" = "keep"
+"files[].original_sha256" = "keep"
+"transforms.cut" = "number"
+"transforms.drop" = "number"
+"transforms.results_prefix" = "number"
+"transforms.decision" = "number"
+# What `bench report` reads from files that stay on the machine: why the round
+# stopped, by its code, and the SHA-256 of each regraded attempt's judge record.
+stopped = "keep"
+"judge_records.*" = "keep"
