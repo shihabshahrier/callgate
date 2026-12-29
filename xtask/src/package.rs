@@ -2457,6 +2457,36 @@ mod tests {
         let passed: Vec<bool> = failed.iter().map(|(_, ok)| *ok).collect();
         assert_eq!(passed, [false, false, true, false, false], "{failed:?}");
 
+        // DX-004 (#703, ruling 4) and #32: one binary of the four built with
+        // a feature that no shipped binary has fails its step alone.
+        for (mark, feature) in BUILD_MARKS {
+            for name in [
+                platform.exe,
+                platform.worker,
+                platform.schema_worker,
+                platform.typecheck,
+            ] {
+                let _ = fs::remove_dir_all(&out);
+                let steps = npm_steps(
+                    root.path(),
+                    "NOTICE",
+                    scratch.path(),
+                    Some(platform),
+                    || {
+                        build();
+                        fs::write(release.join(name), [b"..", mark, b".."].concat()).is_ok()
+                    },
+                    |_: &Path| Some("NOTICE\npackage.json\n".to_owned()),
+                );
+                let passed: Vec<bool> = steps.iter().map(|(_, ok)| *ok).collect();
+                assert_eq!(
+                    passed,
+                    [true, true, false, true, true],
+                    "{name}, {feature}: {steps:?}"
+                );
+            }
+        }
+
         // Off the 0.0.1 targets only the root package is packed.
         let packed = RefCell::new(Vec::new());
         let off = npm_steps(
@@ -4464,6 +4494,37 @@ with tarfile.open(path, "w") as archive:
             "a failure does not name the artifact: {failures:?}"
         );
         failures
+    }
+
+    /// DX-004 (#703, ruling 4), and #32: `verify` reads an image with a
+    /// script of its own, which looks for a build that nothing ships too.
+    #[test]
+    fn dx_004_verify_refuses_an_image_built_for_prompt_rounds() {
+        let root = verify_root();
+        let dir = tempfile::tempdir().expect("an artifact directory");
+        for (mark, feature) in BUILD_MARKS {
+            let mark = std::str::from_utf8(mark).expect("text");
+            let built = format!("{ELF_MEMBER}..{mark}..");
+            let mut layers = image_layers(root.path(), IMAGE_AT, &[]);
+            layers.push(vec![member("usr/local/bin/callgate", "file", &built)]);
+            let failures = image_failures(root.path(), dir.path(), &layers, "");
+            assert!(
+                failures.len() == 1
+                    && failures[0].contains("usr/local/bin/callgate")
+                    && failures[0].contains(feature),
+                "{failures:?}"
+            );
+            // A layer over it holds the binary that ships, and a document
+            // may name the feature.
+            layers.push(vec![
+                member("usr/local/bin/callgate", "file", ELF_MEMBER),
+                member(&format!("{IMAGE_AT}README.md"), "file", mark),
+            ]);
+            assert_eq!(
+                image_failures(root.path(), dir.path(), &layers, ""),
+                Vec::<String>::new()
+            );
+        }
     }
 
     /// #692, criterion 3: an image that holds each license file under

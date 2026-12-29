@@ -502,6 +502,14 @@ fn dx_004_the_key_in_passthrough_mode_is_a_warning() {
             "{}",
             check.stderr
         );
+        let doctor = setup.callgate(&["doctor", "--json"]);
+        let report: Value = serde_json::from_str(&doctor.stdout).expect("JSON");
+        let config = report["checks"]
+            .as_array()
+            .and_then(|checks| checks.iter().find(|check| check["name"] == "config"))
+            .unwrap_or_else(|| panic!("no config check: {report}"));
+        let named = config["details"].get("prompt").expect("the key is there");
+        assert_eq!(named.is_null(), warns, "{config}");
         let doctor = setup.callgate(&["doctor"]);
         assert_eq!(
             doctor.stdout.contains("does nothing in `passthrough`"),
@@ -731,10 +739,10 @@ async fn dx_004_each_sentence_has_its_row_in_the_page() {
         })
         .collect();
     let mut found = Vec::new();
-    sentences(
-        &Setup::new("compact").serve().await.told().await["tools"],
-        &mut found,
-    );
+    let told = Setup::new("compact").serve().await.told().await;
+    sentences(&told["tools"], &mut found);
+    // None today; were there any, each of its sentences needs a row too.
+    sentences(&json!({"description": told["instructions"]}), &mut found);
     assert!(found.len() > 15, "{found:?}");
     for sentence in &found {
         let Some((_, by)) = table.iter().find(|(first, _)| first == sentence) else {
