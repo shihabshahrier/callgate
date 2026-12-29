@@ -730,7 +730,9 @@ fn dx_003_the_stage_keeps_site_links_and_makes_other_repository_links_links_on_m
     );
     assert!(readme.contains("](https://example.com/)"), "{readme}");
     let cli = text(&out.join("src/docs/reference/cli.md"));
-    assert!(cli.contains("](../../README.md)"), "{cli}");
+    // The home page, README.md, is linked as the index.html mdBook makes
+    // of it.
+    assert!(cli.contains("](../../index.md)"), "{cli}");
     // The summary, the theme and the book's settings are staged; the logo
     // as the favicon too.
     assert!(out.join("src/SUMMARY.md").is_file() && out.join("book.toml").is_file());
