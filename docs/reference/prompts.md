@@ -9,7 +9,7 @@ A variant changes only text that a model reads. The tools, their parameters, typ
 | Name | For whom | Size | Measured |
 |---|---|---|---|
 | `default` | Every model, until a measurement says otherwise. | 2,106 bytes | [benchmark report](../benchmark/report.md): every round there ran with it |
-| `compact` | Small models, and hosts where the listing's tokens matter. | 593 bytes | not yet |
+| `compact` | Small models, and hosts where the listing's tokens matter. | 613 bytes | not yet |
 
 The size is that of the texts of `search_tools`, `get_tool`, `call_tool` and `execute_code`. `resume_run`, listed when an approval channel is configured, has 631 more in `default` and 210 in `compact`. A variant other than `default` is at most half as long.
 
@@ -22,7 +22,7 @@ prompt = "compact"
 
 `serve` reads the key when it starts. Its start line and `callgate doctor` name the variant. A model, a script or a server cannot choose or change it, and callgate reads no text from a file.
 
-**A variant that is not measured is not taken.** Until `compact` has its row in the benchmark report, a released callgate refuses it by name, and `check` says so. We do not know yet whether it helps any model, so do not read "compact" as "better".
+**A variant that is not measured is not taken.** A released callgate refuses `compact` by name, and `check` says so, until the release that measured it: its row is then in the benchmark report. In `passthrough` mode it is refused too, so that a config does not break on the day its mode changes. We do not know yet whether it helps any model, so do not read "compact" as "better".
 
 To run a round that measures it, build callgate with the feature `unmeasured-prompts`:
 
@@ -30,7 +30,7 @@ To run a round that measures it, build callgate with the feature `unmeasured-pro
 cargo build --release -p callgate-cli --features unmeasured-prompts
 ```
 
-Such a build takes the variant and warns that it is not measured. Nothing we publish has the feature: `cargo xtask package` refuses a binary that was built with it.
+Such a build takes the variant and warns that it is not measured. No binary we publish is built with the feature: `cargo xtask package` refuses one that was. The crates have it as an option, for whoever builds callgate.
 
 In `passthrough` mode none of callgate's tools are listed, so the key does nothing there, and `check` and `doctor` warn.
 
@@ -53,7 +53,7 @@ Each sentence that states a fact has a test that shows it with a running callgat
 | Named as in the signature. | `dx_004_what_compact_says_of_one_call_is_true` |
 | Run a Python script. | `dx_004_what_compact_says_of_a_script_is_true` |
 | Every tool is a function: `r = server.tool(name=value)`, keyword arguments only. | `dx_004_what_compact_says_of_a_script_is_true` |
-| `print` what you need: of the script's data, only what it prints and its last value come back. | `dx_004_what_compact_says_of_a_script_is_true` |
+| `print` what you need: of the script's data, only what it prints, its last value and an error's message come back. | `dx_004_what_compact_says_of_a_script_is_true` |
 | No files, network or `yield`. | `dx_004_what_compact_says_of_a_script_is_true` |
 | Continue a script that waits for a person's approval. | `dx_004_what_compact_says_of_a_waiting_run_is_true` |
 | Call it with the `run_id` from `execute_code` once the user says the request is answered. | `dx_004_what_compact_says_of_a_waiting_run_is_true` |

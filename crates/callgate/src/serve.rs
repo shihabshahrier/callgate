@@ -342,8 +342,22 @@ impl Service {
     /// [`start`](Self::start), recording every secret value it loads in
     /// `redaction`, so what logs can redact them too (#103).
     pub async fn start_with(loaded: Loaded, redaction: Redaction) -> Result<Service, ServeError> {
+        Self::start_taking(loaded, redaction, crate::prompts::TAKES_UNMEASURED).await
+    }
+
+    /// [`start_with`](Self::start_with), `unmeasured` being whether this
+    /// build takes a prompt variant that is not measured (#703). The config's
+    /// check asked already; a caller may have set the field since.
+    async fn start_taking(
+        loaded: Loaded,
+        redaction: Redaction,
+        unmeasured: bool,
+    ) -> Result<Service, ServeError> {
         let expose = loaded.expose;
         let prompt = loaded.prompt;
+        prompt
+            .taken(unmeasured)
+            .map_err(|(message, hint)| ServeError::new(format!("{message}; {hint}")))?;
         // Every default applied once, as `config::effective` shows it (#197).
         let resolved = crate::config::resolve(&loaded);
         let limits = resolved.script;

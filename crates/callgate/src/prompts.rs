@@ -3,12 +3,13 @@
 //! A meta-tool's entry in `tools/list` is built in two steps. Its structure,
 //! the names, types and limits, is written once ([`structure`]) and holds no
 //! `description`. A variant ([`Words`]) then puts its texts in, each at a
-//! place the structure has. So a variant cannot change what a tool takes or
-//! gives, only what is said of it.
+//! place the structure names for one, and at no other. So a variant cannot
+//! change what a tool takes or gives, only what is said of it.
 //!
 //! The operator chooses the variant, by `[expose] prompt`. One that has no
 //! row in the benchmark report is not measured, and a build takes it only
-//! with the feature `unmeasured-prompts`, which nothing we ship has.
+//! with the feature `unmeasured-prompts`, which no binary we publish is
+//! built with.
 
 use callgate_catalog::MAX_RESULTS;
 use callgate_proto::MAX_CALLS_IN_FLIGHT;
@@ -33,17 +34,14 @@ pub const UNMEASURED: &str = "this is a build for prompt rounds, which takes a p
 #[cfg(not(feature = "unmeasured-prompts"))]
 pub const UNMEASURED: &str = "";
 
-/// Where a variant's row is, once it is measured.
-pub const REPORT: &str = "docs/benchmark/report.md";
-
 /// `[expose] prompt`: which text the model gets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Prompt {
     /// The full text.
     #[default]
     Default,
-    /// The same facts in about a third of the words, for a model that pays
-    /// for each token or loses the thread of a long text.
+    /// A shorter text that says less, for a model that pays for each token
+    /// or loses the thread of a long text.
     Compact,
 }
 
@@ -90,7 +88,7 @@ impl Prompt {
                     "prompt `{name}` in [expose] is not measured, so this callgate does not \
                      take it"
                 ),
-                format!("a variant is taken once {REPORT} has its row; use `default`"),
+                "use `default`: a variant is taken from the release that measured it".into(),
             ))
         }
     }
@@ -138,14 +136,7 @@ type ToolWords = &'static [(&'static str, &'static str)];
 
 impl Words {
     fn tool(&self, name: &str) -> Tool {
-        let mut entry = structure(name);
-        for (at, text) in self.of(name) {
-            let part = entry
-                .pointer_mut(at)
-                .and_then(Value::as_object_mut)
-                .expect("a text stands at a part its tool has");
-            part.insert("description".into(), filled(text).into());
-        }
+        let entry = placed(name, self.of(name)).expect("a text stands at a place of its tool");
         serde_json::from_value(entry).expect("a meta-tool is a valid tool")
     }
 
@@ -156,6 +147,22 @@ impl Words {
             .map(|(_, words)| *words)
             .expect("a variant has a text for every meta-tool")
     }
+}
+
+/// The entry of the meta-tool `name` with each of `words` at its place, or
+/// the place that the tool does not declare. A pointer alone is not enough:
+/// at `/inputSchema/properties`, `description` would be a parameter.
+fn placed(name: &str, words: &[(&str, &str)]) -> Result<Value, String> {
+    let (mut entry, places) = structure(name);
+    for (at, text) in words {
+        let part = entry
+            .pointer_mut(at)
+            .and_then(Value::as_object_mut)
+            .filter(|_| places.contains(at))
+            .ok_or_else(|| format!("`{name}` has no place for a text at {at:?}"))?;
+        part.insert("description".into(), filled(text).into());
+    }
+    Ok(entry)
 }
 
 /// `text` with the limits in place of their marks.
@@ -349,7 +356,8 @@ static COMPACT: Words = Words {
                 "",
                 "Run a Python script. Every tool is a function: `r = server.tool(name=value)`, \
                  keyword arguments only. `print` what you need: of the script's data, only what \
-                 it prints and its last value come back. No files, network or `yield`.",
+                 it prints, its last value and an error's message come back. No files, \
+                 network or `yield`.",
             )],
         ),
         (
@@ -371,109 +379,148 @@ static COMPACT: Words = Words {
 };
 
 /// The entry of the meta-tool `name` without a `description` anywhere: its
-/// closed input schema, and its output schema when it has one.
-fn structure(name: &str) -> Value {
+/// closed input schema, and its output schema when it has one. With it, the
+/// places a text may stand at, by JSON pointer: the tool itself, and each
+/// parameter and answer field that a variant may describe.
+fn structure(name: &str) -> (Value, &'static [&'static str]) {
     match name {
-        SEARCH_TOOLS => json!({
-            "name": SEARCH_TOOLS,
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "maxLength": MAX_QUERY_CHARS},
-                    "servers": {"type": "array", "items": {"type": "string"}},
-                    "detail": {
-                        "type": "string",
-                        "enum": ["name", "signature", "full"],
-                        "default": "signature"
+        SEARCH_TOOLS => (
+            json!({
+                "name": SEARCH_TOOLS,
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "maxLength": MAX_QUERY_CHARS},
+                        "servers": {"type": "array", "items": {"type": "string"}},
+                        "detail": {
+                            "type": "string",
+                            "enum": ["name", "signature", "full"],
+                            "default": "signature"
+                        },
+                        "limit": {"type": "integer", "minimum": 1, "default": DEFAULT_LIMIT}
                     },
-                    "limit": {"type": "integer", "minimum": 1, "default": DEFAULT_LIMIT}
-                },
-                "required": ["query"],
-                "additionalProperties": false
-            }
-        }),
-        GET_TOOL => json!({
-            "name": GET_TOOL,
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "name": {"type": "string"},
-                    "language": {"type": "string", "enum": ["python"], "default": "python"}
-                },
-                "required": ["name"],
-                "additionalProperties": false
-            }
-        }),
-        CALL_TOOL => json!({
-            "name": CALL_TOOL,
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "tool": {"type": "string"},
-                    "arguments": {"type": "object"}
-                },
-                "required": ["tool"],
-                "additionalProperties": false
-            }
-        }),
-        EXECUTE_CODE => json!({
-            "name": EXECUTE_CODE,
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "code": {"type": "string"},
-                    "language": {"type": "string", "enum": ["python"], "default": "python"}
-                },
-                "required": ["code"],
-                "additionalProperties": false
-            },
-            "outputSchema": {
-                "type": "object",
-                "properties": {
-                    "output": {"type": "string"},
-                    "run_id": {"type": "string"},
-                    "calls": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "seq": {"type": "integer"},
-                                "tool": {"type": "string"},
-                                "status": {"type": "string"},
-                                "error_code": {"type": "string"}
-                            },
-                            "required": ["seq", "tool", "status"],
-                            "additionalProperties": false
-                        }
+                    "required": ["query"],
+                    "additionalProperties": false
+                }
+            }),
+            &[
+                "",
+                "/inputSchema/properties/query",
+                "/inputSchema/properties/servers",
+                "/inputSchema/properties/detail",
+                "/inputSchema/properties/limit",
+            ],
+        ),
+        GET_TOOL => (
+            json!({
+                "name": GET_TOOL,
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "language": {"type": "string", "enum": ["python"], "default": "python"}
                     },
-                    "truncated": {
-                        "oneOf": [
-                            {"const": false},
-                            {
+                    "required": ["name"],
+                    "additionalProperties": false
+                }
+            }),
+            &[
+                "",
+                "/inputSchema/properties/name",
+                "/inputSchema/properties/language",
+            ],
+        ),
+        CALL_TOOL => (
+            json!({
+                "name": CALL_TOOL,
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "tool": {"type": "string"},
+                        "arguments": {"type": "object"}
+                    },
+                    "required": ["tool"],
+                    "additionalProperties": false
+                }
+            }),
+            &[
+                "",
+                "/inputSchema/properties/tool",
+                "/inputSchema/properties/arguments",
+            ],
+        ),
+        EXECUTE_CODE => (
+            json!({
+                "name": EXECUTE_CODE,
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "code": {"type": "string"},
+                        "language": {"type": "string", "enum": ["python"], "default": "python"}
+                    },
+                    "required": ["code"],
+                    "additionalProperties": false
+                },
+                "outputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "output": {"type": "string"},
+                        "run_id": {"type": "string"},
+                        "calls": {
+                            "type": "array",
+                            "items": {
                                 "type": "object",
                                 "properties": {
-                                    "handle": {"type": ["string", "null"]},
-                                    "total_bytes": {"type": "integer"},
-                                    "returned_bytes": {"type": "integer"}
+                                    "seq": {"type": "integer"},
+                                    "tool": {"type": "string"},
+                                    "status": {"type": "string"},
+                                    "error_code": {"type": "string"}
                                 },
-                                "required": ["handle", "total_bytes", "returned_bytes"],
+                                "required": ["seq", "tool", "status"],
                                 "additionalProperties": false
                             }
-                        ]
-                    }
-                },
-                "required": ["output", "run_id", "calls", "truncated"],
-                "additionalProperties": false
-            }
-        }),
-        RESUME_RUN => json!({
-            "name": RESUME_RUN,
-            "inputSchema": {
-                "type": "object",
-                "properties": {"run_id": {"type": "string"}},
-                "additionalProperties": false
-            }
-        }),
+                        },
+                        "truncated": {
+                            "oneOf": [
+                                {"const": false},
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "handle": {"type": ["string", "null"]},
+                                        "total_bytes": {"type": "integer"},
+                                        "returned_bytes": {"type": "integer"}
+                                    },
+                                    "required": ["handle", "total_bytes", "returned_bytes"],
+                                    "additionalProperties": false
+                                }
+                            ]
+                        }
+                    },
+                    "required": ["output", "run_id", "calls", "truncated"],
+                    "additionalProperties": false
+                }
+            }),
+            &[
+                "",
+                "/inputSchema/properties/code",
+                "/inputSchema/properties/language",
+                "/outputSchema/properties/output",
+                "/outputSchema/properties/run_id",
+                "/outputSchema/properties/calls",
+                "/outputSchema/properties/truncated",
+            ],
+        ),
+        RESUME_RUN => (
+            json!({
+                "name": RESUME_RUN,
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"run_id": {"type": "string"}},
+                    "additionalProperties": false
+                }
+            }),
+            &["", "/inputSchema/properties/run_id"],
+        ),
         other => unreachable!("{other} is no meta-tool"),
     }
 }
