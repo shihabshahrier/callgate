@@ -64,7 +64,13 @@ jobs:
           - init_jsonc_spans
           - init_toml_spans
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    # The build's measured worst plus the fuzzing plus a margin (H11 of the
+    # Phase 2 gate, 8179914587 on #206). Run 52454901224 at a32a7f2c: up to
+    # 20.0 minutes from the job's start to the fuzzing (result_normalizer's
+    # build took 19.4 of them), and the fuzzing step up to 30.9 minutes;
+    # 50.9 in all, over the 50 the job had, so result_normalizer was cut
+    # while it fuzzed clean. 70 leaves 19 minutes, about one more build.
+    timeout-minutes: 70
     permissions:
       contents: read
     env:
