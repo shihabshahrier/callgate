@@ -1018,6 +1018,38 @@ mod tests {
         assert_eq!(dropped, [Seen::Dropped(long.len() + 1)]);
     }
 
+    /// A refused line (a repeated key, #336) is given with its id when it is
+    /// an answer, so its request fails at once, and is never reported as an
+    /// answer too; an answer over the bound whose repeated key comes after
+    /// the cut is an answer only (H11 of the Phase 2 gate, 8179914587 on
+    /// #206). The first line is the fuzz target's seed
+    /// `refused_line_over_bound`: over its bound of 80 bytes, with the key
+    /// repeated before the cut.
+    #[test]
+    fn tru_003_scan_lines_gives_each_refused_line_once_with_its_id() {
+        let seed: &[u8] = br#"{"jsonrpc":"2.0","id":7,"result":{"content":[{"text":"text","text":"long long long"}]}}"#;
+        assert!(seed.len() + 1 > 80);
+        let refused_within = br#"{"jsonrpc":"2.0","id":"s","result":{"a":1,"a":2}}"#;
+        let notice = br#"{"jsonrpc":"2.0","method":"m","params":{"a":1,"a":2}}"#;
+        for (bound, line, id) in [
+            (80, seed, Some(RequestId::Number(7))),
+            (BOUND, &refused_within[..], Some(RequestId::String("s".into()))),
+            (BOUND, &notice[..], None),
+        ] {
+            let ScannedLines {
+                answers, refused, ..
+            } = scan_lines(&[line, b"\n"].concat(), bound);
+            assert!(answers.is_empty(), "{answers:?}");
+            assert_eq!(refused, [(0, id)]);
+        }
+        let cut_first = br#"{"jsonrpc":"2.0","id":9,"result":{"a":"0123456789abcdef","a":1}}"#;
+        let ScannedLines {
+            answers, refused, ..
+        } = scan_lines(&[&cut_first[..], b"\n"].concat(), 40);
+        assert_eq!(answers, [(0, RequestId::Number(9))]);
+        assert!(refused.is_empty(), "{refused:?}");
+    }
+
     #[tokio::test]
     async fn con_001_the_reader_passes_cut_lines_and_never_an_empty_read() {
         use tokio::io::AsyncReadExt as _;
