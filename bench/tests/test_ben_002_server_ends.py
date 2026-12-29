@@ -838,15 +838,24 @@ def _returns_at_once(call: Any) -> Any:
     return got[0]
 
 
+@pytest.mark.parametrize("written", [False, True], ids=["empty", "a whole end written into it"])
 def test_ben_002_a_named_pipe_under_an_end_files_name_gives_a_null_at_once(
-    tmp_path: Path,
+    tmp_path: Path, written: bool
 ) -> None:
     # The delta read 8170773329's note, made a change (8170805118): a server
-    # run as a plain process knows its relay's pid and can put one there.
+    # run as a plain process knows its relay's pid and can put one there,
+    # and hold it open with what reads as its relay's start and end.
     from callgate_bench.runner import server_ends
 
-    os.mkfifo(tmp_path / "calls-a.100.end.jsonl")
-    (entry,) = _returns_at_once(lambda: server_ends({"a": tmp_path / "calls-a.jsonl"}))
+    pipe = tmp_path / "calls-a.100.end.jsonl"
+    os.mkfifo(pipe)
+    writer = os.open(pipe, os.O_RDWR | os.O_NONBLOCK)
+    try:
+        if written:
+            os.write(writer, (json.dumps(START) + "\n" + json.dumps(END) + "\n").encode())
+        (entry,) = _returns_at_once(lambda: server_ends({"a": tmp_path / "calls-a.jsonl"}))
+    finally:
+        os.close(writer)
     assert (entry["start"], entry["ended"]) == (None, None), entry
 
 
