@@ -484,8 +484,9 @@ _SCHEMA["properties"]["servers"] = {
         "Each start of each relayed suite server, in the order they started:"
         " {server, start, ended, stderr_tail}, where start is {server, relay_pid,"
         " server_pid, started_at} and ended is {server, pid, exit_code, signal,"
-        " stopped_by, events, stderr_bytes} or null, one line each under raw/; absent"
-        " or null where the attempt relayed none."
+        " stopped_by, events, stderr_bytes} or null, one line each under raw/. Absent"
+        " where the attempt relayed no server; a file of no lines where it relayed"
+        " servers and none was started."
     ),
     "anyOf": [_RAW_FILE, {"type": "null"}],
 }

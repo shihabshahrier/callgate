@@ -4488,7 +4488,8 @@ def _relay_end(value: Any, server: str, start: dict[str, Any]) -> dict[str, Any]
     """``value`` when it is an end as the relay writes it for ``start``:
     exactly its seven keys, each of its type, checked before it is looked
     up; one of an exit code (0 or more) and a signal (1 or more); a stop and
-    events the relay writes; ``None`` otherwise."""
+    events the relay writes, the stop being the first event when that is a
+    stop and null otherwise; ``None`` otherwise."""
     from callgate_bench.relay import MAX_EVENTS, OUTPUT_ENDED, STOP_EVENTS
 
     if not isinstance(value, dict) or set(value) != {
@@ -4518,6 +4519,9 @@ def _relay_end(value: Any, server: str, start: dict[str, Any]) -> dict[str, Any]
             for event in events
         )
         and (value["stderr_bytes"] is None or _whole(value["stderr_bytes"], 0))
+        # As the relay writes it: the first event when that is a stop, else
+        # null (8170595997, change 2).
+        and stop == (events[0] if events and events[0] in STOP_EVENTS else None)
     )
     return value if shaped else None
 

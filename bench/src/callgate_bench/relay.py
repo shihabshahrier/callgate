@@ -50,7 +50,9 @@ starts again keeps every start (#715, 8169856658):
   which it passes on to the server (the server has it too when it was sent
   to the process group, as callgate sends it);
 - ``relay``: the relay cut the server off, for a line over its bound;
-- ``output_ended``: the server's stdout ended.
+- ``output_closed``: callgate closed its end of the relay's stdout, so the
+  relay could no longer pass on what the server wrote;
+- ``output_ended``: the server's stdout ended, or the relay cut it off.
 
 ``stopped_by`` is the first stop that came before the server's output
 ended, and null when none did; ``events`` says what came after.
@@ -97,7 +99,7 @@ STDERR_TAIL_BYTES = 64 * 1024
 STOPS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 # The events an end lists: the stops, and the end of the server's output.
 OUTPUT_ENDED = "output_ended"
-STOP_EVENTS = frozenset({"input_closed", "relay", *(stop.name for stop in STOPS)})
+STOP_EVENTS = frozenset({"input_closed", "output_closed", "relay", *(stop.name for stop in STOPS)})
 MAX_EVENTS = 16
 # The most a kept end file may hold, its start line and its end together.
 END_FILE_BYTES = 64 * 1024
@@ -182,11 +184,13 @@ def _pump(
     bound: int = MAX_LINE_BYTES,
     over: Any = None,
     at_end: Callable[[], None] | None = None,
+    broken: Callable[[], None] | None = None,
 ) -> bool:
     """Passes ``source``'s lines to ``sink``; with ``seen``, only the lines
     it returns true for. A line over ``bound`` bytes is not passed on: the
     pump calls ``over`` and ends, and returns false. At the end of
-    ``source`` it calls ``at_end`` first. It closes ``sink`` whichever way it
+    ``source`` it calls ``at_end`` first; when ``sink`` can no longer be
+    written to, ``broken``, and ends. It closes ``sink`` whichever way it
     ends (for the relay's own stdout that closes the Python object only:
     the descriptor stays open until the relay exits)."""
     try:
@@ -202,8 +206,13 @@ def _pump(
                 return False
             if seen is not None and not seen(line):
                 continue
-            sink.write(line)
-            sink.flush()
+            try:
+                sink.write(line)
+                sink.flush()
+            except (BrokenPipeError, ValueError, OSError):
+                if broken is not None:
+                    broken()
+                return True
     except (BrokenPipeError, ValueError, OSError):
         return True
     finally:
@@ -396,10 +405,11 @@ def main(argv: list[str] | None = None) -> int:
         bound=bound,
         over=cut_off("the server"),
         at_end=lambda: events.append(OUTPUT_ENDED),
+        broken=lambda: events.append("output_closed"),
     )
-    if OUTPUT_ENDED not in events:
-        events.append(OUTPUT_ENDED)
     if not whole:
+        # Cut off: the relay reads no more of the server's output.
+        events.append(OUTPUT_ENDED)
         child.kill()
     code = child.wait()
     # Up to the server's exit: what comes later did not end it.
