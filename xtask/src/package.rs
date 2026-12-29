@@ -2583,7 +2583,9 @@ else:
             for at in places {
                 let dir = tempfile::tempdir().expect("an artifact directory");
                 let path = kind.write(root.path(), dir.path(), at, &kind.required());
-                let failures = verify_failures(root.path(), &path);
+                let mut failures = verify_failures(root.path(), &path);
+                // A wheel's misplaced file is also one no wheel holds (#575).
+                failures.retain(|failure| !failure.contains(", which no wheel of ours does"));
                 assert_eq!(
                     failures.len(),
                     kind.required().len(),
