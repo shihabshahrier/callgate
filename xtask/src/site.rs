@@ -48,6 +48,15 @@ const REPOSITORY_DIRECTORY: &str = "https://github.com/shihabshahrier/callgate/t
 const ICON: &str = "docs/assets/logo/callgate-icon.svg";
 /// A theme line this long or longer must not be a line of the default theme.
 const COPIED_LINE: usize = 40;
+/// Files `mdbook init --theme` writes, which the default theme the check
+/// compares with must hold.
+const DEFAULT_THEME_FILES: [&str; 5] = [
+    "index.hbs",
+    "book.js",
+    "css/general.css",
+    "css/chrome.css",
+    "highlight.js",
+];
 
 pub fn run(root: &Path, args: &[&str]) -> ExitCode {
     let Some((command, rest)) = args.split_first() else {
@@ -728,14 +737,13 @@ impl Scanner {
                 self.reference(name, &key, value);
             }
         }
-        if name == "meta"
-            && attribute("http-equiv").is_some_and(|v| v.eq_ignore_ascii_case("refresh"))
-        {
-            let content = attribute("content").unwrap_or_default();
-            if let Some(at) = content.to_ascii_lowercase().find("url=") {
-                let url = content[at + 4..].trim().trim_matches(['\'', '"']);
-                self.reference("meta", "refresh", url);
-            }
+        // The only http-equiv a page may hold is the site's policy: any
+        // other, a refresh among them, is refused (8174762907, point 3).
+        if name == "meta" && attribute("http-equiv").is_some() && !is_policy {
+            self.problem(format!(
+                "<meta http-equiv={:?}>: a <meta http-equiv> other than the site's policy",
+                attribute("http-equiv").unwrap_or_default()
+            ));
         }
         match name {
             "script" => {
@@ -846,7 +854,10 @@ fn github_anchors(markdown: &str) -> BTreeSet<String> {
 fn long_lines(dir: &Path) -> Result<Vec<(String, usize, String)>, String> {
     let mut lines = Vec::new();
     for file in files(dir)? {
-        let Ok(text) = fs::read_to_string(dir.join(&file)) else {
+        let bytes = fs::read(dir.join(&file))
+            .map_err(|e| format!("{}: cannot be read: {e}", dir.join(&file).display()))?;
+        // A font or an image is not text, and has no lines to compare.
+        let Ok(text) = String::from_utf8(bytes) else {
             continue;
         };
         for (number, line) in text.lines().enumerate() {
@@ -867,23 +878,43 @@ fn long_lines(dir: &Path) -> Result<Vec<(String, usize, String)>, String> {
 ///   frame, embed or object;
 /// - every reference a page loads (`src`, each `srcset` candidate, `href`
 ///   but an anchor's, `poster`, `data`, `action`, `formaction`,
-///   `background`, `xlink:href`, a refresh's URL) is relative: no scheme,
+///   `background`, `xlink:href`) is relative: no scheme,
 ///   not from the root; an anchor's link to another site is not loaded and
 ///   passes, but a link from the host's root (`/…`) fails, as the site may
 ///   be served below it;
+/// - no `<meta http-equiv>` but the policy, so no refresh;
+/// - a link in the text is to `https` or `mailto` and no other scheme;
 /// - no `url(` and no `@import` in a stylesheet, a `<style>` or a `style`;
 /// - every file but a page is byte for byte a file of `site/theme/` (a hash
-///   in its name or not), the logo's icon as the favicon, or an image of
-///   `docs/`; any other kind of file, and the not-found page, fail;
+///   in its name or not), the logo's icon as the favicon, or an image
+///   (`svg`, `png`) of `docs/`; any other kind of file, and the not-found
+///   page, fail;
 /// - no theme line of `COPIED_LINE` characters or more is a line of the
 ///   default theme (`default_theme`);
 /// - every relative link and its anchor resolve in the site; a repository
 ///   link names a path of the checkout and, in a Markdown file, one of its
 ///   headings; a link to another site is not fetched (#465);
-/// - a page that does not parse, or is not UTF-8, fails.
+/// - a page that does not parse, or is not UTF-8, fails;
+/// - a check that could not look fails: a book with no `index.html`, a
+///   default theme without `DEFAULT_THEME_FILES`, a file it cannot read.
 fn site_check(root: &Path, book: &Path, default_theme: &Path) -> Outcome {
     let mut problems = Vec::new();
     let all = files(book).map_err(|e| vec![e])?;
+    // A check that could not look has not passed (8174762907, point 1).
+    if !all.iter().any(|file| file == "index.html") {
+        problems.push(format!(
+            "no index.html in {}: the book has no home page, so nothing was checked",
+            book.display()
+        ));
+    }
+    for file in DEFAULT_THEME_FILES {
+        if !default_theme.join(file).is_file() {
+            problems.push(format!(
+                "the default theme has no {file} in {}: the theme was compared with nothing",
+                default_theme.display()
+            ));
+        }
+    }
     let theme = root.join("site/theme");
     let mut pages: BTreeMap<String, PageScan> = BTreeMap::new();
     for file in &all {
@@ -939,7 +970,8 @@ fn site_check(root: &Path, book: &Path, default_theme: &Path) -> Outcome {
         if plain == "favicon.svg" {
             candidates.push(root.join(ICON));
         }
-        if file.starts_with("docs/") {
+        // docs/ ships its images only (8174762907, point 5).
+        if file.starts_with("docs/") && ["svg", "png"].contains(&extension) {
             candidates.push(root.join(file));
         }
         if !candidates
@@ -963,7 +995,8 @@ fn site_check(root: &Path, book: &Path, default_theme: &Path) -> Outcome {
                 }
             }
         }
-        (Err(e), _) | (_, Err(e)) => problems.push(format!("the default theme: {e}")),
+        (Err(e), _) => problems.push(format!("site/theme: {e}")),
+        (_, Err(e)) => problems.push(format!("the default theme: {e}")),
     }
     // The links.
     let present: BTreeSet<&str> = all.iter().map(String::as_str).collect();
@@ -1021,8 +1054,20 @@ fn link_problem(
         }
     }
     if has_scheme(link) || link.starts_with("//") {
-        // Another site: not fetched (#465).
-        return None;
+        // Another site, by https, or a mail address: not fetched (#465).
+        // Any other scheme, and a link from another host that leaves the
+        // scheme to the page's, is refused (8174762907, point 4).
+        let scheme = link
+            .split(':')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !link.starts_with("//") && ["https", "mailto"].contains(&scheme.as_str()) {
+            return None;
+        }
+        return Some(format!(
+            "{link}: a link of a scheme other than https or mailto"
+        ));
     }
     if link.starts_with('/') || link.starts_with('\\') {
         // The host's root, which need not be the site's (#726).
