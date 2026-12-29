@@ -278,12 +278,12 @@ A record's `harness_error` is the harness's own sentence. Text from outside the 
 **`bench publish check OUT`** reads every file of a bundle and exits 1 on any refusal, one line each: `<file>:<line>: <JSON path>: <rule>`. It never prints what it matched. Beside the list, it refuses these in any text, a model's included:
 - a key, by its shape or as a value of `keys.env` (with no such file, both commands say on stderr that no value was compared);
 - this machine's host name, a private host name or address;
-- an account of this machine;
+- the name of an account of this machine in a path (`/<name>/`) or before an `@`; as a bare word it may be an ordinary one, and passes unless the private-names file lists it;
 - an email address that is not in the suite's pinned files, at one of its made-up domains or at a reserved one;
 - a path under a home or temporary directory;
 - a name from `~/.config/callgate-bench/private-names`.
 
-That last file has one name a line: hosts, accounts and projects no bundle may hold. A name of six characters or more is refused inside a longer word too. Without the file both commands exit 2. `--no-private-names` goes on without it, and `bundle.json` says so; such a bundle is not for publication, and `bench page` refuses it.
+That last file has one name a line: hosts, accounts and projects no bundle may hold, even as a bare word. Leave out a name that is an ordinary word. A name of six characters or more is refused inside a longer word too. Without the file both commands exit 2. `--no-private-names` goes on without it, and `bundle.json` says so; such a bundle is not for publication, and `bench page` refuses it.
 
 A bundle that is refused for something a model wrote needs a person's decision, given with `--decisions FILE`. It cuts that one place, and the bundle keeps the file as `inputs/decisions.toml`:
 

@@ -863,8 +863,7 @@ class Check:
             )
 
     def _inputs(self, manifest: dict[str, Any] | None) -> set[str]:
-        """Scans the round's files and gives those with a place in a bundle.
-        They are this repository's, comments and all, so they are prose."""
+        """Scans the round's files and gives those with a place in a bundle."""
         known = set()
         for name in self.found:
             place = _INPUT.fullmatch(name)
@@ -873,7 +872,7 @@ class Check:
                 continue
             known.add(name)
             for number, line in _lines(self._text(name) or ""):
-                for rule in self.scanner.rules(line, self.suites, prose=True):
+                for rule in self.scanner.rules(line, self.suites):
                     self.refuse(name, number, "$", rule)
         if self.decided:
             # A decision for a place that no file of the bundle has.

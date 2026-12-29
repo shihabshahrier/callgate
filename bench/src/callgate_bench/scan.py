@@ -186,12 +186,11 @@ class Scanner:
         self._names = _private(names)
         self._keys = [key for key in keys if key]
         self._hosts = _words(_hosts())
-        accounts = _accounts()
-        self._accounts = _words(accounts)
-        parts = "|".join(re.escape(name) for name in sorted(accounts, key=len, reverse=True))
-        # In prose of our own (`the runner stops`) an account's name may be a
-        # plain word: there it is one only in a path or before an `@`.
-        self._account_paths = (
+        parts = "|".join(re.escape(name) for name in sorted(_accounts(), key=len, reverse=True))
+        # An account's name can be an ordinary word (`the runner stops`), which
+        # says nothing of this machine: it is one only in a path or before an
+        # `@`. A name that tells by itself is in the private-names file.
+        self._accounts = (
             re.compile(rf"/(?:{parts})(?![\w.-])|(?<![\w-])(?:{parts})(?=@)", re.IGNORECASE)
             if parts
             else None
@@ -221,12 +220,9 @@ class Scanner:
         self,
         text: str,
         suites: Iterable[tuple[str, tuple[str, ...]]] = (),
-        *,
-        prose: bool = False,
     ) -> list[str]:
         """The rules ``text`` breaks, in the rules' order. ``suites``: the
-        suites whose addresses it may hold, with their fictional domains.
-        ``prose``: a file of this repository, comments and all."""
+        suites whose addresses it may hold, with their fictional domains."""
         plain = _NESTED.sub(" ", text)
         forms = {text, plain}
         if "%" in text:
@@ -242,7 +238,7 @@ class Scanner:
             _is_private(one) for form in forms for one in _IPV4.findall(form)
         ):
             broken.append("host")
-        if any_form(self._account_paths if prose else self._accounts):
+        if any_form(self._accounts):
             broken.append("account")
         if any_form(self._names):
             broken.append("private-name")
