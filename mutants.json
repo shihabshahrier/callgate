@@ -1,0 +1,17 @@
+[
+ ["shown_type does not cut", "crates/callgate-cli/src/init/fields.rs",
+  "    let mut cut: String = kind.chars().take(64).collect();",
+  "    let mut cut: String = kind.chars().collect();"],
+ ["shown_type does not escape", "crates/callgate-cli/src/init/fields.rs",
+  "    crate::escape::line(&cut)\n}",
+  "    cut\n}"],
+ ["no tail check", "crates/callgate-cli/src/init/fields.rs",
+  "    if out.len() + rest.len() > super::MAX_TEXT {\n        return Err(too_long());\n    }\n    out.push_str(rest);",
+  "    out.push_str(rest);"],
+ ["a secret's length in bytes", "crates/callgate-cli/src/init/fields.rs",
+  "            && value.chars().count() >= MIN_SECRET_CHARS",
+  "            && value.len() >= MIN_SECRET_CHARS"],
+ ["a left callgate entry stops init without an import", "crates/callgate-cli/src/init.rs",
+  "            if any && let Some(what) = left_entry {",
+  "            if let Some(what) = left_entry {"]
+]
