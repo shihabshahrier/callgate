@@ -2723,21 +2723,27 @@ else:
                 "{stray}: {failures:?}"
             );
         }
-        // A link is a file of the wheel too, though no license file.
-        let dir = tempfile::tempdir().expect("an artifact directory");
-        let link = "callgate-0.0.1.data/scripts/python3";
-        let path = write_odd(
-            kind,
-            root.path(),
-            dir.path(),
-            &kind.required(),
-            &[(link, "symlink", "/usr/bin/python3")],
-        );
-        let failures = verify_failures(root.path(), &path);
-        assert!(
-            failures.len() == 1 && failures[0].contains(&format!(" holds {link},")),
-            "{failures:?}"
-        );
+        // No link at all, whatever its name: nothing read what it points at.
+        for link in [
+            "callgate-0.0.1.data/scripts/python3",
+            "callgate-0.0.1.data/scripts/callgate-worker",
+            "callgate-0.0.1.dist-info/METADATA",
+        ] {
+            let dir = tempfile::tempdir().expect("an artifact directory");
+            let path = write_odd(
+                kind,
+                root.path(),
+                dir.path(),
+                &kind.required(),
+                &[(link, "symlink", "/usr/bin/python3")],
+            );
+            let failures = verify_failures(root.path(), &path);
+            assert!(
+                failures.len() == 1
+                    && failures[0].contains(&format!(" holds {link}, a symbolic link")),
+                "{link}: {failures:?}"
+            );
+        }
     }
 
     /// #451, ruling 4: the copy in an artifact that holds a binary is
