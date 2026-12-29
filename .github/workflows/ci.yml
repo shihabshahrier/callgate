@@ -31,7 +31,7 @@ jobs:
       - run: |
           rustup toolchain install
           rustup target add "$TARGET"
-          printf '\n[target.%s]\nlinker = "linkmap/ld.sh"\n' "$TARGET" >> .cargo/config.toml
+          printf '\n[target.%s]\nlinker = "linkmap/withmap"\n' "$TARGET" >> .cargo/config.toml
       - if: endsWith(matrix.target, '-linux-musl')
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
       - name: Build
@@ -64,7 +64,7 @@ jobs:
         with:
           persist-credentials: false
       - run: |
-          printf '\n[target.%s-unknown-linux-gnu]\nlinker = "linkmap/ld.sh"\n' "${{ matrix.target }}" >> .cargo/config.toml
+          printf '\n[target.%s-unknown-linux-gnu]\nlinker = "linkmap/withmap"\n' "${{ matrix.target }}" >> .cargo/config.toml
           cp THIRD-PARTY-NOTICES crates/callgate-cli/THIRD-PARTY-NOTICES
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
