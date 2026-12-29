@@ -18,27 +18,53 @@
 //!    value first (`WithMeta`, to merge `_meta`), where an infinite float is
 //!    already `null`, so the walk sees `null` there: a server's sampling
 //!    request, and such a request in an answer's `inputRequests` (the
-//!    reviewer's second read of 8acf6ece on #746). So the message is also
-//!    written, read back and written again, and refused when the two
-//!    writings differ: the `null` reads back as no value and is then left
-//!    out. That is the round trip the `client_messages` and
-//!    `server_messages` fuzz targets hold every message they read to.
+//!    reviewer's second read of 8acf6ece on #746). So a request or a
+//!    notification, and an answer that holds a request (the walk saw a
+//!    struct field named `params`, JSON-RPC's own key), is also written,
+//!    read back and written again, and refused when the two writings
+//!    differ: the `null` reads back as no value and is then left out. Any
+//!    other answer is not: its own types are walked, a large one is not
+//!    written twice more, and rmcp's reading of some answers does not
+//!    survive a second reading (a `ttlMs` past `u64`, as `catalog_cache`'s
+//!    rows send), which would refuse them wrongly.
 
+use std::cell::Cell;
 use std::fmt;
 
+use rmcp::model::JsonRpcMessage;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde::ser;
 
 /// Whether `message`, as parsed, holds a float that is not finite: one that
 /// would be written as `null` in place of the number that was read. Found
-/// by the walk, or, where rmcp wrote the float through a JSON value, by the
-/// message's round trip: written, read back and written again, it differs,
-/// or does not read back at all.
-pub fn non_finite<T: Serialize + DeserializeOwned>(message: &T) -> bool {
-    if matches!(message.serialize(Walk), Err(Stop::NotFinite)) {
+/// by the walk, or, where rmcp wrote the float through a JSON value (a
+/// request's or a notification's params, and a request held in an answer,
+/// whose struct has a `params` field), by the message's round trip:
+/// written, read back and written again, it differs, or does not read back.
+/// An answer with no such request is not written again: its own types are
+/// walked, and rmcp's reading of some answers (a `ttlMs` past `u64`) does
+/// not survive a second reading, which would refuse them wrongly.
+pub fn non_finite<Req, Resp, Noti>(message: &JsonRpcMessage<Req, Resp, Noti>) -> bool
+where
+    Req: Serialize + DeserializeOwned,
+    Resp: Serialize + DeserializeOwned,
+    Noti: Serialize + DeserializeOwned,
+{
+    let params = Cell::new(false);
+    if matches!(message.serialize(Walk(&params)), Err(Stop::NotFinite)) {
         return true;
     }
+    match message {
+        JsonRpcMessage::Request(_) | JsonRpcMessage::Notification(_) => changes(message),
+        JsonRpcMessage::Response(_) if params.get() => changes(message),
+        JsonRpcMessage::Response(_) | JsonRpcMessage::Error(_) => false,
+    }
+}
+
+/// Whether `message`, written, read back and written again, is written
+/// differently, or does not read back at all.
+fn changes<T: Serialize + DeserializeOwned>(message: &T) -> bool {
     let Ok(once) = serde_json::to_value(message) else {
         return false;
     };
@@ -74,9 +100,11 @@ impl ser::Error for Stop {
     }
 }
 
-/// The serializer: it writes nothing, and fails on a float that is not
-/// finite.
-struct Walk;
+/// The serializer: it writes nothing, fails on a float that is not finite,
+/// and notes a struct field named `params` (a request's, written by rmcp
+/// through a JSON value).
+#[derive(Clone, Copy)]
+struct Walk<'a>(&'a Cell<bool>);
 
 fn float(value: f64) -> Result<(), Stop> {
     if value.is_finite() {
@@ -86,7 +114,7 @@ fn float(value: f64) -> Result<(), Stop> {
     }
 }
 
-impl ser::Serializer for Walk {
+impl<'a> ser::Serializer for Walk<'a> {
     type Ok = ();
     type Error = Stop;
     type SerializeSeq = Self;
@@ -149,7 +177,7 @@ impl ser::Serializer for Walk {
         Ok(())
     }
     fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<(), Stop> {
-        value.serialize(Walk)
+        value.serialize(self)
     }
     fn serialize_unit(self) -> Result<(), Stop> {
         Ok(())
@@ -165,7 +193,7 @@ impl ser::Serializer for Walk {
         _: &'static str,
         value: &T,
     ) -> Result<(), Stop> {
-        value.serialize(Walk)
+        value.serialize(self)
     }
     fn serialize_newtype_variant<T: Serialize + ?Sized>(
         self,
@@ -174,16 +202,16 @@ impl ser::Serializer for Walk {
         _: &'static str,
         value: &T,
     ) -> Result<(), Stop> {
-        value.serialize(Walk)
+        value.serialize(self)
     }
     fn serialize_seq(self, _: Option<usize>) -> Result<Self, Stop> {
-        Ok(Walk)
+        Ok(self)
     }
     fn serialize_tuple(self, _: usize) -> Result<Self, Stop> {
-        Ok(Walk)
+        Ok(self)
     }
     fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Self, Stop> {
-        Ok(Walk)
+        Ok(self)
     }
     fn serialize_tuple_variant(
         self,
@@ -192,13 +220,13 @@ impl ser::Serializer for Walk {
         _: &'static str,
         _: usize,
     ) -> Result<Self, Stop> {
-        Ok(Walk)
+        Ok(self)
     }
     fn serialize_map(self, _: Option<usize>) -> Result<Self, Stop> {
-        Ok(Walk)
+        Ok(self)
     }
     fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self, Stop> {
-        Ok(Walk)
+        Ok(self)
     }
     fn serialize_struct_variant(
         self,
@@ -207,92 +235,98 @@ impl ser::Serializer for Walk {
         _: &'static str,
         _: usize,
     ) -> Result<Self, Stop> {
-        Ok(Walk)
+        Ok(self)
     }
 }
 
-impl ser::SerializeSeq for Walk {
+impl ser::SerializeSeq for Walk<'_> {
     type Ok = ();
     type Error = Stop;
     fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Stop> {
-        value.serialize(Walk)
+        value.serialize(*self)
     }
     fn end(self) -> Result<(), Stop> {
         Ok(())
     }
 }
 
-impl ser::SerializeTuple for Walk {
+impl ser::SerializeTuple for Walk<'_> {
     type Ok = ();
     type Error = Stop;
     fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Stop> {
-        value.serialize(Walk)
+        value.serialize(*self)
     }
     fn end(self) -> Result<(), Stop> {
         Ok(())
     }
 }
 
-impl ser::SerializeTupleStruct for Walk {
+impl ser::SerializeTupleStruct for Walk<'_> {
     type Ok = ();
     type Error = Stop;
     fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Stop> {
-        value.serialize(Walk)
+        value.serialize(*self)
     }
     fn end(self) -> Result<(), Stop> {
         Ok(())
     }
 }
 
-impl ser::SerializeTupleVariant for Walk {
+impl ser::SerializeTupleVariant for Walk<'_> {
     type Ok = ();
     type Error = Stop;
     fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Stop> {
-        value.serialize(Walk)
+        value.serialize(*self)
     }
     fn end(self) -> Result<(), Stop> {
         Ok(())
     }
 }
 
-impl ser::SerializeMap for Walk {
+impl ser::SerializeMap for Walk<'_> {
     type Ok = ();
     type Error = Stop;
     fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), Stop> {
-        key.serialize(Walk)
+        key.serialize(*self)
     }
     fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Stop> {
-        value.serialize(Walk)
+        value.serialize(*self)
     }
     fn end(self) -> Result<(), Stop> {
         Ok(())
     }
 }
 
-impl ser::SerializeStruct for Walk {
+impl ser::SerializeStruct for Walk<'_> {
     type Ok = ();
     type Error = Stop;
     fn serialize_field<T: Serialize + ?Sized>(
         &mut self,
-        _: &'static str,
+        key: &'static str,
         value: &T,
     ) -> Result<(), Stop> {
-        value.serialize(Walk)
+        if key == "params" {
+            self.0.set(true);
+        }
+        value.serialize(*self)
     }
     fn end(self) -> Result<(), Stop> {
         Ok(())
     }
 }
 
-impl ser::SerializeStructVariant for Walk {
+impl ser::SerializeStructVariant for Walk<'_> {
     type Ok = ();
     type Error = Stop;
     fn serialize_field<T: Serialize + ?Sized>(
         &mut self,
-        _: &'static str,
+        key: &'static str,
         value: &T,
     ) -> Result<(), Stop> {
-        value.serialize(Walk)
+        if key == "params" {
+            self.0.set(true);
+        }
+        value.serialize(*self)
     }
     fn end(self) -> Result<(), Stop> {
         Ok(())
