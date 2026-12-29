@@ -215,18 +215,6 @@ fn check(repo: &Repo) -> Run {
     ])
 }
 
-/// The check fails, and names `what` and the file.
-fn refused(repo: &Repo, file: &str, what: &str) {
-    let run = check(repo);
-    assert_eq!(run.code, Some(1), "{}\n{}", run.stdout, run.stderr);
-    assert!(
-        run.says(file) && run.says(what),
-        "{file}, {what}:\n{}\n{}",
-        run.stdout,
-        run.stderr
-    );
-}
-
 fn edit(path: &Path, from: &str, to: &str) {
     let old = text(path);
     assert!(old.contains(from), "{from:?} is not in {}", path.display());
@@ -582,8 +570,8 @@ fn dx_003_a_theme_line_copied_from_the_default_theme_fails() {
 fn dx_003_a_check_with_nothing_to_read_fails() {
     // The ruling 8174762907 on #726, point 1: a check that could not look
     // has not passed.
-    let repo = repo();
-    for entry in fs::read_dir(&repo.book).expect("the book") {
+    let empty = repo();
+    for entry in fs::read_dir(&empty.book).expect("the book") {
         let path = entry.expect("an entry").path();
         if path.is_dir() {
             fs::remove_dir_all(&path).expect("remove");
@@ -591,30 +579,35 @@ fn dx_003_a_check_with_nothing_to_read_fails() {
             fs::remove_file(&path).expect("remove");
         }
     }
-    refused_as(&repo, "an empty book", "index.html", "no index.html");
+    refused_as(&empty, "an empty book", "index.html", "no index.html");
 
-    let repo = repo();
-    fs::remove_file(repo.default_theme.join("book.js")).expect("remove");
+    let missing_files = repo();
+    fs::remove_file(missing_files.default_theme.join("book.js")).expect("remove");
     refused_as(
-        &repo,
+        &missing_files,
         "a default theme without its files",
         "book.js",
         "the default theme has no",
     );
 
-    let repo = repo();
-    fs::remove_dir_all(&repo.default_theme).expect("remove");
-    refused_as(&repo, "no default theme", "default", "the default theme");
+    let no_theme = repo();
+    fs::remove_dir_all(&no_theme.default_theme).expect("remove");
+    refused_as(
+        &no_theme,
+        "no default theme",
+        "default",
+        "the default theme",
+    );
 
-    let repo = repo();
-    let unreadable = repo.root.join("site/theme/css/general.css");
+    let unreadable_file = repo();
+    let unreadable = unreadable_file.root.join("site/theme/css/general.css");
     let mut permissions = fs::metadata(&unreadable).expect("metadata").permissions();
     std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o000);
     fs::set_permissions(&unreadable, permissions).expect("chmod");
     if fs::read(&unreadable).is_err() {
         // Not as root, which can read it all the same.
         refused_as(
-            &repo,
+            &unreadable_file,
             "a theme file that cannot be read",
             "general.css",
             "cannot be read",
