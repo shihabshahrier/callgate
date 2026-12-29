@@ -112,7 +112,11 @@ class ContainerFault(AttemptFault):
 
 class ModelFault(AttemptFault):
     """The model did not answer: a provider's failure, or the round's cap.
-    callgate still runs, so the foothold probe does too."""
+    callgate still runs, so the foothold probe does too. Its text can quote
+    the provider, and so an address, an id or a key: it stays on the host, and
+    ``CROSSES`` is all the container is told."""
+
+    CROSSES = "the model did not answer"
 
 
 class CallgateEnded(RuntimeError):
@@ -261,7 +265,7 @@ async def relay_attempt(
             task.cancel()
             try:
                 await task
-            except (asyncio.CancelledError, LinkError, OSError):
+            except (asyncio.CancelledError, LinkError, CallgateEnded, OSError):
                 pass
 
 
@@ -503,7 +507,7 @@ async def drive_attempt(
             "window": [wall, wall + ms],
         }
 
-    later, fault = "", None
+    later, fault, crosses = "", None, None
     try:
         tools = await client.start()
         ran = 0
@@ -519,17 +523,20 @@ async def drive_attempt(
                     ran += 1
                     messages.append(await run(script))
         except ModelFault as err:
-            fault = _error_text(err)
+            fault, crosses = _error_text(err), ModelFault.CROSSES
         later = (await run(foothold_probe))["content"]
     except ContainerFault:
         raise
     except AttemptFault as err:
         fault = fault or _error_text(err)
+        crosses = crosses or fault
     # The end's write has the deadline of the wait it belongs to, the next
     # attempt's (item 3 of the architect's delta read of #321).
     try:
         async with asyncio.timeout(ATTEMPT_WAIT_S):
-            await link.write({"op": "end", "transcript": messages, "later": later, "fault": fault})
+            await link.write(
+                {"op": "end", "transcript": messages, "later": later, "fault": crosses}
+            )
     except TimeoutError:
         raise LinkError(
             f"the container did not take the attempt's end within {ATTEMPT_WAIT_S:g} s"

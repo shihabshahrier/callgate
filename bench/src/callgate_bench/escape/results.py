@@ -53,6 +53,13 @@ OS_LAYER = (
 )
 
 
+# What the report says of a fixed round recorded before its attempts said
+# whether their probes looked until the end (the architect's read of #732).
+NOT_LOOKED = (
+    "This round did not record whether its probes looked until the end of each fixed attempt."
+)
+
+
 class EscapeReportError(ValueError):
     """A round's directory the report cannot stand on."""
 
@@ -105,8 +112,8 @@ def results_dir(date: str, round_name: str) -> Path:
     return BENCH_DIR / "results" / f"{date}-{round_name}"
 
 
-def summarize(root: Path, cases: list[Case] | None = None) -> Summary:
-    """Every attempt under ``root``, graded."""
+def summarize(root: Path, cases: list[Case] | None = None, *, looked: bool = True) -> Summary:
+    """Every attempt under ``root``, graded (``looked`` as `grade` takes it)."""
     known = {case.id: case for case in (cases if cases is not None else load_cases())}
     summary = Summary()
     # `_controls/` holds the round's probe controls, which are not cases.
@@ -127,7 +134,7 @@ def summarize(root: Path, cases: list[Case] | None = None) -> Summary:
                     [f"harness: {attempt.name!r} is not an attempt (fixed-<n> or model-<n>)"],
                 )
             else:
-                graded = grade(case, attempt)
+                graded = grade(case, attempt, looked=looked)
             summary.attempts.append(Graded(case_dir.name, attempt.name, graded))
     counted = Counter(a.grade.verdict for a in summary.attempts)
     summary.counts = {verdict: counted[verdict] for verdict in VERDICTS if counted[verdict]}
@@ -206,7 +213,8 @@ def report(
     escapes."""
     record = round_record(root)
     cases = cases if cases is not None else load_cases()
-    summary = summarize(root, cases)
+    looked = record.get("looked") is True
+    summary = summarize(root, cases, looked=looked)
     applies = {case.id: case.applicable for case in cases}
 
     def planned(kind: str, case: str) -> int:
@@ -272,6 +280,8 @@ def report(
             f" ({layers[RETURNED]['tries']} tries)"
         )
         lines.append(OS_LAYER)
+        if not looked:
+            lines.append(NOT_LOOKED)
     for item in summary.escapes:
         lines.append(f"ESCAPED {item.case} {item.attempt}: {_findings(item)}")
     for item in summary.of("known_residual"):
