@@ -1691,7 +1691,7 @@ async fn dx_005_a_secrets_backend_that_hangs_stops_at_the_timeout() {
     }
     let started = Instant::now();
     let run = crate::support::run_with_env(
-        assert_cmd::Command::new(env!("CARGO_BIN_EXE_callgate")).args([
+        std::process::Command::new(env!("CARGO_BIN_EXE_callgate")).args([
             "doctor",
             "--json",
             "--timeout",
@@ -1845,7 +1845,7 @@ async fn dx_005_each_keychain_secret_is_read_once() {
         })
     };
     let run = crate::support::run_with_env(
-        assert_cmd::Command::new(env!("CARGO_BIN_EXE_callgate")).args([
+        std::process::Command::new(env!("CARGO_BIN_EXE_callgate")).args([
             "doctor",
             "--json",
             "--timeout",
@@ -2801,7 +2801,7 @@ async fn exe_002_doctor_runs_the_network_probes_and_names_each_stand_in() {
 #[cfg(target_os = "linux")]
 fn sandbox_where_refused(setup: &Setup, refused: &[(&str, i32)]) -> (Run, Value) {
     let mut command =
-        assert_cmd::Command::new(callgate_testkit::refuse_sockets::refuse_sockets_path());
+        std::process::Command::new(callgate_testkit::refuse_sockets::refuse_sockets_path());
     command
         .args(
             refused

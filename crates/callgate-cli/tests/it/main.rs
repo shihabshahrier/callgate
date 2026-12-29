@@ -91,6 +91,8 @@ mod run_taint;
 mod runs;
 mod runs_show_deciders;
 mod runtime_ask;
+// Every command ends with a bounded stop of its runtime (#682).
+mod runtime_stop;
 mod schema;
 mod schema_serve;
 mod schema_worker;

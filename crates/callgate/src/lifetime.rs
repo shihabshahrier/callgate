@@ -13,6 +13,32 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 
+/// The test hook `CALLGATE_TEST_HOLD_RUNTIME=<dir>` (#682): in builds with
+/// test hooks, holds one of `runtime`'s blocking threads until `<dir>/go`
+/// exists, at most 120 s, and returns once it is held and `<dir>/held` says
+/// so. A command that waits for its runtime's threads when it ends then does
+/// not exit. In other builds it does nothing.
+#[doc(hidden)]
+pub fn test_hold_runtime(runtime: &tokio::runtime::Handle) {
+    #[cfg(feature = "test-hooks")]
+    if let Some(dir) = std::env::var_os("CALLGATE_TEST_HOLD_RUNTIME") {
+        let dir = std::path::PathBuf::from(dir);
+        let (held, is_held) = std::sync::mpsc::channel();
+        runtime.spawn_blocking(move || {
+            std::fs::write(dir.join("held"), b"").expect("CALLGATE_TEST_HOLD_RUNTIME's directory");
+            let _ = held.send(());
+            let began = std::time::Instant::now();
+            while !dir.join("go").exists() && began.elapsed() < std::time::Duration::from_secs(120)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+        let _ = is_held.recv();
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    let _ = runtime;
+}
+
 /// How a task ended, once it has: `true` when it panicked.
 #[derive(Clone, Debug)]
 pub struct Ended(watch::Receiver<Option<bool>>);
