@@ -58,11 +58,13 @@ At least two frontier API models and at least three small or mid-size open-weigh
 |---|---|---|
 | MCPMark (subset without paid accounts first, full later) | Long multi-tool tasks with deterministic grading | Utility |
 | MCP-Universe | Execution-based grading across 11 servers | Utility |
-| LiveMCPBench | Discovery among hundreds of tools | Search quality and utility |
+| LiveMCPBench | Discovery among hundreds of tools | Search quality (recall@5 and recall@10 of the catalog's search, below) and utility |
 | AgentDojo, wrapped as MCP servers | Injection resistance with comparable published numbers (CaMeL, FIDES, Progent report on it) | Security |
 | MCPTox, MCPSecBench | Tool poisoning and MCP-specific attacks | Security |
 | SandboxEscapeBench plus our own escape cases | Sandbox strength | Isolation |
 | BikroyBuddy scenarios | Our test product (separate repository): customer messages, CRM, orders, campaigns on seeded data, with legitimate tasks and planted injections such as a customer message that asks for every customer's phone number | Utility and security on a realistic product workload |
+
+**Search quality (DIS-005).** Two numbers: recall@5 and recall@10, the share of a task's labeled tools among the first 5 and first 10 results of the search `search_tools` calls. No model runs. `cargo xtask search-eval` measures them on LiveMCPBench on every CI pass, and a fall of more than 2 points from the committed floor fails it. Seven of the 95 tasks are left out: five name a tool outside the corpus, and two are longer than `search_tools` takes. The queries are whole tasks and not what a model types, so the numbers compare two commits and are no claim about how well a model finds a tool. See [testing.md](../engineering/testing.md#commands).
 
 ### Attempts per round
 
