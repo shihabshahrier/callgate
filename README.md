@@ -71,7 +71,7 @@ callgate runs on Linux and macOS. Windows comes after v0.1 ([#617](https://githu
 pipx install callgate-mcp
 ```
 
-This puts `callgate` on your `PATH`, with the three programs it runs beside it: `callgate-worker` runs scripts, `callgate-schema-worker` compiles tool schemas, and `callgate-typecheck` checks a script before it runs. `cargo install --locked callgate-cli callgate-schema` installs the same four from crates.io. The npm package, the Homebrew formula and the shell installer are not published yet.
+This installs `callgate`, `callgate-worker`, `callgate-schema-worker` and `callgate-typecheck` side by side, with `callgate` on your `PATH`: `callgate-worker` runs scripts, `callgate-schema-worker` compiles tool schemas, and `callgate-typecheck` checks a script before it runs. `cargo install --locked callgate-cli callgate-schema` installs the same four from crates.io. The npm package, the Homebrew formula and the shell installer are not published yet.
 
 **2. Choose where the config lives:** your user config directory, so that `check`, `doctor` and every client find it from any directory.
 
@@ -130,7 +130,7 @@ EOF
 
 `callgate tools list` shows the tools by `server.tool` name, with the labels the gate sees. A tool that changes later, or a server you add, is quarantined until you review it (`callgate tools diff`) and accept it (`callgate tools accept`); keep `callgate.lock` in version control with the config.
 
-**6. Use it.** Restart your client. It now sees callgate's tools (`search_tools`, `get_tool`, `call_tool`, `execute_code` and `resume_run`), and every call, direct or from a script, passes the gate and is journaled. After the first call:
+**6. Use it.** Restart your client. It now sees callgate's tools (`search_tools`, `get_tool`, `call_tool`, `execute_code` and `resume_run`). Every call, direct or from a script, passes the gate and is journaled. After the first call:
 
 <!-- quickstart: client -->
 ```sh
