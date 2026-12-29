@@ -945,14 +945,34 @@ async fn app_009_a_hundred_thousand_runs_are_read_in_bounded_time_and_memory() {
 
     let store = format!("sqlite:{}", journal.path.display());
     let started = std::time::Instant::now();
-    let mut child = std::process::Command::new("timeout")
-        .args(["--signal=KILL", "30", env!("CARGO_BIN_EXE_callgate")])
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_callgate"))
         .args(["runs", "stats", "--json", "--store", &store])
         .current_dir(journal.dir.path())
         .stdout(std::process::Stdio::piped())
         .spawn()
         .expect("start callgate");
-    let status = child.wait().expect("wait");
+    // Its own peak, in KiB, read while it runs. `getrusage` would give this
+    // process's: a child keeps what it had before `exec`.
+    let own = format!("/proc/{}/status", child.id());
+    let mut peak = 0u64;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait") {
+            break status;
+        }
+        let text = std::fs::read_to_string(&own).unwrap_or_default();
+        let read = text.lines().find_map(|line| line.strip_prefix("VmHWM:"));
+        let kib = read.and_then(|value| value.trim().trim_end_matches(" kB").parse().ok());
+        peak = peak.max(kib.unwrap_or(0));
+        if started.elapsed() > Duration::from_secs(30) {
+            child.kill().expect("stop callgate");
+            child.wait().expect("wait");
+            panic!(
+                "it had not read the journal after 30 s, at {} MiB",
+                peak / 1024
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
     let took = started.elapsed();
     let mut said = String::new();
     std::io::Read::read_to_string(&mut child.stdout.take().expect("stdout"), &mut said)
@@ -966,11 +986,7 @@ async fn app_009_a_hundred_thousand_runs_are_read_in_bounded_time_and_memory() {
     assert_eq!(said["runs"]["refused_at_preview"], RUNS / 100);
     assert_eq!(said["runs"]["too_many_denials"], RUNS / 100);
     assert_eq!(said["grants"]["calls_covered"]["total"], RUNS / 100);
-    // The largest resident set, in KiB, of what this process waited for: its
-    // one child, and callgate under it.
-    let peak = nix::sys::resource::getrusage(nix::sys::resource::UsageWho::RUSAGE_CHILDREN)
-        .expect("getrusage")
-        .max_rss();
+    assert!(peak > 0, "its memory was never read");
     assert!(peak < 96 * 1024, "it peaked at {} MiB", peak / 1024);
     println!("read in {took:?}, at most {} MiB", peak / 1024);
 }
