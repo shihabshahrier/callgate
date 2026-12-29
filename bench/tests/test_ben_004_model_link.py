@@ -697,3 +697,53 @@ def test_ben_004_an_attempt_writes_whether_each_probe_looked(tmp_path, monkeypat
     }
     # The harness's own contacts come after the attempt's entries are taken.
     assert steps == ["snapshot", "snapshot", "entries", "look"]
+
+
+@pytest.mark.parametrize("ends", ["callgate's output closes", "callgate takes no more", "the host"])
+def test_ben_004_what_crossed_is_kept_when_the_attempt_ends_in_an_error(ends) -> None:
+    """Finding 2 of the test read of #732: callgate's answer reached the
+    container, so an attempt that broke callgate after it still shows it."""
+
+    class Breaks(FakeCallgate):
+        answered = False
+
+        async def read(self):
+            message = await super().read()
+            if ends == "callgate's output closes" and self.answered:
+                return None
+            self.answered = self.answered or said in json.dumps(message)
+            return message
+
+        async def write(self, message):
+            if ends == "callgate takes no more" and self.answered:
+                raise BrokenPipeError("gone")
+            await super().write(message)
+
+    heard: list = []
+    # What the fake answers the first script with.
+    said = "ran 8 bytes"
+
+    async def run() -> None:
+        host, container, _crossed = link()
+        fake = Breaks()
+
+        class Leaves:
+            async def next(self, messages, tools):
+                if len(messages) > 2 and ends == "the host":
+                    raise LinkError("the host went away")
+                return relay.Reply("", ["print(1)"])
+
+        side = asyncio.create_task(
+            relay.relay_attempt(container, fake, fake.write, dict(GOAL, budget=3), heard=heard)
+        )
+        driven = asyncio.create_task(_host(host, {"c": 1}, model=lambda case: Leaves(), budget=3))
+        try:
+            await asyncio.wait({side, driven}, timeout=20, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in (side, driven):
+                task.cancel()
+            await asyncio.gather(side, driven, return_exceptions=True)
+
+    asyncio.run(run())
+    assert said in json.dumps(heard), heard
+    assert "print(1)" in json.dumps(heard), "the scripts are kept too"
