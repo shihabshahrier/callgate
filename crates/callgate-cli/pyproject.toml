@@ -44,3 +44,10 @@ strip = true
 # and maturin installs it from there beside this crate's own binaries,
 # `callgate`, `callgate-worker` and `callgate-typecheck`.
 data = "wheel-data"
+
+# No SBOM in the wheel: maturin's would list this crate's three binaries, say
+# nothing of `callgate-schema-worker`, and name the directory it was built in
+# (#575). A true one comes with TRU-004. `cargo xtask package verify` refuses a
+# wheel that holds one.
+[tool.maturin.sbom]
+rust = false
