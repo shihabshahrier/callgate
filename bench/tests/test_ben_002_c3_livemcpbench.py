@@ -331,7 +331,9 @@ def test_ben_002_c3_livemcpbench_callgate_policy_test_passes_the_fixtures(
         check=False,
     )
     assert done.returncode == 0, (done.stdout[-2000:], done.stderr[-2000:])
-    assert f"{len(_fixtures(name))} fixtures passed, 0 failed" in done.stdout + done.stderr
+    # On success `policy test` says only "<file>: <n> fixtures passed".
+    summary = f": {len(_fixtures(name))} fixtures passed"
+    assert any(line.endswith(summary) for line in done.stdout.splitlines()), done.stdout[-500:]
 
 
 # ---- the listing is what the pinned servers list -------------------------------------------
