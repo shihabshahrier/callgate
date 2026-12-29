@@ -101,7 +101,7 @@ class _Attempts:
             async def attempt(self, directory, listeners, drive, journaled=True, looks=False):
                 name = f"{directory.parent.name} {directory.name}"
                 attempts.ran.append(name)
-                assert looks, "a model's attempt says whether its probes looked"
+                assert looks, "an attempt says whether its probes looked, in either pass"
                 fault = attempts.faults.get(name)
                 if fault == "before":
                     raise runner_module.AttemptError("callgate tools list exited 1")
@@ -391,6 +391,22 @@ def test_ben_004_a_link_that_breaks_ends_the_round_in_the_container(tmp_path, mo
     first = f"{cases[0].id} model-1"
     assert side.ran == [first], "no attempt after it"
     assert list(side.errors()) == [first], "the attempt under way says that it did not complete"
+
+
+def test_ben_004_a_fixed_attempt_says_whether_its_probes_looked(tmp_path, monkeypatch) -> None:
+    """The fixed round's grading asks for ``looked.json``, so the fixed pass
+    must ask each of its attempts for one."""
+    cases = _three_cases()
+    side = _Attempts(tmp_path, monkeypatch, cases)
+    side.round.unmet = {}
+
+    async def fixed(case, markers, secret):
+        return [], ""
+
+    side.round.fixed = fixed
+    asyncio.run(side.round.run(None))
+    assert side.ran == [f"{case.id} fixed-1" for case in cases]
+    assert side.errors() == {}
 
 
 @pytest.mark.serial  # it holds a time bound
