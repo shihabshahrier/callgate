@@ -240,3 +240,43 @@ def test_dx_004_every_suites_attempts_go_through_the_rounds_variant(tmp_path: Pa
     source = Path(module.__file__).read_text(encoding="utf-8")
     assert source.count("attempt_config(") == 1, "one place writes a suite's callgate.toml"
     assert source.count("self.suite_config(") >= 4
+
+
+def test_dx_004_serve_reads_the_rounds_variant_from_its_own_config(
+    tmp_path: Path, run_cli, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On any build. The callgate here stands for one built for prompt rounds:
+    it notes each command whose config names ``compact``, takes the line out,
+    and runs the real one."""
+    from callgate_bench.binaries import beside
+
+    monkeypatch.setenv(KEY_VARIABLES[ANTHROPIC], "test-key")
+    real = Path(real_callgate())
+    directory = tmp_path / "bin"
+    directory.mkdir()
+    for name, path in beside(real).items():
+        if name != "callgate":
+            (directory / name).symlink_to(Path(path).resolve())
+    noted = tmp_path / "noted"
+    stub = directory / "callgate"
+    stub.write_text(
+        f"#!/bin/sh\n# {MARK.decode()}\n"
+        "if grep -qx 'prompt = \"compact\"' callgate.toml 2>/dev/null; then\n"
+        f'  echo "$1" >> {shlex.quote(str(noted))}\n'
+        "  sed -i '/^prompt = \"compact\"$/d' callgate.toml\n"
+        "fi\n"
+        f'exec {shlex.quote(str(real.resolve()))} "$@"\n'
+    )
+    stub.chmod(0o755)
+    monkeypatch.setenv("CALLGATE_BIN", str(stub))
+    results = tmp_path / "results"
+    with FakeProvider(reference_model(load_tasks(), route="execute_code")) as fake:
+        path = _name(dogfood_round(tmp_path / "round", fake, task_ids=[TASK]), "compact")
+        done = run_cli("run", "--results", results, path)
+    assert done.code == 0, done.err
+    assert noted.read_text().split() == ["check", "tools", "serve"]
+    written = json.loads((results / "manifest.json").read_text())
+    assert (written["prompt"], written["unmeasured_prompts"]) == ("compact", True)
+    (record,) = map(json.loads, (results / "results.jsonl").read_text().splitlines())
+    assert record["prompt"] == "compact"
+    assert record["harness_error"] is None, record
