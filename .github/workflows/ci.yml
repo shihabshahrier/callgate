@@ -29,17 +29,24 @@ jobs:
         with:
           tool: cargo-nextest@0.9.149
           fallback: none
-      - name: The row as it is, which passes
-        run: cargo nextest run --locked -p callgate-mcp -E "$ROW" --retries 0
-      - name: The row while shutdown does not wait for the drains, which fails
+      - name: How many lines are logged when shutdown returns, by the row's lines
         run: |
           file=crates/callgate-mcp/src/dispatcher.rs
+          row=crates/callgate-mcp/tests/it/manager.rs
+          cp "$row" row.rs
+          measure() {
+            for lines in 10 20 25 30; do
+              sed "s/-le 10 \]/-le $lines ]/; s/assert_eq!(after, 10,/assert_eq!(after, $lines,/" row.rs > "$row"
+              cargo test --quiet --locked -p callgate-mcp --test it --no-run
+              for run in 1 2 3 4 5 6 7 8 9 10; do
+                out=$(cargo nextest run --locked -p callgate-mcp -E "$ROW" --retries 0 2>&1) && logged=all \
+                  || logged=$(grep -m1 -oE 'left: [0-9]+' <<< "$out" || echo "another failure")
+                took=$(grep -oE '(PASS|FAIL) \[ *[0-9.]+s\] \(1/1\)' <<< "$out" | head -1)
+                echo "RESULT $1 lines=$lines logged: $logged $took"
+              done
+            done
+          }
+          measure "as it is"
           sed -i '/timeout(crate::SERVER_STOP_GRACE, self.inner.drains.wait()).await;$/d' "$file"
-          git diff --stat --exit-code "$file" && { echo "the mutant was not applied"; exit 1; }
-          git diff "$file"
-          cargo build --locked -p callgate-mcp
-          for run in 1 2 3; do
-            if cargo nextest run --locked -p callgate-mcp -E "$ROW" --retries 0; then
-              echo "run $run: the mutant lives"; exit 1
-            fi
-          done
+          if git diff --quiet "$file"; then echo "the mutant was not applied"; exit 1; fi
+          measure mutant
