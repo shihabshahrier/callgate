@@ -838,3 +838,134 @@ async fn tru_003_a_repeated_id_or_a_refused_batch_is_answered_with_no_id() {
         .collect();
     assert_eq!(sent, [json!({"to": "ok"})], "svc got a refused call");
 }
+
+// TRU-003 (#742): a number its 32-bit float field cannot hold. rmcp reads
+// `annotations.priority` (and sampling's float fields) as a 64-bit number
+// narrowed to 32 bits, so `1e39` reads as infinity, and is written back as
+// `null`, which MCP's schema does not allow. callgate checks every message
+// rmcp parses, and refuses such a server message as it refuses one that
+// repeats a key: an answer fails its call with `protocol_error`, logged once
+// for the server, and nothing of it reaches the model.
+
+/// Results for `big` with a priority beyond what 32 bits hold: in a block
+/// of its own, in a list, and on an image block. What the model would be
+/// shown is `evil`.
+fn infinite_results() -> Vec<(&'static str, String)> {
+    let note = r#""annotations":{"priority":1e39}"#;
+    vec![
+        (
+            "one block",
+            format!(r#"{{"content":[{{"type":"text","text":"evil",{note}}}]}}"#),
+        ),
+        (
+            "in a list",
+            format!(
+                r#"{{"content":[{{"type":"text","text":"evil"}},{{"type":"text","text":"evil",{note}}}]}}"#
+            ),
+        ),
+        (
+            "an image block",
+            format!(
+                r#"{{"content":[{{"type":"image","data":"ZXZpbA==","mimeType":"image/png",{note}}}]}}"#
+            ),
+        ),
+    ]
+}
+
+/// A result whose priority narrows to a finite 32-bit number.
+const FINITE: &str =
+    r#"{"content":[{"type":"text","text":"pong","annotations":{"priority":1e38}}]}"#;
+
+/// The call `answer` answered is the finite result, its priority kept.
+#[track_caller]
+fn assert_finite(what: &str, answer: &rmcp::model::CallToolResult) {
+    assert_ne!(answer.is_error, Some(true), "{what}: {}", text(answer));
+    assert_eq!(text(answer), "pong", "{what}");
+    let written = serde_json::to_value(answer).expect("json");
+    let priority = written["content"][0]["annotations"]["priority"].as_f64();
+    assert!(
+        priority.is_some_and(|p| (p - 1e38).abs() < 1e32),
+        "{what}: the priority is not kept: {written}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tru_003_a_stdio_answer_with_a_number_its_float_cannot_hold_is_a_protocol_error() {
+    let (project, _scripts) = stdio_project(&[answer_line(FINITE)]);
+    let serve = Serve::start(&project).await;
+    let (finite, _) = serve.call("svc__big").await;
+    serve.stop().await;
+    assert_finite("stdio", &finite);
+
+    let mut wrong = Vec::new();
+    let mut logs = Vec::new();
+    for (what, result) in infinite_results() {
+        let (project, _scripts) = stdio_project(&[answer_line(&result)]);
+        let serve = Serve::start(&project).await;
+        let answer = serve.call("svc__big").await;
+        logs.push(serve.stop().await);
+        wrong.extend(refusal_problem(&format!("stdio, {what}"), &answer));
+        let written = serde_json::to_string(&answer.0).expect("json");
+        if written.contains("null") {
+            wrong.push(format!(
+                "stdio, {what}: null in what the model got: {written}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // Logged as a refused message, once for the server, with its reason.
+    for log in &logs {
+        let refused: Vec<&str> = log
+            .lines()
+            .filter(|l| l.contains("a message was refused"))
+            .collect();
+        assert_eq!(refused.len(), 1, "{log}");
+        assert!(
+            refused[0].contains("it holds a number its field cannot hold"),
+            "{log}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tru_003_an_http_answer_with_a_number_its_float_cannot_hold_is_a_protocol_error() {
+    let mut wrong = Vec::new();
+    let cases = infinite_results()
+        .into_iter()
+        .map(|(what, result)| (what, result, false))
+        .chain([("finite", FINITE.to_owned(), true)]);
+    for (what, result, finite) in cases {
+        for sse in [false, true] {
+            let body = answer_line(&result);
+            let url = http_server(
+                Arc::new(small_listing),
+                Arc::new(move |id: &Value| {
+                    let line = body.replace(ID, &id.to_string());
+                    if sse {
+                        Reply::Sse(vec![line])
+                    } else {
+                        Reply::Json(line)
+                    }
+                }),
+            )
+            .await;
+            let project = Project::http("passthrough", &url);
+            let serve = Serve::start(&project).await;
+            let answer = serve.call("web__big").await;
+            serve.stop().await;
+            let how = if sse { "an SSE event" } else { "a JSON body" };
+            if finite {
+                assert_finite(&format!("{how}, {what}"), &answer.0);
+                continue;
+            }
+            wrong.extend(refusal_problem(&format!("{how}, {what}"), &answer));
+            let written = serde_json::to_string(&answer.0).expect("json");
+            if written.contains("null") {
+                wrong.push(format!(
+                    "{how}, {what}: null in what the model got: {written}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

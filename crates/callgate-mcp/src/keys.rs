@@ -889,4 +889,63 @@ mod tests {
         assert_eq!(repeated_key(br#"{"a":[1,{"a":2}],"b":3}"#), None);
         assert_eq!(repeated_key(br#"{"a":[1,2],"a":3}"#), Some("a".to_owned()));
     }
+
+    /// TRU-003 (#742): a client's message with a number its 32-bit float
+    /// field cannot hold (`1e39`) would read as infinity, and be written
+    /// back with `null` in its place. rmcp gets no such message: a client's
+    /// answer becomes a JSON-RPC error for its id ([`REFUSED_ANSWER`]), as
+    /// an answer that repeats a key does. A number that narrows to a finite
+    /// one passes, and keeps its value.
+    #[tokio::test]
+    async fn tru_003_a_clients_answer_with_a_number_its_float_cannot_hold_is_refused() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let block = r#"{"type":"text","text":"t","annotations":{"priority":1e39}}"#;
+        let answers = [
+            (
+                "one block",
+                format!(r#"{{"model":"m","role":"assistant","content":{block}}}"#),
+            ),
+            (
+                "in a list",
+                format!(
+                    r#"{{"model":"m","role":"assistant","content":[{{"type":"text","text":"a"}},{block}]}}"#
+                ),
+            ),
+            (
+                "inside a tool-result block",
+                format!(
+                    r#"{{"model":"m","role":"user","content":{{"type":"tool_result","toolUseId":"u","content":[{block}]}}}}"#
+                ),
+            ),
+        ];
+        let (mut client_input, input) = tokio::io::duplex(1 << 16);
+        let (output, _client_output) = tokio::io::duplex(1 << 16);
+        let mut transport = stdio(input, output);
+        for (n, (what, result)) in answers.iter().enumerate() {
+            let line = format!(r#"{{"jsonrpc":"2.0","id":{},"result":{result}}}"#, n + 1);
+            client_input.write_all(line.as_bytes()).await.unwrap();
+            client_input.write_all(b"\n").await.unwrap();
+            let received = transport.receive().await.expect("a message");
+            let written = serde_json::to_value(&received).unwrap();
+            assert_eq!(written["id"], n + 1, "{what}: {written}");
+            assert_eq!(written["error"]["code"], -32600, "{what}: {written}");
+            assert_eq!(
+                written["error"]["message"], REFUSED_ANSWER,
+                "{what}: {written}"
+            );
+            assert!(!written.to_string().contains("null"), "{what}: {written}");
+        }
+        let finite = r#"{"jsonrpc":"2.0","id":9,"result":{"model":"m","role":"assistant","content":{"type":"text","text":"t","annotations":{"priority":1e38}}}}"#;
+        client_input.write_all(finite.as_bytes()).await.unwrap();
+        client_input.write_all(b"\n").await.unwrap();
+        let received = transport.receive().await.expect("a message");
+        let written = serde_json::to_value(&received).unwrap();
+        assert_eq!(written["id"], 9, "{written}");
+        let priority = written["result"]["content"]["annotations"]["priority"].as_f64();
+        assert!(
+            priority.is_some_and(|p| (p - 1e38).abs() < 1e32),
+            "the finite value is kept: {written}"
+        );
+    }
 }
