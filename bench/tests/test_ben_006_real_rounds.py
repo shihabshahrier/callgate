@@ -100,11 +100,21 @@ def test_ben_006_a_grading_error_graded_again_counts_with_its_later_grade(
         # The prefix is at the start, and nowhere else.
         f"journal: 1 call has no result; {UNGRADED}",
         "grading the attempt was not reached",
+        # Another step's error that quotes one, with no second error joined.
+        "the server stopped, and its last line was grading: no verdict",
         # Joined with another harness error, whatever that one is (8169995747).
         f"{UNGRADED}; the egress proxy refused a connection to example.org",
         f"{UNGRADED}; the attempt's database could not be removed",
     ],
-    ids=["provider", "cut_off", "another_first", "no_prefix", "egress_refused", "clean_up"],
+    ids=[
+        "provider",
+        "cut_off",
+        "another_first",
+        "no_prefix",
+        "quoted",
+        "egress_refused",
+        "clean_up",
+    ],
 )
 def test_ben_006_a_grade_given_again_for_any_other_harness_error_is_refused(
     run_cli, tmp_path: Path, error: str
