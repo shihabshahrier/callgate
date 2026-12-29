@@ -160,6 +160,20 @@ def test_ben_002_a_statement_request_by_another_method_is_still_missing(
     assert _replay(tmp_path, entries, _url(period2=RECORDED + DAY), get).status_code == 200
 
 
+def test_ben_002_a_statement_request_to_a_host_the_suite_does_not_list_is_matched_only_exactly(
+    tmp_path: Path, network_guard
+) -> None:
+    # The shape is limited to the suite's listed Yahoo hosts, as #687's is
+    # (8169613920's follow-up on #714).
+    from callgate_bench.suites.base import GradeError
+
+    other = "https://example.com"
+    entries = [_entry(_url(host=other))]
+    assert _replay(tmp_path, entries, _url(host=other)).status_code == 200
+    with pytest.raises(GradeError, match="which the recording does not hold"):
+        _replay(tmp_path, entries, _url(period2=RECORDED + DAY, host=other))
+
+
 def test_ben_002_a_statement_request_with_another_body_is_still_missing(
     tmp_path: Path, network_guard
 ) -> None:
@@ -418,3 +432,96 @@ def test_ben_002_a_grader_that_raises_after_a_miss_is_a_grading_error_naming_the
     assert passed is False and cause is None, (passed, error, cause)
     assert error is not None and error.startswith("grading:"), error
     assert "the recording does not hold" in error and first in error, error
+
+
+# ---- the grading's own zone -----------------------------------------------------------------
+
+# A zone six hours behind UTC, in POSIX form, so no zone file is needed.
+ZONE = "XST+6"
+CHILD = """
+import sys
+# The test network guard cannot see a child's sockets, so the child blocks
+# its own, as the guard does.
+BLOCKED = {
+    "socket.bind", "socket.connect", "socket.getaddrinfo", "socket.gethostbyaddr",
+    "socket.gethostbyname", "socket.getnameinfo", "socket.sendmsg", "socket.sendto",
+    "os.exec", "os.fork", "os.forkpty", "os.posix_spawn", "os.spawn", "os.system",
+    "subprocess.Popen",
+}
+def guard(event, args):
+    if event in BLOCKED:
+        raise RuntimeError("blocked in the child: " + event)
+sys.addaudithook(guard)
+import datetime, importlib, json
+from pathlib import Path
+import pandas
+seconds = int(sys.argv[3])
+fundamentals = importlib.import_module("yfinance.scrapers.fundamentals")
+class Timestamp(pandas.Timestamp):
+    @classmethod
+    def utcnow(cls):
+        return pandas.Timestamp(seconds, unit="s", tz="UTC")
+class Pandas:
+    def __getattr__(self, name):
+        return getattr(pandas, name)
+clocked = Pandas()
+clocked.Timestamp = Timestamp
+fundamentals.pd = clocked
+local = datetime.datetime(2016, 12, 31).timestamp()
+from callgate_bench.runner import graded
+from callgate_bench.suites import SUITES
+passed, error, cause = graded(SUITES["mcp-universe"], sys.argv[2], Path(sys.argv[1]))
+print(json.dumps({"local": local, "passed": passed, "error": error}))
+"""
+
+
+@pytest.mark.parametrize("later", [0, DAY], ids=["the same day", "a day later"])
+def test_ben_002_a_kept_attempt_grades_to_its_record_in_a_process_of_another_zone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, network_guard, later: int
+) -> None:
+    # The grading sets TZ=UTC itself (8169613920's follow-up on #714):
+    # yfinance's period1 is the local midnight of 2016-12-31.
+    import os
+    import subprocess
+    import sys
+
+    _yahoo_stand_in(monkeypatch)
+    directory = tmp_path / "attempt"
+    directory.mkdir()
+    (directory / "answer.txt").write_text(json.dumps(ANSWERS[NET_INCOME_TASK]["right"]))
+    _clock_at(monkeypatch, RECORDED_AT)
+    assert universe().record(NET_INCOME_TASK, directory) == (True, None)
+    recorded = [json.loads(line)["url"] for line in (directory / "grader-http.jsonl").open()]
+    period1s = {
+        dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(u).query))["period1"] for u in recorded
+    }
+    assert period1s == {str(PERIOD1)}, period1s
+    unreachable = "http://127.0.0.1:9"
+    env = dict(os.environ, TZ=ZONE, HTTP_PROXY=unreachable, HTTPS_PROXY=unreachable)
+    # The guard blocks process starts; it is off for this one start only,
+    # and the child blocks its own network as the guard would.
+    from conftest import _GuardState
+
+    _GuardState.active = False
+    try:
+        done = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                CHILD,
+                str(directory),
+                NET_INCOME_TASK,
+                str(RECORDED_AT + later),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    finally:
+        _GuardState.active = True
+    assert done.returncode == 0, done.stderr[-2000:]
+    got = json.loads(done.stdout.strip().splitlines()[-1])
+    # Not vacuous: the child's own clock is six hours behind UTC.
+    assert got["local"] == PERIOD1 + 6 * 3600, got
+    assert (got["passed"], got["error"]) == (True, None), got
