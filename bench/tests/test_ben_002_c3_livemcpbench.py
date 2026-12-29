@@ -359,13 +359,10 @@ def test_ben_002_c3_livemcpbench_the_listing_is_what_the_pinned_servers_list(
             continue  # fetches from the web as it starts: `tools-live.tsv`
         # The listing needs no network: a server reaches the web only when called.
         offline = ServerSpec(image=spec.image, argv=spec.argv, network="none", mounts=spec.mounts)
-        argv = containers.docker_argv(
-            docker,
-            offline,
-            tmp_path,
-            label=containers.label_name("ben-002-c3-listing", SUITE, server),
-        )
+        label = containers.label_name("ben-002-c3-listing", SUITE, server)
+        argv = containers.docker_argv(docker, offline, tmp_path, label=label)
         found += [
-            (server, tool["name"], _stable_digest(server, tool)) for tool in _tools_list(argv)
+            (server, tool["name"], _stable_digest(server, tool))
+            for tool in _tools_list(argv, docker, label)
         ]
     assert found == _listing()

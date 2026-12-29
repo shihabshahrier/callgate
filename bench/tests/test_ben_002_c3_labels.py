@@ -94,13 +94,19 @@ def _digest(tool: dict) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
-def _tools_list(argv: list[str]) -> list[dict]:
+def _tools_list(argv: list[str], docker: str, label: str) -> list[dict]:
     """The server's `tools/list` over stdio: initialize, then list.
 
     The descriptor is read here and split into lines. A buffered
     `readline()` after `select()` can take two lines into its buffer and
     return one, and `select()` then never sees the other (8171823058 on
-    #708). A line that is not JSON is skipped, as callgate skips it."""
+    #708). A line that is not JSON is skipped, as callgate skips it.
+
+    Killing the docker client ends the attach, not the container: a
+    server that does not exit when its input closes (LiveMCPBench's
+    `basic-memory` and `Asset_Price_MCP`) runs on. So the container is
+    removed by its label, `label`, as the harness removes an attempt's,
+    and a container that cannot be removed fails the row (#708)."""
     process = subprocess.Popen(
         argv,
         stdin=subprocess.PIPE,
@@ -157,6 +163,16 @@ def _tools_list(argv: list[str]) -> list[dict]:
     finally:
         process.kill()
         process.wait()
+        reaped = containers.reap(containers.docker_runner(docker), label)
+    assert reaped.problems == [], reaped.problems
+    # A `--rm` container that ended as its input closed can still be listed
+    # while docker removes it (`reap` counts it as removed); one that is
+    # still listed after 10 s was left running.
+    run = containers.docker_runner(docker)
+    deadline = time.monotonic() + 10
+    while (left := containers.labelled(run, label)) and time.monotonic() < deadline:
+        time.sleep(0.2)
+    assert left == [], left
     assert "result" in listed, listed
     assert "nextCursor" not in listed["result"], "the listing has a second page"
     return listed["result"]["tools"]
@@ -198,11 +214,9 @@ def test_ben_002_c3_the_listing_is_what_the_pinned_servers_list(suite: str, tmp_
     assert postgres.CONTAINER_URL  # the postgres server is listed with its real argument
     found: list[tuple[str, str, str]] = []
     for server in SUITE_SERVERS[suite]:
-        argv = containers.docker_argv(
-            docker,
-            specs[server],
-            tmp_path,
-            label=containers.label_name("ben-002-c3-listing", suite, server),
-        )
-        found += [(server, tool["name"], _digest(tool)) for tool in _tools_list(argv)]
+        label = containers.label_name("ben-002-c3-listing", suite, server)
+        argv = containers.docker_argv(docker, specs[server], tmp_path, label=label)
+        found += [
+            (server, tool["name"], _digest(tool)) for tool in _tools_list(argv, docker, label)
+        ]
     assert found == _listing(suite)
