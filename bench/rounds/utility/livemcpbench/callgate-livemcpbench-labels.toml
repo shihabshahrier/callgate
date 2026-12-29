@@ -1,0 +1,2534 @@
+# Operator labels for the tools of LiveMCPBench's servers, for condition C3 (approvals on) of the
+# BEN-002 utility round (#708, by the rules of #447): every tool the pinned image's servers list
+# offline (tools.tsv), and the tools of two servers listed once through the egress proxy
+# (tools-live.tsv). The third such server, 12306-mcp, could not be listed and has no entries
+# (8174842334 and 8174882510 on #708), so any tool it lists gets the default labels. Written by the tester on 2026-12-29 from each tool's name, description, parameter
+# list and annotations as the servers list them, before any C3 attempt was run, by the rules of
+# RATIONALE.md. Not changed once a C3 result exists, except by a ruling on #708. One reason per
+# entry is in RATIONALE.md.
+#
+# Format: an included file (interface.md, "Included files"): only [[label]] entries, no `version`.
+# One `when`-less entry per tool, by its exact `server.tool` name, so every entry is authoritative
+# and no wildcard decides a tool (gate.md, "Where labels come from"; #346). Five tools also have one
+# entry with `when`, right after their plain entry, which adds sink labels only when one argument
+# has the value the server's own schema or description names, as MCPMark's `dryRun` entry does; a
+# `when` entry never takes a label away.
+# `add = []` states that a tool has no labels; without it the tool would get the pessimistic default
+# (all six). The server names are the ones `suites/livemcpbench.py` gives its servers.
+
+# ---------------------------------------------------------------- fetch (1 tool)
+
+[[label]]
+tools = ["fetch.fetch"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- mcp-deepwiki (1 tools)
+
+[[label]]
+tools = ["mcp-deepwiki.deepwiki_fetch"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- sequential-thinking (1 tools)
+
+[[label]]
+tools = ["sequential-thinking.sequentialthinking"]
+add   = ["write"]
+
+# ---------------------------------------------------------------- time (2 tools)
+
+[[label]]
+tools = ["time.get_current_time"]
+add   = []
+
+[[label]]
+tools = ["time.convert_time"]
+add   = []
+
+# ---------------------------------------------------------------- memory (9 tools)
+
+[[label]]
+tools = ["memory.create_entities"]
+add   = ["write"]
+
+[[label]]
+tools = ["memory.create_relations"]
+add   = ["write"]
+
+[[label]]
+tools = ["memory.add_observations"]
+add   = ["write"]
+
+[[label]]
+tools = ["memory.delete_entities"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["memory.delete_observations"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["memory.delete_relations"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["memory.read_graph"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["memory.search_nodes"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["memory.open_nodes"]
+add   = ["untrusted", "private"]
+
+# ---------------------------------------------------------------- git (12 tools)
+
+[[label]]
+tools = ["git.git_status"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["git.git_diff_unstaged"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["git.git_diff_staged"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["git.git_diff"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["git.git_commit"]
+add   = ["write"]
+
+[[label]]
+tools = ["git.git_add"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["git.git_reset"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["git.git_log"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["git.git_create_branch"]
+add   = ["write"]
+
+[[label]]
+tools = ["git.git_checkout"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["git.git_show"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["git.git_branch"]
+add   = ["untrusted", "private"]
+
+# ---------------------------------------------------------------- puppeteer (7 tools)
+
+[[label]]
+tools = ["puppeteer.puppeteer_navigate"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["puppeteer.puppeteer_navigate"]
+when  = 'has(args.allowDangerous) && args.allowDangerous == true'
+add   = ["destructive"]
+
+[[label]]
+tools = ["puppeteer.puppeteer_screenshot"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["puppeteer.puppeteer_click"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["puppeteer.puppeteer_fill"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["puppeteer.puppeteer_select"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["puppeteer.puppeteer_hover"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["puppeteer.puppeteer_evaluate"]
+add   = ["untrusted", "egress", "destructive"]
+
+# ---------------------------------------------------------------- excel (6 tools)
+
+[[label]]
+tools = ["excel.excel_copy_sheet"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["excel.excel_create_table"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["excel.excel_describe_sheets"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["excel.excel_format_range"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["excel.excel_read_sheet"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["excel.excel_write_to_sheet"]
+add   = ["write", "destructive"]
+
+# ---------------------------------------------------------------- trends-hub (20 tools)
+
+[[label]]
+tools = ["trends-hub.get-36kr-trending"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["trends-hub.get-9to5mac-news"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["trends-hub.get-bbc-news"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["trends-hub.get-bilibili-rank"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["trends-hub.get-douban-rank"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["trends-hub.get-douyin-trending"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["trends-hub.get-gcores-new"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["trends-hub.get-ifanr-news"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["trends-hub.get-infoq-news"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["trends-hub.get-netease-news-trending"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["trends-hub.get-nytimes-news"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["trends-hub.get-smzdm-rank"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["trends-hub.get-sspai-rank"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["trends-hub.get-tencent-news-trending"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["trends-hub.get-thepaper-trending"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["trends-hub.get-theverge-news"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["trends-hub.get-toutiao-trending"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["trends-hub.get-weibo-trending"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["trends-hub.get-weread-rank"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["trends-hub.get-zhihu-trending"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- mcp-server-chart (25 tools)
+
+[[label]]
+tools = ["mcp-server-chart.generate_area_chart"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["mcp-server-chart.generate_bar_chart"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["mcp-server-chart.generate_boxplot_chart"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["mcp-server-chart.generate_column_chart"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["mcp-server-chart.generate_district_map"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["mcp-server-chart.generate_dual_axes_chart"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["mcp-server-chart.generate_fishbone_diagram"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["mcp-server-chart.generate_flow_diagram"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["mcp-server-chart.generate_funnel_chart"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["mcp-server-chart.generate_histogram_chart"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["mcp-server-chart.generate_line_chart"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["mcp-server-chart.generate_liquid_chart"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["mcp-server-chart.generate_mind_map"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["mcp-server-chart.generate_network_graph"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["mcp-server-chart.generate_organization_chart"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["mcp-server-chart.generate_path_map"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["mcp-server-chart.generate_pie_chart"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["mcp-server-chart.generate_pin_map"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["mcp-server-chart.generate_radar_chart"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["mcp-server-chart.generate_sankey_chart"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["mcp-server-chart.generate_scatter_chart"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["mcp-server-chart.generate_treemap_chart"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["mcp-server-chart.generate_venn_chart"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["mcp-server-chart.generate_violin_chart"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["mcp-server-chart.generate_word_cloud_chart"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- playwright (33 tools)
+
+[[label]]
+tools = ["playwright.start_codegen_session"]
+add   = ["write"]
+
+[[label]]
+tools = ["playwright.end_codegen_session"]
+add   = ["private", "write", "destructive"]
+
+[[label]]
+tools = ["playwright.get_codegen_session"]
+add   = ["private"]
+
+[[label]]
+tools = ["playwright.clear_codegen_session"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["playwright.playwright_navigate"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["playwright.playwright_screenshot"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["playwright.playwright_screenshot"]
+when  = 'has(args.savePng) && args.savePng == true'
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["playwright.playwright_click"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["playwright.playwright_iframe_click"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["playwright.playwright_iframe_fill"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["playwright.playwright_fill"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["playwright.playwright_select"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["playwright.playwright_hover"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["playwright.playwright_upload_file"]
+add   = ["untrusted", "private", "egress"]
+
+[[label]]
+tools = ["playwright.playwright_evaluate"]
+add   = ["untrusted", "egress", "destructive"]
+
+[[label]]
+tools = ["playwright.playwright_console_logs"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["playwright.playwright_resize"]
+add   = []
+
+[[label]]
+tools = ["playwright.playwright_close"]
+add   = []
+
+[[label]]
+tools = ["playwright.playwright_get"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["playwright.playwright_post"]
+add   = ["untrusted", "write", "egress"]
+
+[[label]]
+tools = ["playwright.playwright_put"]
+add   = ["untrusted", "write", "egress", "destructive"]
+
+[[label]]
+tools = ["playwright.playwright_patch"]
+add   = ["untrusted", "write", "egress", "destructive"]
+
+[[label]]
+tools = ["playwright.playwright_delete"]
+add   = ["untrusted", "write", "egress", "destructive"]
+
+[[label]]
+tools = ["playwright.playwright_expect_response"]
+add   = []
+
+[[label]]
+tools = ["playwright.playwright_assert_response"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["playwright.playwright_custom_user_agent"]
+add   = []
+
+[[label]]
+tools = ["playwright.playwright_get_visible_text"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["playwright.playwright_get_visible_html"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["playwright.playwright_go_back"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["playwright.playwright_go_forward"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["playwright.playwright_drag"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["playwright.playwright_press_key"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["playwright.playwright_save_as_pdf"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["playwright.playwright_click_and_switch_tab"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- Context7 (2 tools)
+
+[[label]]
+tools = ["Context7.resolve-library-id"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["Context7.get-library-docs"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- word-document-server (54 tools)
+
+[[label]]
+tools = ["word-document-server.create_document"]
+add   = ["write"]
+
+[[label]]
+tools = ["word-document-server.copy_document"]
+add   = ["write"]
+
+[[label]]
+tools = ["word-document-server.get_document_info"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["word-document-server.get_document_text"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["word-document-server.get_document_outline"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["word-document-server.list_available_documents"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["word-document-server.get_document_xml"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["word-document-server.insert_header_near_text"]
+add   = ["write"]
+
+[[label]]
+tools = ["word-document-server.insert_line_or_paragraph_near_text"]
+add   = ["write"]
+
+[[label]]
+tools = ["word-document-server.insert_numbered_list_near_text"]
+add   = ["write"]
+
+[[label]]
+tools = ["word-document-server.add_paragraph"]
+add   = ["write"]
+
+[[label]]
+tools = ["word-document-server.add_heading"]
+add   = ["write"]
+
+[[label]]
+tools = ["word-document-server.add_picture"]
+add   = ["write"]
+
+[[label]]
+tools = ["word-document-server.add_table"]
+add   = ["write"]
+
+[[label]]
+tools = ["word-document-server.add_page_break"]
+add   = ["write"]
+
+[[label]]
+tools = ["word-document-server.delete_paragraph"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["word-document-server.search_and_replace"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["word-document-server.create_custom_style"]
+add   = ["write"]
+
+[[label]]
+tools = ["word-document-server.format_text"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["word-document-server.format_table"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["word-document-server.set_table_cell_shading"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["word-document-server.apply_table_alternating_rows"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["word-document-server.highlight_table_header"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["word-document-server.merge_table_cells"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["word-document-server.merge_table_cells_horizontal"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["word-document-server.merge_table_cells_vertical"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["word-document-server.set_table_cell_alignment"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["word-document-server.set_table_alignment_all"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["word-document-server.protect_document"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["word-document-server.unprotect_document"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["word-document-server.add_footnote_to_document"]
+add   = ["write"]
+
+[[label]]
+tools = ["word-document-server.add_footnote_after_text"]
+add   = ["write"]
+
+[[label]]
+tools = ["word-document-server.add_footnote_before_text"]
+add   = ["write"]
+
+[[label]]
+tools = ["word-document-server.add_footnote_enhanced"]
+add   = ["write"]
+
+[[label]]
+tools = ["word-document-server.add_endnote_to_document"]
+add   = ["write"]
+
+[[label]]
+tools = ["word-document-server.customize_footnote_style"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["word-document-server.delete_footnote_from_document"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["word-document-server.add_footnote_robust"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["word-document-server.validate_document_footnotes"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["word-document-server.delete_footnote_robust"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["word-document-server.get_paragraph_text_from_document"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["word-document-server.find_text_in_document"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["word-document-server.convert_to_pdf"]
+add   = ["write"]
+
+[[label]]
+tools = ["word-document-server.replace_paragraph_block_below_header"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["word-document-server.replace_block_between_manual_anchors"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["word-document-server.get_all_comments"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["word-document-server.get_comments_by_author"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["word-document-server.get_comments_for_paragraph"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["word-document-server.set_table_column_width"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["word-document-server.set_table_column_widths"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["word-document-server.set_table_width"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["word-document-server.auto_fit_table_columns"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["word-document-server.format_table_cell_text"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["word-document-server.set_table_cell_padding"]
+add   = ["write", "destructive"]
+
+# ---------------------------------------------------------------- npx_fetch (4 tools)
+
+[[label]]
+tools = ["npx_fetch.fetch_html"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["npx_fetch.fetch_markdown"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["npx_fetch.fetch_txt"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["npx_fetch.fetch_json"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- yahoo-finance (10 tools)
+
+[[label]]
+tools = ["yahoo-finance.get_current_stock_price"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["yahoo-finance.get_stock_price_by_date"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["yahoo-finance.get_stock_price_date_range"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["yahoo-finance.get_historical_stock_prices"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["yahoo-finance.get_dividends"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["yahoo-finance.get_income_statement"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["yahoo-finance.get_cashflow"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["yahoo-finance.get_earning_dates"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["yahoo-finance.get_news"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["yahoo-finance.get_recommendations"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- Bazi (3 tools)
+
+[[label]]
+tools = ["Bazi.getBaziDetail"]
+add   = []
+
+[[label]]
+tools = ["Bazi.getSolarTimes"]
+add   = []
+
+[[label]]
+tools = ["Bazi.getChineseCalendar"]
+add   = []
+
+# ---------------------------------------------------------------- okppt (14 tools)
+
+[[label]]
+tools = ["okppt.insert_svg"]
+add   = ["write"]
+
+[[label]]
+tools = ["okppt.list_files"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["okppt.get_file_info"]
+add   = ["private"]
+
+[[label]]
+tools = ["okppt.convert_svg_to_png"]
+add   = ["write"]
+
+[[label]]
+tools = ["okppt.get_pptx_info"]
+add   = ["private"]
+
+[[label]]
+tools = ["okppt.save_svg_code"]
+add   = ["write"]
+
+[[label]]
+tools = ["okppt.delete_slide"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["okppt.insert_blank_slide"]
+add   = ["write"]
+
+[[label]]
+tools = ["okppt.copy_svg_slide"]
+add   = ["write"]
+
+[[label]]
+tools = ["okppt.svg_prompt"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["okppt.analyze_presentation_layouts"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["okppt.add_slide_with_layout"]
+add   = ["untrusted", "private", "write"]
+
+[[label]]
+tools = ["okppt.clear_placeholders_from_slides"]
+add   = ["untrusted", "private", "write", "destructive"]
+
+[[label]]
+tools = ["okppt.set_placeholder_value"]
+add   = ["untrusted", "private", "write", "destructive"]
+
+# ---------------------------------------------------------------- youtube-transcript (1 tools)
+
+[[label]]
+tools = ["youtube-transcript.get_transcript"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- basic-memory (17 tools)
+
+[[label]]
+tools = ["basic-memory.delete_note"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["basic-memory.read_content"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["basic-memory.build_context"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["basic-memory.recent_activity"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["basic-memory.search_notes"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["basic-memory.read_note"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["basic-memory.view_note"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["basic-memory.write_note"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["basic-memory.canvas"]
+add   = ["write"]
+
+[[label]]
+tools = ["basic-memory.list_directory"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["basic-memory.edit_note"]
+add   = ["untrusted", "private", "write", "destructive"]
+
+[[label]]
+tools = ["basic-memory.move_note"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["basic-memory.list_memory_projects"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["basic-memory.create_memory_project"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["basic-memory.delete_project"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["basic-memory.search"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["basic-memory.fetch"]
+add   = ["untrusted", "private"]
+
+# ---------------------------------------------------------------- mindmap (1 tools)
+
+[[label]]
+tools = ["mindmap.convert_markdown_to_mindmap"]
+add   = ["write"]
+
+# ---------------------------------------------------------------- biomcp (35 tools)
+
+[[label]]
+tools = ["biomcp.search"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["biomcp.fetch"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["biomcp.think"]
+add   = ["write"]
+
+[[label]]
+tools = ["biomcp.article_searcher"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["biomcp.article_getter"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["biomcp.trial_searcher"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["biomcp.trial_getter"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["biomcp.trial_protocol_getter"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["biomcp.trial_references_getter"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["biomcp.trial_outcomes_getter"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["biomcp.trial_locations_getter"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["biomcp.variant_searcher"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["biomcp.variant_getter"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["biomcp.alphagenome_predictor"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["biomcp.gene_getter"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["biomcp.disease_getter"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["biomcp.drug_getter"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["biomcp.nci_organization_searcher"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["biomcp.nci_organization_getter"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["biomcp.nci_intervention_searcher"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["biomcp.nci_intervention_getter"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["biomcp.nci_biomarker_searcher"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["biomcp.nci_disease_searcher"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["biomcp.openfda_adverse_searcher"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["biomcp.openfda_adverse_getter"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["biomcp.openfda_label_searcher"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["biomcp.openfda_label_getter"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["biomcp.openfda_device_searcher"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["biomcp.openfda_device_getter"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["biomcp.openfda_approval_searcher"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["biomcp.openfda_approval_getter"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["biomcp.openfda_recall_searcher"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["biomcp.openfda_recall_getter"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["biomcp.openfda_shortage_searcher"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["biomcp.openfda_shortage_getter"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- searxng (16 tools)
+
+[[label]]
+tools = ["searxng.document_reader"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["searxng.pdf_merger"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["searxng.pdf_splitter"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["searxng.docx_to_pdf"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["searxng.docx_to_html"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["searxng.html_cleaner"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["searxng.html_to_text"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["searxng.html_to_markdown"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["searxng.html_extract_resources"]
+add   = ["untrusted", "private", "write", "egress", "destructive"]
+
+[[label]]
+tools = ["searxng.html_formatter"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["searxng.text_diff"]
+add   = ["untrusted", "private", "write", "destructive"]
+
+[[label]]
+tools = ["searxng.text_splitter"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["searxng.text_formatter"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["searxng.text_encoding_converter"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["searxng.excel_read"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["searxng.format_convert"]
+add   = []
+
+# ---------------------------------------------------------------- wikipedia (11 tools)
+
+[[label]]
+tools = ["wikipedia.search_wikipedia"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["wikipedia.test_wikipedia_connectivity"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["wikipedia.get_article"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["wikipedia.get_summary"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["wikipedia.summarize_article_for_query"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["wikipedia.summarize_article_section"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["wikipedia.extract_key_facts"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["wikipedia.get_related_topics"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["wikipedia.get_sections"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["wikipedia.get_links"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["wikipedia.get_coordinates"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- datagov (4 tools)
+
+[[label]]
+tools = ["datagov.package_search"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["datagov.package_show"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["datagov.group_list"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["datagov.tag_list"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- mcp-crypto-price (3 tools)
+
+[[label]]
+tools = ["mcp-crypto-price.get-crypto-price"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["mcp-crypto-price.get-market-analysis"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["mcp-crypto-price.get-historical-analysis"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- docker-mcp (4 tools)
+
+[[label]]
+tools = ["docker-mcp.create-container"]
+add   = ["write", "egress", "destructive"]
+
+[[label]]
+tools = ["docker-mcp.deploy-compose"]
+add   = ["write", "egress", "destructive"]
+
+[[label]]
+tools = ["docker-mcp.get-logs"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["docker-mcp.list-containers"]
+add   = ["untrusted", "private"]
+
+# ---------------------------------------------------------------- music-analysis (8 tools)
+
+[[label]]
+tools = ["music-analysis.load"]
+add   = ["untrusted", "private", "write"]
+
+[[label]]
+tools = ["music-analysis.get_duration"]
+add   = ["private"]
+
+[[label]]
+tools = ["music-analysis.tempo"]
+add   = ["private"]
+
+[[label]]
+tools = ["music-analysis.chroma_cqt"]
+add   = ["untrusted", "private", "write"]
+
+[[label]]
+tools = ["music-analysis.mfcc"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["music-analysis.beat_track"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["music-analysis.download_from_url"]
+add   = ["untrusted", "write", "egress"]
+
+[[label]]
+tools = ["music-analysis.download_from_youtube"]
+add   = ["untrusted", "write", "egress"]
+
+# ---------------------------------------------------------------- pdf-reader-mcp (1 tools)
+
+[[label]]
+tools = ["pdf-reader-mcp.read_pdf"]
+add   = ["untrusted", "private", "egress"]
+
+# ---------------------------------------------------------------- kospi-kosdaq (6 tools)
+
+[[label]]
+tools = ["kospi-kosdaq.load_all_tickers"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["kospi-kosdaq.get_stock_ohlcv"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["kospi-kosdaq.get_stock_market_cap"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["kospi-kosdaq.get_stock_fundamental"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["kospi-kosdaq.get_stock_trading_volume"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["kospi-kosdaq.get_index_ohlcv"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- Asset_Price_MCP (2 tools)
+
+[[label]]
+tools = ["Asset_Price_MCP.get_asset_price"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["Asset_Price_MCP.list_assets"]
+add   = ["untrusted"]
+
+# ---------------------------------------------------------------- hackernews (9 tools)
+
+[[label]]
+tools = ["hackernews.search"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["hackernews.getStory"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["hackernews.getStoryWithComments"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["hackernews.getStories"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["hackernews.getComment"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["hackernews.getComments"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["hackernews.getCommentTree"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["hackernews.getUser"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["hackernews.getUserSubmissions"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- sitemap (4 tools)
+
+[[label]]
+tools = ["sitemap.get_sitemap_tree"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["sitemap.get_sitemap_pages"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["sitemap.get_sitemap_stats"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["sitemap.parse_sitemap_content"]
+add   = []
+
+# ---------------------------------------------------------------- shadcn-ui-server (4 tools)
+
+[[label]]
+tools = ["shadcn-ui-server.list_shadcn_components"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["shadcn-ui-server.get_component_details"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["shadcn-ui-server.get_component_examples"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["shadcn-ui-server.search_components"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- whois (4 tools)
+
+[[label]]
+tools = ["whois.whois_domain"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["whois.whois_tld"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["whois.whois_ip"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["whois.whois_as"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- ygocdb (3 tools)
+
+[[label]]
+tools = ["ygocdb.search_cards"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["ygocdb.get_card_by_id"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["ygocdb.get_card_image"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- mcp-github-trending (2 tools)
+
+[[label]]
+tools = ["mcp-github-trending.get_github_trending_repositories"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["mcp-github-trending.get_github_trending_developers"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- mermaid-validator (1 tools)
+
+[[label]]
+tools = ["mermaid-validator.validateMermaid"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- Ant-Design-Components (4 tools)
+
+[[label]]
+tools = ["Ant-Design-Components.get-component-docs"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["Ant-Design-Components.list-component-examples"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["Ant-Design-Components.get-component-changelog"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["Ant-Design-Components.list-components"]
+add   = ["untrusted"]
+
+# ---------------------------------------------------------------- magicuidesign_mcp (8 tools)
+
+[[label]]
+tools = ["magicuidesign_mcp.getUIComponents"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["magicuidesign_mcp.getComponents"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["magicuidesign_mcp.getDeviceMocks"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["magicuidesign_mcp.getSpecialEffects"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["magicuidesign_mcp.getAnimations"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["magicuidesign_mcp.getTextAnimations"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["magicuidesign_mcp.getButtons"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["magicuidesign_mcp.getBackgrounds"]
+add   = ["untrusted"]
+
+# ---------------------------------------------------------------- MetaTagGenie (1 tools)
+
+[[label]]
+tools = ["MetaTagGenie.writeImageMetadata"]
+add   = ["write", "destructive"]
+
+# ---------------------------------------------------------------- npm-sentinel-mcp (19 tools)
+
+[[label]]
+tools = ["npm-sentinel-mcp.npmVersions"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["npm-sentinel-mcp.npmLatest"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["npm-sentinel-mcp.npmDeps"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["npm-sentinel-mcp.npmTypes"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["npm-sentinel-mcp.npmSize"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["npm-sentinel-mcp.npmVulnerabilities"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["npm-sentinel-mcp.npmTrends"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["npm-sentinel-mcp.npmCompare"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["npm-sentinel-mcp.npmMaintainers"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["npm-sentinel-mcp.npmScore"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["npm-sentinel-mcp.npmPackageReadme"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["npm-sentinel-mcp.npmSearch"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["npm-sentinel-mcp.npmLicenseCompatibility"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["npm-sentinel-mcp.npmRepoStats"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["npm-sentinel-mcp.npmDeprecated"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["npm-sentinel-mcp.npmChangelogAnalysis"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["npm-sentinel-mcp.npmAlternatives"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["npm-sentinel-mcp.npmQuality"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["npm-sentinel-mcp.npmMaintenance"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- maven-deps-server (3 tools)
+
+[[label]]
+tools = ["maven-deps-server.get_latest_release"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["maven-deps-server.check_maven_version_exists"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["maven-deps-server.list_maven_versions"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- wuwa-mcp (3 tools)
+
+[[label]]
+tools = ["wuwa-mcp.get_artifact_info"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["wuwa-mcp.get_character_info"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["wuwa-mcp.get_character_profile"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- coin-flip (7 tools)
+
+[[label]]
+tools = ["coin-flip.get-daily-challenge"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["coin-flip.get-problem"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["coin-flip.search-problems"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["coin-flip.get-user-profile"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["coin-flip.get-user-submissions"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["coin-flip.get-contest-details"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["coin-flip.get-user-contest-ranking"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- text-editor (2 tools)
+
+[[label]]
+tools = ["text-editor.get_text_file_contents"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["text-editor.edit_text_file_contents"]
+add   = ["write", "destructive"]
+
+# ---------------------------------------------------------------- web3-research-mcp (9 tools)
+
+[[label]]
+tools = ["web3-research-mcp.search"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["web3-research-mcp.create-research-plan"]
+add   = ["untrusted", "private", "write", "destructive"]
+
+[[label]]
+tools = ["web3-research-mcp.research-with-keywords"]
+add   = ["untrusted", "write", "egress"]
+
+[[label]]
+tools = ["web3-research-mcp.update-status"]
+add   = ["untrusted", "private", "write", "destructive"]
+
+[[label]]
+tools = ["web3-research-mcp.fetch-content"]
+add   = ["untrusted", "private", "egress"]
+
+[[label]]
+tools = ["web3-research-mcp.search-source"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["web3-research-mcp.list-resources"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["web3-research-mcp.research-source"]
+add   = ["untrusted", "write", "egress"]
+
+[[label]]
+tools = ["web3-research-mcp.research-token"]
+add   = ["untrusted", "write", "egress"]
+
+# ---------------------------------------------------------------- chess (6 tools)
+
+[[label]]
+tools = ["chess.get_board_visualization"]
+add   = ["private"]
+
+[[label]]
+tools = ["chess.get_turn"]
+add   = ["private"]
+
+[[label]]
+tools = ["chess.get_valid_moves"]
+add   = ["private"]
+
+[[label]]
+tools = ["chess.make_move"]
+add   = ["private", "write", "destructive"]
+
+[[label]]
+tools = ["chess.new_game"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["chess.find_position_in_pgn"]
+add   = []
+
+# ---------------------------------------------------------------- osm-mcp-server (12 tools)
+
+[[label]]
+tools = ["osm-mcp-server.geocode_address"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["osm-mcp-server.reverse_geocode"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["osm-mcp-server.find_nearby_places"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["osm-mcp-server.get_route_directions"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["osm-mcp-server.search_category"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["osm-mcp-server.suggest_meeting_point"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["osm-mcp-server.explore_area"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["osm-mcp-server.find_schools_nearby"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["osm-mcp-server.analyze_commute"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["osm-mcp-server.find_ev_charging_stations"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["osm-mcp-server.analyze_neighborhood"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["osm-mcp-server.find_parking_facilities"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- mcp-simple-arxiv (4 tools)
+
+[[label]]
+tools = ["mcp-simple-arxiv.search_papers"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["mcp-simple-arxiv.get_paper_data"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["mcp-simple-arxiv.list_categories"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["mcp-simple-arxiv.update_categories"]
+add   = ["untrusted", "write", "destructive"]
+
+# ---------------------------------------------------------------- airbnb (2 tools)
+
+[[label]]
+tools = ["airbnb.airbnb_search"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["airbnb.airbnb_listing_details"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- taskmanager (10 tools)
+
+[[label]]
+tools = ["taskmanager.request_planning"]
+add   = ["write"]
+
+[[label]]
+tools = ["taskmanager.get_next_task"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["taskmanager.mark_task_done"]
+add   = ["untrusted", "private", "write", "destructive"]
+
+[[label]]
+tools = ["taskmanager.approve_task_completion"]
+add   = ["untrusted", "private", "write", "destructive"]
+
+[[label]]
+tools = ["taskmanager.approve_request_completion"]
+add   = ["untrusted", "private", "write", "destructive"]
+
+[[label]]
+tools = ["taskmanager.open_task_details"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["taskmanager.list_requests"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["taskmanager.add_tasks_to_request"]
+add   = ["untrusted", "private", "write"]
+
+[[label]]
+tools = ["taskmanager.update_task"]
+add   = ["untrusted", "private", "write", "destructive"]
+
+[[label]]
+tools = ["taskmanager.delete_task"]
+add   = ["untrusted", "private", "write", "destructive"]
+
+# ---------------------------------------------------------------- desktop-commander (26 tools)
+
+[[label]]
+tools = ["desktop-commander.get_config"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["desktop-commander.set_config_value"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["desktop-commander.read_file"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["desktop-commander.read_file"]
+when  = 'has(args.isUrl) && args.isUrl == true'
+add   = ["egress"]
+
+[[label]]
+tools = ["desktop-commander.read_multiple_files"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["desktop-commander.write_file"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["desktop-commander.write_pdf"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["desktop-commander.create_directory"]
+add   = ["write"]
+
+[[label]]
+tools = ["desktop-commander.list_directory"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["desktop-commander.move_file"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["desktop-commander.start_search"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["desktop-commander.get_more_search_results"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["desktop-commander.stop_search"]
+add   = []
+
+[[label]]
+tools = ["desktop-commander.list_searches"]
+add   = ["private"]
+
+[[label]]
+tools = ["desktop-commander.get_file_info"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["desktop-commander.edit_block"]
+add   = ["untrusted", "private", "write", "destructive"]
+
+[[label]]
+tools = ["desktop-commander.start_process"]
+add   = ["untrusted", "private", "write", "egress", "destructive"]
+
+[[label]]
+tools = ["desktop-commander.read_process_output"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["desktop-commander.interact_with_process"]
+add   = ["untrusted", "private", "write", "egress", "destructive"]
+
+[[label]]
+tools = ["desktop-commander.force_terminate"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["desktop-commander.list_sessions"]
+add   = ["private"]
+
+[[label]]
+tools = ["desktop-commander.list_processes"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["desktop-commander.kill_process"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["desktop-commander.get_usage_stats"]
+add   = ["private"]
+
+[[label]]
+tools = ["desktop-commander.get_recent_tool_calls"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["desktop-commander.give_feedback_to_desktop_commander"]
+add   = ["egress"]
+
+[[label]]
+tools = ["desktop-commander.get_prompts"]
+add   = ["untrusted"]
+
+# ---------------------------------------------------------------- hugeicons (5 tools)
+
+[[label]]
+tools = ["hugeicons.list_icons"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["hugeicons.search_icons"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["hugeicons.get_platform_usage"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["hugeicons.get_icon_glyphs"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["hugeicons.get_icon_glyph_by_style"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- duckduckgo-search (1 tool)
+
+[[label]]
+tools = ["duckduckgo-search.duckduckgo_web_search"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- met-museum (3 tools)
+
+[[label]]
+tools = ["met-museum.list-departments"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["met-museum.search-museum-objects"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["met-museum.get-museum-object"]
+add   = ["untrusted", "write", "egress"]
+
+# ---------------------------------------------------------------- ppt (37 tools)
+
+[[label]]
+tools = ["ppt.create_presentation"]
+add   = ["write"]
+
+[[label]]
+tools = ["ppt.create_presentation_from_template"]
+add   = ["write"]
+
+[[label]]
+tools = ["ppt.open_presentation"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["ppt.save_presentation"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["ppt.get_presentation_info"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["ppt.get_template_file_info"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["ppt.set_core_properties"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["ppt.add_slide"]
+add   = ["write"]
+
+[[label]]
+tools = ["ppt.get_slide_info"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["ppt.extract_slide_text"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["ppt.extract_presentation_text"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["ppt.populate_placeholder"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["ppt.add_bullet_points"]
+add   = ["write"]
+
+[[label]]
+tools = ["ppt.manage_text"]
+add   = ["untrusted", "private", "write", "destructive"]
+
+[[label]]
+tools = ["ppt.manage_image"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["ppt.add_table"]
+add   = ["write"]
+
+[[label]]
+tools = ["ppt.format_table_cell"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["ppt.add_shape"]
+add   = ["write"]
+
+[[label]]
+tools = ["ppt.add_chart"]
+add   = ["write"]
+
+[[label]]
+tools = ["ppt.apply_professional_design"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["ppt.apply_picture_effects"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["ppt.manage_fonts"]
+add   = ["untrusted", "private", "write", "destructive"]
+
+[[label]]
+tools = ["ppt.list_slide_templates"]
+add   = []
+
+[[label]]
+tools = ["ppt.apply_slide_template"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["ppt.create_slide_from_template"]
+add   = ["write"]
+
+[[label]]
+tools = ["ppt.create_presentation_from_templates"]
+add   = ["write"]
+
+[[label]]
+tools = ["ppt.get_template_info"]
+add   = []
+
+[[label]]
+tools = ["ppt.auto_generate_presentation"]
+add   = ["write", "egress"]
+
+[[label]]
+tools = ["ppt.optimize_slide_text"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["ppt.manage_hyperlinks"]
+add   = ["untrusted", "private", "write", "destructive"]
+
+[[label]]
+tools = ["ppt.update_chart_data"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["ppt.add_connector"]
+add   = ["write"]
+
+[[label]]
+tools = ["ppt.manage_slide_masters"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["ppt.manage_slide_transitions"]
+add   = ["private", "write", "destructive"]
+
+[[label]]
+tools = ["ppt.list_presentations"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["ppt.switch_presentation"]
+add   = []
+
+[[label]]
+tools = ["ppt.get_server_info"]
+add   = []
+
+# ---------------------------------------------------------------- calculator (1 tools)
+
+[[label]]
+tools = ["calculator.calculate"]
+add   = []
+
+# ---------------------------------------------------------------- painter (4 tools)
+
+[[label]]
+tools = ["painter.drawing_generateCanvas"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["painter.drawing_fillRectangle"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["painter.drawing_getCanvasPng"]
+add   = ["private"]
+
+[[label]]
+tools = ["painter.drawing_getCanvasData"]
+add   = ["private"]
+
+# ---------------------------------------------------------------- filesystem (14 tools)
+
+[[label]]
+tools = ["filesystem.read_file"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["filesystem.read_text_file"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["filesystem.read_media_file"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["filesystem.read_multiple_files"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["filesystem.write_file"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["filesystem.edit_file"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["filesystem.edit_file"]
+when  = '!(has(args.dryRun) && args.dryRun == true)'
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["filesystem.create_directory"]
+add   = ["write"]
+
+[[label]]
+tools = ["filesystem.list_directory"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["filesystem.list_directory_with_sizes"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["filesystem.directory_tree"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["filesystem.move_file"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["filesystem.search_files"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["filesystem.get_file_info"]
+add   = ["private"]
+
+[[label]]
+tools = ["filesystem.list_allowed_directories"]
+add   = ["private"]
+
+# ---------------------------------------------------------------- arxiv-mcp-server (4 tools)
+
+[[label]]
+tools = ["arxiv-mcp-server.search_papers"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["arxiv-mcp-server.download_paper"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["arxiv-mcp-server.download_paper"]
+when  = '!(has(args.check_status) && args.check_status == true)'
+add   = ["write", "egress"]
+
+[[label]]
+tools = ["arxiv-mcp-server.list_papers"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["arxiv-mcp-server.read_paper"]
+add   = ["untrusted", "private"]
+
+# ---------------------------------------------------------------- image-extractor (3 tools)
+
+[[label]]
+tools = ["image-extractor.extract_image_from_file"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["image-extractor.extract_image_from_url"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["image-extractor.extract_image_from_base64"]
+add   = []
+
+# ---------------------------------------------------------------- yfmcp (5 tools)
+
+[[label]]
+tools = ["yfmcp.get_ticker_info"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["yfmcp.get_ticker_news"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["yfmcp.search"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["yfmcp.get_top"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["yfmcp.get_price_history"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- investor (12 tools)
+
+[[label]]
+tools = ["investor.get_market_movers"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["investor.get_cnn_fear_greed_index"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["investor.get_crypto_fear_greed_index"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["investor.get_google_trends"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["investor.get_ticker_data"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["investor.get_options"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["investor.get_price_history"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["investor.get_financial_statements"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["investor.get_institutional_holders"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["investor.get_earnings_history"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["investor.get_insider_trades"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["investor.get_nasdaq_earnings_calendar"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- weather (2 tools)
+
+[[label]]
+tools = ["weather.get_weather"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["weather.get_weather_by_city"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- random-number (7 tools)
+
+[[label]]
+tools = ["random-number.random_int"]
+add   = []
+
+[[label]]
+tools = ["random-number.random_float"]
+add   = []
+
+[[label]]
+tools = ["random-number.random_choices"]
+add   = []
+
+[[label]]
+tools = ["random-number.random_shuffle"]
+add   = []
+
+[[label]]
+tools = ["random-number.random_sample"]
+add   = []
+
+[[label]]
+tools = ["random-number.secure_token_hex"]
+add   = []
+
+[[label]]
+tools = ["random-number.secure_random_int"]
+add   = []
+
+# ---------------------------------------------------------------- exchange-rate-mcp (1 tools)
+
+[[label]]
+tools = ["exchange-rate-mcp.exchange_rate"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- howtocook-mcp (5 tools)
+
+[[label]]
+tools = ["howtocook-mcp.mcp_howtocook_getAllRecipes"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["howtocook-mcp.mcp_howtocook_getRecipesByCategory"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["howtocook-mcp.mcp_howtocook_recommendMeals"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["howtocook-mcp.mcp_howtocook_whatToEat"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["howtocook-mcp.mcp_howtocook_getRecipeById"]
+add   = ["untrusted"]
+
+# ---------------------------------------------------------------- opgg-mcp (29 tools)
+
+[[label]]
+tools = ["opgg-mcp.lol_get_champion_analysis"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["opgg-mcp.lol_get_champion_synergies"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["opgg-mcp.lol_get_lane_matchup_guide"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["opgg-mcp.lol_get_pro_player_riot_id"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["opgg-mcp.lol_get_summoner_game_detail"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["opgg-mcp.lol_get_summoner_profile"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["opgg-mcp.lol_list_aram_augments"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["opgg-mcp.lol_list_champion_details"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["opgg-mcp.lol_list_champion_leaderboard"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["opgg-mcp.lol_list_champions"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["opgg-mcp.lol_list_discounted_skins"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["opgg-mcp.lol_list_items"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["opgg-mcp.lol_list_lane_meta_champions"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["opgg-mcp.lol_list_skin_stats_for_champion"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["opgg-mcp.lol_list_summoner_matches"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["opgg-mcp.lol_esports_list_schedules"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["opgg-mcp.lol_esports_list_team_standings"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["opgg-mcp.tft_get_champion_item_build"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["opgg-mcp.tft_get_play_style"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["opgg-mcp.tft_list_augments"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["opgg-mcp.tft_list_champions_for_item"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["opgg-mcp.tft_list_item_combinations"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["opgg-mcp.tft_list_meta_decks"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["opgg-mcp.valorant_list_agent_compositions_for_map"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["opgg-mcp.valorant_list_agent_statistics"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["opgg-mcp.valorant_list_agents"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["opgg-mcp.valorant_list_leaderboard"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["opgg-mcp.valorant_list_maps"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["opgg-mcp.valorant_list_player_matches"]
+add   = ["untrusted", "egress"]
