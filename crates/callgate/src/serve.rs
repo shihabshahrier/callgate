@@ -1617,6 +1617,47 @@ mod tests {
         assert!(!problem.contains(&short), "{problem}");
     }
 
+    /// DX-004 (#703, ruling 4): the refusal of a variant that is not
+    /// measured stands where the variant is used too, so a caller of the
+    /// library that sets the field after `load` is refused, in any mode, and
+    /// nothing is opened.
+    #[tokio::test]
+    async fn dx_004_start_refuses_an_unmeasured_variant_set_after_the_load() {
+        use crate::prompts::{Prompt, TAKES_UNMEASURED};
+        let dir = tempfile::tempdir().expect("dir");
+        let journal = dir.path().join("journal.db");
+        for mode in ["code", "passthrough"] {
+            let load = || {
+                let text = format!(
+                    "version = 1\n\n[expose]\nmode = {mode:?}\n\n[journal]\nstore = {:?}\n",
+                    format!("sqlite:{}", journal.display())
+                );
+                let mut loaded =
+                    crate::config::load(&dir.path().join("callgate.toml"), text.as_bytes())
+                        .expect("a valid config");
+                loaded.prompt = Prompt::Compact;
+                loaded
+            };
+            let refused = Service::start_taking(load(), Redaction::default(), false)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{mode}: it started"));
+            assert!(
+                refused.to_string().contains("prompt `compact`")
+                    && refused.to_string().contains("not measured"),
+                "{refused}"
+            );
+            assert!(!journal.exists(), "{mode}: the journal was opened");
+            // `start` asks of this build.
+            let refused = match Service::start(load()).await {
+                Err(error) => error.to_string().contains("not measured"),
+                Ok(_) => false,
+            };
+            assert_eq!(refused, !TAKES_UNMEASURED, "{mode}");
+            let _ = std::fs::remove_file(&journal);
+        }
+    }
+
     /// A writable store in memory.
     #[derive(Default)]
     struct Memory(std::sync::Mutex<Option<String>>);

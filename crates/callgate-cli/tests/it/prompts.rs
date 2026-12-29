@@ -542,9 +542,6 @@ async fn dx_004_what_compact_says_of_finding_a_tool_is_true() {
         text(&found).contains("svc.ping") && text(&found).contains("n: int"),
         "{found}"
     );
-    let none = served
-        .call("search_tools", json!({"query": "ping", "servers": []}))
-        .await;
     let only = served
         .call("search_tools", json!({"query": "ping", "servers": ["svc"]}))
         .await;
@@ -555,7 +552,7 @@ async fn dx_004_what_compact_says_of_finding_a_tool_is_true() {
             json!({"query": "ping", "servers": ["other"]}),
         )
         .await;
-    assert!(!text(&other).contains("svc.ping"), "{other} {none}");
+    assert!(!text(&other).contains("svc.ping"), "{other}");
     let stub = served.call("get_tool", json!({"name": "svc.ping"})).await;
     for part in ["def ping", "n: int", "Answer a ping."] {
         assert!(text(&stub).contains(part), "{part}: {stub}");
@@ -633,13 +630,23 @@ async fn dx_004_what_compact_says_of_a_script_is_true() {
         text(&refused).contains("keyword arguments only"),
         "{refused}"
     );
-    // Only what it prints and its last value come back.
+    // Only what it prints, its last value and an error's message come back.
     let answer = served
         .run("kept = 'CANARY-kept'\nprint('CANARY-printed')\n'CANARY-last'")
         .await;
     let whole = answer.to_string();
     assert!(
         whole.contains("CANARY-printed") && whole.contains("CANARY-last"),
+        "{whole}"
+    );
+    assert!(!whole.contains("CANARY-kept"), "{whole}");
+    let failed = served
+        .run("kept = 'CANARY-kept'\nprint('CANARY-printed')\nraise ValueError('CANARY-error')")
+        .await;
+    assert_eq!(failed["structuredContent"]["code"], "script_error");
+    let whole = failed.to_string();
+    assert!(
+        whole.contains("CANARY-printed") && whole.contains("CANARY-error"),
         "{whole}"
     );
     assert!(!whole.contains("CANARY-kept"), "{whole}");

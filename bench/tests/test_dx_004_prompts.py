@@ -25,8 +25,15 @@ def test_dx_004_the_shipped_binary_refuses_an_unmeasured_variant(tmp_path: Path)
         assert not os.environ.get("CI"), "CI gave the harness a build for prompt rounds"
         pytest.skip("this callgate was built for the Rust tests")
     config = tmp_path / "callgate.toml"
-    for name, code in (("default", 0), ("compact", 1)):
-        config.write_text(f'version = 1\n\n[expose]\nprompt = "{name}"\n')
+    # In `passthrough` mode the key does nothing, and the refusal still wins: a
+    # config does not break on the day its mode changes.
+    for mode, name, code in (
+        ("code", "default", 0),
+        ("code", "compact", 1),
+        ("passthrough", "default", 0),
+        ("passthrough", "compact", 1),
+    ):
+        config.write_text(f'version = 1\n\n[expose]\nmode = "{mode}"\nprompt = "{name}"\n')
         config.chmod(0o600)
         environment = {"PATH": os.environ["PATH"], "HOME": str(tmp_path)}
         for command in ("check", "serve"):
@@ -46,4 +53,4 @@ def test_dx_004_the_shipped_binary_refuses_an_unmeasured_variant(tmp_path: Path)
             if name == "compact":
                 assert "prompt `compact`" in run.stderr
                 assert "not measured" in run.stderr
-                assert "docs/benchmark/report.md" in run.stderr
+                assert "the release that measured it" in run.stderr

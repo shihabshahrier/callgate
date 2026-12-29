@@ -541,7 +541,9 @@ mod tests {
         }
     }
 
-    /// Ruling 2: the `instructions` and an output schema's texts count.
+    /// Ruling 2, on [`told`], which the bound above rests on: no variant has
+    /// `instructions` or an output schema's text today, so only this row
+    /// shows that one which gets them has them counted.
     #[test]
     fn dx_004_the_count_holds_the_instructions_and_the_output_schema() {
         let tool: Tool = serde_json::from_value(json!({
@@ -585,14 +587,47 @@ mod tests {
     fn dx_004_the_structure_holds_no_text() {
         for tool in tools(Prompt::Default) {
             let mut found = Vec::new();
-            descriptions(&structure(&tool.name), &mut found);
+            descriptions(&structure(&tool.name).0, &mut found);
             assert_eq!(found, Vec::<String>::new(), "{}", tool.name);
+        }
+    }
+
+    /// Criterion 1: a text stands only at a place its tool declares, each a
+    /// tool or one parameter or answer field of it. Anywhere else, `description` could be
+    /// a parameter's name.
+    #[test]
+    fn dx_004_a_text_stands_only_at_a_declared_place() {
+        for name in [SEARCH_TOOLS, GET_TOOL, CALL_TOOL, EXECUTE_CODE, RESUME_RUN] {
+            let (entry, places) = structure(name);
+            for at in places {
+                assert!(placed(name, &[(at, "A text.")]).is_ok(), "{name}: {at}");
+                let property = at
+                    .strip_prefix("/inputSchema/properties/")
+                    .or_else(|| at.strip_prefix("/outputSchema/properties/"));
+                assert!(
+                    at.is_empty() || property.is_some_and(|name| !name.contains('/')),
+                    "{name}: {at}"
+                );
+            }
+            for at in [
+                "/inputSchema",
+                "/inputSchema/properties",
+                "/outputSchema",
+                "/outputSchema/properties",
+                "/outputSchema/properties/calls/items/properties",
+                "/inputSchema/properties/none",
+                "/none",
+            ] {
+                let refused = placed(name, &[(at, "A text.")]).expect_err(at);
+                assert!(refused.contains(at) && refused.contains(name), "{refused}");
+            }
+            assert!(entry.is_object());
         }
     }
 
     /// Criteria 2 and 6, ruling 4: a build takes a measured variant without
     /// a word, and one that is not measured only when it is a build for
-    /// prompt rounds; the refusal names it and says where its row would be.
+    /// prompt rounds; the refusal names it and says which release takes it.
     #[test]
     fn dx_004_a_build_without_the_feature_refuses_an_unmeasured_variant() {
         assert_eq!(Prompt::default(), Prompt::Default);
@@ -609,7 +644,7 @@ mod tests {
                 message.contains(name) && message.contains("not measured"),
                 "{message}"
             );
-            assert!(hint.contains(REPORT), "{hint}");
+            assert!(hint.contains("the release that measured it"), "{hint}");
             let warning = prompt.taken(true).expect(name).expect("a warning");
             assert!(
                 warning.contains(name) && warning.contains("not measured"),

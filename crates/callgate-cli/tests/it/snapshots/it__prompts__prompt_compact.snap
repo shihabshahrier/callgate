@@ -91,7 +91,7 @@ expression: "serde_json::to_string_pretty(&told).expect(\"JSON\")"
       "name": "call_tool"
     },
     {
-      "description": "Run a Python script. Every tool is a function: `r = server.tool(name=value)`, keyword arguments only. `print` what you need: of the script's data, only what it prints and its last value come back. No files, network or `yield`.",
+      "description": "Run a Python script. Every tool is a function: `r = server.tool(name=value)`, keyword arguments only. `print` what you need: of the script's data, only what it prints, its last value and an error's message come back. No files, network or `yield`.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
