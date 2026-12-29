@@ -7,19 +7,45 @@
 //! is not the one it read. Such a message is refused where it is read, as
 //! one that does not parse is.
 //!
-//! [`non_finite`] walks the parsed message with a serializer that writes
-//! nothing and stops at the first float that is not finite, so a float
-//! field rmcp adds later is covered with no list of field names here.
+//! [`non_finite`] finds one with no list of field names, so a float field
+//! rmcp adds later is covered with no change here, in two steps:
+//!
+//! 1. It walks the parsed message with a serializer that writes nothing and
+//!    stops at the first float that is not finite. This finds one wherever
+//!    rmcp hands its own types to the serializer: an answer's content
+//!    blocks, in a list, inside a tool result.
+//! 2. rmcp writes a request's and a notification's params through a JSON
+//!    value first (`WithMeta`, to merge `_meta`), where an infinite float is
+//!    already `null`, so the walk sees `null` there: a server's sampling
+//!    request, and such a request in an answer's `inputRequests` (the
+//!    reviewer's second read of 8acf6ece on #746). So the message is also
+//!    written, read back and written again, and refused when the two
+//!    writings differ: the `null` reads back as no value and is then left
+//!    out. That is the round trip the `client_messages` and
+//!    `server_messages` fuzz targets hold every message they read to.
 
 use std::fmt;
 
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde::ser;
 
 /// Whether `message`, as parsed, holds a float that is not finite: one that
-/// would be written as `null` in place of the number that was read.
-pub fn non_finite<T: Serialize + ?Sized>(message: &T) -> bool {
-    matches!(message.serialize(Walk), Err(Stop::NotFinite))
+/// would be written as `null` in place of the number that was read. Found
+/// by the walk, or, where rmcp wrote the float through a JSON value, by the
+/// message's round trip: written, read back and written again, it differs,
+/// or does not read back at all.
+pub fn non_finite<T: Serialize + DeserializeOwned>(message: &T) -> bool {
+    if matches!(message.serialize(Walk), Err(Stop::NotFinite)) {
+        return true;
+    }
+    let Ok(once) = serde_json::to_value(message) else {
+        return false;
+    };
+    match serde_json::from_value::<T>(once.clone()) {
+        Ok(again) => serde_json::to_value(&again).map_or(true, |twice| twice != once),
+        Err(_) => true,
+    }
 }
 
 /// Why the walk stopped.
