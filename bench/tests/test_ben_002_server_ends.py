@@ -110,6 +110,18 @@ def finish(proc: subprocess.Popen[bytes]) -> tuple[int, bytes]:
     return proc.returncode, out.get("stderr", b"")
 
 
+def bounded(read: Any, timeout: float = 30.0) -> bytes:
+    """What ``read()`` returns, or a failed row after ``timeout`` seconds,
+    so a relay that never answers fails the row instead of hanging it."""
+    got: list[bytes] = []
+    reader = threading.Thread(target=lambda: got.append(read()), daemon=True)
+    reader.start()
+    reader.join(timeout)
+    if not got:
+        pytest.fail(f"nothing came within {timeout} s")
+    return got[0]
+
+
 def ended(tmp_path: Path) -> dict[str, Any]:
     end = json.loads((tmp_path / f"calls-{SERVER}.ended.json").read_text(encoding="utf-8"))
     assert end["server"] == SERVER and isinstance(end["pid"], int), end
@@ -146,7 +158,7 @@ def test_ben_002_a_server_ended_by_a_signal_is_kept_with_the_signal(tmp_path: Pa
 def test_ben_002_a_server_the_harness_stops_is_kept_as_stopped(tmp_path: Path, stop: str) -> None:
     proc = relay(tmp_path, WAITS)
     assert proc.stdout is not None and proc.stdin is not None
-    assert proc.stdout.readline() == b'{"ready": true}\n'
+    assert bounded(proc.stdout.readline) == b'{"ready": true}\n'
     if stop == "input_closed":
         # What callgate and the harness's own client do first.
         proc.stdin.close()
@@ -284,7 +296,7 @@ def test_ben_002_a_server_that_ends_before_the_harness_stops_it_is_not_kept_as_s
         ),
     )
     assert proc.stderr is not None and proc.stdin is not None
-    assert proc.stderr.readline() == b"closed\n"
+    assert bounded(proc.stderr.readline) == b"closed\n"
     time.sleep(0.5)
     proc.stdin.close()
     code, _ = finish(proc)
@@ -309,7 +321,7 @@ def test_ben_002_the_relay_keeps_its_output_open_until_its_server_has_exited(
         ),
     )
     assert proc.stdout is not None
-    assert proc.stdout.read() == b""
+    assert bounded(proc.stdout.read, 60.0) == b""
     assert exited.exists(), "the relay closed its output before its server exited"
     code, _ = finish(proc)
     assert code == 0, code
@@ -335,3 +347,54 @@ def test_ben_002_a_security_attempts_record_points_to_each_servers_end(
         assert end is not None, entry
         assert end["stopped_by"] == "input_closed", entry
         assert isinstance(entry["stderr_tail"], str), entry
+
+
+def test_ben_002_a_relay_that_cannot_keep_its_servers_end_exits_1_and_says_why(
+    tmp_path: Path,
+) -> None:
+    # Its --ended file is in a directory that does not exist: the relay
+    # says so on stderr and exits 1, by itself, not by an abort.
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-I",
+            "-m",
+            "callgate_bench.relay",
+            "--server",
+            SERVER,
+            "--record",
+            str(tmp_path / f"calls-{SERVER}.jsonl"),
+            "--ended",
+            str(tmp_path / "missing" / f"calls-{SERVER}.ended.json"),
+            "--",
+            *python("import sys; sys.exit(3)"),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        process_group=0,
+    )
+    code, err = finish(proc)
+    text = err.decode(errors="replace")
+    assert code == 1, (code, text[-600:])
+    assert "Fatal Python error" not in text, text[-600:]
+    assert "missing" in text, text[-600:]
+
+
+def test_ben_002_a_server_whose_relay_kept_nothing_has_a_null_end_and_tail(
+    tmp_path: Path,
+) -> None:
+    from callgate_bench.runner import server_ends
+
+    kept, killed, unreadable = (tmp_path / f"calls-{name}.jsonl" for name in ("a", "b", "c"))
+    (tmp_path / "calls-a.ended.json").write_text(
+        json.dumps({"server": "a", "exit_code": 0}), encoding="utf-8"
+    )
+    (tmp_path / "calls-a.stderr.txt").write_bytes(b"ok \xff\n")
+    # c's relay was killed while writing: a part file, and no end.
+    (tmp_path / "calls-c.ended.json").write_text('{"server": "c", "exit_', encoding="utf-8")
+    assert server_ends({"c": unreadable, "a": kept, "b": killed}) == [
+        {"server": "a", "ended": {"server": "a", "exit_code": 0}, "stderr_tail": "ok �\n"},
+        {"server": "b", "ended": None, "stderr_tail": None},
+        {"server": "c", "ended": None, "stderr_tail": None},
+    ]
