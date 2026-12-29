@@ -972,8 +972,7 @@ def _suite_settings(raw: Any, suites: tuple[str, ...], where: str) -> dict[str, 
             value = given.get(key, default)
             if not _is_int(value) or value < 1:
                 raise ConfigError(
-                    f"{where}: suite.{suite}: {key} must be a whole number from 1,"
-                    f" got {value!r}"
+                    f"{where}: suite.{suite}: {key} must be a whole number from 1, got {value!r}"
                 )
             values[key] = value
         settings[suite] = values
