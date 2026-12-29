@@ -1,0 +1,27 @@
+---
+source: crates/callgate-cli/tests/it/conventions.rs
+expression: result.stdout
+---
+Count approvals: how many, how each ended, and how fast
+
+Usage: callgate runs stats [OPTIONS]
+
+Options:
+      --config <FILE>  The config file whose [journal] store to read [default: see below]
+      --json           Print one JSON document on stdout, also on failure (docs/reference/cli.md)
+      --since <WHEN>   Only runs started since WHEN: a duration ago (90s, 30m, 1h, 2d) or an RFC 3339 time (2026-11-02T23:40:00Z)
+  -q, --quiet          Print nothing on stdout on success; problems still go to stderr
+      --store <URL>    The journal to read, as sqlite:<path>, instead of the config's
+      --until <WHEN>   Only runs started before WHEN, given as --since is
+      --color <WHEN>   Color messages: auto (on a terminal, unless NO_COLOR is set), always or never [default: auto]
+  -h, --help           Print help
+
+It prints tool names, rule ids, counts and times, and nothing else a run holds.
+A run is in the window by its start, whenever its requests were answered. A run
+whose journal does not verify is counted too, and the exit status is then 1.
+
+Exit status:
+  0  done
+  1  no journal, the journal cannot be read, the config is not valid, or the
+     journal of a run does not verify
+  2  usage error
