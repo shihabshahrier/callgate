@@ -8188,3 +8188,154 @@ fn con_002_a_goose_entry_ending_in_a_flow_list_on_its_own_lines_is_taken_out_who
         original
     );
 }
+
+/// The reviewer's delta read 8182232818, finding 1: `--undo` of a goose
+/// file changed since `init` elsewhere, whose servers were two runs with
+/// text between them, the second ending in a block scalar. The text between
+/// the runs is as `init` left it, so undo puts the runs and that text back
+/// as they stood: the file is the original with the later change, byte for
+/// byte. Put after the block scalar, YAML would take a deeper comment into
+/// its value, or `|+` the blank line before a comment.
+#[rstest::rstest]
+#[case::a_comment_deeper_than_the_entries(
+    "      # turn on later\n",
+    "    description: |\n      notes\n"
+)]
+#[case::a_blank_line_before_a_comment("\n  # second\n", "    description: |+\n      notes\n")]
+fn con_002_undo_puts_the_text_between_goose_runs_back_in_place(
+    #[case] between: &str,
+    #[case] last: &str,
+) {
+    const TRACKER: &str = "  tracker:\n    type: stdio\n    name: tracker\n    cmd: tracker-mcp\n    args: []\n    enabled: true\n";
+    const NOTES: &str = "  notes:\n    type: stdio\n    name: notes\n    cmd: notes-mcp\n    args: []\n    enabled: true\n";
+    let original = format!(
+        "GOOSE_MODEL: claude-sonnet\nextensions:\n{TRACKER}{between}{NOTES}{last}GOOSE_MODE: auto\n"
+    );
+    let machine = Machine::new();
+    write_text(&machine.goose(), &original);
+    let imported = machine.init(&[]);
+    assert_eq!(imported.code, Some(0), "{}", imported.stderr);
+    let rewired = std::fs::read_to_string(machine.goose()).expect("read");
+    assert!(!rewired.contains("tracker-mcp"), "{rewired}");
+    // A change outside the servers since `init`, so undo puts the runs back
+    // in place of callgate's entry, not the backup whole.
+    let changed = rewired.replacen("GOOSE_MODE: auto", "GOOSE_MODE: smart_approve", 1);
+    assert_ne!(changed, rewired);
+    std::fs::write(machine.goose(), &changed).expect("a change since init");
+
+    let undone = machine.init(&["--undo"]);
+
+    assert_eq!(undone.code, Some(0), "{}", undone.stderr);
+    assert_eq!(
+        std::fs::read_to_string(machine.goose()).expect("read"),
+        original.replacen("GOOSE_MODE: auto", "GOOSE_MODE: smart_approve", 1)
+    );
+}
+
+/// The other side of the row above: text between goose's runs that changed
+/// since `init` is not the backup's, so undo puts the runs back next to
+/// each other at callgate's entry and leaves that text where it is now,
+/// after them. The change made to it stays.
+#[test]
+fn con_002_undo_keeps_a_changed_comment_between_goose_runs() {
+    const BEFORE: &str = "GOOSE_MODEL: claude-sonnet\nextensions:\n";
+    const TRACKER: &str = "  tracker:\n    type: stdio\n    name: tracker\n    cmd: tracker-mcp\n    args: []\n    enabled: true\n";
+    const NOTES: &str = "  notes:\n    type: stdio\n    name: notes\n    cmd: notes-mcp\n    args: []\n    enabled: true\n";
+    let original = format!("{BEFORE}{TRACKER}  # the second server\n{NOTES}GOOSE_MODE: auto\n");
+    let servers_before = yaml_json(&original)["extensions"].clone();
+    let machine = Machine::new();
+    write_text(&machine.goose(), &original);
+    let imported = machine.init(&[]);
+    assert_eq!(imported.code, Some(0), "{}", imported.stderr);
+    let rewired = std::fs::read_to_string(machine.goose()).expect("read");
+    let changed = rewired.replacen(
+        "  # the second server\n",
+        "  # the second server, checked\n",
+        1,
+    );
+    assert_ne!(changed, rewired);
+    std::fs::write(machine.goose(), &changed).expect("a change since init");
+
+    let undone = machine.init(&["--undo"]);
+
+    assert_eq!(undone.code, Some(0), "{}", undone.stderr);
+    let text = std::fs::read_to_string(machine.goose()).expect("read");
+    assert_eq!(
+        text,
+        format!("{BEFORE}{TRACKER}{NOTES}  # the second server, checked\nGOOSE_MODE: auto\n")
+    );
+    assert_eq!(yaml_json(&text)["extensions"], servers_before, "{text:?}");
+}
+
+/// Ruling 8182336724, item 4: the first of the reviewer's files with the
+/// comment between the runs changed after `init`. That text is not the
+/// backup's, so undo puts the runs next to each other with the comment
+/// after them, where YAML would read it into the block scalar that ends the
+/// last run. `--undo` refuses with `invalid_client_file`, writes nothing,
+/// and names the backup.
+#[test]
+fn con_002_undo_refuses_when_a_changed_comment_between_goose_runs_would_join_a_value() {
+    const TRACKER: &str = "  tracker:\n    type: stdio\n    name: tracker\n    cmd: tracker-mcp\n    args: []\n    enabled: true\n";
+    const NOTES: &str = "  notes:\n    type: stdio\n    name: notes\n    cmd: notes-mcp\n    args: []\n    enabled: true\n    description: |\n      notes\n";
+    let original = format!(
+        "GOOSE_MODEL: claude-sonnet\nextensions:\n{TRACKER}      # turn on later\n{NOTES}GOOSE_MODE: auto\n"
+    );
+    let machine = Machine::new();
+    write_text(&machine.goose(), &original);
+    let imported = machine.init(&[]);
+    assert_eq!(imported.code, Some(0), "{}", imported.stderr);
+    let rewired = std::fs::read_to_string(machine.goose()).expect("read");
+    let edited = rewired.replacen("# turn on later", "# turn on next week", 1);
+    assert_ne!(edited, rewired);
+    std::fs::write(machine.goose(), &edited).expect("the comment changed since init");
+
+    let undone = machine.init(&["--undo", "--json"]);
+
+    let document = assert_failed_with(&undone, "invalid_client_file");
+    let backups = machine.backups(&machine.goose());
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    let name = backups[0]
+        .file_name()
+        .expect("a name")
+        .to_string_lossy()
+        .into_owned();
+    assert!(document.to_string().contains(&name), "{document}");
+    assert_eq!(
+        std::fs::read_to_string(machine.goose()).expect("read"),
+        edited
+    );
+}
+
+/// Ruling 8182336724, item 4: a kept extension (turned off) between two
+/// imported ones, and a change elsewhere in the file after `init`. After
+/// `--undo` the three stand in the backup's order, each with its lines as
+/// they were.
+#[test]
+fn con_002_undo_puts_a_kept_goose_extension_back_between_the_imported_ones() {
+    const TRACKER: &str = "  tracker:\n    type: stdio\n    name: tracker\n    cmd: tracker-mcp\n    args: []\n    enabled: true\n";
+    const KEPT: &str = "  carnet:\n    type: stdio\n    name: carnet\n    cmd: carnet-mcp\n    args: []\n    enabled: false\n";
+    const NOTES: &str = "  notes:\n    type: stdio\n    name: notes\n    cmd: notes-mcp\n    args: []\n    enabled: true\n";
+    let original = format!(
+        "GOOSE_MODEL: claude-sonnet\nextensions:\n{TRACKER}{KEPT}{NOTES}GOOSE_MODE: auto\n"
+    );
+    let machine = Machine::new();
+    write_text(&machine.goose(), &original);
+    let imported = machine.init(&[]);
+    assert_eq!(imported.code, Some(0), "{}", imported.stderr);
+    let rewired = std::fs::read_to_string(machine.goose()).expect("read");
+    assert!(
+        rewired.contains(KEPT) && !rewired.contains("notes-mcp"),
+        "{rewired}"
+    );
+    let changed = rewired.replacen("GOOSE_MODE: auto", "GOOSE_MODE: chat", 1);
+    assert_ne!(changed, rewired);
+    std::fs::write(machine.goose(), &changed).expect("a change since init");
+
+    let undone = machine.init(&["--undo"]);
+
+    assert_eq!(undone.code, Some(0), "{}", undone.stderr);
+    assert_eq!(
+        std::fs::read_to_string(machine.goose()).expect("read"),
+        original.replacen("GOOSE_MODE: auto", "GOOSE_MODE: chat", 1)
+    );
+}

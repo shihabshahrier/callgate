@@ -1358,6 +1358,63 @@ mod tests {
         }
     }
 
+    /// The reviewer's delta read 8182232818, finding 1: when the text
+    /// between the runs is as the splice left it, undo gives the runs and
+    /// that text back as they stood, so a block scalar that ends the last
+    /// run takes nothing in.
+    #[test]
+    fn con_002_unsplice_puts_the_text_between_runs_back_in_place() {
+        for (between, last) in [
+            ("      # turn on later\n", "    d: |\n      notes\n"),
+            ("\n  # second\n", "    d: |+\n      notes\n"),
+        ] {
+            let backup = format!(
+                "x: 1\nextensions:\n  a:\n    cmd: a\n{between}  b:\n    cmd: b\n{last}y: 2\n"
+            );
+            let file = yaml_file(&backup).expect("read");
+            let removed: BTreeSet<String> = ["a".to_owned(), "b".to_owned()].into();
+            let step = yaml_step(&backup, &file, &removed);
+            let entry = yaml_entry(file.indent, step, "callgate", "callgate", &[]);
+            let spliced = splice_yaml(&backup, &file.entries, &removed, &entry).expect("spliced");
+            let after = yaml_file(&spliced.text).expect("still read");
+            let back = unsplice_yaml(
+                &spliced.text,
+                &after.entries,
+                &backup,
+                &file.entries,
+                &removed,
+                "callgate",
+            )
+            .expect("unspliced");
+            assert_eq!(back, backup);
+        }
+    }
+
+    /// A backup whose last entry ends the file with no line feed, and a
+    /// line added after callgate's entry since: the entry goes back with a
+    /// line feed, so the added line stays a line of its own.
+    #[test]
+    fn con_002_unsplice_ends_a_last_entry_with_a_line_feed_before_added_text() {
+        let backup = "x: 1\nextensions:\n  a:\n    cmd: a";
+        let file = yaml_file(backup).expect("read");
+        let removed: BTreeSet<String> = ["a".to_owned()].into();
+        let step = yaml_step(backup, &file, &removed);
+        let entry = yaml_entry(file.indent, step, "callgate", "callgate", &[]);
+        let spliced = splice_yaml(backup, &file.entries, &removed, &entry).expect("spliced");
+        let current = format!("{}y: 2\n", spliced.text);
+        let after = yaml_file(&current).expect("still read");
+        let back = unsplice_yaml(
+            &current,
+            &after.entries,
+            backup,
+            &file.entries,
+            &removed,
+            "callgate",
+        )
+        .expect("unspliced");
+        assert_eq!(back, "x: 1\nextensions:\n  a:\n    cmd: a\ny: 2\n");
+    }
+
     /// The fuzz run of `init_yaml_spans` at `ccb1d993` (ruling 8180033813):
     /// an empty value (`-` or `k:` with nothing after it) has no text, but
     /// its line is its entry's. Each entry ends after its last such line,

@@ -136,6 +136,9 @@ fuzz_target!(|data: &[u8]| {
     ) else {
         return;
     };
+    // Ruling 8182336724, item 3: undo of the target's own splice, with
+    // nothing changed between, puts back the input byte for byte.
+    assert_eq!(back, text, "undo did not give the input back byte for byte");
     let restored = yaml_file(&back).expect("the restored text reads");
     assert_eq!(restored.outside, file.outside, "undo changed the rest");
     let mut again: Vec<(&str, &Value)> = restored
