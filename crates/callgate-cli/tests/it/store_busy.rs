@@ -38,6 +38,25 @@ async fn let_go(mut other: SqliteConnection) {
     other.close().await.expect("closed");
 }
 
+/// A new store in `dir`, then changed by `pragma`.
+async fn made(dir: &Path, pragma: &'static str) {
+    let path = dir.join("journal.db");
+    let store = callgate_journal::SqliteStore::open(&path)
+        .await
+        .expect("make the store");
+    callgate_journal::Store::close(&store).await;
+    drop(store);
+    let options = SqliteConnectOptions::new().filename(&path);
+    let mut conn = SqliteConnection::connect_with(&options)
+        .await
+        .expect("connect");
+    sqlx::query(pragma)
+        .execute(&mut conn)
+        .await
+        .expect("the pragma");
+    conn.close().await.expect("closed");
+}
+
 /// Request `id`'s state and its row's text.
 async fn row(dir: &Path, id: &str) -> (String, String) {
     let options = SqliteConnectOptions::new()
@@ -192,20 +211,7 @@ async fn app_006_a_command_that_cannot_make_the_store_ready_says_it_was_busy(
     #[case] command: &[&str],
 ) {
     let setup = setup();
-    let store = callgate_journal::SqliteStore::open(setup.path().join("journal.db"))
-        .await
-        .expect("make the store");
-    callgate_journal::Store::close(&store).await;
-    drop(store);
-    let options = SqliteConnectOptions::new().filename(setup.path().join("journal.db"));
-    let mut old = SqliteConnection::connect_with(&options)
-        .await
-        .expect("connect");
-    sqlx::query("PRAGMA user_version = 0")
-        .execute(&mut old)
-        .await
-        .expect("an old store");
-    old.close().await.expect("closed");
+    made(setup.path(), "PRAGMA user_version = 0").await;
 
     let other = holding(setup.path()).await;
     let mut args = command.to_vec();
@@ -214,6 +220,31 @@ async fn app_006_a_command_that_cannot_make_the_store_ready_says_it_was_busy(
     let_go(other).await;
     assert_eq!(not_busy(&run, true), None, "{command:?}");
     assert_eq!(setup.received("ping"), 0);
+}
+
+/// A command that only reads waits for no writer, but for one that holds the
+/// whole file, as SQLite does in the modes other than the WAL's. It is
+/// answered the same, by its own list of codes.
+#[rstest::rstest]
+#[case::runs_list(&["runs", "list"])]
+#[case::replay(&["replay", "run_0000000001"])]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_006_a_command_that_cannot_read_the_store_says_it_was_busy(#[case] command: &[&str]) {
+    let setup = setup();
+    made(setup.path(), "PRAGMA journal_mode = DELETE").await;
+    let options = SqliteConnectOptions::new().filename(setup.path().join("journal.db"));
+    let mut other = SqliteConnection::connect_with(&options)
+        .await
+        .expect("another connection");
+    sqlx::query("BEGIN EXCLUSIVE")
+        .execute(&mut other)
+        .await
+        .expect("the whole file");
+    let mut args = command.to_vec();
+    args.push("--json");
+    let run = setup.callgate(&args);
+    let_go(other).await;
+    assert_eq!(not_busy(&run, true), None, "{command:?}");
 }
 
 /// `tools accept` writes the lock file, which is what accepts a tool. The
