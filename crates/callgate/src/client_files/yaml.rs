@@ -117,7 +117,8 @@ pub enum YamlShape {
     TooDeep,
     /// The entry with this id has a line not indented deeper than its key,
     /// or its key does not start its line, or the entries' keys stand at
-    /// different columns: its lines cannot be shown to be its own.
+    /// different columns, or its lines hold a carriage return alone: its
+    /// lines cannot be shown to be its own.
     Lines(String),
 }
 
@@ -150,6 +151,17 @@ pub fn yaml_file(text: &str) -> Result<YamlFile, YamlShape> {
             return Err(lines());
         }
         let span = start..line_end(text, end - 1);
+        // A carriage return alone is a line break to YAML but not to the
+        // line feeds the span is found by: past one, the span could take in
+        // what follows the entry (found by `init_yaml_spans`). CR LF is one
+        // line break both ways.
+        let lone_cr = bytes[span.clone()]
+            .iter()
+            .enumerate()
+            .any(|(at, byte)| *byte == b'\r' && bytes.get(span.start + at + 1) != Some(&b'\n'));
+        if lone_cr {
+            return Err(lines());
+        }
         // Every line after the key's that holds more than a comment is
         // indented deeper than the key.
         let mut at = line_end(text, key);

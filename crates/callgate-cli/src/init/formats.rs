@@ -193,9 +193,10 @@ pub(super) fn yaml_shape(path: &Path, shape: &YamlShape) -> String {
         ),
         YamlShape::Lines(name) => format!(
             "{shown}: the lines of server `{name}` cannot be told apart from what is around it \
-             (each entry's key starts its line, all at one indentation, and each line of an \
-             entry is indented deeper than its key), so callgate init left the file as it is; \
-             fix the indentation and run it again"
+             (each entry's key starts its line, all at one indentation; each line of an entry \
+             is indented deeper than its key; and each line ends with a line feed or CR LF, \
+             never a carriage return alone, which YAML reads as a line break), so callgate init \
+             left the file as it is; fix the indentation or the line endings and run it again"
         ),
     }
 }
