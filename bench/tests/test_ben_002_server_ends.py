@@ -722,3 +722,17 @@ def test_ben_002_a_tail_file_is_read_to_its_last_64_kib_only(tmp_path: Path) -> 
     (entry,) = server_ends({"a": tmp_path / "calls-a.jsonl"})
     text = entry["stderr_tail"]
     assert len(text) == STDERR_TAIL_BYTES and text.endswith("the last line\n"), len(text)
+
+
+def test_ben_002_an_end_lists_at_most_16_events_and_its_first_stop_before_the_output_ended() -> (
+    None
+):
+    from callgate_bench.relay import MAX_EVENTS, end_of
+
+    assert MAX_EVENTS == 16
+    many = end_of(SERVER, 4242, -15, ["SIGTERM"] * 20 + ["output_ended"], 0)
+    assert many["events"] == ["SIGTERM"] * 16 and many["stopped_by"] == "SIGTERM", many
+    assert (many["exit_code"], many["signal"]) == (None, 15), many
+    after = end_of(SERVER, 4242, 0, ["output_ended", "input_closed", "SIGTERM"], 0)
+    assert after["stopped_by"] is None and after["exit_code"] == 0, after
+    assert end_of(SERVER, 4242, 0, [], 0)["stopped_by"] is None
