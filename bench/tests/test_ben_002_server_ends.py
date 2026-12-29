@@ -746,3 +746,39 @@ def test_ben_002_an_end_lists_at_most_16_events_and_its_first_stop_before_the_ou
     after = end_of(SERVER, 4242, 0, ["output_ended", "input_closed", "SIGTERM"], 0)
     assert after["stopped_by"] is None and after["exit_code"] == 0, after
     assert end_of(SERVER, 4242, 0, [], 0)["stopped_by"] is None
+
+
+# ---- the published bundle (#702) ---------------------------------------------------------
+
+from test_ben_006_publish import home  # noqa: E402, F401  (the fixture)
+
+
+@pytest.mark.usefixtures("home")
+def test_ben_002_a_record_with_servers_builds_and_checks_and_its_raw_file_stays_out(
+    run_cli, tmp_path: Path
+) -> None:
+    # The architect's read 8169750998, change 2: `servers.path` and
+    # `servers.sha256` are kept; the file itself, with its stderr tails, is
+    # under raw/ and never goes into a bundle.
+    from test_ben_006_publish import (
+        attempt_name,
+        built,
+        files_of,
+        lines,
+        one,
+        sha256,
+        write_results,
+    )
+
+    attempt = one("mcp-universe")
+    name = attempt_name(attempt["suite"], attempt["task_id"], attempt["condition"])
+    entry = {"server": "yfinance", "start": START, "ended": END, "stderr_tail": "a stderr tail\n"}
+    body = (json.dumps(entry) + "\n").encode("utf-8")
+    kept = {"path": f"raw/{name}.servers.jsonl", "sha256": sha256(body)}
+    results = write_results(tmp_path / "results", [{**attempt, "record": {"servers": kept}}])
+    (results / kept["path"]).write_bytes(body)
+    out = built(run_cli, results, tmp_path / "bundle")
+    (record,) = lines(out / "results.jsonl")
+    assert record["servers"] == kept, record
+    assert kept["path"] not in files_of(out), sorted(files_of(out))
+    assert run_cli("publish", "check", out).code == 0
