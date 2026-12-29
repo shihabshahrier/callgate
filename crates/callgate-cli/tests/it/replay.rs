@@ -42,7 +42,7 @@ use tokio::process::{Child, Command};
 use crate::support::{Run, callgate_with_env, journal_entries};
 
 const LIMIT: Duration = Duration::from_secs(60);
-const RESULT_KEY: &str = "cmVzdWx0LWtleS1hcHAtMDA1LXRlc3RzLTMyLWJ5dGU=";
+pub(crate) const RESULT_KEY: &str = "cmVzdWx0LWtleS1hcHAtMDA1LXRlc3RzLTMyLWJ5dGU=";
 const OTHER_RESULT_KEY: &str = "b3RoZXIta2V5LWpybi0wMDUtdGVzdHMtMzItYnl0ZXM=";
 const JOURNAL_MAC: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
 /// `svc`'s credential: a loaded secret, which redaction keeps out of the
@@ -69,7 +69,7 @@ fn scenario() -> Scenario {
     .expect("a valid scenario")
 }
 
-struct Setup {
+pub(crate) struct Setup {
     dir: tempfile::TempDir,
     svc: StdioMock,
 }
@@ -77,7 +77,7 @@ struct Setup {
 impl Setup {
     /// `svc` in `mode`, recording results when `record` is true, every call
     /// allowed but those `extra_rules` deny.
-    fn new(mode: &str, record: bool, limits: &str, extra_rules: &str) -> Setup {
+    pub(crate) fn new(mode: &str, record: bool, limits: &str, extra_rules: &str) -> Setup {
         let dir = tempfile::tempdir().expect("dir");
         let svc = StdioMock::new(&scenario());
         let setup = Setup { dir, svc };
@@ -85,7 +85,14 @@ impl Setup {
         setup
     }
 
-    fn write_config(&self, mode: &str, record: bool, limits: &str, rules: &str, server: bool) {
+    pub(crate) fn write_config(
+        &self,
+        mode: &str,
+        record: bool,
+        limits: &str,
+        rules: &str,
+        server: bool,
+    ) {
         let server = if server {
             format!(
                 "[server.svc]\ncommand = {:?}\nargs = {:?}\nenv = {{ TOKEN = \"secret:svc-token\" }}\n\n",
@@ -105,7 +112,7 @@ impl Setup {
         callgate_testkit::home::write_config(&self.path().join("callgate.toml"), &config);
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         self.dir.path()
     }
 
@@ -199,7 +206,7 @@ async fn call(client: &Client, tool: &str, arguments: Value) -> Value {
 }
 
 /// Runs `code` in `setup`'s `serve`: its run id and the output shown.
-async fn record(setup: &Setup, code: &str) -> (String, String) {
+pub(crate) async fn record(setup: &Setup, code: &str) -> (String, String) {
     let (child, client) = setup.serve().await;
     let answer = call(&client, "execute_code", json!({"code": code})).await;
     stop(child, client).await;
