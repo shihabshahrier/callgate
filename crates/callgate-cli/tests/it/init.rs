@@ -7759,3 +7759,211 @@ fn con_002_a_goose_envs_value_shadows_the_env_keys_entry_of_its_name() {
         Some("tt-CANARY-in-the-file")
     );
 }
+
+// --- goose: the architect's delta read of #718 at 25c46180 (8174381135) ----------------
+
+/// Point 1: goose's other layers are read by the names reader, which must
+/// agree with goose on where lines end. A layer that holds U+0085, U+2028
+/// or U+2029 gets the warning of a layer that cannot be read, with the
+/// character and its line as the reason. Behind the character here is an
+/// entry under an id `init` takes out of the user file, which goose would
+/// still find.
+#[rstest::rstest]
+#[case::next_line('\u{85}')]
+#[case::line_separator('\u{2028}')]
+#[case::paragraph_separator('\u{2029}')]
+fn con_002_a_goose_layer_with_a_yaml_1_1_line_break_cannot_be_read(#[case] mark: char) {
+    let machine = Machine::new().with_goose(GOOSE_SERVERS);
+    let extra = machine.home.path().join("goose-extra.yaml");
+    let layer = format!(
+        "extensions:\n  other:\n    type: stdio\n    name: other\n    cmd: other-mcp\n    args: [] # note{mark}  github:\n    enabled: true\n"
+    );
+    write_text(&extra, &layer);
+    let line = line_of(&layer, &mark.to_string());
+    let extra_text = extra.display().to_string();
+
+    let result = machine.init_with_env(
+        &[("GOOSE_ADDITIONAL_CONFIG_FILES", &extra_text)],
+        &["--json"],
+    );
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let named = warnings_naming(&result, &extra);
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert!(named[0].contains("could not read"), "{}", named[0]);
+    assert!(
+        named[0].contains(&format!("U+{:04X}", u32::from(mark))),
+        "{}",
+        named[0]
+    );
+    assert!(named[0].contains(&format!("line {line}")), "{}", named[0]);
+    assert_eq!(std::fs::read_to_string(&extra).expect("read"), layer);
+}
+
+/// Point 2: the text `envs` references fill, summed over one goose file's
+/// `uri` and header values, is at most 64 MiB, the bound of a client file.
+/// Past it `init` stops with `invalid_client_file`, naming the file and the
+/// bound, and nothing changes. The file here is about 300 KB: five servers,
+/// each with one `envs` value of 60,000 characters and 240 headers that name
+/// it, which fill 72,000,000 bytes in all.
+#[test]
+fn con_002_text_filled_over_one_goose_file_has_the_bound_of_a_client_file() {
+    let value = "v".repeat(60_000);
+    let headers: Vec<String> = (0..240).map(|h| format!("X-H{h:03}: $K")).collect();
+    let mut entries = String::new();
+    for server in 0..5 {
+        entries.push_str(&format!(
+            "  remote-{server}:\n    type: streamable_http\n    name: remote-{server}\n    uri: \"https://example.com/mcp\"\n    headers: {{{}}}\n    envs: {{K: {value}}}\n    enabled: true\n",
+            headers.join(", ")
+        ));
+    }
+    let machine = Machine::new().with_goose(&entries);
+    let before = std::fs::read(machine.goose()).expect("read");
+
+    let result = machine.init(&["--json"]);
+
+    let document = assert_failed_with(&result, "invalid_client_file");
+    let message = document["error"]["message"].as_str().expect("a message");
+    assert!(
+        message.contains("config.yaml") && message.contains("64 MiB"),
+        "{message}"
+    );
+    assert_eq!(std::fs::read(machine.goose()).expect("read"), before);
+    assert!(machine.backups(&machine.goose()).is_empty());
+    assert!(!machine.callgate_toml().exists());
+}
+
+/// Point 3: goose's servers pasted back while its `callgate` entry stays are
+/// refused again, and the message says to take that entry out too. With it
+/// taken out, `--undo` restores every file.
+#[test]
+fn con_002_undo_says_to_take_the_callgate_entry_out_when_the_servers_are_put_back() {
+    let machine = Machine::new().with_claude_code().with_goose(GOOSE_SERVERS);
+    let originals = machine.client_files();
+    let goose_original = std::fs::read_to_string(machine.goose()).expect("read");
+    let imported = machine.init(&[]);
+    assert_eq!(imported.code, Some(0), "{}", imported.stderr);
+    let rewired = machine.client_files();
+    let goose_rewired = std::fs::read_to_string(machine.goose()).expect("read");
+    let edited = goose_rewired.replacen("--stdio", "--stdout", 1);
+    assert_ne!(edited, goose_rewired);
+    // goose's servers put back by hand, with the `callgate` entry left in.
+    let pasted = edited.replacen(GOOSE_BEFORE, &format!("{GOOSE_BEFORE}{GOOSE_SERVERS}"), 1);
+    assert_ne!(pasted, edited);
+    std::fs::write(machine.goose(), &pasted).expect("put back, callgate left in");
+
+    let undone = machine.init(&["--undo", "--json"]);
+
+    let document = assert_failed_with(&undone, "servers_changed");
+    let message = document["error"]["message"].as_str().expect("a message");
+    assert!(message.contains("config.yaml"), "{message}");
+    assert!(message.contains("`callgate` entry"), "{message}");
+    assert_eq!(machine.client_files(), rewired);
+    assert_eq!(
+        std::fs::read_to_string(machine.goose()).expect("read"),
+        pasted
+    );
+
+    // The `callgate` entry taken out as well: the file as it was.
+    std::fs::write(machine.goose(), &goose_original).expect("callgate taken out");
+    let again = machine.init(&["--undo"]);
+
+    assert_eq!(again.code, Some(0), "{}", again.stderr);
+    assert_eq!(machine.client_files(), originals);
+}
+
+/// Point 4: a `type` from goose's file is cut at 64 characters and escaped
+/// in its warning. One of 85 characters that starts with an escape character
+/// gives its first 64, then `…`, and no control character.
+#[test]
+fn con_002_a_long_goose_type_with_a_control_character_is_cut_and_escaped() {
+    let machine = Machine::new().with_goose(&format!(
+        "  odd:\n    name: odd\n    type: \"\\e[31m{}\"\n    enabled: true\n{GOOSE_SERVERS}",
+        "x".repeat(80)
+    ));
+
+    let result = machine.init(&["--json"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let named: Vec<String> = warnings(&document(&result))
+        .into_iter()
+        .filter(|w| w.contains("`odd`"))
+        .collect();
+    assert_eq!(named.len(), 1, "{named:?}");
+    let warning = &named[0];
+    assert!(
+        warning.contains(&format!("[31m{}…", "x".repeat(59))),
+        "{warning}"
+    );
+    assert!(!warning.contains(&"x".repeat(60)), "{warning}");
+    assert!(!warning.chars().any(char::is_control), "{warning:?}");
+}
+
+/// Point 4: the text after a field's last reference counts toward its
+/// bound. A `uri` of exactly 64 KiB whose one reference fills one character
+/// more is past it, and the part after the reference takes it over.
+#[test]
+fn con_002_a_goose_uri_filled_past_its_bound_by_its_tail_stops_the_import() {
+    let prefix = "https://example.com/mcp?r=$R&pad=";
+    let uri = format!("{prefix}{}", "y".repeat(64 * 1024 - prefix.len()));
+    assert_eq!(uri.len(), 64 * 1024);
+    let machine = Machine::new().with_goose(&format!(
+        "  remote-tools:\n    type: streamable_http\n    name: remote-tools\n    uri: \"{uri}\"\n    envs: {{R: abc}}\n    enabled: true\n"
+    ));
+    let before = std::fs::read(machine.goose()).expect("read");
+
+    let result = machine.init(&["--json"]);
+
+    let document = assert_failed_with(&result, "invalid_server");
+    let message = document["error"]["message"].as_str().expect("a message");
+    assert!(
+        message.contains("remote-tools") && message.contains("`uri`") && message.contains("64 KiB"),
+        "{message}"
+    );
+    assert_eq!(std::fs::read(machine.goose()).expect("read"), before);
+    assert!(!machine.callgate_toml().exists());
+}
+
+/// Point 4: a secret's length is counted in characters, as today's rule
+/// counts it. An `envs` value of three characters and five bytes in a `uri`
+/// is filled in.
+#[test]
+fn con_002_a_goose_uri_value_of_three_characters_in_more_bytes_is_filled_in() {
+    let machine = Machine::new().with_goose(
+        "  remote-tools:\n    type: streamable_http\n    name: remote-tools\n    uri: \"https://example.com/mcp?city=${CITY}\"\n    envs: {CITY: été}\n    enabled: true\n",
+    );
+
+    let result = machine.init(&["--json"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert_eq!(
+        servers(&machine.callgate_toml())["remote-tools"]["url"],
+        "https://example.com/mcp?city=été"
+    );
+}
+
+/// Point 4: an entry `init` leaves under the id `callgate` stops `init` only
+/// when `init` would write its own entry beside it. With nothing to import
+/// from goose's file, the other client's servers are imported and goose's
+/// file is untouched.
+#[test]
+fn con_002_a_left_callgate_entry_with_nothing_to_import_from_goose_does_not_stop_init() {
+    let original = format!(
+        "{GOOSE_BEFORE}  callgate:\n    name: callgate\n    type: builtin\n    bundled: true\n    enabled: true\n{GOOSE_AFTER}"
+    );
+    let machine = Machine::new().with_claude_code();
+    write_text(&machine.goose(), &original);
+
+    let result = machine.init(&["--json"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert_eq!(
+        servers(&machine.callgate_toml())["filesystem"]["command"],
+        "npx"
+    );
+    assert_eq!(
+        std::fs::read_to_string(machine.goose()).expect("read"),
+        original
+    );
+    assert!(machine.backups(&machine.goose()).is_empty());
+}

@@ -1300,6 +1300,22 @@ mod tests {
         assert!(yaml_file("extensions:\n  e:\n    v: \"a\\Lb\"\n").is_ok());
     }
 
+    /// The architect's delta read of #718 (8174381135), point 1: the names
+    /// reader, which counts goose's other layers, refuses the three YAML 1.1
+    /// line breaks too. Behind one here is a key goose would read as an entry
+    /// and this reader as a comment.
+    #[test]
+    fn con_002_the_names_reader_refuses_a_yaml_1_1_line_break() {
+        for mark in ['\u{85}', '\u{2028}', '\u{2029}'] {
+            let text = format!("extensions:\n  a:\n    cmd: a # note{mark}  b:\n    cmd: b\n");
+            assert_eq!(
+                yaml_servers(&text),
+                Err(YamlShape::LineBreak { line: 3, mark }),
+                "{text:?}"
+            );
+        }
+    }
+
     /// Found by `init_yaml_spans`: a block scalar (`|`, `>`) ends, as the
     /// parser marks it, after the indentation of the line that follows it.
     /// When that line is the next entry's key, the entry's span ran on to
