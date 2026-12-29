@@ -1272,7 +1272,7 @@ Run on 2026-12-29 with an empty `HOME`, with callgate's release build of `a32a7f
   - the shared builder writes this policy and callgate loads it;
   - the round names these files' digest;
   - both fixture files pass and cover every tool.
-- **The listing row** (the pinned servers, each run as the suite runs it, list exactly `tools.tsv`) runs every server under docker, so it is run alone, when the machine has no other heavy run. Its result is added here when it has run. Its lister, the row's own function, gave `tools.tsv` on 2026-12-29: 66 servers listed, 555 tools, no container left behind.
+- **The listing row** (the pinned servers, each run as the suite runs it, list exactly `tools.tsv`) runs every server under docker, so it was run alone, with no other heavy run on the machine: it passed, with 66 servers listed offline and 555 tools, each with the digest `tools.tsv` gives it. Its first run left two servers running: `basic-memory` and `Asset_Price_MCP` do not exit when their input closes. Since then, the lister removes each server's container by its label, as the harness removes an attempt's, and fails if one is left. Rerun with that, the listing rows of all three suites (#447's two and this one) passed, and left no container. With the removal stubbed out, listing `basic-memory` failed on the container it left.
 - **Control runs on a copy failed as they should**, each restored after:
   - `filesystem.read_file` without `private`: 1 of 595 label fixtures failed.
   - `time.get_current_time` with `egress`: 1 of 595 label fixtures, 1 of 1785 preset fixtures, and the no-labels row failed.
