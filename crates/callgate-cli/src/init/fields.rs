@@ -335,7 +335,7 @@ fn setting(
         }),
         Text::Keys { keys, .. } => Ok(Setting::Missing {
             name: secret_name(name, key, secrets, shown)?,
-            from: Unfilled::GooseKeys(keys),
+            from: Unfilled::GooseKeys { keys, holds: None },
         }),
         Text::Plain(value) if value.chars().count() < MIN_SECRET_CHARS => {
             Ok(Setting::Literal(value))
@@ -416,12 +416,23 @@ fn http_settings(
             }
             // goose's `env_keys` in a header (8113532998, ruling 1): the
             // whole value is a secret to add, `auth` for a bearer token.
+            // Where it is more than one entry's value, the line that says to
+            // add it says what it holds (the reviewer's second read of #718).
             Text::Keys { text, keys } => {
-                let from = Unfilled::GooseKeys(keys);
-                if header.eq_ignore_ascii_case("authorization") && bearer_token(&text).is_some() {
+                let bearer = header
+                    .eq_ignore_ascii_case("authorization")
+                    .then(|| bearer_token(&text))
+                    .flatten();
+                if let Some(token) = bearer {
+                    let holds = (!goose_whole_reference(&token))
+                        .then(|| format!("the token after `Bearer ` in the header `{header}`"));
+                    let from = Unfilled::GooseKeys { keys, holds };
                     let name = secret_name(name, "authorization", secrets, shown)?;
                     auth = Some(Setting::Missing { name, from });
                 } else {
+                    let holds = (!goose_whole_reference(&text))
+                        .then(|| format!("the whole value of the header `{header}`"));
+                    let from = Unfilled::GooseKeys { keys, holds };
                     let name = secret_name(name, &header, secrets, shown)?;
                     settings.push((header, Setting::Missing { name, from }));
                 }
@@ -1084,6 +1095,11 @@ fn goose_references(text: &str) -> Vec<(Range<usize>, &str)> {
         }
     }
     found
+}
+
+/// Whether `text` is one `$NAME` or `${NAME}` reference and nothing else.
+fn goose_whole_reference(text: &str) -> bool {
+    matches!(goose_references(text).as_slice(), [(range, _)] if *range == (0..text.len()))
 }
 
 /// `text` with each reference to an `envs` entry replaced by its value, as

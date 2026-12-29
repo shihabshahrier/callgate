@@ -351,8 +351,14 @@ enum Setting {
 enum Unfilled {
     /// A VS Code input, by its id.
     Input(String),
-    /// goose's `env_keys` entries the value is made of, by name.
-    GooseKeys(Vec<String>),
+    /// goose's `env_keys` entries the value is made of, by name, and what
+    /// the value is when it is more than one entry's value alone (the whole
+    /// value of a header, with the entries filled in): `None` when it is
+    /// that one entry's value (the reviewer's second read of #718).
+    GooseKeys {
+        keys: Vec<String>,
+        holds: Option<String>,
+    },
 }
 
 impl Unfilled {
@@ -360,18 +366,25 @@ impl Unfilled {
     fn note(&self) -> String {
         match self {
             Unfilled::Input(_) => INPUT_NOTE.to_owned(),
-            Unfilled::GooseKeys(keys) => match keys.as_slice() {
-                [key] => {
-                    format!("goose's `env_keys` entry `{key}`: the value you gave goose for it")
+            Unfilled::GooseKeys { keys, holds } => {
+                let named = keys
+                    .iter()
+                    .map(|key| format!("`{key}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let entries = if keys.len() == 1 { "entry" } else { "entries" };
+                match (keys.as_slice(), holds) {
+                    ([key], None) => {
+                        format!("goose's `env_keys` entry `{key}`: the value you gave goose for it")
+                    }
+                    (_, Some(holds)) => {
+                        format!("{holds}, with goose's `env_keys` {entries} {named} filled in")
+                    }
+                    (_, None) => {
+                        format!("the value with goose's `env_keys` {entries} {named} filled in")
+                    }
                 }
-                _ => format!(
-                    "the value with goose's `env_keys` entries {} filled in",
-                    keys.iter()
-                        .map(|key| format!("`{key}`"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-            },
+            }
         }
     }
 
@@ -379,7 +392,7 @@ impl Unfilled {
     fn short(&self) -> &'static str {
         match self {
             Unfilled::Input(_) => "a VS Code input, to set yourself",
-            Unfilled::GooseKeys(_) => "from goose's `env_keys`, to set yourself",
+            Unfilled::GooseKeys { .. } => "from goose's `env_keys`, to set yourself",
         }
     }
 
@@ -387,7 +400,7 @@ impl Unfilled {
     fn json(&self) -> (&'static str, Value) {
         match self {
             Unfilled::Input(id) => ("input", json!(id)),
-            Unfilled::GooseKeys(keys) => ("env_keys", json!(keys)),
+            Unfilled::GooseKeys { keys, .. } => ("env_keys", json!(keys)),
         }
     }
 }
