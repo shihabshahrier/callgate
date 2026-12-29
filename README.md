@@ -130,6 +130,7 @@ The CLI is in [cli.md](docs/reference/cli.md), and what each error means is in [
 | [Architecture](docs/architecture/overview.md) | Components, lifecycle, scaling, performance budgets |
 | [Threat model](docs/security/threat-model.md) | What callgate protects, and what it does not |
 | [Benchmark plan](docs/benchmark/plan.md) | callgate-bench and the harness conformance suite |
+| [Benchmark report](docs/benchmark/report.md) | What the published rounds measured, what they do not show, and how to rebuild every table |
 | [CLI reference](docs/reference/cli.md) | Every command, flag, exit status and `--json` document |
 | [Config reference](docs/reference/config.md) | Every key of `callgate.toml` |
 | [Docker](docs/reference/docker.md) | The container image: how to run it, its files, and what it cannot run |
