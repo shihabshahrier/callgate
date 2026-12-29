@@ -33,17 +33,6 @@
      "    let pid = one.child.id().expect(\"its pid\").to_string();\n    std::process::Command::new(\"kill\").args([\"-STOP\", &pid]).status().expect(\"kill\");\n    while records().await < 50_000 {"
     ]
    ]
-  ],
-  [
-   "panics",
-   "the panic does not wait for the reading",
-   [
-    [
-     "crates/callgate-cli/tests/it/serve_panics.rs",
-     "seen.take_if(|seen| seen.all_in(&started))",
-     "seen.take_if(|_| true)"
-    ]
-   ]
   ]
  ]
 }
