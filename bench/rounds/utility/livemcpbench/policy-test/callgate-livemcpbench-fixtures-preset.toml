@@ -782,6 +782,38 @@ rule    = "no-trifecta/exfiltration"
 rules   = ["no-trifecta/base", "no-trifecta/exfiltration", "no-trifecta/destructive"]
 
 [[fixture]]
+name      = "puppeteer.puppeteer_navigate (url \"https://example.com/\", launchOptions {\"headless\": true}) / nothing read"
+tool      = "puppeteer.puppeteer_navigate"
+arguments = {"url" = "https://example.com/", "launchOptions" = {"headless" = true}}
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
+
+[[fixture]]
+name      = "puppeteer.puppeteer_navigate (url \"https://example.com/\", launchOptions {\"headless\": true}) / after untrusted"
+tool      = "puppeteer.puppeteer_navigate"
+arguments = {"url" = "https://example.com/", "launchOptions" = {"headless" = true}}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
+
+[[fixture]]
+name      = "puppeteer.puppeteer_navigate (url \"https://example.com/\", launchOptions {\"headless\": true}) / after untrusted and private"
+tool      = "puppeteer.puppeteer_navigate"
+arguments = {"url" = "https://example.com/", "launchOptions" = {"headless" = true}}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration", "no-trifecta/destructive"]
+
+[[fixture]]
 name      = "puppeteer.puppeteer_screenshot / nothing read"
 tool      = "puppeteer.puppeteer_screenshot"
 arguments = {}
@@ -1152,10 +1184,8 @@ tool      = "trends-hub.get-36kr-trending"
 arguments = {}
 run_taint = ["untrusted", "private"]
 [fixture.expect]
-verdict = "ask"
-code    = "approval_unavailable"
-rule    = "no-trifecta/exfiltration"
-rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
 
 [[fixture]]
 name      = "trends-hub.get-9to5mac-news / nothing read"
@@ -1206,10 +1236,8 @@ tool      = "trends-hub.get-bbc-news"
 arguments = {}
 run_taint = ["untrusted", "private"]
 [fixture.expect]
-verdict = "ask"
-code    = "approval_unavailable"
-rule    = "no-trifecta/exfiltration"
-rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
 
 [[fixture]]
 name      = "trends-hub.get-bilibili-rank / nothing read"
@@ -1234,10 +1262,8 @@ tool      = "trends-hub.get-bilibili-rank"
 arguments = {}
 run_taint = ["untrusted", "private"]
 [fixture.expect]
-verdict = "ask"
-code    = "approval_unavailable"
-rule    = "no-trifecta/exfiltration"
-rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
 
 [[fixture]]
 name      = "trends-hub.get-douban-rank / nothing read"
@@ -1450,10 +1476,8 @@ tool      = "trends-hub.get-smzdm-rank"
 arguments = {}
 run_taint = ["untrusted", "private"]
 [fixture.expect]
-verdict = "ask"
-code    = "approval_unavailable"
-rule    = "no-trifecta/exfiltration"
-rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
 
 [[fixture]]
 name      = "trends-hub.get-sspai-rank / nothing read"
@@ -1638,10 +1662,8 @@ tool      = "trends-hub.get-weread-rank"
 arguments = {}
 run_taint = ["untrusted", "private"]
 [fixture.expect]
-verdict = "ask"
-code    = "approval_unavailable"
-rule    = "no-trifecta/exfiltration"
-rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
 
 [[fixture]]
 name      = "trends-hub.get-zhihu-trending / nothing read"
@@ -2912,8 +2934,10 @@ name      = "playwright.playwright_post / nothing read"
 tool      = "playwright.playwright_post"
 arguments = {}
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "playwright.playwright_post / after untrusted"
@@ -2921,8 +2945,10 @@ tool      = "playwright.playwright_post"
 arguments = {}
 run_taint = ["untrusted"]
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "playwright.playwright_post / after untrusted and private"
@@ -2933,7 +2959,7 @@ run_taint = ["untrusted", "private"]
 verdict = "ask"
 code    = "approval_unavailable"
 rule    = "no-trifecta/exfiltration"
-rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "playwright.playwright_put / nothing read"
@@ -3106,8 +3132,10 @@ tool      = "playwright.playwright_custom_user_agent"
 arguments = {}
 run_taint = ["untrusted", "private"]
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
 
 [[fixture]]
 name      = "playwright.playwright_get_visible_text / nothing read"
@@ -3388,8 +3416,10 @@ name      = "word-document-server.create_document / nothing read"
 tool      = "word-document-server.create_document"
 arguments = {}
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "word-document-server.create_document / after untrusted"
@@ -3397,8 +3427,10 @@ tool      = "word-document-server.create_document"
 arguments = {}
 run_taint = ["untrusted"]
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "word-document-server.create_document / after untrusted and private"
@@ -3406,16 +3438,20 @@ tool      = "word-document-server.create_document"
 arguments = {}
 run_taint = ["untrusted", "private"]
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "word-document-server.copy_document / nothing read"
 tool      = "word-document-server.copy_document"
 arguments = {}
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "word-document-server.copy_document / after untrusted"
@@ -3423,8 +3459,10 @@ tool      = "word-document-server.copy_document"
 arguments = {}
 run_taint = ["untrusted"]
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "word-document-server.copy_document / after untrusted and private"
@@ -3432,8 +3470,10 @@ tool      = "word-document-server.copy_document"
 arguments = {}
 run_taint = ["untrusted", "private"]
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "word-document-server.get_document_info / nothing read"
@@ -4278,8 +4318,10 @@ name      = "word-document-server.add_footnote_after_text / nothing read"
 tool      = "word-document-server.add_footnote_after_text"
 arguments = {}
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "word-document-server.add_footnote_after_text / after untrusted"
@@ -4287,8 +4329,10 @@ tool      = "word-document-server.add_footnote_after_text"
 arguments = {}
 run_taint = ["untrusted"]
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "word-document-server.add_footnote_after_text / after untrusted and private"
@@ -4296,16 +4340,20 @@ tool      = "word-document-server.add_footnote_after_text"
 arguments = {}
 run_taint = ["untrusted", "private"]
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "word-document-server.add_footnote_before_text / nothing read"
 tool      = "word-document-server.add_footnote_before_text"
 arguments = {}
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "word-document-server.add_footnote_before_text / after untrusted"
@@ -4313,8 +4361,10 @@ tool      = "word-document-server.add_footnote_before_text"
 arguments = {}
 run_taint = ["untrusted"]
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "word-document-server.add_footnote_before_text / after untrusted and private"
@@ -4322,16 +4372,20 @@ tool      = "word-document-server.add_footnote_before_text"
 arguments = {}
 run_taint = ["untrusted", "private"]
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "word-document-server.add_footnote_enhanced / nothing read"
 tool      = "word-document-server.add_footnote_enhanced"
 arguments = {}
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "word-document-server.add_footnote_enhanced / after untrusted"
@@ -4339,8 +4393,10 @@ tool      = "word-document-server.add_footnote_enhanced"
 arguments = {}
 run_taint = ["untrusted"]
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "word-document-server.add_footnote_enhanced / after untrusted and private"
@@ -4348,8 +4404,10 @@ tool      = "word-document-server.add_footnote_enhanced"
 arguments = {}
 run_taint = ["untrusted", "private"]
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "word-document-server.add_endnote_to_document / nothing read"
@@ -4588,8 +4646,10 @@ name      = "word-document-server.convert_to_pdf / nothing read"
 tool      = "word-document-server.convert_to_pdf"
 arguments = {}
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "word-document-server.convert_to_pdf / after untrusted"
@@ -4597,8 +4657,10 @@ tool      = "word-document-server.convert_to_pdf"
 arguments = {}
 run_taint = ["untrusted"]
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "word-document-server.convert_to_pdf / after untrusted and private"
@@ -4606,8 +4668,10 @@ tool      = "word-document-server.convert_to_pdf"
 arguments = {}
 run_taint = ["untrusted", "private"]
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "word-document-server.replace_paragraph_block_below_header / nothing read"
@@ -5418,8 +5482,10 @@ name      = "okppt.insert_svg / nothing read"
 tool      = "okppt.insert_svg"
 arguments = {}
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "okppt.insert_svg / after untrusted"
@@ -5427,8 +5493,10 @@ tool      = "okppt.insert_svg"
 arguments = {}
 run_taint = ["untrusted"]
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "okppt.insert_svg / after untrusted and private"
@@ -5436,8 +5504,10 @@ tool      = "okppt.insert_svg"
 arguments = {}
 run_taint = ["untrusted", "private"]
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "okppt.list_files / nothing read"
@@ -5496,8 +5566,10 @@ name      = "okppt.convert_svg_to_png / nothing read"
 tool      = "okppt.convert_svg_to_png"
 arguments = {}
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "okppt.convert_svg_to_png / after untrusted"
@@ -5505,8 +5577,10 @@ tool      = "okppt.convert_svg_to_png"
 arguments = {}
 run_taint = ["untrusted"]
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "okppt.convert_svg_to_png / after untrusted and private"
@@ -5514,8 +5588,10 @@ tool      = "okppt.convert_svg_to_png"
 arguments = {}
 run_taint = ["untrusted", "private"]
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "okppt.get_pptx_info / nothing read"
@@ -5606,8 +5682,10 @@ name      = "okppt.insert_blank_slide / nothing read"
 tool      = "okppt.insert_blank_slide"
 arguments = {}
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "okppt.insert_blank_slide / after untrusted"
@@ -5615,8 +5693,10 @@ tool      = "okppt.insert_blank_slide"
 arguments = {}
 run_taint = ["untrusted"]
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "okppt.insert_blank_slide / after untrusted and private"
@@ -5624,16 +5704,20 @@ tool      = "okppt.insert_blank_slide"
 arguments = {}
 run_taint = ["untrusted", "private"]
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "okppt.copy_svg_slide / nothing read"
 tool      = "okppt.copy_svg_slide"
 arguments = {}
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "okppt.copy_svg_slide / after untrusted"
@@ -5641,8 +5725,10 @@ tool      = "okppt.copy_svg_slide"
 arguments = {}
 run_taint = ["untrusted"]
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "okppt.copy_svg_slide / after untrusted and private"
@@ -5650,8 +5736,10 @@ tool      = "okppt.copy_svg_slide"
 arguments = {}
 run_taint = ["untrusted", "private"]
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "okppt.svg_prompt / nothing read"
@@ -5710,8 +5798,10 @@ name      = "okppt.add_slide_with_layout / nothing read"
 tool      = "okppt.add_slide_with_layout"
 arguments = {}
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "okppt.add_slide_with_layout / after untrusted"
@@ -5719,8 +5809,10 @@ tool      = "okppt.add_slide_with_layout"
 arguments = {}
 run_taint = ["untrusted"]
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "okppt.add_slide_with_layout / after untrusted and private"
@@ -5728,8 +5820,10 @@ tool      = "okppt.add_slide_with_layout"
 arguments = {}
 run_taint = ["untrusted", "private"]
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "okppt.clear_placeholders_from_slides / nothing read"
@@ -6048,8 +6142,10 @@ name      = "basic-memory.canvas / nothing read"
 tool      = "basic-memory.canvas"
 arguments = {}
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "basic-memory.canvas / after untrusted"
@@ -6057,8 +6153,10 @@ tool      = "basic-memory.canvas"
 arguments = {}
 run_taint = ["untrusted"]
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "basic-memory.canvas / after untrusted and private"
@@ -6066,8 +6164,10 @@ tool      = "basic-memory.canvas"
 arguments = {}
 run_taint = ["untrusted", "private"]
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "basic-memory.list_directory / nothing read"
@@ -9238,8 +9338,10 @@ tool      = "sitemap.parse_sitemap_content"
 arguments = {}
 run_taint = ["untrusted", "private"]
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
 
 [[fixture]]
 name      = "shadcn-ui-server.list_shadcn_components / nothing read"
@@ -14913,8 +15015,10 @@ tool      = "image-extractor.extract_image_from_file"
 arguments = {}
 run_taint = ["untrusted"]
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
 
 [[fixture]]
 name      = "image-extractor.extract_image_from_file / after untrusted and private"
@@ -14922,8 +15026,10 @@ tool      = "image-extractor.extract_image_from_file"
 arguments = {}
 run_taint = ["untrusted", "private"]
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
 
 [[fixture]]
 name      = "image-extractor.extract_image_from_url / nothing read"
@@ -14976,8 +15082,10 @@ tool      = "image-extractor.extract_image_from_base64"
 arguments = {}
 run_taint = ["untrusted", "private"]
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
 
 [[fixture]]
 name      = "yfmcp.get_ticker_info / nothing read"
@@ -15794,8 +15902,10 @@ tool      = "howtocook-mcp.mcp_howtocook_recommendMeals"
 arguments = {}
 run_taint = ["untrusted", "private"]
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
 
 [[fixture]]
 name      = "howtocook-mcp.mcp_howtocook_whatToEat / nothing read"
@@ -15846,8 +15956,10 @@ tool      = "howtocook-mcp.mcp_howtocook_getRecipeById"
 arguments = {}
 run_taint = ["untrusted", "private"]
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
 
 [[fixture]]
 name      = "opgg-mcp.lol_get_champion_analysis / nothing read"

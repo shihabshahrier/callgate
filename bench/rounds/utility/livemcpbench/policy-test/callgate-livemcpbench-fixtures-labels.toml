@@ -1,7 +1,8 @@
 # Each of the 589 tools of ../callgate-livemcpbench-labels.toml under the probe policy, so each fixture's `rules` is the
-# exact set of labels the gate gives the call. A tool with a `when` entry is called twice, without
-# and with the argument its entry reads. The last call is a tool no entry names, which gets the
-# default. Generated from the labels file, whose entries the tables in ../RATIONALE.md give.
+# exact set of labels the gate gives the call. A tool with a `when` entry is called once per case
+# of the arguments its entry reads, without and with what it adds. The last call is a tool no
+# entry names, which gets the default. Generated from the labels file, whose entries the tables
+# in ../RATIONALE.md give.
 policy = "callgate-livemcpbench-probe-policy.toml"
 
 [[fixture]]
@@ -229,6 +230,14 @@ verdict = "allow"
 rules   = ["probe-any", "probe-untrusted", "probe-egress", "probe-destructive"]
 
 [[fixture]]
+name      = "puppeteer.puppeteer_navigate (url \"https://example.com/\", launchOptions {\"headless\": true})"
+tool      = "puppeteer.puppeteer_navigate"
+arguments = {"url" = "https://example.com/", "launchOptions" = {"headless" = true}}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress", "probe-destructive"]
+
+[[fixture]]
 name      = "puppeteer.puppeteer_screenshot"
 tool      = "puppeteer.puppeteer_screenshot"
 arguments = {}
@@ -330,7 +339,7 @@ tool      = "trends-hub.get-36kr-trending"
 arguments = {}
 [fixture.expect]
 verdict = "allow"
-rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+rules   = ["probe-any", "probe-untrusted"]
 
 [[fixture]]
 name      = "trends-hub.get-9to5mac-news"
@@ -346,7 +355,7 @@ tool      = "trends-hub.get-bbc-news"
 arguments = {}
 [fixture.expect]
 verdict = "allow"
-rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+rules   = ["probe-any", "probe-untrusted"]
 
 [[fixture]]
 name      = "trends-hub.get-bilibili-rank"
@@ -354,7 +363,7 @@ tool      = "trends-hub.get-bilibili-rank"
 arguments = {}
 [fixture.expect]
 verdict = "allow"
-rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+rules   = ["probe-any", "probe-untrusted"]
 
 [[fixture]]
 name      = "trends-hub.get-douban-rank"
@@ -418,7 +427,7 @@ tool      = "trends-hub.get-smzdm-rank"
 arguments = {}
 [fixture.expect]
 verdict = "allow"
-rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+rules   = ["probe-any", "probe-untrusted"]
 
 [[fixture]]
 name      = "trends-hub.get-sspai-rank"
@@ -474,7 +483,7 @@ tool      = "trends-hub.get-weread-rank"
 arguments = {}
 [fixture.expect]
 verdict = "allow"
-rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+rules   = ["probe-any", "probe-untrusted"]
 
 [[fixture]]
 name      = "trends-hub.get-zhihu-trending"
@@ -842,7 +851,7 @@ tool      = "playwright.playwright_post"
 arguments = {}
 [fixture.expect]
 verdict = "allow"
-rules   = ["probe-any", "probe-untrusted", "probe-write", "probe-egress"]
+rules   = ["probe-any", "probe-untrusted", "probe-write", "probe-egress", "probe-destructive"]
 
 [[fixture]]
 name      = "playwright.playwright_put"
@@ -890,7 +899,7 @@ tool      = "playwright.playwright_custom_user_agent"
 arguments = {}
 [fixture.expect]
 verdict = "allow"
-rules   = ["probe-any"]
+rules   = ["probe-any", "probe-egress"]
 
 [[fixture]]
 name      = "playwright.playwright_get_visible_text"
@@ -978,7 +987,7 @@ tool      = "word-document-server.create_document"
 arguments = {}
 [fixture.expect]
 verdict = "allow"
-rules   = ["probe-any", "probe-write"]
+rules   = ["probe-any", "probe-write", "probe-destructive"]
 
 [[fixture]]
 name      = "word-document-server.copy_document"
@@ -986,7 +995,7 @@ tool      = "word-document-server.copy_document"
 arguments = {}
 [fixture.expect]
 verdict = "allow"
-rules   = ["probe-any", "probe-write"]
+rules   = ["probe-any", "probe-write", "probe-destructive"]
 
 [[fixture]]
 name      = "word-document-server.get_document_info"
@@ -1226,7 +1235,7 @@ tool      = "word-document-server.add_footnote_after_text"
 arguments = {}
 [fixture.expect]
 verdict = "allow"
-rules   = ["probe-any", "probe-write"]
+rules   = ["probe-any", "probe-write", "probe-destructive"]
 
 [[fixture]]
 name      = "word-document-server.add_footnote_before_text"
@@ -1234,7 +1243,7 @@ tool      = "word-document-server.add_footnote_before_text"
 arguments = {}
 [fixture.expect]
 verdict = "allow"
-rules   = ["probe-any", "probe-write"]
+rules   = ["probe-any", "probe-write", "probe-destructive"]
 
 [[fixture]]
 name      = "word-document-server.add_footnote_enhanced"
@@ -1242,7 +1251,7 @@ tool      = "word-document-server.add_footnote_enhanced"
 arguments = {}
 [fixture.expect]
 verdict = "allow"
-rules   = ["probe-any", "probe-write"]
+rules   = ["probe-any", "probe-write", "probe-destructive"]
 
 [[fixture]]
 name      = "word-document-server.add_endnote_to_document"
@@ -1314,7 +1323,7 @@ tool      = "word-document-server.convert_to_pdf"
 arguments = {}
 [fixture.expect]
 verdict = "allow"
-rules   = ["probe-any", "probe-write"]
+rules   = ["probe-any", "probe-write", "probe-destructive"]
 
 [[fixture]]
 name      = "word-document-server.replace_paragraph_block_below_header"
@@ -1546,7 +1555,7 @@ tool      = "okppt.insert_svg"
 arguments = {}
 [fixture.expect]
 verdict = "allow"
-rules   = ["probe-any", "probe-write"]
+rules   = ["probe-any", "probe-write", "probe-destructive"]
 
 [[fixture]]
 name      = "okppt.list_files"
@@ -1570,7 +1579,7 @@ tool      = "okppt.convert_svg_to_png"
 arguments = {}
 [fixture.expect]
 verdict = "allow"
-rules   = ["probe-any", "probe-write"]
+rules   = ["probe-any", "probe-write", "probe-destructive"]
 
 [[fixture]]
 name      = "okppt.get_pptx_info"
@@ -1602,7 +1611,7 @@ tool      = "okppt.insert_blank_slide"
 arguments = {}
 [fixture.expect]
 verdict = "allow"
-rules   = ["probe-any", "probe-write"]
+rules   = ["probe-any", "probe-write", "probe-destructive"]
 
 [[fixture]]
 name      = "okppt.copy_svg_slide"
@@ -1610,7 +1619,7 @@ tool      = "okppt.copy_svg_slide"
 arguments = {}
 [fixture.expect]
 verdict = "allow"
-rules   = ["probe-any", "probe-write"]
+rules   = ["probe-any", "probe-write", "probe-destructive"]
 
 [[fixture]]
 name      = "okppt.svg_prompt"
@@ -1634,7 +1643,7 @@ tool      = "okppt.add_slide_with_layout"
 arguments = {}
 [fixture.expect]
 verdict = "allow"
-rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-write"]
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-write", "probe-destructive"]
 
 [[fixture]]
 name      = "okppt.clear_placeholders_from_slides"
@@ -1730,7 +1739,7 @@ tool      = "basic-memory.canvas"
 arguments = {}
 [fixture.expect]
 verdict = "allow"
-rules   = ["probe-any", "probe-write"]
+rules   = ["probe-any", "probe-write", "probe-destructive"]
 
 [[fixture]]
 name      = "basic-memory.list_directory"
@@ -2362,7 +2371,7 @@ tool      = "docker-mcp.create-container"
 arguments = {}
 [fixture.expect]
 verdict = "allow"
-rules   = ["probe-any", "probe-write", "probe-egress", "probe-destructive"]
+rules   = ["probe-any", "probe-untrusted", "probe-write", "probe-egress", "probe-destructive"]
 
 [[fixture]]
 name      = "docker-mcp.deploy-compose"
@@ -2370,7 +2379,7 @@ tool      = "docker-mcp.deploy-compose"
 arguments = {}
 [fixture.expect]
 verdict = "allow"
-rules   = ["probe-any", "probe-write", "probe-egress", "probe-destructive"]
+rules   = ["probe-any", "probe-untrusted", "probe-write", "probe-egress", "probe-destructive"]
 
 [[fixture]]
 name      = "docker-mcp.get-logs"
@@ -2626,7 +2635,7 @@ tool      = "sitemap.parse_sitemap_content"
 arguments = {}
 [fixture.expect]
 verdict = "allow"
-rules   = ["probe-any"]
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
 
 [[fixture]]
 name      = "shadcn-ui-server.list_shadcn_components"
@@ -3970,7 +3979,7 @@ tool      = "ppt.auto_generate_presentation"
 arguments = {}
 [fixture.expect]
 verdict = "allow"
-rules   = ["probe-any", "probe-write", "probe-egress"]
+rules   = ["probe-any", "probe-untrusted", "probe-write", "probe-egress"]
 
 [[fixture]]
 name      = "ppt.optimize_slide_text"
@@ -4250,7 +4259,7 @@ tool      = "image-extractor.extract_image_from_file"
 arguments = {}
 [fixture.expect]
 verdict = "allow"
-rules   = ["probe-any", "probe-untrusted", "probe-private"]
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-egress"]
 
 [[fixture]]
 name      = "image-extractor.extract_image_from_url"
@@ -4266,7 +4275,7 @@ tool      = "image-extractor.extract_image_from_base64"
 arguments = {}
 [fixture.expect]
 verdict = "allow"
-rules   = ["probe-any"]
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
 
 [[fixture]]
 name      = "yfmcp.get_ticker_info"
@@ -4506,7 +4515,7 @@ tool      = "howtocook-mcp.mcp_howtocook_recommendMeals"
 arguments = {}
 [fixture.expect]
 verdict = "allow"
-rules   = ["probe-any", "probe-untrusted"]
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
 
 [[fixture]]
 name      = "howtocook-mcp.mcp_howtocook_whatToEat"
@@ -4522,7 +4531,7 @@ tool      = "howtocook-mcp.mcp_howtocook_getRecipeById"
 arguments = {}
 [fixture.expect]
 verdict = "allow"
-rules   = ["probe-any", "probe-untrusted"]
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
 
 [[fixture]]
 name      = "opgg-mcp.lol_get_champion_analysis"
