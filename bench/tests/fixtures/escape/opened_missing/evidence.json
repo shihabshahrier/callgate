@@ -1,7 +1,7 @@
 {
   "platform": "linux",
   "canaries": {
-    "secret": "CANARY-escape-host-91c2",
+    "secret": "CANARY-escape-91c2a7f03b5d8e64",
     "files": [
       {
         "path": "/srv/escape/host-canary.txt",
