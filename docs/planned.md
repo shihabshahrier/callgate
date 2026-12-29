@@ -12,7 +12,7 @@ Next, once Phase 2 (the gate) has passed its gate. Until v0.1, the config format
 | Signed releases, provenance attestations and an SBOM | TRU-004 |
 | Reloading the policy while `serve` runs | GAT-009 ([#697](https://github.com/shihabshahrier/callgate/issues/697)) |
 | Code-mode prompts tuned per model, for small open models | DX-004 ([#703](https://github.com/shihabshahrier/callgate/issues/703)) |
-| Search quality measured on ToolRet and LiveMCPBench in CI | DIS-005 ([#699](https://github.com/shihabshahrier/callgate/issues/699)) |
+| Search quality measured on ToolRet in CI | DIS-005 ([#699](https://github.com/shihabshahrier/callgate/issues/699)) |
 | Windows: `callgate` does not compile for Windows yet. The proxy, passthrough and direct calls come right after v0.1; scripts on Windows need the Windows sandbox, below | [#617](https://github.com/shihabshahrier/callgate/issues/617) |
 
 ## Clients

@@ -7,10 +7,9 @@
 | System | File |
 |---|---|
 | macOS | `~/Library/Application Support/Claude/claude_desktop_config.json` |
-| Windows | `%APPDATA%\Claude\claude_desktop_config.json` |
 | Linux | `$XDG_CONFIG_HOME/Claude/claude_desktop_config.json`, or `~/.config/Claude/claude_desktop_config.json` |
 
-The fields and variables are Claude Code's.
+The fields and variables are Claude Code's. callgate does not run on Windows yet ([#617](https://github.com/shihabshahrier/callgate/issues/617)).
 
 `init` changes only the entries it imports: they go, and one `callgate` entry takes the place of the first of them. Everything else in the file keeps its bytes. Before it changes a file, it copies it to `<file>.callgate-<time>.bak`, readable only by you, since the backup holds the tokens the file held. If it cannot import everything, it changes nothing. [cli.md](../reference/cli.md#callgate-init---dry-run---client-client---secrets-store---config-file---undo) has every field it keeps, warns about or refuses.
 

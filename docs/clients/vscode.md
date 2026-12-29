@@ -7,11 +7,11 @@
 | File | What it holds |
 |---|---|
 | `./.vscode/mcp.json` | The workspace's servers (`servers`, JSON with comments), in the directory you run `init` in |
-| `mcp.json` of the default profile | Your servers: in `~/.config/Code/User/` on Linux, `~/Library/Application Support/Code/User/` on macOS, `%APPDATA%\Code\User\` on Windows |
+| `mcp.json` of the default profile | Your servers: in `~/.config/Code/User/` on Linux, `~/Library/Application Support/Code/User/` on macOS |
 | `$COPILOT_HOME/mcp-config.json` (`~/.copilot/mcp-config.json` by default) | The Copilot harness's servers. GitHub Copilot CLI reads this file too, so it is rewired for both |
 | `./.mcp.json` | The project's servers. Claude Code reads this file too, so it is rewired for both |
 
-Not read: other profiles, VS Code Insiders and forks, servers left in `settings.json`, and `./.github/mcp.json`. When one of them holds servers, `init` warns, naming the file.
+callgate does not run on Windows yet ([#617](https://github.com/shihabshahrier/callgate/issues/617)). Not read: other profiles, VS Code Insiders and forks, servers left in `settings.json`, and `./.github/mcp.json`. When one of them holds servers, `init` warns, naming the file.
 
 `init` changes only the entries it imports: they go, and one `callgate` entry (`"type": "stdio"`) takes the place of the first of them. Everything else in the file keeps its bytes, comments and trailing commas included. Before it changes a file, it copies it to `<file>.callgate-<time>.bak`, readable only by you, since the backup holds the tokens the file held. If it cannot import everything, it changes nothing. [cli.md](../reference/cli.md#callgate-init---dry-run---client-client---secrets-store---config-file---undo) has every field it keeps, warns about or refuses.
 

@@ -54,7 +54,7 @@ callgate approvals approve <ID>
 apr_…  call  run run_…  expires …  github.create_pull_request
 ```
 
-`approvals list` shows each request's id, its kind (`call`, or `plan` for a script), its run, when it expires and its tools; `--json` gives every field. Once approved, the call is made, once, with the arguments you were shown, and the agent gets its result. The approval covers that call only: the same tool with other arguments asks again.
+`approvals list` shows each request's id, its kind (`call`, or `plan` for a script), its run, when it expires and its tools; `--json` gives every field. Approved within 30 seconds, the call is made at once, with the arguments you were shown, and the agent gets its result. Approved later, it is made when the agent resumes the run ([below](#when-you-answer-late)). The approval covers that call only: the same tool with other arguments asks again.
 
 ## Saying no
 
@@ -67,7 +67,7 @@ The call is never made, and the model is told `approval_denied`: a person said n
 
 ## Watching
 
-`callgate approvals watch` shows each request as it comes, with every argument, why it asks (the rule, its reason, what the run read), and asks you: approve, deny, grant, or skip.
+`callgate approvals watch` shows each request as it comes, with its arguments (redacted, and each value cut at 200 characters), why it asks (the rule, its reason, what the run read), and asks you: approve, deny, grant, or skip.
 
 <!-- recipe: not run: it waits at a terminal for your answers -->
 ```sh
@@ -78,6 +78,10 @@ A **grant** approves the call and later ones like it, for the rest of the run, o
 
 For a program, `callgate approvals watch --json` prints each request as one line of JSON and reads answers from its stdin, one per line ([cli.md](../reference/cli.md#callgate-approvals-watch---config-file---json)).
 
-## How long a call waits
+## When you answer late
 
-A request nobody answers expires after `[approvals] timeout`, 10 minutes by default, and the call is denied with `approval_expired`. A run that waits is stored first, so it survives a restart of `serve`: the model continues it with `resume_run` after your answer. The first answer from any channel decides; a second is refused.
+The agent's call waits for your answer for 30 seconds (`[approvals] short_wait`). Within it, an approval makes the call at once.
+
+Past it, the call ends with `approval_pending`, which names the request and the run. The run is stored, and nothing was sent. Answer the request whenever you read it, then tell the agent to go on: it calls `resume_run` with the run's id, and only then is the call made, once. `approval_pending` tells the model the same, with the commands to answer, so an agent usually asks you to answer and then resumes. Until you answer, `resume_run` gives `approval_pending` again.
+
+A request nobody answers expires after `[approvals] timeout`, 10 minutes by default, and the call is then denied with `approval_expired`. An approval is used only when the run resumes, before the request expires: one never resumed lapses. A stored run survives a restart of `serve`. The first answer from any channel decides; a second is refused.

@@ -38,7 +38,7 @@ The script runs in a worker process, apart from callgate:
 - **It is sandboxed by the operating system** (Landlock and seccomp on Linux, Seatbelt on macOS), with limits on its time, memory and output (`[execute.limits]`) and on its number of calls (`[limits] calls_per_run`).
 - **The interpreter is Monty**, a Rust interpreter for a subset of Python. Scripts that need more of Python, JavaScript scripts and stronger isolation are planned ([Planned](planned.md)).
 
-Before a script runs, callgate reads the calls it would make. If one would be denied, the script is refused before it starts, so the model can rewrite it. If any would be asked about, one request lists them all: the [plan preview](recipes/plan-preview.md).
+With an approval channel configured, callgate reads the calls a script would make before it runs it. If one would be denied, the script is refused before it starts, so the model can rewrite it. If any would be asked about, one request lists them all: the [plan preview](recipes/plan-preview.md). With no channel there is no preview: each call is decided when the script makes it, so the calls before a denied one have been made.
 
 The design: [runtime.md](architecture/runtime.md).
 
@@ -65,7 +65,7 @@ The config names where requests go (`[approvals] channels`):
 - **`mcp`:** the client asks you itself;
 - **`callback`:** a program of yours on the same machine gets each request over a signed HTTP callback ([Approvals by callback](recipes/approval-callback.md)).
 
-With no channel, an `ask` is refused at once. A request nobody answers is denied when it expires (`[approvals] timeout`, 10 minutes by default). A run waiting for an answer is stored, so it survives a restart of `serve`, and the model continues it with `resume_run`.
+With no channel, an `ask` is refused at once. An answer within 30 seconds (`[approvals] short_wait`) lets the call go on at once. After that, the call ends with `approval_pending`, the run is stored, and once you have answered, the model continues it with `resume_run`. A stored run survives a restart of `serve`. A request nobody answers is denied when it expires (`[approvals] timeout`, 10 minutes by default).
 
 The design: [gate.md](architecture/gate.md#approvals).
 

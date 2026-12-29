@@ -78,6 +78,6 @@ callgate approvals approve <ID>
 apr_…  plan  run run_…  expires …  github.get_issue, github.create_pull_request
 ```
 
-The script then runs. The pull request's arguments were all written out in the script, so the approval binds that call, with those arguments: it is made without asking again. A call whose arguments are known only when it runs (a title built from the issue, say) is not covered by the plan: it is decided when it runs, and asks then if the rules ask.
+Approved within the short wait (`[approvals] short_wait`, 30 seconds), the script then runs at once. Approved later, it runs when the agent resumes it: past the short wait, its `execute_code` call ends with `approval_pending` and the run waits, stored, for `resume_run` ([When you answer late](approvals-in-the-terminal.md#when-you-answer-late)). The pull request's arguments were all written out in the script, so the approval binds that call, with those arguments: it is made without asking again. A call whose arguments are known only when it runs (a title built from the issue, say) is not covered by the plan: it is decided when it runs, and asks then if the rules ask.
 
 `callgate approvals deny <ID>` refuses the plan: the script never runs, no call is made, and the model gets `approval_denied`.
