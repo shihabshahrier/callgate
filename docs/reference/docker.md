@@ -17,7 +17,7 @@ The image is not in a registry yet (#538). `prerelease-build` makes it as an arc
   COPY --from=callgate /usr/local/bin/ /usr/local/bin/
   COPY --from=callgate /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
   COPY --from=callgate /usr/share/doc/callgate/ /usr/share/doc/callgate/
-  COPY --from=callgate --chown=65532:65532 --chmod=700 /var/lib/callgate/ /var/lib/callgate/
+  COPY --from=callgate --chown=65532:65532 /var/lib/ /var/lib/
   ENV XDG_CONFIG_HOME=/var/lib XDG_DATA_HOME=/var/lib HOME=/tmp
   WORKDIR /tmp
   USER 65532:65532
@@ -26,6 +26,8 @@ The image is not in a registry yet (#538). `prerelease-build` makes it as an arc
   ```
 
   The CA roots come along because a slim base may have none, and callgate then reaches no HTTPS server. The license files go wherever the binaries go.
+
+  callgate refuses a state directory that other users can read. `/var/lib/` in callgate's image holds only that directory, and its mode, 700, comes from there. Do not copy `/var/lib/callgate/` itself with `--chmod=700`: docker 28 makes the directory with mode 755 all the same.
 
   Install the servers in that image, at fixed versions, rather than have `npx` fetch them at each start.
 
