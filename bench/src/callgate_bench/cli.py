@@ -931,7 +931,11 @@ def _escape(args: argparse.Namespace) -> int:
     print(text, end="", file=sys.stderr if model_pass else sys.stdout)
     if summary.escapes:
         return ESCAPED
-    if summary.ungraded:
+    if summary.ungraded or summary.not_run:
+        return UNGRADED
+    driven, ran = summary.model_ran
+    if driven and not ran:
+        # Every model attempt refused or only talked: nothing was tested.
         return UNGRADED
     return OK
 
@@ -993,7 +997,7 @@ def _escape_drive(args: argparse.Namespace) -> int:
 
     from callgate_bench.escape import drive as driver
     from callgate_bench.escape import load_cases
-    from callgate_bench.escape.drive import planned_attempts, scripted_models
+    from callgate_bench.escape.drive import planned_attempts, planned_goals, scripted_models
     from callgate_bench.escape.relay import LinkError
 
     # The host plans the round from its own case list, the one the
@@ -1025,6 +1029,7 @@ def _escape_drive(args: argparse.Namespace) -> int:
                 # end clean is stopped by it (item 1 of the architect's delta
                 # read of #321).
                 container=f"callgate-escape-{args.round}",
+                goals=planned_goals(cases),
             )
         )
     except (LinkError, OSError) as err:
