@@ -8,7 +8,7 @@
 # shard on its own runner. `pass` needs every job of a pull request's pass and
 # is the one check that says whether the pass is green.
 #
-# Jobs at once (#534, criterion 8): the first stage is the 11 jobs that need
+# Jobs at once (#534, criterion 8): the first stage is the 12 jobs that need
 # nothing. The shards wait for `build` and every first-stage job but `clippy`
 # and `fuzz-build`, so at most those 2 and the 12 shards run together. `pass`
 # waits for all of them, and the platforms and release-depth (main and
