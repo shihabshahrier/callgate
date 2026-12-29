@@ -27,7 +27,7 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
@@ -405,10 +405,24 @@ pub fn run(args: &[&str]) -> ExitCode {
         let Some(value) = args.next() else {
             return usage();
         };
+        // The blocks run in the temporary HOME: a path given relative to
+        // here is made absolute before anything changes directory.
+        let path = || std::path::absolute(value).map_err(|e| format!("{value}: {e}"));
         match *flag {
-            "--page" => page = Some(PathBuf::from(value)),
-            "--mock" => mock = Some(PathBuf::from(value)),
-            "--wheels" => wheels = Some(PathBuf::from(value)),
+            "--page" | "--mock" | "--wheels" => {
+                let path = match path() {
+                    Ok(path) => path,
+                    Err(problem) => {
+                        eprintln!("quickstart: {problem}");
+                        return ExitCode::from(2);
+                    }
+                };
+                match *flag {
+                    "--page" => page = Some(path),
+                    "--mock" => mock = Some(path),
+                    _ => wheels = Some(path),
+                }
+            }
             "--secrets" if ["file", "keychain"].contains(value) => secrets = value.to_string(),
             "--limit-s" => match value.parse() {
                 Ok(seconds) => limit = seconds,
