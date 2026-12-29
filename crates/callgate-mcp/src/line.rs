@@ -501,6 +501,15 @@ const MAX_KEY: usize = 48;
 /// Longest `id` value, in its JSON form, read.
 const MAX_ID: usize = 256;
 
+/// Whether the scan reads an `id` whose JSON form, as written, is `form`:
+/// it keeps at most [`MAX_ID`] bytes of it, and a longer one is no id
+/// callgate sends, so the scan drops it. For the fuzz target
+/// (`fuzz/fuzz_targets/stdio_line_scan.rs`), so it leaves such an id out by
+/// the scan's own limit (H11 of the Phase 2 gate, 8182336143 on #744).
+pub fn keeps_id(form: &[u8]) -> bool {
+    form.len() <= MAX_ID
+}
+
 /// Where the scan is in a message's top-level object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Expect {

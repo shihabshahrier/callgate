@@ -49,7 +49,12 @@ pub use http::{BoundedBody, read_sse_events};
 pub use keys::{
     KeyScan, MAX_NESTING, Refusal, is_refused_answer, refusal, refuse_lines, repeated_key,
 };
-pub use line::{ScannedLines as ScannedStdioLines, scan_lines as scan_stdio_lines};
+// TRU-003's fuzz target `stdio_line_scan` scans lines as the reader does.
+#[doc(hidden)]
+pub use line::{
+    ScannedLines as ScannedStdioLines, keeps_id as stdio_scan_keeps_id,
+    scan_lines as scan_stdio_lines,
+};
 pub use listing::{ListingLimits, MAX_MESSAGE_BYTES};
 // TRU-003's fuzz target `tools_list_pages` counts pages as listings do.
 #[doc(hidden)]

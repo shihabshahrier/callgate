@@ -18,4 +18,5 @@
   to leave out the names the config refuses. `check` reports the same problems as before.
 - `callgate_mcp::scan_stdio_lines` gives each refused line (a repeated key, or nesting
   too deep), with its id when it is an answer, as well as each answer over the bound
-  (`ScannedStdioLines`), for the `stdio_line_scan` fuzz target.
+  (`ScannedStdioLines`), for the `stdio_line_scan` fuzz target. The target leaves out
+  an id longer than the scan keeps by the scan's own limit, `stdio_scan_keeps_id`.

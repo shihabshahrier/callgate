@@ -10,7 +10,8 @@
 //! once, never both. A whole answer over the bound that serde reads
 //! unambiguously is reported once, as an answer or as a refusal, with the
 //! id serde reads: never dropped (H11 of the Phase 2 gate, 8179914587 on
-//! #206).
+//! #206), unless the id is longer than the scan keeps, which no id callgate
+//! sends is (`stdio_scan_keeps_id`, 8182336143 on #744).
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -75,6 +76,12 @@ fuzz_target!(|data: &[u8]| {
         let answer = (message.contains_key("result") || message.contains_key("error"))
             && !message.contains_key("method");
         let id = message.get("id").filter(|id| id.is_string() || id.is_i64());
+        // An id longer than the scan keeps is no id callgate sends, and the
+        // scan drops it on purpose (8182336143 on #744). With no backslash
+        // in the line, serde writes an id back as it was written.
+        let id = id.filter(|id| {
+            callgate_mcp::stdio_scan_keeps_id(&serde_json::to_vec(id).expect("an id"))
+        });
         if let Some(id) = id.filter(|_| answer && line.len() + 1 > bound) {
             // As an answer, or as a refusal with the id: one of them.
             let reported = reports.iter().find(|(at, _)| *at == index).map(|(_, id)| id);
