@@ -401,12 +401,14 @@ def test_ben_002_two_stop_signals_in_a_row_still_end_the_relay_with_its_servers_
     assert proc.stdout is not None
     assert bounded(proc.stdout.readline) == b'{"ready": true}\n'
     os.kill(proc.pid, signal.SIGTERM)
+    # The second while the first may still be handled: two sent at once
+    # would arrive as one.
+    time.sleep(0.05)
     os.kill(proc.pid, signal.SIGTERM)
     code, err = finish(proc)
     assert code == 0, (code, err.decode(errors="replace")[-600:])
     end = ended(tmp_path)
     assert (end["exit_code"], end["signal"], end["stopped_by"]) == (0, None, "SIGTERM"), end
-    # Two signals sent at once may arrive as one.
     assert end["events"] in (["SIGTERM", "output_ended"], ["SIGTERM", "SIGTERM", "output_ended"])
 
 
