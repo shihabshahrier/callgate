@@ -79,6 +79,9 @@ mod protected_paths;
 mod protocol_version;
 #[cfg(target_os = "linux")]
 mod readme;
+// DX-003 (#693): the recipes and client pages, run as written.
+#[cfg(target_os = "linux")]
+mod recipes;
 mod redteam;
 mod refused_sites;
 mod renamed_parameters;
