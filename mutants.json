@@ -1,0 +1,1 @@
+[["approvals read in run-id order", "crates/callgate-journal/src/store.rs", "AND e.rowid > ?1 ORDER BY e.rowid LIMIT", "AND e.rowid > ?1 ORDER BY e.run_id, e.rowid LIMIT"]]
