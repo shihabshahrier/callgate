@@ -568,8 +568,9 @@ fn calling(tool: &str, arguments: Value) -> [Value; 3] {
 
 /// The stand-in and its child were seen running, and neither is 2 s after
 /// `serve` ended. That time tells right from wrong: a stand-in nobody killed
-/// runs for good, and one killed before the exit needs none of it. A failure leaves nothing behind: what is left is killed
-/// first, the stand-in with its group (it leads one).
+/// runs for good, and one killed before the exit needs none of it. A failure
+/// leaves nothing behind: what is left is killed first, the stand-in with
+/// its group (it leads one).
 fn lingering_ended(ended: &Ended, dir: &Path) {
     let pids = lingering_pids(dir);
     for pid in &ended.left {

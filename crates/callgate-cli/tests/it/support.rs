@@ -975,7 +975,9 @@ pub fn server_ends(log: &std::path::Path, server: &str) -> usize {
 /// Waits until callgate has seen `server`'s process end once more than
 /// `before`, so that its next request starts the server again. Before that,
 /// a call may go to the connection that is ending, and is answered
-/// `server_unavailable` (#736). The bound only ends a hung run.
+/// `server_unavailable` (#736). The event comes just before rmcp's task
+/// returns and closes the connection, with nothing awaited between; nothing
+/// tells a test of the return itself. The bound only ends a hung run.
 pub async fn server_ended(log: &std::path::Path, server: &str, before: usize) {
     let began = std::time::Instant::now();
     while server_ends(log, server) <= before {

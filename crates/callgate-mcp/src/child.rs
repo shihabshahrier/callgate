@@ -99,8 +99,8 @@ impl ChildTransport {
             self.leader.kill();
             self.leader.reap(EXIT_WAIT).await;
         }
-        // rmcp takes the connection for closed right after this: a call from
-        // here on starts the server again (#736).
+        // The last thing of the transport's: rmcp's task returns after it,
+        // and only then is the connection closed (#736).
         tracing::debug!(server = %self.server, "the server's process ended");
         Ok(())
     }
