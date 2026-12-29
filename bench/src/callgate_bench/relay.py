@@ -46,13 +46,13 @@ what stopped it when that was not the server itself (``stopped_by``):
   server ended by itself.
 
 The relay exits with the server's status, or ``128 + n`` for a server ended
-by signal ``n``, and ``1`` when it cut the server off. It ends by
-``os._exit`` once its files are written and its output flushed: its input
-pump is a thread that may still be blocked reading, and an interpreter that
-shuts down around it can abort (``SIGABRT``, "_enter_buffered_busy", #691).
-It keeps its own output open until the server has exited, so callgate sees
-the connection close only then, and does not stop a ``docker run`` that is
-still removing its container.
+by signal ``n``, and ``1`` when it cut the server off or could not keep
+what it was asked to (saying why on stderr). It always ends by ``os._exit``
+once its output is flushed: its input pump is a thread that may still be
+blocked reading, and an interpreter that shuts down around it can abort
+(``SIGABRT``, "_enter_buffered_busy", #691). Its own stdout stays open until
+then, after its server has exited, so callgate sees the connection close
+only once the server is gone.
 """
 
 from __future__ import annotations
@@ -127,13 +127,13 @@ def _pump(
     bound: int = MAX_LINE_BYTES,
     over: Any = None,
     at_end: Callable[[], None] | None = None,
-    close: bool = True,
 ) -> bool:
     """Passes ``source``'s lines to ``sink``; with ``seen``, only the lines
     it returns true for. A line over ``bound`` bytes is not passed on: the
     pump calls ``over`` and ends, and returns false. At the end of
-    ``source`` it calls ``at_end`` first; with ``close``, it closes ``sink``
-    whichever way it ends."""
+    ``source`` it calls ``at_end`` first. It closes ``sink`` whichever way it
+    ends (for the relay's own stdout that closes the Python object only:
+    the descriptor stays open until the relay exits)."""
     try:
         while True:
             line = source.readline(bound + 1)
@@ -152,11 +152,10 @@ def _pump(
     except (BrokenPipeError, ValueError, OSError):
         return True
     finally:
-        if close:
-            try:
-                sink.close()
-            except OSError:
-                pass
+        try:
+            sink.close()
+        except OSError:
+            pass
 
 
 class _Tail:
@@ -332,7 +331,6 @@ def main(argv: list[str] | None = None) -> int:
         bound=bound,
         over=cut_off("the server"),
         at_end=output_ended.set,
-        close=False,
     )
     output_ended.set()
     if not whole:
@@ -375,5 +373,24 @@ def _exit(status: int) -> None:
     os._exit(status)
 
 
+def _run() -> int:
+    """``main``'s status, also when it stops early: argparse's for a usage
+    error, or ``1``, with the error on stderr, when it fails (a file it was
+    asked to keep cannot be written)."""
+    try:
+        return main()
+    except SystemExit as stop:
+        code = stop.code
+        if code is None:
+            return 0
+        if isinstance(code, int):
+            return code
+        print(code, file=sys.stderr)
+        return 1
+    except Exception as error:
+        print(f"callgate_bench.relay: {error}", file=sys.stderr)
+        return 1
+
+
 if __name__ == "__main__":
-    _exit(main())
+    _exit(_run())
