@@ -869,7 +869,8 @@ fn long_lines(dir: &Path) -> Result<Vec<(String, usize, String)>, String> {
 ///   but an anchor's, `poster`, `data`, `action`, `formaction`,
 ///   `background`, `xlink:href`, a refresh's URL) is relative: no scheme,
 ///   not from the root; an anchor's link to another site is not loaded and
-///   passes;
+///   passes, but a link from the host's root (`/…`) fails, as the site may
+///   be served below it;
 /// - no `url(` and no `@import` in a stylesheet, a `<style>` or a `style`;
 /// - every file but a page is byte for byte a file of `site/theme/` (a hash
 ///   in its name or not), the logo's icon as the favicon, or an image of
@@ -1022,6 +1023,12 @@ fn link_problem(
     if has_scheme(link) || link.starts_with("//") {
         // Another site: not fetched (#465).
         return None;
+    }
+    if link.starts_with('/') || link.starts_with('\\') {
+        // The host's root, which need not be the site's (#726).
+        return Some(format!(
+            "{link}: a link from the host's root, not from the page"
+        ));
     }
     let (path, fragment) = link
         .split_once('#')
