@@ -420,7 +420,8 @@ def test_ben_001_meta_tool_medians_say_what_they_are_over(tmp_path: Path) -> Non
     part_text = run_bench("report", new)
     _one_line(part_text.out, "call_tool 10 (1 call)", "from 2 of 3 transcripts")
 
-    # No raw/ at all, as a committed results directory: nothing is shown.
+    # No raw/ at all, as a committed results directory: no median is shown,
+    # and C2 says why (8171601082 on #721). C1 has no meta-tool to time.
     shutil.rmtree(new / "raw")
     bare = run_bench("report", "--json", new)
     assert bare.code == 0, bare.err
@@ -428,7 +429,10 @@ def test_ben_001_meta_tool_medians_say_what_they_are_over(tmp_path: Path) -> Non
     assert c2["transcripts_read"] == 0, c2
     assert all(e == {"median": None, "calls": 0} for e in c2["meta_tool_ms"].values()), c2
     bare_text = run_bench("report", new)
-    assert "transcripts" not in bare_text.out and "call_tool" not in bare_text.out, bare_text.out
+    assert "call_tool" not in bare_text.out, bare_text.out
+    _one_line(bare_text.out, "none of its 3 transcripts is here, so no time of a meta-tool")
+    c1, c2_text = bare_text.out.split("  C2  ")
+    assert "transcripts" not in c1 and "transcripts" in c2_text, bare_text.out
 
 
 def test_ben_001_a_catalog_load_that_answers_an_error_is_a_harness_error(
