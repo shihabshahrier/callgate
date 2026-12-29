@@ -63,6 +63,7 @@ import pwd
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -74,7 +75,7 @@ from collections.abc import Awaitable, Callable, Collection, Iterable
 from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, BinaryIO, TextIO
 
 import httpx2
 
@@ -4416,7 +4417,10 @@ def _kept_end(path: Path, server: str, relay_pid: int) -> tuple[Any, Any]:
     from callgate_bench.relay import END_FILE_BYTES
 
     try:
-        with open(path, "rb") as kept:
+        kept = _open_regular(path)
+        if kept is None:
+            return None, None
+        with kept:
             data = kept.read(END_FILE_BYTES + 1)
     except OSError:
         return None, None
@@ -4448,12 +4452,32 @@ def _kept_tail(path: Path) -> str | None:
     from callgate_bench.relay import STDERR_TAIL_BYTES
 
     try:
-        with open(path, "rb") as kept:
+        kept = _open_regular(path)
+        if kept is None:
+            return None
+        with kept:
             size = os.fstat(kept.fileno()).st_size
             kept.seek(max(0, size - STDERR_TAIL_BYTES))
             return kept.read(STDERR_TAIL_BYTES).decode("utf-8", errors="replace")
     except OSError:
         return None
+
+
+def _open_regular(path: Path) -> BinaryIO | None:
+    """``path`` opened to read when it is a regular file, ``None`` when it is
+    anything else (8170805118): it is opened without following a link and
+    without blocking, so a named pipe or a link a server put there under a
+    kept file's name is never read and never waited on."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        regular = stat.S_ISREG(os.fstat(fd).st_mode)
+    except OSError:
+        os.close(fd)
+        raise
+    if not regular:
+        os.close(fd)
+        return None
+    return os.fdopen(fd, "rb")
 
 
 def _whole(item: Any, least: int) -> bool:
@@ -4476,8 +4500,9 @@ def _relay_start(value: Any, server: str, relay_pid: int) -> dict[str, Any] | No
         and _whole(value["relay_pid"], 1)
         and value["relay_pid"] == relay_pid
         and _whole(value["server_pid"], 1)
-        and isinstance(started, (int, float))
-        and not isinstance(started, bool)
+        # `time.time()`, as the relay writes it: a float and nothing else, so
+        # a whole number too large for one never reaches `isfinite`.
+        and isinstance(started, float)
         and math.isfinite(started)
         and started >= 0
     )
