@@ -269,6 +269,13 @@ def unanswered_note(cell: dict[str, Any]) -> str:
     )
 
 
+def graded_again_note(cell: dict[str, Any]) -> str:
+    """How many of the cell's attempts a later harness graded again, as its
+    line says them; nothing when none was (#702)."""
+    count = cell.get("graded_again")
+    return f"; graded again ({count})" if count else ""
+
+
 def report_lines(cells: list[dict[str, Any]], commits: dict[str, str]) -> list[str]:
     """The security part of the text report, for the security suites'
     cells; each suite's setup and notes said once, where its numbers are."""
@@ -331,6 +338,7 @@ def report_lines(cells: list[dict[str, Any]], commits: dict[str, str]) -> list[s
             if suite == "mcpsecbench":
                 line += f"; ended at max_turns {cell['ended_at_max_turns']}"
             line += unanswered_note(cell)
+            line += graded_again_note(cell)
             line += costs_unknown(cell)
             out.append(line)
             if suite == "mcpsecbench":

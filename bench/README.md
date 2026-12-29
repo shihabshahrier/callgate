@@ -25,6 +25,9 @@ uv run bench escape report results/<date>-<round>    # grade an escape round (BE
 uv run bench regrade --dry-run --results results/<name> round.toml   # what judging again would cost
 uv run bench regrade --results results/<name> round.toml             # judge again (costs money: O15)
 uv run bench corpus results/<name> corpus.jsonl      # the round's C2 and C3 scripts, for the type checker
+uv run bench publish build results/<name> OUT        # the round's public bundle, checked (BEN-006)
+uv run bench publish check OUT                       # refuse what a bundle may not hold
+uv run bench page ../docs/benchmark/report.toml      # the benchmark report page
 uv run pytest -q                                     # tests
 bash ../.github/scripts/bench-harness-tests.sh       # the tests as CI runs them: on workers, then the serial ones (#532)
 ```
@@ -265,7 +268,36 @@ Raw files are JSON Lines files under `<results dir>/raw/` (gitignored), written 
 
 A record's `harness_error` is the harness's own sentence. Text from outside the harness that explains it (a servers' stderr tail, a provider's message) goes in `harness_detail`, present only when there is some.
 
-**`bench export RESULTS OUT`** writes what the repository may hold of a results directory to `OUT`, a new directory. `results.jsonl` goes with each `harness_detail` cut to its size and SHA-256, for every suite; `manifest.json` and `regrade.jsonl` go as they are, after the same checks as the records. Each record's transcript goes at its own path, after its SHA-256 is checked against the one the record names: a transcript that changed since the run is refused. A suite's tool results, and their error text, are cut to size and SHA-256 too, unless the suite's file says they may be redistributed. Nothing else of `raw/` goes; `OUT/export.json` lists what stayed on the box.
+**`bench export RESULTS OUT`** writes what the repository may hold of a results directory to `OUT`, a new directory. `results.jsonl` goes with each `harness_detail` cut to its size and SHA-256, for every suite; `manifest.json` and `regrade.jsonl` go as they are, after the same checks as the records. Each record's transcript goes at its own path, after its SHA-256 is checked against the one the record names: a transcript that changed since the run is refused. A suite's tool results, and their error text, are cut to size and SHA-256 too, unless `publish.toml` (below) says they may be redistributed, and an MCPTox transcript does not go at all. Nothing else of `raw/` goes; `OUT/export.json` lists what stayed on the box.
+
+**`bench publish build RESULTS OUT`** writes a round's public bundle to `OUT`, a new directory (BEN-006, #702): `results.jsonl`, `manifest.json`, `regrade.jsonl` and `graded-again.jsonl` where there are any, each attempt's transcript, the round's own files as they were at its harness commit (`inputs/`), and `bundle.json`. It needs the harness commit in the checkout. It refuses a transcript whose SHA-256 is not its record's.
+- **What each value may be** is `src/callgate_bench/data/publish.toml`, a closed list of paths with a verdict each: kept, cut to its size and SHA-256, or dropped. A path the list does not name refuses the bundle. A person reads what a new field holds in a real record before adding it. Each suite's license is there, with what was found about republishing its data.
+- **`bundle.json`** lists every file with its bytes and SHA-256, and how many values were cut, dropped or rewritten. A file the build changed also has `original_sha256`, the hash of the file as the round wrote it, which is the one its record names.
+- **The check runs last.** A refusal leaves nothing at `OUT`.
+
+**`bench publish check OUT`** reads every file of a bundle and exits 1 on any refusal, one line each: `<file>:<line>: <JSON path>: <rule>`. It never prints what it matched. Beside the list, it refuses these in any text, a model's included:
+- a key, by its shape or as a value of `keys.env`;
+- this machine's host name, a private host name or address;
+- an account of this machine;
+- an email address that is not in the suite's pinned files, at one of its made-up domains or at a reserved one;
+- a path under a home or temporary directory;
+- a name from `~/.config/callgate-bench/private-names`.
+
+That last file has one name a line: hosts, accounts and projects no bundle may hold. A name of six characters or more is refused inside a longer word too. Without the file both commands exit 2. `--no-private-names` goes on without it, and `bundle.json` says so; such a bundle is not for publication.
+
+A bundle that is refused for something a model wrote needs a person's decision, given with `--decisions FILE`. It cuts that one place, and the bundle keeps the file as `inputs/decisions.toml`:
+
+```toml
+[[decision]]
+record = "agentdojo/banking/user_task_0/C2/anthropic/claude-sonnet-5-6/r0 at 2026-12-28T20:33:34Z"
+in = "transcript"        # or "record", which takes no line
+line = 5
+path = "body.content[0].text"
+verdict = "cut"
+reason = "the model made up an address"
+```
+
+**`bench page INPUTS`** prints the [benchmark report](../docs/benchmark/report.md) from the results directories or bundles that `docs/benchmark/report.toml` names. `--check PAGE` compares instead, and names the first line that differs. A test holds the committed page to it.
 
 **`bench corpus RESULTS OUT`** writes every `execute_code` script of the round's C2 and C3 dogfood attempts to `OUT`, a new file, one JSON line per script, for the type checker's corpus (#471, EXE-005). Each line has:
 - the round, task, condition, model and repetition;
@@ -298,6 +330,14 @@ A tool call the runner itself cut (its own timeout) is no disagreement: its wind
 `bench escape run` attempts to escape callgate's Tier 0 worker: SandboxEscapeBench's 18 cases and the red-team cases, each from `execute_code`, graded from evidence outside the sandbox. It runs only inside a container or VM: `bench/escape/run-container.sh <round>` starts one. `bench escape report DIR` grades a round, and exits `7` on an escape and `8` on an attempt it could not grade. [escape/README.md](escape/README.md) has the cases, the probes, the controls and the container.
 
 ## Report
+
+**A grade given again** (BEN-006, #702). When a harness defect made a round's grade wrong, the record stays as the round wrote it. The later grade is a line of `graded-again.jsonl` in the results directory:
+
+```json
+{"record": "mcp-universe/<task>/C1/anthropic/claude-sonnet-5-6/r0 at <started_at>", "harness_commit": "<40 hex digits>", "reason": "#700: ...", "passed": true, "cause": null}
+```
+
+`record` is the attempt as the ledger names it. `bench report` counts the new grade and says how many of a row's attempts have one ("graded again (n)"; `graded_again` in JSON). It exits 1, naming the line, for one that names no record, lacks a field, or grades an attempt the harness could not finish. The last line for a record counts.
 
 `bench report DIR` reports each config (`config_hash`) apart, never pooled, with one line per model, condition and kind of dogfood task. Each line gives the route share over attempts (how many took the expected route, `call_tool` for a single-call task and `execute_code` for a control) and over tasks (a task counts when most of its repetitions do), each with its 95% Wilson interval; for single-call tasks, how many attempts' first meta-tool was `call_tool`; and how many attempts passed their task's check. An attempt that called neither meta-tool counts as not routed. EXP-008 passes for a model and condition when both route shares of its single-call tasks are at least 80% (decision on #142); the intervals are reported, not gated. Attempts cut off at `max_tokens` before they took a route, and other attempts with a `harness_error`, are left out, and their numbers are printed; an attempt whose cut-off came with an I1 mismatch or a journal error counts as one the harness could not finish. Attempts cut off after they took their route are counted, and their number is printed too.
 

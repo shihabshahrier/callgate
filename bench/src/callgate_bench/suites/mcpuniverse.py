@@ -48,8 +48,6 @@ YAHOO_RATE_LIMITED = "Too Many Requests. Rate limited. Try after a while."
 class McpUniverse(Suite):
     name = "mcp-universe"
     parts = ("servers",)
-    # Yahoo Finance's data: never redistributed (ruling 8010989528, point 3).
-    results_redistributable = False
     # What its yfinance server reaches: the hosts the pilot's attempts
     # reached, as ruled (8010989528, point 5).
     egress_hosts = (
