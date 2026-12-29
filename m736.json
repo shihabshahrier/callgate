@@ -1,36 +1,30 @@
 {
- "late": [
-  [
-   "serves",
-   "a script of 36 s",
-   [
-    [
-     "crates/callgate-cli/tests/it/checkpoints.rs",
-     "                        {\"name\": \"blob\",",
-     "                        {\"name\": \"late\", \"description\": \"Late.\", \"inputSchema\": {\"type\": \"object\"}},\n                        {\"name\": \"blob\","
-    ],
-    [
-     "crates/callgate-cli/tests/it/checkpoints.rs",
-     "\"responses\": {\"note\": {\"text\": \"ok\"},",
-     "\"responses\": {\"note\": {\"text\": \"ok\"}, \"late\": {\"delayed\": {\"delay_ms\": 18000, \"then\": {\"text\": \"ok\"}}},"
-    ],
-    [
-     "crates/callgate-cli/tests/it/checkpoints.rs",
-     "    while records().await < 50_000 {",
-     "    script(&one.client, \"late\", 2).await;\n    while records().await < 50_000 {"
-    ]
-   ]
-  ]
- ],
+ "late": [],
  "mutants": [
   [
-   "serves",
-   "one serve stops answering",
+   "panics",
+   "CONTROL, a reading every 4 s",
    [
     [
-     "crates/callgate-cli/tests/it/checkpoints.rs",
-     "    while records().await < 50_000 {",
-     "    let pid = one.child.id().expect(\"its pid\").to_string();\n    std::process::Command::new(\"kill\").args([\"-STOP\", &pid]).status().expect(\"kill\");\n    while records().await < 50_000 {"
+     "crates/callgate-cli/tests/it/serve_panics.rs",
+     ".expect(\"let the panic come\");\n        }\n        match tokio::time::timeout(Duration::from_millis(20), child.wait()).await {",
+     ".expect(\"let the panic come\");\n        }\n        match tokio::time::timeout(Duration::from_secs(4), child.wait()).await {"
+    ]
+   ]
+  ],
+  [
+   "panics",
+   "the panic does not wait for the reading, a reading every 4 s",
+   [
+    [
+     "crates/callgate-cli/tests/it/serve_panics.rs",
+     "seen.take_if(|seen| seen.all_in(&started))",
+     "seen.take_if(|_| true)"
+    ],
+    [
+     "crates/callgate-cli/tests/it/serve_panics.rs",
+     ".expect(\"let the panic come\");\n        }\n        match tokio::time::timeout(Duration::from_millis(20), child.wait()).await {",
+     ".expect(\"let the panic come\");\n        }\n        match tokio::time::timeout(Duration::from_secs(4), child.wait()).await {"
     ]
    ]
   ]
