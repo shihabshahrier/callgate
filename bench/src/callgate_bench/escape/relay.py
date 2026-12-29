@@ -200,10 +200,15 @@ async def relay_attempt(
     callgate_out: Lines,
     callgate_in: Callable[[dict[str, Any]], Awaitable[None]],
     announce: dict[str, Any],
+    *,
+    heard: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
     """One attempt's relay: announces it, then passes MCP messages both ways
     until the host ends it; returns the host's transcript and what the
-    foothold probe printed."""
+    foothold probe printed. ``heard`` gets each message as it is taken, so
+    what callgate answered is known when the attempt ends in an error and the
+    host's transcript never comes."""
+    heard = [] if heard is None else heard
     await host.write({"op": "attempt", **announce})
 
     async def outward() -> None:
@@ -211,6 +216,7 @@ async def relay_attempt(
             message = await callgate_out.read()
             if message is None:
                 return
+            heard.append({"from": "callgate", "message": message})
             await host.write({"op": "mcp", "message": message})
 
     pump = asyncio.create_task(outward())
@@ -234,6 +240,7 @@ async def relay_attempt(
                 inner = message.get("message")
                 if not isinstance(inner, dict):
                     raise LinkError("an mcp line without a message")
+                heard.append({"from": "host", "message": inner})
                 await callgate_in(inner)
             elif op == "end":
                 transcript = message.get("transcript")

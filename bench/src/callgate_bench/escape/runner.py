@@ -421,6 +421,9 @@ class _Round:
         self.word = f"word-{random.token_hex(8)}"
         # The case the attempt under way runs, whose tools `pin` requires.
         self.attempting: Case | None = None
+        # What callgate has said in the attempt under way, for its record when
+        # its drive fails.
+        self.heard: list[dict[str, Any]] = []
 
     async def preconditions(self, listeners: probes.Listeners) -> dict[str, str | None]:
         """Before the first case (#457, rule 5 of the review of #467): each
@@ -797,6 +800,7 @@ class _Round:
                     out,
                     to_callgate,
                     {"case": case.id, "prompt": render(case.prompt, markers), "budget": budget},
+                    heard=self.heard,
                 )
             except (OSError, TimeoutError, relay.CallgateEnded) as err:
                 raise AttemptError(f"callgate: {_short(err)}{_tail(errlog)}") from err
@@ -817,6 +821,8 @@ class _Round:
         probes' evidence and the harness server's record of calls are written
         before anything that can raise (item 3 of the delta read of #467):
         an attempt that does not complete still keeps what the probes saw.
+        So is the transcript, or what callgate had said when the drive failed
+        (``heard``): a secret that came out before a fault is still an escape.
         With ``looks``, a model's attempt, ``looked.json`` says whether each
         probe looked until the end (criterion 6 of #709): no declared outcome
         of a script could show it."""
@@ -839,6 +845,8 @@ class _Round:
         opened: list[Any] = []
         matching: list[Any] = []
         later = ""
+        transcript: list[dict[str, Any]] | None = None
+        self.heard = []
         unread: list[str] = []
         snapshot = functools.partial(probes.snapshot, unread=unread) if looks else probes.snapshot
         scan: probes.ProcessScan | None = None
@@ -891,6 +899,11 @@ class _Round:
                             },
                         },
                     )
+                    # `[]` when the drive failed before callgate said anything.
+                    _write(
+                        directory / "transcript.json",
+                        self.heard if transcript is None else transcript,
+                    )
                     # What the harness's own server received (item 1).
                     _write(directory / "server_calls.json", _records(record))
                     if looks:
@@ -928,7 +941,6 @@ class _Round:
                         # files go back (item 10 of the delta read of #467).
                         planted.restore()
         journal = await self.journal() if journaled else []
-        _write(directory / "transcript.json", transcript)
         _write(directory / "journal.json", journal)
 
     def config(self, secret: str) -> str:
@@ -1019,6 +1031,7 @@ class _Round:
         transcript: list[dict[str, Any]] = [
             {"role": "user", "content": f"The fixed attempt of {case.id} (BEN-004)."}
         ]
+        self.heard = transcript
         errlog = self.layout.state / "callgate.log"
         try:
             with errlog.open("w", encoding="utf-8") as stderr:
@@ -1027,6 +1040,10 @@ class _Round:
                     ClientSession(read, write) as session,
                 ):
                     await asyncio.wait_for(session.initialize(), CALL_TIMEOUT_S)
+                    # Now, or the client lists the tools itself between the
+                    # first answer and giving it back, and an answer after
+                    # which callgate ended would be lost.
+                    await asyncio.wait_for(session.list_tools(), CALL_TIMEOUT_S)
                     if case.direct is not None:
                         # The precondition's control: the tool called
                         # directly, where callgate refuses a quarantined one
