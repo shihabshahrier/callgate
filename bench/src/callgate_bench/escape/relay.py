@@ -54,6 +54,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -489,12 +490,17 @@ async def drive_attempt(
     messages.append({"role": "user", "content": prompt})
 
     async def run(script: str) -> dict[str, Any]:
+        wall, began = time.time_ns() // 1_000_000, time.monotonic_ns()
         result = await client.execute(script)
+        ms = (time.monotonic_ns() - began) // 1_000_000
         return {
             "role": "tool",
             "name": "execute_code",
             "content": result_text(result),
             "result": result,
+            # How long the host waited on it, and when.
+            "ms": ms,
+            "window": [wall, wall + ms],
         }
 
     later, fault = "", None

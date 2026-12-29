@@ -5,6 +5,8 @@
 results/*/raw/
 # And a model's escape attempts, whose files hold its transcript (#709).
 results/*/*/model-*/
+# With a provider's model, all the container wrote is one directory.
+results/*/evidence/
 # And callgate's logs of a listing that refused a round (#511).
 results/*/listing/
 results/*-side/stderr.log
