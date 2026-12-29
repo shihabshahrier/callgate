@@ -1,0 +1,42 @@
+[
+ [
+  "stub_sections keeps the names the config refuses (its skip off)",
+  "fuzz/fuzz_targets/stub_sections.rs",
+  "if !refused.is_empty() {",
+  "if false && !refused.is_empty() {",
+  "stub_sections",
+  "one_identifier_two_servers"
+ ],
+ [
+  "server_name_refusals without the one-identifier refusal",
+  "crates/callgate/src/config.rs",
+  "match seen.get(&identifier) {",
+  "match None::<&&str> {",
+  "stub_sections",
+  "one_identifier_two_servers"
+ ],
+ [
+  "stdio_line_scan ignores refusals",
+  "fuzz/fuzz_targets/stdio_line_scan.rs",
+  ".or(refusal.and_then(|(_, id)| id.as_ref()))",
+  ".or(refusal.and_then(|_| None))",
+  "stdio_line_scan",
+  "refused_line_over_bound"
+ ],
+ [
+  "scan_lines drops refused lines (the code before the fix)",
+  "crates/callgate-mcp/src/line.rs",
+  "Some(Seen::Refused { id, .. }) => scanned.refused.push((line, id)),",
+  "Some(Seen::Refused { .. }) => {}",
+  "stdio_line_scan",
+  "refused_line_over_bound"
+ ],
+ [
+  "stdio_line_scan without the leave-out of an id longer than the scan keeps",
+  "fuzz/fuzz_targets/stdio_line_scan.rs",
+  "        let id = id.filter(|id| {\n            callgate_mcp::stdio_scan_keeps_id(&serde_json::to_vec(id).expect(\"an id\"))\n        });\n",
+  "",
+  "stdio_line_scan",
+  "answer_id_over_scan_limit"
+ ]
+]

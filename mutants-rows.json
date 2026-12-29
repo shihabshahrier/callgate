@@ -1,0 +1,56 @@
+[
+ [
+  "keeps_id says one byte less than the scan keeps",
+  "crates/callgate-mcp/src/line.rs",
+  "    form.len() <= MAX_ID\n}",
+  "    form.len() < MAX_ID\n}"
+ ],
+ [
+  "the scan keeps one byte more of an id",
+  "crates/callgate-mcp/src/line.rs",
+  "if value.len() < MAX_ID {",
+  "if value.len() <= MAX_ID {"
+ ],
+ [
+  "the scan keeps one byte less of an id",
+  "crates/callgate-mcp/src/line.rs",
+  "if value.len() < MAX_ID {",
+  "if value.len() + 1 < MAX_ID {"
+ ],
+ [
+  "check gives its messages in reverse file order",
+  "crates/callgate/src/config.rs",
+  "diagnostics.sort_by_key(|(order, d)| (*order, d.position.map(|p| (p.line, p.column))));",
+  "diagnostics.sort_by_key(|(order, d)| (*order, std::cmp::Reverse(d.position.map(|p| (p.line, p.column)))));"
+ ],
+ [
+  "a name another's identifier took has no own fault",
+  "crates/callgate/src/config.rs",
+  "            refused.extend(own);\n",
+  "            if refused.is_empty() {\n                refused.extend(own);\n            }\n"
+ ],
+ [
+  "server_name_refusals stops refusing reserved modules",
+  "crates/callgate/src/config.rs",
+  ".map(|&(module, what)| ServerNameRefusal::Reserved { module, what })",
+  ".map(|&(module, what)| ServerNameRefusal::Reserved { module, what })\n                    .filter(|_| false)"
+ ],
+ [
+  "check stops reporting one identifier for two servers",
+  "crates/callgate/src/config.rs",
+  "if let ServerNameRefusal::SameIdentifier { first, identifier } = refusal {",
+  "if let (false, ServerNameRefusal::SameIdentifier { first, identifier }) = (true, refusal) {"
+ ],
+ [
+  "scan_lines drops refused lines (the code before the fix)",
+  "crates/callgate-mcp/src/line.rs",
+  "Some(Seen::Refused { id, .. }) => scanned.refused.push((line, id)),",
+  "Some(Seen::Refused { .. }) => {}"
+ ],
+ [
+  "scan_lines gives a refused answer as an answer too",
+  "crates/callgate-mcp/src/line.rs",
+  "Some(Seen::Refused { id, .. }) => scanned.refused.push((line, id)),",
+  "Some(Seen::Refused { id, .. }) => {\n                if let Some(i) = id.clone() {\n                    scanned.answers.push((line, i));\n                }\n                scanned.refused.push((line, id))\n            }"
+ ]
+]
