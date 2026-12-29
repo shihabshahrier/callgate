@@ -691,11 +691,17 @@ async fn dx_003_recipe_labels_and_no_trifecta_runs_as_written() {
     runs_as_written(RECIPES[1]).await;
 }
 
+/// Its approvals land within the page's `[approvals] short_wait` (30 s),
+/// so each call is made live: under a load that delays an answer past it,
+/// the call ends `approval_pending` instead, and this row fails for the
+/// load, not the page (#736).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dx_003_recipe_approvals_in_the_terminal_runs_as_written() {
     runs_as_written(RECIPES[2]).await;
 }
 
+/// As the terminal recipe's row: the plan is approved within the short
+/// wait, so the script runs live (#736).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dx_003_recipe_plan_preview_runs_as_written() {
     runs_as_written(RECIPES[3]).await;
@@ -726,14 +732,39 @@ async fn dx_003_recipe_remote_server_runs_as_written() {
     runs_as_written(RECIPES[8]).await;
 }
 
+/// Every block of the Docker page needs docker and callgate's image, so
+/// none runs here: the row holds that each says so, with its reason.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn dx_003_recipe_docker_runs_as_written() {
-    runs_as_written(RECIPES[9]).await;
+async fn dx_003_recipe_docker_says_why_no_block_runs_here() {
+    says_why_no_block_runs(RECIPES[9]).await;
 }
 
+/// Every block of the benchmark page needs a clone, uv or a paid model, so
+/// none runs here: the row holds that each says so, with its reason.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn dx_003_recipe_benchmark_runs_as_written() {
-    runs_as_written(RECIPES[10]).await;
+async fn dx_003_recipe_benchmark_says_why_no_block_runs_here() {
+    says_why_no_block_runs(RECIPES[10]).await;
+}
+
+/// `page`, each of whose blocks is marked not run, with a reason: what its
+/// row is named for (the architect's source read of a01ba77e, 8181440060).
+async fn says_why_no_block_runs(page: &'static str) {
+    let text = read(&root().join(page));
+    let run: Vec<usize> = blocks(page, &text)
+        .iter()
+        .filter(|block| {
+            !block
+                .mark
+                .as_deref()
+                .is_some_and(|mark| mark.starts_with("not run:"))
+        })
+        .map(|block| block.line)
+        .collect();
+    assert!(
+        run.is_empty(),
+        "{page}: blocks not marked `not run` at lines {run:?}"
+    );
+    runs_text(page, &text).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
