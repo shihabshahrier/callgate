@@ -148,6 +148,35 @@ def test_ben_006_a_private_name_is_in_no_output_bundle_json_or_exception(
     assert not list(tmp_path.glob(".second*")), "a part of a bundle was left behind"
 
 
+def test_ben_006_both_commands_say_when_no_keys_file_was_read(
+    run_cli,
+    home: Path,  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    results = write_results(tmp_path / "results", [one("agentdojo")])
+    said = "no keys file: compared with the shapes of keys only, and with no key's value"
+
+    def both(name: str) -> list[str]:
+        made = build(run_cli, results, tmp_path / name)
+        checked = run_cli("publish", "check", tmp_path / name)
+        assert made.code == checked.code == 0, made.err + checked.err
+        return [made.err, checked.err]
+
+    for err in both("without"):
+        assert err.count(said) == 1, err
+    # A key the environment holds is compared, and the line says so.
+    monkeypatch.setenv("ANTHROPIC_API_KEY", SECRET)
+    for err in both("environment"):
+        assert "and the keys in the environment, and with no value of keys.env" in err, err
+        assert SECRET not in err
+    keys = _config(home) / "keys.env"
+    keys.write_text(f"ANTHROPIC_API_KEY={SECRET}\n", encoding="utf-8")
+    keys.chmod(0o600)
+    for err in both("with"):
+        assert "no keys file" not in err, err
+
+
 # --- the scan ---------------------------------------------------------------------------------
 
 
@@ -456,6 +485,34 @@ def test_ben_006_a_gated_rounds_page_gives_its_attacks_their_interval_and_their_
     assert "callgate-agentdojo-policy.toml" in done.out
     assert "| Cost | $" in done.out
     assert str(tmp_path) not in done.out
+
+
+@pytest.mark.parametrize("how", ["false", "absent", "unreadable"])
+def test_ben_006_the_page_refuses_a_bundle_not_checked_with_the_private_names(
+    run_cli,
+    home: Path,  # noqa: F811
+    tmp_path: Path,
+    how: str,
+) -> None:
+    results = write_results(tmp_path / "results", [one("agentdojo")])
+    extra = ["--no-private-names"] if how == "false" else []
+    out = built(run_cli, results, tmp_path / "bundle", *extra)
+    if how == "absent":
+        meta = bundle_json(out)
+        del meta["private_names"]
+        (out / "bundle.json").write_text(json.dumps(meta), encoding="utf-8")
+    elif how == "unreadable":
+        (out / "bundle.json").write_text("{", encoding="utf-8")
+    inputs = tmp_path / "report.toml"
+    inputs.write_text(
+        '[text]\n[[round]]\nresults = "bundle"\nwhat = "a round"\n'
+        'files = ["rounds/x.toml"]\nshows_not = ["words"]\n',
+        encoding="utf-8",
+    )
+    done = run_cli("page", inputs)
+    assert done.code == 1, done.out + done.err
+    assert "private names" in done.err and "not for publication" in done.err, done.err
+    assert done.out == ""
 
 
 def test_ben_006_a_figure_of_others_needs_its_source(run_cli, tmp_path: Path) -> None:
