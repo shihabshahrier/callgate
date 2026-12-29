@@ -83,7 +83,7 @@ The fix is made on the advisory's **temporary private fork** (**Start a temporar
 
 GitHub runs no workflow and no status check on a private fork, so nothing is green there by itself. Before the fix lands, the full pass is run by hand on a clean checkout of the fork's pull request, with the public `main` of that day merged into it.
 
-**What the machine needs first.** The tools that the jobs of [`ci.yml`](../../.github/workflows/ci.yml) install, at the versions it pins: the toolchain of `rust-toolchain.toml`, the pinned nightly toolchain with cargo-fuzz, cargo-nextest, cargo-insta, cargo-deny, cargo-about and uv.
+**What the machine needs first.** The tools that the jobs of [`ci.yml`](../../.github/workflows/ci.yml) install, at the versions it pins: the toolchain of `rust-toolchain.toml`, the pinned nightly toolchain with cargo-fuzz, cargo-nextest, cargo-insta, cargo-deny, cargo-about and uv. It also needs shellcheck and python3, which a hosted runner has and another machine may not.
 
 **What the pass costs,** as measured once, in a drill of this page, on an 8-core machine that was busy with other work:
 
@@ -102,7 +102,17 @@ git remote add public https://github.com/shihabshahrier/callgate.git
 git fetch public main
 git rev-parse public/main     # the full commit: --base takes it, and the output names it
 git merge public/main
+git push origin HEAD:<the pull request's branch>
+git rev-parse HEAD            # the pull request's head: what the pass runs on
 ```
+
+The tree that lands must be the tree that was tested:
+
+- The merge of the public `main` is pushed to the fork's pull request before the pass. So the pass runs on the pull request's head, and the output names that head.
+- From the start of the pass until the fix lands, the architect merges nothing else into the public `main`.
+- If the public `main` did move, the merge and the pass are done again.
+
+For a release branch, the same holds with that branch in place of `main`.
 
 **What is run:**
 
@@ -110,7 +120,7 @@ git merge public/main
 - the jobs that a push to `main` runs after the pass, with the commands of `ci.yml`. On Linux: `cargo nextest run --release --locked --profile release-depth`. On macOS arm64 ([below](#macos)): `NEXTEST_PROFILE=ci cargo insta test --workspace --test-runner nextest --check --unreferenced=reject`, then `cargo nextest run -p callgate-secrets --run-ignored only -E 'test(real_keychain)'`;
 - the same, for each release branch the fix lands on.
 
-The output is attached to the advisory, with the full commit it ran on and without the machine's name, account or paths. A fix that changes after its run is run again.
+The output is attached to the advisory, with the full commit it ran on, the full commit of the public branch merged into it, and without the machine's name, account or paths. A fix that changes after its run is run again.
 
 **A check that failed.** Its log is read first. It may be run again alone only when the log shows a cause outside the change:
 
@@ -159,7 +169,7 @@ The diff itself is public once it lands, and people read diffs. The words only a
 
 Then, in this order:
 
-1. **The fix lands.** The architect merges it from the advisory's page. GitHub does not enforce the branch's rules on this merge, neither the required checks nor the reviews, so the architect checks first that the test output on the advisory is of exactly this commit, with no check red and a written reason for each one not run, that all three reads are there, and that the commits are signed off.
+1. **The fix lands.** The architect merges it from the advisory's page. GitHub does not enforce the branch's rules on this merge, neither the required checks nor the reviews, so the architect checks first that the test output on the advisory is of the pull request's head, that the public branch is still the commit that head merged in, that no check is red and each one not run has its written reason, that all three reads are there, and that the commits are signed off.
 2. **CI on `main` is green** for that commit, the macOS job included. If it is not, the repair is an ordinary pull request in neutral words, at once.
 3. **A patch release is cut** for each supported version (SECURITY.md, "Supported versions"), by the [release process](../engineering/release.md#release-process). An affected version that is no longer supported gets none; the advisory names the supported version to move to.
 4. **The release is checked where users get it:** the new version installs from each registry, and the reproduction no longer works on it.
