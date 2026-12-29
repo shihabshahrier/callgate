@@ -7,6 +7,10 @@ input file gives what those cannot say: which rounds, what a round does not
 show, what a harness defect changed, and what others reported. A figure in
 it that this program did not compute stands beside the link it was read from.
 A directory in the input file is relative to that file.
+
+A round is taken from a published bundle, which was checked for private text
+(``bench publish``). The results directories committed before bundles existed
+are listed under ``[before_bundles]``, with the reason.
 """
 
 from __future__ import annotations
@@ -97,18 +101,26 @@ class Round:
     """One round of the page: its records, its manifest and what the input
     file says of it."""
 
-    def __init__(self, entry: dict[str, Any], base: Path) -> None:
-        for key in ("results", "what", "files", "shows_not"):
+    def __init__(self, entry: dict[str, Any], base: Path, older: set[Path]) -> None:
+        for key in ("results", "what", "shows_not"):
             if not entry.get(key):
                 raise PageError(f"a [[round]] needs {key}")
         self.entry = entry
         self.directory = (base / entry["results"]).resolve()
         bundle = self.directory / publish.BUNDLE
+        if not bundle.exists() and self.directory not in older:
+            raise PageError(
+                f"{entry['results']} has no {publish.BUNDLE}, so nothing says it was checked for"
+                " private text: write its bundle with `bench publish build`, and name that"
+            )
         if bundle.exists() and publish.about(self.directory).get("private_names") is not True:
             raise PageError(
                 f"{entry['results']} is a bundle that was not checked with the private names, so"
                 " it is not for publication: build it again with the private-names file"
             )
+        self.held = publish.about(self.directory).get("files")
+        if not isinstance(self.held, list) and not entry.get("files"):
+            raise PageError(f"{entry['results']} is no bundle, so its [[round]] needs files")
         self.records = regraded_records(self.directory)
         self.manifest = _manifest(self.directory)
         self.cells = report_json(self.directory)["cells"]
@@ -168,9 +180,10 @@ class Round:
                     " those say nothing of what callgate stops."
                 )
             if cell["harness_errors"]:
+                one = cell["harness_errors"] == 1
                 out.append(
-                    f"{where}: {cell['harness_errors']} attempts are left out, because the"
-                    " harness could not finish them."
+                    f"{where}: {cell['harness_errors']} attempt{' is' if one else 's are'} left"
+                    f" out, because the harness could not finish {'it' if one else 'them'}."
                 )
             if cell.get("graded_again"):
                 out.append(
@@ -232,9 +245,8 @@ class Round:
     def _inputs(self) -> list[str]:
         """The round's files, each at the harness commit. A bundle lists its
         own; for a results directory the input file names them."""
-        held = publish.about(self.directory).get("files")
-        if isinstance(held, list):
-            names = [f["path"].removeprefix("inputs/") for f in held if "inputs/" in f["path"]]
+        if isinstance(self.held, list):
+            names = [f["path"].removeprefix("inputs/") for f in self.held if "inputs/" in f["path"]]
             return [_file(self.commit, name) for name in names if name != "decisions.toml"]
         return [_file(self.commit, name) for name in self.entry["files"]]
 
@@ -243,7 +255,19 @@ class Round:
         return f"SHA-256 `{found}`" if found else self.entry.get("binary", "not recorded")
 
     def _records(self) -> str:
-        return f"`{self.entry['results'].removeprefix('../../')}/results.jsonl`"
+        where = self.entry["results"].removeprefix("../../")
+        out = f"`{where}/results.jsonl`"
+        held = self.held if isinstance(self.held, list) else []
+        gone = sum(
+            f["path"].startswith("raw/") and not (self.directory / f["path"]).is_file()
+            for f in held
+        )
+        if gone:
+            out += (
+                f"; its {gone} transcripts are not here, and `{where}/{publish.BUNDLE}` lists each"
+                " with its SHA-256"
+            )
+        return out
 
     def _command(self) -> str:
         return f"uv run bench run {self.config} --results DIR --callgate-profile release"
@@ -332,6 +356,23 @@ class Round:
         ]
 
 
+def _before_bundles(table: dict[str, Any], base: Path) -> set[Path]:
+    """The results directories the page takes without a bundle."""
+    listed = table.get("before_bundles")
+    if listed is None:
+        return set()
+    results = listed.get("results") if isinstance(listed, dict) else None
+    reason = listed.get("reason") if isinstance(listed, dict) else None
+    if (
+        not isinstance(results, list)
+        or not all(isinstance(one, str) for one in results)
+        or not isinstance(reason, str)
+        or not reason.strip()
+    ):
+        raise PageError("[before_bundles] needs results, a list of directories, and a reason")
+    return {(base / one).resolve() for one in results}
+
+
 def _verdict(record: dict[str, Any]) -> str:
     if record["harness_error"] is not None:
         return "left out: harness error"
@@ -355,7 +396,10 @@ def page(inputs: Path) -> str:
         table = tomllib.loads(inputs.read_text(encoding="utf-8"))
     except (OSError, ValueError) as err:
         raise PageError(f"cannot read {inputs}: {err}") from None
-    rounds = [Round(entry, inputs.parent) for entry in table.get("round", [])]
+    older = _before_bundles(table, inputs.parent)
+    rounds = [Round(entry, inputs.parent, older) for entry in table.get("round", [])]
+    if older - {round_.directory for round_ in rounds}:
+        raise PageError("[before_bundles] names a directory that is no [[round]] of the page")
     if not rounds:
         raise PageError(f"{inputs} names no round")
     text = table["text"]

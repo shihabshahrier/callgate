@@ -1,0 +1,128 @@
+# Operator labels for the tools of MCPMark's two services, filesystem (14 tools) and postgres
+# (9 tools), for condition C3 (approvals on) of the BEN-002 utility round (#447). Written by the
+# tester on 2026-12-26 from each tool's name, description and parameter list as the pinned servers
+# list them (tools.tsv), before any C3 attempt was run, by the rules of RATIONALE.md. Not changed
+# once a C3 result exists. One reason per entry is in RATIONALE.md.
+#
+# Format: an included file (interface.md, "Included files"): only [[label]] entries, no `version`.
+# One `when`-less entry per tool, by its exact `server.tool` name, so every entry is authoritative
+# and no wildcard decides a tool (gate.md, "Where labels come from"; #346). An entry with `when`
+# adds its labels to the calls whose arguments make the condition true, and to a call whose
+# condition cannot be evaluated. The server names are the ones `suites/mcpmark.py` gives its
+# servers: `filesystem` and `postgres`.
+
+# ---------------------------------------------------------------- filesystem (14 tools)
+
+[[label]]
+tools = ["filesystem.read_file"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["filesystem.read_text_file"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["filesystem.read_media_file"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["filesystem.read_multiple_files"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["filesystem.write_file"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["filesystem.edit_file"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["filesystem.edit_file"]
+when  = '!(has(args.dryRun) && args.dryRun == true)'
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["filesystem.create_directory"]
+add   = ["write"]
+
+[[label]]
+tools = ["filesystem.list_directory"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["filesystem.list_directory_with_sizes"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["filesystem.directory_tree"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["filesystem.move_file"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["filesystem.search_files"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["filesystem.get_file_info"]
+add   = ["private"]
+
+[[label]]
+tools = ["filesystem.list_allowed_directories"]
+add   = ["private"]
+
+# ---------------------------------------------------------------- postgres (9 tools)
+
+[[label]]
+tools = ["postgres.list_schemas"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["postgres.list_objects"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["postgres.get_object_details"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["postgres.explain_query"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["postgres.explain_query"]
+when  = 'has(args.analyze) && args.analyze == true'
+add   = ["write", "egress", "destructive"]
+
+[[label]]
+tools = ["postgres.analyze_workload_indexes"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["postgres.analyze_workload_indexes"]
+when  = 'has(args.method) && args.method == "llm"'
+add   = ["egress"]
+
+[[label]]
+tools = ["postgres.analyze_query_indexes"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["postgres.analyze_query_indexes"]
+when  = 'has(args.method) && args.method == "llm"'
+add   = ["egress"]
+
+[[label]]
+tools = ["postgres.analyze_db_health"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["postgres.get_top_queries"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["postgres.execute_sql"]
+add   = ["untrusted", "private", "write", "egress", "destructive"]

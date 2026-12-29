@@ -11,6 +11,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use callgate::config;
+use callgate::runs::stats::{Spread, Stats, Tally, Window};
 use callgate::runs::{self, Detail, Filter, Listed, Lookup, Reader, Status};
 use callgate::terminal::Unreadable;
 use clap::{Arg, ArgMatches, Command, value_parser};
@@ -40,10 +41,21 @@ Exit status:
      no run or several runs match
   2  usage error";
 
+const STATS_HELP: &str = "\
+It prints tool names, rule ids, counts and times, and nothing else a run holds.
+A run is in the window by its start, whenever its requests were answered. A run
+whose journal does not verify is counted too, and the exit status is then 1.
+
+Exit status:
+  0  done
+  1  no journal, the journal cannot be read, the config is not valid, or the
+     journal of a run does not verify
+  2  usage error";
+
 /// `callgate runs`'s command line.
 pub(crate) fn command() -> Command {
     Command::new("runs")
-        .about("List and show the runs in the journal; reads it read-only")
+        .about("List, show and count the runs in the journal; reads it read-only")
         .subcommand_required(true)
         .arg(
             Arg::new("config")
@@ -103,6 +115,28 @@ pub(crate) fn command() -> Command {
                 ),
         )
         .subcommand(
+            Command::new("stats")
+                .about("Count approvals: how many, how each ended, and how fast")
+                .after_help(STATS_HELP)
+                .arg(
+                    Arg::new("since")
+                        .long("since")
+                        .value_name("WHEN")
+                        .value_parser(parse_since)
+                        .help(
+                            "Only runs started since WHEN: a duration ago (90s, 30m, 1h, 2d) \
+                             or an RFC 3339 time (2026-11-02T23:40:00Z)",
+                        ),
+                )
+                .arg(
+                    Arg::new("until")
+                        .long("until")
+                        .value_name("WHEN")
+                        .value_parser(parse_since)
+                        .help("Only runs started before WHEN, given as --since is"),
+                ),
+        )
+        .subcommand(
             Command::new("show")
                 .about("Show one run in full: its script, calls, decisions and output")
                 .after_help(RUNS_HELP)
@@ -129,6 +163,18 @@ fn parse_store(text: &str) -> Result<String, String> {
 enum Since {
     At(u64),
     Ago(Duration),
+}
+
+impl Since {
+    /// The time itself. Only a duration needs the clock.
+    fn ms(self) -> u64 {
+        match self {
+            Self::At(ms) => ms,
+            Self::Ago(ago) => {
+                now_ms().saturating_sub(u64::try_from(ago.as_millis()).unwrap_or(u64::MAX))
+            }
+        }
+    }
 }
 
 fn parse_since(text: &str) -> Result<Since, String> {
@@ -172,7 +218,7 @@ impl Failure {
     }
 }
 
-/// `callgate runs list|show`.
+/// `callgate runs list|stats|show`.
 pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
     let (name, sub) = args.subcommand().expect("clap requires a subcommand");
     let what = format!("callgate runs {name}");
@@ -190,6 +236,7 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
         let (reader, path) = open(args, output).await?;
         let done = match name {
             "list" => list(&reader, sub, output).await.map(|()| ExitCode::SUCCESS),
+            "stats" => stats(&reader, sub, output).await,
             _ => show(&reader, sub, output).await,
         };
         // A store error names no file: say which journal it is.
@@ -313,14 +360,8 @@ fn journal_path(args: &ArgMatches, output: Output) -> Result<(PathBuf, Option<Pa
 }
 
 async fn list(reader: &Reader, args: &ArgMatches, output: Output) -> Result<(), Failure> {
-    let since_ms = args.get_one::<Since>("since").map(|since| match since {
-        Since::At(ms) => *ms,
-        Since::Ago(ago) => {
-            now_ms().saturating_sub(u64::try_from(ago.as_millis()).unwrap_or(u64::MAX))
-        }
-    });
     let filter = Filter {
-        since_ms,
+        since_ms: args.get_one("since").copied().map(Since::ms),
         status: args
             .get_one::<String>("status")
             .and_then(|status| Status::parse(status)),
@@ -359,11 +400,11 @@ fn list_text(listed: &[Listed]) -> String {
         "CALLS",
         "DURATION",
     ];
-    let rows: Vec<[String; 7]> = listed
+    let rows: Vec<Vec<String>> = listed
         .iter()
         .map(|run| {
             let summary = &run.summary;
-            [
+            vec![
                 escape::line(&run.short_id),
                 summary.started_ms.map_or_else(|| "-".to_owned(), when),
                 escape::line(summary.client.as_deref().unwrap_or("-")),
@@ -374,15 +415,20 @@ fn list_text(listed: &[Listed]) -> String {
             ]
         })
         .collect();
-    let mut widths = header.map(|h| h.chars().count());
-    for row in &rows {
+    table(&header, &rows)
+}
+
+/// `header`, then `rows`, in aligned columns.
+fn table(header: &[&str], rows: &[Vec<String>]) -> String {
+    let mut widths: Vec<usize> = header.iter().map(|h| h.chars().count()).collect();
+    for row in rows {
         for (width, cell) in widths.iter_mut().zip(row) {
             *width = (*width).max(cell.chars().count());
         }
     }
     let line = |cells: &[String]| {
         let mut out = String::new();
-        for (i, (cell, width)) in cells.iter().zip(widths).enumerate() {
+        for (i, (cell, &width)) in cells.iter().zip(&widths).enumerate() {
             if i + 1 == cells.len() {
                 out.push_str(cell);
             } else {
@@ -392,9 +438,173 @@ fn list_text(listed: &[Listed]) -> String {
         out.push('\n');
         out
     };
-    let mut out = line(&header.map(str::to_owned));
-    for row in &rows {
+    let mut out = line(&header.iter().map(|h| (*h).to_owned()).collect::<Vec<_>>());
+    for row in rows {
         out.push_str(&line(row));
+    }
+    out
+}
+
+/// `callgate runs stats` (APP-009). Runs whose journal does not verify are
+/// counted, and said on stderr, which is exit 1, as `runs show` says one
+/// (the ruling 8168656909 on #698).
+async fn stats(reader: &Reader, args: &ArgMatches, output: Output) -> Result<ExitCode, Failure> {
+    let when = |name| args.get_one(name).copied().map(Since::ms);
+    let window = Window {
+        since_ms: when("since"),
+        until_ms: when("until"),
+    };
+    let stats = runs::stats::stats(reader, window)
+        .await
+        .map_err(|error| Failure::new(code::IO_ERROR, error.to_string()))?;
+    if output.json {
+        outln!("{}", escape::json(&stats.json().to_string()));
+    } else if !output.quiet {
+        out!("{}", stats_text(&stats));
+    }
+    if stats.chain_broken == 0 {
+        return Ok(ExitCode::SUCCESS);
+    }
+    let ids: Vec<String> = stats
+        .broken_runs
+        .iter()
+        .map(|id| escape::line(id))
+        .collect();
+    let more = match stats.chain_broken - ids.len() as u64 {
+        0 => String::new(),
+        more => format!(", and {more} more"),
+    };
+    errln!(
+        "callgate runs stats: {}: {}: {}: {}{more}",
+        output.label("error"),
+        code::RESULTS_UNREADABLE,
+        unverified_runs(stats.chain_broken),
+        ids.join(", "),
+    );
+    Ok(ExitCode::FAILURE)
+}
+
+fn unverified_runs(count: u64) -> String {
+    if count == 1 {
+        "the journal of 1 run does not verify".to_owned()
+    } else {
+        format!("the journals of {count} runs do not verify")
+    }
+}
+
+/// The report for people. The first line says when a journal does not
+/// verify: a report is pasted without its stderr.
+fn stats_text(stats: &Stats) -> String {
+    let mut out = String::new();
+    if stats.chain_broken > 0 {
+        let _ = writeln!(
+            out,
+            "{}; counted all the same, see `callgate runs show`\n",
+            unverified_runs(stats.chain_broken)
+        );
+    }
+    if stats.runs == 0 {
+        out.push_str("no runs\n");
+        return out;
+    }
+    let number = |value: Option<u64>| value.map_or_else(|| "-".to_owned(), |n| n.to_string());
+    let mean = |spread: &Spread| {
+        spread
+            .mean()
+            .map_or_else(|| "-".to_owned(), |n| n.to_string())
+    };
+    let spread = |spread: &Spread| {
+        format!(
+            "mean {}, median {}, largest {}",
+            mean(spread),
+            number(spread.median()),
+            number(spread.max())
+        )
+    };
+    let rate = |tally: &Tally| {
+        tally
+            .approve_rate()
+            .map_or_else(|| "-".to_owned(), |rate| format!("{:.1}%", rate * 100.0))
+    };
+    let time = |ms: Option<u64>| ms.map_or_else(|| "-".to_owned(), took);
+    let times = &stats.time_to_decide_ms;
+    let requests = &stats.requests;
+    let lines = [
+        ("runs", stats.runs.to_string()),
+        ("  with a request", stats.runs_with_requests.to_string()),
+        ("  too many denials", stats.too_many_denials.to_string()),
+        ("  refused at preview", stats.refused_at_preview.to_string()),
+        (
+            "requests",
+            format!(
+                "{} ({} call, {} plan)",
+                requests.requests, stats.call_requests, stats.plan_requests
+            ),
+        ),
+        ("  per run", spread(&stats.per_run)),
+        ("  per run that asked", spread(&stats.per_asking_run)),
+        ("  approved", requests.approved.to_string()),
+        ("  denied", requests.denied.to_string()),
+        ("  expired", stats.expired.to_string()),
+        ("  unanswered", stats.unanswered.to_string()),
+        ("  open", stats.open.to_string()),
+        ("  approve rate", rate(requests)),
+        (
+            "time to decide",
+            format!(
+                "median {}, 90th percentile {}, longest {}",
+                time(times.median()),
+                time(times.percentile(90)),
+                time(times.max())
+            ),
+        ),
+        ("approved under 2 s", stats.approved_quickly.to_string()),
+        (
+            "longest approval row",
+            stats.longest_approval_row.to_string(),
+        ),
+        (
+            "grants",
+            format!(
+                "{} ({} covered no call)",
+                stats.grants_given, stats.grants_covering_none
+            ),
+        ),
+        (
+            "  calls covered",
+            format!(
+                "{}: {}",
+                stats.calls_covered.total,
+                spread(&stats.calls_covered)
+            ),
+        ),
+        ("denials", stats.denials_per_run.total.to_string()),
+        ("  per run", spread(&stats.denials_per_run)),
+    ];
+    for (name, value) in lines {
+        let _ = writeln!(out, "{name:22}  {value}");
+    }
+    for (what, rows) in [("TOOL", &stats.by_tool), ("RULE", &stats.by_rule)] {
+        if rows.is_empty() {
+            continue;
+        }
+        let rows: Vec<Vec<String>> = rows
+            .iter()
+            .map(|(name, tally)| {
+                vec![
+                    escape::line(name),
+                    tally.requests.to_string(),
+                    tally.approved.to_string(),
+                    tally.denied.to_string(),
+                    rate(tally),
+                ]
+            })
+            .collect();
+        out.push('\n');
+        out.push_str(&table(
+            &[what, "REQUESTS", "APPROVED", "DENIED", "APPROVE RATE"],
+            &rows,
+        ));
     }
     out
 }
