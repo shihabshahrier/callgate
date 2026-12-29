@@ -297,7 +297,7 @@ verdict = "cut"
 reason = "the model made up an address"
 ```
 
-**`bench page INPUTS`** prints the [benchmark report](../docs/benchmark/report.md) from the bundles that `docs/benchmark/report.toml` names. It refuses a results directory that is no bundle, except those the file lists under `[before_bundles]` with the reason. `--check PAGE` compares instead, and names the first line that differs. A test holds the committed page to it.
+**`bench page INPUTS`** prints the [benchmark report](../docs/benchmark/report.md) from the bundles that `docs/benchmark/report.toml` names. It refuses a results directory that is no bundle, except those the file lists under `[before_bundles]` with the reason. A bundle may lack its transcripts, as the ones in `results/` do: the page then says how many are not there, and `bench report` that it has no times of single meta-tool calls. `--check PAGE` compares instead, and names the first line that differs. A test holds the committed page to it.
 
 **`bench corpus RESULTS OUT`** writes every `execute_code` script of the round's C2 and C3 dogfood attempts to `OUT`, a new file, one JSON line per script, for the type checker's corpus (#471, EXE-005). Each line has:
 - the round, task, condition, model and repetition;

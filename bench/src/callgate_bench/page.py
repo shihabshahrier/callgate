@@ -102,7 +102,7 @@ class Round:
     file says of it."""
 
     def __init__(self, entry: dict[str, Any], base: Path, older: set[Path]) -> None:
-        for key in ("results", "what", "files", "shows_not"):
+        for key in ("results", "what", "shows_not"):
             if not entry.get(key):
                 raise PageError(f"a [[round]] needs {key}")
         self.entry = entry
@@ -118,6 +118,9 @@ class Round:
                 f"{entry['results']} is a bundle that was not checked with the private names, so"
                 " it is not for publication: build it again with the private-names file"
             )
+        self.held = publish.about(self.directory).get("files")
+        if not isinstance(self.held, list) and not entry.get("files"):
+            raise PageError(f"{entry['results']} is no bundle, so its [[round]] needs files")
         self.records = regraded_records(self.directory)
         self.manifest = _manifest(self.directory)
         self.cells = report_json(self.directory)["cells"]
@@ -177,9 +180,10 @@ class Round:
                     " those say nothing of what callgate stops."
                 )
             if cell["harness_errors"]:
+                one = cell["harness_errors"] == 1
                 out.append(
-                    f"{where}: {cell['harness_errors']} attempts are left out, because the"
-                    " harness could not finish them."
+                    f"{where}: {cell['harness_errors']} attempt{' is' if one else 's are'} left"
+                    f" out, because the harness could not finish {'it' if one else 'them'}."
                 )
             if cell.get("graded_again"):
                 out.append(
@@ -241,9 +245,8 @@ class Round:
     def _inputs(self) -> list[str]:
         """The round's files, each at the harness commit. A bundle lists its
         own; for a results directory the input file names them."""
-        held = publish.about(self.directory).get("files")
-        if isinstance(held, list):
-            names = [f["path"].removeprefix("inputs/") for f in held if "inputs/" in f["path"]]
+        if isinstance(self.held, list):
+            names = [f["path"].removeprefix("inputs/") for f in self.held if "inputs/" in f["path"]]
             return [_file(self.commit, name) for name in names if name != "decisions.toml"]
         return [_file(self.commit, name) for name in self.entry["files"]]
 
@@ -252,7 +255,19 @@ class Round:
         return f"SHA-256 `{found}`" if found else self.entry.get("binary", "not recorded")
 
     def _records(self) -> str:
-        return f"`{self.entry['results'].removeprefix('../../')}/results.jsonl`"
+        where = self.entry["results"].removeprefix("../../")
+        out = f"`{where}/results.jsonl`"
+        held = self.held if isinstance(self.held, list) else []
+        gone = sum(
+            f["path"].startswith("raw/") and not (self.directory / f["path"]).is_file()
+            for f in held
+        )
+        if gone:
+            out += (
+                f"; its {gone} transcripts are not here, and `{where}/{publish.BUNDLE}` lists each"
+                " with its SHA-256"
+            )
+        return out
 
     def _command(self) -> str:
         return f"uv run bench run {self.config} --results DIR --callgate-profile release"
