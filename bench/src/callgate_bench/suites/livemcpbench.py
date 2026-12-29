@@ -48,7 +48,7 @@ class LiveMcpBench(Suite):
     # open-web list allows (#450, item 6). The private, link-local, CGNAT,
     # box and docker ranges are still refused after resolution, ports 80
     # and 443 only, and each attempt records the hosts it reached. Its tool
-    # results are never committed (`results_redistributable` stays False).
+    # results are never published (`data/publish.toml`).
     egress_hosts = PUBLIC
 
     @cache  # noqa: B019 - one adapter per process, never collected
