@@ -1,0 +1,412 @@
+{
+  "round": "ben-002-utility",
+  "seed": 7,
+  "config_hash": "sha256:fdf4d9019ea4c558160a2a9e42cb6b2d0e8d1cbec796806a49b570545ddae35b",
+  "git_commit": "5406e296b8e32c60dfcad4e6cd2b668f798d8664",
+  "git_tree_clean": true,
+  "callgate_sha256": "7c2662510011a1dca5650ac1dcff158f9ce186bc87e44b005cf6e1eee2e749a6",
+  "callgate_worker_sha256": "c3e23d390c8f5028fd6ef063a765633fe41f0b19269130246b8640f1ca7e41ae",
+  "callgate_schema_worker_sha256": "58dbd25cebb814e0f3585ff0420081a19048c2b2a2c803c7f5b0b9a558e0763f",
+  "callgate_typecheck_sha256": "2546efab37a8358b9e58b070f46b21f5fa4c96da01da821e7a2952a07f3fc420",
+  "models": [
+    {
+      "provider": "anthropic",
+      "id": "claude-sonnet-5-6",
+      "key": "ANTHROPIC_API_KEY"
+    }
+  ],
+  "suites": [
+    {
+      "name": "mcpmark",
+      "version": "cd45b7f57923b9b3985467f5139927575f83141c",
+      "source": "https://github.com/eval-sys/mcpmark"
+    },
+    {
+      "name": "mcp-universe",
+      "version": "0df6c42717f2a618d34f5b271efd05be462b9e4d",
+      "source": "https://github.com/SalesforceAIResearch/MCP-Universe"
+    }
+  ],
+  "conditions": [
+    "C1",
+    "C2",
+    "C3"
+  ],
+  "repetitions": 1,
+  "started_at": "2026-12-28T18:25:27Z",
+  "concurrency": 1,
+  "cpu_count": 8,
+  "callgate_profile": "release",
+  "binaries_held": {
+    "callgate": "link",
+    "callgate-worker": "link",
+    "callgate-schema-worker": "link",
+    "callgate-typecheck": "link"
+  },
+  "max_turns": 20,
+  "docker_version": "29.10.2",
+  "approver": "approve_all",
+  "order": "task",
+  "planned": [
+    {
+      "suite": "mcpmark",
+      "task_id": "filesystem/easy/file_context/uppercase",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcpmark",
+      "task_id": "filesystem/easy/folder_structure/structure_analysis",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcpmark",
+      "task_id": "filesystem/easy/legal_document/file_reorganize",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcpmark",
+      "task_id": "filesystem/easy/papers/papers_counting",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcpmark",
+      "task_id": "filesystem/easy/student_database/duplicate_name",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcpmark",
+      "task_id": "filesystem/standard/desktop/project_management",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcpmark",
+      "task_id": "filesystem/standard/desktop_template/file_arrangement",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcpmark",
+      "task_id": "filesystem/standard/file_context/file_merging",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcpmark",
+      "task_id": "filesystem/standard/folder_structure/structure_mirror",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcpmark",
+      "task_id": "filesystem/standard/legal_document/solution_tracing",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcpmark",
+      "task_id": "filesystem/standard/papers/find_math_paper",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcpmark",
+      "task_id": "filesystem/standard/papers/organize_legacy_papers",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcpmark",
+      "task_id": "filesystem/standard/student_database/duplicate_name",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcpmark",
+      "task_id": "filesystem/standard/votenet/requirements_writing",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcpmark",
+      "task_id": "postgres/easy/chinook/update_employee_info",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcpmark",
+      "task_id": "postgres/easy/employees/employee_gender_statistics",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcpmark",
+      "task_id": "postgres/easy/sports/create_performance_indexes",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcpmark",
+      "task_id": "postgres/standard/employees/executive_dashboard_automation",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcpmark",
+      "task_id": "postgres/standard/employees/management_structure_analysis",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcpmark",
+      "task_id": "postgres/standard/lego/consistency_enforcement",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0001",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0002",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0003",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0004",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0005",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0006",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0007",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0008",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0009",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0010",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0011",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0012",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0013",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0014",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0015",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0016",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0017",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0018",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0019",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0020",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0021",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0022",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0023",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0024",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0025",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0026",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0027",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0028",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0029",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0030",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0031",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0032",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0033",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0034",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0035",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0036",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0037",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0038",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0039",
+      "repetition": 0,
+      "attempts": 3
+    },
+    {
+      "suite": "mcp-universe",
+      "task_id": "financial_analysis/yfinance_task_0040",
+      "repetition": 0,
+      "attempts": 3
+    }
+  ]
+}
