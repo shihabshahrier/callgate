@@ -365,7 +365,12 @@ fn read_events(text: &str, mode: Mode) -> Result<Read, YamlShape> {
             line: error.marker().line(),
             column: error.marker().col() + 1,
         })?;
-        if !span.is_empty() {
+        // An empty value (`k:` or `-` with nothing after it) is a scalar
+        // with an empty span, marked on its own line, so its line is its
+        // entry's too. The other empty spans, the ends of collections and
+        // documents, are marked at the next token, which can be on the
+        // next entry's line (the fuzz run of #718, ruling 8180033813).
+        if !span.is_empty() || matches!(event, Event::Scalar(..)) {
             last_end = last_end.max(span.end.index());
         }
         let place = Place::of(&stack);
