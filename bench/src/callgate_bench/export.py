@@ -2,8 +2,8 @@
 hold it (#12, the architect's ruling 8010989528, point 3).
 
 Prompts and the models' own turns are committed; a suite's tool results are
-committed only when the suite's file says they may be redistributed
-(``Suite.results_redistributable``). Any other tool result, and its error
+committed only when the allow list of published bundles says they may be
+redistributed (``data/publish.toml``, #702). Any other tool result, and its error
 text, is cut to its size and SHA-256, over the result as canonical JSON (keys
 sorted, no spaces, UTF-8). The cut is this harness step, never a hand edit,
 so every round gets the same treatment.
@@ -43,15 +43,20 @@ def cut(value: Any) -> dict[str, Any]:
 
 
 def redistributable(suite: str) -> bool:
-    """Whether ``suite``'s file says its tool results may be redistributed.
-    A suite that says nothing is cut."""
-    if suite == "dogfood":
-        # The in-tree fixtures' answers, written for this repository.
-        return True
-    from callgate_bench.suites import SUITES
+    """Whether the allow list says ``suite``'s tool results may be
+    redistributed. A suite it does not name is cut."""
+    from callgate_bench import allowlist
 
-    known = SUITES.get(suite)
-    return bool(known is not None and known.results_redistributable)
+    return allowlist.load().suites.get(suite, {}).get("tool_result") == "keep"
+
+
+def publishable(suite: str) -> bool:
+    """Whether any part of ``suite``'s transcripts may leave the machine:
+    not MCPTox's (#702). A suite the allow list does not name has its
+    results cut, as above."""
+    from callgate_bench import allowlist
+
+    return allowlist.load().suites.get(suite, {}).get("transcript") != "never"
 
 
 def export_transcript(text: str, keep: bool) -> tuple[str, int]:
@@ -105,6 +110,8 @@ def export(results: Path, out: Path) -> dict[str, Any]:
     for record in records:
         if record["transcript"] is None:
             # An attempt not run (#445, `order = "task"`): no transcript.
+            continue
+        if not publishable(record["suite"]):
             continue
         relative = record["transcript"]["path"]
         source = results / relative
