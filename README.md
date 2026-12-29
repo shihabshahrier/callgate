@@ -71,7 +71,7 @@ callgate runs on Linux and macOS. Windows comes after v0.1 ([#617](https://githu
 pipx install callgate-mcp
 ```
 
-This installs `callgate`, `callgate-worker`, `callgate-schema-worker` and `callgate-typecheck` side by side, with `callgate` on your `PATH`: `callgate-worker` runs scripts, `callgate-schema-worker` compiles tool schemas, and `callgate-typecheck` checks a script before it runs. `cargo install --locked callgate-cli callgate-schema` installs the same four from crates.io. The npm package, the Homebrew formula and the shell installer are not published yet.
+This installs `callgate`, `callgate-worker`, `callgate-schema-worker` and `callgate-typecheck` side by side, with `callgate` on your `PATH`: `callgate-worker` runs scripts, `callgate-schema-worker` compiles tool schemas, and `callgate-typecheck` checks a script before it runs. If your shell then says `callgate: command not found`, run `pipx ensurepath` and open a new shell. Once published, `cargo install --locked callgate-cli callgate-schema` installs the same four from crates.io, and so do the npm package, the Homebrew formula and the shell installer; none of them is published yet.
 
 **2. Choose where the config lives:** your user config directory, so that `check`, `doctor` and every client find it from any directory.
 
@@ -80,8 +80,10 @@ case "$(uname)" in
   Darwin) dir="$HOME/Library/Application Support/callgate" ;;
   *) dir="$HOME/.config/callgate" ;;
 esac
-mkdir -p "$dir"
+mkdir -p -m 700 "$dir"
 ```
+
+Only you can open it (`-m 700`): callgate refuses a directory of its own that others can read, and on macOS this one also holds the journal.
 
 **3. Import your servers.** `callgate init` reads your MCP clients' configs (Claude Code, Cursor, Claude Desktop, Codex and VS Code), moves each literal token into a secret store, writes the config, pins every tool it finds in `callgate.lock` beside it, and points each client at callgate, keeping a backup of every file it changes. `--dry-run` shows what it would do and changes nothing:
 

@@ -81,12 +81,15 @@ fn quickstart(dir: &Path, html: &str, extra: &[&str]) -> Run {
     fs::write(dir.join("server.py"), SERVER).expect("the stand-in");
     let page = dir.join("quickstart.html");
     fs::write(&page, html).expect("the page");
+    // These rows install nothing, so they run "from the index": without
+    // `--wheels` or `--from-index` the runner refuses to start.
     let mut args = vec![
         "quickstart".to_string(),
         "--page".into(),
         page.display().to_string(),
         "--mock".into(),
         "/bin/true".into(),
+        "--from-index".into(),
     ];
     args.extend(extra.iter().map(|a| a.to_string()));
     let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
@@ -282,8 +285,226 @@ fn dx_003_the_quickstart_gives_the_client_the_mock_as_an_absolute_path() {
         (None, &import),
         (Some("client"), SHOWS_THE_RUN),
     ]);
-    let run = quickstart_from(dir.path(), &html, &["--mock", "mock"]);
+    let run = quickstart_from(dir.path(), &html, &["--mock", "mock", "--from-index"]);
     assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+}
+
+/// A stand-in for `callgate serve` that misbehaves as `MODE` says (the
+/// architect's source read of e7f53fea, 8181428499, point 3):
+/// `refuse-initialize` answers `initialize` with an error, `old-revision`
+/// with `2024-11-05`, `needs-2025-11-25` answers the call `ok` only when the
+/// client offered `2025-11-25`, and `record-env` writes its `TMPDIR` to
+/// `env.txt` beside it. In the two refusing modes it never answers the
+/// call, and sleeps on after its input ends, as a server that does not
+/// exit would: the runner must end it.
+const ODD_SERVER: &str = r#"
+import json, os, sys, time
+mode = sys.argv[1]
+here = os.path.dirname(os.path.abspath(__file__))
+offered = None
+for line in sys.stdin:
+    message = json.loads(line)
+    if "id" not in message:
+        continue
+    if message["method"] == "initialize":
+        offered = message["params"]["protocolVersion"]
+        if mode == "record-env":
+            with open(os.path.join(here, "env.txt"), "w") as f:
+                f.write(os.environ.get("TMPDIR", ""))
+        if mode == "refuse-initialize":
+            print(json.dumps({"jsonrpc": "2.0", "id": message["id"],
+                              "error": {"code": -32602, "message": "no"}}), flush=True)
+            continue
+        version = "2024-11-05" if mode == "old-revision" else offered
+        result = {"protocolVersion": version, "capabilities": {"tools": {}},
+                  "serverInfo": {"name": "odd", "version": "0"}}
+    elif message["method"] == "tools/call":
+        if mode in ("refuse-initialize", "old-revision"):
+            continue
+        ok = mode != "needs-2025-11-25" or offered == "2025-11-25"
+        result = {"content": [{"type": "text", "text": "ok" if ok else "wrong revision"}],
+                  "isError": False}
+    else:
+        result = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
+while mode in ("refuse-initialize", "old-revision"):
+    time.sleep(1)
+"#;
+
+/// The block that points the client at [`ODD_SERVER`] in `mode`.
+fn import_odd(dir: &Path, mode: &str) -> String {
+    fs::write(dir.join("odd.py"), ODD_SERVER).expect("the odd stand-in");
+    format!(
+        "printf '%s' '{{\"mcpServers\": {{\"callgate\": {{\"command\": \"python3\", \
+         \"args\": [\"{}\", \"{mode}\"]}}}}}}' > \"$HOME/.claude.json\"\n",
+        dir.join("odd.py").display()
+    )
+}
+
+/// Whether a process started from `dir`'s odd stand-in is still running;
+/// any such process is then ended, so a failing row leaves none behind.
+fn odd_left(dir: &Path) -> bool {
+    let pattern = dir.join("odd.py").display().to_string();
+    let left = Command::new("pgrep")
+        .args(["-f", &pattern])
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if left {
+        let _ = Command::new("pkill").args(["-f", &pattern]).status();
+    }
+    left
+}
+
+#[test]
+fn dx_003_the_quickstart_refuses_to_start_without_wheels_or_from_index() {
+    // Point 1: without `--wheels`, block 1 would install from the real
+    // index. The runner refuses unless `--from-index` says so.
+    let dir = tempfile::tempdir().expect("a directory");
+    fs::write(dir.path().join("server.py"), SERVER).expect("the stand-in");
+    let page = dir.path().join("quickstart.html");
+    fs::write(&page, page_of_three(dir.path())).expect("the page");
+    let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["quickstart", "--page"])
+        .arg(&page)
+        .args(["--mock", "/bin/true"])
+        .output()
+        .expect("run xtask");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("--wheels") && stderr.contains("--from-index"),
+        "{stderr}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("install block"),
+        "a block ran"
+    );
+}
+
+/// A page of three blocks: an install, the import, and the client's call.
+fn page_of_three(dir: &Path) -> String {
+    page(&[
+        (None, "echo installed\n"),
+        (None, &import(dir, "ok")),
+        (Some("client"), SHOWS_THE_RUN),
+    ])
+}
+
+/// [`quickstart`] with the runner given `limit` to end: a runner that waits
+/// on a `serve` that never exits is killed there, and the row fails saying
+/// so, rather than hanging.
+#[cfg(unix)]
+fn quickstart_within(dir: &Path, html: &str, limit: std::time::Duration) -> Run {
+    fs::write(dir.join("server.py"), SERVER).expect("the stand-in");
+    let page = dir.join("quickstart.html");
+    fs::write(&page, html).expect("the page");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["quickstart", "--page"])
+        .arg(&page)
+        .args(["--mock", "/bin/true", "--from-index"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("run xtask");
+    let deadline = std::time::Instant::now() + limit;
+    while std::time::Instant::now() < deadline {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let ended = matches!(child.try_wait(), Ok(Some(_)));
+    if !ended {
+        let _ = child.kill();
+        // The stand-in it left: ended too, so the row leaves nothing.
+        let _ = odd_left(dir);
+    }
+    let output = child.wait_with_output().expect("xtask's output");
+    assert!(
+        ended,
+        "the runner did not end within {limit:?}: it waits on a serve it did not end"
+    );
+    Run {
+        code: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+/// What the runner is given to end in the refusing rows: serve's 10 s to
+/// exit, and room.
+#[cfg(unix)]
+const ENDS_WITHIN: std::time::Duration = std::time::Duration::from_secs(45);
+
+#[cfg(unix)]
+#[test]
+fn dx_003_the_quickstart_fails_on_a_refused_initialize_and_ends_serve() {
+    // Point 3 (a) and (c): an `initialize` answered with an error fails the
+    // run, naming it, and the `serve` it started is not left running.
+    let dir = tempfile::tempdir().expect("a directory");
+    let html = page(&[
+        (None, "echo installed\n"),
+        (None, &import_odd(dir.path(), "refuse-initialize")),
+        (Some("client"), SHOWS_THE_RUN),
+    ]);
+    let run = quickstart_within(dir.path(), &html, ENDS_WITHIN);
+    let left = odd_left(dir.path());
+    fails(&run, "refused the client's initialize");
+    assert!(!left, "the stand-in for serve is still running");
+}
+
+#[cfg(unix)]
+#[test]
+fn dx_003_the_quickstart_fails_on_a_server_of_another_revision() {
+    // Point 3 (c): `initialize` answered with a revision the client did not
+    // offer fails the run, naming it.
+    let dir = tempfile::tempdir().expect("a directory");
+    let html = page(&[
+        (None, "echo installed\n"),
+        (None, &import_odd(dir.path(), "old-revision")),
+        (Some("client"), SHOWS_THE_RUN),
+    ]);
+    let run = quickstart_within(dir.path(), &html, ENDS_WITHIN);
+    let left = odd_left(dir.path());
+    fails(&run, "2024-11-05");
+    assert!(!left, "the stand-in for serve is still running");
+}
+
+#[cfg(unix)]
+#[test]
+fn dx_003_the_quickstart_client_offers_2025_11_25() {
+    // Point 3 (c): the client offers 2025-11-25, a revision interface.md
+    // lists for the client side.
+    let dir = tempfile::tempdir().expect("a directory");
+    let html = page(&[
+        (None, "echo installed\n"),
+        (None, &import_odd(dir.path(), "needs-2025-11-25")),
+        (Some("client"), SHOWS_THE_RUN),
+    ]);
+    let run = quickstart(dir.path(), &html, &[]);
+    let left = odd_left(dir.path());
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    assert!(!left, "the stand-in for serve is still running");
+}
+
+#[cfg(unix)]
+#[test]
+fn dx_003_the_quickstart_gives_serve_a_tmpdir_in_the_temporary_home() {
+    // Point 3 (b): `serve` gets a TMPDIR inside the temporary home, as the
+    // blocks do, so its workers' scratch stays there.
+    let dir = tempfile::tempdir().expect("a directory");
+    let html = page(&[
+        (None, "echo installed\n"),
+        (None, &import_odd(dir.path(), "record-env")),
+        (Some("client"), SHOWS_THE_RUN),
+    ]);
+    let run = quickstart(dir.path(), &html, &[]);
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    let tmpdir = fs::read_to_string(dir.path().join("env.txt")).unwrap_or_default();
+    assert!(
+        tmpdir.contains("callgate-quickstart-") && tmpdir.ends_with("/tmp"),
+        "serve's TMPDIR: {tmpdir:?}"
+    );
 }
 
 fn workspace_root() -> PathBuf {

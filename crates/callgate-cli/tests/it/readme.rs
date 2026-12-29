@@ -21,8 +21,14 @@
 //!   block adds the journal key's);
 //! - "Restart the client": the client entry `init` wrote is started as the
 //!   client would, and one call goes through it;
-//! - `runs show <ID>`, which the README names after its last block, is not
-//!   a step of it.
+//! - `runs show <ID>`, which the README names after its last block, runs
+//!   with the id `runs list --json` gives, as the prose says to (the
+//!   architect's source read of e7f53fea, 8181428499, point 4).
+//!
+//! The config directory is the one the `case` block chooses on the system
+//! the row runs on: so on macOS, where it is also the journal's directory,
+//! the row holds that the page leaves it the user's alone (point 6 of
+//! 8181741435).
 //!
 //! The client is Claude Code, whose one server is a testkit mock named
 //! `github` with the README rule's tools; its token is a literal in the
@@ -168,9 +174,24 @@ impl Machine {
         }
     }
 
-    /// The config directory the README's `case` block chooses on Linux.
+    /// The config directory the README's `case` block chooses on this
+    /// system.
     fn dir(&self) -> PathBuf {
-        self.home.join(".config/callgate")
+        if cfg!(target_os = "macos") {
+            self.home.join("Library/Application Support/callgate")
+        } else {
+            self.home.join(".config/callgate")
+        }
+    }
+
+    /// callgate's data directory, where the journal is: on macOS the config
+    /// directory itself.
+    fn data(&self) -> PathBuf {
+        if cfg!(target_os = "macos") {
+            self.dir()
+        } else {
+            self.home.join(".local/share/callgate")
+        }
     }
 
     /// `~/` or `"$dir/…"` in a README path, on this machine.
@@ -457,7 +478,7 @@ async fn jrn_001_the_readme_quickstart_passes_doctor_under_umask_002() {
             .mode()
             & 0o777
     };
-    let data = machine.home.join(".local/share/callgate");
+    let data = machine.data();
     assert_eq!(mode(&data), 0o700, "{}", data.display());
     let journal = data.join("callgate-journal.db");
     assert_eq!(mode(&journal), 0o600, "{}", journal.display());
@@ -744,35 +765,42 @@ async fn quickstart_runs(mut machine: Machine) -> Machine {
                     done.push("runs list");
                     continue;
                 }
-                if line.starts_with("callgate runs show") {
-                    let list = machine.json("callgate runs list", "callgate runs list");
-                    let id = list["runs"][0]["id"]
-                        .as_str()
-                        .unwrap_or_else(|| fail(line, "no run to show", &list.to_string()))
-                        .to_owned();
-                    let line = line.replace("<ID>", &id);
-                    let stdout = machine.step(&line, 0);
-                    if !stdout.contains("github.list_issues") || !stdout.contains("allow") {
-                        fail(&line, "does not show the allowed call", &stdout);
-                    }
-                    let show = machine.json(&line, "callgate runs show");
-                    let call = &show["calls"][0];
-                    if keys(&show) != ["calls", "chain", "output", "run"]
-                        || call["tool"] != "github.list_issues"
-                        || call["decision"]["verdict"] != "allow"
-                        || call["decision"]["rules"] != json!(["read-issues"])
-                    {
-                        fail(&line, "its --json form", &show.to_string());
-                    }
-                    done.push("runs show");
-                    continue;
-                }
             }
             // Any other line (the journal key's `printf`, `chmod`) must
             // succeed as written.
             machine.step(line, 0);
         }
     }
+
+    // "`callgate runs show <ID>` shows one run, call by call": the prose
+    // after the last block, run with the id `runs list --json` gives.
+    let readme =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md"))
+            .expect("README.md");
+    let line = "callgate runs show <ID>";
+    if !readme.contains(&format!("`{line}`")) {
+        fail(line, "the README no longer names it", "");
+    }
+    let list = machine.json("callgate runs list", "callgate runs list");
+    let id = list["runs"][0]["id"]
+        .as_str()
+        .unwrap_or_else(|| fail(line, "no run to show", &list.to_string()))
+        .to_owned();
+    let line = line.replace("<ID>", &id);
+    let stdout = machine.step(&line, 0);
+    if !stdout.contains("github.list_issues") || !stdout.contains("allow") {
+        fail(&line, "does not show the allowed call", &stdout);
+    }
+    let show = machine.json(&line, "callgate runs show");
+    let call = &show["calls"][0];
+    if keys(&show) != ["calls", "chain", "output", "run"]
+        || call["tool"] != "github.list_issues"
+        || call["decision"]["verdict"] != "allow"
+        || call["decision"]["rules"] != json!(["read-issues"])
+    {
+        fail(&line, "its --json form", &show.to_string());
+    }
+    done.push("runs show");
 
     // Criterion 1: every step is in the README, in this order.
     let wanted = [
@@ -784,6 +812,7 @@ async fn quickstart_runs(mut machine: Machine) -> Machine {
         "rule",
         "call",
         "runs list",
+        "runs show",
     ];
     assert_eq!(
         done, wanted,
@@ -818,9 +847,7 @@ async fn quickstart_runs(mut machine: Machine) -> Machine {
             leaks.push(file.display().to_string());
         }
     }
-    let journal = machine
-        .home
-        .join(".local/share/callgate/callgate-journal.db");
+    let journal = machine.data().join("callgate-journal.db");
     assert!(journal.exists(), "no journal at {}", journal.display());
     assert!(leaks.is_empty(), "the token is in:\n{}", leaks.join("\n"));
     machine
