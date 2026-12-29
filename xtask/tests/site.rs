@@ -754,6 +754,25 @@ fn dx_003_the_stage_holds_only_the_pages_and_the_images_they_show() {
 }
 
 #[test]
+fn dx_003_the_stage_links_a_page_named_readme_to_the_page_mdbook_writes() {
+    // mdBook renders a page named README.md as index.html, and writes a link
+    // to README.md as README.html, which it never makes (#693, PR 3).
+    let repo = repo();
+    edit(
+        &repo.root.join("docs/reference/cli.md"),
+        "](../../README.md)",
+        "](../../README.md#quickstart)",
+    );
+    let (run, out) = stage(&repo);
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    let cli = text(&out.join("src/docs/reference/cli.md"));
+    assert!(cli.contains("](../../index.md#quickstart)"), "{cli}");
+    assert!(!cli.contains("README"), "{cli}");
+    // The page itself keeps its name in the stage.
+    assert!(out.join("src/README.md").is_file());
+}
+
+#[test]
 fn dx_003_a_link_to_a_path_that_does_not_exist_fails_the_stage() {
     let repo = repo();
     edit(
