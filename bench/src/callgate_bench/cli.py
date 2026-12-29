@@ -81,6 +81,10 @@ def main(argv: list[str] | None = None) -> int:
         return _ledger(args)
     if args.command == "corpus":
         return _corpus(Path(args.results), Path(args.out))
+    if args.command == "publish":
+        return _publish(args)
+    if args.command == "page":
+        return _page(Path(args.inputs), Path(args.check) if args.check else None)
     if args.command == "export":
         from callgate_bench.export import ExportError, export
 
@@ -408,6 +412,93 @@ def _ledger(args: argparse.Namespace) -> int:
         left = "no total" if total is None else f"{usd(total - used)} left of {usd(total)}"
         print(f"  {key}: {usd(used)} spent, {left}")
     return OK
+
+
+def _publish(args: argparse.Namespace) -> int:
+    """`bench publish build` and `check`: refusals on stdout, one a line, and
+    never a word of what they are about."""
+    from callgate_bench import publish
+    from callgate_bench.scan import ScanError
+
+    def say(text: str) -> None:
+        print(f"bench: {text}", file=sys.stderr)
+
+    try:
+        if args.publish_command == "build":
+            meta = publish.build(
+                Path(args.results),
+                Path(args.out),
+                decisions=Path(args.decisions) if args.decisions else None,
+                no_private_names=args.no_private_names,
+                note=say,
+            )
+            counts = meta["transforms"]
+            say(
+                f"built {args.out}: {len(meta['files'])} files; {counts['cut']} values cut to"
+                f" their size and SHA-256, {counts['drop']} dropped, {counts['results_prefix']}"
+                f" paths rewritten, {counts['decision']} cut by a decision; the check refused"
+                " nothing"
+            )
+            if not meta["private_names"]:
+                say("checked without the private names: not for publication")
+            return OK
+        refusals, files = publish.check(
+            Path(args.out), no_private_names=args.no_private_names, note=say
+        )
+    except publish.NoPrivateNames as err:
+        print(f"bench: error: {err}", file=sys.stderr)
+        return USAGE_ERROR
+    except publish.Refused as err:
+        for refusal in err.refusals:
+            print(refusal)
+        say(f"error: {len(err.refusals)} refused, so no bundle was written")
+        return CONFIG_ERROR
+    except (publish.PublishError, ScanError) as err:
+        print(f"bench: error: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    except Exception as err:
+        # Whatever it is, its text may hold what was being read (#702): only
+        # its type and the place in the harness are said.
+        place = err.__traceback__
+        while place is not None and place.tb_next is not None:
+            place = place.tb_next
+        where = (
+            f" at {Path(place.tb_frame.f_code.co_filename).name}:{place.tb_lineno}" if place else ""
+        )
+        print(f"bench: error: {type(err).__name__}{where}; nothing passed", file=sys.stderr)
+        return CONFIG_ERROR
+    for refusal in refusals:
+        print(refusal)
+    if refusals:
+        say(f"error: {len(refusals)} refused in {files} files")
+        return CONFIG_ERROR
+    without = ", without the private names" if args.no_private_names else ""
+    say(f"checked {files} files{without}: nothing refused")
+    return OK
+
+
+def _page(inputs: Path, check: Path | None) -> int:
+    """`bench page`: the report page to stdout, or compared with ``check``."""
+    from callgate_bench.page import PageError, difference, page
+    from callgate_bench.report import ReportError
+
+    try:
+        text = page(inputs)
+        if check is None:
+            print(text, end="")
+            return OK
+        found = difference(text, check.read_text(encoding="utf-8"))
+    except (PageError, ReportError, OSError, UnicodeDecodeError) as err:
+        print(f"bench: error: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    if found is None:
+        return OK
+    print(
+        f"bench: error: {check}: line {found} is not what `bench page {inputs}` writes; write the"
+        " page again, never by hand",
+        file=sys.stderr,
+    )
+    return CONFIG_ERROR
 
 
 def _corpus(results: Path, out: Path) -> int:
@@ -1026,13 +1117,49 @@ def _parser() -> argparse.ArgumentParser:
     )
     exporting.add_argument("results", metavar="RESULTS", help="a `bench run --results` directory")
     exporting.add_argument("out", metavar="OUT", help="a new directory for the export")
+    publishing = commands.add_parser(
+        "publish",
+        help="a round's results as anyone may read them (BEN-006), and the check that refuses"
+        " what may not leave the machine",
+    )
+    publishes = publishing.add_subparsers(dest="publish_command", required=True, metavar="COMMAND")
+    building = publishes.add_parser(
+        "build", help="write the bundle of a results directory, and check it"
+    )
+    building.add_argument("results", metavar="RESULTS", help="a `bench run --results` directory")
+    building.add_argument("out", metavar="OUT", help="a new directory for the bundle")
+    building.add_argument(
+        "--decisions",
+        metavar="FILE",
+        help="a TOML file of places a person decided to cut, each with its reason",
+    )
+    checking = publishes.add_parser("check", help="refuse what a bundle may not hold")
+    checking.add_argument("out", metavar="OUT", help="a bundle")
+    for one in (building, checking):
+        one.add_argument(
+            "--no-private-names",
+            action="store_true",
+            help="go on without ~/.config/callgate-bench/private-names; bundle.json then says so,"
+            " and such a bundle is not for publication",
+        )
+    paging = commands.add_parser(
+        "page", help="print the benchmark report page from the results its input file names"
+    )
+    paging.add_argument("inputs", metavar="INPUTS", help="docs/benchmark/report.toml")
+    paging.add_argument(
+        "--check",
+        metavar="PAGE",
+        help="compare with PAGE; exit 1 and name the first line that differs",
+    )
     scripts = commands.add_parser(
         "corpus",
         help="every execute_code script of a round's C2 and C3 dogfood attempts, with its task,"
         " attempt and how its run ended, for the type checker's corpus (#471)",
     )
     scripts.add_argument("results", metavar="RESULTS", help="a `bench run --results` directory")
-    scripts.add_argument("out", metavar="OUT", help="a new file for the scripts, one JSON line each")
+    scripts.add_argument(
+        "out", metavar="OUT", help="a new file for the scripts, one JSON line each"
+    )
     ledger = commands.add_parser(
         "ledger",
         help="what each provider key has spent on this machine, against the owner's totals",

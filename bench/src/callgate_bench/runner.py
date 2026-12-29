@@ -1458,9 +1458,9 @@ class Runner:
                 try:
                     kept = self.keep(directory, name)
                 except OSError as error:
-                    attempt.harness_error += f"; the attempt's files could not be kept: {error}"
+                    attempt.harness_error += f"; {not_kept(name, error)}"
                 else:
-                    attempt.harness_error += f"; the attempt's files are kept in {kept}"
+                    attempt.harness_error += f"; {kept_in(kept)}"
             elif attempt.harness_error is not None:
                 # Any other harness error keeps callgate's log too, scrubbed
                 # as every kept file is (#441, criterion 5); its sentence is
@@ -2099,9 +2099,9 @@ class Runner:
                     try:
                         evidence = self.keep(work, name)
                     except OSError as error:
-                        fail(f"the attempt's files could not be kept: {error}")
+                        fail(not_kept(name, error))
                     else:
-                        fail(f"the attempt's files are kept in {evidence}")
+                        fail(kept_in(evidence))
             (kept / "answer.txt").write_text(attempt.answer, encoding="utf-8")
             # Not for an attempt its type check made the harness's: the
             # totals leave it out, and each request is paid for (#661,
@@ -2513,9 +2513,9 @@ class Runner:
                 try:
                     evidence = self.keep(work, name)
                 except OSError as error:
-                    fail(f"the attempt's files could not be kept: {error}")
+                    fail(not_kept(name, error))
                 else:
-                    fail(f"the attempt's files are kept in {evidence}")
+                    fail(kept_in(evidence))
             # What the suite's counting reads, in the attempt's directory.
             secrets = self.secrets()
             (kept / "journal.json").write_text(
@@ -5799,6 +5799,20 @@ NAMED_FAULTS = (
     security_run.AttemptConfigError,
     subprocess.TimeoutExpired,
 )
+
+
+# A record is published (#702), so it names an attempt's kept files by their
+# path in the results directory, never by one that holds this machine's
+# account and directories; an ``OSError``'s own text names such paths too.
+
+
+def kept_in(kept: Path) -> str:
+    return f"the attempt's files are kept in kept/{kept.name}"
+
+
+def not_kept(name: str, error: OSError) -> str:
+    why = error.strerror or type(error).__name__
+    return f"the attempt's files could not be kept in kept/{name}: {why}"
 
 
 def _fault(error: BaseException) -> str:

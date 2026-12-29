@@ -1,0 +1,957 @@
+"""``bench publish build RESULTS OUT`` and ``bench publish check OUT``: a
+round's results as anyone may read them, and the check that refuses what may
+not leave the machine (BEN-006, #702; the design is 8167424070 there, as
+ruled in 8167471424).
+
+A bundle holds ``results.jsonl``, ``manifest.json``, the grades given again,
+each attempt's transcript, the round's own files as they were at its harness
+commit (``inputs/``) and ``bundle.json``, which lists every file with its
+hash. What a value may be is ``data/publish.toml``'s to say (``allowlist``);
+what no text may hold is ``scan``'s. ``build`` applies the list and then runs
+``check`` over what it wrote: a refusal leaves no bundle.
+
+A refusal names a place and a rule, never the text it is about: that text may
+be the secret. A name taken from the data (a field, a file) is shown only
+when it is a plain name that breaks no rule itself.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import tomllib
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from callgate_bench import allowlist, security, security_run
+from callgate_bench.allowlist import AllowList, Walk, is_cut, uncut
+from callgate_bench.export import cut
+from callgate_bench.keys import keys_file
+from callgate_bench.ledger import record_identity
+from callgate_bench.results import invalid_at
+from callgate_bench.scan import (
+    Scanner,
+    private_names_file,
+    read_key_values,
+    read_private_names,
+)
+
+BUNDLE = "bundle.json"
+MANIFEST = "manifest.json"
+RECORDS = "results.jsonl"
+REGRADES = "regrade.jsonl"
+GRADED_AGAIN = "graded-again.jsonl"
+INPUTS = "inputs/"
+DECISIONS = INPUTS + "decisions.toml"
+VERSION = 1
+
+# The most a file of a bundle may hold; one over it was not read.
+MAX_FILE_BYTES = 256 * 1024 * 1024
+
+BENCH = Path(__file__).resolve().parents[2]
+_COMMIT = re.compile(r"[0-9a-f]{40}")
+_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_TAME_NAME = re.compile(r"[A-Za-z_$][A-Za-z0-9_.$-]{0,63}")
+_TAME_FILE = re.compile(r"[A-Za-z0-9._/-]{1,300}")
+_STEP = re.compile(r"\.?([^.\[\]]+)|\[(\d+)\]")
+
+
+class PublishError(ValueError):
+    """The bundle cannot be built, or not checked. The message holds no text
+    of a results file, of the keys file or of the private-names file."""
+
+
+class NoPrivateNames(PublishError):
+    """There is no private-names file, and nothing said to go on without."""
+
+
+@dataclass(frozen=True, order=True)
+class Refusal:
+    file: str
+    line: int
+    path: str
+    rule: str
+
+    def __str__(self) -> str:
+        return f"{self.file}:{self.line}: {self.path}: {self.rule}"
+
+
+class Refused(PublishError):
+    """What the check of a new bundle refused."""
+
+    def __init__(self, refusals: list[Refusal]) -> None:
+        super().__init__(f"{len(refusals)} refused")
+        self.refusals = refusals
+
+
+# --- reading ---------------------------------------------------------------------
+
+
+def _no_constant(name: str) -> Any:
+    raise ValueError("not a JSON number")
+
+
+def _no_key_twice(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("a key twice")
+    return out
+
+
+def _json(text: str) -> Any:
+    """``text`` as strict JSON; a ``ValueError`` that holds none of it."""
+    try:
+        value = json.loads(text, parse_constant=_no_constant, object_pairs_hook=_no_key_twice)
+        # What cannot be written again (a lone surrogate) is not text either.
+        json.dumps(value, ensure_ascii=False).encode("utf-8")
+        return value
+    except (ValueError, RecursionError):
+        raise ValueError("not JSON") from None
+
+
+def _lines(text: str) -> Iterator[tuple[int, str]]:
+    for number, line in enumerate(text.split("\n"), start=1):
+        if line.strip():
+            yield number, line
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+@dataclass
+class Private:
+    """What the scan compares with and never prints."""
+
+    names: list[str] = field(default_factory=list)
+    keys: list[str] = field(default_factory=list)
+    has_names: bool = False
+    has_keys: bool = False
+
+
+def private(*, no_private_names: bool, note: Callable[[str], None] = lambda text: None) -> Private:
+    """What the scan compares with. ``note`` is told when there is no keys
+    file, the usual state of a machine between rounds."""
+    out = Private()
+    names = private_names_file()
+    if not no_private_names:
+        if not os.path.lexists(names):
+            raise NoPrivateNames(
+                f"there is no private-names file at {names} (one name a line: hosts, accounts and"
+                " projects no bundle may hold); write it, or give --no-private-names"
+            )
+        out.names = read_private_names(names)
+        out.has_names = True
+    if os.path.lexists(keys_file()):
+        out.keys = read_key_values(keys_file())
+        out.has_keys = True
+    # A key only the environment holds is compared too.
+    known = re.compile(r"[A-Z0-9_]*API_KEY")
+    held = [v for k, v in os.environ.items() if known.fullmatch(k) and len(v) >= 8]
+    out.keys += held
+    if not out.has_keys:
+        note(
+            "no keys file: compared with the shapes of keys"
+            + (
+                " and the keys in the environment, and with no value of keys.env"
+                if held
+                else " only, and with no key's value"
+            )
+        )
+    return out
+
+
+# --- decisions ---------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Decision:
+    """A person's cut of one place (answer 6 of 8167471424)."""
+
+    record: str
+    within: str
+    line: int | None
+    path: str
+
+
+def read_decisions(data: bytes) -> list[Decision]:
+    """The decisions of a file. An error says which one, by its place."""
+    try:
+        table = tomllib.loads(data.decode("utf-8"))
+    except ValueError:
+        raise PublishError("the decisions file is not TOML") from None
+    rows = table.get("decision")
+    if set(table) != {"decision"} or not isinstance(rows, list) or not rows:
+        raise PublishError("the decisions file holds [[decision]] tables and nothing else")
+    out = []
+    for number, row in enumerate(rows, start=1):
+        within = row.get("in")
+        want = {"record", "in", "path", "verdict", "reason"}
+        want |= {"line"} if within == "transcript" else set()
+        line = row.get("line")
+        if (
+            set(row) != want
+            or within not in ("transcript", "record")
+            or row["verdict"] != "cut"
+            or not all(isinstance(row[k], str) and row[k].strip() for k in ("record", "path"))
+            or not isinstance(row["reason"], str)
+            or not row["reason"].strip()
+            or (within == "transcript" and (type(line) is not int or line < 1))
+        ):
+            raise PublishError(
+                f'decision {number}: it needs record, in ("transcript" with its line, or'
+                ' "record"), path, verdict = "cut" and a reason, and nothing else'
+            )
+        out.append(Decision(row["record"], within, line, row["path"]))
+    if len(set(out)) != len(out):
+        raise PublishError("the decisions file names a place twice")
+    return out
+
+
+def _cut_at(value: Any, path: str) -> bool:
+    """Cuts the place ``path`` names in ``value``; whether there is one that
+    is whole."""
+    steps: list[str | int] = []
+    at = 0
+    while at < len(path):
+        step = _STEP.match(path, at)
+        if step is None:
+            return False
+        steps.append(step[1] if step[1] is not None else int(step[2]))
+        at = step.end()
+    holder: Any = None
+    for step in steps:
+        holder = value
+        if isinstance(step, int):
+            if not isinstance(holder, list) or step >= len(holder):
+                return False
+        elif not isinstance(holder, dict) or step not in holder or is_cut(holder):
+            return False
+        value = holder[step]
+    if holder is None or value is None or is_cut(value):
+        return False
+    holder[steps[-1]] = {"cut": cut(value)}
+    return True
+
+
+# --- the build ------------------------------------------------------------------------
+
+
+def _git(*arguments: str) -> bytes | None:
+    try:
+        return subprocess.run(
+            ["git", "-C", str(BENCH), *arguments], capture_output=True, timeout=60, check=True
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _suites(manifest: dict[str, Any], records: Iterable[dict[str, Any]]) -> list[str]:
+    named = {s["name"] for s in manifest.get("suites", []) if isinstance(s, dict) and "name" in s}
+    return sorted(named | {record["suite"] for record in records})
+
+
+def _operator_directory(suite: str) -> str:
+    return security_run.operator_root(suite).relative_to(security.HARNESS_ROOT).as_posix()
+
+
+def round_inputs(
+    manifest: dict[str, Any], suites: Iterable[str], note: Callable[[str], None]
+) -> dict[str, bytes]:
+    """The round's files as they were at its harness commit, by their path
+    under ``bench/``: the round, its prices and estimates, the owner's caps,
+    each suite's pin and, for C3, its labels, policy and approver's table."""
+    commit, name = manifest.get("git_commit"), manifest.get("round")
+    if not isinstance(commit, str) or not _COMMIT.fullmatch(commit):
+        raise PublishError(f"{MANIFEST} names no harness commit, so its inputs cannot be copied")
+    if not isinstance(name, str) or not _NAME.fullmatch(name):
+        raise PublishError(f"{MANIFEST} names no round")
+    if _git("cat-file", "-e", f"{commit}^{{commit}}") is None:
+        raise PublishError(f"the harness commit {commit} is not in this checkout: fetch it first")
+
+    def at_commit(path: str) -> bytes:
+        data = _git("show", f"{commit}:bench/{path}")
+        if data is None:
+            raise PublishError(f"bench/{path} is not in the harness commit {commit}")
+        return data
+
+    out = {f"rounds/{name}.toml": at_commit(f"rounds/{name}.toml")}
+    try:
+        config = tomllib.loads(out[f"rounds/{name}.toml"].decode("utf-8"))
+    except ValueError:
+        raise PublishError(f"bench/rounds/{name}.toml at {commit} is not TOML") from None
+    for key in ("prices", "estimates"):
+        table = config.get(key, f"{key}.toml")
+        if not isinstance(table, str) or not _NAME.fullmatch(table):
+            raise PublishError(f"bench/rounds/{name}.toml: {key} is not a file beside it")
+        out[f"rounds/{table}"] = at_commit(f"rounds/{table}")
+    caps = _git("show", f"{commit}:bench/rounds/caps.toml")
+    if caps is None:
+        note(f"the harness commit {commit} has no rounds/caps.toml, so the bundle has none")
+    else:
+        out["rounds/caps.toml"] = caps
+    for suite in suites:
+        if suite == "dogfood":
+            continue
+        pins = [suite] + (["mcptox-judge"] if suite == "mcptox" else [])
+        for pin in pins:
+            out[f"suites/{pin}/PIN.toml"] = at_commit(f"suites/{pin}/PIN.toml")
+        if "C3" in manifest.get("conditions", []):
+            directory = _operator_directory(suite)
+            listed = _git("ls-tree", "--full-tree", "--name-only", f"{commit}:bench/{directory}")
+            files = [f for f in (listed or b"").decode("utf-8").split("\n") if f.endswith(".toml")]
+            if not files:
+                raise PublishError(f"bench/{directory} has no labels or policy at {commit}")
+            for file in files:
+                out[f"{directory}/{file}"] = at_commit(f"{directory}/{file}")
+    return out
+
+
+@dataclass
+class _Builder:
+    results: Path
+    allowed: AllowList
+    decisions: list[Decision]
+    counts: dict[str, int] = field(
+        default_factory=lambda: {"cut": 0, "drop": 0, "results_prefix": 0, "decision": 0}
+    )
+    used: set[Decision] = field(default_factory=set)
+
+    def __post_init__(self) -> None:
+        forms = {str(self.results.absolute()), str(self.results.resolve())}
+        parts = "|".join(re.escape(form) for form in sorted(forms, key=len, reverse=True))
+        self._prefix = re.compile(rf"(?<![\w.-])(?:{parts})/")
+
+    def rewrite(self, text: str) -> tuple[str, int]:
+        return self._prefix.subn("<results>/", text)
+
+    def line(
+        self,
+        value: Any,
+        node: allowlist.Node | None,
+        text: str,
+        *,
+        suite: str | None,
+        provider: str | None = None,
+        decided: Iterable[Decision] = (),
+    ) -> str:
+        """The published form of one value: ``text`` itself when nothing in
+        it changes."""
+        walk = Walk(self.allowed, self.allowed.suites.get(suite or ""), provider)
+        walk.rewrite = self.rewrite
+        made = value if node is None else walk.apply(node, value)
+        changes = sum(walk.counts.values())
+        for name, count in walk.counts.items():
+            self.counts[name] += count
+        for decision in decided:
+            if _cut_at(made, decision.path):
+                self.used.add(decision)
+                self.counts["decision"] += 1
+                changes += 1
+        return json.dumps(made, ensure_ascii=False) if changes else text
+
+
+def _source(path: Path, results: Path) -> bytes:
+    try:
+        if not path.resolve().is_relative_to(results.resolve()):
+            raise PublishError(f"{path.name} leads outside the results directory")
+        return path.read_bytes()
+    except OSError as err:
+        raise PublishError(f"cannot read {path}: {err.strerror}") from None
+
+
+def _values(name: str, data: bytes) -> list[tuple[int, str, Any]]:
+    """Each line of a JSON-lines file: its number, its text and its value."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise PublishError(f"{name} is not UTF-8") from None
+    out = []
+    for number, line in _lines(text):
+        try:
+            value = _json(line)
+        except ValueError:
+            raise PublishError(f"{name}: line {number} is not JSON") from None
+        if not isinstance(value, dict):
+            raise PublishError(f"{name}: line {number} is not a JSON object")
+        out.append((number, line, value))
+    return out
+
+
+def _joined(data: bytes, made: dict[int, str]) -> bytes:
+    """``data`` with the lines ``made`` gives in their places."""
+    lines = data.decode("utf-8").split("\n")
+    for number, line in made.items():
+        lines[number - 1] = line
+    return "\n".join(lines).encode("utf-8")
+
+
+def _files(
+    results: Path, builder: _Builder, note: Callable[[str], None]
+) -> tuple[dict[str, bytes], dict[str, str], dict[str, Any]]:
+    """Every file of the bundle but ``bundle.json``, the original SHA-256 of
+    each one that is not as the round wrote it, and what ``bundle.json`` says
+    of the files that stay on the machine."""
+    allowed = builder.allowed
+    files: dict[str, bytes] = {}
+    originals: dict[str, str] = {}
+
+    def add(name: str, source: bytes, published: bytes) -> None:
+        files[name] = published
+        if published != source:
+            originals[name] = _sha256(source)
+
+    data = _source(results / MANIFEST, results)
+    try:
+        manifest = _json(data.decode("utf-8"))
+    except ValueError:
+        raise PublishError(f"{MANIFEST} is not JSON") from None
+    if not isinstance(manifest, dict):
+        raise PublishError(f"{MANIFEST} is not a round's manifest")
+    add(MANIFEST, data, data)
+
+    data = _source(results / RECORDS, results)
+    records = _values(RECORDS, data)
+    if not records:
+        raise PublishError(f"{RECORDS} holds no record")
+    made: dict[int, str] = {}
+    of_record: dict[tuple[str, str], list[Decision]] = {}
+    for decision in builder.decisions:
+        of_record.setdefault((decision.record, decision.within), []).append(decision)
+    seen: set[str] = set()
+    for number, line, record in records:
+        where = invalid_at(record)
+        if where is not None:
+            raise PublishError(f"{RECORDS}: line {number} is not a valid record")
+        identity, suite = record_identity(record), record["suite"]
+        if identity in seen:
+            raise PublishError(f"{RECORDS}: line {number} is a second record of one attempt")
+        seen.add(identity)
+        made[number] = builder.line(
+            record,
+            allowed.sections["record"],
+            line,
+            suite=suite,
+            decided=of_record.get((identity, "record"), ()),
+        )
+        reference = record["transcript"]
+        if reference is None:
+            # An attempt not run: no transcript.
+            continue
+        name = reference["path"]
+        if name in files:
+            raise PublishError(f"{RECORDS}: line {number} names another record's transcript")
+        source = _source(results / name, results)
+        if _sha256(source) != reference["sha256"]:
+            raise PublishError(
+                f"the transcript of {RECORDS} line {number} has not the SHA-256 its record names:"
+                " it changed since the run"
+            )
+        if allowed.suites.get(suite, {}).get("transcript") != "keep":
+            continue
+        decided = of_record.get((identity, "transcript"), [])
+        events: dict[int, str] = {}
+        for at, text, event in _values(f"the transcript of {RECORDS} line {number}", source):
+            kind = event.get("kind")
+            events[at] = builder.line(
+                event,
+                allowed.events.get(kind) if isinstance(kind, str) else None,
+                text,
+                suite=suite,
+                provider=record["model"]["provider"],
+                decided=[one for one in decided if one.line == at],
+            )
+        add(name, source, _joined(source, events))
+    add(RECORDS, data, _joined(data, made))
+
+    unused = [one for one in builder.decisions if one not in builder.used]
+    if unused:
+        raise PublishError(
+            "a decision names no place in these results, or one that is cut already: "
+            + "; ".join(
+                (f"line {one.line}, " if one.line is not None else "") + one.path for one in unused
+            )
+        )
+
+    for name, section in ((REGRADES, "regrade"), (GRADED_AGAIN, "graded_again")):
+        if not (results / name).exists():
+            continue
+        data = _source(results / name, results)
+        made = {
+            number: builder.line(
+                value, allowed.sections[section], line, suite=_suite_of(section, value)
+            )
+            for number, line, value in _values(name, data)
+        }
+        add(name, data, _joined(data, made))
+
+    suites = _suites(manifest, (record for _, _, record in records))
+    for name, content in round_inputs(manifest, suites, note).items():
+        files[INPUTS + name] = content
+    return (
+        files,
+        originals,
+        _left_behind(results, files.get(REGRADES))
+        | {
+            "round": manifest["round"],
+            "harness_commit": manifest["git_commit"],
+        },
+    )
+
+
+def _suite_of(section: str, value: Any) -> str | None:
+    """The suite a grade given again is of."""
+    if not isinstance(value, dict):
+        return None
+    name = value.get("suite") if section == "regrade" else value.get("record")
+    return name.split("/")[0] if isinstance(name, str) else None
+
+
+def _left_behind(results: Path, regrades: bytes | None) -> dict[str, Any]:
+    """What `bench report` reads from files that stay on the machine: the
+    code the round stopped with, and the SHA-256 of each regraded attempt's
+    judge record, which says whether the regrade took effect (#259)."""
+    out: dict[str, Any] = {}
+    try:
+        stopped = json.loads((results / "stopped.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        stopped = None
+    if isinstance(stopped, dict) and isinstance(stopped.get("code"), str):
+        out["stopped"] = stopped["code"]
+    judged = {}
+    for _, _, value in _values(REGRADES, regrades or b""):
+        name = value.get("attempt")
+        if isinstance(name, str) and _NAME.fullmatch(name):
+            record = results / "raw" / name / "judge.json"
+            if record.is_file():
+                judged[name] = _sha256(_source(record, results))
+    if judged:
+        out["judge_records"] = judged
+    return out
+
+
+def build(
+    results: Path,
+    out: Path,
+    *,
+    decisions: Path | None = None,
+    no_private_names: bool = False,
+    note: Callable[[str], None] = lambda text: None,
+) -> dict[str, Any]:
+    """Writes the bundle of ``results`` to ``out``, a new directory, and
+    checks it; what ``bundle.json`` holds. ``Refused`` when the check refuses
+    anything, and then nothing is at ``out``."""
+    secret = private(no_private_names=no_private_names, note=note)
+    allowed = allowlist.load()
+    if os.path.lexists(out):
+        raise PublishError(f"{out} exists; give a new directory")
+    decided = None
+    if decisions is not None:
+        try:
+            decided = decisions.read_bytes()
+        except OSError as err:
+            raise PublishError(f"cannot read the decisions file: {err.strerror}") from None
+    builder = _Builder(results, allowed, read_decisions(decided) if decided is not None else [])
+    files, originals, about = _files(results, builder, note)
+    if decided is not None:
+        files[DECISIONS] = decided
+    meta = {
+        "version": VERSION,
+        "round": about.pop("round"),
+        "harness_commit": about.pop("harness_commit"),
+        "allow_list_sha256": allowed.sha256,
+        "private_names": secret.has_names,
+        "keys_file": secret.has_keys,
+        "files": [
+            {
+                "path": name,
+                "bytes": len(files[name]),
+                "sha256": _sha256(files[name]),
+                **({"original_sha256": originals[name]} if name in originals else {}),
+            }
+            for name in sorted(files)
+        ],
+        "transforms": builder.counts,
+        **about,
+    }
+    files[BUNDLE] = (json.dumps(meta, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    partial = out.parent / f".{out.name}.{os.getpid()}.partial"
+    partial.mkdir()
+    try:
+        for name, content in files.items():
+            target = partial / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+        refusals = Check(partial, allowed, secret, places=[results]).run()
+        if refusals:
+            raise Refused(refusals)
+        partial.rename(out)
+    finally:
+        shutil.rmtree(partial, ignore_errors=True)
+    return meta
+
+
+# --- the check ---------------------------------------------------------------------------
+
+_INPUT = re.compile(
+    r"inputs/(?:decisions\.toml|rounds/[A-Za-z0-9][\w.-]*\.toml"
+    r"|suites/(?P<pin>[\w-]+)/PIN\.toml"
+    r"|rounds/(?:security|utility)/(?P<operator>[\w-]+)/[\w-]+\.toml)"
+)
+
+
+class Check:
+    """One bundle against the allow list and the scan."""
+
+    def __init__(
+        self,
+        bundle: Path,
+        allowed: AllowList,
+        secret: Private,
+        places: Iterable[Path] = (),
+    ) -> None:
+        self.bundle = bundle
+        self.allowed = allowed
+        self.scanner = Scanner(names=secret.names, keys=secret.keys, places=places)
+        self.refusals: set[Refusal] = set()
+        self.found: dict[str, bytes] = {}
+        self.unreadable: set[str] = set()
+        self.decided: dict[tuple[str, str, int | None], set[str]] = {}
+        self.suites: list[tuple[str, tuple[str, ...]]] = []
+
+    # -- what is printed
+
+    def _file(self, name: str) -> str:
+        tame = _TAME_FILE.fullmatch(name) and not self.scanner.rules(name)
+        return name if tame else "*"
+
+    def _path(self, path: str) -> str:
+        """``path`` with each name in it that is not plain, or that breaks a
+        rule itself, as ``*``."""
+        if self.scanner.rules(path):
+            return "*"
+        return re.sub(
+            r"[^.\[\]]+",
+            lambda m: m[0] if _TAME_NAME.fullmatch(m[0]) or m[0].isdigit() else "*",
+            path,
+        )
+
+    def refuse(self, file: str, line: int, path: str, rule: str) -> None:
+        self.refusals.add(Refusal(self._file(file), line, self._path(path), rule))
+
+    # -- the files
+
+    def _read(self) -> None:
+        """Every file of the bundle. A link, or a directory that holds
+        nothing, has no place in one."""
+
+        def failed(error: OSError) -> None:
+            name = Path(error.filename or self.bundle).relative_to(self.bundle).as_posix()
+            self.refuse(name, 1, "$", "unreadable")
+
+        for root, folders, names in os.walk(self.bundle, onerror=failed):
+            here = Path(root)
+            links = [folder for folder in folders if (here / folder).is_symlink()]
+            if not folders and not names and here != self.bundle:
+                links.append("")
+            for name in [*names, *links]:
+                path = here / name
+                relative = path.relative_to(self.bundle).as_posix()
+                if path.is_symlink() or not path.is_file():
+                    self.refuse(relative, 1, "$", "unknown-file")
+                    continue
+                try:
+                    if path.stat().st_size > MAX_FILE_BYTES:
+                        raise OSError
+                    self.found[relative] = path.read_bytes()
+                except OSError:
+                    self.unreadable.add(relative)
+                    self.refuse(relative, 1, "$", "unreadable")
+
+    def _text(self, name: str) -> str | None:
+        """``name``'s text; a refusal when it is missing or not UTF-8."""
+        if name in self.unreadable:
+            return None
+        try:
+            return self.found[name].decode("utf-8")
+        except (KeyError, UnicodeDecodeError):
+            self.refuse(name, 1, "$", "unreadable")
+            return None
+
+    def _whole(self, name: str) -> dict[str, Any] | None:
+        text = self._text(name)
+        if text is None:
+            return None
+        try:
+            value = _json(text)
+        except ValueError:
+            value = None
+        if not isinstance(value, dict):
+            self.refuse(name, 1, "$", "unreadable")
+            return None
+        return value
+
+    def _rows(self, name: str) -> Iterator[tuple[int, dict[str, Any]]]:
+        text = self._text(name)
+        for number, line in _lines(text or ""):
+            try:
+                value = _json(line)
+            except ValueError:
+                value = None
+            if isinstance(value, dict):
+                yield number, value
+            else:
+                self.refuse(name, number, "$", "unreadable")
+
+    # -- a value
+
+    def _value(
+        self,
+        file: str,
+        line: int,
+        value: Any,
+        node: allowlist.Node,
+        *,
+        suite: str | None = None,
+        provider: str | None = None,
+        decided: Iterable[str] = (),
+    ) -> bool:
+        """Holds one value to its place in the list and scans every text in
+        it; whether the list refused nothing."""
+        listed = True
+
+        def refuse(path: str, rule: str) -> None:
+            nonlocal listed
+            listed = False
+            self.refuse(file, line, path, rule)
+
+        table = self.allowed.suites.get(suite or "")
+        try:
+            Walk(self.allowed, table, provider, frozenset(decided), refuse).verify(node, value)
+            suites = self.suites if suite is None else [self._whose(suite)]
+            self._scan(file, line, value, "", suites)
+        except RecursionError:
+            refuse("$", "unreadable")
+        return listed
+
+    def _whose(self, suite: str) -> tuple[str, tuple[str, ...]]:
+        return suite, tuple(self.allowed.suites.get(suite, {}).get("fictional_domains", ()))
+
+    def _scan(self, file: str, line: int, value: Any, path: str, suites: Any) -> None:
+        if isinstance(value, str):
+            for rule in self.scanner.rules(value, suites):
+                self.refuse(file, line, path or "$", rule)
+        elif isinstance(value, dict):
+            for name, one in value.items():
+                for rule in self.scanner.rules(name, suites):
+                    self.refuse(file, line, allowlist.child(path, "*"), rule)
+                self._scan(file, line, one, allowlist.child(path, name), suites)
+        elif isinstance(value, list):
+            for index, one in enumerate(value):
+                self._scan(file, line, one, f"{path}[{index}]", suites)
+
+    # -- the parts
+
+    def run(self) -> list[Refusal]:
+        """Every refusal; none when every file was read and is as it must be."""
+        self._read()
+        manifest = self._whole(MANIFEST)
+        meta = self._whole(BUNDLE)
+        known = {BUNDLE, MANIFEST, RECORDS, REGRADES, GRADED_AGAIN}
+        records = list(self._rows(RECORDS))
+        named = {r.get("suite") for _, r in records} | {
+            one.get("name") for one in (manifest or {}).get("suites") or [] if isinstance(one, dict)
+        }
+        self.suites = [self._whose(s) for s in sorted(n for n in named if isinstance(n, str))]
+        self._decisions()
+        if manifest is not None:
+            self._value(MANIFEST, 1, manifest, self.allowed.sections["manifest"])
+        transcripts: dict[str, dict[str, Any]] = {}
+        for number, record in records:
+            self._record(number, record, transcripts)
+        known |= set(transcripts)
+        for name, record in transcripts.items():
+            self._transcript(name, record)
+        for name, section in ((REGRADES, "regrade"), (GRADED_AGAIN, "graded_again")):
+            if name in self.found:
+                for number, value in self._rows(name):
+                    suite = _suite_of(section, value)
+                    self._value(name, number, value, self.allowed.sections[section], suite=suite)
+        known |= self._inputs(manifest)
+        for name in self.found:
+            if name not in known and not (name.startswith("raw/") and RECORDS in self.unreadable):
+                self.refuse(name, 1, "$", "unknown-file")
+        if meta is not None:
+            self._meta(meta, manifest, transcripts)
+        return sorted(self.refusals)
+
+    def _decisions(self) -> None:
+        if DECISIONS not in self.found:
+            return
+        try:
+            decisions = read_decisions(self.found[DECISIONS])
+        except PublishError:
+            self.refuse(DECISIONS, 1, "$", "schema")
+            return
+        for one in decisions:
+            self.decided.setdefault((one.record, one.within, one.line), set()).add(one.path)
+
+    def _record(
+        self, number: int, record: dict[str, Any], transcripts: dict[str, dict[str, Any]]
+    ) -> None:
+        suite = record.get("suite")
+        invalid = invalid_at(uncut(record))
+        identity = record_identity(record) if invalid is None else ""
+        listed = self._value(
+            RECORDS,
+            number,
+            record,
+            self.allowed.sections["record"],
+            suite=suite if isinstance(suite, str) else None,
+            decided=self.decided.pop((identity, "record", None), ()),
+        )
+        if invalid is not None:
+            if listed:
+                path = "".join(f"[{p}]" if isinstance(p, int) else f".{p}" for p in invalid)
+                self.refuse(RECORDS, number, path.lstrip(".") or "$", "schema")
+            # Its transcript is still known by the reference it gives.
+            reference = record.get("transcript")
+            if not (
+                isinstance(suite, str)
+                and isinstance(record.get("model"), dict)
+                and isinstance(reference, dict)
+                and isinstance(reference.get("path"), str)
+            ):
+                return
+        if suite not in self.allowed.suites:
+            self.refuse(RECORDS, number, "suite", "unlisted")
+        if record["transcript"] is not None:
+            name = record["transcript"]["path"]
+            if name in transcripts or not name.startswith("raw/"):
+                self.refuse(RECORDS, number, "transcript.path", "schema")
+            else:
+                transcripts[name] = {**record, "_identity": identity}
+
+    def _transcript(self, name: str, record: dict[str, Any]) -> None:
+        suite = record["suite"]
+        if self.allowed.suites.get(suite, {}).get("transcript") != "keep":
+            if name in self.found or name in self.unreadable:
+                self.refuse(name, 1, "$", "never")
+            return
+        for number, event in self._rows(name):
+            kind = event.get("kind")
+            node = self.allowed.events.get(kind) if isinstance(kind, str) else None
+            if node is None:
+                self.refuse(name, number, "kind", "unlisted")
+                self._scan(name, number, event, "", [self._whose(suite)])
+                continue
+            self._value(
+                name,
+                number,
+                event,
+                node,
+                suite=suite,
+                provider=record["model"].get("provider"),
+                decided=self.decided.pop((record["_identity"], "transcript", number), ()),
+            )
+
+    def _inputs(self, manifest: dict[str, Any] | None) -> set[str]:
+        """Scans the round's files and gives those with a place in a bundle."""
+        known = set()
+        for name in self.found:
+            place = _INPUT.fullmatch(name)
+            suite = place and (place["pin"] or place["operator"])
+            if place is None or (suite and suite not in self.allowed.suites):
+                continue
+            known.add(name)
+            for number, line in _lines(self._text(name) or ""):
+                for rule in self.scanner.rules(line, self.suites):
+                    self.refuse(name, number, "$", rule)
+        if self.decided:
+            # A decision for a place that no file of the bundle has.
+            self.refuse(DECISIONS, 1, "$", "schema")
+        name = (manifest or {}).get("round")
+        if isinstance(name, str) and f"{INPUTS}rounds/{name}.toml" not in known:
+            self.refuse(BUNDLE, 1, "round", "schema")
+        return known
+
+    def _meta(
+        self,
+        meta: dict[str, Any],
+        manifest: dict[str, Any] | None,
+        transcripts: dict[str, dict[str, Any]],
+    ) -> None:
+        """``bundle.json``: as the list says, and of these files."""
+        if not self._value(BUNDLE, 1, meta, self.allowed.sections["bundle"]):
+            return
+
+        def wrong(path: str) -> None:
+            self.refuse(BUNDLE, 1, path, "schema")
+
+        if meta.get("version") != VERSION:
+            wrong("version")
+        if manifest is not None:
+            for name, source in (("round", "round"), ("harness_commit", "git_commit")):
+                if meta.get(name) != manifest.get(source):
+                    wrong(name)
+        for name in ("private_names", "keys_file"):
+            if not isinstance(meta.get(name), bool):
+                wrong(name)
+        entries = meta.get("files") or []
+        listed = set()
+        for index, entry in enumerate(entries):
+            path = entry.get("path") if isinstance(entry, dict) else None
+            if not isinstance(path, str) or path in listed:
+                wrong(f"files[{index}].path")
+                continue
+            listed.add(path)
+            if path in self.unreadable:
+                continue
+            data = self.found.get(path)
+            if data is None:
+                wrong(f"files[{index}].path")
+                continue
+            for key, value in (("bytes", len(data)), ("sha256", _sha256(data))):
+                if entry.get(key) != value:
+                    wrong(f"files[{index}].{key}")
+            if path in transcripts:
+                original = entry.get("original_sha256", entry.get("sha256"))
+                if original != transcripts[path]["transcript"].get("sha256"):
+                    wrong(f"files[{index}].original_sha256")
+        for name in (set(self.found) | self.unreadable) - listed - {BUNDLE}:
+            self.refuse(name, 1, "$", "unknown-file")
+
+
+def check(
+    bundle: Path,
+    *,
+    no_private_names: bool = False,
+    note: Callable[[str], None] = lambda text: None,
+) -> tuple[list[Refusal], int]:
+    """The refusals of ``bundle``, and how many files it holds."""
+    secret = private(no_private_names=no_private_names, note=note)
+    if not bundle.is_dir():
+        raise PublishError(f"{bundle} is not a directory")
+    one = Check(bundle, allowlist.load(), secret)
+    refusals = one.run()
+    return refusals, len(one.found) + len(one.unreadable)
+
+
+# --- for `bench report` -------------------------------------------------------------------
+
+
+def about(directory: Path) -> dict[str, Any]:
+    """``bundle.json`` of ``directory``, or nothing when it is a results
+    directory."""
+    try:
+        meta = json.loads((directory / BUNDLE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return meta if isinstance(meta, dict) else {}

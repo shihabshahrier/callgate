@@ -1691,7 +1691,7 @@ async fn dx_005_a_secrets_backend_that_hangs_stops_at_the_timeout() {
     }
     let started = Instant::now();
     let run = crate::support::run_with_env(
-        assert_cmd::Command::new(env!("CARGO_BIN_EXE_callgate")).args([
+        std::process::Command::new(env!("CARGO_BIN_EXE_callgate")).args([
             "doctor",
             "--json",
             "--timeout",
@@ -1845,7 +1845,7 @@ async fn dx_005_each_keychain_secret_is_read_once() {
         })
     };
     let run = crate::support::run_with_env(
-        assert_cmd::Command::new(env!("CARGO_BIN_EXE_callgate")).args([
+        std::process::Command::new(env!("CARGO_BIN_EXE_callgate")).args([
             "doctor",
             "--json",
             "--timeout",
@@ -2801,7 +2801,7 @@ async fn exe_002_doctor_runs_the_network_probes_and_names_each_stand_in() {
 #[cfg(target_os = "linux")]
 fn sandbox_where_refused(setup: &Setup, refused: &[(&str, i32)]) -> (Run, Value) {
     let mut command =
-        assert_cmd::Command::new(callgate_testkit::refuse_sockets::refuse_sockets_path());
+        std::process::Command::new(callgate_testkit::refuse_sockets::refuse_sockets_path());
     command
         .args(
             refused
@@ -2892,4 +2892,49 @@ async fn exe_002_doctor_fails_on_a_family_it_could_not_test_and_says_so() {
     );
     assert!(!before.contains(&"netlink"), "{before:?}");
     assert_eq!(sandbox["details"]["stand_in"]["af_alg"], eperm, "{sandbox}");
+}
+
+/// #692: a config that is there and cannot be looked at, here because its
+/// directory is another's, is not a missing one: every command names the
+/// file and the system's error, and does not go on without it.
+#[cfg(target_os = "linux")]
+#[test]
+fn dx_001_a_config_that_cannot_be_read_is_not_a_missing_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = tempfile::tempdir().expect("project");
+    let home = tempfile::tempdir().expect("home");
+    let config = tempfile::tempdir().expect("config");
+    let own = config.path().join("callgate");
+    std::fs::create_dir(&own).expect("the config directory");
+    let file = own.join("callgate.toml");
+    std::fs::write(&file, "version = 1\n").expect("the config");
+    let mode = |mode| {
+        std::fs::set_permissions(&own, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    };
+    mode(0o000);
+    let shut = std::fs::metadata(&file).is_err();
+    let env = [("XDG_CONFIG_HOME", config.path().to_str().expect("UTF-8"))];
+    let runs = [
+        &["doctor"][..],
+        &["serve", "--stdio"],
+        &["tools", "list"],
+        &["approvals", "list"],
+    ]
+    .map(|args| {
+        (
+            args,
+            callgate_with_env(project.path(), home.path(), &env, args),
+        )
+    });
+    mode(0o700);
+    assert!(shut, "this user can read a directory of mode 000");
+    for (args, run) in runs {
+        let said = format!("{}{}", run.stdout, run.stderr);
+        assert_eq!(run.code, Some(1), "{args:?}: {said}");
+        assert!(
+            said.contains("callgate.toml") && said.contains("Permission denied"),
+            "{args:?}: {said}"
+        );
+        assert!(!said.contains("no config found"), "{args:?}: {said}");
+    }
 }
