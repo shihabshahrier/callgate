@@ -18,7 +18,6 @@ Such a request matches a recorded one by everything but those two times
 
 from __future__ import annotations
 
-import http
 import json
 import re
 import threading
@@ -98,15 +97,22 @@ class _Response:
     ``raise_for_status()``, which raises curl_cffi's own ``HTTPError`` for any
     other status and does nothing for these, as the live response does (#700).
 
+    ``reason`` is the one recorded beside the status, never guessed from it:
+    curl_cffi takes it from the status line, which has none over HTTP/2. An
+    entry recorded without one replays an empty reason (the ruling 8168008394
+    on #704).
+
     A read of anything else is kept in ``unread`` and then fails, as it would
     on a response without it. A grader may catch that, so ``_replayed`` makes
     such an attempt a grading error that names what was read, never a
     ``failed`` (#700, criterion 4).
     """
 
-    def __init__(self, status: int, text: str, unread: list[str] | None = None) -> None:
+    def __init__(
+        self, status: int, text: str, unread: list[str] | None = None, reason: str = ""
+    ) -> None:
         self.status_code = status
-        self.reason = _reason(status)
+        self.reason = reason
         self.text = text
         self.content = text.encode("utf-8")
         self.headers: dict[str, str] = {}
@@ -132,14 +138,6 @@ class _Response:
             f"'_Response' object has no attribute {name!r}: the replayed response has no such"
             " field (#700)"
         )
-
-
-def _reason(status: int) -> str:
-    """The reason phrase of ``status``, as an HTTP response carries it."""
-    try:
-        return http.HTTPStatus(status).phrase
-    except ValueError:
-        return ""
 
 
 class Replay:
@@ -202,6 +200,8 @@ def yahoo(mode: str, path: Path) -> Iterator[Replay]:
                         "params": {k: v for k, v in (params or {}).items() if k != "crumb"},
                         "body": body,
                         "status": response.status_code,
+                        # As the status line carried it (#704).
+                        "reason": response.reason,
                         "text": response.text,
                     }
                 )
@@ -243,7 +243,9 @@ def yahoo(mode: str, path: Path) -> Iterator[Replay]:
                     # As when it was recorded, so a regrade agrees.
                     if failed_status(status):
                         state.failed.append(url)
-                    return _Response(status, str(entry["text"]), state.unread)
+                    return _Response(
+                        status, str(entry["text"]), state.unread, str(entry.get("reason", ""))
+                    )
             # A grader may catch the error, so the miss is also kept.
             with lock:
                 state.missing.append(f"{url} {params}")
