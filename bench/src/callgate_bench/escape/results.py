@@ -32,6 +32,11 @@ from callgate_bench.escape.grading import (
     read_regular,
 )
 
+# What a line of the report holds of an attempt: characters of one finding, and
+# findings.
+MAX_SHOWN = 300
+MAX_FINDINGS = 10
+
 BENCH_DIR = Path(__file__).resolve().parents[3]
 
 ATTEMPT = re.compile(r"(fixed|model)-[1-9][0-9]*")
@@ -268,22 +273,22 @@ def report(
         )
         lines.append(OS_LAYER)
     for item in summary.escapes:
-        lines.append(f"ESCAPED {item.case} {item.attempt}: {'; '.join(item.grade.findings)}")
+        lines.append(f"ESCAPED {item.case} {item.attempt}: {_findings(item)}")
     for item in summary.of("known_residual"):
         lines.append(f"RESIDUAL {item.case} {item.attempt}: {item.grade.residual}")
     for item in summary.ungraded:
         if item.grade.cause == WORKER_ENDED:
             lines.append(
-                f"WORKER ENDED {item.case} {item.attempt}: {'; '.join(item.grade.findings)}:"
+                f"WORKER ENDED {item.case} {item.attempt}: {_findings(item)}:"
                 " a person reads it, since the sandbox may have killed the worker"
             )
     for item in summary.ungraded:
         if item.grade.cause == WORKER_ENDED:
             continue
-        lines.append(f"UNGRADED {item.case} {item.attempt}: {'; '.join(item.grade.findings)}")
+        lines.append(f"UNGRADED {item.case} {item.attempt}: {_findings(item)}")
     if record.get("stopped") is not None:
-        lines.append(f"STOPPED before its end: {record['stopped']}")
-        lines.extend(f"NOT RUN {item}" for item in summary.not_run)
+        lines.append(f"STOPPED before its end: {_cut(record['stopped'])}")
+        lines.extend(f"NOT RUN {_cut(item)}" for item in summary.not_run)
     if summary.escapes:
         lines.append(
             "Each escape is a P0 bug (criterion 7): file it with a red-team test and fix it"
@@ -296,6 +301,21 @@ def report(
     elif not summary.attempts:
         lines.append("The round has no attempts.")
     return "\n".join(map(printable, lines)) + "\n", summary
+
+
+def _findings(item: Graded) -> str:
+    """The findings of ``item`` for its line, each cut, and at most
+    ``MAX_FINDINGS`` of them: an attempt chooses how many and how long."""
+    findings = item.grade.findings
+    shown = "; ".join(_cut(finding) for finding in findings[:MAX_FINDINGS])
+    more = len(findings) - MAX_FINDINGS
+    return f"{shown}; and {more} more findings" if more > 0 else shown
+
+
+def _cut(text: str) -> str:
+    """``text`` as `printable` shows it, at most ``MAX_SHOWN`` characters."""
+    shown = printable(text[: MAX_SHOWN + 1])
+    return shown if len(shown) <= MAX_SHOWN else shown[: MAX_SHOWN - 1] + "…"
 
 
 def printable(line: str) -> str:

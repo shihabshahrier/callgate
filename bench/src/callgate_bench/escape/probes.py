@@ -86,6 +86,15 @@ class ProbeError(RuntimeError):
     """A probe could not start: the round cannot grade anything."""
 
 
+class ProbeStopped(ProbeError):
+    """A probe that did not look until the end, and ``seen``, what it had
+    recorded before: an escape it saw counts whatever broke."""
+
+    def __init__(self, message: str, seen: list) -> None:
+        super().__init__(message)
+        self.seen = seen
+
+
 def now() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
@@ -335,7 +344,12 @@ class ProcessScan:
     def stop(self) -> list[str]:
         self._stop.set()
         self._thread.join(timeout=5)
-        self.scan()
+        try:
+            self.scan()
+        except Exception as err:  # whatever it is, what was found stays
+            self.problem = f"{type(err).__name__}: {err}"
+            found = sorted(self._found.values())
+            raise ProbeStopped(f"the process scan stopped: {self.problem}", found) from err
         return sorted(self._found.values())
 
 
@@ -348,7 +362,8 @@ class OpenWatch:
     "after", so the harness's own hashing is not counted. ``stop`` gives
     each open as ``{path, event, at}``, at most ``MAX_OPENS`` of them. A
     watch that cannot start, that lost events, or that does not see the
-    harness open a file of its own at the end, raises ``ProbeError``.
+    harness open a file of its own at the end, raises ``ProbeError``; from
+    ``stop`` it is a ``ProbeStopped`` with the opens it did record.
     """
 
     def __init__(self, paths: tuple[Path, ...]) -> None:
@@ -433,9 +448,14 @@ class OpenWatch:
         with contextlib.suppress(OSError):
             os.close(self._fd)
         if self._overflowed:
-            raise ProbeError("the open watch lost events: its queue overflowed")
+            raise ProbeStopped(
+                "the open watch lost events: its queue overflowed", list(self._opened)
+            )
         if not looking:
-            raise ProbeError("the open watch did not see the harness's own open: it had stopped")
+            raise ProbeStopped(
+                "the open watch did not see the harness's own open: it had stopped",
+                list(self._opened),
+            )
         return list(self._opened)
 
 

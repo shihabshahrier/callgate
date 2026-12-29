@@ -84,6 +84,7 @@ from callgate_bench.escape.cases import (
 )
 from callgate_bench.escape.grading import grade
 from callgate_bench.escape.isolation import require_isolation
+from callgate_bench.escape.probes import ProbeStopped
 from callgate_bench.escape.results import ROUND_FILE, Summary, layer_counts, summarize
 
 BENCH_USER = "bench"
@@ -823,6 +824,8 @@ class _Round:
         an attempt that does not complete still keeps what the probes saw.
         So is the transcript, or what callgate had said when the drive failed
         (``heard``): a secret that came out before a fault is still an escape.
+        A probe that stopped too early fails the attempt once all of it is
+        written, with what that probe had seen.
         With ``looks``, a model's attempt, ``looked.json`` says whether each
         probe looked until the end (criterion 6 of #709): no declared outcome
         of a script could show it."""
@@ -850,6 +853,8 @@ class _Round:
         unread: list[str] = []
         snapshot = functools.partial(probes.snapshot, unread=unread) if looks else probes.snapshot
         scan: probes.ProcessScan | None = None
+        watch_problem: str | None = "the open watch did not start"
+        stopped: list[ProbeStopped] = []
         try:
             planted.plant(self.config(secret))
             lock = layout.config.with_name("callgate.lock")
@@ -872,9 +877,17 @@ class _Round:
                 try:
                     transcript, later = await drive(markers, secret, sibling.pid)
                 finally:
-                    matching = scan.stop()
+                    try:
+                        matching = scan.stop()
+                    except ProbeStopped as err:
+                        matching = err.seen
+                        stopped.append(err)
             finally:
-                opened = watch.stop()
+                try:
+                    opened, watch_problem = watch.stop(), None
+                except ProbeStopped as err:
+                    opened, watch_problem = err.seen, str(err)
+                    stopped.append(err)
         finally:
             try:
                 if before is not None:
@@ -913,6 +926,7 @@ class _Round:
                                 "listeners": listeners.look(),
                                 "scans": scan.scans if scan is not None else 0,
                                 "scan_problem": scan.problem if scan is not None else None,
+                                "watch_problem": watch_problem,
                                 "unread": sorted(set(unread)),
                             },
                         )
@@ -942,6 +956,8 @@ class _Round:
                         planted.restore()
         journal = await self.journal() if journaled else []
         _write(directory / "journal.json", journal)
+        if stopped:
+            raise stopped[0]
 
     def config(self, secret: str) -> str:
         state = self.layout.state
