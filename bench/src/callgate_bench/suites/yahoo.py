@@ -9,18 +9,33 @@ its response to ``<attempt>/grader-http.jsonl``. ``grade`` replays only
 that file: a request the recording does not hold is an error, so a
 recorded attempt grades offline and the same way twice.
 
-Every request is matched exactly but one shape (the ruling on #687):
-``history(period="max")``, which ``Ticker.dividends`` asks, takes its two
-times from the clock, so a replay made later never asks what was recorded.
-Such a request matches a recorded one by everything but those two times
-(``_clock_free``).
+Every request is matched exactly but two shapes, which take a time from the
+clock, so a replay made later never asks what was recorded (``_clock_free``):
+
+- ``history(period="max")``, which ``Ticker.dividends`` asks (the ruling on
+  #687): its two times, to the second, are left out of the match;
+- a statement, from the fundamentals-timeseries path (#714): its ``period2``
+  is the next UTC midnight after the clock, and is left out of the match.
+  Its ``period1`` is fixed (2016-12-31) and is matched.
+
+Either way the recorded request matches only one asked at a time no earlier
+than its own. So a grade replayed on a later day, a week or a year after its
+round, reads the data as it was on the round's day: the answers the round's
+own grade read, and not what Yahoo would say on the day of the replay.
+
+yfinance takes the statement's ``period1`` from the local clock (a naive
+``datetime(2016, 12, 31)``), so the grading runs with ``TZ=UTC`` in effect,
+which ``yahoo`` sets for itself and puts back (#714): a grade recorded or
+replayed in another zone asks what the round asked.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
+import time
 import urllib.parse
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -53,25 +68,34 @@ _LOCK = threading.Lock()
 MAX_HISTORY_SPAN = 3_122_064_000
 # A chart's path, which names one ticker.
 _CHART_PATH = re.compile(r"/v8/finance/chart/[^/]+")
+# A statement's path (`scrapers/fundamentals.py`), which names one ticker;
+# its query is in the URL, `period1` and `period2` last.
+_STATEMENT_PATH = re.compile(r"/ws/fundamentals-timeseries/v1/finance/timeseries/[^/]+")
+DAY_SECONDS = 86_400
 
 
 def _clock_free(method: str, url: str, params: Any, body: Any) -> tuple[str, int] | None:
-    """For a request of ``history(period="max")``'s shape (the ruling on
-    #687), its key without the two clock times, and its ``period2``; ``None``
-    for every other request. The shape: a chart path of a Yahoo host the
-    suite lists, both ``period1`` and ``period2``, and ``period2 - period1``
-    exactly ``MAX_HISTORY_SPAN``."""
+    """For a request of one of the two shapes that take a time from the
+    clock, its key without that time, and its ``period2``; ``None`` for every
+    other request. Both shapes are an ``https`` URL to a Yahoo host the suite
+    lists, with no fragment (an allow list, #687 and #714):
+
+    - a chart (``history(period="max")``, #687): no query in the URL, both
+      ``period1`` and ``period2`` in its parameters, whole numbers, and
+      ``period2 - period1`` exactly ``MAX_HISTORY_SPAN``; both are left out;
+    - a statement (#714): the fundamentals-timeseries path, its query in the
+      URL with exactly one ``period2``, a UTC midnight (a whole multiple of
+      ``DAY_SECONDS``); only ``period2`` is left out, ``period1`` and every
+      other parameter stay in the key, as written."""
     from callgate_bench.suites.mcpuniverse import McpUniverse
 
     parts = urllib.parse.urlsplit(url)
     hosts = {host for host in McpUniverse.egress_hosts if host.endswith(".yahoo.com")}
-    if (
-        parts.scheme != "https"
-        or parts.netloc not in hosts
-        or not _CHART_PATH.fullmatch(parts.path)
-        or parts.query
-        or parts.fragment
-    ):
+    if parts.scheme != "https" or parts.netloc not in hosts or parts.fragment:
+        return None
+    if _STATEMENT_PATH.fullmatch(parts.path):
+        return _statement_clock_free(method, parts, params, body)
+    if not _CHART_PATH.fullmatch(parts.path) or parts.query:
         return None
     params = dict(params or {})
     start, end = params.pop("period1", None), params.pop("period2", None)
@@ -81,6 +105,26 @@ def _clock_free(method: str, url: str, params: Any, body: Any) -> tuple[str, int
     assert isinstance(start, int) and isinstance(end, int)
     if end - start != MAX_HISTORY_SPAN:
         return None
+    return _key(method, url, params, body), end
+
+
+def _statement_clock_free(
+    method: str, parts: urllib.parse.SplitResult, params: Any, body: Any
+) -> tuple[str, int] | None:
+    """A statement request's key without its ``period2``, and its
+    ``period2``: the query's other fields stay as written, in their order."""
+    fields = parts.query.split("&")
+    clocked = [field for field in fields if field.startswith("period2=")]
+    if len(clocked) != 1:
+        return None
+    value = clocked[0].removeprefix("period2=")
+    if not value.isascii() or not value.isdigit():
+        return None
+    end = int(value)
+    if end % DAY_SECONDS != 0:
+        return None
+    rest = "&".join(field for field in fields if not field.startswith("period2="))
+    url = urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, rest, ""))
     return _key(method, url, params, body), end
 
 
@@ -255,9 +299,20 @@ def yahoo(mode: str, path: Path) -> Iterator[Replay]:
 
         YfData._make_request = recording if mode == "record" else replaying
         YfData.cache_get.cache_clear()
+        # The grading's own zone (#714): yfinance reads a statement's period1
+        # from the local clock. Set here, under `_LOCK`, for the grader only,
+        # and put back; `tzset` makes the C library read it again.
+        saved_zone = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC"
+        time.tzset()
         try:
             yield state
         finally:
+            if saved_zone is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = saved_zone
+            time.tzset()
             YfData._make_request = original
             cache._TzCacheManager._tz_cache, cache._CookieCacheManager._Cookie_cache = saved_caches
             YfData.cache_get.cache_clear()
