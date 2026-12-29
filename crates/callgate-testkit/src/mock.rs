@@ -822,18 +822,29 @@ impl MockServer {
     /// outcome. A [`legacy_only`](MockServerBuilder::legacy_only) server
     /// serves sessions only.
     pub async fn serve_http(&self) -> std::io::Result<HttpServer> {
+        self.serve_http_at(std::net::SocketAddr::from(([127, 0, 0, 1], 0)), None)
+            .await
+    }
+
+    /// [`serve_http`](Self::serve_http) at `address`, answering requests for
+    /// `host` only, when one is given, in place of the loopback names.
+    pub(crate) async fn serve_http_at(
+        &self,
+        address: std::net::SocketAddr,
+        host: Option<String>,
+    ) -> std::io::Result<HttpServer> {
         let cancel = CancellationToken::new();
         let server = self.clone();
         let sessions = Arc::new(LocalSessionManager::default());
+        let mut config = StreamableHttpServerConfig::default()
+            .with_json_response(true)
+            .with_stateless_protocol_metadata_required(true)
+            .with_cancellation_token(cancel.child_token());
+        if let Some(host) = host {
+            config = config.with_allowed_hosts([host]);
+        }
         let service: StreamableHttpService<MockServer, LocalSessionManager> =
-            StreamableHttpService::new(
-                move || Ok(server.clone()),
-                sessions.clone(),
-                StreamableHttpServerConfig::default()
-                    .with_json_response(true)
-                    .with_stateless_protocol_metadata_required(true)
-                    .with_cancellation_token(cancel.child_token()),
-            );
+            StreamableHttpService::new(move || Ok(server.clone()), sessions.clone(), config);
         let mut router = axum::Router::new().nest_service("/mcp", service);
         if self.inner.legacy_only {
             router = router.layer(axum::middleware::from_fn(legacy_http));
@@ -842,7 +853,7 @@ impl MockServer {
             self.inner.recorder.clone(),
             record_http,
         ));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let listener = tokio::net::TcpListener::bind(address).await?;
         let url = format!("http://{}/mcp", listener.local_addr()?);
         let stop = cancel.clone();
         let task = tokio::spawn(async move {

@@ -600,6 +600,9 @@ enum Artifact {
     /// the package's root): its license files at that root (answer 2 on
     /// #315).
     Npm,
+    /// The container image's archive, an OCI layout as `docker save` writes
+    /// it (#692): its license files in `usr/share/doc/callgate/`.
+    Image,
 }
 
 /// Which of `LICENSE` and `NOTICE`, in that order, an artifact of `kind`
@@ -647,6 +650,9 @@ fn listing_paths(names: &str) -> Vec<&str> {
         .collect()
 }
 
+/// Where the container image keeps callgate's license files (#692).
+const IMAGE_LICENSE_DIR: &str = "usr/share/doc/callgate";
+
 /// The paths among `paths`, an artifact's listing, that are `file` where an
 /// artifact of `kind` keeps license files.
 fn kept_copies<'a>(kind: Artifact, paths: &[&'a str], file: &str) -> Vec<&'a str> {
@@ -659,6 +665,7 @@ fn kept_copies<'a>(kind: Artifact, paths: &[&'a str], file: &str) -> Vec<&'a str
         }),
         Artifact::Npm => dir.is_empty(),
         Artifact::ReleaseArchive => top(dir),
+        Artifact::Image => dir == IMAGE_LICENSE_DIR,
     };
     paths
         .iter()
@@ -990,6 +997,107 @@ else:
 json.dump({"files": files, "sizes": sizes, "heads": heads}, sys.stdout)
 "#;
 
+/// Reads the container image's archive: `argv[1]` is an OCI layout in a tar
+/// that holds one image, beside the build attestations Buildx adds. Applies
+/// the image's layers in order, whiteouts and all, and prints the regular
+/// files they leave as [`READ_ARCHIVE`] prints an archive's. Every blob it
+/// reads is what its digest says. Anything else, a format it does not know
+/// among them, ends it with a reason: it never answers for an image it did
+/// not read whole (#692).
+const READ_IMAGE: &str = r#"
+import hashlib, io, json, sys, tarfile
+path, limit = sys.argv[1], int(sys.argv[2])
+archive = tarfile.open(path, "r:")
+def member(name):
+    try:
+        held = archive.extractfile(name)
+    except KeyError:
+        held = None
+    if held is None:
+        sys.exit("it has no " + name)
+    return held.read()
+def blob(entry):
+    algorithm, _, digest = entry["digest"].partition(":")
+    if algorithm != "sha256":
+        sys.exit("a digest that is not sha256: " + entry["digest"])
+    body = member("blobs/sha256/" + digest)
+    if hashlib.sha256(body).hexdigest() != digest:
+        sys.exit("a blob is not what its digest says: " + entry["digest"])
+    return body
+def images(listed):
+    for entry in listed["manifests"]:
+        if entry.get("annotations", {}).get("vnd.docker.reference.type") == "attestation-manifest":
+            continue
+        body = json.loads(blob(entry))
+        if "manifests" in body:
+            yield from images(body)
+        else:
+            yield body
+member("oci-layout")
+found = list(images(json.loads(member("index.json"))))
+if len(found) != 1:
+    sys.exit("it holds %d images, not one" % len(found))
+config = json.loads(blob(found[0]["config"]))
+tree = {}
+def drop(name, itself=True):
+    # The image's root, an empty name, holds everything.
+    for held in [held for held in tree if not name or held.startswith(name + "/") or itself and held == name]:
+        del tree[held]
+def placed(folder, full):
+    while folder:
+        if tree.get(folder, "folder") != "folder":
+            sys.exit("a layer's member lies under a file or a link: " + full)
+        folder = folder.rpartition("/")[0]
+for entry in found[0]["layers"]:
+    with tarfile.open(fileobj=io.BytesIO(blob(entry)), mode="r:*") as layer:
+        members = []
+        listed = layer.getmembers()
+        # A damaged header after the first ends that listing without a word:
+        # what follows the last member must be the end of the archive.
+        layer.fileobj.seek(layer.offset)
+        if layer.fileobj.read(1024) != bytes(1024):
+            sys.exit("a layer is damaged or cut short: " + entry["digest"])
+        for info in listed:
+            parts = [part for part in info.name.split("/") if part not in ("", ".")]
+            if ".." in parts:
+                sys.exit("a layer's member leaves the image: " + info.name)
+            if parts:
+                members.append(("/".join(parts[:-1]), parts[-1], info))
+        # A layer's whiteouts are of the layers below it, never of its own.
+        for folder, name, info in members:
+            if name.startswith(".wh."):
+                placed(folder, (folder + "/" if folder else "") + name)
+            if name == ".wh..wh..opq":
+                drop(folder, itself=False)
+            elif name.startswith(".wh."):
+                drop((folder + "/" if folder else "") + name[4:])
+        for folder, name, info in members:
+            if name.startswith(".wh."):
+                continue
+            full = (folder + "/" if folder else "") + name
+            placed(folder, full)
+            if info.isdir():
+                tree[full] = "folder"
+                continue
+            drop(full)
+            if not info.isfile():
+                tree[full] = "other"
+                continue
+            body = layer.extractfile(info)
+            wanted = name == "THIRD-PARTY-NOTICES"
+            if wanted and info.size > limit:
+                sys.exit(full + " is too large to compare")
+            head = body.read(4)
+            tree[full] = (info.size, head.hex(), (head + body.read()).hex() if wanted else None)
+held = {name: file for name, file in tree.items() if isinstance(file, tuple)}
+json.dump({
+    "platform": "%s/%s" % (config.get("os"), config.get("architecture")),
+    "files": {name: file[2] for name, file in held.items() if file[2] is not None},
+    "sizes": {name: file[0] for name, file in held.items()},
+    "heads": {name: file[1] for name, file in held.items()},
+}, sys.stdout)
+"#;
+
 /// What `verify` reads of an archive: each regular file's size and first
 /// four bytes, and the files [`READ_ARCHIVE`] takes out of it, by their path
 /// in the archive. A symbolic link, a hard link or a directory is not read:
@@ -998,6 +1106,8 @@ struct ArchiveContents {
     files: std::collections::BTreeMap<String, Vec<u8>>,
     sizes: std::collections::BTreeMap<String, u64>,
     heads: std::collections::BTreeMap<String, Vec<u8>>,
+    /// `<os>/<architecture>`, of a container image only.
+    platform: Option<String>,
 }
 
 /// `text` as bytes, two hex digits each.
@@ -1036,17 +1146,25 @@ fn python() -> Command {
     Command::new(name)
 }
 
-/// The archive at `path`, read by [`READ_ARCHIVE`]; `None` when it is not
-/// a zip or a tar Python can read.
-fn read_archive(path: &Path) -> Option<ArchiveContents> {
+/// The archive at `path`, read by `reader` ([`READ_ARCHIVE`] or
+/// [`READ_IMAGE`]), or the last thing the reader said when it cannot be read.
+fn read_archive(reader: &str, path: &Path) -> Result<ArchiveContents, String> {
     let output = python()
-        .args(["-I", "-c", READ_ARCHIVE])
+        .args(["-I", "-c", reader])
         .arg(path)
         .arg(VERIFY_READ_LIMIT.to_string())
         .output()
-        .ok()
-        .filter(|output| output.status.success())?;
-    let read: Value = serde_json::from_slice(&output.stdout).ok()?;
+        .map_err(|error| format!("python: {error}"))?;
+    if !output.status.success() {
+        let said = String::from_utf8_lossy(&output.stderr);
+        return Err(said.lines().last().unwrap_or("no reason given").to_owned());
+    }
+    contents(&output.stdout).ok_or_else(|| "its reader's answer is not whole".to_owned())
+}
+
+/// What a reader printed, as [`ArchiveContents`].
+fn contents(printed: &[u8]) -> Option<ArchiveContents> {
+    let read: Value = serde_json::from_slice(printed).ok()?;
     let mut files = std::collections::BTreeMap::new();
     for (name, hex) in read["files"].as_object()? {
         files.insert(name.clone(), from_hex(hex.as_str()?)?);
@@ -1063,6 +1181,7 @@ fn read_archive(path: &Path) -> Option<ArchiveContents> {
         files,
         sizes,
         heads,
+        platform: read["platform"].as_str().map(str::to_owned),
     })
 }
 
@@ -1088,6 +1207,7 @@ fn where_kept(kind: Artifact) -> &'static str {
         Artifact::Wheel => "in its .dist-info/licenses/",
         Artifact::ReleaseArchive => "under its top directory",
         Artifact::Npm => "at the package's root (package/)",
+        Artifact::Image => "in its usr/share/doc/callgate/",
     }
 }
 
@@ -1098,8 +1218,9 @@ fn where_kept(kind: Artifact) -> &'static str {
 /// them empty, and in an artifact that holds a binary a
 /// `THIRD-PARTY-NOTICES` there. Any copy of `THIRD-PARTY-NOTICES`, wherever
 /// it is and whatever the kind, is byte-equal to the root's. The kind comes
-/// from the file name: `.crate`, `.whl`, `.tar.gz` (a release archive) and `.tgz`
-/// (an npm package). An artifact holds a binary when it is a wheel, an npm
+/// from the file name: `.crate`, `.whl`, `.tar.gz` (a release archive), `.tgz`
+/// (an npm package) and `.oci.tar` (the container image, #692, read as its
+/// layers leave it). An artifact holds a binary when it is a wheel, an image, an npm
 /// package whose `package.json` names an `os` or a `cpu`, or one with a
 /// member whose first bytes are an executable's ([`is_executable`]): the
 /// reviewer's read of 2be87cad, finding 2, and the architect's ruling
@@ -1132,15 +1253,35 @@ fn verify_failures(root: &Path, path: &Path) -> Vec<String> {
         Artifact::Npm
     } else if name.ends_with(".tar.gz") {
         Artifact::ReleaseArchive
+    } else if name.ends_with(".oci.tar") {
+        Artifact::Image
     } else {
         return vec![format!(
             "{shown}: not an artifact `package verify` knows: a .crate, a wheel (.whl), \
-             a release archive (.tar.gz) or an npm package (.tgz)"
+             a release archive (.tar.gz), an npm package (.tgz) or a container image \
+             (.oci.tar)"
         )];
     };
-    let Some(contents) = read_archive(path) else {
-        return vec![format!("{shown}: cannot read it as a zip or a tar.gz")];
+    let (reader, form) = if kind == Artifact::Image {
+        (READ_IMAGE, "an image")
+    } else {
+        (READ_ARCHIVE, "a zip or a tar.gz")
     };
+    let contents = match read_archive(reader, path) {
+        Ok(contents) => contents,
+        Err(error) => return vec![format!("{shown}: cannot read it as {form}: {error}")],
+    };
+    // `callgate-linux-<architecture>.oci.tar`: the release gives each
+    // platform its image by that name.
+    if kind == Artifact::Image {
+        let platform = contents.platform.as_deref().unwrap_or("no platform");
+        let named = platform.replace('/', "-");
+        if !name.ends_with(&format!("-{named}.oci.tar")) {
+            return vec![format!(
+                "{shown} is an image for {platform}, and its name does not say -{named}.oci.tar"
+            )];
+        }
+    }
     // An npm tarball holds the package under `package/`.
     let prefix = if kind == Artifact::Npm {
         "package/"
@@ -1156,7 +1297,8 @@ fn verify_failures(root: &Path, path: &Path) -> Vec<String> {
         .filter(|name| !name.is_empty())
         .collect();
     let binary = match kind {
-        Artifact::Wheel => true,
+        // An image is callgate's binaries and what they need.
+        Artifact::Wheel | Artifact::Image => true,
         Artifact::Crate | Artifact::ReleaseArchive => false,
         Artifact::Npm => {
             let manifest = contents
@@ -3943,5 +4085,447 @@ else:
             targets, release,
             "about.toml's targets are not release.md's"
         );
+    }
+
+    /// Writes an image's archive at `path` as `docker save` and Buildx do: a
+    /// tar that is an OCI layout. `layers` are the image's layers from the
+    /// base up, each a list of members as [`WRITE_ODD_ARCHIVE`] takes them.
+    /// Beside the image's manifest the index has a build attestation's, as
+    /// Buildx adds one. `fault` breaks one thing: `missing` leaves out the
+    /// last layer's blob, `changed` alters it under its old digest,
+    /// `config missing` and `config changed` do so to the config's, `damaged`
+    /// spoils the header of the last layer's second member and `cut` ends the
+    /// layer inside it, both under the right digest, `two` lists a second
+    /// image, and `none` lists no image.
+    const WRITE_IMAGE: &str = r#"
+import gzip, hashlib, io, json, sys, tarfile
+path, layers, fault = sys.argv[1], json.loads(sys.argv[2]), sys.argv[3]
+blobs = {}
+def put(body, media):
+    digest = hashlib.sha256(body).hexdigest()
+    blobs[digest] = body
+    return {"mediaType": media, "digest": "sha256:" + digest, "size": len(body)}
+def packed(members, fault=None):
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w") as layer:
+        for name, kind, data in members:
+            info = tarfile.TarInfo(name)
+            body = data.encode() if kind == "file" else b""
+            info.size = len(body)
+            if kind == "symlink":
+                info.type, info.linkname = tarfile.SYMTYPE, data
+            elif kind == "hardlink":
+                info.type, info.linkname = tarfile.LNKTYPE, data
+            elif kind == "dir":
+                info.type, info.mode = tarfile.DIRTYPE, 0o755
+            layer.addfile(info, io.BytesIO(body))
+    raw = bytearray(raw.getvalue())
+    if fault in ("damaged", "cut"):
+        second = tarfile.open(fileobj=io.BytesIO(raw)).getmembers()[1].offset
+        if fault == "cut":
+            del raw[second + 100:]
+        else:
+            raw[second + 148:second + 156] = b"spoiled!"
+    return gzip.compress(bytes(raw), mtime=0)
+OCI = "application/vnd.oci.image."
+def image(layers, os, fault=None):
+    config = put(json.dumps({"os": os, "architecture": "amd64"}).encode(), OCI + "config.v1+json")
+    parts = [put(packed(members, fault if members is layers[-1] else None), OCI + "layer.v1.tar+gzip") for members in layers]
+    manifest = {"schemaVersion": 2, "mediaType": OCI + "manifest.v1+json", "config": config, "layers": parts}
+    return dict(put(json.dumps(manifest).encode(), OCI + "manifest.v1+json"),
+                platform={"os": os, "architecture": "amd64"}), parts, config
+main, parts, config = image(layers, "linux", fault)
+proof, _, _ = image([[["proof.json", "file", "{}"]]], "unknown")
+proof["annotations"] = {"vnd.docker.reference.type": "attestation-manifest"}
+listed = {"none": [proof], "two": [main, image([[["other", "file", "x"]]], "linux")[0]]}.get(fault, [main, proof])
+inner = put(json.dumps({"schemaVersion": 2, "mediaType": OCI + "index.v1+json", "manifests": listed}).encode(), OCI + "index.v1+json")
+last = parts[-1]["digest"].split(":")[1]
+if fault == "missing":
+    del blobs[last]
+elif fault == "changed":
+    blobs[last] = packed([["changed", "file", "x"]])
+elif fault == "config missing":
+    del blobs[config["digest"].split(":")[1]]
+elif fault == "config changed":
+    blobs[config["digest"].split(":")[1]] = b"{}"
+with tarfile.open(path, "w") as archive:
+    def add(name, body):
+        info = tarfile.TarInfo(name)
+        info.size = len(body)
+        archive.addfile(info, io.BytesIO(body))
+    add("oci-layout", b'{"imageLayoutVersion": "1.0.0"}')
+    add("index.json", json.dumps({"schemaVersion": 2, "manifests": [inner]}).encode())
+    for digest, body in blobs.items():
+        add("blobs/sha256/" + digest, body)
+"#;
+
+    /// Where an image keeps callgate's license files.
+    const IMAGE_AT: &str = "usr/share/doc/callgate/";
+
+    /// The license files `verify` asks of an image: it holds the binaries.
+    const IMAGE_LICENSES: [&str; 4] = [
+        "LICENSE",
+        "NOTICE",
+        "licenses/MPL-2.0.txt",
+        "THIRD-PARTY-NOTICES",
+    ];
+
+    type Layer = Vec<(String, String, String)>;
+
+    fn member(name: &str, kind: &str, data: &str) -> (String, String, String) {
+        (name.to_owned(), kind.to_owned(), data.to_owned())
+    }
+
+    /// The layers of a right image, without the license files `lacking`: a
+    /// base, the license files at `at`, and the binaries.
+    fn image_layers(root: &Path, at: &str, lacking: &[&str]) -> Vec<Layer> {
+        let licenses = IMAGE_LICENSES
+            .iter()
+            .filter(|file| !lacking.contains(file))
+            .map(|file| {
+                let text = fs::read_to_string(root.join(file)).expect("a root license file");
+                member(&format!("{at}{file}"), "file", &text)
+            })
+            .collect();
+        vec![
+            vec![member(
+                "etc/ssl/certs/ca-certificates.crt",
+                "file",
+                "roots\n",
+            )],
+            licenses,
+            vec![member("usr/local/bin/callgate", "file", ELF_MEMBER)],
+        ]
+    }
+
+    /// Writes the image of `layers` in `dir`, and what `verify` says of it.
+    fn image_failures(root: &Path, dir: &Path, layers: &[Layer], fault: &str) -> Vec<String> {
+        image_failures_as("callgate-linux-amd64.oci.tar", root, dir, layers, fault)
+    }
+
+    /// [`image_failures`] of an archive of that name.
+    fn image_failures_as(
+        name: &str,
+        root: &Path,
+        dir: &Path,
+        layers: &[Layer],
+        fault: &str,
+    ) -> Vec<String> {
+        let path = dir.join(name);
+        let status = Command::new("python3")
+            .args(["-I", "-c", WRITE_IMAGE])
+            .arg(&path)
+            .arg(serde_json::to_string(layers).expect("JSON"))
+            .arg(fault)
+            .status()
+            .expect("python3");
+        assert!(status.success(), "cannot write {}", path.display());
+        let failures = verify_failures(root, &path);
+        let shown = path.display().to_string();
+        assert!(
+            failures.iter().all(|failure| failure.contains(&shown)),
+            "a failure does not name the artifact: {failures:?}"
+        );
+        failures
+    }
+
+    /// #692, criterion 3: an image that holds each license file under
+    /// `usr/share/doc/callgate/` passes, whichever layers they are in and
+    /// with a build attestation beside it. One that lacks a file fails once,
+    /// naming it.
+    #[test]
+    fn ops_004_verify_asks_an_image_for_each_license_file() {
+        let root = verify_root();
+        let dir = tempfile::tempdir().expect("an artifact directory");
+        let layers = image_layers(root.path(), IMAGE_AT, &[]);
+        assert_eq!(
+            image_failures(root.path(), dir.path(), &layers, ""),
+            Vec::<String>::new()
+        );
+        for file in IMAGE_LICENSES {
+            let layers = image_layers(root.path(), IMAGE_AT, &[file]);
+            let failures = image_failures(root.path(), dir.path(), &layers, "");
+            assert!(
+                failures.len() == 1
+                    && failures[0].contains(&format!("has no {file} "))
+                    && failures[0].contains(IMAGE_AT),
+                "without {file}: {failures:?}"
+            );
+        }
+        // An image whose binaries went missing owes its notices all the same.
+        let mut layers = image_layers(root.path(), IMAGE_AT, &["THIRD-PARTY-NOTICES"]);
+        layers.pop();
+        let failures = image_failures(root.path(), dir.path(), &layers, "");
+        assert!(
+            failures.len() == 1 && failures[0].contains("has no THIRD-PARTY-NOTICES "),
+            "{failures:?}"
+        );
+    }
+
+    /// #692, criterion 3: a license file anywhere else in an image does not
+    /// count, a base's own under `usr/share/doc/` among them.
+    #[test]
+    fn ops_004_verify_counts_an_images_license_files_only_in_callgates_directory() {
+        let root = verify_root();
+        let dir = tempfile::tempdir().expect("an artifact directory");
+        for at in [
+            "",
+            "usr/share/doc/",
+            "usr/share/doc/base/",
+            "x/usr/share/doc/callgate/",
+        ] {
+            let layers = image_layers(root.path(), at, &[]);
+            let failures = image_failures(root.path(), dir.path(), &layers, "");
+            assert_eq!(failures.len(), IMAGE_LICENSES.len(), "{at:?}: {failures:?}");
+        }
+    }
+
+    /// #692, criterion 3: an image's `THIRD-PARTY-NOTICES` is the root's,
+    /// byte for byte, and none of its license files is empty. A wrong copy
+    /// that a later layer replaces with the root's is not in the image.
+    #[test]
+    fn ops_004_verify_compares_the_copy_an_image_ends_with() {
+        let root = verify_root();
+        let dir = tempfile::tempdir().expect("an artifact directory");
+        let notices = format!("{IMAGE_AT}THIRD-PARTY-NOTICES");
+        let stale = ROOT_NOTICES.replace("1.0.228", "1.0.227");
+        let mut layers = image_layers(root.path(), IMAGE_AT, &[]);
+        layers.push(vec![member(&notices, "file", &stale)]);
+        let failures = image_failures(root.path(), dir.path(), &layers, "");
+        assert!(
+            failures.len() == 1 && failures[0].contains("THIRD-PARTY-NOTICES differs"),
+            "{failures:?}"
+        );
+        layers.push(vec![member(&notices, "file", ROOT_NOTICES)]);
+        assert_eq!(
+            image_failures(root.path(), dir.path(), &layers, ""),
+            Vec::<String>::new()
+        );
+        layers.push(vec![member(&format!("{IMAGE_AT}LICENSE"), "file", "")]);
+        let failures = image_failures(root.path(), dir.path(), &layers, "");
+        assert!(
+            failures.len() == 1 && failures[0].contains("LICENSE is empty"),
+            "{failures:?}"
+        );
+    }
+
+    /// The reviewer's read of d6cb12d7, case b: a layer whose listing stops
+    /// early, at a damaged header or in the middle of one, is refused, though
+    /// its blob is what its digest says.
+    #[test]
+    fn ops_004_verify_refuses_a_layer_that_is_damaged_past_its_first_member() {
+        let root = verify_root();
+        let dir = tempfile::tempdir().expect("an artifact directory");
+        let mut layers = image_layers(root.path(), IMAGE_AT, &[]);
+        layers.push(vec![member("a", "file", "1"), member("b", "file", "2")]);
+        assert_eq!(
+            image_failures(root.path(), dir.path(), &layers, ""),
+            Vec::<String>::new()
+        );
+        for fault in ["damaged", "cut"] {
+            let failures = image_failures(root.path(), dir.path(), &layers, fault);
+            assert!(
+                failures.len() == 1 && failures[0].contains("cannot read it as an image: "),
+                "{fault}: {failures:?}"
+            );
+        }
+    }
+
+    /// The same read, case c: an opaque marker at the image's root hides
+    /// every file of the layers below it.
+    #[test]
+    fn ops_004_verify_reads_an_opaque_marker_at_an_images_root() {
+        let root = verify_root();
+        let dir = tempfile::tempdir().expect("an artifact directory");
+        let mut layers = image_layers(root.path(), IMAGE_AT, &[]);
+        layers.push(vec![member(".wh..wh..opq", "file", "")]);
+        let failures = image_failures(root.path(), dir.path(), &layers, "");
+        assert_eq!(failures.len(), IMAGE_LICENSES.len(), "{failures:?}");
+    }
+
+    /// The same read, case d: a whiteout under a link is refused, as a file
+    /// there is: what it takes away depends on who follows the link.
+    #[test]
+    fn ops_004_verify_refuses_a_whiteout_under_a_link() {
+        let root = verify_root();
+        let dir = tempfile::tempdir().expect("an artifact directory");
+        for marker in ["doc/.wh.NOTICE", "doc/.wh..wh..opq", "doc/NOTICE"] {
+            let mut layers = image_layers(root.path(), IMAGE_AT, &[]);
+            layers.push(vec![member("doc", "symlink", "usr/share/doc/callgate")]);
+            layers.push(vec![member(marker, "file", "")]);
+            let failures = image_failures(root.path(), dir.path(), &layers, "");
+            assert!(
+                failures.len() == 1 && failures[0].contains("lies under a file or a link"),
+                "{marker}: {failures:?}"
+            );
+        }
+    }
+
+    /// The architect's ruling 8167791335: an image is for the architecture
+    /// its archive's name says, and a name that says none is refused.
+    #[test]
+    fn ops_004_verify_refuses_an_image_for_another_architecture_than_its_name() {
+        let root = verify_root();
+        let dir = tempfile::tempdir().expect("an artifact directory");
+        let layers = image_layers(root.path(), IMAGE_AT, &[]);
+        for name in ["callgate-linux-arm64.oci.tar", "callgate.oci.tar"] {
+            let failures = image_failures_as(name, root.path(), dir.path(), &layers, "");
+            assert!(
+                failures.len() == 1 && failures[0].contains("an image for linux/amd64"),
+                "{name}: {failures:?}"
+            );
+        }
+    }
+
+    /// #692, criterion 3: a license file a later layer takes away is not in
+    /// the image: by its own whiteout, by its directory's, by an opaque
+    /// directory, or by a link or a directory put in its place.
+    #[test]
+    fn ops_004_verify_reads_an_image_as_its_layers_leave_it() {
+        let root = verify_root();
+        let dir = tempfile::tempdir().expect("an artifact directory");
+        let at = |name: &str| format!("{IMAGE_AT}{name}");
+        let one = 1;
+        let all = IMAGE_LICENSES.len();
+        let cases = [
+            (member(&at(".wh.THIRD-PARTY-NOTICES"), "file", ""), one),
+            (
+                member(&at("THIRD-PARTY-NOTICES"), "symlink", "LICENSE"),
+                one,
+            ),
+            (
+                member(&at("THIRD-PARTY-NOTICES"), "hardlink", "etc/motd"),
+                one,
+            ),
+            (member(&at("THIRD-PARTY-NOTICES"), "dir", ""), one),
+            (member("usr/share/doc/.wh.callgate", "file", ""), all),
+            (member(&at(".wh..wh..opq"), "file", ""), all),
+            (member("usr/share/doc/callgate", "symlink", "base"), all),
+        ];
+        for (last, lost) in cases {
+            let mut layers = image_layers(root.path(), IMAGE_AT, &[]);
+            layers.push(vec![last.clone()]);
+            let failures = image_failures(root.path(), dir.path(), &layers, "");
+            assert_eq!(failures.len(), lost, "{last:?}: {failures:?}");
+        }
+        // An opaque directory hides the layers below it, not its own.
+        let mut layers = image_layers(root.path(), IMAGE_AT, &[]);
+        let mut again = image_layers(root.path(), IMAGE_AT, &[]).remove(1);
+        again.push(member(&at(".wh..wh..opq"), "file", ""));
+        layers.push(again);
+        assert_eq!(
+            image_failures(root.path(), dir.path(), &layers, ""),
+            Vec::<String>::new()
+        );
+    }
+
+    /// #692, criterion 3: an archive that is not one whole image is one
+    /// failure: a layer that is missing or is not what its digest says, no
+    /// image or two of them, and a file that is no archive.
+    #[test]
+    fn ops_004_verify_refuses_an_image_it_cannot_read_whole() {
+        let root = verify_root();
+        let dir = tempfile::tempdir().expect("an artifact directory");
+        let layers = image_layers(root.path(), IMAGE_AT, &[]);
+        for (fault, reason) in [
+            ("missing", "it has no blobs/sha256/"),
+            ("changed", "a blob is not what its digest says"),
+            ("two", "it holds 2 images, not one"),
+            ("none", "it holds 0 images, not one"),
+            ("config missing", "it has no blobs/sha256/"),
+            ("config changed", "a blob is not what its digest says"),
+        ] {
+            let failures = image_failures(root.path(), dir.path(), &layers, fault);
+            assert!(
+                failures.len() == 1
+                    && failures[0].contains(&format!("cannot read it as an image: {reason}")),
+                "{fault}: {failures:?}"
+            );
+        }
+        let path = dir.path().join("callgate-linux-arm64.oci.tar");
+        fs::write(&path, "no archive").expect("a file");
+        let failures = verify_failures(root.path(), &path);
+        assert!(
+            failures.len() == 1 && failures[0].contains("cannot read it as an image"),
+            "{failures:?}"
+        );
+    }
+
+    /// #692, the ruling on its base: the image's CA roots come from
+    /// `webpki-root-certs`, which no binary links. The notices hold it at its
+    /// locked version, with its text, and say where it ships.
+    #[test]
+    fn ops_004_the_third_party_notices_name_the_images_root_certificates() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let notices = fs::read_to_string(root.join("THIRD-PARTY-NOTICES")).expect("the notices");
+        let lock = toml_json(&fs::read_to_string(root.join("Cargo.lock")).expect("Cargo.lock"));
+        let version = lock["package"]
+            .as_array()
+            .expect("packages")
+            .iter()
+            .find(|package| package["name"] == "webpki-root-certs")
+            .and_then(|package| package["version"].as_str())
+            .expect("webpki-root-certs in Cargo.lock");
+        let line = format!("webpki-root-certs {version}, under CDLA-Permissive-2.0");
+        assert!(notices.lines().any(|l| l == line), "no line {line:?}");
+        let text = format!("  webpki-root-certs {version}: LICENSE in its package");
+        assert!(notices.lines().any(|l| l == text), "no line {text:?}");
+        let header = notices
+            .split("\nCrates\n------\n")
+            .next()
+            .expect("a header");
+        for words in [
+            "container image",
+            "webpki-root-certs",
+            "/etc/ssl/certs/ca-certificates.crt",
+        ] {
+            assert!(header.contains(words), "the header lacks {words:?}");
+        }
+    }
+
+    /// #692, criteria 1, 3 and 7: the `image` job builds both platforms on
+    /// their own runners, from what `binary` made, verifies the archive and
+    /// tests it before it uploads it, and pushes nothing.
+    #[test]
+    fn ops_004_the_image_job_verifies_and_tests_what_it_uploads() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let workflow = fs::read_to_string(root.join(".github/workflows/prerelease-build.yml"))
+            .expect("prerelease-build.yml");
+        let jobs = workflow_jobs(&workflow);
+        let (_, lines) = jobs
+            .iter()
+            .find(|(job, _)| job == "image")
+            .expect("an `image` job");
+        let at = |words: &[&str]| {
+            lines
+                .iter()
+                .position(|line| words.iter().all(|word| line.contains(word)))
+                .unwrap_or_else(|| panic!("the image job has no line with {words:?}"))
+        };
+        at(&["needs: binary"]);
+        at(&["runner: ubuntu-24.04,"]);
+        at(&["runner: ubuntu-24.04-arm,"]);
+        let steps = [
+            at(&["uses: actions/download-artifact@"]),
+            at(&["scripts/image-build.sh"]),
+            at(&["package verify", ".oci.tar"]),
+            at(&["docker load"]),
+            at(&["scripts/image-smoke.py"]),
+            at(&["uses: actions/upload-artifact@"]),
+        ];
+        assert!(steps.is_sorted(), "the steps are out of order: {steps:?}");
+        for word in [
+            "docker push",
+            "--push",
+            "docker login",
+            "secrets.",
+            "packages: write",
+            "--privileged",
+        ] {
+            assert!(
+                !lines.iter().any(|line| line.contains(word)),
+                "the image job has {word:?}"
+            );
+        }
     }
 }
