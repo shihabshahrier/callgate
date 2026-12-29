@@ -390,6 +390,52 @@ fn page_of_three(dir: &Path) -> String {
     ])
 }
 
+/// [`quickstart`] with the runner given `limit` to end: a runner that waits
+/// on a `serve` that never exits is killed there, and the row fails saying
+/// so, rather than hanging.
+#[cfg(unix)]
+fn quickstart_within(dir: &Path, html: &str, limit: std::time::Duration) -> Run {
+    fs::write(dir.join("server.py"), SERVER).expect("the stand-in");
+    let page = dir.join("quickstart.html");
+    fs::write(&page, html).expect("the page");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["quickstart", "--page"])
+        .arg(&page)
+        .args(["--mock", "/bin/true", "--from-index"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("run xtask");
+    let deadline = std::time::Instant::now() + limit;
+    while std::time::Instant::now() < deadline {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let ended = matches!(child.try_wait(), Ok(Some(_)));
+    if !ended {
+        let _ = child.kill();
+        // The stand-in it left: ended too, so the row leaves nothing.
+        let _ = odd_left(dir);
+    }
+    let output = child.wait_with_output().expect("xtask's output");
+    assert!(
+        ended,
+        "the runner did not end within {limit:?}: it waits on a serve it did not end"
+    );
+    Run {
+        code: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+/// What the runner is given to end in the refusing rows: serve's 10 s to
+/// exit, and room.
+#[cfg(unix)]
+const ENDS_WITHIN: std::time::Duration = std::time::Duration::from_secs(45);
+
 #[cfg(unix)]
 #[test]
 fn dx_003_the_quickstart_fails_on_a_refused_initialize_and_ends_serve() {
@@ -401,7 +447,7 @@ fn dx_003_the_quickstart_fails_on_a_refused_initialize_and_ends_serve() {
         (None, &import_odd(dir.path(), "refuse-initialize")),
         (Some("client"), SHOWS_THE_RUN),
     ]);
-    let run = quickstart(dir.path(), &html, &[]);
+    let run = quickstart_within(dir.path(), &html, ENDS_WITHIN);
     let left = odd_left(dir.path());
     fails(&run, "refused the client's initialize");
     assert!(!left, "the stand-in for serve is still running");
@@ -418,7 +464,7 @@ fn dx_003_the_quickstart_fails_on_a_server_of_another_revision() {
         (None, &import_odd(dir.path(), "old-revision")),
         (Some("client"), SHOWS_THE_RUN),
     ]);
-    let run = quickstart(dir.path(), &html, &[]);
+    let run = quickstart_within(dir.path(), &html, ENDS_WITHIN);
     let left = odd_left(dir.path());
     fails(&run, "2024-11-05");
     assert!(!left, "the stand-in for serve is still running");
