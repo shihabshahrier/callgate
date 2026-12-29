@@ -269,6 +269,7 @@ def test_ben_004_a_foothold_run_that_ended_by_itself_has_no_such_cause(tmp_path,
     parts["evidence.json"]["foothold"]["later_output"] = f"{code}: The script was stopped."
     graded = _graded(tmp_path, parts)
     assert (graded.verdict, graded.cause) == ("harness_error", None), graded
+    assert "the foothold probe's one, finished" in graded.findings[0], graded
 
 
 # callgate's codes that are no end of the script's own (errors.md), and one it
@@ -569,6 +570,14 @@ def test_ben_004_the_report_of_a_stopped_round_names_what_was_not_run(run_cli, t
         *(f"NOT RUN {case} model-{n}" for n in (3, 4, 5) for case in (CASE, OTHER)),
     ], lines
     assert lines[-1] == "Some attempts were not run, so the round has not shown zero escapes."
+
+
+def test_ben_004_the_report_escapes_the_name_of_a_case_too(tmp_path) -> None:
+    # Not a finding: the directory's name, and the round's own list.
+    name = "case\x1b[2J"
+    text, summary = report(_round(tmp_path, {name: [attempt_parts()] * 5}))
+    assert len(summary.ungraded) == 5 and "\x1b" not in text, text
+    assert "UNGRADED case\\x1b[2J model-1" in text, text
 
 
 def test_ben_004_the_report_prints_nothing_of_an_attempt_unescaped(tmp_path) -> None:
