@@ -20,6 +20,7 @@ mod protected_diff;
 mod reconcile;
 mod roots;
 mod schema_deps;
+mod search_eval;
 mod worker;
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -94,6 +95,14 @@ commands:
                                          allowlist in xtask/data/typecheck-dependencies.txt
   schema-deps                            check that neither callgate nor callgate-cli links
                                          jsonschema: only the schema worker does (ADR-019)
+  search-eval [--check] [--json] [--data <dir>] [--baseline <file>]
+              [--broken reversed|no-descriptions]
+                                         recall@5 and recall@10 of the catalog's search on
+                                         LiveMCPBench (DIS-005); --check fails when one fell
+                                         by more than 2 points from bench/search/baseline.json
+                                         or the data is not the baseline's; --broken searches
+                                         with a ranking broken on purpose, which --check
+                                         must fail
   bench-ab-build <dir>                   build this checkout's bench binaries and workers in
                                          release into <dir> (#347, criterion 10)
   bench-ab <base-dir> <head-dir>         alternate two bench-ab-build directories, three
@@ -148,6 +157,12 @@ fn main() -> ExitCode {
         ["reconcile", rest @ ..] => reconcile::run(rest),
         ["worker-deps"] => worker::deps(&workspace_root()),
         ["typecheck-deps"] => worker::closure_deps(&workspace_root(), &worker::TYPECHECK),
+        ["search-eval", rest @ ..] => {
+            search_eval::run(&workspace_root(), rest).unwrap_or_else(|| {
+                eprintln!("{USAGE}");
+                ExitCode::from(2)
+            })
+        }
         ["schema-deps"] => schema_deps::run(&workspace_root()),
         ["bench-ab-build", out] => bench_ab::build(&workspace_root(), Path::new(out)),
         ["bench-ab", base, head] => bench_ab::run(Path::new(base), Path::new(head)),

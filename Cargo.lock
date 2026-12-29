@@ -6152,6 +6152,7 @@ name = "xtask"
 version = "0.0.1"
 dependencies = [
  "base64 0.23.1",
+ "callgate-catalog",
  "callgate-gate",
  "callgate-journal",
  "callgate-policy",
