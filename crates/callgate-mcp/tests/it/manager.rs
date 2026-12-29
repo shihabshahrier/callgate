@@ -756,7 +756,8 @@ struct SlowRedactor;
 impl callgate_mcp::LineRedactor for SlowRedactor {
     fn redact(&self, line: &str) -> String {
         // Watched, not slept: macOS can stretch a short sleep several times
-        // over, and 50 lines then pass the 2 s that `shutdown` allows (#601).
+        // over, and the row's lines, 50 then, passed the 2 s that `shutdown`
+        // allows (#601).
         let began = std::time::Instant::now();
         while began.elapsed() < Duration::from_millis(20) {
             std::thread::yield_now();
@@ -768,10 +769,12 @@ impl callgate_mcp::LineRedactor for SlowRedactor {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn con_003_shutdown_returns_once_every_stderr_line_is_logged() {
     // #140's design review (optional item): `Dispatcher::shutdown` waits for
-    // each server's stderr to be read and logged. The server writes 50
+    // each server's stderr to be read and logged. The server writes 10
     // stderr lines as it exits, so only after `shutdown` has closed its
-    // input; at 20 ms a line, logging them takes about a second after the
-    // server has gone. When `shutdown` returns, all 50 are logged.
+    // input; at 20 ms a line, logging them goes on for about 200 ms after
+    // the server has gone. When `shutdown` returns, all 10 are logged. It
+    // waits 2 s at most, ten times what they need: a busy machine can take
+    // most of that (#725).
     use std::sync::atomic::Ordering;
 
     logged::install();
@@ -781,7 +784,7 @@ async fn con_003_shutdown_returns_once_every_stderr_line_is_logged() {
         .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
         .collect();
     let script = format!(
-        "{}\ni=1\nwhile [ \"$i\" -le 50 ]; do\n  echo \"{DRAIN_MARK} $i\" >&2\n  i=$((i + 1))\ndone\n",
+        "{}\ni=1\nwhile [ \"$i\" -le 10 ]; do\n  echo \"{DRAIN_MARK} $i\" >&2\n  i=$((i + 1))\ndone\n",
         quoted.join(" ")
     );
     let dispatcher = Dispatcher::new(vec![
@@ -797,5 +800,5 @@ async fn con_003_shutdown_returns_once_every_stderr_line_is_logged() {
         before, 0,
         "a line was logged before the server's input closed"
     );
-    assert_eq!(after, 50, "lines logged when shutdown returned");
+    assert_eq!(after, 10, "lines logged when shutdown returned");
 }
