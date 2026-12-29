@@ -732,7 +732,7 @@ jobs:
       # DIS-005 (#699, criterion 6): the numbers and the rankings' hash, to
       # read beside the Linux job's.
       - name: The catalog's search ranks as on Linux
-        run: cargo xtask search-eval --check
+        run: cargo xtask search-eval --check --json
       # The keychain backend against the real macOS login keychain (CRD-001, #32);
       # every other run uses the mock keychain.
       - name: The real OS keychain (macOS)
