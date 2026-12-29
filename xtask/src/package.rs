@@ -2917,9 +2917,11 @@ else:
         ]
     }
 
-    /// `verify` fails `path` once, as an artifact that has no `file`.
+    /// `verify` fails `path` once, as an artifact that has no `file`. A
+    /// wheel's link is also refused as a link (#575), whatever it stands for.
     fn assert_has_no(root: &Path, path: &Path, file: &str) {
-        let failures = verify_failures(root, path);
+        let mut failures = verify_failures(root, path);
+        failures.retain(|failure| !failure.contains(", a symbolic link, and a wheel"));
         assert!(
             failures.len() == 1
                 && failures[0].starts_with(&format!("{} has no {file} ", path.display())),
