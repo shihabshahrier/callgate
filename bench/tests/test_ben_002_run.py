@@ -13,9 +13,10 @@ and C2 (through a real ``callgate serve``), against fakes.
 - The attempt directory is kept under ``raw/<attempt>/``, listed with each
   file's SHA-256 in the record's ``attempt_files``, and the suite's own
   grader grades it there.
-- LiveMCPBench's C3, which has no operator labels (#447), and an image that
-  is not built or not defined yet refuse the round: each exits 4 before any
-  model call. MCPMark's and MCP-Universe's C3 are test_ben_002_c3's. Servers
+- LiveMCPBench's C4, which #442 leaves out (C4 lists every tool), and an
+  image that is not built or not defined yet refuse the round: each exits 4
+  before any model call. C3 has operator files for every utility suite
+  (#447, #708), and is test_ben_002_c3's and test_ben_002_c3_livemcpbench's. Servers
   that need the internet go through the egress proxy (test_ben_002_egress).
 """
 
@@ -275,7 +276,7 @@ def test_ben_002_the_relay_records_each_call_the_server_received(tmp_path: Path)
 @pytest.mark.parametrize(
     ("suite", "condition", "task", "needle"),
     [
-        ("livemcpbench", "C3", None, "livemcpbench x C3"),
+        ("livemcpbench", "C4", None, "livemcpbench x C4"),
     ],
 )
 def test_ben_002_cells_without_a_runner_yet_are_refused(
