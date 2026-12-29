@@ -356,3 +356,54 @@ jobs:
           name: wheel-${{ matrix.platform }}
           path: dist/*.whl
           if-no-files-found: error
+
+  # The README's quickstart (DX-003, #693, criterion 4), run from the site's
+  # own page on a clean Linux and a clean macOS runner. pipx installs the
+  # wheel this workflow built, so nothing is compiled or downloaded for the
+  # install; the blocks run in an empty HOME with a throwaway Claude Code
+  # config that names the test kit's mock; the job fails past 60 s from the
+  # first command to the first call's answer, and prints the install's own
+  # time. A runner with no usable keychain runs the file store's block.
+  quickstart:
+    name: quickstart (${{ matrix.platform }})
+    needs: wheel
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-x64, runner: ubuntu-24.04 }
+          - { platform: darwin-arm64, runner: macos-15 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: mdbook@0.5.4
+          fallback: none
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wheel-${{ matrix.platform }}
+          path: wheels
+      - name: Build the site, the test kit's mock and xtask (not timed)
+        run: |
+          cargo xtask site build
+          cargo build --locked --release -p callgate-testkit --bin mock-mcp-server
+      - name: The quickstart, from its page
+        run: |
+          store=file
+          if [ "$(uname)" = Darwin ] && security show-keychain-info >/dev/null 2>&1; then
+            store=keychain
+          fi
+          echo "The quickstart runs with the $store store."
+          cargo xtask quickstart --page target/site/book/quickstart.html \
+            --mock target/release/mock-mcp-server --wheels wheels --secrets "$store"

@@ -17,6 +17,7 @@ mod notices;
 mod oracle;
 mod package;
 mod protected_diff;
+mod quickstart;
 mod reconcile;
 mod roots;
 mod schema_deps;
@@ -71,6 +72,10 @@ commands:
   site check [--root <repo>] [--book <dir>] [--default-theme <dir>]
                                          check the built site: its policy, references, files,
                                          theme and links
+  quickstart --page <quickstart.html> --mock <mock-mcp-server> [--wheels <dir>]
+             [--secrets file|keychain] [--limit-s <seconds>]
+                                         run the site's quickstart page's blocks in an empty
+                                         HOME, play its client, and fail past 60 s (DX-003)
   reconcile --journal <db> --calls <jsonl> [--server <name>]
                                          pair a gate run's downstream calls (BikroyBuddy's
                                          export-calls) with callgate's allow decisions (I1)
@@ -153,6 +158,7 @@ fn main() -> ExitCode {
             }
         }
         ["protected-diff-gate"] => protected_diff::gate(),
+        ["quickstart", rest @ ..] => quickstart::run(rest),
         ["reconcile", rest @ ..] => reconcile::run(rest),
         ["site", rest @ ..] => site::run(&workspace_root(), rest),
         ["worker-deps"] => worker::deps(&workspace_root()),
