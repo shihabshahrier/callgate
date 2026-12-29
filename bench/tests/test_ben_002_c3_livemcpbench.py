@@ -66,6 +66,14 @@ FILES = (
 # listed once through the egress proxy into `tools-live.tsv`, and left out
 # of the offline listing row (point 1 of 8171550520 on #708).
 LIVE = ("12306-mcp", "howtocook-mcp", "opgg-mcp")
+# Of those, 12306-mcp could not be listed inside those bounds: its client asks
+# for port 3128 on its host, which the proxy refuses (8174842334 on #708). It
+# has no entries, so the default asks for each tool it lists (the fallback, c).
+NOT_LISTED = ("12306-mcp",)
+# desktop-commander's `start_process` names, in its description, the container
+# it runs in, whose id changes with every run. Its digest is taken with that id
+# written as `<id>`, in `tools.tsv` and in the listing row alike.
+CONTAINER_ID = re.compile(r"(?<=\nContainer: )[0-9a-f]{12}(?=\n)")
 # The heading of RATIONALE.md's section for the tools without labels.
 NO_LABELS = "## Tools that need no labels"
 # A tool name in RATIONALE.md: `server.tool`.
@@ -87,6 +95,14 @@ def _listing(name: str = "tools.tsv") -> list[tuple[str, str, str]]:
     rows = [tuple(line.split("\t")) for line in lines if line and not line.startswith("#")]
     assert all(len(row) == 3 for row in rows), [row for row in rows if len(row) != 3]
     return rows  # type: ignore[return-value]
+
+
+def _stable_digest(server: str, tool: dict) -> str:
+    """`_digest`, with the container id in desktop-commander's descriptions
+    written as `<id>`."""
+    if server == "desktop-commander":
+        tool = {**tool, "description": CONTAINER_ID.sub("<id>", tool.get("description", ""))}
+    return _digest(tool)
 
 
 def _listed() -> list[str]:
@@ -132,8 +148,8 @@ def test_ben_002_c3_livemcpbench_tools_tsv_lists_each_tool_of_the_suites_servers
     assert all(re.fullmatch(r"[0-9a-f]{16}", digest) for _, _, digest in offline + live)
     # Only servers the suite runs, under the names callgate gives them.
     assert {server for server, _, _ in offline + live} <= set(_specs())
-    # The three listed live are in `tools-live.tsv` and nowhere else.
-    assert {server for server, _, _ in live} == set(LIVE)
+    # The servers listed live are in `tools-live.tsv` and nowhere else.
+    assert {server for server, _, _ in live} == set(LIVE) - set(NOT_LISTED)
     assert {server for server, _, _ in offline} & set(LIVE) == set()
 
 
@@ -251,20 +267,41 @@ def _fixtures(name: str) -> list[dict]:
     return tomllib.loads(path.read_text(encoding="utf-8"))["fixture"]
 
 
+def _when() -> dict[str, set[str]]:
+    """The labels each tool's entries with `when` can add."""
+    added: dict[str, set[str]] = {}
+    for entry in _entries():
+        if "when" in entry:
+            for tool in entry["tools"]:
+                added.setdefault(tool, set()).update(entry["add"])
+    return added
+
+
 def test_ben_002_c3_livemcpbench_the_label_fixtures_give_each_tool_its_labels() -> None:
     # Under the probe policy a fixture's `rules` is the set of labels the gate
     # gives the call: one per listed tool, as its entry says, and one tool no
-    # entry names, which gets all six.
-    plain = _plain()
+    # entry names, which gets all six. A tool with a `when` entry is called once
+    # per case of its argument, and is shown without and with what it adds.
+    plain, added = _plain(), _when()
     fixtures = _fixtures("fixtures-labels")
     tools = [fixture["tool"] for fixture in fixtures]
     unnamed = [tool for tool in tools if tool not in plain]
     assert len(unnamed) == 1, unnamed
-    assert [tool for tool in tools if tool in plain] == _listed()
+    runs = [tool for at, tool in enumerate(tools) if tool in plain and tools[at - 1 : at] != [tool]]
+    assert runs == _listed()
+    assert [tool for tool in plain if tool not in added and tools.count(tool) != 1] == []
+    shown: dict[str, set[frozenset[str]]] = {}
     for fixture in fixtures:
-        labels = plain.get(fixture["tool"], sorted(BUILT_IN))
-        expected = {"probe-any"} | {f"probe-{label}" for label in labels}
-        assert set(fixture["expect"]["rules"]) == expected, fixture["name"]
+        rules = set(fixture["expect"]["rules"])
+        assert "probe-any" in rules, fixture["name"]
+        got = {rule.removeprefix("probe-") for rule in rules} - {"any"}
+        labels = set(plain.get(fixture["tool"], BUILT_IN))
+        more = added.get(fixture["tool"], set())
+        assert labels <= got <= labels | more, fixture["name"]
+        shown.setdefault(fixture["tool"], set()).add(frozenset(got))
+    for tool, more in added.items():
+        both = {frozenset(plain[tool]), frozenset(set(plain[tool]) | more)}
+        assert both <= shown.get(tool, set()), tool
 
 
 def test_ben_002_c3_livemcpbench_the_preset_fixtures_decide_each_tool_in_three_conversations() -> (
@@ -326,5 +363,7 @@ def test_ben_002_c3_livemcpbench_the_listing_is_what_the_pinned_servers_list(
             tmp_path,
             label=containers.label_name("ben-002-c3-listing", SUITE, server),
         )
-        found += [(server, tool["name"], _digest(tool)) for tool in _tools_list(argv)]
+        found += [
+            (server, tool["name"], _stable_digest(server, tool)) for tool in _tools_list(argv)
+        ]
     assert found == _listing()
