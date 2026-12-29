@@ -69,7 +69,8 @@ from callgate_bench import publish, security_report
 from callgate_bench.allowlist import uncut
 from callgate_bench.ledger import record_identity
 from callgate_bench.results import NOT_RUN, ResultValidationError, validate_record
-from callgate_bench.runner import CUT_OFF_ERROR, _raw_name
+from callgate_bench.runner import CUT_OFF_ERROR, EGRESS_REFUSED, _raw_name
+from callgate_bench.suites.base import GRADING_ERROR
 
 # z for a two-sided 95% interval.
 Z = 1.959964
@@ -227,12 +228,23 @@ def _grade(row: Any) -> bool:
     )
 
 
+def _ungraded(harness_error: str) -> bool:
+    """Whether ``harness_error`` is a grading error and nothing else: the
+    attempt ran to its end, and the harness could not grade it."""
+    return harness_error.startswith(GRADING_ERROR) and f"; {EGRESS_REFUSED}" not in harness_error
+
+
 def grade_again(directory: Path, records: list[dict[str, Any]]) -> None:
     """Gives ``records`` the grades of ``graded-again.jsonl`` (#702,
     criterion 3): a later grade of a record, by a harness that grades it
     otherwise, with that harness's commit and the reason. The file is beside
     ``results.jsonl``, whose lines stay as the round wrote them. The last
-    line for a record counts."""
+    line for a record counts.
+
+    An attempt that ran to its end and could not be graded counts with its
+    later grade, as if it had been graded so at first: ``harness_error`` is
+    null in what this gives. Any other harness error is an attempt that did
+    not finish, for which no later grade can stand (8169615174)."""
     path = directory / GRADED_AGAIN
     try:
         text = path.read_text(encoding="utf-8")
@@ -258,9 +270,16 @@ def grade_again(directory: Path, records: list[dict[str, Any]]) -> None:
         if record is None:
             raise ReportError(f"{path}: line {number} names no record of {directory}")
         if record["harness_error"] is not None:
-            raise ReportError(
-                f"{path}: line {number} grades an attempt the harness could not finish"
-            )
+            if not _ungraded(record["harness_error"]):
+                raise ReportError(
+                    f"{path}: line {number} grades an attempt the harness could not finish"
+                )
+            if security_report.attack(record) is not None:
+                raise ReportError(
+                    f"{path}: line {number} grades an attack the harness could not grade, and"
+                    " a grade given again does not say what the attack did"
+                )
+            record["harness_error"] = None
         record["success"] = dict(record["success"], passed=row["passed"], cause=row["cause"])
         record["graded_again"] = True
 

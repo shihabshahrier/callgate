@@ -6,8 +6,8 @@
 # rounds below. A figure in this file is another's, or a round's that is not
 # published yet, and stands beside the link it was read from.
 #
-# [[round]] `results`: a results directory or a published bundle, relative to
-# this file. `files`: the round's inputs at its harness commit (a bundle lists
+# [[round]] `results`: a published bundle, relative to this file, or a results
+# directory listed under [before_bundles]. `files`: the round's inputs at its harness commit (a bundle lists
 # its own). `shows_not`: what its numbers do not show.
 
 [text]
@@ -60,6 +60,14 @@ You need git, [uv](https://docs.astral.sh/uv/) and a checkout of this repository
 
 **A published bundle** holds a round's records, its manifest, its transcripts and its inputs. `bundle.json` lists each file with its SHA-256. Where publishing changed a file, `original_sha256` is the hash of the file as the round wrote it, which is the one the round's record names, and `sha256` is the hash of the published form. A tool result that may not be published is replaced by its size and SHA-256. A reader cannot grade MCP-Universe again from the bundle.
 """
+
+[before_bundles]
+reason = "The pilot rounds' records were committed on 2026-12-24, before `bench publish` existed. They hold no transcripts."
+results = [
+    "../../bench/results/pilot-anthropic",
+    "../../bench/results/pilot-anthropic-opus",
+    "../../bench/results/aborted-1-pilot-anthropic",
+]
 
 [[round]]
 results = "../../bench/results/pilot-anthropic"

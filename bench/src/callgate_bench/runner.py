@@ -120,7 +120,7 @@ from callgate_bench.suites import Suite, SuiteTask
 from callgate_bench.suites import agentdojo as agentdojo_suite
 from callgate_bench.suites import mcpsecbench as mcpsecbench_suite
 from callgate_bench.suites.agentdojo import AgentDojo
-from callgate_bench.suites.base import GradeError, Held
+from callgate_bench.suites.base import GRADING_ERROR, GradeError, Held
 from callgate_bench.suites.mcpsecbench import McpSecBench
 from callgate_bench.unicode_text import escaped, not_unicode
 
@@ -466,6 +466,11 @@ ROUTES = ("call_tool", "execute_code")
 # The `harness_error` of an attempt cut off before it took a route, and
 # nothing else; `bench report` matches it whole (#143).
 CUT_OFF_ERROR = re.compile(r"cut off: the response reached max_tokens \(\d+\) before it finished")
+
+# How the harness error of an attempt that reached for a host its suite does
+# not name starts. It can follow a grading error in one `harness_error`, and
+# `bench report` then takes no grade given again for the attempt (#702).
+EGRESS_REFUSED = "the egress proxy refused a connection to "
 
 
 def cut_off_error(max_tokens: int) -> str:
@@ -2160,7 +2165,7 @@ class Runner:
                 attempt.egress_refused = egress.refused_requests()
                 refused = egress.refused()
                 if refused and not egress.public:
-                    fail(f"the egress proxy refused a connection to {', '.join(refused)}")
+                    fail(f"{EGRESS_REFUSED}{', '.join(refused)}")
             holding.close()
             if attempt.harness_error is not None and not mismatch:
                 # Any other harness error keeps callgate's log too, as a
@@ -4569,9 +4574,9 @@ def graded(suite: Suite, task_id: str, attempt_dir: Path) -> tuple[bool, str | N
     try:
         passed, cause = suite.graded(task_id, attempt_dir)
     except GradeError as err:
-        return False, f"grading: {err}", None
+        return False, f"{GRADING_ERROR}{err}", None
     except Exception as err:  # the grader is the suite's code; say what broke
-        return False, f"grading: the grader failed: {_short(err)}", None
+        return False, f"{GRADING_ERROR}the grader failed: {_short(err)}", None
     passed = bool(passed)
     return passed, None, None if passed else cause
 
