@@ -7190,3 +7190,30 @@ fn con_002_a_goose_entry_with_a_lone_carriage_return_is_refused() {
     assert!(machine.backups(&machine.goose()).is_empty());
     assert!(!machine.callgate_toml().exists());
 }
+
+/// Found by `init_yaml_spans` (#17): serde_yaml, which goose saves with,
+/// writes a string of several lines as a block scalar (`|-`). An entry that
+/// ends with one, right before the next entry, is imported like any other,
+/// and `--undo` gives the file back byte for byte.
+#[test]
+fn con_002_a_goose_entry_that_ends_with_a_block_scalar_is_imported() {
+    let machine = Machine::new().with_goose(
+        "  first:\n    type: stdio\n    cmd: first-mcp\n    args: []\n    enabled: true\n    description: |-\n      The first server,\n      on two lines.\n  second:\n    type: stdio\n    cmd: second-mcp\n    args: []\n    enabled: true\n",
+    );
+    let original = std::fs::read(machine.goose()).expect("read");
+
+    let result = machine.init(&["--json"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let servers = servers(&machine.callgate_toml());
+    assert_eq!(servers["first"]["command"], "first-mcp");
+    assert_eq!(servers["second"]["command"], "second-mcp");
+    let written = std::fs::read_to_string(machine.goose()).expect("read");
+    assert!(
+        !written.contains("first-mcp") && !written.contains("second-mcp"),
+        "{written}"
+    );
+    let undo = machine.init(&["--undo", "--json"]);
+    assert_eq!(undo.code, Some(0), "{}", undo.stderr);
+    assert_eq!(std::fs::read(machine.goose()).expect("read"), original);
+}

@@ -1222,4 +1222,43 @@ mod tests {
         let file = yaml_file("extensions:\r\n  e:\r\n    v: 2\r\nother: 1\r\n").expect("CR LF");
         assert_eq!(file.entries.len(), 1);
     }
+
+    /// Found by `init_yaml_spans`: a block scalar (`|`, `>`) ends, as the
+    /// parser marks it, after the indentation of the line that follows it.
+    /// When that line is the next entry's key, the entry's span ran on to
+    /// the end of that key's line, and the entry was refused. serde_yaml,
+    /// which goose saves with, writes a string of several lines as such a
+    /// scalar, so a file goose wrote could not be imported. The span ends
+    /// at the line feed before that line, blank lines in between included.
+    #[test]
+    fn con_002_a_yaml_entry_that_ends_with_a_block_scalar_ends_before_the_next() {
+        for (style, gap) in [
+            ("|-", ""),
+            ("|", ""),
+            (">", ""),
+            ("|+", "\n\n"),
+            ("|", "\n"),
+        ] {
+            let text = format!(
+                "extensions:\n  a:\n    cmd: a\n    description: {style}\n      line one\n      \
+                 line two\n{gap}  b:\n    cmd: b\n"
+            );
+            let file = yaml_file(&text).unwrap_or_else(|shape| panic!("{shape:?}: {text:?}"));
+            let a = &file.entries[0];
+            let b = &file.entries[1];
+            assert_eq!(&text[b.span.clone()], "  b:\n    cmd: b\n", "{text:?}");
+            assert_eq!(a.span.end, b.span.start, "{text:?}");
+            assert!(text[a.span.clone()].starts_with("  a:\n"), "{text:?}");
+        }
+        // The same last in the file, and before a top-level key.
+        for after in ["", "other: 1\n"] {
+            let text =
+                format!("extensions:\n  a:\n    description: |-\n      one\n      two\n{after}");
+            let file = yaml_file(&text).unwrap_or_else(|shape| panic!("{shape:?}: {text:?}"));
+            assert_eq!(
+                &text[file.entries[0].span.clone()],
+                "  a:\n    description: |-\n      one\n      two\n"
+            );
+        }
+    }
 }
