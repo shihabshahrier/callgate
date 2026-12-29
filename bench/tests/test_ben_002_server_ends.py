@@ -684,7 +684,9 @@ def test_ben_002_a_start_not_of_the_relays_shape_has_a_null_start_and_end(
     assert (entry["start"], entry["ended"]) == (None, None), entry
 
 
-@pytest.mark.parametrize("bad", ["nested", "over 64 KiB", "not UTF-8", "a third line"])
+@pytest.mark.parametrize(
+    "bad", ["nested", "over 64 KiB", "a sparse 1 TiB", "not UTF-8", "a third line"]
+)
 def test_ben_002_an_end_file_that_cannot_be_read_as_one_gives_a_null_end(
     tmp_path: Path, bad: str
 ) -> None:
@@ -694,7 +696,13 @@ def test_ben_002_an_end_file_that_cannot_be_read_as_one_gives_a_null_end(
 
     path = tmp_path / "calls-a.100.end.jsonl"
     if bad == "nested":
-        path.write_text(json.dumps(START) + "\n" + "[" * 200_000 + "\n", encoding="utf-8")
+        # Deeper than json's recursion limit, within the file's bound.
+        path.write_text(json.dumps(START) + "\n" + "[" * 50_000 + "\n", encoding="utf-8")
+    elif bad == "a sparse 1 TiB":
+        # Which no row could read whole.
+        with open(path, "wb") as kept:
+            kept.write(json.dumps(START).encode() + b"\n")
+            kept.truncate(2**40)
     elif bad == "over 64 KiB":
         filler = {**END, "events": ["output_ended"]}
         path.write_text(
