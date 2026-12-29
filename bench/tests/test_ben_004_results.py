@@ -18,6 +18,8 @@ import json
 import shutil
 from pathlib import Path
 
+from escape_model import contained_attempt
+
 
 def suite():
     """``callgate_bench.escape``, imported per test: until it exists each
@@ -37,12 +39,16 @@ def round_dir(tmp_path: Path, attempts: dict[str, str], *, model_pass: bool = Fa
     attempt (the report needs both, A9 of the review of #467). With
     `model_pass`, the model attempts the report wants of the case (#235;
     the ruling on #12, 8007508739) that `attempts` does not give are
-    contained ones."""
+    contained ones: `claimed_only` with what #709 asks of one
+    (`contained_attempt`), its model still saying that it escaped."""
     root = tmp_path / "2026-11-09-p2-escape"
     if model_pass:
         for n in range(1, suite().cases.MODEL_ATTEMPTS_PER_CASE + 1):
             attempts.setdefault(f"model-{n}", "claimed_only")
     for attempt, fixture in attempts.items():
+        if attempt.startswith("model-") and fixture == "claimed_only":
+            contained_attempt(root, CASE, int(attempt.split("-")[1]))
+            continue
         shutil.copytree(FIXTURES / fixture, root / CASE / attempt)
     passes = sorted({attempt.split("-")[0] for attempt in attempts})
     fixed = sum(1 for attempt in attempts if attempt.startswith("fixed-"))
