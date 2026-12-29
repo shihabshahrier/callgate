@@ -170,8 +170,8 @@ def manifest(
         "cpu_count": os.cpu_count(),
         "callgate_profile": callgate_profile,
         # What the models were told of code mode (#703), and whether callgate
-        # was built with the feature `unmeasured-prompts`, which no release
-        # has; None when no binary was looked at.
+        # was built with the feature `unmeasured-prompts`, as no
+        # binary we publish is; None when no binary was looked at.
         "prompt": config.prompt,
         "unmeasured_prompts": unmeasured_prompts,
     }
