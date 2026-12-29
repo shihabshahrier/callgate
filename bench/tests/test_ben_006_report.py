@@ -164,7 +164,8 @@ def test_ben_006_the_report_over_a_bundle_is_the_report_over_its_results(
         direct = run_cli("report", *form, results)
         published = run_cli("report", *form, out)
         assert direct.code == 0 and published.code == 0, (direct.err, published.err)
-        assert published.out == direct.out
+        # The report names the directory it read, which is the one difference.
+        assert published.out.replace(str(out), "DIR") == direct.out.replace(str(results), "DIR")
 
 
 # --- criterion 1 -------------------------------------------------------------------------

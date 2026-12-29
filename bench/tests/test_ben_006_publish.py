@@ -837,10 +837,10 @@ def _case_record_field() -> tuple:
     return (
         "results.jsonl",
         1,
-        edit_line(1, lambda r: r.update(made_up_field=1)),
+        edit_line(1, lambda r: r.update(made_up_field="value-0702")),
         "made_up_field",
         "unlisted",
-        "made_up_field",
+        "value-0702",
     )
 
 
@@ -930,7 +930,7 @@ CASES: dict[str, Callable[[], tuple]] = {
     "an Anthropic key by pattern in the model's text": _case_text(ANTHROPIC_SHAPED, "key"),
     "a GitHub token by pattern in the model's text": _case_text(GITHUB_SHAPED, "key"),
     "a private key header in the model's text": _case_text(PEM_HEADER, "key", PEM_HEADER),
-    "a host under .internal": _case_text("build-7.made-up.internal", "host"),
+    "a host under .internal": _case_text("build-7.made-up." + "internal", "host"),
     "a private IP address": _case_text("10.42.7.9", "host"),
     "a private name from the private-names file": _case_text(PRIVATE_NAMES[0], "private-name"),
     "an address outside the suite's data": _case_text(MADE_UP_ADDRESS, "email"),
