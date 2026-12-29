@@ -29,12 +29,20 @@ Killing ``docker run`` leaves its container running, so with ``--docker`` and
 ``--label`` the relay then removes what carries that label: the attempt's
 containers, since the attempt is a harness error by then.
 
-How the server ended is kept (#707). With ``--stderr FILE`` the relay passes
-the server's stderr on to its own, every byte, and keeps the last
-``STDERR_TAIL_BYTES`` of it in FILE. With ``--ended FILE`` it writes, once the
-server has ended, ``{"server", "pid", "exit_code", "signal", "stopped_by",
-"stderr_bytes"}``: the server's exit code, or the signal that ended it, and
-what stopped it when that was not the server itself (``stopped_by``):
+How each start of the server ended is kept (#707). With ``--keep STEM`` the
+relay keeps files of its own, named by its pid, so a server that callgate
+starts again keeps every start (#715, 8169856658):
+
+- ``STEM.<pid>.end.jsonl``: a start line, ``{"server", "relay_pid",
+  "server_pid", "started_at"}``, written before anything is passed on; and,
+  once the server has exited, its end, ``{"server", "pid", "exit_code",
+  "signal", "stopped_by", "events", "stderr_bytes"}``: its exit code, or the
+  signal that ended it, and how many bytes it wrote on stderr;
+- ``STEM.<pid>.stderr.txt``: the last ``STDERR_TAIL_BYTES`` of its stderr,
+  which the relay passes on to its own, every byte, as it comes.
+
+``events`` lists in order, up to the server's exit and at most
+``MAX_EVENTS``, each stop and the end of the server's output:
 
 - ``input_closed``: callgate, or the harness's own client, closed the
   relay's input, which the relay passes on by closing the server's;
@@ -42,17 +50,28 @@ what stopped it when that was not the server itself (``stopped_by``):
   which it passes on to the server (the server has it too when it was sent
   to the process group, as callgate sends it);
 - ``relay``: the relay cut the server off, for a line over its bound;
-- ``null``: none of these came before the server's output ended, so the
-  server ended by itself.
+- ``output_ended``: the server's stdout ended.
+
+``stopped_by`` is the first stop that came before the server's output
+ended, and null when none did; ``events`` says what came after.
 
 The relay exits with the server's status, or ``128 + n`` for a server ended
-by signal ``n``, and ``1`` when it cut the server off or could not keep
-what it was asked to (saying why on stderr). It always ends by ``os._exit``
-once its output is flushed: its input pump is a thread that may still be
-blocked reading, and an interpreter that shuts down around it can abort
-(``SIGABRT``, "_enter_buffered_busy", #691). Its own stdout stays open until
-then, after its server has exited, so callgate sees the connection close
-only once the server is gone.
+by signal ``n``. For a line over its bound from the server it kills the
+server and exits ``1``; for one from callgate it closes the server's input
+and exits with the server's status, ``stopped_by`` being ``relay`` either
+way. It exits ``1`` too, saying why on stderr, when it cannot keep what it
+was asked to. It always ends by ``os._exit`` once its output is flushed: its
+input pump is a thread that may still be blocked reading, and an interpreter
+that shuts down around it can abort (``SIGABRT``, "_enter_buffered_busy",
+#691). Its own stdout stays open until then, after its server has exited, so
+callgate sees the connection close only once the server is gone.
+
+Its signal handler cannot block: it appends the signal's name to the
+``events`` list and passes the signal on with ``os.kill``. A list's
+``append`` is a single step that takes no lock, and the pumps' threads
+append to the same list the same way, so no handler waits for anything,
+whichever code it interrupts; the end is worked out from the list after the
+server has exited.
 """
 
 from __future__ import annotations
@@ -64,6 +83,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -75,6 +95,12 @@ MAX_LINE_BYTES = 16 * 1024 * 1024
 STDERR_TAIL_BYTES = 64 * 1024
 # The signals by which the relay is stopped, and passes on to the server.
 STOPS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+# The events an end lists: the stops, and the end of the server's output.
+OUTPUT_ENDED = "output_ended"
+STOP_EVENTS = ("input_closed", "relay", *(stop.name for stop in STOPS))
+MAX_EVENTS = 16
+# The most a kept end file may hold, its start line and its end together.
+END_FILE_BYTES = 64 * 1024
 # How long the relay waits, once the server has exited, for the rest of its
 # stderr: a child of the server can hold the pipe open.
 STDERR_DRAIN_S = 5.0
@@ -86,16 +112,45 @@ def errors_path(record: Path) -> Path:
     return record.with_name(record.stem + ".errors.jsonl")
 
 
-def stderr_path(record: Path) -> Path:
-    """Where the harness has the relay that keeps ``record`` keep its
-    server's stderr tail, beside it (#707)."""
-    return record.with_name(record.stem + ".stderr.txt")
+def kept_stem(record: Path) -> Path:
+    """The ``--keep`` stem the harness gives the relays that keep
+    ``record``, beside it (#707): ``calls-<server>``."""
+    return record.with_name(record.stem)
 
 
-def ended_path(record: Path) -> Path:
-    """Where the harness has the relay that keeps ``record`` write how its
-    server ended, beside it (#707)."""
-    return record.with_name(record.stem + ".ended.json")
+def end_path(stem: str | Path, relay_pid: int) -> Path:
+    """Where the relay ``relay_pid`` writes its start line and its end."""
+    return Path(f"{stem}.{relay_pid}.end.jsonl")
+
+
+def tail_path(stem: str | Path, relay_pid: int) -> Path:
+    """Where the relay ``relay_pid`` keeps its server's stderr tail."""
+    return Path(f"{stem}.{relay_pid}.stderr.txt")
+
+
+def end_of(
+    server: str, pid: int, code: int, events: list[str], stderr_bytes: int
+) -> dict[str, Any]:
+    """The end the relay writes for a server that exited with ``code``
+    (``Popen.returncode``: ``-n`` for signal ``n``), after ``events``."""
+    return {
+        "server": server,
+        "pid": pid,
+        "exit_code": code if code >= 0 else None,
+        "signal": -code if code < 0 else None,
+        "stopped_by": _first_stop(events),
+        "events": events[:MAX_EVENTS],
+        "stderr_bytes": stderr_bytes,
+    }
+
+
+def _first_stop(events: list[str]) -> str | None:
+    """The first stop in ``events`` before the server's output ended."""
+    for event in events:
+        if event == OUTPUT_ENDED:
+            return None
+        return event
+    return None
 
 
 def _calls(message: Any) -> list[dict[str, Any]]:
@@ -227,8 +282,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--docker")
     parser.add_argument("--label")
     parser.add_argument("--max-line-bytes", type=int, default=MAX_LINE_BYTES)
-    parser.add_argument("--stderr")
-    parser.add_argument("--ended")
+    parser.add_argument("--keep")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
@@ -269,22 +323,16 @@ def main(argv: list[str] | None = None) -> int:
 
         return say
 
-    # What stopped the server, when something did before its output ended:
-    # the first of them, under `lock`.
-    lock = threading.Lock()
-    output_ended = threading.Event()
-    stopped_by: list[str] = []
-
-    def stop(by: str) -> None:
-        with lock:
-            if not stopped_by and not output_ended.is_set():
-                stopped_by.append(by)
+    # Each stop and the end of the server's output, in order, appended to
+    # from the pumps' threads and from the signal handler. A list's append is
+    # a single step that takes no lock, so the handler can never wait.
+    events: list[str] = []
 
     def cut_off(side: str) -> Callable[[], None]:
         said = over(side)
 
         def say() -> None:
-            stop("relay")
+            events.append("relay")
             said()
 
         return say
@@ -294,17 +342,34 @@ def main(argv: list[str] | None = None) -> int:
         command,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE if args.stderr else None,
+        stderr=subprocess.PIPE if args.keep else None,
     )
     assert child.stdin is not None and child.stdout is not None
+    relay_pid = os.getpid()
+    if args.keep:
+        # Before anything is passed on: a start with no end is a relay that
+        # was killed before its server ended.
+        start = {
+            "server": args.server,
+            "relay_pid": relay_pid,
+            "server_pid": child.pid,
+            "started_at": time.time(),
+        }
+        try:
+            _write_new(end_path(args.keep, relay_pid), _line(start))
+        except OSError:
+            child.kill()
+            child.wait()
+            raise
 
     def stopped(number: int, frame: Any) -> None:
         del frame
-        stop(signal.Signals(number).name)
-        try:
-            child.send_signal(number)
-        except OSError:
-            pass
+        events.append(signal.Signals(number).name)
+        if child.returncode is None:
+            try:
+                os.kill(child.pid, number)
+            except OSError:
+                pass
 
     for number in STOPS:
         signal.signal(number, stopped)
@@ -320,7 +385,7 @@ def main(argv: list[str] | None = None) -> int:
         kwargs={
             "bound": bound,
             "over": cut_off("callgate"),
-            "at_end": lambda: stop("input_closed"),
+            "at_end": lambda: events.append("input_closed"),
         },
         daemon=True,
     )
@@ -330,31 +395,48 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.buffer,
         bound=bound,
         over=cut_off("the server"),
-        at_end=output_ended.set,
+        at_end=lambda: events.append(OUTPUT_ENDED),
     )
-    output_ended.set()
+    if OUTPUT_ENDED not in events:
+        events.append(OUTPUT_ENDED)
     if not whole:
         child.kill()
     code = child.wait()
+    # Up to the server's exit: what comes later did not end it.
+    seen_events = list(events)
     if passer is not None:
         passer.join(timeout=STDERR_DRAIN_S)
     if not whole and args.docker and args.label:
         _remove(args.docker, args.label, args.server, errors)
-    if args.stderr:
-        _write_atomically(args.stderr, bytes(tail.kept))
-    if args.ended:
-        with lock:
-            by = stopped_by[0] if stopped_by else None
-        end = {
-            "server": args.server,
-            "pid": child.pid,
-            "exit_code": code if code >= 0 else None,
-            "signal": -code if code < 0 else None,
-            "stopped_by": by,
-            "stderr_bytes": tail.total if args.stderr else None,
-        }
-        _write_atomically(args.ended, (json.dumps(end, separators=(",", ":")) + "\n").encode())
+    if args.keep:
+        _write_atomically(str(tail_path(args.keep, relay_pid)), bytes(tail.kept))
+        end = end_of(args.server, child.pid, code, seen_events, tail.total)
+        _append_line(end_path(args.keep, relay_pid), _line(end))
     return 1 if not whole else (code if code >= 0 else 128 - code)
+
+
+def _line(value: dict[str, Any]) -> bytes:
+    return (json.dumps(value, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def _write_new(path: Path, data: bytes) -> None:
+    """``data`` as a new file ``path``, readable only by its owner."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        while data:
+            data = data[os.write(fd, data) :]
+    finally:
+        os.close(fd)
+
+
+def _append_line(path: Path, data: bytes) -> None:
+    """``data`` added at the end of file ``path``."""
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND)
+    try:
+        while data:
+            data = data[os.write(fd, data) :]
+    finally:
+        os.close(fd)
 
 
 def _exit(status: int) -> None:

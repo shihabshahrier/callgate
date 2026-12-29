@@ -473,16 +473,19 @@ _SCHEMA["properties"]["serves"] = {
 }
 
 
-# Optional, so records from before it stay valid: each relayed suite
-# server, how it ended (exit code or signal, and what stopped it) and the
-# last 64 KiB of its stderr, one line each under raw/ (#707). The tail is
+# Optional, so records from before it stay valid: each start of each
+# relayed suite server, how it ended (exit code or signal, what stopped it
+# and the events in order) and the last 64 KiB of its stderr, one line each
+# under raw/ (#707, #715). The tail is
 # the server's own text: it stays under raw/, which `bench export` leaves
 # on the box.
 _SCHEMA["properties"]["servers"] = {
     "description": (
-        "Each relayed suite server: {server, ended, stderr_tail}, where ended is"
-        " {server, pid, exit_code, signal, stopped_by, stderr_bytes} or null, one line"
-        " each under raw/; absent or null where the attempt relayed none."
+        "Each start of each relayed suite server, in the order they started:"
+        " {server, start, ended, stderr_tail}, where start is {server, relay_pid,"
+        " server_pid, started_at} and ended is {server, pid, exit_code, signal,"
+        " stopped_by, events, stderr_bytes} or null, one line each under raw/; absent"
+        " or null where the attempt relayed none."
     ),
     "anyOf": [_RAW_FILE, {"type": "null"}],
 }
