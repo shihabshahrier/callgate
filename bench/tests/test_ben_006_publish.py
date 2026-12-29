@@ -983,7 +983,14 @@ def test_ben_006_the_check_refuses_this_machines_host_name_and_account(
     host = socket.gethostname()
     if host in {"", "localhost"}:
         pytest.skip("this machine has no host name of its own")
-    for value, rule in ((host, "host"), (getpass.getuser(), "account")):
+    # An account's name is one in a path or before an `@`; as a bare word it
+    # says nothing of the machine (8168917379).
+    user = getpass.getuser()
+    for value, rule in (
+        (host, "host"),
+        (f"/srv/{user}/work", "account"),
+        (f"{user}@example.org", "account"),
+    ):
         tamper(
             out, transcript, edit_line(5, set_text(["body", "content", 0, "text"], f"on {value}"))
         )

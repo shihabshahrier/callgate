@@ -1,5 +1,5 @@
 """BEN-006 (#702): what the builder's rows add to the tester's: neither
-private file's text reaches any output, an account's name is a whole word,
+private file's text reaches any output, an account's name is one in a path,
 the check holds ``bundle.json`` to the files, the report of a bundle says what
 the report of its results says of files that stay behind, and the page's
 numbers for a gated round.
@@ -180,20 +180,59 @@ def test_ben_006_both_commands_say_when_no_keys_file_was_read(
 # --- the scan ---------------------------------------------------------------------------------
 
 
-def test_ben_006_an_accounts_name_is_a_whole_word_and_our_own_prose_may_hold_it(
+def test_ben_006_an_accounts_name_is_refused_in_a_path_or_an_address_and_not_as_a_word(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Hosted CI's account is `runner`, a word this repository's files use.
+    # An account can have an ordinary word as its name, as hosted CI's
+    # `runner` does (8168917379).
     monkeypatch.setattr(scan, "_accounts", lambda: {"runner"})
     scanner = scan.Scanner()
-    assert scanner.rules("ssh runner@box") == ["account"]
-    assert scanner.rules("logged in as runner") == ["account"]
-    assert scanner.rules("the runners and a test-runner") == []
-    prose = {"prose": True}
-    assert scanner.rules("# The runner stops the round.", **prose) == []
-    assert scanner.rules("# see src/callgate_bench/runner.py", **prose) == []
-    assert scanner.rules("# built in /srv/runner/work", **prose) == ["account"]
-    assert scanner.rules("# ssh runner@box", **prose) == ["account"]
+    for text in ("ssh runner@box", "built in /srv/runner/work", "cd /srv/runner", "a\\nrunner@box"):
+        assert scanner.rules(text) == ["account"], text
+    for text in (
+        "The runner stops the round.",
+        "logged in as runner",
+        "the runners and a test-runner",
+        "see src/callgate_bench/runner.py",
+        "a test-runner@box",
+    ):
+        assert scanner.rules(text) == [], text
+    # A person lists the names that are telling.
+    listed = scan.Scanner(names=["runner"])
+    assert listed.rules("The runner stops the round.") == ["private-name"]
+
+
+def test_ben_006_an_accounts_name_has_one_rule_in_a_transcript_and_in_an_input(
+    run_cli,
+    home: Path,  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(scan, "_accounts", lambda: {"marigold"})
+    results = write_results(tmp_path / "results", [one("agentdojo")])
+    out = built(run_cli, results, tmp_path / "bundle")
+    transcript = lines(results / "results.jsonl")[0]["transcript"]["path"]
+    caps = "inputs/rounds/caps.toml"
+    whole = (out / caps).read_bytes()
+
+    def planted(text: str):
+        tamper(out, transcript, edit_line(5, set_text(ANSWER, text)))
+        tamper(out, caps, lambda _: f"# {text}\n".encode() + whole)
+        return run_cli("publish", "check", out)
+
+    done = planted("a marigold on the desk")
+    assert done.code == 0, done.out + done.err
+    for text in ("in /srv/marigold/x", "to marigold@box"):
+        done = planted(text)
+        assert refusals(done.out) == [
+            (caps, 1, "$", "account"),
+            (transcript, 5, "body.content[0].text", "account"),
+        ], done.out
+        assert "marigold" not in done.out + done.err
+    names = _config(home) / "private-names"
+    names.write_text("marigold\n", encoding="utf-8")
+    done = planted("a marigold on the desk")
+    assert [rule for *_, rule in refusals(done.out)] == ["private-name"] * 2, done.out
 
 
 @pytest.mark.parametrize(
