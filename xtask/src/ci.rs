@@ -154,6 +154,14 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
             None,
             &[],
         ),
+        command(
+            "clippy: the catalog's search has not lost recall",
+            minutes(40),
+            "cargo",
+            &["xtask", "search-eval", "--check"],
+            None,
+            &[],
+        ),
         // `cargo fuzz build` resolves fuzz/Cargo.lock again when it no
         // longer matches the manifests: a stale lock fails here first.
         command(
@@ -458,6 +466,12 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         "changelog: a change to crates/ adds a fragment",
         &["changelog", "--check", "--base", base],
     ));
+    // DX-003 (#693): needs mdBook 0.5.4 on the PATH (site/README.md).
+    steps.push(xtask_step(
+        "site: build the documentation site",
+        &["site", "build"],
+    ));
+    steps.push(xtask_step("site: check the built site", &["site", "check"]));
     steps
 }
 

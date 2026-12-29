@@ -83,7 +83,7 @@ The fix is made on the advisory's **temporary private fork** (**Start a temporar
 
 GitHub runs no workflow and no status check on a private fork, so nothing is green there by itself. Before the fix lands, the full pass is run by hand on a clean checkout of the fork's pull request, with the public `main` of that day merged into it.
 
-**What the machine needs first.** The tools that the jobs of [`ci.yml`](../../.github/workflows/ci.yml) install, at the versions it pins: the toolchain of `rust-toolchain.toml`, the pinned nightly toolchain with cargo-fuzz, cargo-nextest, cargo-insta, cargo-deny, cargo-about and uv. It also needs shellcheck and python3, which a hosted runner has and another machine may not.
+**What the machine needs first.** The tools that the jobs of [`ci.yml`](../../.github/workflows/ci.yml) install, at the versions it pins: the toolchain of `rust-toolchain.toml`, the pinned nightly toolchain with cargo-fuzz, cargo-nextest, cargo-insta, cargo-deny, cargo-about, uv and mdBook 0.5.4. It also needs shellcheck and python3, which a hosted runner has and another machine may not.
 
 **What the pass costs,** as measured once, in a drill of this page, on an 8-core machine that was busy with other work:
 

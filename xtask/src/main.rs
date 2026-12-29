@@ -20,6 +20,8 @@ mod protected_diff;
 mod reconcile;
 mod roots;
 mod schema_deps;
+mod search_eval;
+mod site;
 mod worker;
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -63,6 +65,13 @@ commands:
   oracle-diff <cases.json> <out.json>    decide BikroyBuddy's oracle cases with callgate's own
                                          config loader and gate, and write the results
                                          (docs/reference/oracle-diff.md)
+  site stage --root <repo> --out <dir>  stage the documentation site's pages, theme and images
+                                         at the repository's paths (DX-003, #693)
+  site build [--root <repo>]             stage and build the site into target/site/book with
+                                         mdBook 0.5.4 (site/README.md has the steps)
+  site check [--root <repo>] [--book <dir>] [--default-theme <dir>]
+                                         check the built site: its policy, references, files,
+                                         theme and links
   reconcile --journal <db> --calls <jsonl> [--server <name>]
                                          pair a gate run's downstream calls (BikroyBuddy's
                                          export-calls) with callgate's allow decisions (I1)
@@ -94,6 +103,16 @@ commands:
                                          allowlist in xtask/data/typecheck-dependencies.txt
   schema-deps                            check that neither callgate nor callgate-cli links
                                          jsonschema: only the schema worker does (ADR-019)
+  search-eval [--check | --write [--move-floor]] [--json] [--data <dir>] [--baseline <file>]
+              [--broken reversed|no-descriptions]
+                                         recall@5 and recall@10 of the catalog's search on
+                                         LiveMCPBench (DIS-005); --check fails unless
+                                         bench/search/baseline.json holds exactly this
+                                         report, and when a number is more than 2 points
+                                         under the file's floor; --write writes the report
+                                         there and keeps the floor, which --move-floor sets
+                                         to this report's numbers; --broken searches with a
+                                         ranking broken on purpose, which --check must fail
   bench-ab-build <dir>                   build this checkout's bench binaries and workers in
                                          release into <dir> (#347, criterion 10)
   bench-ab <base-dir> <head-dir>         alternate two bench-ab-build directories, three
@@ -146,8 +165,15 @@ fn main() -> ExitCode {
         }
         ["protected-diff-gate"] => protected_diff::gate(),
         ["reconcile", rest @ ..] => reconcile::run(rest),
+        ["site", rest @ ..] => site::run(&workspace_root(), rest),
         ["worker-deps"] => worker::deps(&workspace_root()),
         ["typecheck-deps"] => worker::closure_deps(&workspace_root(), &worker::TYPECHECK),
+        ["search-eval", rest @ ..] => {
+            search_eval::run(&workspace_root(), rest).unwrap_or_else(|| {
+                eprintln!("{USAGE}");
+                ExitCode::from(2)
+            })
+        }
         ["schema-deps"] => schema_deps::run(&workspace_root()),
         ["bench-ab-build", out] => bench_ab::build(&workspace_root(), Path::new(out)),
         ["bench-ab", base, head] => bench_ab::run(Path::new(base), Path::new(head)),
