@@ -1,6 +1,6 @@
 # Notices
 
-callgate is under the Apache License 2.0 ([`LICENSE`](LICENSE)). This page lists every file this site is made of, where each comes from and its license. No file of the site is a third party's.
+callgate is under the Apache License 2.0 ([`LICENSE`](https://github.com/shihabshahrier/callgate/blob/main/LICENSE)). This page lists every file this site is made of, where each comes from and its license. No file of the site is a third party's.
 
 | Files | From | License |
 |---|---|---|
