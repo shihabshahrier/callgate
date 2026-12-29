@@ -134,7 +134,50 @@ async fn run(command: Command, limit: Duration) -> Ended {
 
 /// [`run`], with the client writing `messages` (JSON-RPC, one per line)
 /// first.
-async fn run_with(mut command: Command, limit: Duration, messages: &[Value]) -> Ended {
+async fn run_with(command: Command, limit: Duration, messages: &[Value]) -> Ended {
+    run_until_seen(command, limit, messages, None).await
+}
+
+/// The processes a panic waits for: `serve` goes on to its panic
+/// (`CALLGATE_TEST_PANIC_AFTER`) only once the test has seen each running,
+/// however late it reads them (#736).
+struct Seen {
+    /// The files the stand-ins write their pids to.
+    pids: Vec<std::path::PathBuf>,
+    /// The file the panic waits for.
+    go: std::path::PathBuf,
+}
+
+impl Seen {
+    /// The stand-ins that write `files` in `dir`. `command`'s panic waits.
+    fn before_the_panic_of(command: &mut Command, dir: &Path, files: &[&str]) -> Seen {
+        let go = dir.join("seen");
+        command.env("CALLGATE_TEST_PANIC_AFTER", &go);
+        Seen {
+            pids: files.iter().map(|file| dir.join(file)).collect(),
+            go,
+        }
+    }
+
+    /// Whether each stand-in is in `started`.
+    fn all_in(&self, started: &BTreeMap<u32, u64>) -> bool {
+        self.pids.iter().all(|file| {
+            std::fs::read_to_string(file)
+                .ok()
+                .and_then(|pid| pid.trim().parse().ok())
+                .is_some_and(|pid: u32| started.contains_key(&pid))
+        })
+    }
+}
+
+/// [`run_with`], letting the panic come once the processes of `seen` were
+/// read running.
+async fn run_until_seen(
+    mut command: Command,
+    limit: Duration,
+    messages: &[Value],
+    mut seen: Option<Seen>,
+) -> Ended {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
     let mut child = command
@@ -172,6 +215,9 @@ async fn run_with(mut command: Command, limit: Duration, messages: &[Value]) -> 
         // Read before the wait, so the last reading is at most 20 ms old
         // when `serve` ends.
         started.extend(descendants(pid));
+        if let Some(all) = seen.take_if(|seen| seen.all_in(&started)) {
+            std::fs::write(&all.go, b"").expect("let the panic come");
+        }
         match tokio::time::timeout(Duration::from_millis(20), child.wait()).await {
             Ok(status) => break status.expect("wait"),
             Err(_) => assert!(
@@ -475,9 +521,12 @@ fn lingering(dir: &Path) -> (StdioMock, String) {
     (svc, table)
 }
 
+/// The files the stand-in writes its pid and its child's to.
+const LINGERING: [&str; 2] = ["server.pid", "child.pid"];
+
 /// The stand-in's pid and its child's, as it wrote them.
 fn lingering_pids(dir: &Path) -> Vec<u32> {
-    ["server.pid", "child.pid"]
+    LINGERING
         .iter()
         .map(|name| {
             std::fs::read_to_string(dir.join(name))
@@ -497,6 +546,10 @@ fn keyed_with(dir: &Path, servers: &str) {
     callgate_testkit::home::write_config(&path, &text);
 }
 
+/// The most a run whose panic waits for the test may take: a hang bound
+/// only, past the 120 s the panic itself waits at most.
+const WAITING: Duration = Duration::from_secs(150);
+
 /// The rule that lets `svc.ping` through, for a `[server.svc]` table.
 const PING_ALLOWED: &str = "[[rule]]\nid = \"ping\"\ntools = [\"svc.ping\"]\nverdict = \"allow\"\n";
 
@@ -514,7 +567,8 @@ fn calling(tool: &str, arguments: Value) -> [Value; 3] {
 }
 
 /// The stand-in and its child were seen running, and neither is 2 s after
-/// `serve` ended. A failure leaves nothing behind: what is left is killed
+/// `serve` ended. That time tells right from wrong: a stand-in nobody killed
+/// runs for good, and one killed before the exit needs none of it. A failure leaves nothing behind: what is left is killed
 /// first, the stand-in with its group (it leads one).
 fn lingering_ended(ended: &Ended, dir: &Path) {
     let pids = lingering_pids(dir);
@@ -562,11 +616,10 @@ async fn dx_001_a_server_that_outlives_its_input_ends_with_a_panic_on_main() {
     let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
     command.args(["serve", "--stdio"]);
     serve(&mut command, dir.path());
-    command
-        .env("CALLGATE_TEST_PANIC", "serving")
-        .env("CALLGATE_TEST_PANIC_AFTER", dir.path().join("child.pid"));
+    command.env("CALLGATE_TEST_PANIC", "serving");
+    let seen = Seen::before_the_panic_of(&mut command, dir.path(), &LINGERING);
     let messages = calling("svc__ping", json!({}));
-    let ended = run_with(command, Duration::from_secs(30), &messages).await;
+    let ended = run_until_seen(command, WAITING, &messages, Some(seen)).await;
     assert_eq!(ended.status.code(), Some(101), "{}", ended.stderr());
     lingering_ended(&ended, dir.path());
 }
@@ -586,10 +639,10 @@ async fn dx_001_a_server_that_outlives_its_input_ends_with_serves_early_end() {
     serve(&mut command, dir.path());
     command
         .envs(KEYS)
-        .env("CALLGATE_TEST_STORE", "panic:sweep-loop")
-        .env("CALLGATE_TEST_PANIC_AFTER", dir.path().join("child.pid"));
+        .env("CALLGATE_TEST_STORE", "panic:sweep-loop");
+    let seen = Seen::before_the_panic_of(&mut command, dir.path(), &LINGERING);
     let messages = calling("call_tool", json!({"tool": "svc.ping", "arguments": {}}));
-    let ended = run_with(command, Duration::from_secs(30), &messages).await;
+    let ended = run_until_seen(command, WAITING, &messages, Some(seen)).await;
     assert_eq!(ended.status.code(), Some(1), "{}", ended.stderr());
     ended.the_line("the sweep of the stored runs stopped: the task panicked");
     lingering_ended(&ended, dir.path());
@@ -896,7 +949,7 @@ async fn dx_001_a_worker_that_ignores_sigterm_ends_with_a_panic_on_main() {
     std::fs::write(
         &worker,
         format!(
-            "#!/bin/sh\ntrap '' TERM\necho $$ > '{}'\nexec sleep 30\n",
+            "#!/bin/sh\ntrap '' TERM\necho $$ > '{}'\nexec sleep 300\n",
             started.display()
         ),
     )
@@ -907,9 +960,9 @@ async fn dx_001_a_worker_that_ignores_sigterm_ends_with_a_panic_on_main() {
     serve(&mut command, dir.path());
     command
         .env("CALLGATE_WORKER", &worker)
-        .env("CALLGATE_TEST_PANIC", "serving")
-        .env("CALLGATE_TEST_PANIC_AFTER", &started);
-    let ended = run(command, Duration::from_secs(30)).await;
+        .env("CALLGATE_TEST_PANIC", "serving");
+    let seen = Seen::before_the_panic_of(&mut command, dir.path(), &["worker.pid"]);
+    let ended = run_until_seen(command, WAITING, &[], Some(seen)).await;
     // A failure leaves nothing behind.
     for pid in &ended.left {
         let _ = std::process::Command::new("kill")

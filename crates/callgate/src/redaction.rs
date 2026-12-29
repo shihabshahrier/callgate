@@ -104,7 +104,8 @@ pub async fn test_panic_serving() {
 }
 
 /// The test hook `CALLGATE_TEST_PANIC_AFTER=<file>` (test-hooks builds,
-/// #385): a test hook's panic waits until `<file>` exists, at most 30 s.
+/// #385): a test hook's panic waits until `<file>` exists, at most
+/// 120 s, a bound that only ends a hung run.
 /// A stand-in server writes the file once it runs, so a test of the
 /// servers' kill has one to kill. The server's group is registered right
 /// after its spawn, with no await between, and 100 ms more are given for
@@ -116,7 +117,7 @@ pub(crate) async fn test_panic_after() -> bool {
     };
     let file = std::path::PathBuf::from(file);
     let began = std::time::Instant::now();
-    while !file.exists() && began.elapsed() < std::time::Duration::from_secs(30) {
+    while !file.exists() && began.elapsed() < std::time::Duration::from_secs(120) {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;

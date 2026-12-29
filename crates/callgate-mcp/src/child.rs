@@ -34,6 +34,7 @@ const POLL: Duration = Duration::from_millis(20);
 
 /// A spawned stdio server, as an MCP client transport.
 pub(crate) struct ChildTransport {
+    server: String,
     leader: Leader,
     /// Whether the transport closed (and waited for the server).
     closed: bool,
@@ -61,6 +62,7 @@ impl ChildTransport {
         let transport = AsyncRwTransport::new(Lines::new(stdout, server, oversized), stdin);
         Ok((
             Self {
+                server: server.to_owned(),
                 leader: Leader::new(server, child),
                 closed: false,
                 transport,
@@ -97,6 +99,9 @@ impl ChildTransport {
             self.leader.kill();
             self.leader.reap(EXIT_WAIT).await;
         }
+        // rmcp takes the connection for closed right after this: a call from
+        // here on starts the server again (#736).
+        tracing::debug!(server = %self.server, "the server's process ended");
         Ok(())
     }
 }

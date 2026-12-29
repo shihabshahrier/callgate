@@ -140,6 +140,8 @@ impl Setup {
             .env("XDG_CONFIG_HOME", dir.join(".config"))
             .env("XDG_DATA_HOME", dir.join(".local/share"))
             .env("CALLGATE_TEST_CLOCK", dir.join("clock"))
+            // `support::server_ends` reads when a server's process ended.
+            .env("CALLGATE_LOG", crate::support::SERVER_ENDS_LOG)
             .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -820,10 +822,11 @@ async fn restart_alpha_changed(setup: &Setup) {
         "list_result": {"ttlMs": 600_000},
     });
     std::fs::write(setup.alpha.scenario_path(), changed.to_string()).expect("rewrite alpha");
+    let log = setup.path().join("serve.stderr");
+    let before = crate::support::server_ends(&log, "alpha");
     let pids = setup.alpha.pids();
     setup.alpha.kill(*pids.last().expect("alpha's process"));
-    // Lets callgate's transport see the process end.
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    crate::support::server_ended(&log, "alpha", before).await;
 }
 
 /// A script's output.

@@ -7319,7 +7319,10 @@ async fn resumed_after_a_server_restart(then: &str) -> (Setup, Value) {
         &Scenario::from_json(&kept_listing("The refund tool.").to_string()).expect("scenario"),
         "0s",
     );
-    let (child, client) = setup.serve(&[]).await;
+    let log = setup.path().join("serve.stderr");
+    let (child, client) = setup
+        .serve_logged(&[("CALLGATE_LOG", crate::support::SERVER_ENDS_LOG)], &log)
+        .await;
     let waiting = planned(&setup, &client, SCRIPT).await;
     assert!(awaits_approval(&waiting), "{waiting}");
     let (approval, run_id) = setup.one_pending().await;
@@ -7327,9 +7330,10 @@ async fn resumed_after_a_server_restart(then: &str) -> (Setup, Value) {
     // file is rewritten, then its process is killed, so the next request
     // starts the new one (a new connection moves the listing epoch).
     std::fs::write(setup.svc.scenario_path(), kept_listing(then).to_string()).expect("rewrite svc");
+    let before = crate::support::server_ends(&log, "svc");
     let pids = setup.svc.pids();
     setup.svc.kill(*pids.last().expect("svc's process"));
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    crate::support::server_ended(&log, "svc", before).await;
     setup.approve(&approval);
     let resumed = resume(&client, &run_id).await;
     stop(child, client).await;

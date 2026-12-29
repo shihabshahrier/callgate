@@ -58,8 +58,11 @@ use rstest::rstest;
 use serde_json::{Map, Value, json};
 use tokio::process::{Child, Command};
 
-/// The most one call, one script or one exit may take: a hang bound only.
-const LIMIT: Duration = Duration::from_secs(30);
+/// The most one call, one script or one exit may take: a hang bound only,
+/// inside nextest's 300 s for a test. A call that waits for something that
+/// never comes, such as a lock the test holds, meets it at any size, and
+/// none that is only slow on a loaded machine does (#736).
+const LIMIT: Duration = Duration::from_secs(240);
 
 /// The most a test waits for the task to reach a stage it holds at, or
 /// for the WAL to restart: a hang bound only, far past the 1 s quiet
@@ -127,6 +130,7 @@ impl Setup {
             "version = 1\n\n[expose]\nmode = \"code\"\n\n\
              [journal]\nstore = {journal:?}\ndurability = {durability:?}\nrecord_results = true\n\n\
              [limits]\ncalls_per_run = 2000\nresult_kb = 8192\nrun_results_mb = 1024\n\n\
+             [execute.limits]\nwall_ms = 600000\n\n\
              [secrets]\nbackend = \"env\"\n\n\
              [server.svc]\ncommand = {:?}\nargs = {:?}\n\n\
              [[rule]]\nid      = \"all\"\nverdict = \"allow\"\n",
