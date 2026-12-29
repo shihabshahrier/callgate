@@ -3549,7 +3549,7 @@ mod tests {
             name: "svc.refund".to_owned(),
             server: "svc".to_owned(),
             tool: "refund".to_owned(),
-            arguments: json!({"order": "o-1", "pin": "4928"}),
+            arguments: json!({"order": "o-1", "pin": "pin-of-the-order"}),
         };
         let key = suspensions.call_mac(&call.full_name(), &call.arguments);
         let one_call = Snapshot::of_call("run_01", "local", Some("conv-1"), call.clone(), 30_000)
@@ -3573,7 +3573,10 @@ mod tests {
             .expect("peek")
             .expect("row");
         let shown = format!("{row:?}");
-        assert!(!shown.contains("4928"), "{shown}");
+        // A word, never digits: the row's text also holds `live_until_ms`, a
+        // clock value, and the sealed bytes as decimal numbers, either of
+        // which can hold any four digits by chance (#710).
+        assert!(!shown.contains("pin-of-the-order"), "{shown}");
         assert!(!shown.contains("refund"), "{shown}");
         let opened = suspensions.open(&row).expect("opens");
         assert_eq!(opened.snapshot.call, Some(call));
