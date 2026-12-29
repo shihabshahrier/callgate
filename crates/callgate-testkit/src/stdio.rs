@@ -14,6 +14,10 @@
 //! mock-mcp-server --scenario github.json --record calls.jsonl --http 127.0.0.1:0
 //! ```
 //!
+//! `--http <address>:<port> --http-host <name>` listens on another address
+//! than loopback, for a mock in a container of its own (#692), and answers
+//! requests for that host name only.
+//!
 //! With `--http` it prints `listening <url>` on its first stdout line and
 //! serves until its stdin closes. On Unix the process also exits when its
 //! parent does, so a mock never outlives the test (or the callgate) that
@@ -25,6 +29,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Write as _;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -419,12 +424,14 @@ pub async fn run_mock_process(args: Vec<String>) -> ExitCode {
     let mut scenario_path = None;
     let mut record_path = None;
     let mut http = None;
+    let mut http_host = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--scenario" => scenario_path = args.next(),
             "--record" => record_path = args.next(),
             "--http" => http = args.next(),
+            "--http-host" => http_host = args.next(),
             other => return usage(&format!("unknown argument {other:?}")),
         }
     }
@@ -457,6 +464,10 @@ pub async fn run_mock_process(args: Vec<String>) -> ExitCode {
              over stdio only, not with --http",
         );
     }
+    let http = match http_listener(http, http_host) {
+        Ok(http) => http,
+        Err(error) => return usage(error),
+    };
     exit_when_orphaned();
     let file = match std::fs::OpenOptions::new()
         .create(true)
@@ -504,8 +515,8 @@ pub async fn run_mock_process(args: Vec<String>) -> ExitCode {
         true,
     ));
 
-    if let Some(address) = http {
-        return serve_http(&server, &address).await;
+    if let Some((address, host)) = http {
+        return serve_http(&server, address, host).await;
     }
     let crash = scenario.crash.clone();
     let after_cancel = scenario.crash_after_cancel;
@@ -634,11 +645,32 @@ impl ListRewrite {
     }
 }
 
-async fn serve_http(server: &MockServer, address: &str) -> ExitCode {
-    if address != "127.0.0.1:0" {
-        return usage("--http supports only 127.0.0.1:0 (a free local port)");
+/// Where to listen, and the host name to answer to, from `--http` and
+/// `--http-host`: a free loopback port, or, for a mock in a container of its
+/// own (#692), any address together with the name it is reached by.
+fn http_listener(
+    address: Option<String>,
+    host: Option<String>,
+) -> Result<Option<(SocketAddr, Option<String>)>, &'static str> {
+    match (address, host) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err("--http-host needs --http <address>:<port>"),
+        (Some(_), Some(host)) if host.is_empty() => Err("--http-host needs a host name"),
+        (Some(address), Some(host)) => match address.parse() {
+            Ok(address) => Ok(Some((address, Some(host)))),
+            Err(_) => Err("--http needs an IP address and a port, such as 0.0.0.0:8080"),
+        },
+        (Some(address), None) if address == "127.0.0.1:0" => {
+            Ok(Some((SocketAddr::from(([127, 0, 0, 1], 0)), None)))
+        }
+        (Some(_), None) => {
+            Err("--http supports only 127.0.0.1:0 (a free local port) without --http-host <name>")
+        }
     }
-    let http = match server.serve_http().await {
+}
+
+async fn serve_http(server: &MockServer, address: SocketAddr, host: Option<String>) -> ExitCode {
+    let http = match server.serve_http_at(address, host).await {
         Ok(http) => http,
         Err(error) => return usage(&format!("cannot serve HTTP: {error}")),
     };
@@ -671,7 +703,7 @@ fn exit_when_orphaned() {
 
 fn usage(error: &str) -> ExitCode {
     eprintln!(
-        "mock-mcp-server: {error}\nusage: mock-mcp-server --scenario <file.json> --record <file.jsonl> [--http 127.0.0.1:0]"
+        "mock-mcp-server: {error}\nusage: mock-mcp-server --scenario <file.json> --record <file.jsonl> [--http 127.0.0.1:0 | --http <address>:<port> --http-host <name>]"
     );
     ExitCode::from(2)
 }
