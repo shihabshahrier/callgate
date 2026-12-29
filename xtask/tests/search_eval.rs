@@ -393,6 +393,11 @@ fn dis_005_what_cannot_be_read_fails_with_its_file() {
             tools(&|t| t[0]["tools"]["notes"]["tools"][0]["name"] = json!("")),
         ),
         (
+            "a description that is no text",
+            TOOLS,
+            tools(&|t| t[0]["tools"]["notes"]["tools"][0]["description"] = json!(7)),
+        ),
+        (
             "a tool without a schema",
             TOOLS,
             tools(&|t| t[0]["tools"]["notes"]["tools"][0]["inputSchema"] = Value::Null),
@@ -418,6 +423,20 @@ fn dis_005_what_cannot_be_read_fails_with_its_file() {
             assert!(ran.stderr.contains(file), "{what}: {}", ran.stderr);
         }
     }
+
+    // A server goes by the name the catalog gets, with `-` for the space.
+    let data = small();
+    data.write(
+        TOOLS,
+        &tools(&|t| t[1]["tools"]["Mail Box"]["tools"][0]["name"] = json!("fetch")),
+    );
+    let ran = data.eval(&[]);
+    assert_eq!(ran.code, Some(1), "{}", ran.stdout);
+    assert!(
+        ran.stderr.contains("Mail-Box.fetch is listed twice"),
+        "{}",
+        ran.stderr
+    );
 
     let data = small();
     std::fs::remove_file(data.path(TOOLS)).expect("remove");

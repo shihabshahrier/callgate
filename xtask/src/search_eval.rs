@@ -170,11 +170,6 @@ fn load(dir: &Path, broken: Option<Broken>) -> Result<Data, String> {
                 let tool_name = filled(tool, "name")
                     .ok_or_else(|| bad(&format!("{name} has a tool without a name")))?;
                 let full = format!("{name}.{tool_name}");
-                if !tool["inputSchema"].is_object()
-                    || !(tool["description"].is_string() || tool["description"].is_null())
-                {
-                    return Err(bad(&format!("{full} has no schema, or a bad description")));
-                }
                 let mut held = json!({"name": tool_name, "inputSchema": tool["inputSchema"]});
                 if broken != Some(Broken::NoDescriptions) {
                     held["description"] = tool["description"].clone();
