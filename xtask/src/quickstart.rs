@@ -14,7 +14,10 @@
 //!   puts `callgate`). With `--wheels <dir>`, pip installs from that
 //!   directory only (`PIP_NO_INDEX`, `PIP_FIND_LINKS`): the page's own
 //!   `pipx install callgate-mcp` takes the release build's wheel, and
-//!   nothing is compiled or downloaded.
+//!   nothing is compiled or downloaded. pipx's own first run builds its
+//!   shared libraries and upgrades pip in them, so before the timed part
+//!   pip, setuptools and wheel are downloaded into that directory too: the
+//!   time to download is not the quickstart's.
 //! - At the `client` mark it plays the client: it starts the `callgate`
 //!   entry `init` wrote into `~/.claude.json`, and calls `github.get_issue`
 //!   through `call_tool`; the answer must be the mock's `ok`. The blocks
@@ -218,11 +221,21 @@ impl Run<'_> {
         if output.status.success() {
             Ok(stdout)
         } else {
+            // bash 3.2 (macOS) may print nothing from its ERR trap.
             let failed = stderr
                 .lines()
                 .rev()
                 .find(|line| line.starts_with("quickstart: block"))
-                .unwrap_or("quickstart: a block failed");
+                .map_or_else(
+                    || match blocks.len() {
+                        1 => format!("quickstart: block {first} failed"),
+                        n => format!(
+                            "quickstart: one of blocks {first} to {} failed",
+                            first + n - 1
+                        ),
+                    },
+                    str::to_string,
+                );
             Err(format!("{failed} ({})", output.status))
         }
     }
@@ -346,6 +359,37 @@ fn client_config(home: &Path, mock: &Path) -> Result<(), String> {
     fs::write(home.join(".claude.json"), config.to_string()).map_err(|e| e.to_string())
 }
 
+/// What pipx's first run installs into its shared libraries, downloaded
+/// into `wheels` before the timed part, so the quickstart's own install
+/// reaches no index.
+fn pipx_needs(wheels: &Path) -> Result<(), String> {
+    let output = Command::new("python3")
+        .args([
+            "-m",
+            "pip",
+            "download",
+            "--disable-pip-version-check",
+            "--no-deps",
+            "--dest",
+        ])
+        .arg(wheels)
+        .args(["pip", "setuptools", "wheel"])
+        .output()
+        .map_err(|e| format!("python3 -m pip download: {e}"))?;
+    if output.status.success() {
+        println!(
+            "quickstart: pip, setuptools and wheel are in {} (not timed)",
+            wheels.display()
+        );
+        Ok(())
+    } else {
+        Err(format!(
+            "python3 -m pip download pip setuptools wheel failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
 fn seconds(duration: Duration) -> String {
     format!("{:.1} s", duration.as_secs_f64())
 }
@@ -416,6 +460,9 @@ fn quickstart(
     fs::create_dir_all(home.join("tmp")).map_err(|e| format!("{}: {e}", home.display()))?;
     let outcome = (|| {
         client_config(&home, mock)?;
+        if let Some(wheels) = wheels {
+            pipx_needs(wheels)?;
+        }
         let run = Run {
             home: &home,
             wheels,
