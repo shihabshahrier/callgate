@@ -35,6 +35,10 @@ use crate::stubs::{
 /// Most results one search returns, whatever limit is asked for.
 pub const MAX_RESULTS: usize = 50;
 
+/// The longest query `search_tools` takes, in characters. [`Catalog::search`]
+/// itself takes any: whoever hands it a query refuses a longer one first.
+pub const MAX_QUERY_CHARS: usize = 500;
+
 /// BM25's term-frequency saturation.
 const K1: f64 = 1.2;
 /// BM25's length normalization.

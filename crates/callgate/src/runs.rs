@@ -5,6 +5,8 @@
 //! JSON documents are the ones docs/reference/cli.md specifies, with no
 //! other field.
 
+pub mod stats;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;

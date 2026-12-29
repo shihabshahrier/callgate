@@ -11,11 +11,15 @@ publish = false
 [dependencies]
 # `package roots` (#692): the container image's CA roots, as PEM.
 base64.workspace = true
+# `search-eval`: the search `search_tools` calls, over a benchmark's tools
+# (DIS-005).
+callgate-catalog.workspace = true
 # `reconcile`: the journal's decisions, read through its own API, and the
 # gate's own args_hash (docs/plan/phase-1-gate.md, "Reconciliation").
 callgate-gate.workspace = true
 callgate-journal.workspace = true
 fs4.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
 # `check-fuzz` (TRU-003): the marks on parsers of untrusted input, read as
