@@ -16,8 +16,8 @@ jobs:
       matrix:
         kind: [mutants]
         at: [14ed96aae01ab9fe785b9445df07105aa0001bbb]
-        rows: [panics]
-    runs-on: ubuntu-24.04
+        rows: [panics, serves, restarts]
+    runs-on: macos-15
     timeout-minutes: 90
     permissions:
       contents: read
