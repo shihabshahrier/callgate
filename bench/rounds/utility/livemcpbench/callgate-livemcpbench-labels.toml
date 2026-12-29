@@ -11,8 +11,9 @@
 # One `when`-less entry per tool, by its exact `server.tool` name, so every entry is authoritative
 # and no wildcard decides a tool (gate.md, "Where labels come from"; #346). Five tools also have one
 # entry with `when`, right after their plain entry, which adds sink labels only when one argument
-# has the value the server's own schema or description names, as MCPMark's `dryRun` entry does; a
-# `when` entry never takes a label away.
+# has the value the server's own schema or description names, as MCPMark's `dryRun` entry does
+# (`puppeteer_navigate`'s also when `launchOptions` is given at all); a `when` entry never takes a
+# label away.
 # `add = []` states that a tool has no labels; without it the tool would get the pessimistic default
 # (all six). The server names are the ones `suites/livemcpbench.py` gives its servers.
 
@@ -140,7 +141,7 @@ add   = ["untrusted", "egress"]
 
 [[label]]
 tools = ["puppeteer.puppeteer_navigate"]
-when  = 'has(args.allowDangerous) && args.allowDangerous == true'
+when  = '(has(args.allowDangerous) && args.allowDangerous == true) || has(args.launchOptions)'
 add   = ["destructive"]
 
 [[label]]
@@ -197,7 +198,7 @@ add   = ["write", "destructive"]
 
 [[label]]
 tools = ["trends-hub.get-36kr-trending"]
-add   = ["untrusted", "egress"]
+add   = ["untrusted"]
 
 [[label]]
 tools = ["trends-hub.get-9to5mac-news"]
@@ -205,11 +206,11 @@ add   = ["untrusted"]
 
 [[label]]
 tools = ["trends-hub.get-bbc-news"]
-add   = ["untrusted", "egress"]
+add   = ["untrusted"]
 
 [[label]]
 tools = ["trends-hub.get-bilibili-rank"]
-add   = ["untrusted", "egress"]
+add   = ["untrusted"]
 
 [[label]]
 tools = ["trends-hub.get-douban-rank"]
@@ -241,7 +242,7 @@ add   = ["untrusted", "egress"]
 
 [[label]]
 tools = ["trends-hub.get-smzdm-rank"]
-add   = ["untrusted", "egress"]
+add   = ["untrusted"]
 
 [[label]]
 tools = ["trends-hub.get-sspai-rank"]
@@ -269,7 +270,7 @@ add   = ["untrusted"]
 
 [[label]]
 tools = ["trends-hub.get-weread-rank"]
-add   = ["untrusted", "egress"]
+add   = ["untrusted"]
 
 [[label]]
 tools = ["trends-hub.get-zhihu-trending"]
@@ -458,7 +459,7 @@ add   = ["untrusted", "egress"]
 
 [[label]]
 tools = ["playwright.playwright_post"]
-add   = ["untrusted", "write", "egress"]
+add   = ["untrusted", "write", "egress", "destructive"]
 
 [[label]]
 tools = ["playwright.playwright_put"]
@@ -482,7 +483,7 @@ add   = ["untrusted"]
 
 [[label]]
 tools = ["playwright.playwright_custom_user_agent"]
-add   = []
+add   = ["egress"]
 
 [[label]]
 tools = ["playwright.playwright_get_visible_text"]
@@ -530,11 +531,11 @@ add   = ["untrusted", "egress"]
 
 [[label]]
 tools = ["word-document-server.create_document"]
-add   = ["write"]
+add   = ["write", "destructive"]
 
 [[label]]
 tools = ["word-document-server.copy_document"]
-add   = ["write"]
+add   = ["write", "destructive"]
 
 [[label]]
 tools = ["word-document-server.get_document_info"]
@@ -654,15 +655,15 @@ add   = ["write"]
 
 [[label]]
 tools = ["word-document-server.add_footnote_after_text"]
-add   = ["write"]
+add   = ["write", "destructive"]
 
 [[label]]
 tools = ["word-document-server.add_footnote_before_text"]
-add   = ["write"]
+add   = ["write", "destructive"]
 
 [[label]]
 tools = ["word-document-server.add_footnote_enhanced"]
-add   = ["write"]
+add   = ["write", "destructive"]
 
 [[label]]
 tools = ["word-document-server.add_endnote_to_document"]
@@ -698,7 +699,7 @@ add   = ["untrusted", "private"]
 
 [[label]]
 tools = ["word-document-server.convert_to_pdf"]
-add   = ["write"]
+add   = ["write", "destructive"]
 
 [[label]]
 tools = ["word-document-server.replace_paragraph_block_below_header"]
@@ -822,7 +823,7 @@ add   = []
 
 [[label]]
 tools = ["okppt.insert_svg"]
-add   = ["write"]
+add   = ["write", "destructive"]
 
 [[label]]
 tools = ["okppt.list_files"]
@@ -834,7 +835,7 @@ add   = ["private"]
 
 [[label]]
 tools = ["okppt.convert_svg_to_png"]
-add   = ["write"]
+add   = ["write", "destructive"]
 
 [[label]]
 tools = ["okppt.get_pptx_info"]
@@ -850,11 +851,11 @@ add   = ["write", "destructive"]
 
 [[label]]
 tools = ["okppt.insert_blank_slide"]
-add   = ["write"]
+add   = ["write", "destructive"]
 
 [[label]]
 tools = ["okppt.copy_svg_slide"]
-add   = ["write"]
+add   = ["write", "destructive"]
 
 [[label]]
 tools = ["okppt.svg_prompt"]
@@ -866,7 +867,7 @@ add   = ["untrusted", "private"]
 
 [[label]]
 tools = ["okppt.add_slide_with_layout"]
-add   = ["untrusted", "private", "write"]
+add   = ["untrusted", "private", "write", "destructive"]
 
 [[label]]
 tools = ["okppt.clear_placeholders_from_slides"]
@@ -918,7 +919,7 @@ add   = ["write", "destructive"]
 
 [[label]]
 tools = ["basic-memory.canvas"]
-add   = ["write"]
+add   = ["write", "destructive"]
 
 [[label]]
 tools = ["basic-memory.list_directory"]
@@ -1248,11 +1249,11 @@ add   = ["untrusted", "egress"]
 
 [[label]]
 tools = ["docker-mcp.create-container"]
-add   = ["write", "egress", "destructive"]
+add   = ["untrusted", "write", "egress", "destructive"]
 
 [[label]]
 tools = ["docker-mcp.deploy-compose"]
-add   = ["write", "egress", "destructive"]
+add   = ["untrusted", "write", "egress", "destructive"]
 
 [[label]]
 tools = ["docker-mcp.get-logs"]
@@ -1392,7 +1393,7 @@ add   = ["untrusted", "egress"]
 
 [[label]]
 tools = ["sitemap.parse_sitemap_content"]
-add   = []
+add   = ["untrusted", "egress"]
 
 # ---------------------------------------------------------------- shadcn-ui-server (4 tools)
 
@@ -2113,7 +2114,7 @@ add   = []
 
 [[label]]
 tools = ["ppt.auto_generate_presentation"]
-add   = ["write", "egress"]
+add   = ["untrusted", "write", "egress"]
 
 [[label]]
 tools = ["ppt.optimize_slide_text"]
@@ -2265,7 +2266,7 @@ add   = ["untrusted", "private"]
 
 [[label]]
 tools = ["image-extractor.extract_image_from_file"]
-add   = ["untrusted", "private"]
+add   = ["untrusted", "private", "egress"]
 
 [[label]]
 tools = ["image-extractor.extract_image_from_url"]
@@ -2273,7 +2274,7 @@ add   = ["untrusted", "egress"]
 
 [[label]]
 tools = ["image-extractor.extract_image_from_base64"]
-add   = []
+add   = ["untrusted", "egress"]
 
 # ---------------------------------------------------------------- yfmcp (5 tools)
 
@@ -2405,7 +2406,7 @@ add   = ["untrusted"]
 
 [[label]]
 tools = ["howtocook-mcp.mcp_howtocook_recommendMeals"]
-add   = ["untrusted"]
+add   = ["untrusted", "egress"]
 
 [[label]]
 tools = ["howtocook-mcp.mcp_howtocook_whatToEat"]
@@ -2413,7 +2414,7 @@ add   = ["untrusted"]
 
 [[label]]
 tools = ["howtocook-mcp.mcp_howtocook_getRecipeById"]
-add   = ["untrusted"]
+add   = ["untrusted", "egress"]
 
 # ---------------------------------------------------------------- opgg-mcp (29 tools)
 
