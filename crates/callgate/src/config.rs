@@ -2403,32 +2403,37 @@ impl Checker {
         let Some(servers) = self.table(value, "`server`") else {
             return 0;
         };
-        self.script_names(servers);
+        let refusals = self.script_names(servers);
         for (name, server) in servers.iter() {
             if is_name(name.get_ref()) {
                 self.server_names.push(name.get_ref().to_string());
             }
             let ctx = format!("[server.{}]", name.get_ref());
-            if !is_name(name.get_ref()) {
-                self.error(
+            let own = refusals
+                .get(name.get_ref() as &str)
+                .and_then(|refused| {
+                    refused
+                        .iter()
+                        .find(|r| !matches!(r, ServerNameRefusal::SameIdentifier { .. }))
+                })
+                .cloned();
+            match own {
+                Some(ServerNameRefusal::Characters) => self.error(
                     Some(name.span()),
                     format!("invalid server name `{}`", name.get_ref()),
                     Some("server names use letters, digits, `_` and `-`".into()),
-                );
-            } else if name.get_ref().len() > MAX_SERVER_NAME {
-                self.error(
+                ),
+                Some(ServerNameRefusal::TooLong) => self.error(
                     Some(name.span()),
                     format!(
                         "server name `{}` is longer than {MAX_SERVER_NAME} characters",
                         name.get_ref()
                     ),
                     Some("rename the server: its name is in every tool name it has".into()),
-                );
-            } else if name.get_ref().contains(PASSTHROUGH_SEPARATOR) {
+                ),
                 // Passthrough names tools `<server>__<tool>` and splits at the
-                // first `__`; refused in every mode, so that switching the
-                // mode never changes what a config means (#74).
-                self.error(
+                // first `__`.
+                Some(ServerNameRefusal::Separator) => self.error(
                     Some(name.span()),
                     format!(
                         "server name `{}` contains `{PASSTHROUGH_SEPARATOR}`, which passthrough \
@@ -2436,19 +2441,16 @@ impl Checker {
                         name.get_ref()
                     ),
                     Some("rename the server, for example with a single `_` or a `-`".into()),
-                );
-            } else if let Some((module, what)) = RESERVED_MODULES
-                .iter()
-                .find(|(module, _)| callgate_proto::python::identifier(name.get_ref()) == *module)
-            {
-                self.error(
+                ),
+                Some(ServerNameRefusal::Reserved { module, what }) => self.error(
                     Some(name.span()),
                     format!(
                         "server name `{}` is reserved: in scripts, `{module}` is {what}",
                         name.get_ref()
                     ),
                     Some("rename the server".into()),
-                );
+                ),
+                Some(ServerNameRefusal::SameIdentifier { .. }) | None => {}
             }
             let Some(table) = self.table(server, &format!("`server.{}`", name.get_ref())) else {
                 continue;
@@ -2991,35 +2993,38 @@ impl Checker {
         }
     }
 
-    /// Scripts name each server by its Python identifier (interface.md,
-    /// "Naming"), so two servers with the same identifier (`a-b` and `a_b`)
-    /// are refused in every mode, as `__` is: one could not be called. The
-    /// later one, in file order, is reported, naming both.
-    fn script_names(&mut self, servers: &DeTable<'_>) {
-        let mut names: Vec<_> = servers
-            .iter()
-            .map(|(name, _)| name)
-            .filter(|name| is_name(name.get_ref()))
-            .collect();
+    /// The servers' names checked by [`server_name_refusals`], in file
+    /// order, and each name's refusals. Scripts name each server by its
+    /// Python identifier (interface.md, "Naming"), so two servers with the
+    /// same identifier (`a-b` and `a_b`) are refused in every mode, as `__`
+    /// is: one could not be called. The later one, in file order, is
+    /// reported here, naming both; a name's own fault is reported by
+    /// [`Checker::servers`].
+    fn script_names(&mut self, servers: &DeTable<'_>) -> HashMap<String, Vec<ServerNameRefusal>> {
+        let mut names: Vec<_> = servers.iter().map(|(name, _)| name).collect();
         names.sort_by_key(|name| name.span().start);
-        let mut seen: HashMap<String, String> = HashMap::new();
-        for name in names {
-            let identifier = callgate_proto::python::identifier(name.get_ref());
-            match seen.get(&identifier) {
-                Some(first) => self.error(
-                    Some(name.span()),
-                    format!(
-                        "servers `{first}` and `{}` are both `{identifier}` in scripts, so one \
-                         of them could not be called",
-                        name.get_ref()
-                    ),
-                    Some("rename one of them".into()),
-                ),
-                None => {
-                    seen.insert(identifier, name.get_ref().to_string());
+        let texts: Vec<&str> = names.iter().map(|name| name.get_ref() as &str).collect();
+        let refusals = server_name_refusals(&texts);
+        for (name, refused) in names.iter().zip(&refusals) {
+            for refusal in refused {
+                if let ServerNameRefusal::SameIdentifier { first, identifier } = refusal {
+                    self.error(
+                        Some(name.span()),
+                        format!(
+                            "servers `{first}` and `{}` are both `{identifier}` in scripts, so \
+                             one of them could not be called",
+                            name.get_ref()
+                        ),
+                        Some("rename one of them".into()),
+                    );
                 }
             }
         }
+        texts
+            .into_iter()
+            .map(str::to_string)
+            .zip(refusals)
+            .collect()
     }
 
     /// `[[label]]` entries (gate.md, "Where labels come from"): `tools` and `add`
@@ -4364,6 +4369,81 @@ fn is_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
 }
 
+/// Why the config refuses a server's name (interface.md, "Naming").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerNameRefusal {
+    /// Empty, or a character other than a letter, a digit, `_` or `-`.
+    Characters,
+    /// Longer than 64 characters (`MAX_SERVER_NAME`).
+    TooLong,
+    /// It holds `__`, which passthrough puts between a server and its tool:
+    /// refused in every mode, so that switching the mode never changes what
+    /// a config means (#74).
+    Separator,
+    /// Its identifier in scripts is one of callgate's own modules.
+    Reserved {
+        /// The module.
+        module: &'static str,
+        /// What the module is, as the message says it.
+        what: &'static str,
+    },
+    /// An earlier server has the same identifier in scripts (`a-b` and
+    /// `a_b`), so one of them could not be called.
+    SameIdentifier {
+        /// The earlier server's name.
+        first: String,
+        /// The identifier both have.
+        identifier: String,
+    },
+}
+
+/// What the config refuses of `names`, the servers' names in file order:
+/// for each name, why, in the order the config reports it (an earlier
+/// server with the same identifier, then the name's own fault, the first of
+/// [`ServerNameRefusal::Characters`], [`ServerNameRefusal::TooLong`],
+/// [`ServerNameRefusal::Separator`] and [`ServerNameRefusal::Reserved`]);
+/// empty for a name it takes. The config's check of server names, and the
+/// one `fuzz/fuzz_targets/stub_sections.rs` uses to leave out what `serve`
+/// refuses, so the two cannot differ (H11 of the Phase 2 gate, 8179914587
+/// on #206).
+pub fn server_name_refusals(names: &[&str]) -> Vec<Vec<ServerNameRefusal>> {
+    let mut seen: HashMap<String, &str> = HashMap::new();
+    names
+        .iter()
+        .map(|&name| {
+            let mut refused = Vec::new();
+            // Scripts name each server by its Python identifier: two with
+            // the same one are refused in every mode, as `__` is.
+            if is_name(name) {
+                let identifier = callgate_proto::python::identifier(name);
+                match seen.get(&identifier) {
+                    Some(first) => refused.push(ServerNameRefusal::SameIdentifier {
+                        first: (*first).to_string(),
+                        identifier,
+                    }),
+                    None => {
+                        seen.insert(identifier, name);
+                    }
+                }
+            }
+            let own = if !is_name(name) {
+                Some(ServerNameRefusal::Characters)
+            } else if name.len() > MAX_SERVER_NAME {
+                Some(ServerNameRefusal::TooLong)
+            } else if name.contains(PASSTHROUGH_SEPARATOR) {
+                Some(ServerNameRefusal::Separator)
+            } else {
+                RESERVED_MODULES
+                    .iter()
+                    .find(|(module, _)| callgate_proto::python::identifier(name) == *module)
+                    .map(|&(module, what)| ServerNameRefusal::Reserved { module, what })
+            };
+            refused.extend(own);
+            refused
+        })
+        .collect()
+}
+
 /// An HTTP header name: a non-empty token (RFC 9110, section 5.6.2).
 fn is_http_token(name: &str) -> bool {
     !name.is_empty()
@@ -5536,11 +5616,18 @@ verdict = "allow"
                 "servers `a-b` and `a_b` are both `a_b`",
             ),
             (&long, vec![R::TooLong], "is longer than 64 characters"),
-            ("bad.name", vec![R::Characters], "invalid server name `bad.name`"),
+            (
+                "bad.name",
+                vec![R::Characters],
+                "invalid server name `bad.name`",
+            ),
             ("ok", vec![], ""),
         ];
         let names: Vec<&str> = cases.iter().map(|(name, _, _)| *name).collect();
-        let expected: Vec<Vec<R>> = cases.iter().map(|(_, refused, _)| refused.clone()).collect();
+        let expected: Vec<Vec<R>> = cases
+            .iter()
+            .map(|(_, refused, _)| refused.clone())
+            .collect();
         assert_eq!(server_name_refusals(&names), expected);
         // The config, its servers in the same order, refuses those names
         // with those reasons, and nothing else.
@@ -5556,7 +5643,10 @@ verdict = "allow"
             .collect();
         assert_eq!(found.len(), messages.len(), "{found:?}");
         for message in messages {
-            assert!(found.iter().any(|m| m.contains(message)), "{message}: {found:?}");
+            assert!(
+                found.iter().any(|m| m.contains(message)),
+                "{message}: {found:?}"
+            );
         }
         // Each name the check takes loads.
         let taken: Vec<&str> = names
@@ -5569,7 +5659,10 @@ verdict = "allow"
         for name in &taken {
             text.push_str(&format!("\n[server.{name:?}]\ncommand = \"x\"\n"));
         }
-        assert!(check(Path::new("callgate.toml"), text.as_bytes()).is_ok(), "{taken:?}");
+        assert!(
+            check(Path::new("callgate.toml"), text.as_bytes()).is_ok(),
+            "{taken:?}"
+        );
     }
 
     #[test]
