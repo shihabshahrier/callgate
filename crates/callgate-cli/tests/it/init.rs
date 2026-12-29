@@ -8051,3 +8051,64 @@ fn con_002_undo_compares_gooses_entries_in_the_backups_order() {
     assert_eq!(again.code, Some(0), "{}", again.stderr);
     assert_eq!(machine.client_files(), originals);
 }
+
+/// The fuzz run of `init_yaml_spans` at `ccb1d993` (8176984212; ruling
+/// 8180033813 on #718): an imported entry whose last lines are empty list
+/// items (`-` with no value) is taken out whole. Such an item has no text,
+/// and the entry must still end after its line, or the splice leaves it
+/// under callgate's entry and `init` refuses a file it read. The entry
+/// goes with every one of its lines, every other byte stays, and `--undo`
+/// gives the file back byte for byte.
+#[rstest::rstest]
+#[case::before_another_entry("    - checked\n    -\n", true)]
+#[case::with_a_comment("    - checked\n    -   # to do\n", true)]
+#[case::nested_at_the_end_of_the_file("    - checked\n    - -", false)]
+fn con_002_a_goose_entry_ending_in_empty_list_items_is_taken_out_whole(
+    #[case] items: &str,
+    #[case] kept_after: bool,
+) {
+    const BEFORE: &str = "# goose's settings\nGOOSE_PROVIDER: anthropic\nextensions:\n";
+    const KEPT: &str = "  carnet:\n    type: stdio\n    name: carnet\n    cmd: carnet-mcp\n    args: []\n    enabled: false\n";
+    let tracker = format!(
+        "  tracker:\n    type: stdio\n    name: tracker\n    cmd: tracker-mcp\n    args: [\"--all\"]\n    enabled: true\n    notes:\n{items}"
+    );
+    let original = if kept_after {
+        format!("{BEFORE}{tracker}{KEPT}")
+    } else {
+        format!("{BEFORE}{KEPT}{tracker}")
+    };
+    let machine = Machine::new();
+    write_text(&machine.goose(), &original);
+
+    let result = machine.init(&[]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert_eq!(
+        servers(&machine.callgate_toml())["tracker"]["command"],
+        "tracker-mcp"
+    );
+    let text = std::fs::read_to_string(machine.goose()).expect("read");
+    if kept_after {
+        assert!(text.starts_with(BEFORE) && text.ends_with(KEPT), "{text}");
+    } else {
+        assert!(text.starts_with(&format!("{BEFORE}{KEPT}")), "{text}");
+    }
+    for gone in ["tracker-mcp", "notes:", "- checked", "to do", "- -"] {
+        assert!(!text.contains(gone), "{gone:?} stayed: {text}");
+    }
+    let whole = yaml_json(&text);
+    let mut ids: Vec<&String> = whole["extensions"]
+        .as_object()
+        .expect("a mapping")
+        .keys()
+        .collect();
+    ids.sort();
+    assert_eq!(ids, ["callgate", "carnet"], "{text}");
+
+    let undone = machine.init(&["--undo"]);
+    assert_eq!(undone.code, Some(0), "{}", undone.stderr);
+    assert_eq!(
+        std::fs::read_to_string(machine.goose()).expect("read"),
+        original
+    );
+}

@@ -1309,6 +1309,42 @@ mod tests {
         assert!(yaml_file("extensions:\n  e:\n    v: \"a\\Lb\"\n").is_ok());
     }
 
+    /// The fuzz run of `init_yaml_spans` at `ccb1d993` (ruling 8180033813):
+    /// an empty value (`-` or `k:` with nothing after it) has no text, but
+    /// its line is its entry's. Each entry ends after its last such line,
+    /// so the entries and the lines between them cover the text.
+    #[test]
+    fn con_002_an_entrys_lines_hold_its_empty_list_items() {
+        for (text, first) in [
+            (
+                "extensions:\n  e:\n    k:\n    - \n    - \n",
+                "  e:\n    k:\n    - \n    - \n",
+            ),
+            (
+                "extensions:\n  e:\n    k:\n    - a\n    -",
+                "  e:\n    k:\n    - a\n    -",
+            ),
+            (
+                "extensions:\n  e:\n    k:\n    - a\n    - -\n",
+                "  e:\n    k:\n    - a\n    - -\n",
+            ),
+            (
+                "extensions:\n  e:\n    k:\n    -   # c\n  f:\n    cmd: y\n",
+                "  e:\n    k:\n    -   # c\n",
+            ),
+            (
+                "extensions:\n  e:\n    k:\n  f:\n    cmd: y\n",
+                "  e:\n    k:\n",
+            ),
+        ] {
+            let file = yaml_file(text).expect("reads");
+            assert_eq!(&text[file.entries[0].span.clone()], first, "{text:?}");
+            if let Some(next) = file.entries.get(1) {
+                assert_eq!(file.entries[0].span.end, next.span.start, "{text:?}");
+            }
+        }
+    }
+
     /// The architect's delta read of #718 (8174381135), point 1: the names
     /// reader, which counts goose's other layers, refuses the three YAML 1.1
     /// line breaks too. Behind one here is a key goose would read as an entry
