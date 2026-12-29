@@ -1,0 +1,75 @@
+/* The page: the list of pages beside the text, above it on a narrow screen. */
+.page {
+  display: flex;
+  min-height: 100vh;
+}
+
+nav.pages {
+  flex: 0 0 var(--side);
+  background: var(--panel);
+  border-right: 1px solid var(--rule);
+  padding: 1rem;
+  font-size: 0.95em;
+}
+
+nav.pages .site {
+  font-weight: 600;
+  margin: 0 0 1rem;
+}
+
+nav.pages ol,
+nav.pages ul {
+  list-style: none;
+  margin: 0;
+  padding-left: 0.8rem;
+}
+
+nav.pages > ol,
+nav.pages > ul {
+  padding-left: 0;
+}
+
+nav.pages li {
+  margin: 0.25em 0;
+}
+
+nav.pages a.active {
+  font-weight: 600;
+}
+
+main {
+  flex: 1 1 auto;
+  max-width: var(--width);
+  padding: 1rem 2rem 3rem;
+  min-width: 0;
+}
+
+nav.pager {
+  display: flex;
+  justify-content: space-between;
+  border-top: 1px solid var(--rule);
+  margin-top: 3rem;
+  padding-top: 1rem;
+}
+
+button.copy {
+  position: absolute;
+  top: 0.4em;
+  right: 0.4em;
+  font-size: 0.8em;
+}
+
+@media (max-width: 50rem) {
+  .page {
+    display: block;
+  }
+
+  nav.pages {
+    border-right: none;
+    border-bottom: 1px solid var(--rule);
+  }
+
+  main {
+    padding: 1rem;
+  }
+}
