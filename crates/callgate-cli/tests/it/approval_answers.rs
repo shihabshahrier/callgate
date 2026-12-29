@@ -206,6 +206,9 @@ async fn app_005_an_answer_with_a_repeated_key_is_refused() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_005_a_redacted_argument_never_reaches_an_approver() {
+    // A word, never digits: the watch line and the journal hold clock values
+    // and ids, which can hold any six digits by chance (#710).
+    const ORDER: &str = "order-kept-out-of-sight";
     // `[journal] redact` names `args.order`. The approver sees `[redacted]`
     // in the MCP message and in `watch --json`'s line, which binds the item
     // by `args_mac`, never by a plain hash of the value; the call is still
@@ -225,7 +228,7 @@ async fn app_005_a_redacted_argument_never_reaches_an_approver() {
     let mut watch = setup.watch(&["--json"]);
     let mut lines = tokio::io::BufReader::new(watch.stdout.take().expect("stdout")).lines();
     let call = CallToolRequestParams::new("call_tool").with_arguments(object(
-        json!({"tool": "svc.refund", "arguments": {"order": "492817"}}),
+        json!({"tool": "svc.refund", "arguments": {"order": ORDER}}),
     ));
     let asked = input_required(once(&client, call.clone()).await);
     let shown = serde_json::to_string(&asked).expect("json");
@@ -234,8 +237,8 @@ async fn app_005_a_redacted_argument_never_reaches_an_approver() {
         .expect("a request in time")
         .expect("read")
         .expect("watch printed a line");
-    assert!(!shown.contains("492817"), "the MCP request: {shown}");
-    assert!(!line.contains("492817"), "watch --json: {line}");
+    assert!(!shown.contains(ORDER), "the MCP request: {shown}");
+    assert!(!line.contains(ORDER), "watch --json: {line}");
     assert!(
         line.contains("args_mac") && !line.contains("args_hash"),
         "{line}"
@@ -247,7 +250,10 @@ async fn app_005_a_redacted_argument_never_reaches_an_approver() {
     let _ = watch.wait().await;
     stop(child, client).await;
     assert!(
-        !setup.journal_bytes().windows(6).any(|w| w == b"492817"),
+        !setup
+            .journal_bytes()
+            .windows(ORDER.len())
+            .any(|w| w == ORDER.as_bytes()),
         "the redacted value is in the store"
     );
 }
