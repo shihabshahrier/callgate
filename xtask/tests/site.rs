@@ -596,7 +596,8 @@ fn dx_003_a_check_with_nothing_to_read_fails() {
         &no_theme,
         "no default theme",
         "default",
-        "the default theme",
+        // Its own words, the read error's, not those of a file it lacks.
+        "the default theme: ",
     );
 
     let unreadable_file = repo();
