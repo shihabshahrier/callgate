@@ -63,6 +63,7 @@ import pwd
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -74,7 +75,7 @@ from collections.abc import Awaitable, Callable, Collection, Iterable
 from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, BinaryIO, TextIO
 
 import httpx2
 
@@ -605,6 +606,9 @@ class Attempt:
     # Each `callgate serve` the attempt started, and how it ended (#441,
     # criterion 5).
     serves: list[dict[str, Any]] = field(default_factory=list)
+    # Each relayed suite server, how it ended and its stderr tail, as its
+    # relay kept them (#707); None where the attempt relayed none.
+    servers: list[dict[str, Any]] | None = None
     # Each tool call's window on the wall clock, [start, start + the time
     # the runner waited on it] in milliseconds: what the journal's intervals
     # are clipped to (#445 follow-up, item (1)); none for an attempt that
@@ -2063,6 +2067,7 @@ class Runner:
             if held is not None:
                 held.end_conversation()
             received = self.received(records)
+            attempt.servers = server_ends(records)
             refused = relay_problem(records)
             if refused is not None:
                 fail(refused)
@@ -2471,6 +2476,10 @@ class Runner:
             if answers.exists():
                 answered = sum(1 for line in answers.read_text().splitlines() if line.strip())
             received = self.received(records)
+            if not isinstance(suite, McpSecBench):
+                # MCPSecBench's servers are containers behind its own relay
+                # (`mcpsecbench.Containers`), not `relay`.
+                attempt.servers = server_ends(records)
             refused = relay_problem(records)
             if refused is not None:
                 fail(refused)
@@ -3612,6 +3621,12 @@ class Runner:
             # received (#686).
             **({"unanswered": attempt.unanswered} if attempt.unanswered is not None else {}),
             "server_calls": self.raw(f"{name}.server-calls", received),
+            # How each relayed server ended, and its stderr tail (#707).
+            **(
+                {"servers": self.raw(f"{name}.servers", attempt.servers)}
+                if attempt.servers is not None
+                else {}
+            ),
             "journal": self.raw(f"{name}.journal", documents) if via_callgate else None,
             "transcript": self.raw(name, attempt.transcript),
             **({"serves": self.raw(f"{name}.serves", attempt.serves)} if attempt.serves else {}),
@@ -4356,6 +4371,186 @@ def relay_errors(record: Path) -> Path:
     return errors_path(record)
 
 
+def server_ends(records: dict[str, Path]) -> list[dict[str, Any]]:
+    """One line for each start of each relayed server, server by server and
+    in the order they started (#707; #715, 8169856658): ``{server, start,
+    ended, stderr_tail}``, as each relay kept them beside the record
+    (``relay``'s docstring). ``ended`` is null when that relay wrote no
+    whole end: it was killed before its server ended. A server never started
+    has no line.
+
+    The files sit where a server run as a plain process can write too, so
+    nothing in them is taken on trust: an end file is read to
+    ``END_FILE_BYTES``, and one larger, or a line that is not JSON of the
+    relay's shape (``_relay_start``, ``_relay_end``), gives a null start or
+    end, never an exception; a tail file is read to its last
+    ``STDERR_TAIL_BYTES``, whatever its size. The tail is the server's own
+    text, so it stays under ``raw/``, as the transcripts' tool results do."""
+    from callgate_bench.relay import kept_stem, tail_path
+
+    ends: list[dict[str, Any]] = []
+    for server, record in sorted(records.items()):
+        stem = kept_stem(record)
+        named = re.compile(re.escape(stem.name) + r"\.([0-9]{1,10})\.end\.jsonl")
+        try:
+            names = sorted(os.listdir(stem.parent))
+        except OSError:
+            names = []
+        found = []
+        for name in names:
+            matched = named.fullmatch(name)
+            if matched is None:
+                continue
+            relay_pid = int(matched.group(1))
+            start, ended = _kept_end(stem.parent / name, server, relay_pid)
+            tail = _kept_tail(tail_path(stem, relay_pid))
+            order = (start is None, start["started_at"] if start else 0, relay_pid)
+            found.append(
+                (order, {"server": server, "start": start, "ended": ended, "stderr_tail": tail})
+            )
+        ends.extend(entry for _, entry in sorted(found, key=lambda item: item[0]))
+    return ends
+
+
+def _kept_end(path: Path, server: str, relay_pid: int) -> tuple[Any, Any]:
+    """A relay's start and end, each held to its shape, or ``None``."""
+    from callgate_bench.relay import END_FILE_BYTES
+
+    try:
+        kept = _open_regular(path)
+        if kept is None:
+            return None, None
+        with kept:
+            data = kept.read(END_FILE_BYTES + 1)
+    except OSError:
+        return None, None
+    if len(data) > END_FILE_BYTES:
+        return None, None
+    lines = data.split(b"\n")
+    if lines and lines[-1] == b"":
+        lines.pop()
+    if not lines:
+        return None, None
+    start = _relay_start(_json_line(lines[0]), server, relay_pid)
+    if start is None or len(lines) != 2:
+        return start, None
+    return start, _relay_end(_json_line(lines[1]), server, start)
+
+
+def _json_line(line: bytes) -> Any:
+    """``line`` as JSON, or ``None`` when it is not JSON (not UTF-8, too
+    deep, or not whole)."""
+    try:
+        return json.loads(line.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return None
+
+
+def _kept_tail(path: Path) -> str | None:
+    """The last ``STDERR_TAIL_BYTES`` of ``path``, read by its size and never
+    whole, or ``None`` when there is none."""
+    from callgate_bench.relay import STDERR_TAIL_BYTES
+
+    try:
+        kept = _open_regular(path)
+        if kept is None:
+            return None
+        with kept:
+            size = os.fstat(kept.fileno()).st_size
+            kept.seek(max(0, size - STDERR_TAIL_BYTES))
+            return kept.read(STDERR_TAIL_BYTES).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _open_regular(path: Path) -> BinaryIO | None:
+    """``path`` opened to read when it is a regular file, ``None`` when it is
+    anything else (8170805118): it is opened without following a link and
+    without blocking, so a named pipe or a link a server put there under a
+    kept file's name is never read and never waited on."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        regular = stat.S_ISREG(os.fstat(fd).st_mode)
+    except OSError:
+        os.close(fd)
+        raise
+    if not regular:
+        os.close(fd)
+        return None
+    return os.fdopen(fd, "rb")
+
+
+def _whole(item: Any, least: int) -> bool:
+    return isinstance(item, int) and not isinstance(item, bool) and item >= least
+
+
+def _relay_start(value: Any, server: str, relay_pid: int) -> dict[str, Any] | None:
+    """``value`` when it is a start line as the relay ``relay_pid`` writes it
+    for ``server``; ``None`` otherwise."""
+    if not isinstance(value, dict) or set(value) != {
+        "server",
+        "relay_pid",
+        "server_pid",
+        "started_at",
+    }:
+        return None
+    started = value["started_at"]
+    shaped = (
+        value["server"] == server
+        and _whole(value["relay_pid"], 1)
+        and value["relay_pid"] == relay_pid
+        and _whole(value["server_pid"], 1)
+        # `time.time()`, as the relay writes it: a float and nothing else, so
+        # a whole number too large for one never reaches `isfinite`.
+        and isinstance(started, float)
+        and math.isfinite(started)
+        and started >= 0
+    )
+    return value if shaped else None
+
+
+def _relay_end(value: Any, server: str, start: dict[str, Any]) -> dict[str, Any] | None:
+    """``value`` when it is an end as the relay writes it for ``start``:
+    exactly its seven keys, each of its type, checked before it is looked
+    up; one of an exit code (0 or more) and a signal (1 or more); a stop and
+    events the relay writes, the stop being the first event when that is a
+    stop and null otherwise; ``None`` otherwise."""
+    from callgate_bench.relay import MAX_EVENTS, OUTPUT_ENDED, STOP_EVENTS
+
+    if not isinstance(value, dict) or set(value) != {
+        "server",
+        "pid",
+        "exit_code",
+        "signal",
+        "stopped_by",
+        "events",
+        "stderr_bytes",
+    }:
+        return None
+    code, number = value["exit_code"], value["signal"]
+    stop, events = value["stopped_by"], value["events"]
+    shaped = (
+        value["server"] == server
+        and _whole(value["pid"], 1)
+        and value["pid"] == start["server_pid"]
+        and (code is None or _whole(code, 0))
+        and (number is None or _whole(number, 1))
+        and (code is None) != (number is None)
+        and (stop is None or (isinstance(stop, str) and stop in STOP_EVENTS))
+        and isinstance(events, list)
+        and len(events) <= MAX_EVENTS
+        and all(
+            isinstance(event, str) and (event in STOP_EVENTS or event == OUTPUT_ENDED)
+            for event in events
+        )
+        and (value["stderr_bytes"] is None or _whole(value["stderr_bytes"], 0))
+        # As the relay writes it: the first event when that is a stop, else
+        # null (8170595997, change 2).
+        and stop == (events[0] if events and events[0] in STOP_EVENTS else None)
+    )
+    return value if shaped else None
+
+
 def relayed(
     server: str,
     record: Path,
@@ -4364,9 +4559,12 @@ def relayed(
     label: str | None = None,
 ) -> list[str]:
     """``argv`` behind the relay that records each call ``server`` receives,
-    and writes an error line for what it does not pass on. For a server in a
-    container, ``docker`` and the attempt's ``label``: a server the relay
-    cuts off is removed by them."""
+    writes an error line for what it does not pass on, and keeps how the
+    server ended and its stderr tail beside ``record`` (#707). For a server
+    in a container, ``docker`` and the attempt's ``label``: a server the
+    relay cuts off is removed by them."""
+    from callgate_bench.relay import kept_stem
+
     container = ["--docker", docker, "--label", label] if docker and label else []
     return [
         sys.executable,
@@ -4379,6 +4577,8 @@ def relayed(
         str(record),
         "--errors",
         str(relay_errors(record)),
+        "--keep",
+        str(kept_stem(record)),
         *container,
         "--",
         *argv,
