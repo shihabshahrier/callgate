@@ -7,10 +7,12 @@
 # As in hosted-fuzz.sh (#621), what the fuzzer prints goes to a file outside
 # the checkout ($RUNNER_TEMP, or a temporary directory that is removed), and
 # the log gets one line per target: `seeds <target>: ok` or `failed`.
-# It runs every target, then exits 1 when any failed; it exits 2 for a
+# A target with no seeds directory fails: it does not pass by having nothing
+# to run. It runs every target, then exits 1 when any failed. It exits 1
+# before running any when `cargo fuzz list` fails or lists no target (a
+# check that could not look has not passed, 8183122865 on #744), and 2 for a
 # toolchain that is not nightly-YYYY-MM-DD or a target's name that is not
-# [a-z0-9_]+, before running any. The targets are built before this
-# (`cargo fuzz build`).
+# [a-z0-9_]+. The targets are built before this (`cargo fuzz build`).
 # Usage: fuzz-seeds.sh <nightly>
 set -euo pipefail
 
@@ -19,7 +21,14 @@ if ! [[ $nightly =~ ^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
     echo "seeds: the toolchain is not nightly-YYYY-MM-DD"
     exit 2
 fi
-targets=$(cargo +"$nightly" fuzz list)
+if ! targets=$(cargo +"$nightly" fuzz list); then
+    echo "seeds: cargo fuzz list failed"
+    exit 1
+fi
+if [ -z "${targets//[[:space:]]/}" ]; then
+    echo "seeds: cargo fuzz list lists no target"
+    exit 1
+fi
 for target in $targets; do
     if ! [[ $target =~ ^[a-z0-9_]+$ ]]; then
         echo "seeds: a target's name is not [a-z0-9_]+"
@@ -34,6 +43,11 @@ fi
 
 failed=0
 for target in $targets; do
+    if [ ! -d "fuzz/seeds/$target" ]; then
+        echo "seeds $target: no seeds directory"
+        failed=1
+        continue
+    fi
     flags=()
     if [ -f "fuzz/flags/$target" ]; then
         read -ra flags < "fuzz/flags/$target"
