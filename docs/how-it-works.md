@@ -1,0 +1,80 @@
+# How it works
+
+callgate is one MCP server to your client, and a client of each of your MCP servers. Between the two, every tool call goes through one gate. This page says what each part does. The design documents it links have the details.
+
+## One gate
+
+Your client starts `callgate serve`, and callgate starts your servers. The client talks only to callgate. The model gets these tools from it:
+
+| Tool | What it does |
+|---|---|
+| `search_tools` | Finds tools of your servers by what they do |
+| `get_tool` | Shows one tool, as the function a script calls |
+| `call_tool` | Calls one tool |
+| `execute_code` | Runs a script that calls tools |
+| `resume_run` | Picks up a run that waited for an approval |
+
+`resume_run` is offered when the config sends approval requests somewhere ([approvals](#approvals)).
+
+Every call, from `call_tool` or from a script, is decided by the gate before it is made. The gate reads the config's rules and the call's facts (the tool, its arguments, its labels, what the run has read so far) and gives one verdict:
+
+- **allow:** the call is made;
+- **ask:** a person decides first;
+- **deny:** the call is not made, and the model is told why ([errors.md](reference/errors.md)).
+
+A call no rule matches is denied. A new config has no rules, so it denies every call until you add some: your own `[[rule]]` entries, a preset such as `ask-on-write`, or both ([config.md](reference/config.md#rule)). When several rules match, the most restrictive verdict wins: `deny` over `ask` over `allow`. The gate reads no clock and no random value, so the same facts always get the same verdict, and `callgate policy test` can check your rules without a server ([Testing a policy](recipes/testing-a-policy.md)).
+
+Only a call the gate allowed reaches the dispatcher, the one part that talks to your servers and the only one that holds their credentials. There is no other way to a server.
+
+The design: [gate.md](architecture/gate.md) and [overview.md](architecture/overview.md).
+
+## Code mode
+
+With `execute_code`, the model writes a short Python script that calls your tools as functions, such as `github.get_issue(owner="acme", repo="website", issue_number=7)`, and only what the script prints goes back to the model. A multi-step task then takes one round trip instead of one per call, and large results stay out of the model's context.
+
+The script runs in a worker process, apart from callgate:
+
+- **It holds no credentials and has no network.** A call from the script is a request back to callgate, which decides it at the gate as it decides a direct call, and makes it.
+- **It is sandboxed by the operating system** (Landlock and seccomp on Linux, Seatbelt on macOS), with limits on its time, memory and output (`[execute.limits]`) and on its number of calls (`[limits] calls_per_run`).
+- **The interpreter is Monty**, a Rust interpreter for a subset of Python. Scripts that need more of Python, JavaScript scripts and stronger isolation are planned ([Planned](planned.md)).
+
+Before a script runs, callgate reads the calls it would make. If one would be denied, the script is refused before it starts, so the model can rewrite it. If any would be asked about, one request lists them all: the [plan preview](recipes/plan-preview.md).
+
+The design: [runtime.md](architecture/runtime.md).
+
+## Labels and taint
+
+Rules can name tools, but most of what matters is what a call does with data. So each tool has labels:
+
+- **Source labels** say what its results hold: `untrusted` (text anyone could have written, such as an issue or an email) and `private` (data that must not leave).
+- **Sink labels** say what the call does: `write`, `egress` (sends data out), `public` (makes data visible to others) and `destructive` (deletes, or cannot be undone).
+
+Labels come from `[[label]]` entries in the config, from the server's MCP annotations when you mark the server trusted, or else from the worst case: a tool nothing labels has all six.
+
+A run's **taint** is the set of source labels it has read. It grows with each result and never shrinks within the run, and the conversation keeps one too. Rules read it: `run.seen("untrusted")`. The `no-trifecta` preset uses it to stop the pattern behind most real leaks: a conversation that has read untrusted text and private data, and then sends something out ([Labels and no-trifecta](recipes/labels-and-no-trifecta.md)).
+
+The design: [gate.md](architecture/gate.md#where-labels-come-from).
+
+## Approvals
+
+When the verdict is `ask`, the call waits while a person decides. The request shows the exact arguments, and an approval is bound to them: the same tool with other arguments is a new request. A script asks once, for its whole plan.
+
+The config names where requests go (`[approvals] channels`):
+
+- **`terminal`:** `callgate approvals` in a shell of your own ([Approvals in the terminal](recipes/approvals-in-the-terminal.md));
+- **`mcp`:** the client asks you itself;
+- **`callback`:** a program of yours on the same machine gets each request over a signed HTTP callback ([Approvals by callback](recipes/approval-callback.md)).
+
+With no channel, an `ask` is refused at once. A request nobody answers is denied when it expires (`[approvals] timeout`, 10 minutes by default). A run waiting for an answer is stored, so it survives a restart of `serve`, and the model continues it with `resume_run`.
+
+The design: [gate.md](architecture/gate.md#approvals).
+
+## The journal
+
+callgate records every run, call, decision, approval and result in a journal on your machine (SQLite by default), before and after each call. Its entries are chained by hashes, so a change to a recorded run shows.
+
+- `callgate runs list` and `callgate runs show <ID>` read it, and `runs show` checks the run's chain.
+- A script's run can be replayed against its recorded results, with no server started: `callgate replay <RUN>`.
+- Secrets are redacted before anything is recorded.
+
+See [The journal](recipes/journal.md). The design: [data.md](architecture/data.md#journal).

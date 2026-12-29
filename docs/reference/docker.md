@@ -11,6 +11,8 @@ The image is not in a registry yet (#538). `prerelease-build` makes it as an arc
 - **Streamable HTTP servers** (`url = "https://…"`), which run somewhere else.
 - **An image of your own, built from this one**, with your servers' runtime. Copy callgate into an image that has the runtime:
 
+  <!-- recipe: not run: it builds an image of your own, which needs docker -->
+
   ```dockerfile
   FROM callgate AS callgate
   FROM node:22-slim
@@ -37,6 +39,8 @@ The image is not in a registry yet (#538). `prerelease-build` makes it as an arc
 
 This is the recommended way. Every flag takes something away from the container, and callgate needs none of it:
 
+<!-- recipe: not run: it needs docker and callgate's image -->
+
 ```sh
 docker run -i --rm \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
@@ -56,6 +60,8 @@ Check the setup the same way, with `doctor` at the end of the command. Its `sand
 ### In a client
 
 The same command is the client's entry. Claude Code (`.mcp.json`) and Cursor (`.cursor/mcp.json`) take the same form. Paths are absolute, since the client chooses the working directory:
+
+<!-- recipe: not run: it is a client's entry, which runs docker -->
 
 ```json
 {
@@ -90,6 +96,8 @@ The image sets three variables and no other: `HOME=/home/nonroot`, `XDG_CONFIG_H
 
 **The user is 65532:65532**, and only it can read `/var/lib/callgate` and its home, `/home/nonroot` (mode 700). Everything else in the image is root's, and `/tmp` is open to all as usual. A named volume gets that owner and mode from the image. A directory of the host keeps its own, so run the container as its owner:
 
+<!-- recipe: not run: it needs docker and callgate's image -->
+
 ```sh
 mkdir -m 700 state && cp callgate.toml state/
 docker run -i --rm --user "$(id -u):$(id -g)" -v "$PWD/state:/var/lib/callgate" … callgate
@@ -105,12 +113,16 @@ The `keychain` backend, the default, does not work: a container has no keychain.
 
 - **`env`.** Pass each variable by name, so that its value is on no command line. Docker takes the value from its own environment:
 
+  <!-- recipe: not run: it needs docker and callgate's image -->
+
   ```sh
   docker run -i --rm -e CALLGATE_SECRET_GITHUB_TOKEN -e CALLGATE_SECRET_CALLGATE_JOURNAL_MAC … callgate
   ```
 
   Whoever may use docker on the machine can read a container's variables (`docker inspect`).
 - **`file`.** `secrets.toml` in the volume, mode 600 and owned by the container's user. In a host directory, write it there. For a named volume, copy it in with its owner and mode:
+
+  <!-- recipe: not run: it needs docker and callgate's image -->
 
   ```sh
   id=$(docker create -v callgate:/var/lib/callgate callgate)
@@ -127,6 +139,8 @@ The image's roots, at `/etc/ssl/certs/ca-certificates.crt`, are Mozilla's as the
 A server whose certificate a private CA signed is refused. callgate does not say yet that the certificate is why (#701): `doctor` and `tools list` show `server_unavailable: … could not connect: … error sending request for url (https://…)`.
 
 Give your own bundle for such a server. It replaces the image's roots, so it must hold every root you need: to keep the image's, append your CA to a copy of its file.
+
+<!-- recipe: not run: it needs docker and callgate's image -->
 
 ```sh
 -v "$PWD/ca.crt:/etc/ssl/certs/ca-certificates.crt:ro"
