@@ -727,6 +727,7 @@ fn serve(
         .map(|server| server.name().to_owned())
         .collect();
     let surface = loaded.expose.as_str();
+    let prompt = loaded.prompt.as_str();
     // The early end's line is written inside the runtime's block (#385).
     let label = error.clone();
     let served = runtime.block_on(async move {
@@ -737,6 +738,7 @@ fn serve(
             config = %name,
             servers = ?servers,
             surface,
+            prompt,
             "callgate serve started",
         );
         let front = service.front_end();

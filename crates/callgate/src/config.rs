@@ -19,6 +19,7 @@ use std::time::Duration;
 use callgate_mcp::ServerConfig;
 
 use crate::passthrough::SEPARATOR as PASSTHROUGH_SEPARATOR;
+use crate::prompts::Prompt;
 use callgate_policy::budgets::{self, Budget, BudgetLimit, BudgetScope};
 use callgate_policy::labels::{self, LabelRule, Labels};
 use callgate_policy::presets;
@@ -98,7 +99,7 @@ const RESERVED_HEADERS: &[&str] = &[
 /// case: the protobuf's `content-type`, and the HTTP client's framing.
 const TELEMETRY_RESERVED_HEADERS: &[&str] =
     &["content-type", "host", "content-length", "connection"];
-const EXPOSE_KEYS: &[&str] = &["mode", "direct", "code_only", "direct_only"];
+const EXPOSE_KEYS: &[&str] = &["mode", "direct", "code_only", "direct_only", "prompt"];
 /// `[expose] mode` (interface.md, "Modes"); `code` is the default.
 const EXPOSE_MODES: &[&str] = &["code", "passthrough", "hybrid"];
 const EXECUTE_KEYS: &[&str] = &["language", "tier", "limits", "output_store_mb", "pool_size"];
@@ -866,6 +867,8 @@ pub struct Loaded {
     pub trusted_servers: BTreeSet<String>,
     /// `[expose] mode`.
     pub expose: ExposeMode,
+    /// `[expose] prompt` (DX-004): what the model is told of code mode.
+    pub prompt: Prompt,
     /// `[journal]`.
     pub journal: JournalSettings,
     /// `[execute.limits]`: what is not set keeps the executor's default.
@@ -1130,6 +1133,7 @@ pub fn effective(loaded: &Loaded) -> BTreeMap<String, String> {
         toml_array(&loaded.labels.declared(labels::Kind::Sink)),
     );
     map.insert("expose.mode".into(), toml_text(loaded.expose.as_str()));
+    map.insert("expose.prompt".into(), toml_text(loaded.prompt.as_str()));
     map.insert("policy.presets".into(), toml_array(&loaded.presets));
     map.insert("execute.language".into(), toml_text(&loaded.language));
     map.insert("execute.tier".into(), toml_text(&loaded.tier));
@@ -1439,6 +1443,10 @@ pub fn load_with(
         Some("hybrid") => ExposeMode::Hybrid,
         _ => ExposeMode::Code,
     };
+    let prompt = table(root, "expose")
+        .and_then(|t| text(t, "prompt"))
+        .and_then(|name| Prompt::named(&name))
+        .unwrap_or_default();
     let calling_modes = {
         let expose = table(root, "expose");
         let patterns = |key: &str| expose.map(|t| strings(t, key)).unwrap_or_default();
@@ -1544,6 +1552,7 @@ pub fn load_with(
         labels,
         trusted_servers,
         expose,
+        prompt,
         journal,
         execute_limits,
         output_store_mb,
@@ -2044,6 +2053,12 @@ impl Checker {
                     Some(format!("`mode` is {}", either(EXPOSE_MODES))),
                 );
             }
+            if let Some(prompt) = table.get("prompt") {
+                self.prompt(
+                    prompt,
+                    table.get("mode").and_then(|mode| mode.get_ref().as_str()),
+                );
+            }
             for key in ["direct", "code_only", "direct_only"] {
                 if let Some(patterns) = table.get(key) {
                     self.tool_patterns(patterns, &format!("`{key}` in [expose]"));
@@ -2349,6 +2364,45 @@ impl Checker {
                 };
                 self.warnings.push((self.order, diagnostic));
             }
+        }
+    }
+
+    /// `[expose] prompt` (DX-004): a variant this build takes. One that is
+    /// not measured is refused, except by a build for prompt rounds, which
+    /// warns; so does the key in a mode that lists no meta-tool.
+    fn prompt(&mut self, value: &Value<'_>, mode: Option<&str>) {
+        let Some(name) = self.string(value, "`prompt` in [expose]") else {
+            return;
+        };
+        let names = Prompt::ALL.map(Prompt::as_str);
+        let Some(prompt) = Prompt::named(name) else {
+            self.error(
+                Some(value.span()),
+                format!("unknown prompt `{name}` in [expose]"),
+                Some(format!("`prompt` is {}", either(&names))),
+            );
+            return;
+        };
+        let mut notes = Vec::new();
+        match prompt.taken(crate::prompts::TAKES_UNMEASURED) {
+            Ok(note) => notes.extend(note),
+            Err((message, hint)) => self.error(Some(value.span()), message, Some(hint)),
+        }
+        if mode == Some(ExposeMode::Passthrough.as_str()) {
+            notes.push(
+                "`prompt` in [expose] does nothing in `passthrough` mode, which lists none of \
+                 callgate's own tools"
+                    .to_owned(),
+            );
+        }
+        for message in notes {
+            let diagnostic = Diagnostic {
+                file: self.file.clone(),
+                position: Some(position(self.source.as_bytes(), value.span().start)),
+                message,
+                hint: None,
+            };
+            self.warnings.push((self.order, diagnostic));
         }
     }
 

@@ -272,6 +272,7 @@ trust_annotations = false
 [expose]
 mode   = "code"            # code | passthrough | hybrid
 direct = ["linear.get_issue"]
+prompt = "default"         # the texts that describe the meta-tools (reference/prompts.md)
 
 [execute]
 language = "python"
