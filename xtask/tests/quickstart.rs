@@ -191,6 +191,101 @@ fn dx_003_the_quickstart_fails_when_the_last_block_does_not_show_the_run() {
     fails(&run, "does not show the client's run");
 }
 
+/// [`quickstart`], run from `dir` with `dir/bin` first on `PATH`, as the
+/// workflow runs it from the repository with relative paths (the
+/// reviewer's second read of 97cca799, 8180337729).
+#[cfg(unix)]
+fn quickstart_from(dir: &Path, html: &str, extra: &[&str]) -> Run {
+    fs::write(dir.join("server.py"), SERVER).expect("the stand-in");
+    let page = dir.join("quickstart.html");
+    fs::write(&page, html).expect("the page");
+    let mut args = vec![
+        "quickstart".to_string(),
+        "--page".into(),
+        page.display().to_string(),
+        "--mock".into(),
+        "/bin/true".into(),
+    ];
+    args.extend(extra.iter().map(|a| a.to_string()));
+    let path = format!(
+        "{}:{}",
+        dir.join("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(&args)
+        .current_dir(dir)
+        .env("PATH", path)
+        .output()
+        .expect("run xtask");
+    Run {
+        code: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+/// A `python3` first on `PATH` that answers `-m pip download` itself, so
+/// no row reaches an index, and passes everything else to the real one.
+#[cfg(unix)]
+fn python_without_downloads(dir: &Path) {
+    let real = Command::new("sh")
+        .args(["-c", "command -v python3"])
+        .output()
+        .expect("sh");
+    let real = String::from_utf8_lossy(&real.stdout).trim().to_string();
+    assert!(!real.is_empty(), "no python3 on PATH");
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).expect("bin");
+    let python = bin.join("python3");
+    fs::write(
+        &python,
+        format!(
+            "#!/bin/sh\nif [ \"$1 $2 $3\" = \"-m pip download\" ]; then exit 0; fi\nexec {real} \"$@\"\n"
+        ),
+    )
+    .expect("python3");
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(&python, fs::Permissions::from_mode(0o755)).expect("mode");
+}
+
+#[cfg(unix)]
+#[test]
+fn dx_003_the_quickstart_gives_the_blocks_wheels_as_an_absolute_path() {
+    // The workflow passes `--wheels wheels`, relative to the repository;
+    // the blocks run in the temporary HOME, where pip must still find it.
+    let dir = tempfile::tempdir().expect("a directory");
+    python_without_downloads(dir.path());
+    fs::create_dir_all(dir.path().join("wheels")).expect("wheels");
+    let import = import(dir.path(), "ok");
+    let html = page(&[
+        (None, "test -d \"$PIP_FIND_LINKS\"\n"),
+        (None, &import),
+        (Some("client"), SHOWS_THE_RUN),
+    ]);
+    let run = quickstart_from(dir.path(), &html, &["--wheels", "wheels"]);
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+}
+
+#[cfg(unix)]
+#[test]
+fn dx_003_the_quickstart_gives_the_client_the_mock_as_an_absolute_path() {
+    // The workflow passes `--mock target/release/mock-mcp-server`; `init`,
+    // `doctor` and `serve` start it from the temporary HOME.
+    let dir = tempfile::tempdir().expect("a directory");
+    python_without_downloads(dir.path());
+    fs::write(dir.path().join("mock"), "").expect("the mock");
+    let import = import(dir.path(), "ok");
+    let command_is_the_mock = "python3 -c 'import json, os, sys; c = json.load(open(os.path.expanduser(\"~/.claude.json\")))[\"mcpServers\"][\"github\"][\"command\"]; sys.exit(0 if os.path.isabs(c) and os.path.isfile(c) else 7)'\n";
+    let html = page(&[
+        (None, command_is_the_mock),
+        (None, &import),
+        (Some("client"), SHOWS_THE_RUN),
+    ]);
+    let run = quickstart_from(dir.path(), &html, &["--mock", "mock"]);
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+}
+
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
