@@ -1820,4 +1820,33 @@ mod tests {
             assert!(errors[0].contains("rules.toml"), "{named}: {errors:#?}");
         }
     }
+
+    /// A file that an `include` names for the first time settles too (finding
+    /// 1 of 8234898129): the poll has no stamps of it, so what it says is read
+    /// once it has stood still. Here its writer began just before the pass,
+    /// and its first half is a policy of its own, less its last `deny`: it is
+    /// never in force. The mutant: a file the poll did not see taken as read.
+    #[test]
+    fn gat_009_a_new_include_still_being_written_waits_for_the_settle() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let main = dir.path().join("callgate.toml");
+        let include = dir.path().join("rules.toml");
+        let (start, holder) = started(&main, &config("a", "allow"));
+        let t0 = Instant::now();
+        let mut watch = watching(start, Box::new(FileSystem), &holder, t0);
+        let (main_text, half) = pair("main-1", "include-1");
+        let whole =
+            format!("{half}\n[[rule]]\nid = \"no\"\ntools = [\"svc.b\"]\nverdict = \"deny\"\n");
+        saved(&main, &main_text);
+        let at = t0 + Duration::from_secs(60);
+        watch.poll(&holder, at);
+        // The writer of the include began just before the pass.
+        std::fs::write(&include, &half).expect("write the first half");
+        let cut = hash_of(&main, &main_text);
+        watch.poll(&holder, at + SETTLE);
+        std::fs::write(&include, &whole).expect("write the rest");
+        polled_on(&mut watch, &holder, at + SETTLE + POLL);
+        assert_eq!(holder.policy().hash(), hash_of(&main, &main_text));
+        assert!(!holder.was_given(cut), "half of a new include in force");
+    }
 }
