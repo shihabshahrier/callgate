@@ -10,7 +10,7 @@
 //! - `--json` writes one JSON object per line, with `ts`, `level`, `target`
 //!   and `message` at the top and the event's fields beside them; it is
 //!   never colored. Otherwise lines are text, colored per `--color`.
-//!   On a JSON line a number that holds a secret is the string of the
+//!   On a JSON line a number field that holds a secret is the string of the
 //!   secret's marker, by the rule of all the JSON callgate shows
 //!   (`Redactor::redact_json`), so the line is still JSON (#774).
 //! - A secret that only the whole line holds, and no one value of it, is
