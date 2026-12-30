@@ -838,6 +838,55 @@ mod tests {
         );
     }
 
+    /// #733 (8213041330): the block the `doctor` mark names is kept, in
+    /// its place.
+    #[test]
+    fn dx_003_the_plan_keeps_the_block_the_doctor_mark_names() {
+        let page = [
+            block(None, "install"),
+            block(Some("doctor macos=warn:sandbox"), "check"),
+            block(Some("client"), "runs"),
+        ];
+        let plan = plan(&page, "file").expect("a plan");
+        assert_eq!(plan.before, ["check"]);
+    }
+
+    #[test]
+    fn dx_003_the_plan_refuses_a_doctor_mark_it_cannot_read() {
+        for mark in [
+            "doctor windows=warn:sandbox",
+            "doctor macos=fail:sandbox",
+            "doctor macos=warn:",
+            "doctor macos=warn:Sandbox",
+            "doctor macos=sandbox",
+            "doctor macos=warn:sandbox macos=warn:policy",
+            "doctor macos=warn:sandbox,warn:sandbox",
+        ] {
+            let page = [
+                block(None, "install"),
+                block(Some(mark), "check"),
+                block(Some("client"), "runs"),
+            ];
+            let error = plan(&page, "file").expect_err(mark);
+            assert!(error.contains("the doctor mark"), "{mark}: {error}");
+        }
+        let twice = [
+            block(None, "install"),
+            block(Some("doctor"), "check"),
+            block(Some("doctor"), "check again"),
+            block(Some("client"), "runs"),
+        ];
+        let error = plan(&twice, "file").expect_err("twice");
+        assert!(error.contains("the doctor mark twice"), "{error}");
+        let late = [
+            block(None, "install"),
+            block(Some("client"), "runs"),
+            block(Some("doctor"), "check"),
+        ];
+        let error = plan(&late, "file").expect_err("after the call");
+        assert!(error.contains("the doctor mark after"), "{error}");
+    }
+
     #[test]
     fn dx_003_the_plan_keeps_one_secret_store_and_splits_at_the_client() {
         let page = [

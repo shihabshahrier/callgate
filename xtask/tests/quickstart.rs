@@ -547,3 +547,98 @@ fn dx_003_the_sites_quickstart_is_the_readmes() {
         "the measured channel"
     );
 }
+
+/// The system the row runs on, as the page's `doctor` mark names it, and
+/// the other one.
+fn systems() -> (&'static str, &'static str) {
+    if cfg!(target_os = "macos") {
+        ("macos", "linux")
+    } else {
+        ("linux", "macos")
+    }
+}
+
+/// A block that prints six lines as `callgate doctor` does, `sandbox`'s
+/// with `sandbox`, after a line as `callgate check` prints one.
+fn doctor_prints(sandbox: &str) -> String {
+    let mut out = String::from("echo 'ok (1 server, 0 rules)'\n");
+    for (status, check) in [
+        ("ok", "config"),
+        (sandbox, "sandbox"),
+        ("ok", "servers"),
+        ("ok", "secrets"),
+        ("ok", "policy"),
+        ("ok", "client_wiring"),
+    ] {
+        out.push_str(&format!("echo '{status:<5} {check:<14} what it found'\n"));
+    }
+    out
+}
+
+/// A page whose check block has the `doctor` mark `mark` and prints
+/// `printed`.
+fn doctor_page(dir: &Path, mark: &str, printed: &str) -> String {
+    let import = import(dir, "ok");
+    page(&[
+        (None, "echo installed\n"),
+        (None, &import),
+        (Some(mark), printed),
+        (Some("client"), SHOWS_THE_RUN),
+    ])
+}
+
+/// #733 (8213041330, points 2 and 3): the runner holds `doctor`'s lines to
+/// what the page's `doctor` mark says for the system it runs on.
+#[test]
+fn dx_003_the_quickstart_holds_doctor_to_what_the_page_says_on_this_system() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let (this, _) = systems();
+    let html = doctor_page(
+        dir.path(),
+        &format!("doctor {this}=warn:sandbox"),
+        &doctor_prints("warn"),
+    );
+    let run = quickstart(dir.path(), &html, &["--secrets", "file"]);
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    assert!(
+        run.says(&format!(
+            "quickstart: doctor printed what the page says on {this}"
+        )),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn dx_003_the_quickstart_fails_when_doctor_warns_where_the_page_says_ok() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let (_, other) = systems();
+    let html = doctor_page(
+        dir.path(),
+        &format!("doctor {other}=warn:sandbox"),
+        &doctor_prints("warn"),
+    );
+    let run = quickstart(dir.path(), &html, &["--secrets", "file"]);
+    fails(&run, "doctor printed `warn` for `sandbox`");
+}
+
+#[test]
+fn dx_003_the_quickstart_fails_when_doctor_is_ok_where_the_page_says_warn() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let (this, _) = systems();
+    let html = doctor_page(
+        dir.path(),
+        &format!("doctor {this}=warn:sandbox"),
+        &doctor_prints("ok"),
+    );
+    let run = quickstart(dir.path(), &html, &["--secrets", "file"]);
+    fails(&run, "and the page says `warn`");
+}
+
+#[test]
+fn dx_003_the_quickstart_fails_when_the_doctor_block_prints_no_doctor_line() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let html = doctor_page(dir.path(), "doctor", "echo 'ok (1 server, 0 rules)'\n");
+    let run = quickstart(dir.path(), &html, &["--secrets", "file"]);
+    fails(&run, "prints no line of doctor's");
+}
