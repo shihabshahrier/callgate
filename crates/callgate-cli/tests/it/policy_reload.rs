@@ -461,6 +461,26 @@ impl Setup {
         shown
     }
 
+    /// Waits for `count` pending requests: each one's id, by its call's tool.
+    async fn asked_by_tool(&self, count: usize) -> BTreeMap<String, String> {
+        let until = Instant::now() + LIMIT;
+        loop {
+            let pending = self.pending();
+            if pending.len() == count {
+                let mut ids = BTreeMap::new();
+                for request in &pending {
+                    let id = request["id"].as_str().expect("id");
+                    let tool = self.shown(id).await["tool"].clone();
+                    ids.insert(tool.as_str().expect("a tool").to_owned(), id.to_owned());
+                }
+                assert_eq!(ids.len(), count, "{pending:?}");
+                return ids;
+            }
+            assert!(Instant::now() < until, "not {count} requests: {pending:?}");
+            tokio::time::sleep(PAUSE).await;
+        }
+    }
+
     fn approve(&self, id: &str) {
         let run = self.callgate(&["approvals", "approve", id]);
         assert_eq!(run.code, Some(0), "approve: {}", run.stderr);
@@ -742,6 +762,23 @@ impl Serve<'_> {
             .expect("wait");
         assert!(status.success(), "`serve` ended with {status}");
     }
+}
+
+/// The run that `answer` says waits for a person.
+fn run_waiting(answer: &Value) -> String {
+    assert_eq!(refused(answer), Some("approval_pending"), "{answer}");
+    answer["structuredContent"]["details"]["run_id"]
+        .as_str()
+        .expect("run_id")
+        .to_owned()
+}
+
+/// `resume_run` of run `run_id`, in `conversation`.
+async fn resume(serve: &Serve<'_>, conversation: &str, run_id: &str) -> Value {
+    let run = json!({"run_id": run_id});
+    spawn(&serve.client, conversation, "resume_run", run)
+        .await
+        .expect("resume_run")
 }
 
 /// `svc.send`, by a direct call, is refused by a rule and does not reach the
@@ -2410,6 +2447,109 @@ async fn gat_009_a_reload_before_the_request_shows_the_decision_that_asked() {
     serve.stop().await;
     assert!(text(&answer).contains("refunded"), "{answer}");
     assert_eq!(setup.received("refund"), 1);
+}
+
+/// 8208437923 for a batch (finding 8 of the read 8233240177): two calls of
+/// one `gather` ask together, a reload adds a second asking rule for one of
+/// them, and both are approved. The call whose rules were all shown is sent
+/// once. The other asks again, and is sent once after that approval. Live,
+/// and stored and resumed; the call that asks again first in the batch, and
+/// second.
+///
+/// The mutants: live, an approval counted whatever rules ask now; stored, the
+/// rules that ask at the resume taken as the rules shown.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_009_a_batch_across_a_reload_asks_again_only_about_a_new_rule(
+    #[values("live", "stored")] how: &str,
+    #[values("first", "second")] again: &str,
+) {
+    const REFUND: u64 = 9001;
+    const SEND: u64 = 9002;
+
+    let setup = Setup::new();
+    let asks = [
+        rule("refunds", "svc.refund", "ask"),
+        rule("sends", "svc.send", "ask"),
+    ]
+    .concat();
+    let short_wait = if how == "live" { "5m" } else { "0s" };
+    let conf = setup.asking(short_wait, policy(&[&asks]));
+    let serve = setup.serve(&conf).await;
+    serve.sandbox().await;
+    let old = setup.hash();
+    let (refund, send) = (format!("refund(n={REFUND})"), format!("send(n={SEND})"));
+    let together = if again == "first" {
+        format!("{send}, {refund}")
+    } else {
+        format!("{refund}, {send}")
+    };
+    // Through aliases, which the plan cannot follow, so the calls ask when
+    // they are made.
+    let mut run = serve.script(&format!(
+        "import asyncio\n\
+         refund = svc.refund\n\
+         send = svc.send\n\
+         print(await asyncio.gather({together}))\n"
+    ));
+    let mut stored = None;
+    if how == "stored" {
+        stored = Some(run_waiting(&run.await.expect("the script")));
+        run = tokio::spawn(async { Value::Null });
+    }
+    let first = setup.asked_by_tool(2).await;
+    let new = policy(&[&asks, &rule("second", "svc.send", "ask")]);
+    let new = serve.reload(&conf.policy(new)).await;
+    for id in first.values() {
+        setup.approve(id);
+    }
+    if let Some(run_id) = &stored {
+        let waiting = resume(&serve, "script", run_id).await;
+        assert_eq!(&run_waiting(&waiting), run_id, "{waiting}");
+    }
+
+    let second = setup.asked("call").await;
+    assert!(
+        first.values().all(|id| *id != second),
+        "no call asked again: {second} of {first:?}"
+    );
+    let shown = setup.shown(&second).await;
+    assert_eq!(shown["asking"], json!(["second", "sends"]), "{shown}");
+    assert_eq!(shown["policy_hash"], new, "{shown}");
+    assert_eq!(setup.received("send"), 0, "sent on an answer to less");
+    assert_names_both(&setup, SEND, "ask", &new, &old).await;
+    setup.approve(&second);
+    let answer = match &stored {
+        Some(run_id) => resume(&serve, "script", run_id).await,
+        None => run.await.expect("the script"),
+    };
+    serve.stop().await;
+
+    let answer = answer.to_string();
+    assert!(
+        answer.contains("refunded") && answer.contains("sent"),
+        "{answer}"
+    );
+    assert_eq!(setup.received("refund"), 1, "{answer}");
+    assert_eq!(setup.received("send"), 1, "{answer}");
+    assert_names_both(&setup, REFUND, "allow", &new, &old).await;
+    let last = setup.decision(SEND).await;
+    assert_eq!(last["verdict"], "allow", "{last}");
+    assert_eq!(last["policy_hash"], new, "{last}");
+    // Each of the three answers is journaled once.
+    let mut answered: Vec<String> = setup
+        .records(&["approval"])
+        .await
+        .iter()
+        .map(|(_, _, a)| {
+            assert_eq!(a["response"], "approved", "{a}");
+            a["approval_id"].as_str().expect("an id").to_owned()
+        })
+        .collect();
+    let mut asked: Vec<String> = first.into_values().chain([second]).collect();
+    answered.sort();
+    asked.sort();
+    assert_eq!(answered, asked);
 }
 
 /// The same for a site of an approved plan (gate.md, "What approving
