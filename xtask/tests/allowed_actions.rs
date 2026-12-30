@@ -13,15 +13,20 @@ fn repository() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
 }
 
-/// How many keys `uses` there are, however they are written.
-fn count(node: &Yaml<'_>) -> usize {
+/// The value of each key `uses`, however it is written, in the file's order;
+/// `None` for one that is no text.
+fn values(node: &Yaml<'_>, all: &mut Vec<Option<String>>) {
     if let Some(map) = node.as_mapping() {
-        let own = map.keys().filter(|key| key.as_str() == Some("uses"));
-        own.count() + map.values().map(count).sum::<usize>()
-    } else if let Some(all) = node.as_sequence() {
-        all.iter().map(count).sum()
-    } else {
-        0
+        for (key, value) in map {
+            if key.as_str() == Some("uses") {
+                all.push(value.as_str().map(str::to_owned));
+            }
+            values(value, all);
+        }
+    } else if let Some(sequence) = node.as_sequence() {
+        for one in sequence {
+            values(one, all);
+        }
     }
 }
 
@@ -38,18 +43,23 @@ fn problems(files: &[(String, String)], list: &str) -> Vec<String> {
         }
     }
     for (file, text) in files {
-        let mut read = 0;
+        let mut read = Vec::new();
         for (number, line) in text.lines().enumerate() {
             let line = line.trim_start();
             let line = line.strip_prefix("- ").unwrap_or(line);
             let Some(uses) = line.strip_prefix("uses:") else {
                 continue;
             };
-            read += 1;
             let uses = uses.split(" #").next().unwrap_or_default().trim();
             let at = format!("{file}:{}", number + 1);
-            // This repository's own, at the same commit.
-            if uses.starts_with("./") || uses.starts_with("$/") {
+            read.push(uses);
+            // This repository's own, at the same commit. The files read here
+            // are those under `.github`, so its own steps are among them.
+            let own = uses.strip_prefix("./").or(uses.strip_prefix("$/"));
+            if let Some(path) = own {
+                if !path.starts_with(".github/") || path.contains("..") {
+                    wrong.push(format!("{at}: `{uses}` is not under .github"));
+                }
                 continue;
             }
             let pinned = uses.split_once('@').filter(|(_, commit)| {
@@ -73,13 +83,27 @@ fn problems(files: &[(String, String)], list: &str) -> Vec<String> {
                 None => wrong.push(format!("{at}: {name} is not in {LIST}")),
             }
         }
-        let there = Yaml::load_from_str(text).map(|all| all.iter().map(count).sum::<usize>());
-        match there {
-            Err(error) => wrong.push(format!("{file} is not read: {error}")),
-            Ok(there) if there != read => wrong.push(format!(
-                "{file} has {there} `uses`, and {read} of them are on a line of their own"
-            )),
-            Ok(_) => {}
+        let documents = match Yaml::load_from_str(text) {
+            Ok(documents) => documents,
+            Err(error) => {
+                wrong.push(format!("{file} is not read: {error}"));
+                continue;
+            }
+        };
+        let mut there = Vec::new();
+        for document in &documents {
+            values(document, &mut there);
+        }
+        if there.contains(&None) {
+            wrong.push(format!("{file} has a `uses` that is no text"));
+        }
+        // Not how many: a line that only looks like a step would make up for
+        // a step that is not read.
+        let there: Vec<&str> = there.iter().flatten().map(String::as_str).collect();
+        if there != read {
+            wrong.push(format!(
+                "{file}: its `uses` are {there:?}, and its lines give {read:?}"
+            ));
         }
     }
     for (name, used) in allowed {
@@ -165,6 +189,10 @@ fn tru_004_an_action_that_is_not_read_or_not_listed_is_named_with_its_line() {
         ),
         (format!("      - {{ uses: other/tool@{commit} }}"), "w.yml"),
         (format!("      - \"uses\": other/tool@{commit}"), "w.yml"),
+        (
+            "      - { uses: [other/tool] }".to_owned(),
+            "w.yml has a `uses` that is no text",
+        ),
         ("      - [".to_owned(), "w.yml is not read"),
     ] {
         let wrong = says(&step, list);
