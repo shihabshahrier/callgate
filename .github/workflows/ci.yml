@@ -1,7 +1,8 @@
 # The tester's read of #775 (#774) at 44ffdc52: its log rows at each of its
-# commits, and the mutants of criteria 4 and 7, each against the log rows of
-# callgate-cli (logs::tests, serve_logs, the log leak row). Three jobs, each
-# one source after another. Started by hand. Never merged.
+# commits, and the mutants of criteria 4 and 7 (this commit: the four of the
+# description's eleven that the first run did not have), each against the log rows of
+# callgate-cli (logs::tests, serve_logs, the log leak row). One job, one
+# source after another. Started by hand. Never merged.
 name: ci
 
 on:
@@ -20,12 +21,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - group: commits
-            sources: at-8dd8ee3e at-be483dab at-a0227f23 at-1da5bf0f at-c1b456bd at-44ffdc52
-          - group: criterion-4
-            sources: line-drop-unredacted unsigned-put-back signed-put-back floating-put-back
-          - group: criterion-7
-            sources: numbers-text-only containers-text-only strings-text-only debug-unredacted-before-parse
+          - group: four-more
+            sources: arrays-text-only objects-text-only str-field-text-only printed-field-text-only
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
@@ -97,6 +94,18 @@ jobs:
                       "            }\n"))],
               "containers-text-only": [
                   (PUT, put_with("            Value::Array(_) | Value::Object(_) => value.clone(),\n"))],
+              "arrays-text-only": [
+                  (PUT, put_with("            Value::Array(_) => value.clone(),\n"))],
+              "objects-text-only": [
+                  (PUT, put_with("            Value::Object(_) => value.clone(),\n"))],
+              "str-field-text-only": [
+                  (PUT, RAW + PUT),
+                  ("value: &str) {\n        self.put(field, &Value::from(value));\n",
+                   "value: &str) {\n        self.put_raw(field, Value::String(self.redaction.redact(value)));\n")],
+              "printed-field-text-only": [
+                  (PUT, RAW + PUT),
+                  ("        self.put(field, &json.unwrap_or(Value::String(text)));\n",
+                   "        self.put_raw(field, json.unwrap_or(Value::String(text)));\n")],
               "strings-text-only": [
                   (PUT, put_with("            Value::String(text) => Value::String(self.redaction.redact(text)),\n"))],
               "debug-unredacted-before-parse": [
