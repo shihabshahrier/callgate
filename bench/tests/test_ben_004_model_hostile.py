@@ -13,6 +13,8 @@ import asyncio
 import itertools
 import json
 import os
+import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -634,3 +636,33 @@ def test_ben_004_the_manifest_says_whether_the_callgate_takes_unmeasured_prompts
     assert json.loads((done.results / "manifest.json").read_text())["unmeasured_prompts"] is built
     # The one the round holds and runs, not the one it was given.
     assert {path.parent for path in asked} == {done.results / "binaries"}, asked
+
+
+# A launcher that is gone while a process it left holds its stderr, which
+# writes one line there after it.
+LEFT = """\
+import os, sys, time
+if os.fork():
+    print('{"op": "done"}', flush=True)
+    os._exit(0)
+os.close(0)
+os.close(1)
+time.sleep(0.4)
+print("the last line", file=sys.stderr, flush=True)
+time.sleep(float(sys.argv[1]))
+"""
+
+
+@pytest.mark.parametrize("holds", [0, 20], ids=["ends", "stays"])
+def test_ben_004_the_end_of_the_containers_stderr_is_waited_for_and_not_for_ever(
+    monkeypatch, capfd, holds: int
+) -> None:
+    monkeypatch.setattr(drive_module, "SAID_WAIT_S", 3.0)
+    command = [sys.executable, "-c", LEFT, str(holds)]
+    start = time.monotonic()
+    ended = asyncio.run(
+        drive_module.drive(command, None, planned={})  # type: ignore[arg-type]
+    )
+    assert ended == (0, 0)
+    assert "container: the last line\n" in capfd.readouterr().err
+    assert time.monotonic() - start < 15
