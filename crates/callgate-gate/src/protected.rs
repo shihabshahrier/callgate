@@ -44,7 +44,12 @@
 //!    with a leading `scheme:` and `//host` removed and `~` read both as the
 //!    home and literally, resolves lexically to a protected directory or
 //!    under one (as the kernel resolves `..`, and as a URL reader does
-//!    before it decodes), is refused. A new file with a
+//!    before it decodes), is refused. Each reading and token is read as it
+//!    is and with what a trimming reader drops at either end (Unicode
+//!    spaces, controls, U+FEFF) taken off, and a scheme's rest is read as
+//!    it is and as an absolute path (`file:p/state` is `/p/state`), for the
+//!    reading whole and for each token cut as rule 4 cuts, not at `:`. A
+//!    new file with a
 //!    name that is not protected, written into a protected directory by a
 //!    spelling this does not resolve, is a documented residual (callgate
 //!    never reads it), as are relocations at run time (#313).
@@ -346,24 +351,39 @@ impl ProtectedPaths {
             .chain(folded.split(|c: char| DIR_SEPARATORS.contains(&c)))
             .filter(move |token| !token.is_empty() && distinct.insert(*token));
         // A scheme's rest, as it is and as an absolute path (WHATWG reads
-        // `file:p/state` as `/p/state`).
-        let rest = without_scheme(folded);
-        let rooted = rest
-            .filter(|rest| !rest.starts_with('/'))
-            .map(|rest| format!("/{rest}"));
-        std::iter::once(folded)
-            .chain(rest)
-            .chain(rooted.as_deref())
-            .chain(tokens)
-            .any(|form| {
-                self.starts(form).into_iter().any(|start| {
-                    // As the kernel resolves it, and as a URL reader does
-                    // before it decodes.
-                    [lexical(&start), lexical(&url_lexical(&start))]
-                        .iter()
-                        .any(|path| self.dirs.iter().any(|dir| path == dir || under(path, dir)))
-                })
+        // `file:p/state` as `/p/state`): of the reading whole, and of each
+        // token cut as rule 4 cuts, not at `:`, so a URL keeps its scheme.
+        // Each is trimmed first. Only text with a `:` can have a scheme;
+        // each distinct one is read once.
+        let separator = |c: char| c != ':' && DIR_SEPARATORS.contains(&c);
+        let mut distinct_urls = BTreeSet::new();
+        let mut urls = std::iter::once(folded)
+            .chain(folded.split(move |c: char| c.is_whitespace() || separator(c)))
+            .chain(folded.split(separator))
+            .map(|url| url.trim_matches(trimmed_off))
+            .filter(move |url| url.contains(':') && distinct_urls.insert(*url));
+        // As the kernel resolves it, and as a URL reader does before it
+        // decodes.
+        let resolves_as_written = |form: &str| {
+            self.starts(form).into_iter().any(|start| {
+                [lexical(&start), lexical(&url_lexical(&start))]
+                    .iter()
+                    .any(|path| self.dirs.iter().any(|dir| path == dir || under(path, dir)))
             })
+        };
+        // And with what a trimming reader drops at either end taken off.
+        let resolves = |form: &str| {
+            let trimmed = form.trim_matches(trimmed_off);
+            resolves_as_written(form)
+                || (trimmed.len() != form.len() && resolves_as_written(trimmed))
+        };
+        std::iter::once(folded).chain(tokens).any(resolves)
+            || (folded.contains(':')
+                && urls.any(|url| {
+                    without_scheme(url).is_some_and(|rest| {
+                        resolves(rest) || (!rest.starts_with('/') && resolves(&format!("/{rest}")))
+                    })
+                }))
     }
 
     /// Where `form` may start: absolute as it is; under the working
@@ -549,6 +569,13 @@ fn controls_replaced(text: &str) -> String {
             }
         })
         .collect()
+}
+
+/// What a trimming reader drops at either end of a string (rule 5): Unicode
+/// spaces (JavaScript's `trim()`, Python's `strip()`), controls (a WHATWG URL
+/// reader drops C0 controls and spaces) and U+FEFF.
+fn trimmed_off(c: char) -> bool {
+    c.is_whitespace() || c.is_control() || c == '\u{feff}'
 }
 
 /// `text` without a leading URL scheme (`file:`, `e:`) and, after it, a
