@@ -129,6 +129,20 @@ commands:
                                          the SHA256SUMS of those directories; fails when
                                          a file is missing, on no list, or not the one
                                          its job recorded
+  release image make --version <version> --built <dir> --digests <file> --out <dir>
+                                         one index of the two container images of
+                                         <dir>, as an OCI layout; prints its record
+  release image publish|finish --version <version> --layout <dir> --digests <file>
+                               --seconds <n> --every <n>
+                                         push that layout under its version and read it
+                                         back; then, once anyone can read it, move
+                                         latest. Asks as GITHUB_ACTOR, with the token in
+                                         REGISTRY_TOKEN
+  release image login --out <file>       the file with that token for actions/attest
+  release image status --version <version> --digests <file>
+                                         the image's line of the summary
+  release image dry-run --version <version> --layout <dir> --digests <file>
+                                         the same copy, into a layout here
   release publish crates-io|npm|github <options>
   release stage pypi <options> --out <dir>
   release confirm <registry> <options>

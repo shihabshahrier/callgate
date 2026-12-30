@@ -37,17 +37,18 @@ pub fn held(registry: Registry, version: &str, repository: &str) -> Result<Held,
 }
 
 /// The body of an HTTPS answer: `None` for a 404. Any other than 200, a
-/// redirect too, is an error.
-fn get(url: &str, accept: &str) -> Result<Option<Vec<u8>>, String> {
+/// redirect too, is an error. `header` is one, or `@` and a file of them.
+pub fn get(url: &str, header: &str) -> Result<Option<Vec<u8>>, String> {
     let failed = |why: &dyn std::fmt::Display| format!("cannot read {url}: {why}");
     let dir = tempfile::tempdir().map_err(|error| failed(&error))?;
     let body = dir.path().join("body");
     let output = Command::new("curl")
         .args(["-q", "--proto", "=https", "--tlsv1.2", "-sS"])
         .args(["--retry", "3", "--max-time", "60"])
-        .args(["-A", "callgate-release", "-H", accept, "-o"])
+        .args(["-A", "callgate-release", "-H", header, "-o"])
         .arg(&body)
         .args(["-w", "%{http_code}", url])
+        .env_remove("REGISTRY_TOKEN")
         .output()
         .map_err(|error| failed(&error))?;
     let code = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -63,7 +64,7 @@ fn get(url: &str, accept: &str) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
-fn parse(what: &str, body: &[u8]) -> Result<Value, String> {
+pub fn parse(what: &str, body: &[u8]) -> Result<Value, String> {
     serde_json::from_slice(body).map_err(|error| format!("{what} does not parse: {error}"))
 }
 

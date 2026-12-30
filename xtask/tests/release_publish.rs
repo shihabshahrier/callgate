@@ -771,6 +771,32 @@ fn tru_004_the_release_is_a_draft_until_it_holds_every_file() {
     );
 }
 
+/// The image is no file of the release, so the notes name it, by its digest.
+#[test]
+fn tru_004_the_releases_notes_name_the_image_by_its_digest() {
+    let world = World::new();
+    let digest = "ab".repeat(32);
+    let record = world.at("image");
+    fs::write(&record, format!("{digest}  index\n")).expect("write");
+    let output = world.release("publish", "github", &["--image", text(&record)]);
+    assert_eq!(code(&output), Some(0), "{}", said(&output));
+    let state = world.state();
+    let body = state["releases"][0]["body"].as_str().expect("notes");
+    let name = "ghcr.io/shihabshahrier/callgate";
+    assert!(body.contains("- This one."), "{body}");
+    assert!(
+        body.contains(&format!("`{name}@sha256:{digest}`")),
+        "{body}"
+    );
+
+    // With no record of one, there is no release that says nothing of it.
+    let world = World::new();
+    fs::write(world.at("image"), "").expect("write");
+    let output = world.release("publish", "github", &["--image", text(&world.at("image"))]);
+    assert_eq!(code(&output), Some(1), "{}", said(&output));
+    assert_eq!(world.log(), Vec::<String>::new());
+}
+
 /// GitHub refuses notes of more than 125,000 characters.
 #[test]
 fn tru_004_notes_too_long_for_github_are_a_link_and_none_are_a_failure() {
