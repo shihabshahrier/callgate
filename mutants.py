@@ -28,7 +28,7 @@ rc, failed, errors, t = run()
 print("RESULT unchanged:", "green" if rc == 0 else f"RED {failed} {t[-3000:]}", re.findall(r"\d+ passed.*", t), flush=True)
 if rc:
     sys.exit(1)
-for name, path, old, new in json.load(open("mutants.json"))[int(os.environ["SHARD"]) :: 14]:
+for name, path, old, new in json.load(open("mutants.json"))[int(os.environ["SHARD"]) :: 2]:
     s = open(path).read()
     if s.count(old) != 1:
         print(f"RESULT {name}: NOT APPLIED ({s.count(old)})", flush=True)
