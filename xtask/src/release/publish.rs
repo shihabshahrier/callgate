@@ -164,7 +164,19 @@ impl Release<'_> {
         let tag = format!("v{}", self.version);
         let on = ["--repo", self.repository];
         let gh = |args: &[&str]| run_in(self.root, "gh", &[args, &on[..]].concat()).map(said);
-        let release = registries::github(self.version, self.repository)?;
+        let mut release = registries::github(self.version, self.repository)?;
+        // Half an upload in our own draft is none, and is made again. On any
+        // other release it is a file that is not ours, and stops this one.
+        let mut half = Vec::new();
+        if let Some(release) = &mut release
+            && release.draft
+            && release.commit == self.commit
+        {
+            let ours = self.registry.files(self.version)?;
+            half.append(&mut release.half);
+            half.retain(|name| ours.contains(name));
+            release.held.retain(|name, _| !half.contains(name));
+        }
         let left = match &release {
             None => self.lacking(&registries::Held::new())?,
             Some(release) => self.lacking(&release.held)?,
@@ -197,6 +209,9 @@ impl Release<'_> {
                 }
                 gh(&args)?;
             }
+        }
+        for name in &half {
+            gh(&["release", "delete-asset", &tag, name, "--yes"])?;
         }
         for name in &left {
             let path = self.path(name)?.display().to_string();

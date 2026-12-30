@@ -21,6 +21,8 @@ pub struct GitHubRelease {
     pub draft: bool,
     pub commit: String,
     pub held: Held,
+    /// The files in `held` whose upload did not end, as GitHub says itself.
+    pub half: Vec<String>,
 }
 
 pub fn held(registry: Registry, version: &str, repository: &str) -> Result<Held, String> {
@@ -183,12 +185,16 @@ pub fn github(version: &str, repository: &str) -> Result<Option<GitHubRelease>, 
         [release] => release,
         _ => return Err(format!("GitHub has {} releases v{version}", all.len())),
     };
-    let mut held = Held::new();
+    let (mut held, mut half) = (Held::new(), Vec::new());
     for asset in release["assets"].as_array().ok_or("a release's files")? {
         let name = asset["name"].as_str().ok_or("a release's file's name")?;
         let digest = match asset["state"].as_str() {
             Some("uploaded") => asset["digest"].clone(),
-            _ => "not whole".into(),
+            Some(_) => {
+                half.push(name.to_owned());
+                "not whole".into()
+            }
+            None => "of no known state".into(),
         };
         held.insert(name.to_owned(), digest);
     }
@@ -200,5 +206,6 @@ pub fn github(version: &str, repository: &str) -> Result<Option<GitHubRelease>, 
             .unwrap_or_default()
             .to_owned(),
         held,
+        half,
     }))
 }

@@ -14,7 +14,7 @@
 //!
 //! A command writes its answer to stdout only once all of it is known, and
 //! says why on stderr. What cannot be read or known is a refusal: the workflow
-//! stops there, and a later dispatch finishes the release.
+//! stops there, and "Re-run failed jobs" finishes the release.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
