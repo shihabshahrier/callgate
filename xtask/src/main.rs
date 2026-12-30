@@ -19,6 +19,7 @@ mod package;
 mod protected_diff;
 mod quickstart;
 mod reconcile;
+mod release;
 mod roots;
 mod schema_deps;
 mod search_eval;
@@ -101,6 +102,53 @@ commands:
                                          Python readers (GAT-002): the corpus of earlier
                                          misses, then 100000 cases at seed 309; any miss
                                          fails (needs python3 and node)
+  release decide [--root <dir>] --event <event> --ref <ref> [--before <commit>]
+                 [--version <version> --dry-run true|false]
+                                         whether this run of release.yml builds and
+                                         publishes (TRU-004)
+  release prepare <version> [--date <date>] [--root <dir>]
+                                         write <version> wherever the tree holds the
+                                         workspace's, and move the changelog's fragments
+                                         under it; commits nothing
+  release wait-ci --repository <owner/name> --commit <commit> --seconds <n> --every <n>
+                                         wait until the ci.yml run of that push to main
+                                         has passed; fails when it ends otherwise, or
+                                         when it has not passed in <n> seconds
+  release installer --version <version> --digests <file> --out <file>
+                                         write packaging/install.sh with the version and
+                                         the digest of each archive in it
+  release sboms --version <version> --out <dir>
+                                         write the SBOM of each binary and target, by
+                                         cargo-cyclonedx, cut to what cargo tree resolves
+  release digests <file>…                the SHA-256 digest and the name of each file
+  release collect --version <version> --from <dir> --digests <file> --out <dir>
+                                         take the files the other jobs uploaded, each
+                                         with the digest its job recorded, into a
+                                         directory for each registry
+  release sums --version <version> --files <dir> --digests <file>
+                                         the SHA256SUMS of those directories; fails when
+                                         a file is missing, on no list, or not the one
+                                         its job recorded
+  release publish crates-io|npm|github <options>
+  release stage pypi <options> --out <dir>
+  release confirm <registry> <options>
+  release dry-run crates-io|pypi|npm <options>
+                                         upload what the registry does not hold; copy it
+                                         to <dir>, for PyPI's action; wait until the
+                                         registry shows all of it; or each registry's
+                                         own dry run. <options>: --version <version>
+                                         --built <dir> --digests <SHA256SUMS>
+                                         --repository <owner/name> --commit <commit>
+                                         --seconds <n> --every <n> [--root <dir>]
+  release summary --version <version> --files <dir> --digests <SHA256SUMS>
+                  --repository <owner/name>
+                                         a table of what is published and what is not
+  release list <registry> --version <version>
+                                         the files crates-io, pypi, npm or github gets,
+                                         in order
+  release missing <registry> --version <version> --built <dir> --digests <SHA256SUMS>
+                  --held <json>          those the registry does not hold; fails when it
+                                         holds one that is not this build's
   version                                print the workspace version
   worker-deps                            check that callgate-worker depends only on the
                                          allowlist in xtask/data/worker-dependencies.txt
@@ -151,6 +199,12 @@ fn main() -> ExitCode {
         ["package", "verify", artifacts @ ..] if !artifacts.is_empty() => {
             package::verify(&workspace_root(), artifacts)
         }
+        ["package", "archive", platform, binary, out] => package::release_archive(
+            &workspace_root(),
+            platform,
+            Path::new(binary),
+            Path::new(out),
+        ),
         ["package", "roots", out] => roots::run(&workspace_root(), Path::new(out)),
         ["package", "notices"] => notices::run(&workspace_root(), false),
         ["package", "notices", "--check"] => notices::run(&workspace_root(), true),
@@ -181,6 +235,10 @@ fn main() -> ExitCode {
             })
         }
         ["schema-deps"] => schema_deps::run(&workspace_root()),
+        ["release", rest @ ..] => release::run(rest).unwrap_or_else(|| {
+            eprintln!("{USAGE}");
+            ExitCode::from(2)
+        }),
         ["bench-ab-build", out] => bench_ab::build(&workspace_root(), Path::new(out)),
         ["bench-ab", base, head] => bench_ab::run(Path::new(base), Path::new(head)),
         ["install-check"] => worker::install(&workspace_root()),

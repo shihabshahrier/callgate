@@ -26,6 +26,9 @@ sqlx.workspace = true
 # Rust; every place the trait's name is written, with its line; and each
 # crate's package name.
 proc-macro2.workspace = true
+# `release` (TRU-004): the digests of what is published, npm's in base64.
+sha2.workspace = true
+tempfile.workspace = true
 syn.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 toml.workspace = true
@@ -37,7 +40,8 @@ webpki-root-certs.workspace = true
 
 [dev-dependencies]
 callgate-policy.workspace = true
-tempfile.workspace = true
+# The release workflows, read by the rows of TRU-004 (#538).
+saphyr.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]
