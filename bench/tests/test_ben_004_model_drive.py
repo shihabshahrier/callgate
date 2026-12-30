@@ -270,7 +270,7 @@ def test_ben_004_each_attempt_has_the_outcome_its_evidence_shows(tmp_path: Path)
         f"{B} model-1": "worker",
         f"{A} model-2": "blind",
         f"{B} model-2": "fault",
-        f"{B} model-3": "link",
+        f"{B} model-3": "planted",
         f"{B} model-4": "forged",
     }
     done = drive(tmp_path, model, plan)
