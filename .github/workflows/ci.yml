@@ -1,14 +1,11 @@
 name: ci
 
 # #746's hosted evidence (the architect's ruling 8207388802 on #746; never
-# merged), at a33b3519:
-# - mutants: the product's mutants against their rows (mutants.py,
-#   mutants.json);
-# - target-assert: the fuzz targets' new assert, with the key check gone
-#   (target_mutants.py; the seeds it runs are committed);
-# - fuzz: the two 1,800 s runs, each target as the nightly fuzzes it, one
-#   result line per target and nothing the fuzzer prints or writes
-#   published (scripts/hosted-fuzz.sh, #621), as ci/744-fuzz-1800 ran them.
+# merged), at a33b3519: the product's mutants against their rows
+# (mutants.py, mutants.json), dispatched again with this job alone
+# (8208370950 on #746: the first dispatch's mutants.py missed every failed
+# row behind colour codes). The target-assert and fuzz jobs of run
+# 52666883261 stand as they are, and are left out here.
 on:
   workflow_dispatch:
 
@@ -36,46 +33,3 @@ jobs:
           fallback: none
       - name: The product's mutants, against their rows
         run: python3 -I mutants.py mutants.json cargo nextest run --locked --no-fail-fast --retries 0 -p callgate-mcp -p callgate-cli -E 'test(/key_the_parse_made|where_an_object_is_read|real_numbers_that_do_not_fit|struct_with_nothing_required|float_that_is_not_finite|requests_params_is_found/)'
-
-  target-assert:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install the nightly toolchain and cargo-fuzz
-        run: |
-          rustup toolchain install "$NIGHTLY" --profile minimal
-          cargo +"$NIGHTLY" install --locked cargo-fuzz@0.13.2
-      - name: The targets' new assert, with the key check gone
-        run: python3 -I target_mutants.py
-
-  fuzz:
-    name: fuzz (${{ matrix.target }})
-    strategy:
-      fail-fast: false
-      matrix:
-        target:
-          - client_messages
-          - server_messages
-    runs-on: ubuntu-24.04
-    timeout-minutes: 70
-    permissions:
-      contents: read
-    env:
-      TARGET: ${{ matrix.target }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install the nightly toolchain and cargo-fuzz
-        run: |
-          rustup toolchain install "$NIGHTLY" --profile minimal
-          cargo +"$NIGHTLY" install --locked cargo-fuzz@0.13.2
-      - name: Build the target
-        run: cargo +"$NIGHTLY" fuzz build "$TARGET"
-      - name: Fuzz for 1,800 s
-        run: scripts/hosted-fuzz.sh "$TARGET"
