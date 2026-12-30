@@ -1157,4 +1157,74 @@ mod tests {
         stopping.store(true, Ordering::SeqCst);
         thread.join().expect("the thread ends without a panic");
     }
+
+    /// The file system's stamps, but while `fails` is not 0 it is counted
+    /// down and the open file has none: a read that fails, as with too many
+    /// open files, while the file's path and stamp are as they were.
+    #[derive(Clone, Default)]
+    struct FailsToRead {
+        fails: Arc<Mutex<usize>>,
+        /// How many reads failed.
+        failed: Arc<Mutex<usize>>,
+    }
+
+    impl FailsToRead {
+        /// The next `reads` reads fail.
+        fn next(&self, reads: usize) {
+            *self.fails.lock().expect("the lock") = reads;
+        }
+
+        fn failed(&self) -> usize {
+            *self.failed.lock().expect("the lock")
+        }
+    }
+
+    impl Stamps for FailsToRead {
+        fn of_path(&self, path: &Path) -> Option<Stamp> {
+            FileSystem.of_path(path)
+        }
+
+        fn of_file(&self, file: &std::fs::File) -> io::Result<Stamp> {
+            let mut fails = self.fails.lock().expect("the lock");
+            if *fails > 0 {
+                *fails -= 1;
+                *self.failed.lock().expect("the lock") += 1;
+                return Err(io::Error::other("too many open files"));
+            }
+            FileSystem.of_file(file)
+        }
+    }
+
+    /// Polls every 100 ms from `from`, for ten seconds.
+    fn polled_on(watch: &mut Watch, target: &dyn Target, from: Instant) {
+        for n in 0..100 {
+            watch.poll(target, from + POLL * n);
+        }
+    }
+
+    /// A change whose read fails once is still owed (the ruling 8233327618,
+    /// rule 2): with the file as it was, a later try puts it in force. The
+    /// mutant: the stamps kept as read when the read failed.
+    #[test]
+    fn gat_009_a_change_whose_read_failed_once_is_applied() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let main = dir.path().join("callgate.toml");
+        let (start, holder) = started(&main, &config("a", "allow"));
+        let t0 = Instant::now();
+        let stamps = FailsToRead::default();
+        let mut watch = watching(start, Box::new(stamps.clone()), &holder, t0);
+        let text = config("b", "deny");
+        saved(&main, &text);
+        let at = t0 + Duration::from_secs(60);
+        watch.poll(&holder, at);
+        stamps.next(1);
+        watch.poll(&holder, at + SETTLE);
+        assert_eq!(stamps.failed(), 1, "no read failed");
+        polled_on(&mut watch, &holder, at + SETTLE + POLL);
+        assert_eq!(
+            holder.policy().hash(),
+            hash_of(&main, &text),
+            "the change was dropped"
+        );
+    }
 }
