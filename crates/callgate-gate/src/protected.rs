@@ -541,19 +541,24 @@ impl ProtectedPaths {
     fn walk_reaches_a_dir(&self, form: &str) -> bool {
         let walk = &self.walk;
         let k = walk.cwd;
-        let mut stack: Vec<Step<'_>> = Vec::new();
-        // The depths of the readers that wait for their next component: a
-        // relative string's reader of the working directory to begin with.
-        let mut pending = if form.starts_with('/') {
-            Depths::default()
+        let mut stack = Stack::new(form);
+        // The depths of the readers that wait for their next component,
+        // deepest first: a relative string's reader of the working directory
+        // to begin with.
+        let mut pending: Vec<usize> = if form.starts_with('/') {
+            Vec::new()
         } else {
-            Depths::one(k + 1)
+            vec![k + 1]
         };
-        let mut pending_home = Depths::default();
+        let mut pending_home: Vec<usize> = Vec::new();
+        let mut spare: Vec<usize> = Vec::new();
+        let mut at = 0;
         for (index, part) in form.split('/').enumerate() {
+            let part_at = at;
+            at += part.len() + 1;
             // An absolute reader starts at each `/`.
-            if index > 0 {
-                pending = merged(pending.as_slice(), &[1]);
+            if index > 0 && pending.last() != Some(&1) {
+                pending.push(1);
             }
             match part {
                 "" => {}
@@ -563,37 +568,44 @@ impl ProtectedPaths {
                     }
                 }
                 ".." => {
-                    let lowered = pending.lowered();
-                    let lowered_home = pending_home.lowered();
-                    (pending, pending_home) = match stack.pop() {
-                        Some(step) => {
-                            let own = if step.tail {
-                                merged(step.cwd.as_slice(), &[k + 1])
-                            } else {
-                                step.cwd
-                            };
-                            (
-                                merged(own.as_slice(), lowered.as_slice()),
-                                merged(step.home.as_slice(), lowered_home.as_slice()),
-                            )
+                    lowered(&mut pending);
+                    lowered(&mut pending_home);
+                    if let Some(top) = stack.steps.len().checked_sub(1) {
+                        let step = &stack.steps[top];
+                        let tail = step.tail.then_some(k + 1);
+                        let (cwd, home) = (stack.cwd(top), stack.home(top));
+                        // What it takes off hands its depths to what takes
+                        // its place; most hand only depth 1, kept in place.
+                        if !cwd.is_empty() || tail.is_some() {
+                            merged_into(&mut spare, cwd, &pending, tail);
+                            std::mem::swap(&mut pending, &mut spare);
                         }
-                        None => (lowered, lowered_home),
-                    };
+                        if step.one && pending.last() != Some(&1) {
+                            pending.push(1);
+                        }
+                        if !home.is_empty() {
+                            merged_into(&mut spare, home, &pending_home, None);
+                            std::mem::swap(&mut pending_home, &mut spare);
+                        }
+                        stack.pop();
+                    }
                     if walk.inside(&pending, &pending_home) {
                         return true;
                     }
                 }
                 name => {
-                    let starts = Starts::of(name, index == 0, k, walk.home);
-                    let step = Step {
-                        name,
-                        cwd: std::mem::replace(&mut pending, starts.next),
-                        tail: starts.tail,
-                        home: std::mem::replace(&mut pending_home, starts.next_home),
-                    };
-                    let inside = walk.inside_at(&step);
-                    stack.push(step);
-                    if inside || walk.inside(&pending, &pending_home) || self.walk_matches(&stack) {
+                    let starts = Starts::of(name, index == 0, walk.home);
+                    stack.push(part_at, starts.tail, &pending, &pending_home);
+                    let inside = walk.inside_at(&stack, stack.steps.len() - 1);
+                    starts.next(k, &mut pending);
+                    pending_home.clear();
+                    if let (true, Some(h)) = (starts.home, walk.home) {
+                        pending_home.push(h + 1);
+                    }
+                    if inside
+                        || walk.inside(&pending, &pending_home)
+                        || self.walk_matches(&stack, name)
+                    {
                         return true;
                     }
                 }
@@ -604,13 +616,25 @@ impl ProtectedPaths {
 
     /// Whether the last components of `stack` are a protected directory's
     /// for a reader of the working directory or of the home (rule 5's walk).
-    fn walk_matches(&self, stack: &[Step<'_>]) -> bool {
+    /// `top` is the name of the component on top, just pushed: a match ends
+    /// with it, so one that neither begins like a protected directory's
+    /// last component nor has a start inside it ends none.
+    fn walk_matches(&self, stack: &Stack<'_>, top: &str) -> bool {
         let walk = &self.walk;
+        let tail = stack.steps.last().is_some_and(|step| step.tail);
+        if !tail
+            && !top
+                .bytes()
+                .next()
+                .is_some_and(|byte| walk.last_begins[usize::from(byte)])
+        {
+            return false;
+        }
         walk.dirs.iter().any(|dir| {
-            dir.matched(stack, dir.from_cwd, |step| &step.cwd, Some(walk.cwd + 1))
+            dir.matched(stack, top, dir.from_cwd, Stack::cwd_has, Some(walk.cwd + 1))
                 || dir
                     .from_home
-                    .is_some_and(|shared| dir.matched(stack, shared, |step| &step.home, None))
+                    .is_some_and(|shared| dir.matched(stack, top, shared, Stack::home_has, None))
         })
     }
 
@@ -1034,6 +1058,8 @@ struct Walk {
     cwd_inside: Option<usize>,
     /// The same for the home.
     home_inside: Option<usize>,
+    /// The first bytes of the protected directories' last components.
+    last_begins: Vec<bool>,
 }
 
 /// One protected directory as rule 5's walk reads it.
@@ -1049,18 +1075,98 @@ struct WalkDir {
 
 /// One component on rule 5's walk.
 #[derive(Debug)]
-struct Step<'a> {
-    name: &'a str,
-    /// The depths at which it is a first own component of a reader of the
-    /// working directory, read whole.
-    cwd: Depths,
+struct Step {
+    /// Where its name starts in the form; it ends at the next `/`.
+    at: usize,
     /// Whether a start inside it leaves a name: then it is also a first own
     /// component at the depth after the working directory's, read from that
     /// start.
     tail: bool,
-    /// The depths at which it is a first own component of a reader of the
-    /// home.
-    home: Depths,
+    /// Whether it is the first own component of an absolute reader (depth
+    /// 1), as nearly every component after a `/` is: kept here, not in
+    /// [`Stack::depths`].
+    one: bool,
+    /// Where its other depths for readers of the working directory end in
+    /// [`Stack::depths`], and so where those for readers of the home start.
+    cwd_end: usize,
+    /// Where its depths for readers of the home end.
+    home_end: usize,
+}
+
+/// The components on rule 5's walk, the last on top, and in one buffer the
+/// depths at which each is a first own component of a reader of the
+/// working directory (read whole) and of a reader of the home, each set
+/// deepest first. A component's depths are pushed and popped with it, so
+/// the buffer holds only what the components on the stack hold.
+#[derive(Debug)]
+struct Stack<'a> {
+    form: &'a str,
+    steps: Vec<Step>,
+    depths: Vec<usize>,
+}
+
+impl<'a> Stack<'a> {
+    fn new(form: &'a str) -> Stack<'a> {
+        Stack {
+            form,
+            // At most one component per `/` and one more: reserved once, so
+            // the stack is not copied as it grows.
+            steps: Vec::with_capacity(form.bytes().filter(|&byte| byte == b'/').count() + 1),
+            depths: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, at: usize, tail: bool, cwd: &[usize], home: &[usize]) {
+        let one = cwd.last() == Some(&1);
+        self.depths
+            .extend_from_slice(if one { &cwd[..cwd.len() - 1] } else { cwd });
+        let cwd_end = self.depths.len();
+        self.depths.extend_from_slice(home);
+        self.steps.push(Step {
+            at,
+            tail,
+            one,
+            cwd_end,
+            home_end: self.depths.len(),
+        });
+    }
+
+    fn pop(&mut self) {
+        self.steps.pop();
+        let end = self.steps.last().map_or(0, |step| step.home_end);
+        self.depths.truncate(end);
+    }
+
+    /// The name of the `i`-th component.
+    fn name(&self, i: usize) -> &'a str {
+        let rest = &self.form[self.steps[i].at..];
+        &rest[..rest.find('/').unwrap_or(rest.len())]
+    }
+
+    /// The depths of the `i`-th component for readers of the working
+    /// directory, but 1.
+    fn cwd(&self, i: usize) -> &[usize] {
+        let start = i
+            .checked_sub(1)
+            .map_or(0, |before| self.steps[before].home_end);
+        &self.depths[start..self.steps[i].cwd_end]
+    }
+
+    /// Whether the `i`-th component is a first own component at `depth` of
+    /// a reader of the working directory.
+    fn cwd_has(&self, i: usize, depth: usize) -> bool {
+        (depth == 1 && self.steps[i].one) || has(self.cwd(i), depth)
+    }
+
+    /// The depths of the `i`-th component for readers of the home.
+    fn home(&self, i: usize) -> &[usize] {
+        &self.depths[self.steps[i].cwd_end..self.steps[i].home_end]
+    }
+
+    /// The same as [`Self::cwd_has`] for readers of the home.
+    fn home_has(&self, i: usize, depth: usize) -> bool {
+        has(self.home(i), depth)
+    }
 }
 
 impl Walk {
@@ -1096,29 +1202,41 @@ impl Walk {
                 .map(|dir| dir.parts.len())
                 .min()
         };
+        let mut last_begins = vec![false; 256];
+        for byte in dirs
+            .iter()
+            .filter_map(|dir| dir.parts.last()?.bytes().next())
+        {
+            last_begins[usize::from(byte)] = true;
+        }
         Walk {
             cwd: cwd_parts.len(),
             home: home_parts.as_ref().map(Vec::len),
             cwd_inside: inside(&|dir| Some(dir.from_cwd)),
             home_inside: inside(&|dir| dir.from_home),
             dirs,
+            last_begins,
         }
     }
 
     /// Whether a reader that waits in `cwd` or `home` stands at or under a
     /// protected directory that the working directory or the home is or
     /// lies under.
-    fn inside(&self, cwd: &Depths, home: &Depths) -> bool {
-        let past = |inside: Option<usize>, depths: &Depths| {
-            inside.is_some_and(|parts| depths.deepest().is_some_and(|depth| depth > parts))
+    fn inside(&self, cwd: &[usize], home: &[usize]) -> bool {
+        let past = |inside: Option<usize>, depths: &[usize]| {
+            inside.is_some_and(|parts| depths.first().is_some_and(|&depth| depth > parts))
         };
         past(self.cwd_inside, cwd) || past(self.home_inside, home)
     }
 
-    /// The same for the readers whose first own component is `step`.
-    fn inside_at(&self, step: &Step<'_>) -> bool {
-        self.inside(&step.cwd, &step.home)
-            || (step.tail && self.cwd_inside.is_some_and(|parts| self.cwd + 1 > parts))
+    /// The same for the readers whose first own component is the `i`-th of
+    /// `stack`.
+    fn inside_at(&self, stack: &Stack<'_>, i: usize) -> bool {
+        let step = &stack.steps[i];
+        let deepest = stack.cwd(i).first().copied().or(step.one.then_some(1));
+        self.cwd_inside.is_some_and(|parts| {
+            deepest.is_some_and(|depth| depth > parts) || (step.tail && self.cwd + 1 > parts)
+        }) || self.inside(&[], stack.home(i))
     }
 }
 
@@ -1133,42 +1251,43 @@ impl WalkDir {
     /// the directory's last, the name not going on after it.
     fn matched<'a>(
         &self,
-        stack: &[Step<'a>],
+        stack: &Stack<'a>,
+        top: &str,
         shared: usize,
-        depths: impl for<'s> Fn(&'s Step<'a>) -> &'s Depths,
+        holds: impl Fn(&Stack<'a>, usize, usize) -> bool,
         tail_at: Option<usize>,
     ) -> bool {
         let m = self.parts.len();
-        let (Some(top), Some(last)) = (stack.last(), self.parts.last()) else {
+        let steps = &stack.steps;
+        let (Some(step), Some(last)) = (steps.last(), self.parts.last()) else {
             return false;
         };
         // The top component ends every match. If it does not start with the
         // directory's last component, only a start inside it can hold that
         // component, as the first and only own component at `tail_at`.
-        if !ends_as(top.name, last) {
-            return m <= shared + 1 && tail_at == Some(m) && top.tail && tail_holds(top.name, last);
+        if !ends_as(top, last) {
+            return m <= shared + 1 && tail_at == Some(m) && step.tail && tail_holds(top, last);
         }
-        let w = stack.len();
+        let w = steps.len();
         (1..=m.min(shared + 1)).any(|r| {
             let own = m - r + 1;
             if own > w {
                 return false;
             }
-            let run = &stack[w - own..];
-            let first = &run[0];
-            let tailed = tail_at == Some(r) && first.tail;
+            let first = w - own;
+            let name = if own == 1 { top } else { stack.name(first) };
+            let held = holds(stack, first, r);
+            let tailed = tail_at == Some(r) && steps[first].tail;
             if own == 1 {
-                return (depths(first).contains(r) && ends_as(first.name, last))
-                    || (tailed && tail_holds(first.name, last));
+                return (held && ends_as(name, last)) || (tailed && tail_holds(name, last));
             }
-            let opens = (depths(first).contains(r) && first.name == self.parts[r - 1])
-                || (tailed && tail_is(first.name, &self.parts[r - 1]));
+            let opens = (held && name == self.parts[r - 1])
+                || (tailed && tail_is(name, &self.parts[r - 1]));
             opens
-                && run[1..own - 1]
-                    .iter()
+                && (first + 1..w - 1)
                     .zip(&self.parts[r..m - 1])
-                    .all(|(step, part)| step.name == part)
-                && ends_as(run[own - 1].name, last)
+                    .all(|(i, part)| stack.name(i) == part)
+                && ends_as(top, last)
         })
     }
 }
@@ -1177,118 +1296,87 @@ impl WalkDir {
 struct Starts {
     /// Whether one leaves a name.
     tail: bool,
-    /// The depths of the readers of the working directory that wait for
-    /// the next component: after a start that leaves `.` or `..`.
-    next: Depths,
-    /// The same for readers of the home: after a `~` that stands alone at a
-    /// start.
-    next_home: Depths,
+    /// Whether one leaves `.`: a reader of the working directory then waits
+    /// for the next component at the depth after the working directory's.
+    dot: bool,
+    /// Whether one leaves `..`: a reader then waits at the working
+    /// directory's own depth, one component taken off.
+    dot_dot: bool,
+    /// Whether a `~` stands alone at one: a reader of the home then waits
+    /// for the next component.
+    home: bool,
 }
 
 impl Starts {
     /// The starts inside `name`, the string's first component when `first`
     /// (then the string's start is one, its reader already counted), with
-    /// the working directory `k` components deep and the home `home`.
-    fn of(name: &str, first: bool, k: usize, home: Option<usize>) -> Starts {
+    /// the home `home` components deep, if there is one.
+    fn of(name: &str, first: bool, home: Option<usize>) -> Starts {
         let mut starts = Starts {
             tail: false,
-            next: Depths::default(),
-            next_home: Depths::default(),
+            dot: false,
+            dot_dot: false,
+            home: home.is_some() && first && name == "~",
         };
-        let home_reader = |next_home: &mut Depths| {
-            if let Some(h) = home {
-                *next_home = merged(next_home.as_slice(), &[h + 1]);
-            }
-        };
-        if first && name == "~" {
-            home_reader(&mut starts.next_home);
-        }
         for (at, c) in name.char_indices() {
             if !a_path_starts_after(c) {
                 continue;
             }
             match &name[at + c.len_utf8()..] {
                 "" => {}
-                "." => starts.next = merged(starts.next.as_slice(), &[k + 1]),
-                ".." => starts.next = merged(starts.next.as_slice(), &[k.max(1)]),
+                "." => starts.dot = true,
+                ".." => starts.dot_dot = true,
                 rest => {
                     starts.tail = true;
-                    if rest == "~" {
-                        home_reader(&mut starts.next_home);
+                    if rest == "~" && home.is_some() {
+                        starts.home = true;
                     }
                 }
             }
         }
         starts
     }
-}
 
-/// A set of reader depths on rule 5's walk: each at least 1, in order, each
-/// once. A set has as many entries as readers put into it, and a `..`
-/// merges two sets, so the walk's memory stays linear in the text; most
-/// sets hold one or two depths, kept inline.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct Depths {
-    /// The first depths, when there are at most two.
-    inline: [usize; 2],
-    /// How many of `inline` are used.
-    len: u8,
-    /// Every depth, when there are more than two.
-    more: Vec<usize>,
-}
-
-impl Depths {
-    fn one(depth: usize) -> Depths {
-        let mut depths = Depths::default();
-        depths.push_deeper(depth);
-        depths
-    }
-
-    fn as_slice(&self) -> &[usize] {
-        if self.more.is_empty() {
-            &self.inline[..usize::from(self.len)]
-        } else {
-            &self.more
+    /// The depths of the readers of the working directory that wait for
+    /// the next component after it, deepest first, into `next`, with the
+    /// working directory `k` components deep.
+    fn next(&self, k: usize, next: &mut Vec<usize>) {
+        next.clear();
+        if self.dot {
+            next.push(k + 1);
         }
-    }
-
-    fn contains(&self, depth: usize) -> bool {
-        self.as_slice().binary_search(&depth).is_ok()
-    }
-
-    fn deepest(&self) -> Option<usize> {
-        self.as_slice().last().copied()
-    }
-
-    /// Adds `depth`, deeper than every depth in the set.
-    fn push_deeper(&mut self, depth: usize) {
-        if !self.more.is_empty() {
-            self.more.push(depth);
-        } else if usize::from(self.len) < self.inline.len() {
-            self.inline[usize::from(self.len)] = depth;
-            self.len += 1;
-        } else {
-            self.more = vec![self.inline[0], self.inline[1], depth];
+        if self.dot_dot && next.last() != Some(&k.max(1)) {
+            next.push(k.max(1));
         }
-    }
-
-    /// Each depth one less, but not below 1: each of its readers takes a
-    /// component off its base, which stays at the root once there.
-    fn lowered(&self) -> Depths {
-        let mut out = Depths::default();
-        for &depth in self.as_slice() {
-            let next = depth.saturating_sub(1).max(1);
-            if out.deepest() != Some(next) {
-                out.push_deeper(next);
-            }
-        }
-        out
     }
 }
 
-/// The depths of `a` and of `b` (each in order), each once.
-fn merged(a: &[usize], b: &[usize]) -> Depths {
-    let mut out = Depths::default();
+/// Whether a set of reader depths (deepest first) holds `depth`.
+fn has(depths: &[usize], depth: usize) -> bool {
+    depths.binary_search_by(|d| depth.cmp(d)).is_ok()
+}
+
+/// Each depth of a set (deepest first) one less, but not below 1: each of
+/// its readers takes a component off its base, which stays at the root
+/// once there. In place, so a `..` costs no allocation.
+fn lowered(depths: &mut Vec<usize>) {
+    for depth in depths.iter_mut() {
+        *depth = depth.saturating_sub(1).max(1);
+    }
+    // Distinct depths stay distinct, but 2 and 1 both become 1: only the
+    // last two can meet.
+    if let [.., one, other] = depths[..]
+        && one == other
+    {
+        depths.pop();
+    }
+}
+
+/// The depths of `a`, of `b` and `extra` (each set deepest first), each
+/// once, into `out`. A set has as many depths as readers put into it, so
+/// the walk's memory stays linear in the text.
+fn merged_into(out: &mut Vec<usize>, a: &[usize], b: &[usize], extra: Option<usize>) {
+    out.clear();
     let (mut i, mut j) = (0, 0);
     loop {
         let next = match (a.get(i), b.get(j)) {
@@ -1297,7 +1385,7 @@ fn merged(a: &[usize], b: &[usize]) -> Depths {
                 j += 1;
                 x
             }
-            (Some(&x), Some(&y)) if x < y => {
+            (Some(&x), Some(&y)) if x > y => {
                 i += 1;
                 x
             }
@@ -1309,9 +1397,14 @@ fn merged(a: &[usize], b: &[usize]) -> Depths {
                 i += 1;
                 x
             }
-            (None, None) => return out,
+            (None, None) => break,
         };
-        out.push_deeper(next);
+        out.push(next);
+    }
+    if let Some(extra) = extra
+        && let Err(at) = out.binary_search_by(|d| extra.cmp(d))
+    {
+        out.insert(at, extra);
     }
 }
 
