@@ -8515,13 +8515,9 @@ mod tests {
         InForce::new(loaded.policy, loaded.labels, loaded.trusted_servers)
     }
 
-    /// A direct `svc.ping` that asked, under a policy of `rules`, and whose
-    /// request, which shows the rule `refunds`, a person approved: the
-    /// calls, their requests, the run and the request.
-    async fn approved_under(
-        rules: &[(&str, &str, &str)],
-        context: &CallContext,
-    ) -> (Calls, Arc<FailsARead>, String, String) {
+    /// Calls under a policy of `rules`, whose asks go to a person, and the
+    /// store of their requests.
+    fn asking_calls(rules: &[(&str, &str, &str)]) -> (Calls, Arc<FailsARead>) {
         use base64::Engine as _;
 
         let calls = calls_over(Arc::new(MemoryStore::new())).in_force(policy_of(rules));
@@ -8542,7 +8538,17 @@ mod tests {
         );
         let mut calls = calls.with_approver(Arc::new(Approver::new(Arc::new(engine), journal)));
         calls.gate = calls.gate.approvals(true);
+        (calls, requests)
+    }
 
+    /// A direct `svc.ping` that asked, under a policy of `rules`, and whose
+    /// request, which shows the rule `refunds`, a person approved: the
+    /// calls, their requests, the run and the request.
+    async fn approved_under(
+        rules: &[(&str, &str, &str)],
+        context: &CallContext,
+    ) -> (Calls, Arc<FailsARead>, String, String) {
+        let (calls, requests) = asking_calls(rules);
         let run_id = calls.start("direct", context, None).await;
         let tool = ping_tool();
         let begun = match calls.begin(direct_call(&run_id, &tool), json!({})).await {
@@ -8602,6 +8608,34 @@ mod tests {
             .collect()
     }
 
+    /// How `begun` is resolved; or, when a person is asked about it, the
+    /// request, which nobody answers.
+    async fn resolved_or_asked<'a>(
+        calls: &Calls,
+        requests: &FailsARead,
+        begun: Begun<'a>,
+    ) -> Result<Resolved<'a>, Box<callgate_journal::ApprovalRow>> {
+        let request = async {
+            loop {
+                let pending = callgate_journal::ApprovalStore::pending_approvals(requests, 0)
+                    .await
+                    .expect("read");
+                if let Some(request) = pending.into_iter().next() {
+                    return request;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::select! {
+                resolved = calls.resolve(begun, None) => Ok(resolved),
+                request = request => Err(Box::new(request)),
+            }
+        })
+        .await
+        .expect("an end, or a request, in time")
+    }
+
     /// GAT-009 (finding 6 of the read 8233240177; 8233259209): a resumed
     /// call whose request the store fails to read once was shown nothing,
     /// so its approval counts for no rule. The request shows `refunds`; the
@@ -8630,34 +8664,19 @@ mod tests {
                 Started::Begun(begun) => begun,
                 Started::Ended(end) => panic!("read {nth}: ended before its decision: {end:?}"),
             };
-            let request = async {
-                loop {
-                    let pending = callgate_journal::ApprovalStore::pending_approvals(&*requests, 0)
-                        .await
-                        .expect("read");
-                    if let Some(request) = pending.into_iter().next() {
-                        return request;
-                    }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+            let ended = match resolved_or_asked(&calls, &requests, *begun).await {
+                Ok(resolved) => Some(resolved),
+                Err(request) => {
+                    assert_ne!(request.approval_id, first);
+                    assert_eq!(
+                        request.items[0].detail["asking"],
+                        json!(["refunds", "second"]),
+                        "read {nth}: {request:?}"
+                    );
+                    asked_again.push(nth);
+                    None
                 }
             };
-            let ended = tokio::time::timeout(Duration::from_secs(30), async {
-                tokio::select! {
-                    resolved = calls.resolve(*begun, None) => Some(resolved),
-                    request = request => {
-                        assert_ne!(request.approval_id, first);
-                        assert_eq!(
-                            request.items[0].detail["asking"],
-                            json!(["refunds", "second"]),
-                            "read {nth}: {request:?}"
-                        );
-                        asked_again.push(nth);
-                        None
-                    }
-                }
-            })
-            .await
-            .expect("an end, or a request, in time");
             let decisions = decisions_of(&calls, &run_id).await;
             assert!(
                 !matches!(ended, Some(Resolved::Ready(_))),
@@ -8753,6 +8772,117 @@ mod tests {
             json!(["refunds"]),
             "one policy's hash on another's rules: {decisions:#?}"
         );
+    }
+
+    /// GAT-009 (the ruling 8234564903): a decision that a site of the run's
+    /// approved plan answers names the hash the plan was shown under,
+    /// whenever that is not the hash in force. A plan is approved under one
+    /// policy, and another that asks by the same rule is in force when its
+    /// script calls. The store fails the read of the plan's hash once: no
+    /// site answers that call, so a person is asked, and the site is not
+    /// spent. Nothing is kept of the failure: the next call reads again, and
+    /// the site answers it, with both hashes.
+    ///
+    /// The mutant: a site that answers although the plan's hash was not read.
+    #[tokio::test]
+    async fn gat_009_a_plan_whose_hash_cannot_be_read_answers_no_call() {
+        let refunds = ("refunds", "true", "ask");
+        let (calls, requests) = asking_calls(&[refunds]);
+        let shown_under = calls.policy().hash().to_string();
+        let tool = ping_tool();
+        let run_id = calls.start("code", &CallContext::new(), None).await;
+        let claim = Some(calls.take_claim(&run_id));
+        let item = crate::approvals::PlanItem {
+            asked: crate::approvals::Asked {
+                tool: "svc.ping".to_owned(),
+                arguments: json!({}),
+                labels: Vec::new(),
+                verdict: "ask".to_owned(),
+                rules: vec!["refunds".to_owned()],
+                asking: vec!["refunds".to_owned()],
+                scopes: Vec::new(),
+                policy_hash: shown_under.clone(),
+                tool_hash: callgate_catalog::lock::pin(&callgate_catalog::lock::definition(&tool)),
+                rule: Some("refunds".to_owned()),
+                reason: None,
+                why: Vec::new(),
+                sequence: None,
+            },
+            site: callgate_gate::approvals::PlanSite {
+                line: 1,
+                column: 1,
+                context: "once".to_owned(),
+                verdict: "ask".to_owned(),
+                depends: false,
+                bound: true,
+                dynamic: Vec::new(),
+                positional: Vec::new(),
+                mapping: Vec::new(),
+            },
+            literal: true,
+            dynamic: Vec::new(),
+            position_names: Vec::new(),
+            parameters: Vec::new(),
+        };
+        let summary = callgate_gate::approvals::PlanSummary {
+            sites_total: 1,
+            sites_shown: 1,
+            unresolved: 0,
+        };
+        let engine = calls.approver().expect("an approver").engine();
+        let now = engine.now_ms();
+        let plan = engine
+            .request_plan(&run_id, vec![item], summary, "svc.ping()\n", now)
+            .await
+            .expect("requested")
+            .approval_id;
+        let answer = crate::approvals::Answer::Approve;
+        engine
+            .answer(&plan, answer, "local", "terminal", now)
+            .await
+            .expect("approved");
+        calls.planned(&run_id, claim, &plan);
+        let other = ("no-pii", "conv.seen(\"pii\")", "deny");
+        calls.put_in_force(policy_of(&[refunds, other]));
+        let in_force = calls.policy().hash().to_string();
+        assert_ne!(in_force, shown_under);
+
+        *lock(&requests.fail_at) = 1;
+        for seq in 1..=2 {
+            let dispatch = Dispatch {
+                caller: Caller::Code,
+                seq,
+                ..direct_call(&run_id, &tool)
+            };
+            let begun = match calls.begin(dispatch, json!({})).await {
+                Started::Begun(begun) => begun,
+                Started::Ended(end) => panic!("call {seq} ended before its decision: {end:?}"),
+            };
+            let resolved = if seq == 1 {
+                resolved_or_asked(&calls, &requests, *begun).await
+            } else {
+                assert_eq!(*lock(&requests.fail_at), 0, "the read did not fail");
+                Ok(calls.resolve(*begun, None).await)
+            };
+            let decisions = decisions_of(&calls, &run_id).await;
+            for allow in decisions.iter().filter(|d| d["verdict"] == "allow") {
+                assert_eq!(
+                    allow["asked_policy_hash"], shown_under,
+                    "allowed by the plan, whose hash it does not name: {decisions:#?}"
+                );
+            }
+            let last = decisions.last().expect("a decision");
+            assert_eq!(last["policy_hash"], in_force, "{decisions:#?}");
+            if seq == 1 {
+                let asked = resolved.err().expect("a person is asked about the call");
+                assert_eq!(asked.kind, "call", "{asked:?}");
+                assert_eq!(last["verdict"], "ask", "{decisions:#?}");
+            } else {
+                assert!(matches!(resolved, Ok(Resolved::Ready(_))), "{decisions:#?}");
+                assert_eq!(last["verdict"], "allow", "{decisions:#?}");
+                assert_eq!(last["approval_id"], plan, "{decisions:#?}");
+            }
+        }
     }
 
     /// The same ruling for a new script: the read at its start gives the
