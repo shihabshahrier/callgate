@@ -6,7 +6,9 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use callgate_mcp::{Refusal, RefusalStep, parsed_refusal_step, refusal_holds, repeated_key};
+use callgate_mcp::{
+    Refusal, RefusalStep, parsed_refusal, parsed_refusal_step, refusal_holds, repeated_key,
+};
 use rmcp::model::{ClientJsonRpcMessage, ServerJsonRpcMessage};
 
 /// Each seed of `target`, as (file name, bytes).
@@ -49,14 +51,18 @@ fn refused_seeds(target: &str) -> BTreeSet<(&'static str, RefusalStep)> {
                 .ok()
                 .and_then(|message| {
                     let refused = parsed_refusal_step(&message)?;
-                    Some((refusal_holds(&bytes, &message, &refused.0), refused))
+                    let held =
+                        refusal_holds::<ClientJsonRpcMessage>(&bytes, &refused.0, parsed_refusal);
+                    Some((held, refused))
                 })
         } else {
             serde_json::from_slice::<ServerJsonRpcMessage>(&bytes)
                 .ok()
                 .and_then(|message| {
                     let refused = parsed_refusal_step(&message)?;
-                    Some((refusal_holds(&bytes, &message, &refused.0), refused))
+                    let held =
+                        refusal_holds::<ServerJsonRpcMessage>(&bytes, &refused.0, parsed_refusal);
+                    Some((held, refused))
                 })
         };
         let named = ["infinite", "made_key"]

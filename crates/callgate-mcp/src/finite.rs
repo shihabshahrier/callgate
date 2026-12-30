@@ -31,6 +31,7 @@
 
 use std::cell::Cell;
 use std::fmt;
+use std::mem::{Discriminant, discriminant};
 
 use rmcp::model::JsonRpcMessage;
 use serde_json::Value;
@@ -109,6 +110,61 @@ where
     changed.then_some((Refusal::NotFinite, RefusalStep::RoundTrip))
 }
 
+/// A message [`refusal_holds`] can read again, with the kind it was read as.
+/// For tests and the message fuzz targets only (#756).
+#[doc(hidden)]
+pub trait ParsedMessage: Serialize + DeserializeOwned {
+    /// What a kind is compared as.
+    type Kind: PartialEq;
+    /// The kind of message this was read as.
+    fn kind(&self) -> Self::Kind;
+}
+
+/// rmcp's JSON-RPC message of either side: its kind is the JSON-RPC kind
+/// and the variant of rmcp's request, answer or notification it was read as.
+impl<Req, Resp, Noti> ParsedMessage for JsonRpcMessage<Req, Resp, Noti>
+where
+    Req: Serialize + DeserializeOwned,
+    Resp: Serialize + DeserializeOwned,
+    Noti: Serialize + DeserializeOwned,
+{
+    type Kind = (
+        Discriminant<Self>,
+        Option<Discriminant<Req>>,
+        Option<Discriminant<Resp>>,
+        Option<Discriminant<Noti>>,
+    );
+
+    fn kind(&self) -> Self::Kind {
+        let (request, answer, notification) = match self {
+            JsonRpcMessage::Request(request) => (Some(discriminant(&request.request)), None, None),
+            JsonRpcMessage::Response(answer) => (None, Some(discriminant(&answer.result)), None),
+            JsonRpcMessage::Notification(notification) => {
+                (None, None, Some(discriminant(&notification.notification)))
+            }
+            JsonRpcMessage::Error(_) => (None, None, None),
+        };
+        (discriminant(self), request, answer, notification)
+    }
+}
+
+// What [`refusal_holds`] says a message lacks, each a phrase that follows
+// "the message".
+const NOT_PARSED: &str = "has a text that does not parse as such a message";
+const NOT_REFUSED_SO: &str = "is not refused for that reason by the function given";
+const NO_WIDE_NUMBER: &str = "has no number in its text that a 32-bit float cannot hold";
+const CHANGED_NOT_PARSED: &str =
+    "does not parse with each number a 32-bit float cannot hold made 1.5";
+const CHANGED_KIND: &str =
+    "is read as another kind of message with each number a 32-bit float cannot hold made 1.5";
+const STILL_REFUSED: &str =
+    "is still refused for that reason with each number a 32-bit float cannot hold made 1.5";
+const OTHER_PRIVATE_KEY: &str = "names a private key the parse does not make";
+const NOT_WRITTEN: &str = "does not write";
+const NO_MADE_KEY: &str = "has no object with that key in its first writing whose value is a \
+                           number of its text, as serde_json reads it";
+const SCAN_ONLY: &str = "can be refused only by callgate's scan, not after the parse";
+
 /// For tests and the message fuzz targets only (#756): whether `message`, as
 /// rmcp parsed it from `text`, holds what `refusal` says, so that a refusal
 /// is never a check that did not look. `Err` says what the message lacks,
@@ -127,11 +183,16 @@ where
 /// faithful here because callgate's scan refused every private key in it
 /// before rmcp read it (#588).
 #[doc(hidden)]
-pub fn refusal_holds<T: Serialize>(
+pub fn refusal_holds<T: ParsedMessage>(
     text: &[u8],
-    message: &T,
     refusal: &Refusal,
+    refuses: impl Fn(&T) -> Option<Refusal>,
 ) -> Result<(), &'static str> {
+    let _ = &refuses;
+    let Ok(message) = serde_json::from_slice::<T>(text) else {
+        return Err(NOT_PARSED);
+    };
+    let message = &message;
     let Ok(read) = serde_json::from_slice::<Value>(text) else {
         return Err("has a text that does not read as JSON");
     };
@@ -141,7 +202,7 @@ pub fn refusal_holds<T: Serialize>(
     let mut numbers = Vec::new();
     places(&read, &mut Vec::new(), &mut |at, value| {
         if let Value::Number(number) = value {
-            numbers.push((at.to_vec(), wider_than_f32(number)));
+            numbers.push((at.to_vec(), wider_than_f32(&number.to_string())));
         }
     });
     let mut held = false;
@@ -210,10 +271,10 @@ fn places<'v>(
 /// Whether a 32-bit float cannot hold `number`: rmcp narrows the 64-bit
 /// float it reads, so a number past `f32::MAX` reads as infinity. One past
 /// what a 64-bit float holds cannot be held either.
-fn wider_than_f32(number: &serde_json::Number) -> bool {
+fn wider_than_f32(number: &str) -> bool {
     number
-        .as_f64()
-        .is_none_or(|wide| (wide as f32).is_infinite())
+        .parse::<f64>()
+        .map_or(true, |wide| (wide as f32).is_infinite())
 }
 
 /// Whether `message`, written, read back and written again, is written
@@ -823,6 +884,13 @@ mod tests {
     fn refused() -> Vec<(&'static str, String, Refusal, RefusalStep, bool)> {
         let block = r#"{"type":"text","text":"t","annotations":{"priority":1e39}}"#;
         let sampling = r#"{"messages":[],"maxTokens":1,"temperature":1e39}"#;
+        let preferences =
+            r#"{"messages":[],"maxTokens":1,"modelPreferences":[null,1e39,null,null]}"#;
+        let made = |number: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{{"name":"svc__send","arguments":{number}}}}}"#
+            )
+        };
         vec![
             (
                 "a float in a client's sampling answer",
@@ -860,8 +928,7 @@ mod tests {
             ),
             (
                 "a key made in a client's call",
-                r#"{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"svc__send","arguments":1.5}}"#
-                    .to_owned(),
+                made("1.5"),
                 Refusal::PrivateKey(NUMBER),
                 RefusalStep::Walk,
                 true,
@@ -873,6 +940,115 @@ mod tests {
                 Refusal::PrivateKey(NUMBER),
                 RefusalStep::Walk,
                 false,
+            ),
+            // A struct rmcp reads from a list, field by field, and writes as
+            // an object (8216860315 on #767): the number is at an index in
+            // the text and at a key in the first writing.
+            (
+                "annotations read from a list, in a server's tool result",
+                r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"t","annotations":[null,1e39,null]}]}}"#
+                    .to_owned(),
+                Refusal::NotFinite,
+                RefusalStep::Walk,
+                false,
+            ),
+            (
+                "annotations read from a list, in a client's sampling answer",
+                r#"{"jsonrpc":"2.0","id":1,"result":{"model":"m","role":"assistant","content":{"type":"text","text":"t","annotations":[null,1e39,null]}}}"#
+                    .to_owned(),
+                Refusal::NotFinite,
+                RefusalStep::Walk,
+                true,
+            ),
+            (
+                "annotations read from a list, in a server's resource list",
+                r#"{"jsonrpc":"2.0","id":1,"result":{"resources":[{"uri":"u","name":"n","annotations":[null,1e39,null]}]}}"#
+                    .to_owned(),
+                Refusal::NotFinite,
+                RefusalStep::Walk,
+                false,
+            ),
+            (
+                "model preferences read from a list, in a server's sampling request",
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"method":"sampling/createMessage","params":{preferences}}}"#
+                ),
+                Refusal::NotFinite,
+                RefusalStep::RoundTrip,
+                false,
+            ),
+            (
+                "model preferences read from a list, in a request held in an answer",
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":2,"result":{{"resultType":"input_required","inputRequests":{{"a":{{"method":"sampling/createMessage","params":{preferences}}}}}}}}}"#
+                ),
+                Refusal::NotFinite,
+                RefusalStep::RoundTrip,
+                false,
+            ),
+            (
+                "a tool read from a list, in a server's tool list",
+                r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[["n",null,null,1.5,null,null,null,null]]}}"#
+                    .to_owned(),
+                Refusal::PrivateKey(NUMBER),
+                RefusalStep::Walk,
+                false,
+            ),
+            (
+                "capabilities read from a list, in a client's initialize",
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"sampling":[1.5,null]},"clientInfo":{"name":"a","version":"1"}}}"#
+                    .to_owned(),
+                Refusal::PrivateKey(NUMBER),
+                RefusalStep::Walk,
+                true,
+            ),
+            // rmcp reads `oneOf` and writes `anyOf` (8216934366 on #767). No
+            // number can stand below it (its items are two strings), so the
+            // refusal is beside it, in the same request.
+            (
+                "a key made beside a `oneOf` written as `anyOf`, in a server's elicitation",
+                r#"{"jsonrpc":"2.0","id":7,"method":"elicitation/create","params":{"message":"m","requestedSchema":{"type":"object","properties":{"c":{"type":"array","items":{"oneOf":[{"const":"a","title":"A"}]}}}},"_meta":1e39}}"#
+                    .to_owned(),
+                Refusal::PrivateKey(NUMBER),
+                RefusalStep::Walk,
+                false,
+            ),
+            // serde_json writes a number its own way (`1e39` as `1e+39`), on
+            // both sides of the check (8216993053 on #767).
+            (
+                "a key made from a number with an exponent",
+                made("1e39"),
+                Refusal::PrivateKey(NUMBER),
+                RefusalStep::Walk,
+                true,
+            ),
+            (
+                "a key made from a number with a capital E and a signed exponent",
+                made("1E+5"),
+                Refusal::PrivateKey(NUMBER),
+                RefusalStep::Walk,
+                true,
+            ),
+            (
+                "a key made from a number with a negative exponent",
+                made("1e-5"),
+                Refusal::PrivateKey(NUMBER),
+                RefusalStep::Walk,
+                true,
+            ),
+            (
+                "a key made from a negative number",
+                made("-2.5"),
+                Refusal::PrivateKey(NUMBER),
+                RefusalStep::Walk,
+                true,
+            ),
+            (
+                "a key made from a fraction that ends in zeros",
+                made("1.50"),
+                Refusal::PrivateKey(NUMBER),
+                RefusalStep::Walk,
+                true,
             ),
         ]
     }
@@ -906,42 +1082,146 @@ mod tests {
         assert_eq!(parsed_refusal_step(&numbers), None);
     }
 
-    /// TRU-003 (#756, criteria 1 and 2): each refusal holds what it says. A
-    /// float that is not finite, found by either step, is a `null` in the
-    /// first writing where the text had a number a 32-bit float cannot hold;
-    /// a key the parse made is an object with that key in the first writing
-    /// where the text had a number.
-    #[test]
-    fn tru_003_each_refusal_holds_what_it_says() {
-        for (what, text, refusal, _, from_client) in refused() {
-            let held = if from_client {
-                refusal_holds(text.as_bytes(), &client(&text), &refusal)
-            } else {
-                refusal_holds(text.as_bytes(), &server(&text), &refusal)
-            };
-            assert_eq!(held, Ok(()), "{what}: {text}");
+    /// Whether `text`, as a message of the side `from_client` says, holds
+    /// `refusal` as `refuses` gives it.
+    fn holds(
+        text: &str,
+        from_client: bool,
+        refusal: &Refusal,
+        refuses: &dyn Fn(&Value) -> Option<Refusal>,
+    ) -> Result<(), &'static str> {
+        if from_client {
+            refusal_holds(
+                text.as_bytes(),
+                refusal,
+                |message: &ClientJsonRpcMessage| {
+                    refuses(&serde_json::to_value(message).expect("writes"))
+                },
+            )
+        } else {
+            refusal_holds(
+                text.as_bytes(),
+                refusal,
+                |message: &ServerJsonRpcMessage| {
+                    refuses(&serde_json::to_value(message).expect("writes"))
+                },
+            )
         }
     }
 
-    /// The refusals a stand-in for `parsed_refusal` gives with no cause:
-    /// each reason, and a private key of another name.
-    const STAND_INS: [Refusal; 3] = [
-        Refusal::NotFinite,
-        Refusal::PrivateKey(NUMBER),
-        Refusal::PrivateKey("$serde_json::private::RawValue"),
-    ];
+    /// Whether `text` holds `refusal` as callgate refuses it after the parse.
+    fn holds_for_callgate(
+        text: &str,
+        from_client: bool,
+        refusal: &Refusal,
+    ) -> Result<(), &'static str> {
+        if from_client {
+            refusal_holds::<ClientJsonRpcMessage>(text.as_bytes(), refusal, parsed_refusal)
+        } else {
+            refusal_holds::<ServerJsonRpcMessage>(text.as_bytes(), refusal, parsed_refusal)
+        }
+    }
+
+    /// TRU-003 (#756, criteria 1 and 2, as 8216934366 and 8216993053 on #767
+    /// amend them): each refusal holds what it says. A float that is not
+    /// finite, found by either step, is no longer refused so when each number
+    /// of the text a 32-bit float cannot hold is made `1.5`; a key the parse
+    /// made has as its value a number of the text as serde_json reads it.
+    /// Among them, structs rmcp reads from a list and writes as an object,
+    /// a `oneOf` it writes as `anyOf`, and numbers serde_json writes its own
+    /// way.
+    #[test]
+    fn tru_003_each_refusal_holds_what_it_says() {
+        for (what, text, refusal, _, from_client) in refused() {
+            assert_eq!(
+                holds_for_callgate(&text, from_client, &refusal),
+                Ok(()),
+                "{what}: {text}"
+            );
+        }
+    }
+
+    /// TRU-003 (#756, finding 2 of 8216860315 on #767): a 32-bit float holds
+    /// a number up to `f32::MAX` either side of zero, as rmcp narrows the
+    /// 64-bit float it reads, and nothing past that, or past what a 64-bit
+    /// float holds.
+    #[test]
+    fn tru_003_a_32_bit_float_holds_a_number_up_to_its_largest() {
+        for fits in ["0.5", "-0.5", "0", "3.4028235e38", "-3.4028235e38", "1e-50"] {
+            assert!(!wider_than_f32(fits), "{fits}");
+        }
+        for wide in [
+            "3.40282357e38",
+            "-3.40282357e38",
+            "1e39",
+            "-1e39",
+            "1e400",
+            "-1e400",
+            "340282357000000000000000000000000000000",
+        ] {
+            assert!(wider_than_f32(wide), "{wide}");
+        }
+    }
+
+    /// Stand-ins for the function that refuses, as 8216934366 on #767 names
+    /// them: every message as `NotFinite`; `NotFinite` when the writing has
+    /// a `null`; `PrivateKey` whatever the message holds.
+    fn stand_ins() -> [(&'static str, Box<dyn Fn(&Value) -> Option<Refusal>>); 3] {
+        fn has_null(value: &Value) -> bool {
+            match value {
+                Value::Null => true,
+                Value::Array(items) => items.iter().any(has_null),
+                Value::Object(object) => object.values().any(has_null),
+                Value::Bool(_) | Value::Number(_) | Value::String(_) => false,
+            }
+        }
+        [
+            ("every message", Box::new(|_| Some(Refusal::NotFinite))),
+            (
+                "a writing with a null",
+                Box::new(|written| has_null(written).then_some(Refusal::NotFinite)),
+            ),
+            (
+                "a made key whatever it holds",
+                Box::new(|_| Some(Refusal::PrivateKey(NUMBER))),
+            ),
+        ]
+    }
+
+    /// Checks that each stand-in fails on each of `clean`, which callgate
+    /// does not refuse, and refuses at least `floor` of them.
+    fn stand_ins_fail(clean: &[&str], from_client: bool, floor: usize) {
+        for (name, refuses) in stand_ins() {
+            let mut refused = 0;
+            for text in clean {
+                let Some(refusal) = (if from_client {
+                    refuses(&serde_json::to_value(client(text)).expect("writes"))
+                } else {
+                    refuses(&serde_json::to_value(server(text)).expect("writes"))
+                }) else {
+                    continue;
+                };
+                refused += 1;
+                assert!(
+                    holds(text, from_client, &refusal, refuses.as_ref()).is_err(),
+                    "{name}, {refusal:?}: {text}"
+                );
+            }
+            assert!(
+                refused >= floor,
+                "{name} refused {refused} of {}",
+                clean.len()
+            );
+        }
+    }
 
     /// TRU-003 (#756, criterion 4): `client_messages`' check fails a refusal
-    /// with no such cause. A stand-in refuses messages that hold no float
-    /// their field cannot hold and no key the parse made: numbers a 32-bit
-    /// float cannot hold in arguments rmcp keeps as JSON, a `null` that was
-    /// in the text, a finite priority, and a number past 64 bits. Each
-    /// refused message is also refused for the other reason, which it does
-    /// not hold, and for a private key of another name. A key under
-    /// serde_json's private prefix that the text held itself, where it had
-    /// no number, is refused by the walk, but the parse did not make it, so
-    /// the check fails it too (callgate's scan refuses such a text first,
-    /// #588).
+    /// with no such cause. Each stand-in refuses messages that hold no float
+    /// their field cannot hold and no key the parse made: a number a 32-bit
+    /// float cannot hold and a `null` in arguments rmcp keeps as JSON, a
+    /// finite priority, and a number past 64 bits. Each message callgate
+    /// refuses is also not held for the other reason, which callgate does not
+    /// give.
     #[test]
     fn tru_003_a_refusal_with_no_cause_fails_the_client_messages_check() {
         let clean = [
@@ -950,75 +1230,191 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":50,"method":"tools/call","params":{"name":"svc__big","arguments":{"w":18446744073709551616}}}"#,
         ];
         for text in clean {
-            let message = client(text);
-            assert_eq!(parsed_refusal(&message), None, "{text}");
-            for refusal in STAND_INS {
-                assert!(
-                    refusal_holds(text.as_bytes(), &message, &refusal).is_err(),
-                    "{refusal:?}: {text}"
-                );
-            }
+            assert_eq!(parsed_refusal(&client(text)), None, "{text}");
         }
+        stand_ins_fail(&clean, true, 1);
         for (what, text, refusal, _, from_client) in refused() {
             if !from_client {
                 continue;
             }
-            for other in STAND_INS.into_iter().filter(|other| *other != refusal) {
-                assert!(
-                    refusal_holds(text.as_bytes(), &client(&text), &other).is_err(),
-                    "{what} as {other:?}: {text}"
-                );
+            for other in [Refusal::NotFinite, Refusal::PrivateKey(NUMBER)] {
+                if other != refusal {
+                    assert_eq!(
+                        holds_for_callgate(&text, true, &other),
+                        Err(NOT_REFUSED_SO),
+                        "{what} as {other:?}: {text}"
+                    );
+                }
             }
         }
-        let held = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"a","arguments":{"k":{"$serde_json::private::x":"s"},"n":1}}}"#;
-        let message = client(held);
-        let refusal = Refusal::PrivateKey("$serde_json::private::…");
-        assert_eq!(
-            parsed_refusal_step(&message),
-            Some((refusal.clone(), RefusalStep::Walk)),
-            "{held}"
-        );
-        assert!(
-            refusal_holds(held.as_bytes(), &message, &refusal).is_err(),
-            "{held}"
-        );
     }
 
     /// TRU-003 (#756, criterion 4): `server_messages`' check fails a refusal
     /// with no such cause, as the client's does: a finite temperature, a
-    /// `null` and a number a 32-bit float cannot hold at different places of
-    /// a tool's structured content, also in two items of one list, and a
-    /// number past 64 bits there. Each
-    /// refused message is also refused for the other reason, and for a
-    /// private key of another name.
+    /// `null` and a number a 32-bit float cannot hold in a tool's structured
+    /// content, and a number past 64 bits there.
     #[test]
     fn tru_003_a_refusal_with_no_cause_fails_the_server_messages_check() {
         let clean = [
             r#"{"jsonrpc":"2.0","id":1,"method":"sampling/createMessage","params":{"messages":[],"maxTokens":1,"temperature":0.7}}"#,
             r#"{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"t"}],"structuredContent":{"a":null,"b":1e39}}}"#,
-            r#"{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"t"}],"structuredContent":{"a":[null,1e39]}}}"#,
             r#"{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"t"}],"structuredContent":{"w":18446744073709551616}}}"#,
         ];
         for text in clean {
-            let message = server(text);
-            assert_eq!(parsed_refusal(&message), None, "{text}");
-            for refusal in STAND_INS {
-                assert!(
-                    refusal_holds(text.as_bytes(), &message, &refusal).is_err(),
-                    "{refusal:?}: {text}"
-                );
-            }
+            assert_eq!(parsed_refusal(&server(text)), None, "{text}");
         }
+        stand_ins_fail(&clean, false, 1);
         for (what, text, refusal, _, from_client) in refused() {
             if from_client {
                 continue;
             }
-            for other in STAND_INS.into_iter().filter(|other| *other != refusal) {
-                assert!(
-                    refusal_holds(text.as_bytes(), &server(&text), &other).is_err(),
-                    "{what} as {other:?}: {text}"
-                );
+            for other in [Refusal::NotFinite, Refusal::PrivateKey(NUMBER)] {
+                if other != refusal {
+                    assert_eq!(
+                        holds_for_callgate(&text, false, &other),
+                        Err(NOT_REFUSED_SO),
+                        "{what} as {other:?}: {text}"
+                    );
+                }
             }
         }
+    }
+
+    /// TRU-003 (#756): what the check answers when the cause is missing, each
+    /// way, with exact words: a text with no number a 32-bit float cannot
+    /// hold, one still refused with those numbers made `1.5`, and a refusal
+    /// only callgate's scan gives.
+    #[test]
+    fn tru_003_the_check_says_which_part_of_the_cause_is_missing() {
+        let finite = r#"{"jsonrpc":"2.0","id":1,"result":{"model":"m","role":"assistant","content":{"type":"text","text":"t","annotations":{"priority":0.5}}}}"#;
+        let every = |_: &Value| Some(Refusal::NotFinite);
+        assert_eq!(
+            holds(finite, true, &Refusal::NotFinite, &every),
+            Err(NO_WIDE_NUMBER)
+        );
+        let wide = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"a","arguments":{"n":1e39}}}"#;
+        assert_eq!(
+            holds(wide, true, &Refusal::NotFinite, &every),
+            Err(STILL_REFUSED)
+        );
+        for scan in [
+            Refusal::TooDeep,
+            Refusal::RepeatedKey {
+                key: "a".to_owned(),
+                cut: false,
+            },
+        ] {
+            let only = |_: &Value| Some(scan.clone());
+            assert_eq!(holds(wide, true, &scan, &only), Err(SCAN_ONLY), "{scan:?}");
+        }
+    }
+
+    /// TRU-003 (#756): a key under serde_json's private prefix that is not
+    /// the number key is never held: the parse makes no other (8216934366 on
+    /// #767). The walk refuses one the text held itself, whose value is a
+    /// number of the text; callgate's scan refuses such a text first (#588).
+    #[test]
+    fn tru_003_a_private_key_the_parse_does_not_make_is_not_held() {
+        let held = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"a","arguments":{"k":{"$serde_json::private::x":"1"},"n":1}}}"#;
+        let refusal = Refusal::PrivateKey("$serde_json::private::…");
+        assert_eq!(
+            parsed_refusal_step(&client(held)),
+            Some((refusal.clone(), RefusalStep::Walk)),
+            "{held}"
+        );
+        assert_eq!(
+            holds_for_callgate(held, true, &refusal),
+            Err(OTHER_PRIVATE_KEY),
+            "{held}"
+        );
+    }
+
+    /// A stand-in for a parsed message: the text as a JSON value, written as
+    /// an object with the number key whose value is the text's `write`, of
+    /// the kind its `big` says, and that does not parse with a `1.5` when
+    /// its `strict` is true.
+    struct StandIn(Value);
+
+    impl<'de> serde::Deserialize<'de> for StandIn {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            let value = Value::deserialize(deserializer)?;
+            if value.get("strict") == Some(&Value::Bool(true)) && value.to_string().contains("1.5")
+            {
+                return Err(serde::de::Error::custom("a 1.5"));
+            }
+            Ok(StandIn(value))
+        }
+    }
+
+    impl Serialize for StandIn {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut object = serde_json::Map::new();
+            object.insert(
+                NUMBER.to_owned(),
+                self.0.get("write").cloned().unwrap_or(Value::Null),
+            );
+            object.serialize(serializer)
+        }
+    }
+
+    impl ParsedMessage for StandIn {
+        type Kind = Option<bool>;
+        fn kind(&self) -> Option<bool> {
+            self.0
+                .get("big")
+                .and_then(Value::as_f64)
+                .map(|big| big > 1e30)
+        }
+    }
+
+    /// TRU-003 (#756, 8216934366 on #767): a made key holds only when its
+    /// value is a number of the text, as serde_json reads it. A stand-in
+    /// parse that writes the key with another number is not held.
+    #[test]
+    fn tru_003_a_made_key_holds_only_a_number_of_its_text() {
+        let made = |_: &StandIn| Some(Refusal::PrivateKey(NUMBER));
+        let refusal = Refusal::PrivateKey(NUMBER);
+        assert_eq!(
+            refusal_holds(br#"{"a":1e39,"write":"1e+39"}"#, &refusal, made),
+            Ok(())
+        );
+        assert_eq!(
+            refusal_holds(br#"{"a":1.5,"write":"9.5"}"#, &refusal, made),
+            Err(NO_MADE_KEY)
+        );
+        assert_eq!(
+            refusal_holds(br#"{"a":1.5,"write":1.5}"#, &refusal, made),
+            Err(NO_MADE_KEY)
+        );
+    }
+
+    /// TRU-003 (#756, 8216934366 on #767): with each number a 32-bit float
+    /// cannot hold made `1.5`, the text must parse again, as the same kind of
+    /// message; one that does not parse, or is read as another kind, is not
+    /// held, whatever the function then says. One that stays its kind and is
+    /// no longer refused is held.
+    #[test]
+    fn tru_003_a_float_holds_only_when_the_message_parses_again_as_its_kind() {
+        let wide = |message: &StandIn| {
+            message
+                .0
+                .get("n")
+                .and_then(Value::as_f64)
+                .is_some_and(|n| n > 1e30)
+                .then_some(Refusal::NotFinite)
+        };
+        assert_eq!(
+            refusal_holds(br#"{"n":1e39}"#, &Refusal::NotFinite, wide),
+            Ok(())
+        );
+        assert_eq!(
+            refusal_holds(br#"{"n":1e39,"strict":true}"#, &Refusal::NotFinite, wide),
+            Err(CHANGED_NOT_PARSED)
+        );
+        let big = |message: &StandIn| (message.kind() == Some(true)).then_some(Refusal::NotFinite);
+        assert_eq!(
+            refusal_holds(br#"{"big":1e39}"#, &Refusal::NotFinite, big),
+            Err(CHANGED_KIND)
+        );
     }
 }
