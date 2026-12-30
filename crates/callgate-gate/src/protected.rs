@@ -49,8 +49,10 @@
 //!    lexically to a protected directory or under one: as the kernel
 //!    resolves `..`, and as a URL reader does before it decodes; a relative
 //!    path from the working directory; `~` both as the home and literally.
-//!    Tokens are cut at spaces and separators, at separators only, both
-//!    again but not at `:` (so a URL keeps its scheme), at quotes and
+//!    Tokens are cut at whitespace that is not a control character (a tab
+//!    or a newline stays in its token, to be trimmed at its ends) and
+//!    separators, at separators only, both again but not at `:` (so a URL
+//!    keeps its scheme), at quotes and
 //!    brackets only (as rule 4 cuts), and at each quote mark alone (as a
 //!    JSON or shell reader takes a string out). Each reading and token is
 //!    read as it is; with what a trimming reader drops at either end taken
@@ -63,17 +65,34 @@
 //!    as an absolute path (`file:p/state` is `/p/state`), whole and up to
 //!    its first `?` or `#`. So ` file:p/state/x`, `file:p/state `,
 //!    `"/p/a=b/../state"`, `file:///p/a,b/../state?q` and `//h/p/state` are
-//!    refused from any working directory. A new file with a name that is
-//!    not protected, written into a protected directory by a spelling no
-//!    modelled reader reads, is a documented residual (callgate never
-//!    reads it), as are relocations at run time (#313).
+//!    refused from any working directory.
+//!
+//!    **Words:** a string that is refused is also refused in every longer
+//!    string in which it stands as a word, because each word is also read
+//!    as a string of its own, by every rule. A word is what lies between
+//!    two delimiters, or a delimiter and an end, in the string as it is
+//!    given, before any reading decodes it. Both kinds are read: with
+//!    every whitespace character a delimiter (Python's `split()`, Go's
+//!    `Fields`), and with only space, tab, LF, VT, FF and CR (a shell's and
+//!    C's), so U+00A0, U+0085 and the other Unicode spaces stay inside a
+//!    word of that kind. So in `rm -r /p/a=b/../state`, with a space or a
+//!    tab between its words, the path is read whole.
+//!
+//!    A new file with a name that is not protected, written into a
+//!    protected directory by a spelling no modelled reader reads, is a
+//!    documented residual (callgate never reads it), as are relocations at
+//!    run time (#313). Rule 5 models word splitting, not a shell: in a
+//!    command line it does not read a path behind a delimiter other than
+//!    whitespace that also stands inside the path, nor a shell's escapes,
+//!    joined quotes, globs or expansions.
 //!
 //! 6. **NUL, `?` and `#`:** each reading is also read up to its first NUL,
 //!    as a C reader reads it, and, for rule 5, up to its first `?` or `#`,
 //!    as a URL reader reads it.
 //!
 //! 7. **Bounds:** the work is linear, at most [`MAX_READINGS`] readings of
-//!    each string, so there is no work budget and no refusal for size. A
+//!    each string and of each of its words, so there is no work budget and
+//!    no refusal for size. A
 //!    call whose strings and keys hold over [`OFFLOAD_BYTES`] is checked
 //!    through the host's [`Offload`](crate::Offload), on a thread that may
 //!    block, so it cannot stall the async gate.
@@ -244,7 +263,7 @@ impl ProtectedPaths {
 
     /// Whether any reading of `text` (module docs) names a protected path:
     /// `text` read as one string, or a word of it read as a string of its
-    /// own ([`words`]).
+    /// own (rule 5, `words`).
     pub fn names(&self, text: &str) -> bool {
         if self.is_empty() || text.is_empty() {
             return false;
