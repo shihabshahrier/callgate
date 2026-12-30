@@ -157,8 +157,9 @@ def test_ben_002_the_estimates_count_each_suites_own_tasks() -> None:
 # per key: a round's budget is its real cap.
 LIMITS = {"ANTHROPIC_API_KEY": 200.0, "OPENROUTER_API_KEY": 6.0}
 # The plan per model inside the Anthropic key (8009004697 on #12): Opus 40
-# USD in all, its pilot included; Haiku 15.
-MODEL_LIMITS = {"anthropic/claude-opus-5-6": 40.0, "anthropic/claude-haiku-5-5": 15.0}
+# USD in all, its pilot included; Haiku 27, raised from 15 for BEN-003's two
+# Haiku rounds (8210187941 on #12).
+MODEL_LIMITS = {"anthropic/claude-opus-5-6": 40.0, "anthropic/claude-haiku-5-5": 27.0}
 # A round whose records are committed here has run (the architect commits
 # them after reading them, 8010199063 on #12): it claims what it cost.
 RESULTS = ROUNDS.parent / "results"
