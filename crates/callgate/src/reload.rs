@@ -8,14 +8,13 @@
 //! a writer caught between two writes is not read; then the whole set is
 //! read in one pass, each file's stamp taken on the open file before and
 //! after its bytes and on its path after them, and a stamp that moved
-//! throws the read away for the next poll, as does any file's stamp that
-//! moved before the pass ended. A file whose stamp at its read is not the
-//! one the poll saw throws the read away too, and the next poll starts the
-//! settle again (finding 2 of the read 8233240177). A pass takes a file
-//! only from its own read of it, held against the poll's stamp: a file an
-//! `include` names for the first time ends the pass, is protected and
-//! watched, and is read by a later pass once it has stood still; a watched
-//! file whose read failed fails the pass, and is not read twice
+//! throws the read away for the next poll. A file whose stamp at its read
+//! is not the one the poll saw throws the read away too, and the next poll
+//! starts the settle again (finding 2 of the read 8233240177). A pass takes
+//! a file only from its own read of it, held against the poll's stamp: a
+//! file an `include` names for the first time ends the pass, is protected
+//! and watched, and is read by a later pass once it has stood still; a
+//! watched file whose read failed fails the pass, and is not read twice
 //! (8234966473). A file system whose times are coarse (FAT keeps 2 s, HFS+
 //! 1 s) can hide a second write of the same size in the same tick: so for 2
 //! s after a read that a change prompted, or that found new bytes, the
@@ -554,7 +553,7 @@ impl Watch {
             }
             if let Some(error) = unread.remove(path) {
                 unreadable = true;
-                files.push((path.to_path_buf(), stamps.of_path(path)));
+                files.push((path.to_path_buf(), None));
                 return Err(error);
             }
             first_named.push(path.to_path_buf());
@@ -562,23 +561,12 @@ impl Watch {
                 "named for the first time: it is read once it has stood still",
             ))
         });
-        // The set was read together only if no file's stamp moved before
-        // the pass ended: a writer that changed the main file and then an
-        // included one while the pass read them leaves a pair that was
-        // never on disk at once.
-        let moved = files
-            .iter()
-            .any(|(path, stamp)| stamps.of_path(path) != *stamp);
         // A file an `include` names is protected from the first read that
         // names it, whether or not the read is accepted; so is each file a
         // whole pass was read from, as its links led (8208998803), before
         // what it says is put in force.
         let mut named: Vec<PathBuf> = files.iter().skip(1).map(|(path, _)| path.clone()).collect();
         named.extend(first_named.iter().cloned());
-        if moved {
-            self.protect(target, Vec::new(), named);
-            return Pass::Moved;
-        }
         // An included file that cannot be read fails the pass (rule 2 of
         // 8233327618), named with the file and line `check` gives.
         if unreadable {
