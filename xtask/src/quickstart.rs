@@ -434,8 +434,8 @@ fn pipx_needs(wheels: &Path) -> Result<(), String> {
 /// search list are read before and after, with the environment the xtask
 /// was started with: if they changed, they are put back and the run stops,
 /// so nothing of the account's keychain settings is left changed. Not
-/// timed.
-fn temporary_keychain(home: &Path) -> Result<(), String> {
+/// timed. `program` is `security` (a stand-in in the rows).
+fn temporary_keychain(home: &Path, program: &Path) -> Result<(), String> {
     let keychain = home.join("Library/Keychains/quickstart.keychain-db");
     // The user's keychain preferences (the default, the search list) are
     // kept in `Library/Preferences` under the home, which a new home has
@@ -452,9 +452,9 @@ fn temporary_keychain(home: &Path) -> Result<(), String> {
     // calls below are made with the temporary home, and that they leave
     // the account's settings alone is checked, not assumed (the
     // architect's 8208281087 on #733).
-    let before = account_keychains()?;
-    let changed = set_up(home, &keychain, &path);
-    let after = account_keychains()?;
+    let before = account_keychains(program)?;
+    let changed = set_up(home, &keychain, &path, program);
+    let after = account_keychains(program)?;
     if after != before {
         let (default, list) = &before;
         let mut restore = vec![
@@ -464,12 +464,12 @@ fn temporary_keychain(home: &Path) -> Result<(), String> {
             "-s".into(),
         ];
         restore.extend(quoted_paths(list));
-        let _ = Command::new("security")
+        let _ = Command::new(program)
             .args(&restore)
             .stdin(Stdio::null())
             .output();
         if let Some(default) = quoted_paths(default).first() {
-            let _ = Command::new("security")
+            let _ = Command::new(program)
                 .args(["default-keychain", "-d", "user", "-s", default])
                 .stdin(Stdio::null())
                 .output();
@@ -492,9 +492,9 @@ fn temporary_keychain(home: &Path) -> Result<(), String> {
 /// The account's own `security default-keychain -d user` and
 /// `security list-keychains -d user`, with the environment the xtask was
 /// started with.
-fn account_keychains() -> Result<(String, String), String> {
+fn account_keychains(program: &Path) -> Result<(String, String), String> {
     let read = |args: &[&str]| -> Result<String, String> {
-        let output = Command::new("security")
+        let output = Command::new(program)
             .args(args)
             .stdin(Stdio::null())
             .output()
@@ -522,7 +522,12 @@ fn quoted_paths(text: &str) -> Vec<String> {
 
 /// The five calls that give the temporary home its keychain, and what the
 /// home's own `security` then reads back: its default and its search list.
-fn set_up(home: &Path, keychain: &Path, path: &str) -> Result<(String, String), String> {
+fn set_up(
+    home: &Path,
+    keychain: &Path,
+    path: &str,
+    program: &Path,
+) -> Result<(String, String), String> {
     for args in [
         vec!["create-keychain", "-p", "", path],
         vec!["unlock-keychain", "-p", "", path],
@@ -530,7 +535,7 @@ fn set_up(home: &Path, keychain: &Path, path: &str) -> Result<(String, String), 
         vec!["list-keychains", "-d", "user", "-s", path],
         vec!["default-keychain", "-d", "user", "-s", path],
     ] {
-        let output = security(home, &args)?;
+        let output = security(program, home, &args)?;
         if !output.status.success() {
             return Err(format!(
                 "security {} failed: {}",
@@ -543,7 +548,7 @@ fn set_up(home: &Path, keychain: &Path, path: &str) -> Result<(String, String), 
     // the home's own `security` now sees, and stop before any block when
     // its default is not the new keychain.
     let shown = |args: &[&str]| -> Result<String, String> {
-        let output = security(home, args)?;
+        let output = security(program, home, args)?;
         Ok(format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout).trim(),
@@ -567,8 +572,8 @@ fn set_up(home: &Path, keychain: &Path, path: &str) -> Result<(String, String), 
 
 /// `security <args>` with `HOME` the temporary home, so nothing of the
 /// account's own keychain is read or changed.
-fn security(home: &Path, args: &[&str]) -> Result<std::process::Output, String> {
-    Command::new("security")
+fn security(program: &Path, home: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    Command::new(program)
         .args(args)
         .env_clear()
         .env("HOME", home)
@@ -683,7 +688,7 @@ fn quickstart(
             pipx_needs(wheels)?;
         }
         if secrets == "keychain" && cfg!(target_os = "macos") {
-            temporary_keychain(&home)?;
+            temporary_keychain(&home, Path::new("security"))?;
         }
         let run = Run {
             home: &home,
