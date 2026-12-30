@@ -3166,7 +3166,8 @@ mod tests {
             expanded("$HOME ${not-a-name} ${open").as_deref(),
             Some("$HOME ${not-a-name} ${open")
         );
-        let Err(Failure { code, message }) = expand_with("${UNSET}", "shop", "env", &lookup) else {
+        let Err(Failure { code, message, .. }) = expand_with("${UNSET}", "shop", "env", &lookup)
+        else {
             panic!("an unset variable expanded");
         };
         assert!(
@@ -3256,7 +3257,7 @@ mod tests {
         let refused = |entry: Value| {
             let mut secrets = Names::default();
             match transport("s", "s", &entry, &mut secrets) {
-                Err(Failure { code, message }) => {
+                Err(Failure { code, message, .. }) => {
                     assert_eq!(code, codes::INVALID_SERVER, "{message}");
                     message
                 }
