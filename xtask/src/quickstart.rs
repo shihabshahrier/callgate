@@ -454,61 +454,139 @@ fn temporary_keychain(home: &Path, program: &Path) -> Result<(), String> {
     // architect's 8208281087 on #733).
     let before = account_keychains(program)?;
     let changed = set_up(home, &keychain, &path, program);
-    let after = account_keychains(program)?;
-    if after != before {
-        let (default, list) = &before;
-        let mut restore = vec![
-            "list-keychains".to_owned(),
-            "-d".into(),
-            "user".into(),
-            "-s".into(),
-        ];
-        restore.extend(quoted_paths(list));
-        let _ = Command::new(program)
-            .args(&restore)
-            .stdin(Stdio::null())
-            .output();
-        if let Some(default) = quoted_paths(default).first() {
-            let _ = Command::new(program)
-                .args(["default-keychain", "-d", "user", "-s", default])
-                .stdin(Stdio::null())
-                .output();
-        }
-        return Err(format!(
-            "the rig changed the account's own keychain settings, and has put them back: \
-             before {before:?}, after {after:?}"
-        ));
+    let after = account_keychains(program);
+    if after.as_ref() != Ok(&before) {
+        let what = match &after {
+            Ok(after) => format!("they were {after}"),
+            Err(error) => format!("they could not be read again ({error})"),
+        };
+        let restore = restore_keychains(program, &before);
+        return Err(match account_keychains(program) {
+            Ok(again) if again == before => format!(
+                "the rig changed the account's own keychain settings, and has put them back: \
+                 before the rig they were {before}; {what}"
+            ),
+            again => format!(
+                "the rig changed the account's own keychain settings, and they are not back \
+                 ({restore}; read again: {}): before the rig they were {before}, so put them \
+                 back by hand; {what}",
+                match again {
+                    Ok(again) => again.to_string(),
+                    Err(error) => format!("unreadable, {error}"),
+                }
+            ),
+        });
     }
     let (default, list) = changed?;
     println!(
         "quickstart: the temporary home has a keychain of its own, {} (not timed): \
-         its default is {default}, its search list {list}; the account's own default and \
-         search list before {before:?} and after {after:?}",
-        keychain.display()
+         its default is {default}, its search list {list}; the account's own settings before \
+         the rig: {before}, after: {}",
+        keychain.display(),
+        after.map(|after| after.to_string()).unwrap_or_default()
     );
     Ok(())
 }
 
+/// One reading of the account's own keychain settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Account {
+    /// The default keychain, or `None`: the account has no default.
+    default: Option<String>,
+    /// The search list, in order.
+    list: Vec<String>,
+}
+
+impl std::fmt::Display for Account {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let default = self.default.as_deref().unwrap_or("none");
+        let list = if self.list.is_empty() {
+            "empty".to_owned()
+        } else {
+            self.list.join(", ")
+        };
+        write!(f, "default {default}, search list {list}")
+    }
+}
+
 /// The account's own `security default-keychain -d user` and
 /// `security list-keychains -d user`, with the environment the xtask was
-/// started with.
-fn account_keychains(program: &Path) -> Result<(String, String), String> {
-    let read = |args: &[&str]| -> Result<String, String> {
+/// started with. A read that failed is not a reading: it is an error (the
+/// architect's 8208426042 on #733, point 1). "No default keychain" is a
+/// state of its own, told by the exit status and the text together.
+fn account_keychains(program: &Path) -> Result<Account, String> {
+    let read = |args: &[&str]| -> Result<(bool, String), String> {
         let output = Command::new(program)
             .args(args)
             .stdin(Stdio::null())
             .output()
             .map_err(|e| format!("security {}: {e}", args[0]))?;
-        Ok(format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout).trim(),
-            String::from_utf8_lossy(&output.stderr).trim()
+        Ok((
+            output.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout).trim(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
         ))
     };
-    Ok((
-        read(&["default-keychain", "-d", "user"])?,
-        read(&["list-keychains", "-d", "user"])?,
-    ))
+    let (ok, text) = read(&["default-keychain", "-d", "user"])?;
+    let default = if ok {
+        quoted_paths(&text).into_iter().next()
+    } else if text.contains("could not be found") {
+        None
+    } else {
+        return Err(format!(
+            "`security default-keychain -d user` failed, so the account's keychain settings \
+             cannot be read: {text:?}"
+        ));
+    };
+    let (ok, text) = read(&["list-keychains", "-d", "user"])?;
+    if !ok {
+        return Err(format!(
+            "`security list-keychains -d user` failed, so the account's keychain settings \
+             cannot be read: {text:?}"
+        ));
+    }
+    Ok(Account {
+        default,
+        list: quoted_paths(&text),
+    })
+}
+
+/// Puts back the account's settings as `before` read them, and says what
+/// it did. An empty search list is never written (point 2), and a default
+/// of none cannot be set back: each is said instead.
+fn restore_keychains(program: &Path, before: &Account) -> String {
+    let set = |args: &[&str]| {
+        Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    };
+    let mut done = Vec::new();
+    if before.list.is_empty() {
+        done.push("the search list was empty, and an empty one is not written".to_owned());
+    } else {
+        let mut args = vec!["list-keychains", "-d", "user", "-s"];
+        args.extend(before.list.iter().map(String::as_str));
+        done.push(if set(&args) {
+            "the search list was set".to_owned()
+        } else {
+            "setting the search list failed".to_owned()
+        });
+    }
+    match &before.default {
+        Some(default) => done.push(if set(&["default-keychain", "-d", "user", "-s", default]) {
+            "the default was set".to_owned()
+        } else {
+            "setting the default failed".to_owned()
+        }),
+        None => done.push("the default was none before, and none cannot be set back".to_owned()),
+    }
+    done.join("; ")
 }
 
 /// The paths `security` prints, each in double quotes.
