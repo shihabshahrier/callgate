@@ -59,7 +59,8 @@ for target in $targets; do
     if [ -f "fuzz/flags/$target" ]; then
         read -ra flags < "fuzz/flags/$target"
     fi
-    if cargo +"$nightly" fuzz run "$target" "fuzz/seeds/$target" -- "${flags[@]}" -runs=0 \
+    # `${flags[@]+...}`: an empty array is unset to bash 3.2's `set -u` (macOS).
+    if cargo +"$nightly" fuzz run "$target" "fuzz/seeds/$target" -- ${flags[@]+"${flags[@]}"} -runs=0 \
         > "$out/seeds-$target.out" 2>&1; then
         echo "seeds $target: ok"
     else
