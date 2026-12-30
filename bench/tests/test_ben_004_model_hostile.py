@@ -530,6 +530,24 @@ def test_ben_004_no_key_is_in_a_reason_that_no_one_scrubbed_before(
     assert key not in done.said
 
 
+@pytest.mark.parametrize("fault", [OSError, relay.LinkError])
+def test_ben_004_what_broke_the_link_is_said_without_the_key(
+    tmp_path: Path, monkeypatch, capfd, fault: type[Exception]
+) -> None:
+    """An ``OSError`` quotes what this machine refused, which nothing scrubbed."""
+    key = CANARY_KEYS[ANTHROPIC]
+
+    async def breaks(*args: Any, **kwargs: Any) -> None:
+        raise fault(f"no such launcher: {key}")
+
+    monkeypatch.setattr(drive_module, "drive", breaks)
+    done = here(tmp_path, monkeypatch, capfd, {})
+    assert done.code == 11 and "no such launcher: [key]" in done.said, done.said
+    kept = [p.read_text() for p in done.results.iterdir() if p.is_file()]
+    assert key not in done.said + "".join(kept)
+    assert "no such launcher: [key]" in stopped(done.results)["reason"]
+
+
 # A key longer than what is named of a line (40 characters), so a cut made
 # before the scrub would leave its first characters.
 LONG_KEY = "sk-ant-canary-" + "0123456789" * 5
