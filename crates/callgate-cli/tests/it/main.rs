@@ -75,6 +75,7 @@ mod position_redaction;
 mod presets;
 mod progress;
 #[cfg(unix)]
+mod prompts;
 mod protected_paths;
 mod protocol_version;
 #[cfg(target_os = "linux")]

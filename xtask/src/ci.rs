@@ -188,6 +188,16 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
             None,
             &[],
         ),
+        // Each target once over its own seeds, one line a target (H11 of the
+        // Phase 2 gate, 8182336143 on #744).
+        command(
+            "fuzz build: every fuzz target runs once over its seeds",
+            minutes(40),
+            "scripts/fuzz-seeds.sh",
+            &["nightly-2026-10-31"],
+            None,
+            &[],
+        ),
         // `CI` makes insta behave as on CI (it never writes snapshot files);
         // `RUST_BACKTRACE` is set as `ci.yml` sets it. Its tests, doctests
         // among them, start workers (EXE-003, #422). On GitHub's runners the
@@ -414,6 +424,14 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         "dco: test the hosted nightly's quiet fuzz run",
         minutes(5),
         "scripts/hosted-fuzz.test.sh",
+        &[],
+        None,
+        &[],
+    ));
+    steps.push(command(
+        "dco: test the pass's run of every fuzz target over its seeds",
+        minutes(5),
+        "scripts/fuzz-seeds.test.sh",
         &[],
         None,
         &[],

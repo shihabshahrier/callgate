@@ -455,25 +455,44 @@ impl<R: AsyncRead + Unpin> AsyncRead for Lines<R> {
 }
 
 /// What the reader does with `bytes`, its lines bounded at `bound` bytes
-/// with their `\n`: the bytes it passes on, and each answer over the bound
-/// with the index of its line. For the fuzz target
-/// (`fuzz/fuzz_targets/stdio_line_scan.rs`).
-pub fn scan_lines(bytes: &[u8], bound: usize) -> (Vec<u8>, Vec<(usize, RequestId)>) {
+/// with their `\n`: the bytes it passes on, each answer over the bound with
+/// the index of its line, and each refused line (a repeated key, or nesting
+/// too deep: #336, F4 of the review of #339) with the index of its line and
+/// its id when it is an answer, which fails its request as an answer over
+/// the bound does. A line is reported at most once, as an answer or as a
+/// refusal. For the fuzz target (`fuzz/fuzz_targets/stdio_line_scan.rs`).
+pub fn scan_lines(bytes: &[u8], bound: usize) -> ScannedLines {
     let mut scan = LineScan::new(bound);
     let mut line = 0;
-    let mut passed = Vec::with_capacity(bytes.len());
-    let mut answers = Vec::new();
+    let mut scanned = ScannedLines {
+        passed: Vec::with_capacity(bytes.len()),
+        answers: Vec::new(),
+        refused: Vec::new(),
+    };
     for &byte in bytes {
         let (pass, seen) = scan.byte(byte);
-        passed.extend(pass);
-        if let Some(Seen::Answer(id)) = seen {
-            answers.push((line, id));
+        scanned.passed.extend(pass);
+        match seen {
+            Some(Seen::Answer(id)) => scanned.answers.push((line, id)),
+            Some(Seen::Refused { id, .. }) => scanned.refused.push((line, id)),
+            _ => {}
         }
         if byte == b'\n' {
             line += 1;
         }
     }
-    (passed, answers)
+    scanned
+}
+
+/// What [`scan_lines`] gives.
+#[derive(Debug)]
+pub struct ScannedLines {
+    /// The bytes passed on to rmcp.
+    pub passed: Vec<u8>,
+    /// Each answer over the bound: its line's index, and its id.
+    pub answers: Vec<(usize, RequestId)>,
+    /// Each refused line: its index, and its id when it is an answer.
+    pub refused: Vec<(usize, Option<RequestId>)>,
 }
 
 /// Longest key, in its JSON form, read at the top of a message: enough for
@@ -481,6 +500,15 @@ pub fn scan_lines(bytes: &[u8], bound: usize) -> (Vec<u8>, Vec<(usize, RequestId
 const MAX_KEY: usize = 48;
 /// Longest `id` value, in its JSON form, read.
 const MAX_ID: usize = 256;
+
+/// Whether the scan reads an `id` whose JSON form, as written, is `form`:
+/// it keeps at most [`MAX_ID`] bytes of it, and a longer one is no id
+/// callgate sends, so the scan drops it. For the fuzz target
+/// (`fuzz/fuzz_targets/stdio_line_scan.rs`), so it leaves such an id out by
+/// the scan's own limit (H11 of the Phase 2 gate, 8182336143 on #744).
+pub fn keeps_id(form: &[u8]) -> bool {
+    form.len() <= MAX_ID
+}
 
 /// Where the scan is in a message's top-level object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -861,7 +889,7 @@ mod tests {
         let mut bytes = line.to_vec();
         bytes.push(b'\n');
         scan_lines(&bytes, bound)
-            .1
+            .answers
             .into_iter()
             .map(|(_, id)| id)
             .collect()
@@ -1005,8 +1033,13 @@ mod tests {
         stream.push(b'\n');
         stream.extend(&short);
         stream.push(b'\n');
-        let (passed, answers) = scan_lines(&stream, BOUND);
+        let ScannedLines {
+            passed,
+            answers,
+            refused,
+        } = scan_lines(&stream, BOUND);
         assert!(answers.is_empty(), "{answers:?}");
+        assert!(refused.is_empty(), "{refused:?}");
         let lines: Vec<&[u8]> = passed.split_inclusive(|b| *b == b'\n').collect();
         assert_eq!(lines.len(), 2, "{passed:?}");
         assert_eq!(lines[0].len(), BOUND);
@@ -1016,6 +1049,80 @@ mod tests {
         let mut scan = LineScan::new(BOUND);
         let dropped: Vec<Seen> = stream.iter().filter_map(|&b| scan.byte(b).1).collect();
         assert_eq!(dropped, [Seen::Dropped(long.len() + 1)]);
+    }
+
+    /// A refused line (a repeated key, #336) is given with its id when it is
+    /// an answer, so its request fails at once, and is never reported as an
+    /// answer too; an answer over the bound whose repeated key comes after
+    /// the cut is an answer only (H11 of the Phase 2 gate, 8179914587 on
+    /// #206). The first line is the fuzz target's seed
+    /// `refused_line_over_bound`: over its bound of 80 bytes, with the key
+    /// repeated before the cut.
+    #[test]
+    fn tru_003_scan_lines_gives_each_refused_line_once_with_its_id() {
+        let seed: &[u8] = br#"{"jsonrpc":"2.0","id":7,"result":{"content":[{"text":"text","text":"long long long"}]}}"#;
+        assert!(seed.len() + 1 > 80);
+        let refused_within = br#"{"jsonrpc":"2.0","id":"s","result":{"a":1,"a":2}}"#;
+        let notice = br#"{"jsonrpc":"2.0","method":"m","params":{"a":1,"a":2}}"#;
+        for (bound, line, id) in [
+            (80, seed, Some(RequestId::Number(7))),
+            (
+                BOUND,
+                &refused_within[..],
+                Some(RequestId::String("s".into())),
+            ),
+            (BOUND, &notice[..], None),
+        ] {
+            let ScannedLines {
+                answers, refused, ..
+            } = scan_lines(&[line, b"\n"].concat(), bound);
+            assert!(answers.is_empty(), "{answers:?}");
+            assert_eq!(refused, [(0, id)]);
+        }
+        let cut_first = br#"{"jsonrpc":"2.0","id":9,"result":{"a":"0123456789abcdef","a":1}}"#;
+        let ScannedLines {
+            answers, refused, ..
+        } = scan_lines(&[&cut_first[..], b"\n"].concat(), 40);
+        assert_eq!(answers, [(0, RequestId::Number(9))]);
+        assert!(refused.is_empty(), "{refused:?}");
+    }
+
+    /// The scan reads an `id` of at most [`MAX_ID`] bytes in its JSON form
+    /// and drops a longer one, as [`keeps_id`] says: a whole answer over the
+    /// bound whose id is at the limit is given with its id, as an answer or
+    /// as a refused line; one byte longer, it is neither an answer nor a
+    /// refusal with an id (8182336143 on #744). The fuzz target's seed
+    /// `answer_id_over_scan_limit` is the answer one byte longer.
+    #[test]
+    fn tru_003_scan_lines_keeps_an_id_up_to_the_scans_limit() {
+        for chars in [MAX_ID - 2, MAX_ID - 1] {
+            let text = "a".repeat(chars);
+            let form = format!("{text:?}");
+            assert_eq!(form.len(), chars + 2);
+            let kept = form.len() <= MAX_ID;
+            assert_eq!(keeps_id(form.as_bytes()), kept, "{} bytes", form.len());
+            let id = kept.then(|| RequestId::String(text.as_str().into()));
+            let answer = format!(r#"{{"jsonrpc":"2.0","id":{form},"result":{{}}}}"#);
+            // The key repeats before the bound: the line is refused, and the
+            // id after it is still read.
+            let refused_line = format!(r#"{{"jsonrpc":"2.0","result":1,"result":2,"id":{form}}}"#);
+            for line in [&answer, &refused_line] {
+                assert!(line.len() + 1 > 80);
+            }
+            let ScannedLines {
+                answers, refused, ..
+            } = scan_lines(format!("{answer}\n").as_bytes(), 80);
+            assert!(refused.is_empty(), "{refused:?}");
+            match &id {
+                Some(id) => assert_eq!(answers, [(0, id.clone())]),
+                None => assert!(answers.is_empty(), "{answers:?}"),
+            }
+            let ScannedLines {
+                answers, refused, ..
+            } = scan_lines(format!("{refused_line}\n").as_bytes(), 80);
+            assert!(answers.is_empty(), "{answers:?}");
+            assert_eq!(refused, [(0, id.clone())]);
+        }
     }
 
     #[tokio::test]

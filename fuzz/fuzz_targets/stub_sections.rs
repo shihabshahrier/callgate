@@ -15,9 +15,14 @@
 //! `{"tools": [[<tool>, <quarantined>], …], "notes": [<note or null>, …],
 //! "lock": <text or null>}`, where a note is `{"sentence", "tag",
 //! "direct_only", "observed": {"schema", "results", "past_bound"} or null}`
-//! and the notes go to the offered tools in order. A server name `serve`
-//! would refuse, and a tool rmcp does not read, are left out, as `serve`
-//! leaves them out.
+//! and the notes go to the offered tools in order. A tool rmcp does not
+//! read is left out, as `serve` leaves it out. A server name the config
+//! refuses is left out by the config's own check,
+//! `callgate::config::server_name_refusals`: its characters or length, a
+//! `__`, a reserved module, or the identifier of an earlier server in the
+//! input's order (`from` and `from_` are both `from_`). No config `serve`
+//! loads holds such a name, and two servers with one identifier would give
+//! one section (H11 of the Phase 2 gate, 8179914587 on #206).
 #![no_main]
 
 use std::collections::BTreeMap;
@@ -29,9 +34,6 @@ use libfuzzer_sys::fuzz_target;
 use rmcp::model::Tool;
 use serde::Deserialize;
 use serde_json::Value;
-
-/// Longest server name `serve` takes (`config.rs`, `MAX_SERVER_NAME`).
-const MAX_SERVER_NAME: usize = 64;
 
 #[derive(Deserialize)]
 struct Server {
@@ -64,24 +66,16 @@ struct ObservedInput {
     past_bound: bool,
 }
 
-/// A server name `serve` takes (`config.rs`, `is_name`): letters, digits,
-/// `_` and `-`, at most [`MAX_SERVER_NAME`] of them.
-fn server_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= MAX_SERVER_NAME
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-}
-
 fuzz_target!(|data: &[u8]| {
     let Ok(servers) = serde_json::from_slice::<BTreeMap<String, Server>>(data) else {
         return;
     };
+    let names: Vec<&str> = servers.keys().map(String::as_str).collect();
+    let refusals = callgate::config::server_name_refusals(&names);
     let mut stubs = String::new();
     let mut written = 0;
-    for (server, input) in &servers {
-        if !server_name(server) {
+    for ((server, input), refused) in servers.iter().zip(&refusals) {
+        if !refused.is_empty() {
             continue;
         }
         let listed: Vec<(Tool, bool)> = input
