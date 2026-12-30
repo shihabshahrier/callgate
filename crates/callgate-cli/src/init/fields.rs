@@ -1616,6 +1616,47 @@ mod tests {
         }
     }
 
+    /// CON-002: every byte the expanders build for one client file counts
+    /// toward the file's bound, 64 MiB: fields of 63,000 bytes each, within
+    /// their own bound, expanded through one file's `InFile`, are refused
+    /// once their text passes it, for Claude Code's `${VAR}`, VS Code's
+    /// `${env:VAR}` and the Copilot file's `${VAR}` and `$COPILOT_MCP_VAR`.
+    #[test]
+    fn con_002_each_expander_counts_its_text_toward_the_files_bound() {
+        let value = "v".repeat(7000);
+        let lookup =
+            |name: &str| (name == "LONG" || name == "COPILOT_MCP_LONG").then(|| value.clone());
+        let vscode = Vscode {
+            workspace: None,
+            home: PathBuf::from("/h"),
+            lookup: &lookup,
+        };
+        let claude = Claude(&lookup);
+        let copilot = Copilot(&lookup);
+        let cases: [(&str, &dyn Variables, String); 4] = [
+            ("Claude Code", &claude, "${LONG}".repeat(9)),
+            ("VS Code", &vscode, "${env:LONG}".repeat(9)),
+            ("Copilot ${…}", &copilot, "${LONG}".repeat(9)),
+            ("Copilot $…", &copilot, "$COPILOT_MCP_LONG ".repeat(9)),
+        ];
+        for (client, variables, field) in cases {
+            let expansion = Expansion::new(None);
+            let file = InFile {
+                variables,
+                expansion: &expansion,
+            };
+            let refused = (0..1200).find_map(|_| {
+                file.expand(&field, "s", "args", false)
+                    .err()
+                    .map(|failure| failure.message)
+            });
+            let Some(message) = refused else {
+                panic!("{client}: 1,200 fields of 63,000 bytes were not refused");
+            };
+            assert!(message.contains("64 MiB"), "{client}: {message}");
+        }
+    }
+
     #[test]
     fn con_002_vscode_variables_expand_or_stop_the_import() {
         let lookup = |name: &str| (name == "REGION").then(|| "bd".to_owned());
