@@ -8,14 +8,24 @@
 //! row there runs over generated spellings too, read from the working
 //! directory `/p`. Any text must be judged without a panic, the same way
 //! twice; whenever a reader reaches a protected file, a protected
-//! directory or a process file, the gate refuses. Through JSON arguments,
-//! what `named_in` reports is a string `names` refuses.
+//! directory or a process file, the gate refuses. A string `names` refuses
+//! is refused where it stands as a word: each of the text's first 16 words
+//! of each kind (split at every whitespace character, and at the six ASCII
+//! ones alone) that `names` refuses means the text is refused, with no
+//! reader model in it. Through JSON arguments, what `named_in` reports is a
+//! string `names` refuses.
 #![no_main]
 
 use callgate_gate::ProtectedPaths;
 use libfuzzer_sys::fuzz_target;
 
 const CWD: &str = "/p";
+
+/// The delimiters of a shell's and C's words: space, tab, LF, VT, FF, CR.
+const ASCII_WHITESPACE: [char; 6] = [' ', '\t', '\n', '\u{b}', '\u{c}', '\r'];
+
+/// How many words of each kind are checked.
+const WORDS: usize = 16;
 
 #[path = "../../crates/callgate-gate/tests/it/protected_readers/readers.rs"]
 mod readers;
@@ -41,6 +51,18 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(named, paths.names(text), "{text:?}");
     if readers::oracle(text, CWD) {
         assert!(named, "a reader opens a protected path with {text:?}");
+    }
+    let unicode = text.split(char::is_whitespace);
+    let ascii = text.split(ASCII_WHITESPACE);
+    for word in (unicode.filter(|word| !word.is_empty()).take(WORDS))
+        .chain(ascii.filter(|word| !word.is_empty()).take(WORDS))
+    {
+        if paths.names(word) {
+            assert!(
+                named,
+                "{word:?} is refused, and not {text:?} it is a word of"
+            );
+        }
     }
     if let Ok(arguments) = serde_json::from_str::<serde_json::Value>(text) {
         if let Some(found) = paths.named_in(&arguments) {
