@@ -11,6 +11,8 @@ Some keys are accepted so that configs written for later phases load today, but 
 - **Secret references** are `secret:<name>`, where a name is 1 to 64 characters of `a-z`, `0-9`, `_`, `.` and `-`, starting with a letter or a digit. The value comes from the `[secrets]` store when the server starts (data.md, "Secrets").
 - **Labels** are `untrusted`, `private`, `write`, `egress`, `public` and `destructive`, and any name declared in `[label_kinds]`. A label name is a lower-case letter, then up to 31 lower-case letters, digits, `_` and `-`.
 
+**What reloads while `serve` runs** (GAT-009; gate.md, "Reload"): `[policy]`, `[[rule]]`, `[[label]]`, `[label_kinds]` and `include`, in the main file and in every included file, seen within about half a second of a write. A change to any other key is not applied: `serve` logs at `warn` that it needs a restart, naming the sections, and goes on with what it started with.
+
 ## Top level
 
 | Key | Type | Default | Values | Notes |
