@@ -27,12 +27,18 @@ pub(super) fn warning(label: impl Display, text: &str) {
 /// The failure that ends `init`, on stderr: its message, then each of
 /// `lines` on a line of its own, indented, each escaped on its own.
 pub(super) fn failure(label: impl Display, message: &str, lines: &[String]) {
+    errln!("callgate init: {label}: {}", failure_text(message, lines));
+}
+
+/// [`failure`]'s text after its label: the message and each line, each
+/// escaped on its own, the lines on lines of their own, indented.
+fn failure_text(message: &str, lines: &[String]) -> String {
     let mut out = escape::line(message);
     for line in lines {
         out.push_str("\n  ");
         out.push_str(&escape::line(line));
     }
-    errln!("callgate init: {label}: {out}");
+    out
 }
 
 /// The `--json` document on stdout.
