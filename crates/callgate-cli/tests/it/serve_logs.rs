@@ -681,20 +681,22 @@ async fn crd_003_serve_logs_are_redacted() {
 /// all-digit secret is the string of that secret's marker, so the line is
 /// still one JSON object; any other number, and a boolean, stays what it is.
 /// The test hook logs one event for each kind of number, so each row fails
-/// on its own kind alone.
+/// on its own kind alone. With leading zeros the secret stands in no number
+/// as it is written, so only its value finds it (`Redactor::redact_json`).
 #[rstest::rstest]
-#[case::unsigned("unsigned", json!(7))]
-#[case::signed("signed", json!(-7))]
-#[case::floating("floating", json!(1.5))]
+#[case::unsigned("unsigned", "4111111111111111", json!(7))]
+#[case::signed("signed", "4111111111111111", json!(-7))]
+#[case::floating("floating", "4111111111111111", json!(1.5))]
+#[case::by_value("unsigned", "0004111111111111", json!(7))]
 #[tokio::test]
 async fn crd_003_a_json_log_lines_number_that_holds_a_secret_is_its_marker(
     #[case] kind: &str,
+    #[case] secret: &str,
     #[case] other: Value,
 ) {
-    const DIGITS: &str = "4111111111111111";
     let setup = setup(vec![]);
     let env = [
-        ("CALLGATE_SECRET_ECHO_TOKEN", DIGITS),
+        ("CALLGATE_SECRET_ECHO_TOKEN", secret),
         ("CALLGATE_TEST_LOG", "numbers"),
     ];
     let session = setup.serve(&["--json"], &env).await;
@@ -705,7 +707,8 @@ async fn crd_003_a_json_log_lines_number_that_holds_a_secret_is_its_marker(
     let [line] = lines.as_slice() else {
         panic!("{} lines from the test hook, not 1:\n{stderr}", lines.len());
     };
-    assert!(!line.contains(&DIGITS[..8]), "the secret's digits: {line}");
+    let digits = secret.trim_start_matches('0');
+    assert!(!line.contains(&digits[..8]), "the secret's digits: {line}");
     let record: Value = serde_json::from_str(line)
         .unwrap_or_else(|error| panic!("the line is not JSON ({error}): {line}"));
     assert_eq!(record["held"], json!(REDACTED), "{line}");
