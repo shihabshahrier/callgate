@@ -744,6 +744,25 @@ async fn crd_003_every_value_of_a_json_log_line_goes_by_the_one_rule(
     assert_eq!(record["flag"], json!(true), "{record}");
 }
 
+/// #774, criterion 7: a list or an object that a field prints, with the
+/// secret in one of its numbers as it is written. The redaction as text
+/// comes first and puts the marker in without quotes, so the field is one
+/// string that holds it. The line is still JSON.
+#[rstest::rstest]
+#[case::array("array", format!("[{REDACTED}]"), json!([7]))]
+#[case::object("object", format!(r#"{{"n":{REDACTED}}}"#), json!({"n": 7}))]
+#[tokio::test]
+async fn crd_003_a_printed_list_with_a_secret_as_written_is_one_string(
+    #[case] kind: &str,
+    #[case] held: String,
+    #[case] other: Value,
+) {
+    let record = numbers_record(kind, "4111111111111111").await;
+    assert_eq!(record["held"], json!(held), "{record}");
+    assert_eq!(record["other"], other, "{record}");
+    assert_eq!(record["flag"], json!(true), "{record}");
+}
+
 /// #774, criterion 7: what a `?` or `%` field prints is redacted as text
 /// before it is read as JSON. A secret that is JSON itself, such as a
 /// service account's key, would else be read as an object and written

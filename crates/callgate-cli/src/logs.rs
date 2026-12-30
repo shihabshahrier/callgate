@@ -12,7 +12,10 @@
 //!   never colored. Otherwise lines are text, colored per `--color`.
 //!   On a JSON line every value is redacted by the rule of all the JSON
 //!   callgate shows (`Redactor::redact_json`): a number that holds a secret
-//!   is the string of the secret's marker, so the line is still JSON (#774).
+//!   is the string of the secret's marker, so the line is still JSON. A list
+//!   or an object that a field prints stays one when only a number's value
+//!   shows the secret; with the secret in one of its numbers as written, it
+//!   is kept as one string with the marker in it (#774).
 //! - A secret that only the whole line holds, and no one value of it, is
 //!   redacted all the same, last, with its marker where it stood. A `--json`
 //!   line may then not parse: the secret comes before the line's shape
@@ -290,7 +293,10 @@ impl<'r> Fields<'r> {
     /// Keeps `value`, whatever its kind, redacted by the rule of all the
     /// JSON callgate shows: a number that holds a secret, on its own or in
     /// an array or object, and a string that is wholly such a number, is the
-    /// string of the secret's marker (#774).
+    /// string of the secret's marker (#774). An array or object is one here
+    /// only if `record_debug` could still read it as JSON: with the secret
+    /// in one of its numbers as written, it comes as one string that holds
+    /// the marker.
     fn put(&mut self, field: &Field, value: &Value) {
         let value = self.redaction.redact_json(value);
         if field.name() == "message" {
