@@ -23,10 +23,11 @@
 //!    struct field named `params`, JSON-RPC's own key), is also written,
 //!    read back and written again, and refused when the two writings
 //!    differ: the `null` reads back as no value and is then left out. Any
-//!    other answer is not: its own types are walked, a large one is not
-//!    written twice more, and rmcp's reading of some answers does not
-//!    survive a second reading (a `ttlMs` past `u64`, as `catalog_cache`'s
-//!    rows send), which would refuse them wrongly.
+//!    other answer is not: its own types are walked, so a large one is not
+//!    written twice more. The writings are compared as text: a round trip
+//!    through `serde_json::Value` changes a number that does not fit 64 bits
+//!    (a `ttlMs` past `u64`, as `catalog_cache`'s rows send), and refused
+//!    such answers wrongly before (07a8992b).
 
 use std::cell::Cell;
 use std::fmt;
@@ -55,8 +56,7 @@ use serde::ser;
 ///   whose struct has a `params` field), the message's round trip: written,
 ///   read back and written again, it differs, or does not read back. An
 ///   answer with no such request is not written again: its own types are
-///   walked, and rmcp's reading of some answers does not survive a second
-///   reading, which would refuse them wrongly.
+///   walked, so a large answer is not written twice more.
 ///
 /// `None` when nothing refuses it.
 pub fn parsed_refusal<Req, Resp, Noti>(message: &JsonRpcMessage<Req, Resp, Noti>) -> Option<Refusal>
