@@ -3,13 +3,16 @@
 //!
 //! The steps come from README.md's `## Quickstart` section, not from a copy:
 //! each line of a `sh` block runs through `sh -c` exactly as the README
-//! writes it, in order, on a scratch HOME (Linux paths, as the README's
-//! commands use), with this build's `callgate` first on `PATH`. The
-//! `toml` block is the rule a user adds to the config. Between them, the
-//! test does only what the README's prose tells the user to do:
+//! writes it, in order, on a scratch HOME, with this build's `callgate`
+//! first on `PATH`. A `case … esac`, a `for … done` and a here-document
+//! (the rule a user adds to the config) each run as one command. The
+//! config directory is the one the README's `case` block chooses on Linux,
+//! given to each step as `dir` (#693: the quickstart's blocks run as written
+//! on Linux and macOS). Between them, the test does only what the README's
+//! prose tells the user to do:
 //!
-//! - the install block (`git clone`, `cargo install`) is not run: the
-//!   binaries are this build's;
+//! - the install block (`pipx install`) is not run: the binaries are this
+//!   build's;
 //! - the keychain `init` is not run: the scratch machine has no keychain,
 //!   and the README's `--secrets file` path follows it;
 //! - "`init` then lists the lines to add ... and stops; add them and run it
@@ -18,7 +21,14 @@
 //!   block adds the journal key's);
 //! - "Restart the client": the client entry `init` wrote is started as the
 //!   client would, and one call goes through it;
-//! - `runs show <ID>` gets the id `runs list --json` gives.
+//! - `runs show <ID>`, which the README names after its last block, runs
+//!   with the id `runs list --json` gives, as the prose says to (the
+//!   architect's source read of e7f53fea, 8181428499, point 4).
+//!
+//! The config directory is the one the `case` block chooses on the system
+//! the row runs on: so on macOS, where it is also the journal's directory,
+//! the row holds that the page leaves it the user's alone (point 6 of
+//! 8181741435).
 //!
 //! The client is Claude Code, whose one server is a testkit mock named
 //! `github` with the README rule's tools; its token is a literal in the
@@ -55,10 +65,61 @@ const CHECKS: [&str; 6] = [
     "client_wiring",
 ];
 
-/// One fenced block of the quickstart.
+/// One fenced block of the quickstart, with the `<!-- quickstart: … -->`
+/// mark on the line before it, if it has one.
 struct Block {
     lang: String,
     lines: Vec<String>,
+    mark: Option<String>,
+}
+
+/// The system a row runs on, as the README's `doctor` mark names it.
+fn this_system() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    }
+}
+
+/// The checks the `doctor` mark of `block` says print `warn` on `system`;
+/// every other check prints `ok` (the architect's 8213041330 on #733: one
+/// statement, which `cargo xtask quickstart` reads too). A block with no
+/// `doctor` mark, or one that is not in the mark's form, fails the row.
+fn doctor_warns(block: &Block, system: &str) -> Vec<String> {
+    let mark = block
+        .mark
+        .as_deref()
+        .filter(|mark| *mark == "doctor" || mark.starts_with("doctor "))
+        .unwrap_or_else(|| {
+            fail(
+                "callgate doctor",
+                "its block has no `doctor` mark saying what it prints",
+                "",
+            )
+        });
+    let mut warns = Vec::new();
+    for part in mark.split_whitespace().skip(1) {
+        let (named, checks) = part
+            .split_once('=')
+            .unwrap_or_else(|| fail("callgate doctor", "a `doctor` mark not in its form", mark));
+        for check in checks.split(',') {
+            let check = check
+                .strip_prefix("warn:")
+                .filter(|check| CHECKS.contains(check))
+                .unwrap_or_else(|| {
+                    fail(
+                        "callgate doctor",
+                        "a `doctor` mark not in its form, or naming a check doctor does not have",
+                        mark,
+                    )
+                });
+            if named == system {
+                warns.push(check.to_owned());
+            }
+        }
+    }
+    warns
 }
 
 /// The fenced blocks of README.md's `## Quickstart` section, in order.
@@ -73,9 +134,15 @@ fn quickstart() -> Vec<Block> {
         .find("\n## ")
         .map_or(section.len(), |at| at + 1);
     let mut blocks = Vec::new();
+    let mut mark = None;
     let mut lines = section[..end].lines();
     while let Some(line) = lines.next() {
         let Some(lang) = line.trim().strip_prefix("```") else {
+            mark = line
+                .trim()
+                .strip_prefix("<!-- quickstart:")
+                .and_then(|rest| rest.strip_suffix("-->"))
+                .map(|rest| rest.trim().to_owned());
             continue;
         };
         let mut body = Vec::new();
@@ -88,6 +155,7 @@ fn quickstart() -> Vec<Block> {
         blocks.push(Block {
             lang: lang.trim().to_owned(),
             lines: body,
+            mark: mark.take(),
         });
     }
     blocks
@@ -164,8 +232,32 @@ impl Machine {
         }
     }
 
-    /// `~/` in a README path, on this machine.
+    /// The config directory the README's `case` block chooses on this
+    /// system.
+    fn dir(&self) -> PathBuf {
+        if cfg!(target_os = "macos") {
+            self.home.join("Library/Application Support/callgate")
+        } else {
+            self.home.join(".config/callgate")
+        }
+    }
+
+    /// callgate's data directory, where the journal is: on macOS the config
+    /// directory itself.
+    fn data(&self) -> PathBuf {
+        if cfg!(target_os = "macos") {
+            self.dir()
+        } else {
+            self.home.join(".local/share/callgate")
+        }
+    }
+
+    /// `~/` or `"$dir/…"` in a README path, on this machine.
     fn expand(&self, path: &str) -> PathBuf {
+        let path = path.trim_matches('"');
+        if let Some(rest) = path.strip_prefix("$dir/") {
+            return self.dir().join(rest);
+        }
         match path.strip_prefix("~/") {
             Some(rest) => self.home.join(rest),
             None => PathBuf::from(path),
@@ -186,6 +278,7 @@ impl Machine {
             .env("HOME", &self.home)
             .env("TMPDIR", &self.home)
             .env("PATH", &self.path)
+            .env("dir", self.dir())
             .stdin(Stdio::null())
             .output()
             .unwrap_or_else(|e| panic!("cannot run `{line}`: {e}"));
@@ -223,6 +316,38 @@ impl Machine {
             panic!("README step `{json_line}`: not one JSON document ({e}):\n{stdout}")
         })
     }
+}
+
+/// A block's commands: each line, but a `case … esac`, a `for … done` and
+/// a here-document (`<<'EOF'` to `EOF`) each as one command.
+fn commands(lines: &[String]) -> Vec<String> {
+    let mut commands = Vec::new();
+    let mut lines = lines.iter();
+    while let Some(line) = lines.next() {
+        let end = if line.trim_start().starts_with("case ") {
+            Some("esac")
+        } else if line.trim_start().starts_with("for ") {
+            Some("done")
+        } else if line.contains("<<'EOF'") {
+            Some("EOF")
+        } else {
+            None
+        };
+        let Some(end) = end else {
+            commands.push(line.clone());
+            continue;
+        };
+        let mut command = line.clone();
+        for next in lines.by_ref() {
+            command.push('\n');
+            command.push_str(next);
+            if next.trim() == end {
+                break;
+            }
+        }
+        commands.push(command);
+    }
+    commands
 }
 
 /// The value after `--config` in an `init` line.
@@ -411,7 +536,7 @@ async fn jrn_001_the_readme_quickstart_passes_doctor_under_umask_002() {
             .mode()
             & 0o777
     };
-    let data = machine.home.join(".local/share/callgate");
+    let data = machine.data();
     assert_eq!(mode(&data), 0o700, "{}", data.display());
     let journal = data.join("callgate-journal.db");
     assert_eq!(mode(&journal), 0o600, "{}", journal.display());
@@ -426,22 +551,8 @@ async fn quickstart_runs(mut machine: Machine) -> Machine {
     let mut done: Vec<&str> = Vec::new();
     let mut not_run: Vec<String> = Vec::new();
     for block in &blocks {
-        match block.lang.as_str() {
-            "sh" => {}
-            "toml" => {
-                // "Add rules to it": the README's rule, appended to the config.
-                let config = config
-                    .as_ref()
-                    .unwrap_or_else(|| fail("```toml", "a rule before any config", ""));
-                let mut text = std::fs::read_to_string(config).expect("the config");
-                text.push('\n');
-                text.push_str(&block.lines.join("\n"));
-                text.push('\n');
-                std::fs::write(config, text).expect("add the rule");
-                done.push("rule");
-                continue;
-            }
-            _ => continue,
+        if block.lang != "sh" {
+            continue;
         }
         // "init then lists the lines to add ... and stops; add them and run
         // it again" (the prose before the `--secrets file` block).
@@ -493,13 +604,20 @@ async fn quickstart_runs(mut machine: Machine) -> Machine {
             }
             done.push("init --secrets file, first run");
         }
-        for line in &block.lines {
-            let line = line.trim();
+        for command in commands(&block.lines) {
+            let line = command.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            if line.starts_with("git clone") || line.starts_with("cargo install") {
+            if line.starts_with("pipx install") || line.starts_with("cargo install") {
                 not_run.push(format!("`{line}`: the binaries are this build's"));
+                continue;
+            }
+            // "Add a rule": the README's here-document appends it to the
+            // config `init` wrote.
+            if line.starts_with("cat >>") && line.contains("[[rule]]") {
+                machine.step(line, 0);
+                done.push("rule");
                 continue;
             }
             if let Some(path) = config_of(line).filter(|_| line.starts_with("callgate init")) {
@@ -579,14 +697,36 @@ async fn quickstart_runs(mut machine: Machine) -> Machine {
                 continue;
             }
             if line.starts_with("callgate doctor") {
+                // What the README's `doctor` mark says this system prints:
+                // `warn` for the checks it names, `ok` for the others.
+                let warns = doctor_warns(block, this_system());
+                let said = |check: &str| {
+                    if warns.iter().any(|w| w == check) {
+                        "warn"
+                    } else {
+                        "ok"
+                    }
+                };
                 let stdout = machine.step(line, 0);
                 let lines: Vec<&str> = stdout.lines().filter(|l| !l.starts_with(' ')).collect();
                 let names: Vec<&str> = lines
                     .iter()
                     .filter_map(|l| l.split_whitespace().nth(1))
                     .collect();
-                if names != CHECKS || !lines.iter().all(|l| l.starts_with("ok ")) {
-                    fail(line, "not six `ok` lines, one per check", &stdout);
+                let statuses: Vec<&str> = lines
+                    .iter()
+                    .filter_map(|l| l.split_whitespace().next())
+                    .collect();
+                let wanted: Vec<&str> = CHECKS.iter().map(|check| said(check)).collect();
+                if names != CHECKS || statuses != wanted {
+                    fail(
+                        line,
+                        &format!(
+                            "not the six lines the README's `doctor` mark says {}: {wanted:?}",
+                            this_system()
+                        ),
+                        &stdout,
+                    );
                 }
                 if !stdout.contains(&format!("{shown}: 1 server, 0 rules")) {
                     fail(
@@ -601,7 +741,7 @@ async fn quickstart_runs(mut machine: Machine) -> Machine {
                 if keys(&report) != ["checks"]
                     || named != CHECKS
                     || !checks.iter().all(|c| {
-                        c["status"] == "ok"
+                        c["status"] == said(c["name"].as_str().unwrap_or_default())
                             && keys(c).iter().all(|k| {
                                 ["details", "fix", "message", "name", "status"].contains(k)
                             })
@@ -646,9 +786,13 @@ async fn quickstart_runs(mut machine: Machine) -> Machine {
                         );
                     }
                     // The rule is in the config `check` reads.
-                    let recheck = machine.step(&format!("callgate check {}", shown), 0);
+                    let recheck = machine.step(&format!("callgate check '{shown}'"), 0);
                     if !recheck.contains("ok (1 server, 1 rule)") {
-                        fail("```toml", "the rule is not in the config", &recheck);
+                        fail(
+                            "cat >> … [[rule]]",
+                            "the rule is not in the config",
+                            &recheck,
+                        );
                     }
                     done.push("call");
                 }
@@ -701,35 +845,42 @@ async fn quickstart_runs(mut machine: Machine) -> Machine {
                     done.push("runs list");
                     continue;
                 }
-                if line.starts_with("callgate runs show") {
-                    let list = machine.json("callgate runs list", "callgate runs list");
-                    let id = list["runs"][0]["id"]
-                        .as_str()
-                        .unwrap_or_else(|| fail(line, "no run to show", &list.to_string()))
-                        .to_owned();
-                    let line = line.replace("<ID>", &id);
-                    let stdout = machine.step(&line, 0);
-                    if !stdout.contains("github.list_issues") || !stdout.contains("allow") {
-                        fail(&line, "does not show the allowed call", &stdout);
-                    }
-                    let show = machine.json(&line, "callgate runs show");
-                    let call = &show["calls"][0];
-                    if keys(&show) != ["calls", "chain", "output", "run"]
-                        || call["tool"] != "github.list_issues"
-                        || call["decision"]["verdict"] != "allow"
-                        || call["decision"]["rules"] != json!(["read-issues"])
-                    {
-                        fail(&line, "its --json form", &show.to_string());
-                    }
-                    done.push("runs show");
-                    continue;
-                }
             }
             // Any other line (the journal key's `printf`, `chmod`) must
             // succeed as written.
             machine.step(line, 0);
         }
     }
+
+    // "`callgate runs show <ID>` shows one run, call by call": the prose
+    // after the last block, run with the id `runs list --json` gives.
+    let readme =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md"))
+            .expect("README.md");
+    let line = "callgate runs show <ID>";
+    if !readme.contains(&format!("`{line}`")) {
+        fail(line, "the README no longer names it", "");
+    }
+    let list = machine.json("callgate runs list", "callgate runs list");
+    let id = list["runs"][0]["id"]
+        .as_str()
+        .unwrap_or_else(|| fail(line, "no run to show", &list.to_string()))
+        .to_owned();
+    let line = line.replace("<ID>", &id);
+    let stdout = machine.step(&line, 0);
+    if !stdout.contains("github.list_issues") || !stdout.contains("allow") {
+        fail(&line, "does not show the allowed call", &stdout);
+    }
+    let show = machine.json(&line, "callgate runs show");
+    let call = &show["calls"][0];
+    if keys(&show) != ["calls", "chain", "output", "run"]
+        || call["tool"] != "github.list_issues"
+        || call["decision"]["verdict"] != "allow"
+        || call["decision"]["rules"] != json!(["read-issues"])
+    {
+        fail(&line, "its --json form", &show.to_string());
+    }
+    done.push("runs show");
 
     // Criterion 1: every step is in the README, in this order.
     let wanted = [
@@ -776,10 +927,99 @@ async fn quickstart_runs(mut machine: Machine) -> Machine {
             leaks.push(file.display().to_string());
         }
     }
-    let journal = machine
-        .home
-        .join(".local/share/callgate/callgate-journal.db");
+    let journal = machine.data().join("callgate-journal.db");
     assert!(journal.exists(), "no journal at {}", journal.display());
     assert!(leaks.is_empty(), "the token is in:\n{}", leaks.join("\n"));
     machine
+}
+
+/// #733 (8213041330, point 1): the README says in words what `doctor`
+/// prints on each system, as its `doctor` mark does: after the block, the
+/// words that begin "On Linux" and those that begin "On macOS" each say
+/// "`warn` for `<check>`" for exactly the checks the mark names for that
+/// system (8213893075, point 4).
+#[test]
+fn dx_003_the_readme_says_what_doctor_prints_on_each_system() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md");
+    let readme = std::fs::read_to_string(&path).expect("README.md");
+    let blocks = quickstart();
+    let block = blocks
+        .iter()
+        .find(|b| b.lines.iter().any(|l| l.trim() == "callgate doctor"))
+        .expect("a block runs `callgate doctor`");
+    let doctor = block.lines.join("\n");
+    let after = &readme[readme.find(&doctor).expect("the block") + doctor.len()..];
+    let prose = after
+        .split_once("\n**")
+        .map_or(after, |(prose, _)| prose)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    // Each system's own words: from "On Linux" or "On macOS" to the other's
+    // (8213893075, point 4). They say `warn` for exactly the checks the
+    // mark names for that system.
+    let systems = [("linux", "On Linux"), ("macos", "On macOS")];
+    for (system, opening) in systems {
+        let at = prose
+            .find(opening)
+            .unwrap_or_else(|| panic!("the README has no words beginning {opening:?}: {prose}"));
+        let own = &prose[at..];
+        let own = systems
+            .iter()
+            .filter(|(_, other)| *other != opening)
+            .filter_map(|(_, other)| own.find(other))
+            .min()
+            .map_or(own, |end| &own[..end]);
+        let mut said: Vec<&str> = own
+            .split("`warn` for `")
+            .skip(1)
+            .map(|rest| rest.split('`').next().unwrap_or_default())
+            .collect();
+        said.sort_unstable();
+        let mut marked = doctor_warns(block, system);
+        marked.sort_unstable();
+        assert_eq!(
+            said, marked,
+            "the README's words {opening:?} say `warn` for {said:?}, and its mark for {marked:?}: {own}"
+        );
+    }
+}
+
+/// #733 (8213893075, point 2): `cargo xtask quickstart` holds `doctor` to
+/// the same six checks, in the same order, as these rows: its
+/// `DOCTOR_CHECKS` is `CHECKS`.
+#[test]
+fn dx_003_the_runner_and_the_readme_rows_hold_doctor_to_the_same_six_checks() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../xtask/src/quickstart.rs");
+    let source = std::fs::read_to_string(&path).expect("xtask/src/quickstart.rs");
+    let start = source
+        .find("const DOCTOR_CHECKS: [&str; 6] = [")
+        .expect("the runner's list of doctor's checks, DOCTOR_CHECKS");
+    let list = &source[start..];
+    let list = &list[list.find('[').expect("[") + 1..];
+    let list = &list[list.find('[').expect("[") + 1..list.find("];").expect("];")];
+    let runner: Vec<&str> = list
+        .split(',')
+        .map(|item| item.trim().trim_matches('"'))
+        .filter(|item| !item.is_empty())
+        .collect();
+    assert_eq!(
+        runner, CHECKS,
+        "the runner's DOCTOR_CHECKS and these rows' CHECKS"
+    );
+}
+
+/// #733 (8214176345, point 1): a `doctor` mark that names a check `doctor`
+/// does not have fails the README rows, on every system.
+#[test]
+fn dx_003_a_readme_doctor_mark_naming_a_check_doctor_does_not_have_fails() {
+    for system in ["linux", "macos"] {
+        let block = Block {
+            lang: "sh".to_owned(),
+            lines: vec!["callgate doctor".to_owned()],
+            mark: Some("doctor macos=warn:sandbx".to_owned()),
+        };
+        let read = std::panic::catch_unwind(|| doctor_warns(&block, system));
+        assert!(read.is_err(), "the mark's `sandbx` was taken on {system}");
+    }
 }

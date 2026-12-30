@@ -227,6 +227,24 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
             step.own_tmpdir = true;
             step
         },
+        // The build job's run of the official MCP conformance suite (#738):
+        // `callgate serve` in front of the reference server, on both
+        // revisions. Needs Node and npm on the PATH; it builds the binaries
+        // it starts. `serve` starts the schema worker and the type checker
+        // (#661), so the step runs with the run's own TMPDIR (EXE-003), which
+        // the xtask hands on to callgate.
+        {
+            let mut step = command(
+                "build: the official MCP conformance suite on both revisions",
+                minutes(60),
+                "cargo",
+                &["xtask", "mcp-conformance"],
+                None,
+                &[],
+            );
+            step.own_tmpdir = true;
+            step
+        },
         // Advisories are their own job (#343).
         command(
             "cargo-deny",
@@ -408,7 +426,7 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         "dco: lint the box scripts",
         minutes(5),
         "shellcheck",
-        &["scripts/*.sh"],
+        &["scripts/*.sh", "packaging/install.sh"],
         None,
         &[],
     ));
@@ -1268,7 +1286,10 @@ jobs:
         // test hooks, the feature set that ships. The test archive's build
         // turns `callgate/test-hooks` on (`callgate-cli`'s dev-dependency)
         // and writes the same paths, so the pack comes directly after
-        // `cargo build` and before the archive.
+        // `cargo build` and before the archive. The conformance suite runs
+        // between them (#738): after the pack, so nothing it builds is
+        // packed, and before the archive, so its own build of callgate finds
+        // the binaries without test hooks already built.
         let at = |prefix: &str| {
             commands
                 .iter()
@@ -1279,10 +1300,11 @@ jobs:
         assert_eq!(
             (
                 at("tar -cf callgate-binaries.tar "),
+                at("cargo xtask mcp-conformance"),
                 at("cargo nextest archive ")
             ),
-            (build + 1, build + 2),
-            "build, pack, archive, in that order: {commands:?}"
+            (build + 1, build + 2, build + 3),
+            "build, pack, the conformance suite, archive, in that order: {commands:?}"
         );
         // `cargo xtask ci` keeps that order: its build of the binaries comes
         // after the tests, which build with the hooks, and directly before
@@ -1512,6 +1534,7 @@ jobs:
             own,
             [
                 "test: tests, doctests and snapshots",
+                "build: the official MCP conformance suite on both revisions",
                 "bench: harness tests on workers",
                 "bench serial: the serial harness tests",
                 "conformance: suite self-tests",

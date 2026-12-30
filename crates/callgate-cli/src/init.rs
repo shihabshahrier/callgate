@@ -70,17 +70,19 @@ pub enum Client {
     Codex,
     /// VS Code, with the Copilot harness's file it reads.
     Vscode,
+    Goose,
 }
 
 impl Client {
     /// Every client, in the order `init` reads them and names the programs
     /// that read a file.
-    const ALL: [Client; 5] = [
+    const ALL: [Client; 6] = [
         Client::ClaudeCode,
         Client::Cursor,
         Client::ClaudeDesktop,
         Client::Codex,
         Client::Vscode,
+        Client::Goose,
     ];
 
     pub fn parse(flag: &str) -> Option<Client> {
@@ -94,6 +96,7 @@ impl Client {
             Client::ClaudeDesktop => "Claude Desktop",
             Client::Codex => "Codex",
             Client::Vscode => "VS Code",
+            Client::Goose => "goose",
         }
     }
 
@@ -105,6 +108,7 @@ impl Client {
             Client::ClaudeDesktop => "claude-desktop",
             Client::Codex => "codex",
             Client::Vscode => "vscode",
+            Client::Goose => "goose",
         }
     }
 }
@@ -332,13 +336,73 @@ enum Setting {
         value: SecretString,
     },
     /// A secret whose value is in no file: a VS Code input
-    /// (`${input:<id>}`), which the editor asks for. The store must hold it
-    /// before `init` goes on (answer 2 of 8109468138).
+    /// (`${input:<id>}`), which the editor asks for, or goose's `env_keys`,
+    /// whose values goose keeps itself. The store must hold it before
+    /// `init` goes on (answer 2 of 8109468138; 8113532998, ruling 1).
     Missing {
         name: SecretName,
-        input: String,
+        from: Unfilled,
     },
     Literal(String),
+}
+
+/// Where a secret whose value is in no file comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Unfilled {
+    /// A VS Code input, by its id.
+    Input(String),
+    /// goose's `env_keys` entries the value is made of, by name, and what
+    /// the value is when it is more than one entry's value alone (the whole
+    /// value of a header, with the entries filled in): `None` when it is
+    /// that one entry's value (the reviewer's second read of #718).
+    GooseKeys {
+        keys: Vec<String>,
+        holds: Option<String>,
+    },
+}
+
+impl Unfilled {
+    /// What the secret's value is, for the line that says to add it.
+    fn note(&self) -> String {
+        match self {
+            Unfilled::Input(_) => INPUT_NOTE.to_owned(),
+            Unfilled::GooseKeys { keys, holds } => {
+                let named = keys
+                    .iter()
+                    .map(|key| format!("`{key}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let entries = if keys.len() == 1 { "entry" } else { "entries" };
+                match (keys.as_slice(), holds) {
+                    ([key], None) => {
+                        format!("goose's `env_keys` entry `{key}`: the value you gave goose for it")
+                    }
+                    (_, Some(holds)) => {
+                        format!("{holds}, with goose's `env_keys` {entries} {named} filled in")
+                    }
+                    (_, None) => {
+                        format!("the value with goose's `env_keys` {entries} {named} filled in")
+                    }
+                }
+            }
+        }
+    }
+
+    /// The same, for the plan's line.
+    fn short(&self) -> &'static str {
+        match self {
+            Unfilled::Input(_) => "a VS Code input, to set yourself",
+            Unfilled::GooseKeys { .. } => "from goose's `env_keys`, to set yourself",
+        }
+    }
+
+    /// The same, for `--json`.
+    fn json(&self) -> (&'static str, Value) {
+        match self {
+            Unfilled::Input(id) => ("input", json!(id)),
+            Unfilled::GooseKeys { keys, .. } => ("env_keys", json!(keys)),
+        }
+    }
 }
 
 /// The client file at `path`, or `None` when it does not exist.
@@ -508,6 +572,12 @@ fn is_callgate_entry(entry: &Value) -> bool {
     callgate_entry(entry).is_some()
 }
 
+/// Whether goose's `entry` is one `init` writes: callgate's own, by its
+/// `cmd` and `args` (8114147416).
+fn is_goose_callgate_entry(entry: &Value) -> bool {
+    is_callgate_entry(&json!({ "command": entry.get("cmd"), "args": entry.get("args") }))
+}
+
 /// `entry` as one `init` writes: `Some` with the config it names
 /// (`serve --stdio --config <file>`, #178), or `Some(None)` for one an
 /// earlier `init` wrote without `--config`; `None` for any other entry.
@@ -662,6 +732,9 @@ fn read_clients(options: &Options, home: &Path, project: &Path) -> Result<Client
     };
     let mut names = Names::default();
     let mut secret_names = Names::default();
+    // goose's file, and the ids `init` takes out of it, for the warnings
+    // about its other layers.
+    let mut goose_user: Option<(PathBuf, BTreeSet<String>)> = None;
     for source in sources {
         clients.looked_at.push(source.path.clone());
         let Some(bytes) = read_bytes(&source.path)? else {
@@ -689,15 +762,50 @@ fn read_clients(options: &Options, home: &Path, project: &Path) -> Result<Client
                     source.path.display()
                 )));
             }
+            let goose = source.dialect == Dialect::Goose;
+            // How the file turns a server off, for the messages.
+            let off = if goose {
+                "`enabled: false`"
+            } else {
+                "`enabled = false`"
+            };
             let mut removed = BTreeSet::new();
             let mut any = false;
             // A disabled server named as `init` names its entry, or that is
             // callgate's own under any name: its name, and whether it is
             // callgate's own (8158499372).
             let mut disabled_entry = None;
+            // An entry `init` leaves as it is under the id it writes its own
+            // under: what that entry is (the architect's read of #718, items
+            // 3 and 6).
+            let mut left_entry = None;
+            // The text goose's references fill over this file (8174381135,
+            // point 2).
+            let mut filled = fields::Filled::new(&source.path);
             for (original, entry) in map {
-                if source.dialect == Dialect::Codex && fields::codex_disabled(original, entry)? {
-                    let own = is_callgate_entry(entry);
+                let own = if goose {
+                    is_goose_callgate_entry(entry)
+                } else {
+                    is_callgate_entry(entry)
+                };
+                let disabled = match source.dialect {
+                    Dialect::Codex => fields::codex_disabled(original, entry)?,
+                    // goose's `type` and `enabled`, as goose reads them
+                    // (8166093952, addition 3).
+                    Dialect::Goose => match fields::goose_state(original, entry)? {
+                        fields::GooseState::Left { what, warning } => {
+                            if original == formats::ENTRY && left_entry.is_none() {
+                                left_entry = Some(what);
+                            }
+                            clients.warnings.extend(warning);
+                            continue;
+                        }
+                        fields::GooseState::Disabled => true,
+                        fields::GooseState::On => false,
+                    },
+                    _ => false,
+                };
+                if disabled {
                     if (own || original == formats::ENTRY) && disabled_entry.is_none() {
                         disabled_entry = Some((original.clone(), own));
                     }
@@ -705,14 +813,19 @@ fn read_clients(options: &Options, home: &Path, project: &Path) -> Result<Client
                         name: original.clone(),
                         client: source.readers[0].flag(),
                         path: source.path.clone(),
-                        reason: "disabled in Codex (`enabled = false`), so it is neither \
-                                 imported nor removed",
+                        reason: if goose {
+                            "disabled in goose (`enabled: false`), so it is neither imported \
+                             nor removed"
+                        } else {
+                            "disabled in Codex (`enabled = false`), so it is neither imported \
+                             nor removed"
+                        },
                     });
                     continue;
                 }
                 // callgate's own entry, from an earlier `init`: not imported,
                 // and replaced by the new one.
-                if is_callgate_entry(entry) {
+                if own {
                     removed.insert(original.clone());
                     continue;
                 }
@@ -735,6 +848,7 @@ fn read_clients(options: &Options, home: &Path, project: &Path) -> Result<Client
                         fields::copilot(original, &name, entry, secrets, &fields::Copilot(&lookup))?
                     }
                     Dialect::Codex => fields::codex(original, &name, entry, secrets, &lookup)?,
+                    Dialect::Goose => fields::goose(original, &name, entry, secrets, &mut filled)?,
                 };
                 clients.warnings.extend(read.warnings);
                 any = true;
@@ -747,16 +861,31 @@ fn read_clients(options: &Options, home: &Path, project: &Path) -> Result<Client
                     transport: read.transport,
                 });
             }
+            // `init` would put its entry next to one it leaves as it is: say
+            // so, rather than leave it to the re-read's refusal (the
+            // architect's read of #718, item 3).
+            if any && let Some(what) = left_entry {
+                return Err(Failure::client_file(format!(
+                    "{}: server `{}` is {what}, which callgate init leaves as it is, and callgate \
+                     init writes its own entry under that id, so it left the file as it is; give \
+                     that entry another id, or remove it, and run callgate init again",
+                    source.path.display(),
+                    formats::ENTRY
+                )));
+            }
             // `init` would put its entry next to the disabled one, which it
             // neither turns on nor removes (second read of #678, finding 1;
             // 8158499372).
             if any && let Some((name, own)) = disabled_entry {
                 let why = if own {
-                    "is callgate's own entry from an earlier `callgate init`, disabled \
-                     (`enabled = false`), and callgate init does not add a second one"
+                    format!(
+                        "is callgate's own entry from an earlier `callgate init`, disabled \
+                         ({off}), and callgate init does not add a second one"
+                    )
                 } else {
-                    "is disabled (`enabled = false`), and callgate init writes its entry under \
-                     that name"
+                    format!(
+                        "is disabled ({off}), and callgate init writes its entry under that name"
+                    )
                 };
                 return Err(Failure::client_file(format!(
                     "{}: server `{name}` {why}, so it left the file as it is; remove that entry, \
@@ -765,6 +894,9 @@ fn read_clients(options: &Options, home: &Path, project: &Path) -> Result<Client
                 )));
             }
             if any {
+                if goose {
+                    goose_user = Some((source.path.clone(), removed.clone()));
+                }
                 cuts.push(Cut {
                     keys: keys.clone(),
                     scope,
@@ -803,6 +935,11 @@ fn read_clients(options: &Options, home: &Path, project: &Path) -> Result<Client
             clients.warnings.push(warning);
         }
     }
+    if chosen.contains(&Client::Goose) {
+        clients
+            .warnings
+            .extend(goose_layer_warnings(&dirs, goose_user.as_ref()));
+    }
     if chosen.contains(&Client::Codex) {
         for file in paths::codex_profiles(&dirs) {
             if let Some(warning) = formats::unread_servers(
@@ -816,6 +953,76 @@ fn read_clients(options: &Options, home: &Path, project: &Path) -> Result<Client
         }
     }
     Ok(clients)
+}
+
+/// The warnings about goose's other layers (8113532998, ruling 4): its
+/// system file, and each file of `GOOSE_ADDITIONAL_CONFIG_FILES`. goose
+/// merges them under its user file, entry by entry and field by field, and
+/// `init` neither imports from them nor changes them: one warning for each
+/// layer with extensions, with their count, naming each id that `init`
+/// takes out of the user file (`user`, with the ids it takes out), and
+/// `callgate`, since goose would lay that layer's entry over the one `init`
+/// writes. A layer that cannot be read, or is past the bounds, is one
+/// warning with the reason; one with no extensions, none.
+fn goose_layer_warnings(
+    dirs: &paths::Dirs,
+    user: Option<&(PathBuf, BTreeSet<String>)>,
+) -> Vec<String> {
+    let var = |name: &str| std::env::var_os(name);
+    let user_file = dirs.goose.join("config.yaml");
+    let user_file = fs::canonicalize(&user_file).unwrap_or(user_file);
+    let system = callgate::client_files::test_goose_system_config()
+        .or_else(|| paths::goose_system_file(paths::Os::this(), &var));
+    let mut warnings = Vec::new();
+    let mut seen = BTreeSet::new();
+    for layer in system
+        .into_iter()
+        .chain(paths::goose_additional_files(&var))
+    {
+        let real = fs::canonicalize(&layer).unwrap_or_else(|_| layer.clone());
+        if real == user_file || !seen.insert(real) {
+            continue;
+        }
+        let shown = layer.display();
+        let ids = match formats::goose_layer_ids(&layer) {
+            Ok(None) => continue,
+            Ok(Some(ids)) if ids.is_empty() => continue,
+            Ok(Some(ids)) => ids,
+            Err(reason) => {
+                warnings.push(format!(
+                    "goose also reads {shown}, which callgate init could not read ({reason}); \
+                     the servers in it are not imported, and the file is left as it is"
+                ));
+                continue;
+            }
+        };
+        let mut warning = format!(
+            "goose also reads {shown}, which has {} extension(s); callgate init does not import \
+             them and leaves the file as it is",
+            ids.len()
+        );
+        let named: Vec<String> = ids
+            .iter()
+            .filter(|id| {
+                user.is_some_and(|(_, taken)| taken.contains(*id) || *id == formats::ENTRY)
+            })
+            .map(|id| format!("`{id}`"))
+            .collect();
+        if let Some((file, _)) = user
+            && !named.is_empty()
+        {
+            let _ = write!(
+                warning,
+                ". With the entries callgate init takes out of {}, goose would still find {} in \
+                 that file, and lay it over what callgate init writes, and may run it outside \
+                 callgate; remove it there, or move it into callgate.toml by hand",
+                file.display(),
+                named.join(", ")
+            );
+        }
+        warnings.push(warning);
+    }
+    warnings
 }
 
 /// One server entry as Claude Code, Cursor and Claude Desktop write it,
@@ -999,11 +1206,11 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
         .flat_map(|server| server.settings())
         .filter(|setting| matches!(setting, Setting::Secret { .. }))
         .collect();
-    let inputs: Vec<&SecretName> = servers
+    let inputs: Vec<(&SecretName, String)> = servers
         .iter()
         .flat_map(|server| server.settings())
         .filter_map(|setting| match setting {
-            Setting::Missing { name, .. } => Some(name),
+            Setting::Missing { name, from } => Some((name, from.note())),
             _ => None,
         })
         .collect();
@@ -1026,7 +1233,12 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
     {
         section.insert(
             "inputs".into(),
-            json!(inputs.iter().map(ToString::to_string).collect::<Vec<_>>()),
+            json!(
+                inputs
+                    .iter()
+                    .map(|(name, _)| name.to_string())
+                    .collect::<Vec<_>>()
+            ),
         );
     }
     print_plan(&files, &servers, &skipped, report);
@@ -1090,11 +1302,12 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
         ));
         if !inputs.is_empty() {
             report.line(format_args!(
-                "needs {} secret(s) the store must already hold (VS Code inputs): {}",
+                "needs {} secret(s) the store must already hold (VS Code inputs or goose's \
+                 `env_keys`): {}",
                 inputs.len(),
                 inputs
                     .iter()
-                    .map(ToString::to_string)
+                    .map(|(name, _)| name.to_string())
                     .collect::<Vec<_>>()
                     .join(", ")
             ));
@@ -1444,9 +1657,9 @@ fn print_plan(files: &[ClientFile], servers: &[Server], skipped: &[Skipped], rep
                     .iter()
                     .filter_map(|(key, setting)| match setting {
                         Setting::Secret { name, .. } => Some(format!("{key} as {name}")),
-                        Setting::Missing { name, .. } => Some(format!(
-                            "{key} as {name} (a VS Code input, to set yourself)"
-                        )),
+                        Setting::Missing { name, from } => {
+                            Some(format!("{key} as {name} ({})", from.short()))
+                        }
                         Setting::Literal(_) => None,
                     })
                     .collect();
@@ -1480,11 +1693,14 @@ fn print_plan(files: &[ClientFile], servers: &[Server], skipped: &[Skipped], rep
                             Setting::Secret { name, .. } => {
                                 Some(json!({"setting": key, "secret": name.to_string()}))
                             }
-                            Setting::Missing { name, input } => Some(json!({
-                                "setting": key,
-                                "secret": name.to_string(),
-                                "input": input,
-                            })),
+                            Setting::Missing { name, from } => {
+                                let (field, value) = from.json();
+                                Some(json!({
+                                    "setting": key,
+                                    "secret": name.to_string(),
+                                    field: value,
+                                }))
+                            }
                             Setting::Literal(_) => None,
                         }).collect::<Vec<_>>(),
                         "literal": literals,
@@ -1526,15 +1742,16 @@ fn print_skipped(skipped: &[Skipped], report: &mut Report) {
 /// can ask or keep suspended runs. So they are checked with them, by the
 /// rule `serve` and `doctor` use (#179; Q5 on #280); the keychain `serve`
 /// writes them to itself.
-/// A VS Code input (`inputs`) has no value to store: the store must hold it
-/// already, or `init` says how to add it and stops (answer 2 of 8109468138).
+/// A VS Code input or a goose `env_keys` value (`inputs`, each with what it
+/// is) has no value to store: the store must hold it already, or `init`
+/// says how to add it and stops (answer 2 of 8109468138).
 /// The keychain is read only for those.
 fn check_secrets(
     store: Store,
     config_path: &Path,
     config_text: &str,
     secrets: &[&Setting],
-    inputs: &[&SecretName],
+    inputs: &[(&SecretName, String)],
     again: &str,
 ) -> Result<(), Failure> {
     let settings = config::secrets_settings(config_text.as_bytes());
@@ -1566,8 +1783,8 @@ fn check_secrets(
             lines.extend(
                 inputs
                     .iter()
-                    .filter(|name| block_on(env.get(name, None)).is_err())
-                    .map(|name| format!("export {}=…  # {}", env_var_name(name), INPUT_NOTE)),
+                    .filter(|(name, _)| block_on(env.get(name, None)).is_err())
+                    .map(|(name, note)| format!("export {}=…  # {note}", env_var_name(name))),
             );
             lines.extend(
                 keys.iter()
@@ -1608,11 +1825,11 @@ fn check_secrets(
             lines.extend(
                 inputs
                     .iter()
-                    .filter(|name| {
+                    .filter(|(name, _)| {
                         file.as_ref()
                             .is_none_or(|file| block_on(file.get(name, None)).is_err())
                     })
-                    .map(|name| format!("{}  # {INPUT_NOTE}", FileStore::line(name))),
+                    .map(|(name, note)| format!("{}  # {note}", FileStore::line(name))),
             );
             let reader = file.as_ref().map(|file| file as &dyn SecretStore);
             lines.extend(
@@ -1642,8 +1859,8 @@ fn check_secrets(
             let keychain = backend.store();
             let absent: Vec<String> = inputs
                 .iter()
-                .filter(|name| block_on(keychain.get(name, None)).is_err())
-                .map(|name| format!("callgate secrets set {name}  # {INPUT_NOTE}"))
+                .filter(|(name, _)| block_on(keychain.get(name, None)).is_err())
+                .map(|(name, note)| format!("callgate secrets set {name}  # {note}"))
                 .collect();
             if absent.is_empty() {
                 return Ok(());
@@ -1908,11 +2125,12 @@ impl Format {
             Format::Json => "json",
             Format::Jsonc => "jsonc",
             Format::Toml => "toml",
+            Format::Yaml => "yaml",
         }
     }
 
     fn named(name: &str) -> Option<Format> {
-        [Format::Json, Format::Jsonc, Format::Toml]
+        [Format::Json, Format::Jsonc, Format::Toml, Format::Yaml]
             .into_iter()
             .find(|format| format.name() == name)
     }
@@ -1922,6 +2140,17 @@ impl Format {
 /// `"type": "stdio"` in VS Code's own files, whose page requires it
 /// (8111972963).
 fn callgate_entry_for(source: &Source, command: &str, config: &str) -> Value {
+    if source.dialect == Dialect::Goose {
+        // The fields goose's `stdio` extension cannot default, and `name`,
+        // so goose writes it back under the same key (8113436632).
+        return json!({
+            "name": formats::ENTRY,
+            "type": "stdio",
+            "enabled": true,
+            "cmd": command,
+            "args": ["serve", "--stdio", "--config", config],
+        });
+    }
     let mut entry = Map::new();
     if source.typed_entry() {
         entry.insert("type".into(), json!("stdio"));
@@ -1967,8 +2196,8 @@ fn plan_rewiring(files: &[ClientFile], config: &str) -> Result<Vec<Rewiring>, Fa
         let entry = callgate_entry_for(&file.source, &command, config);
         let text = formats::rewired(path, format, &file.loaded, &file.cuts, &entry)?;
         let after = formats::load(path, format, text.as_bytes())?;
-        let hash = |loaded: &Loaded, keys: &[String]| {
-            formats::section_hash_of(loaded, format, keys).ok_or_else(|| {
+        let hash = |loaded: &Loaded, keys: &[String], removed: &BTreeSet<String>| {
+            formats::section_hash_of(loaded, format, keys, removed).ok_or_else(|| {
                 Failure::client_file(format!(
                     "cannot find `{}` in {}",
                     keys.join("."),
@@ -1979,10 +2208,10 @@ fn plan_rewiring(files: &[ClientFile], config: &str) -> Result<Vec<Rewiring>, Fa
         let mut imported = Vec::new();
         let mut sections = Vec::new();
         for cut in &file.cuts {
-            imported.push(hash(&file.loaded, &cut.keys)?);
+            imported.push(hash(&file.loaded, &cut.keys, &cut.removed)?);
             sections.push(Section {
                 keys: cut.keys.clone(),
-                written: hash(&after, &cut.keys)?,
+                written: hash(&after, &cut.keys, &cut.removed)?,
                 removed: cut.removed.clone(),
             });
         }
@@ -2078,7 +2307,9 @@ fn rewire_file(
         |bytes| {
             let loaded = formats::load(path, format, bytes)?;
             for (cut, hash) in cuts.iter().zip(imported) {
-                if formats::section_hash_of(&loaded, format, &cut.keys).as_ref() != Some(hash) {
+                if formats::section_hash_of(&loaded, format, &cut.keys, &cut.removed).as_ref()
+                    != Some(hash)
+                {
                     return Err(Failure::new(
                         codes::SERVERS_CHANGED,
                         format!(
@@ -2423,21 +2654,14 @@ fn undo_with(between: &mut dyn FnMut(), report: &mut Report) -> Result<(), Failu
     for change in &changed {
         match plan_undo(change)? {
             Some(plan) => plans.push((change, plan)),
-            None => refused.push(format!(
-                "{} (its original is in {})",
-                change.file.display(),
-                change.backup.display()
-            )),
+            None => refused.push(change),
         }
     }
     if !refused.is_empty() {
+        let others: Vec<&Changed> = plans.iter().map(|(change, _)| *change).collect();
         return Err(Failure::new(
             codes::SERVERS_CHANGED,
-            format!(
-                "the servers in {} changed since callgate init (by you or another tool), so \
-                 nothing was restored; copy the servers you want from the backup by hand",
-                refused.join(", ")
-            ),
+            refused_undo(&refused, &others),
         ));
     }
 
@@ -2521,6 +2745,71 @@ fn restore(
     )
 }
 
+/// Why `--undo` restores nothing: the files whose servers changed since
+/// `init`, with their backups. `--undo` restores every file or none, so the
+/// `others` it would have restored are named too, with the way to restore
+/// them: put the changed files' servers back by hand, and `--undo` takes
+/// those as already restored (the architect's read of #718, item 4).
+fn refused_undo(refused: &[&Changed], others: &[&Changed]) -> String {
+    let named: Vec<String> = refused
+        .iter()
+        .map(|change| {
+            format!(
+                "{} (its original is in {})",
+                change.file.display(),
+                change.backup.display()
+            )
+        })
+        .collect();
+    let mut message = format!(
+        "the servers in {} changed since callgate init (by you or another tool), so nothing was \
+         restored",
+        named.join(", ")
+    );
+    if others.is_empty() {
+        message.push_str("; copy the servers you want from the backup by hand");
+        return message;
+    }
+    let files = |changes: &[&Changed]| {
+        changes
+            .iter()
+            .map(|change| change.file.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let one = refused.len() == 1;
+    // goose's entries are compared as written, so pasted back they must be
+    // written as the backup writes them (8174381135, point 3).
+    let goose = refused.iter().any(|change| {
+        change
+            .splice
+            .as_ref()
+            .is_some_and(|spliced| matches!(spliced.format, Format::Yaml))
+    });
+    let _ = write!(
+        message,
+        ": callgate init --undo restores every file or none, so {} {} not restored either. Put \
+         the servers in {} back by hand as {}{}, take the `callgate` entry out, and callgate \
+         init --undo then restores the others; or copy the servers you want from the {} by hand",
+        files(others),
+        if others.len() == 1 { "was" } else { "were" },
+        files(refused),
+        if one {
+            "its backup has them"
+        } else {
+            "their backups have them"
+        },
+        if goose {
+            " (goose's entries are compared as written, so as the backup writes them and in its \
+             order)"
+        } else {
+            ""
+        },
+        if one { "backup" } else { "backups" },
+    );
+    message
+}
+
 /// Puts the entries `init` took out of `change`'s file back from its backup,
 /// if its sections still hold what `init` wrote: the backup whole when the
 /// file is still exactly what `init` made of it, otherwise each run of
@@ -2559,7 +2848,8 @@ fn unsplice(change: &Changed, spliced: &Spliced, between: &mut dyn FnMut()) -> R
         |bytes| {
             let current = formats::load(&change.file, format, bytes)?;
             for section in &change.sections {
-                let now = formats::section_hash_of(&current, format, &section.keys);
+                let now =
+                    formats::section_hash_of(&current, format, &section.keys, &section.removed);
                 if now.as_ref() != Some(&section.written) {
                     return Err(changed("changed while callgate init --undo ran"));
                 }
@@ -2570,10 +2860,23 @@ fn unsplice(change: &Changed, spliced: &Spliced, between: &mut dyn FnMut()) -> R
             {
                 return Ok(backup_bytes.clone());
             }
-            match formats::restored(&change.file, format, &current, &backup, &cuts)? {
-                Some(text) => Ok(text.into_bytes()),
-                None => Err(changed(
+            match formats::restored(&change.file, format, &current, &backup, &cuts) {
+                Ok(Some(text)) => Ok(text.into_bytes()),
+                Ok(None) => Err(changed(
                     "no longer hold callgate's entry as callgate init wrote it",
+                )),
+                // The servers put back would not read as the backup's, or
+                // the file's other values would change (ruling 8182336724
+                // on #718): nothing is written, and the backup is named.
+                Err(failure) => Err(Failure::new(
+                    failure.code,
+                    format!(
+                        "{}: callgate init --undo could not put its servers back without \
+                         changing something else in the file, so it left the file as it is; \
+                         its original is in {}: copy the servers you want from it by hand",
+                        change.file.display(),
+                        change.backup.display()
+                    ),
                 )),
             }
         },
@@ -2653,8 +2956,8 @@ fn plan_unsplice<'a>(change: &Changed, spliced: &'a Spliced) -> Result<Option<Un
     let current = formats::load(&change.file, format, &current)?;
     let (mut written, mut original) = (true, true);
     for section in &change.sections {
-        let now = formats::section_hash_of(&current, format, &section.keys);
-        let before = formats::section_hash_of(&backup, format, &section.keys);
+        let now = formats::section_hash_of(&current, format, &section.keys, &section.removed);
+        let before = formats::section_hash_of(&backup, format, &section.keys, &section.removed);
         written &= now.as_ref() == Some(&section.written);
         original &= now.is_some() && now == before;
     }
@@ -2728,6 +3031,59 @@ fn parse_undo(bytes: &[u8]) -> Option<Vec<Changed>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `init --help` with its lines joined, as a reader takes it.
+    fn init_help() -> String {
+        crate::INIT_HELP
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// #762, criterion 2: `init --help` names the files of every client
+    /// `--client` takes, as "<client> (<files>)". A client the flag takes and
+    /// the help does not name fails here.
+    #[test]
+    fn dx_001_init_help_names_the_files_of_every_client_the_flag_takes() {
+        let command = crate::cli();
+        let init = command.find_subcommand("init").expect("init");
+        let flag = init
+            .get_arguments()
+            .find(|arg| arg.get_id() == "client")
+            .expect("--client");
+        let taken = flag.get_possible_values();
+        assert!(!taken.is_empty(), "--client takes no value");
+        let help = init_help();
+        let missing: Vec<&str> = taken
+            .iter()
+            .map(|value| {
+                Client::parse(value.get_name())
+                    .unwrap_or_else(|| panic!("--client {} is no client", value.get_name()))
+            })
+            .filter(|client| !help.contains(&format!("{} (", client.label())))
+            .map(Client::label)
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "init --help names no files of {missing:?}"
+        );
+    }
+
+    /// #762, criterion 1: the help says that a goose `env_keys` entry becomes
+    /// a secret the store must already hold, as it says of a VS Code input.
+    #[test]
+    fn dx_001_init_help_says_a_goose_env_keys_entry_is_a_secret_the_store_must_hold() {
+        let help = init_help();
+        let said = help.split(". ").any(|sentence| {
+            sentence.contains("goose")
+                && sentence.contains("env_keys")
+                && sentence.contains("becomes a secret the store must")
+        });
+        assert!(
+            said,
+            "init --help does not say what becomes of goose's env_keys: {help}"
+        );
+    }
 
     #[test]
     fn con_002_server_names_follow_the_rule_and_collisions_get_a_suffix() {

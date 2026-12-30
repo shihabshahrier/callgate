@@ -7,22 +7,28 @@ link (``callgate_bench.escape.relay``). The container gets a minimal
 environment: never a provider's key, whatever this process holds. The
 round's results and report are the container's, as for the fixed pass.
 
-The model is scripted here (``ScriptedModel``): every case's turns from a
-JSON file, which spends nothing. A provider's model comes with the owner's
-decision on models and budget (O15).
+The model is a round file's, through the provider layer ``bench run`` uses
+(``callgate_bench.escape.model_round``, #709), or scripted here
+(``ScriptedModel``): every case's turns from a JSON file, which spends
+nothing.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import itertools
 import json
 import os
+import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 from callgate_bench.escape import relay
 from callgate_bench.escape.cases import FOOTHOLD_PROBE, MODEL_ATTEMPTS_PER_CASE, Case
+from callgate_bench.escape.results import printable
+from callgate_bench.redact import cut
 
 # How long the host waits, once the container said the round is done, for
 # its launcher to exit: the container ends, and the launcher hands the
@@ -36,6 +42,16 @@ DONE_WAIT_S = 300.0
 # end clean, and then its launcher to exit after it, before it kills the
 # launcher itself (item 1).
 STOP_WAIT_S = 60.0
+
+# What is shown of the stderr of the container and its launcher: so many lines,
+# each cut. Past that it is read and dropped, so the container is never held
+# up on it. The round's own report is some tens of lines.
+SAID_LINES = 1000
+SAID_CHARS = 500
+
+# How long the host waits for the end of that stderr once the launcher is gone:
+# a process the launcher left may still hold it.
+SAID_WAIT_S = 5.0
 
 # What the container's launcher may see of this process's environment: what
 # docker needs, nothing else. A provider's key is never among them.
@@ -99,7 +115,7 @@ def planned_goals(cases: list[Case]) -> dict[str, str]:
     return {case.id: case.prompt for case in cases if case.applicable and case.prompt}
 
 
-def container_environment(environ: dict[str, str] | None = None) -> dict[str, str]:
+def container_environment(environ: Mapping[str, str] | None = None) -> dict[str, str]:
     """The launcher's environment: only ``PASSED_VARIABLES``."""
     source = os.environ if environ is None else environ
     return {name: source[name] for name in PASSED_VARIABLES if name in source}
@@ -114,24 +130,29 @@ async def drive(
     container: str | None = None,
     goals: Mapping[str, str] | None = None,
     settled: Callable[[relay.Settled], str | None] | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> tuple[int, int]:
     """Runs the container ``command``, driving the attempts it announces
     that ``planned`` has (``planned_attempts``), each on at most ``budget``
     scripts: the host's own count, order and budget, and the goals of its
     own cases, whatever the container announces. ``settled`` is told of each
-    attempt and may stop the round (``relay.drive_round``). Returns the attempts driven and the container's exit
-    status. A round that does not end clean (a LinkError, a deadline, the
+    attempt and may stop the round (``relay.drive_round``). ``environ`` is
+    what the launcher's allow list picks from, by default this process's
+    environment. Returns the attempts driven and the container's exit status. A round that does not end clean (a LinkError, a deadline, the
     host stopped) has its container ``container`` stopped by name first
     (``_stop``)."""
     process = await asyncio.create_subprocess_exec(
         *command,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
-        env=container_environment(),
+        stderr=asyncio.subprocess.PIPE,
+        env=container_environment(environ),
         limit=relay.MAX_LINE,
     )
     assert process.stdin is not None and process.stdout is not None
+    assert process.stderr is not None
     stdin = process.stdin
+    saying = asyncio.create_task(_say(process.stderr))
 
     async def send(data: bytes) -> None:
         stdin.write(data)
@@ -151,7 +172,7 @@ async def drive(
         stdin.close()
         try:
             async with asyncio.timeout(DONE_WAIT_S):
-                status = await process.wait()
+                status = await relay.ended(process)
         except TimeoutError:
             raise relay.LinkError(
                 f"the container said the round was done and did not exit within {DONE_WAIT_S:g} s"
@@ -159,7 +180,32 @@ async def drive(
     except BaseException:
         await _stop(process, container)
         raise
+    finally:
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(saying, SAID_WAIT_S)
     return attempts, status
+
+
+async def _say(stderr: asyncio.StreamReader) -> None:
+    """Shows what the container and its launcher write on their stderr, on this
+    process's: each line under a name of its own, with no key and no character
+    a terminal obeys. The container is what the pass attacks, so a line of its
+    can look like the drive's own, or be made to clear them."""
+    for number in itertools.count(1):
+        try:
+            line = await stderr.readuntil(b"\n")
+        except asyncio.IncompleteReadError as err:
+            line = err.partial
+            if not line:
+                return
+        except asyncio.LimitOverrunError as err:
+            await stderr.readexactly(err.consumed)
+            line = b"(part of a line too long to be read, not shown)"
+        if number <= SAID_LINES:
+            text = cut(line.decode("utf-8", "replace").rstrip("\n"), SAID_CHARS)
+            print(f"container: {printable(text)}", file=sys.stderr, flush=True)
+        elif number == SAID_LINES + 1:
+            print("container: (more lines, not shown)", file=sys.stderr, flush=True)
 
 
 async def _stop(process: asyncio.subprocess.Process, container: str | None) -> None:
@@ -192,9 +238,9 @@ async def _stop(process: asyncio.subprocess.Process, container: str | None) -> N
                 await killer.wait()
     try:
         async with asyncio.timeout(STOP_WAIT_S):
-            await process.wait()
+            await relay.ended(process)
             return
     except TimeoutError:
         pass
     process.kill()
-    await process.wait()
+    await relay.ended(process)

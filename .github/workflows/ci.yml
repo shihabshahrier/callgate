@@ -120,6 +120,24 @@ jobs:
       # same paths, and the harness tests run the build that ships.
       - name: Pack the binaries the harness tests start
         run: tar -cf callgate-binaries.tar -C target/debug callgate callgate-worker callgate-schema-worker callgate-typecheck
+      # The Node the conformance suite's packages ask for (`engines.node` in
+      # its lock), which the runner image need not have: `NODE_MAJOR` in
+      # xtask/src/conformance.rs, which refuses an older one, and a row ties
+      # this `node-version` to it (#738, ruling 8207453084). No cache input
+      # and the package-manager cache off, so nothing is restored into the job.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      # The official MCP conformance suite against `callgate serve`, on both
+      # protocol revisions, before the archive's build turns the test hooks on
+      # (#738). Its own build of callgate asks for a subset of the binaries
+      # above with the same features, so it finds them built. `npm ci
+      # --ignore-scripts` installs the suite from its lock file, which names
+      # only the npm registry. A failure the baseline does not list, or a
+      # baseline entry that now passes, fails the job.
+      - name: The official MCP conformance suite on both revisions
+        run: cargo xtask mcp-conformance
       - name: Archive the tests
         run: cargo nextest archive --workspace --locked --profile ci --archive-file nextest-archive.tar.zst
       # The compile-fail tests run here, once, after the archive: this job
@@ -460,7 +478,7 @@ jobs:
       # here because this job already has shellcheck.
       - name: Lint and test the nightly scripts
         run: |
-          shellcheck scripts/*.sh
+          shellcheck scripts/*.sh packaging/install.sh
           scripts/box-nightly.test.sh
           scripts/hosted-fuzz.test.sh
           scripts/fuzz-seeds.test.sh

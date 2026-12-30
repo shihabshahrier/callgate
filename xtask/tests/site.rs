@@ -730,7 +730,9 @@ fn dx_003_the_stage_keeps_site_links_and_makes_other_repository_links_links_on_m
     );
     assert!(readme.contains("](https://example.com/)"), "{readme}");
     let cli = text(&out.join("src/docs/reference/cli.md"));
-    assert!(cli.contains("](../../README.md)"), "{cli}");
+    // The home page, README.md, is linked as the index.html mdBook makes
+    // of it.
+    assert!(cli.contains("](../../index.md)"), "{cli}");
     // The summary, the theme and the book's settings are staged; the logo
     // as the favicon too.
     assert!(out.join("src/SUMMARY.md").is_file() && out.join("book.toml").is_file());
@@ -751,6 +753,25 @@ fn dx_003_the_stage_holds_only_the_pages_and_the_images_they_show() {
     ] {
         assert!(!out.join(left_out).exists(), "{left_out} was staged");
     }
+}
+
+#[test]
+fn dx_003_the_stage_links_a_page_named_readme_to_the_page_mdbook_writes() {
+    // mdBook renders a page named README.md as index.html, and writes a link
+    // to README.md as README.html, which it never makes (#693, PR 3).
+    let repo = repo();
+    edit(
+        &repo.root.join("docs/reference/cli.md"),
+        "](../../README.md)",
+        "](../../README.md#quickstart)",
+    );
+    let (run, out) = stage(&repo);
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    let cli = text(&out.join("src/docs/reference/cli.md"));
+    assert!(cli.contains("](../../index.md#quickstart)"), "{cli}");
+    assert!(!cli.contains("README"), "{cli}");
+    // The page itself keeps its name in the stage.
+    assert!(out.join("src/README.md").is_file());
 }
 
 #[test]

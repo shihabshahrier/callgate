@@ -1,0 +1,11 @@
+extensions:
+    a:
+        type: stdio
+        cmd: a
+        args: [x, 'y z']
+        enabled: true
+    callgate:
+        type: stdio
+        cmd: /bin/callgate
+        args: [serve, --stdio]
+        enabled: true
