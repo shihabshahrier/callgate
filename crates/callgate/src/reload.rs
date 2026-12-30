@@ -812,6 +812,29 @@ mod tests {
         }
     }
 
+    /// The settle is 300 ms of time, not a count of polls (8209335700):
+    /// polls that bunch after a hold-up do not read a change sooner.
+    #[test]
+    fn gat_009_the_settle_is_time_not_a_count_of_polls() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let main = dir.path().join("callgate.toml");
+        let (start, holder) = started(&main, &config("a", "allow"));
+        let t0 = Instant::now();
+        let mut watch = watching(start, Box::new(FileSystem), &holder, t0);
+        let before = holder.policy().hash();
+        let text = config("b", "deny");
+        saved(&main, &text);
+        // Held up for a minute, then four polls at once: the first sees
+        // the change.
+        let late = t0 + Duration::from_secs(60);
+        for n in 0..4 {
+            watch.poll(&holder, late + Duration::from_millis(10 * n));
+        }
+        assert_eq!(holder.policy().hash(), before, "read before it settled");
+        watch.poll(&holder, late + SETTLE);
+        assert_eq!(holder.policy().hash(), hash_of(&main, &text));
+    }
+
     /// A main file that includes `rules.toml`, with rule `main`, and its
     /// include with rule `include`.
     fn pair(main: &str, include: &str) -> (String, String) {
