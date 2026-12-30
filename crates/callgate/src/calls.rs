@@ -8677,6 +8677,84 @@ mod tests {
         );
     }
 
+    /// A `svc.ping` asked about under a first policy, resumed under a second
+    /// that asks too, and the first put back before its answer is taken: how
+    /// it was resolved, its run's decisions, and the first policy's hash. The
+    /// first policy also denies a call of a conversation that has read `pii`,
+    /// which, when `tainted`, this one's has since the request.
+    async fn first_policy_put_back(tainted: bool) -> (Option<CallEnd>, Vec<Value>, String) {
+        let first_rules = [
+            ("refunds", "true", "ask"),
+            ("no-pii", "conv.seen(\"pii\")", "deny"),
+        ];
+        let tool = ping_tool();
+        let conversation = Conversation::named("chat-7").expect("an id");
+        let context = CallContext::new().with_conversation(conversation.clone());
+        let (calls, _requests, run_id, request) = approved_under(&first_rules, &context).await;
+        let first = calls.policy().hash().to_string();
+        calls.put_in_force(policy_of(&[("second", "true", "ask")]));
+        if tainted {
+            calls
+                .seed_conversation(&conversation, &["pii".to_owned()])
+                .await
+                .expect("another run's taint");
+        }
+        let begun = match calls
+            .begin(resumed_call(&run_id, &tool, &request), json!({}))
+            .await
+        {
+            Started::Begun(begun) => begun,
+            Started::Ended(end) => panic!("ended before its decision: {end:?}"),
+        };
+        assert_ne!(begun.policy_hash, first, "the second policy decided it");
+        assert!(matches!(begun.outcome, Outcome::NeedsApproval(_)));
+        calls.put_in_force(policy_of(&first_rules));
+        let ended = match calls.resolve(*begun, None).await {
+            Resolved::Ended(end) => Some(end),
+            Resolved::Ready(_) => None,
+        };
+        (ended, decisions_of(&calls, &run_id).await, first)
+    }
+
+    /// GAT-009 (finding 7 of the read 8233240177; the ruling 8233327618): an
+    /// approval counts without a new decision only when the policy the
+    /// person was shown, the policy the call was decided under and the
+    /// policy in force when the answer is taken are one. Here the first and
+    /// the last are, and the call was decided under another: the policy in
+    /// force decides it again, with the taint its conversation has now, and
+    /// its `deny` holds.
+    ///
+    /// The mutant: the comparison without the hash of the ticket's own
+    /// decision.
+    #[tokio::test]
+    async fn gat_009_a_policy_put_back_can_deny_a_resumed_call() {
+        let (ended, decisions, first) = first_policy_put_back(true).await;
+        assert!(
+            matches!(ended, Some(CallEnd::Denied(_))),
+            "the policy in force denies it, and it did not end denied: {decisions:#?}"
+        );
+        let last = decisions.last().expect("a decision");
+        assert_eq!(last["verdict"], "deny", "{decisions:#?}");
+        assert_eq!(last["policy_hash"], first, "{decisions:#?}");
+    }
+
+    /// The same, when the first policy asks still: the approval counts, and
+    /// the record names that policy's rules with its hash, never the second
+    /// policy's. The same mutant.
+    #[tokio::test]
+    async fn gat_009_a_policy_put_back_allows_a_resumed_call_by_its_own_rules() {
+        let (ended, decisions, first) = first_policy_put_back(false).await;
+        assert!(ended.is_none(), "{ended:?}: {decisions:#?}");
+        let last = decisions.last().expect("a decision");
+        assert_eq!(last["verdict"], "allow", "{decisions:#?}");
+        assert_eq!(last["policy_hash"], first, "{decisions:#?}");
+        assert_eq!(
+            last["rules"],
+            json!(["refunds"]),
+            "one policy's hash on another's rules: {decisions:#?}"
+        );
+    }
+
     /// The same ruling for a new script: the read at its start gives the
     /// denials `refused_script` checks, so the script reads its
     /// conversation once before it runs.
