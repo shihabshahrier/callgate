@@ -154,14 +154,19 @@ callgate runs list
 | [Roadmap](docs/roadmap.md) | Phases, gates and decisions |
 | [Phase 0 plan](docs/plan/phase-0.md) | Tasks for the first three weeks |
 | [Architecture](docs/architecture/overview.md) | Components, lifecycle, scaling, performance budgets |
+| [Security](docs/security/overview.md) | What callgate protects, what it does not, and how to report a vulnerability |
 | [Threat model](docs/security/threat-model.md) | What callgate protects, and what it does not |
 | [Benchmark plan](docs/benchmark/plan.md) | callgate-bench and the harness conformance suite |
 | [Benchmark report](docs/benchmark/report.md) | What the published rounds measured, what they do not show, and how to rebuild every table |
+| [How it works](docs/how-it-works.md) | The gate, code mode, labels and taint, approvals and the journal, for users |
+| Clients | Moving [Claude Code](docs/clients/claude-code.md), [Cursor](docs/clients/cursor.md), [Claude Desktop](docs/clients/claude-desktop.md), [Codex](docs/clients/codex.md) or [VS Code](docs/clients/vscode.md) behind callgate, and back |
+| Recipes | One job each: [allow reads, ask before writes](docs/recipes/allow-reads-ask-before-writes.md), [labels and no-trifecta](docs/recipes/labels-and-no-trifecta.md), [approvals in the terminal](docs/recipes/approvals-in-the-terminal.md), [a script's plan](docs/recipes/plan-preview.md), [approvals by callback](docs/recipes/approval-callback.md), [secrets](docs/recipes/secrets.md), [moving a token](docs/recipes/move-a-token.md), [the journal](docs/recipes/journal.md), [a remote server](docs/recipes/remote-server.md), [the benchmark](docs/recipes/benchmark.md), [tool pins](docs/recipes/tool-pins.md), [testing a policy](docs/recipes/testing-a-policy.md) |
 | [CLI reference](docs/reference/cli.md) | Every command, flag, exit status and `--json` document |
 | [Config reference](docs/reference/config.md) | Every key of `callgate.toml` |
 | [Prompt variants](docs/reference/prompts.md) | The texts that describe callgate's tools to a model, and how to choose them |
 | [Docker](docs/reference/docker.md) | The container image: how to run it, its files, and what it cannot run |
 | [Errors](docs/reference/errors.md) | What the model is told when a call does not succeed |
+| [Planned](docs/planned.md) | What callgate does not do yet, and when it is planned |
 | [Engineering](docs/engineering/workflow.md) | How we work, test-first rules, releases |
 | [Launch](docs/launch.md) | Distribution and launch plan |
 
