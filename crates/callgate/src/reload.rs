@@ -612,6 +612,24 @@ fn canonical(value: &DeValue<'_>) -> String {
     }
 }
 
+/// How the poll's thread ended when `serve` stopped ([`end`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ended {
+    /// It ended by itself.
+    Cleanly,
+    /// It did not end cleanly.
+    Panicked,
+}
+
+/// Waits for the poll's thread `thread` to end, once `serve`'s stop has
+/// told it to; `_limit` is not used yet.
+pub(crate) async fn end(thread: std::thread::JoinHandle<()>, _limit: Duration) -> Ended {
+    match tokio::task::spawn_blocking(move || thread.join()).await {
+        Ok(_) => Ended::Cleanly,
+        Err(_) => Ended::Panicked,
+    }
+}
+
 /// Starts the poll for `target`, `serve`'s calls, from what `serve`
 /// started with, until `stopping` is set or `target` is gone.
 pub(crate) fn spawn<T: Target + Send + Sync + 'static>(

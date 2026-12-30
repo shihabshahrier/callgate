@@ -523,9 +523,7 @@ impl Service {
         // within one poll and a read (GAT-009), and puts no policy in force
         // after this.
         if let Some(reload) = parts.reload.take()
-            && tokio::task::spawn_blocking(move || reload.join())
-                .await
-                .is_err()
+            && crate::reload::end(reload, STOP_SETTLE).await != crate::reload::Ended::Cleanly
         {
             tracing::error!("the policy reload thread did not end cleanly");
         }
