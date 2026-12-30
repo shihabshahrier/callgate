@@ -5,6 +5,7 @@
 //! - `list`: the files each registry gets, in the order it gets them.
 //! - `missing`: which of them a registry does not hold yet.
 //! - `installer`: the installer, with the version and the checksums in it.
+//! - `sboms`: an SBOM for each binary and target.
 //! - `wait-ci`: whether the commit's own CI on `main` passed.
 //! - `prepare`: the version and the changelog of the next release, in the tree.
 //!
@@ -28,6 +29,7 @@ use crate::package::{NPM_PLATFORMS, PUBLISHED_CRATES};
 mod ci;
 pub mod files;
 mod prepare;
+mod sbom;
 
 const MAIN: &str = "refs/heads/main";
 
@@ -63,6 +65,11 @@ pub fn run(args: &[&str]) -> Option<ExitCode> {
                 Path::new(given.get("digests")?),
                 Path::new(given.get("out")?),
             )
+        }
+        ["sboms", rest @ ..] => {
+            let given = options(rest, &["root", "version", "out"])?;
+            let root = Path::new(given.get("root").copied().unwrap_or("."));
+            sbom::run(root, given.get("version")?, Path::new(given.get("out")?))
         }
         ["prepare", version, rest @ ..] => {
             let given = options(rest, &["root", "date"])?;
@@ -300,19 +307,24 @@ fn release_tags(root: &Path) -> Result<Vec<Version>, String> {
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
+    run_in(root, "git", args)
+}
+
+/// What a command wrote, run in `root`.
+fn run_in(root: &Path, program: &str, args: &[&str]) -> Result<String, String> {
+    let what = format!("{program} {}", args[0]);
+    let output = Command::new(program)
         .args(args)
         .current_dir(root)
         .output()
-        .map_err(|error| format!("cannot run git: {error}"))?;
+        .map_err(|error| format!("cannot run {what}: {error}"))?;
     if !output.status.success() {
         return Err(format!(
-            "git {} failed: {}",
-            args[0],
+            "{what} failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    String::from_utf8(output.stdout).map_err(|_| format!("git {} wrote no text", args[0]))
+    String::from_utf8(output.stdout).map_err(|_| format!("{what} wrote no text"))
 }
 
 // ---- list ----------------------------------------------------------------------------------

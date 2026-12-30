@@ -112,6 +112,9 @@ commands:
   release installer --version <version> --digests <file> --out <file>
                                          write packaging/install.sh with the version and
                                          the digest of each archive in it
+  release sboms --version <version> --out <dir>
+                                         write the SBOM of each binary and target, by
+                                         cargo-cyclonedx, cut to what cargo tree resolves
   release list <registry> --version <version>
                                          the files crates-io, pypi or npm gets, in order
   release missing <registry> --version <version> --built <dir> --digests <SHA256SUMS>

@@ -28,6 +28,7 @@ sqlx.workspace = true
 proc-macro2.workspace = true
 # `release` (TRU-004): the digests of what is published.
 sha2.workspace = true
+tempfile.workspace = true
 syn.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 toml.workspace = true
@@ -41,7 +42,6 @@ webpki-root-certs.workspace = true
 callgate-policy.workspace = true
 # The release workflows, read by the rows of TRU-004 (#538).
 saphyr.workspace = true
-tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]
