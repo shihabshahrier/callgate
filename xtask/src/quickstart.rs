@@ -183,9 +183,11 @@ fn doctor_mark(mark: &str) -> Result<Vec<(String, String)>, String> {
             let check = entry
                 .strip_prefix("warn:")
                 .ok_or_else(|| wrong(&format!("{entry:?} is not warn:<check>")))?;
-            if check.is_empty() || !check.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+            // On every system, whichever it names (8214176345, point 1).
+            if !DOCTOR_CHECKS.contains(&check) {
                 return Err(wrong(&format!(
-                    "{check:?} is not the name of one of doctor's checks"
+                    "{check:?} is not one of doctor's six checks ({})",
+                    DOCTOR_CHECKS.join(", ")
                 )));
             }
             let pair = (system.to_owned(), check.to_owned());
@@ -215,10 +217,16 @@ fn read(blocks: &[Block], secrets: &str) -> Result<(Plan, Option<Doctor>), Strin
             .mark
             .as_deref()
             .is_some_and(|mark| mark == "doctor" || mark.starts_with("doctor "));
-        let runs_doctor = block
-            .code
-            .lines()
-            .any(|line| line.trim_start().starts_with("callgate doctor"));
+        // The word doctor anywhere in the block, however callgate is
+        // started (8214176345, point 2).
+        let runs_doctor = block.code.match_indices("doctor").any(|(at, word)| {
+            let part = |c: char| c.is_alphanumeric() || c == '_';
+            !block.code[..at].chars().next_back().is_some_and(part)
+                && !block.code[at + word.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(part)
+        });
         if runs_doctor && !marked {
             return Err(
                 "the page runs `callgate doctor` in a block without the doctor mark, \
@@ -1062,6 +1070,43 @@ mod tests {
         ];
         let plan = plan(&page, "file").expect("a plan");
         assert_eq!(plan.before, ["check"]);
+    }
+
+    /// #733 (8214176345, point 1): a check the mark names is one of
+    /// doctor's six, on every system, before any block runs.
+    #[test]
+    fn dx_003_the_plan_refuses_a_doctor_mark_naming_a_check_doctor_does_not_have() {
+        for mark in ["doctor macos=warn:sandbx", "doctor linux=warn:sandbx"] {
+            let page = [
+                block(None, "install"),
+                block(Some(mark), "check"),
+                block(Some("client"), "runs"),
+            ];
+            let error = plan(&page, "file").expect_err(mark);
+            assert!(
+                error.contains("not one of doctor's six checks"),
+                "{mark}: {error}"
+            );
+        }
+    }
+
+    /// #733 (8214176345, point 2): an unmarked block with the word doctor
+    /// anywhere in its text is refused, however `callgate` is started.
+    #[test]
+    fn dx_003_the_plan_refuses_an_unmarked_block_that_names_doctor_anywhere() {
+        for code in [
+            "x && callgate doctor\n",
+            "npx callgate doctor\n",
+            "uvx --from callgate-mcp callgate doctor\n",
+        ] {
+            let page = [
+                block(None, "install"),
+                block(None, code),
+                block(Some("client"), "runs"),
+            ];
+            let error = plan(&page, "file").expect_err(code);
+            assert!(error.contains("without the doctor mark"), "{code}: {error}");
+        }
     }
 
     /// #733 (8213893075, point 3).
