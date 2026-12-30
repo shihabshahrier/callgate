@@ -4,8 +4,9 @@
 //!
 //! What the rows follow: the issue's criteria, the design note 8182388241,
 //! the ruling on it 8182488766 (Q1 to Q5, A1 to A5), the ruling on taint
-//! 8207410162, the notes on the hash 8207757458 and 8207798039, and the
-//! ruling on an answer after a reload 8208437923.
+//! 8207410162, the notes on the hash 8207757458 and 8207798039, the ruling
+//! on an answer after a reload 8208437923, and the ruling on links
+//! 8208998803.
 //!
 //! - **What reloads:** `[policy]`, `[[rule]]`, `[[label]]`, `[label_kinds]`
 //!   and the `include` list. Any other section is named in one warning per
@@ -21,8 +22,15 @@
 //! How a row sees a reload: `policy explain` gives the hash of the files as
 //! they are, and `serve`'s own decision on an allowed call gives the hash in
 //! force. [`Serve::in_force`] calls until the two are the same, under a
-//! bound. No row tells two behaviours apart by a sleep (A4); only
-//! `gat_009_a_new_policy_decides_within_a_second` depends on the clock.
+//! bound. No row tells two behaviours apart by a sleep (A4). Two depend on
+//! the clock:
+//!
+//! - `gat_009_a_new_policy_decides_within_a_second`, which is that second;
+//! - `gat_009_a_file_caught_half_written_is_never_in_force`, whose writer
+//!   must pause for less than the settle of 300 ms. A round whose write took
+//!   longer than 250 ms is not judged but tried again, so a pause of the
+//!   machine is not taken for a fault of the build. After twenty tries
+//!   without three such rounds the row fails, and says that this is why.
 //!
 //! A call that must be in flight during a reload reads a FIFO ([`Held`]):
 //! the row knows the call has reached its server when the FIFO has a reader,
@@ -243,6 +251,14 @@ impl Setup {
         std::fs::rename(&new, self.path().join(name)).expect("rename it into place");
     }
 
+    /// Makes `name` in the project a link to `target`, by rename over what is
+    /// there.
+    fn link(&self, target: &str, name: &str) {
+        let new = self.path().join(format!("{name}.new"));
+        std::os::unix::fs::symlink(target, &new).expect("link");
+        std::fs::rename(&new, self.path().join(name)).expect("rename it into place");
+    }
+
     /// The hash of the policy the files hold now, by `policy explain`.
     fn hash(&self) -> String {
         hash_in(self.path())
@@ -329,6 +345,13 @@ impl Setup {
     /// The journal's entries of `kinds`, as they were written: each one's
     /// run, kind and data.
     async fn records(&self, kinds: &[&str]) -> Vec<(String, String, Value)> {
+        let mut records = self.all_records().await;
+        records.retain(|(_, kind, _)| kinds.contains(&kind.as_str()));
+        records
+    }
+
+    /// [`Setup::records`], of every kind.
+    async fn all_records(&self) -> Vec<(String, String, Value)> {
         let path = self.path().join("state/journal.db");
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .connect_with(
@@ -346,7 +369,6 @@ impl Setup {
                 .expect("the entries");
         pool.close().await;
         rows.into_iter()
-            .filter(|(_, kind, _)| kinds.contains(&kind.as_str()))
             .map(|(run, kind, data)| (run, kind, serde_json::from_str(&data).expect("JSON")))
             .collect()
     }
@@ -491,13 +513,7 @@ struct Serve<'a> {
 /// on a task of its own.
 fn spawn(client: &Client, conversation: &str, tool: &str, arguments: Value) -> JoinHandle<Value> {
     let peer = client.peer().clone();
-    let Value::Object(arguments) = arguments else {
-        panic!("arguments must be an object")
-    };
-    let mut params = CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments);
-    let mut meta = serde_json::Map::new();
-    meta.insert("io.callgate/conversation".into(), json!(conversation));
-    params.meta = Some(RequestMetaObject(MetaObject::from(meta)));
+    let params = params(conversation, tool, arguments);
     tokio::spawn(async move {
         let answer = tokio::time::timeout(2 * LIMIT, peer.call_tool(params))
             .await
@@ -505,6 +521,25 @@ fn spawn(client: &Client, conversation: &str, tool: &str, arguments: Value) -> J
             .expect("a tool result");
         serde_json::to_value(answer).expect("json")
     })
+}
+
+fn params(conversation: &str, tool: &str, arguments: Value) -> CallToolRequestParams {
+    let Value::Object(arguments) = arguments else {
+        panic!("arguments must be an object")
+    };
+    let mut params = CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments);
+    let mut meta = serde_json::Map::new();
+    meta.insert("io.callgate/conversation".into(), json!(conversation));
+    params.meta = Some(RequestMetaObject(MetaObject::from(meta)));
+    params
+}
+
+fn mkfifo(path: &Path) {
+    let made = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .expect("run mkfifo");
+    assert!(made.success(), "mkfifo: {made}");
 }
 
 fn text(answer: &Value) -> String {
@@ -537,6 +572,41 @@ impl Serve<'_> {
     async fn call(&self, conversation: &str, tool: &str) -> (u64, Value) {
         let (n, answer) = self.begin(conversation, tool, json!({}));
         (n, answer.await.expect("the call"))
+    }
+
+    /// Calls `svc.send` until `done`, on a task of its own: the number each
+    /// call carried, and its answer. Each is in a conversation of its own, so
+    /// however many are denied, no conversation comes to its limit.
+    fn sending(&self, done: &Arc<AtomicBool>) -> JoinHandle<Vec<(u64, Value)>> {
+        let (peer, done, next) = (
+            self.client.peer().clone(),
+            Arc::clone(done),
+            Arc::clone(&self.setup.n),
+        );
+        tokio::spawn(async move {
+            let mut made = Vec::new();
+            while !done.load(Ordering::SeqCst) {
+                let n = next.fetch_add(1, Ordering::SeqCst);
+                let call = json!({"tool": "svc.send", "arguments": {"n": n}});
+                let params = params(&format!("sending-{n}"), "call_tool", call);
+                let answer = tokio::time::timeout(LIMIT, peer.call_tool(params))
+                    .await
+                    .unwrap_or_else(|_| panic!("call {n} was lost"))
+                    .expect("a tool result");
+                made.push((n, serde_json::to_value(answer).expect("json")));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            made
+        })
+    }
+
+    /// `tools/list`, whole.
+    async fn listed(&self) -> Value {
+        let tools = tokio::time::timeout(LIMIT, self.client.list_all_tools())
+            .await
+            .expect("tools/list in time")
+            .expect("tools/list");
+        serde_json::to_value(tools).expect("json")
     }
 
     /// `execute_code` with `code`, on a task of its own.
@@ -675,11 +745,7 @@ struct Held {
 impl Held {
     fn new(setup: &Setup, name: &str) -> Held {
         let path = setup.path().join("notes").join(name);
-        let made = std::process::Command::new("mkfifo")
-            .arg(&path)
-            .status()
-            .expect("run mkfifo");
-        assert!(made.success(), "mkfifo: {made}");
+        mkfifo(&path);
         Held { path, writer: None }
     }
 
@@ -807,14 +873,20 @@ async fn gat_009_a_section_that_does_not_reload_is_named_in_one_warning() {
     let setup = Setup::new();
     let conf = setup.conf(policy(&[]));
     let serve = setup.serve(&conf).await;
-    let servers = format!(
-        "{}[server.late]\ncommand = \"true\"\n",
-        conf.sections["server"]
+    // A server that has tools, so that one that started would answer.
+    let servers = &conf.sections["server"];
+    let (_, disk) = servers.split_once("[server.disk]").expect("disk");
+    let servers = format!("{servers}[server.late]{disk}");
+    let execute = conf.sections["execute"].replace("pool_size = 2", "pool_size = 3");
+    let secrets = format!(
+        "[secrets]\nbackend = \"file\"\nfile = {:?}",
+        setup.path().join("state/secrets.toml")
     );
+    let listed = serve.listed().await;
     let journal = format!("{}\ndurability = \"fsync\"", conf.sections["journal"]);
     let changes = [
         ("expose", "[expose]\nmode = \"passthrough\""),
-        ("execute", "[execute]\npool_size = 3"),
+        ("execute", execute.as_str()),
         ("limits", "[limits]\ndenials_per_conversation = 1"),
         ("taint", "[taint]\nconversation_ttl = \"2h\""),
         ("approvals", "[approvals]\ntimeout = \"5m\""),
@@ -822,7 +894,7 @@ async fn gat_009_a_section_that_does_not_reload_is_named_in_one_warning() {
             "telemetry",
             "[telemetry]\notlp_endpoint = \"http://127.0.0.1:9\"",
         ),
-        ("secrets", "[secrets]\nbackend = \"keychain\""),
+        ("secrets", secrets.as_str()),
         ("servers", "[servers]\nallow = [{ name = \"*\" }]"),
         (
             "budget",
@@ -866,12 +938,22 @@ async fn gat_009_a_section_that_does_not_reload_is_named_in_one_warning() {
             );
         }
         warned.push((section, same(&line)));
+        // Not applied: `expose`, `server` and `servers` would show here (A1).
+        assert_eq!(serve.listed().await, listed, "`{section}` was applied");
     }
-    // The last change again, with a rule: the rule holds, the rest does not.
+    let (_, late) = serve.call("late", "late.read").await;
+    assert_eq!(refused(&late), Some("unknown_tool"), "{late}");
+    // One of the changes again, with a rule: the rule holds, the rest does not.
     let with_rule = conf
         .with("limits", "[limits]\ndenials_per_conversation = 1")
         .policy(policy(&[&rule("no-send", "svc.send", "deny")]));
+    let earlier = serve.logged("warn").len();
     let hash = serve.reload(&with_rule).await;
+    serve
+        .logs_after(earlier, "warn", "naming `limits` again", |line| {
+            crate::support::mentions(line, "limits")
+        })
+        .await;
     for _ in 0..3 {
         // At a limit of one, the second would be `too_many_denials`.
         assert_denied(&serve, "one", &hash).await;
@@ -882,22 +964,22 @@ async fn gat_009_a_section_that_does_not_reload_is_named_in_one_warning() {
             .iter()
             .filter(|line| crate::support::mentions(&line.to_string(), section))
             .count();
-        // `limits` changed twice. A change is seen by at least four polls
-        // (the settle is three), so a line for each poll would be more.
-        assert!(named <= 2, "`{section}` was named {named} times");
+        // A change is there for many polls, and is named once.
+        let changes = if section == "limits" { 2 } else { 1 };
+        assert_eq!(named, changes, "how often `{section}` was named");
     }
-    // All eleven, those too that other warnings may name (`server`), by the
-    // whole line of each one's warning, under the same bound.
+    // The other four by their whole line, since a warning about another
+    // section may have a reason to hold their names (`server`).
     for (section, line) in warned {
+        if telling.contains(&section) {
+            continue;
+        }
         let times = serve
             .logged("warn")
             .iter()
             .filter(|other| same(&other.to_string()) == line)
             .count();
-        assert!(
-            (1..=2).contains(&times),
-            "the warning about `{section}` is there {times} times: {line}"
-        );
+        assert_eq!(times, 1, "the warning about `{section}`: {line}");
     }
     serve.stop().await;
 }
@@ -951,6 +1033,26 @@ async fn gat_009_a_budget_and_its_count_stay_across_a_reload() {
     let (_, fourth) = serve.call("d", "svc.send").await;
     assert_eq!(refused(&fourth), Some("budget_exceeded"), "{fourth}");
     assert_eq!(setup.received("send"), 3);
+    serve.stop().await;
+}
+
+/// A label changed in an included file reloads, with the main file and every
+/// rule as they were.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_009_a_label_changed_in_an_included_file_reloads() {
+    let setup = Setup::new();
+    setup.save_as("rules.toml", &label("svc.send", "egress"));
+    let when = r#""public" in tool.sinks"#;
+    let conf = setup
+        .conf(policy(&[&rule_when("no-public", when, "deny")]))
+        .including(&["rules.toml"]);
+    let serve = setup.serve(&conf).await;
+    assert_sent(&serve, "egress").await;
+
+    setup.save_as("rules.toml", &label("svc.send", "public"));
+    let hash = setup.hash();
+    serve.in_force(&hash).await;
+    assert_denied(&serve, "public", &hash).await;
     serve.stop().await;
 }
 
@@ -1026,33 +1128,50 @@ async fn gat_009_a_write_by_rename_and_a_write_in_place_are_both_seen() {
     std::fs::write(setup.main_file(), conf("cc").text()).expect("write in place");
     serve.in_force(&setup.hash()).await;
 
-    // In place, of the same size, its modification time put back.
-    let before = std::fs::metadata(setup.main_file()).expect("metadata");
-    std::fs::write(setup.main_file(), conf("dd").text()).expect("write in place");
-    File::options()
+    // The two steps below keep a modification time of an hour ago, and
+    // `serve` has read a file with that time first. So no file it reads is
+    // new enough for the rule on coarse timestamps, which would compare the
+    // bytes: only the stamp can tell.
+    let hour_ago = SystemTime::now() - Duration::from_secs(3600);
+    let by_rename = |id: &str| {
+        let new = setup.path().join("new");
+        std::fs::write(&new, conf(id).text()).expect("write");
+        File::options()
+            .write(true)
+            .open(&new)
+            .and_then(|file| file.set_modified(hour_ago))
+            .expect("set the time");
+        std::fs::rename(&new, setup.main_file()).expect("rename");
+    };
+    let stamp = || {
+        let now = std::fs::metadata(setup.main_file()).expect("metadata");
+        (now.len(), now.modified().expect("a time"))
+    };
+    by_rename("dd");
+    serve.in_force(&setup.hash()).await;
+    let before = stamp();
+
+    // In place, of the same size at every moment, its time put back.
+    let mut file = File::options()
         .write(true)
         .open(setup.main_file())
-        .and_then(|file| file.set_modified(before.modified()?))
-        .expect("put the time back");
-    let after = std::fs::metadata(setup.main_file()).expect("metadata");
-    assert_eq!(before.len(), after.len());
-    assert_eq!(before.modified().ok(), after.modified().ok());
+        .expect("open");
+    file.write_all(conf("ee").text().as_bytes())
+        .and_then(|()| file.set_modified(hour_ago))
+        .expect("write in place");
+    drop(file);
+    assert_eq!(stamp(), before);
     serve.in_force(&setup.hash()).await;
 
-    // By rename, with the times of the file it replaces.
-    let new = setup.path().join("new");
-    std::fs::write(&new, conf("ee").text()).expect("write");
-    File::options()
-        .write(true)
-        .open(&new)
-        .and_then(|file| file.set_modified(before.modified()?))
-        .expect("set the time");
-    std::fs::rename(&new, setup.main_file()).expect("rename");
+    // By rename, with the size and the time of the file it replaces.
+    by_rename("ff");
+    assert_eq!(stamp(), before);
     serve.in_force(&setup.hash()).await;
     serve.stop().await;
 }
 
-/// Q2: stamps follow links.
+/// Q2: stamps follow links. And 8208998803: the file a link leads to is
+/// protected once it is read, and stays so when the link leads elsewhere.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gat_009_a_config_that_is_a_link_is_seen_when_its_link_is_swapped() {
     let setup = Setup::new();
@@ -1060,34 +1179,125 @@ async fn gat_009_a_config_that_is_a_link_is_seen_when_its_link_is_swapped() {
     let denying = conf.policy(policy(&[&rule("no-send", "svc.send", "deny")]));
     callgate_testkit::home::write_config(&setup.path().join("one.toml"), &conf.text());
     setup.save_as("two.toml", &denying.text());
-    std::os::unix::fs::symlink("one.toml", setup.main_file()).expect("link");
+    setup.link("one.toml", "callgate.toml");
     let serve = setup.start().await;
+    serve.sandbox().await;
     assert_sent(&serve, "one").await;
 
-    let link = setup.path().join("link");
-    std::os::unix::fs::symlink("two.toml", &link).expect("link");
-    std::fs::rename(&link, setup.main_file()).expect("swap the link");
+    setup.link("two.toml", "callgate.toml");
     let hash = setup.hash();
     serve.in_force(&hash).await;
     assert_denied(&serve, "two", &hash).await;
+    for file in ["two.toml", "one.toml"] {
+        assert_protected(&serve, &setup.path().join(file), "after the swap").await;
+    }
+    // A file beside them that no config was read from can be written, so it
+    // is not the directory that is refused.
+    let free = setup.path().join("three.toml");
+    let arguments = json!({"path": free, "content": "free"});
+    let (_, answer) = serve.begin("agent", "disk.write_file", arguments);
+    let answer = answer.await.expect("the call");
+    assert_eq!(refused(&answer), None, "{answer}");
+    assert_eq!(std::fs::read_to_string(&free).expect("read"), "free");
+    serve.stop().await;
+}
+
+/// 8208998803, for an included file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_009_an_included_link_protects_each_file_it_led_to() {
+    let setup = Setup::new();
+    setup.save_as("one.toml", &rule("other", "svc.refund", "deny"));
+    setup.save_as("two.toml", &rule("other", "svc.send", "deny"));
+    setup.link("one.toml", "rules.toml");
+    let conf = setup.conf(policy(&[])).including(&["rules.toml"]);
+    let serve = setup.serve(&conf).await;
+    serve.sandbox().await;
+    assert_sent(&serve, "one").await;
+
+    setup.link("two.toml", "rules.toml");
+    let hash = setup.hash();
+    serve.in_force(&hash).await;
+    assert_denied(&serve, "two", &hash).await;
+    for file in ["two.toml", "one.toml"] {
+        assert_protected(&serve, &setup.path().join(file), "after the swap").await;
+    }
+    serve.stop().await;
+}
+
+/// Q2: what a link leads to is watched, not the link: a write in place there
+/// moves nothing of the link's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_009_a_write_in_place_to_what_a_link_leads_to_is_seen() {
+    let setup = Setup::new();
+    let conf = setup.conf(policy(&[]));
+    let target = setup.path().join("one.toml");
+    callgate_testkit::home::write_config(&target, &conf.text());
+    setup.link("one.toml", "callgate.toml");
+    let serve = setup.start().await;
+    assert_sent(&serve, "before").await;
+
+    let denying = conf.policy(policy(&[&rule("no-send", "svc.send", "deny")]));
+    std::fs::write(&target, denying.text()).expect("write in place");
+    let hash = setup.hash();
+    serve.in_force(&hash).await;
+    assert_denied(&serve, "after", &hash).await;
+    serve.stop().await;
+}
+
+/// Q2: the config is a link into a directory that is itself a link, and only
+/// the directory's link is swapped. Neither `callgate.toml` nor the file it
+/// led to changes, so only the path followed again shows it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_009_a_swapped_link_of_a_directory_above_the_file_is_seen() {
+    let setup = Setup::new();
+    let conf = setup.conf(policy(&[]));
+    let denying = conf.policy(policy(&[&rule("no-send", "svc.send", "deny")]));
+    for (version, conf) in [("v1", &conf), ("v2", &denying)] {
+        let version = setup.path().join(version);
+        std::fs::create_dir(&version).expect("a directory");
+        callgate_testkit::home::write_config(&version.join("policy.toml"), &conf.text());
+    }
+    callgate_testkit::home::write_config(&setup.main_file(), &conf.text());
+    setup.link("v1", "current");
+    setup.link("current/policy.toml", "callgate.toml");
+    let serve = setup.start().await;
+    assert_sent(&serve, "v1").await;
+
+    setup.link("v2", "current");
+    let hash = setup.hash();
+    serve.in_force(&hash).await;
+    assert_denied(&serve, "v2", &hash).await;
     serve.stop().await;
 }
 
 /// Q2: a file cut after a whole `[[rule]]` is valid, and here more permissive
-/// than the file before it and the file after it. A write in place that
-/// pauses for less than the settle never puts it in force.
+/// than the file before it and the file after it; so is an included file cut
+/// to nothing. A write in place that pauses for less than the settle never
+/// puts it in force.
+#[rstest]
+#[case::the_main_file("callgate.toml")]
+#[case::an_included_file("rules.toml")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn gat_009_a_file_caught_half_written_is_never_in_force() {
+async fn gat_009_a_file_caught_half_written_is_never_in_force(#[case] file: &str) {
     /// The writer's pause, and the longest gap a round may have had: past
     /// it, the 300 ms may have run out, which is the ruled residual.
     const CUT: Duration = Duration::from_millis(150);
     const LONGEST: Duration = Duration::from_millis(250);
 
     let setup = Setup::new();
-    let conf = |id: &str| setup.conf(policy(&[&rule(id, "svc.send", "deny")]));
-    let serve = setup.serve(&conf("start")).await;
-    let cut = setup.conf(policy(&[]));
-    let cut_hash = setup.hash_of(&cut);
+    let base = setup.conf(policy(&[]));
+    let (conf, cut) = if file == "callgate.toml" {
+        (base.clone(), base.text())
+    } else {
+        (base.including(&["rules.toml"]), String::new())
+    };
+    let whole = |id: &str| format!("{cut}{}", rule(id, "svc.send", "deny"));
+    setup.save(&conf);
+    setup.save_as(file, &cut);
+    let cut_hash = setup.hash();
+    callgate_testkit::home::write_lock(&setup.main_file(), &conf.text(), &[]);
+    setup.save_as(file, &whole("start"));
+    let serve = setup.start().await;
     let (mut rounds, mut tries) = (0, 0);
     while rounds < 3 {
         tries += 1;
@@ -1095,31 +1305,54 @@ async fn gat_009_a_file_caught_half_written_is_never_in_force() {
             tries <= 20,
             "no writer here pauses for less than {LONGEST:?}"
         );
-        let whole = conf(&format!("round-{tries}")).text();
-        let rest = whole
-            .strip_prefix(cut.text().as_str())
-            .expect("the cut file is the whole one's start");
+        let text = whole(&format!("round-{tries}"));
+        let rest = text.strip_prefix(cut.as_str()).expect("its start");
         let sent = setup.received("send");
-        let mut file = File::create(setup.main_file()).expect("truncate");
+        let decided = setup.records(&["decision"]).await.len();
+        let earlier = serve.logged("info").len();
+        let done = Arc::new(AtomicBool::new(false));
+        let caller = serve.sending(&done);
+
         let started = Instant::now();
-        file.write_all(cut.text().as_bytes()).expect("the start");
-        let (n, answer) = serve.begin("cut", "svc.send", json!({}));
+        let mut open = File::create(setup.path().join(file)).expect("truncate");
+        open.write_all(cut.as_bytes()).expect("the start");
         tokio::time::sleep(CUT).await;
-        file.write_all(rest.as_bytes()).expect("the rest");
+        open.write_all(rest.as_bytes()).expect("the rest");
         let gap = started.elapsed();
-        drop(file);
-        let answer = answer.await.expect("the call");
-        serve.in_force(&setup.hash()).await;
+        drop(open);
+
+        let hash = setup.hash();
+        serve.in_force(&hash).await;
+        done.store(true, Ordering::SeqCst);
+        let calls = caller.await.expect("the caller");
+        // The log is read in order, so past this line there is no other of
+        // this round to come. It is waited for in a round that is dropped,
+        // too, whose lines may name the cut file.
+        serve
+            .logs_after(earlier, "info", &format!("holding {hash}"), |line| {
+                line.contains(&hash)
+            })
+            .await;
         if gap > LONGEST {
             continue;
         }
         rounds += 1;
-        assert_eq!(refused(&answer), Some("denied"), "{answer}");
-        assert_eq!(setup.received("send"), sent, "sent under half a policy");
-        assert_ne!(setup.decision(n).await["policy_hash"], cut_hash);
-        let decided = setup.records(&["decision"]).await;
+        let reloads = serve.logged("info").split_off(earlier);
         assert!(
-            decided.iter().all(|(_, _, d)| d["policy_hash"] != cut_hash),
+            reloads.iter().all(|l| !l.to_string().contains(&cut_hash)),
+            "the cut file was in force: {reloads:#?}"
+        );
+        for (n, answer) in &calls {
+            assert_eq!(refused(answer), Some("denied"), "call {n}: {answer}");
+        }
+        assert_eq!(setup.received("send"), sent, "sent under half a policy");
+        // This round's own: a round that was dropped may hold others.
+        let decisions = setup.records(&["decision"]).await.split_off(decided);
+        assert!(decisions.len() >= calls.len() && !calls.is_empty());
+        assert!(
+            decisions
+                .iter()
+                .all(|(_, _, d)| d["policy_hash"] != cut_hash),
             "a call was decided under the cut file"
         );
     }
@@ -1149,43 +1382,17 @@ async fn gat_009_many_calls_during_many_reloads_are_each_decided_once_under_one_
     assert_ne!(hashes[0], hashes[1]);
 
     let done = Arc::new(AtomicBool::new(false));
-    let callers: Vec<JoinHandle<Vec<u64>>> = (0..CALLERS)
-        .map(|caller| {
-            let (peer, done, next) = (
-                serve.client.peer().clone(),
-                Arc::clone(&done),
-                Arc::clone(&setup.n),
-            );
-            tokio::spawn(async move {
-                let mut made = Vec::new();
-                while !done.load(Ordering::SeqCst) {
-                    let n = next.fetch_add(1, Ordering::SeqCst);
-                    let Value::Object(arguments) =
-                        json!({"tool": "svc.send", "arguments": {"n": n, "caller": caller}})
-                    else {
-                        unreachable!()
-                    };
-                    let params = CallToolRequestParams::new("call_tool").with_arguments(arguments);
-                    let answer = tokio::time::timeout(LIMIT, peer.call_tool(params))
-                        .await
-                        .unwrap_or_else(|_| panic!("call {n} was lost"))
-                        .expect("a tool result");
-                    let answer = serde_json::to_value(answer).expect("json");
-                    assert_eq!(refused(&answer), Some("denied"), "call {n}: {answer}");
-                    made.push(n);
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-                made
-            })
-        })
-        .collect();
+    let callers: Vec<_> = (0..CALLERS).map(|_| serve.sending(&done)).collect();
     for reload in 1..=RELOADS {
         serve.reload(&confs[reload % 2]).await;
     }
     done.store(true, Ordering::SeqCst);
     let mut made = BTreeSet::new();
     for caller in callers {
-        made.extend(caller.await.expect("a caller"));
+        for (n, answer) in caller.await.expect("a caller") {
+            assert_eq!(refused(&answer), Some("denied"), "call {n}: {answer}");
+            made.insert(n);
+        }
     }
     serve.stop().await;
     assert_eq!(setup.received("send"), 0, "a call was sent");
@@ -1336,10 +1543,23 @@ async fn gat_009_a_file_that_is_not_valid_changes_nothing(
         .await;
     let n = assert_sent(&serve, "broken").await;
     assert_eq!(setup.decision(n).await["policy_hash"], old);
+    let (_, refund) = serve.call("broken", "svc.refund").await;
+    assert_eq!(
+        refused(&refund),
+        Some("denied"),
+        "a rule was lost: {refund}"
+    );
 
-    // The next change is tried: both files are good again, and deny.
-    setup.save_as("rules.toml", &rule("other", "svc.send", "deny"));
-    let new = serve.reload(&conf).await;
+    // The next change is tried: the broken file is good again, and denies.
+    // It is the only file that changes, so there is no moment between two
+    // changes when the error would be a new one.
+    if file == "callgate.toml" {
+        setup.save(&conf.policy(policy(&[&rule("no-send", "svc.send", "deny")])));
+    } else {
+        setup.save_as(file, &rule("other", "svc.send", "deny"));
+    }
+    let new = setup.hash();
+    serve.in_force(&new).await;
     assert_denied(&serve, "after", &new).await;
     let named = serve
         .logged("error")
@@ -1389,6 +1609,91 @@ async fn gat_009_a_file_that_is_gone_changes_nothing_until_it_is_back(#[case] fi
         .count();
     assert_eq!(named, 1, "the missing file is logged once for its change");
     serve.stop().await;
+}
+
+/// A2 and criterion 4: a FIFO, or a directory, where an included file was. A
+/// poll must not wait on it, nor read it as an empty file, whose rules would
+/// be gone. Each is put there at one moment, so there is no moment without
+/// the file.
+#[rstest]
+#[case::a_fifo("fifo")]
+#[case::a_directory("directory")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_009_an_include_that_is_no_regular_file_changes_nothing(#[case] what: &str) {
+    let setup = Setup::new();
+    setup.save_as("rules.toml", &rule("other", "svc.refund", "deny"));
+    let conf = setup.conf(policy(&[])).including(&["rules.toml"]);
+    let serve = setup.serve(&conf).await;
+    let old = setup.hash();
+    let replace = || {
+        if what == "fifo" {
+            let new = setup.path().join("fifo");
+            mkfifo(&new);
+            std::fs::rename(&new, setup.path().join("rules.toml")).expect("rename");
+        } else {
+            setup.link("notes", "rules.toml");
+        }
+    };
+    let is = |line: &str| line.contains("rules.toml");
+    let named = || {
+        let lines = serve.logged("error");
+        lines.iter().filter(|line| is(&line.to_string())).count()
+    };
+
+    replace();
+    serve.logs("error", "naming rules.toml", is).await;
+    let n = assert_sent(&serve, "replaced").await;
+    assert_eq!(setup.decision(n).await["policy_hash"], old);
+    let (_, refund) = serve.call("replaced", "svc.refund").await;
+    assert_eq!(
+        refused(&refund),
+        Some("denied"),
+        "a rule was lost: {refund}"
+    );
+    // Ten polls, so that a line for each would be there to count.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(named(), 1, "it is logged once for its change");
+
+    setup.save_as("rules.toml", &rule("other", "svc.send", "deny"));
+    let new = setup.hash();
+    serve.in_force(&new).await;
+    assert_denied(&serve, "back", &new).await;
+
+    // Again, which is a new change; and `serve` ends while it is there.
+    let earlier = serve.logged("error").len();
+    replace();
+    serve
+        .logs_after(earlier, "error", "naming rules.toml again", is)
+        .await;
+    serve.stop().await;
+}
+
+/// Q5: a reload leaves no record. Every run in the journal is a call's, with
+/// the kinds of record a call had before the first reload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_009_the_journal_holds_no_record_of_a_reload() {
+    let setup = Setup::new();
+    let conf = |i: usize| setup.conf(policy(&[&rule(&format!("p{i}"), "svc.send", "deny")]));
+    let serve = setup.serve(&conf(0)).await;
+    let (_, answer) = serve.call("before", "svc.ping").await;
+    assert_eq!(refused(&answer), None, "{answer}");
+    for i in 1..=3 {
+        serve.reload(&conf(i)).await;
+    }
+    serve.stop().await;
+
+    let records = setup.all_records().await;
+    let mut runs: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (run, kind, _) in &records {
+        runs.entry(run).or_default().push(kind);
+    }
+    let (first, _, _) = records.first().expect("a record");
+    let before = &runs[first.as_str()];
+    assert!(before.contains(&"decision"), "{before:?}");
+    assert!(runs.len() > 3, "a call under each policy: {runs:#?}");
+    for (run, kinds) in &runs {
+        assert_eq!(kinds, before, "run {run}");
+    }
 }
 
 // --- criterion 5: runs in flight -------------------------------------------------------------
@@ -1494,6 +1799,51 @@ async fn gat_009_a_runs_counts_carry_over_a_reload(
     }
     let (tool, times) = reached;
     assert_eq!(setup.received(tool), times, "calls of `{tool}`: {answer}");
+}
+
+/// A1: a script that comes after a reload is analysed under the new policy.
+/// Refused before it runs, though the policy `serve` started with allows it
+/// all; or its plan is asked about, though that policy asks about nothing.
+#[rstest]
+#[case::a_site_is_denied("deny")]
+#[case::a_site_asks("ask")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_009_a_script_planned_after_a_reload_is_analysed_under_the_new_policy(
+    #[case] verdict: &str,
+) {
+    let setup = Setup::new();
+    let conf = setup.asking("5m", policy(&[]));
+    let serve = setup.serve(&conf).await;
+    serve.sandbox().await;
+    let new = policy(&[&rule("refunds", "svc.refund", verdict)]);
+    let new = serve.reload(&conf.policy(new)).await;
+    let run = serve.script("svc.ping(n=9001)\nprint(svc.refund(n=9002))\n");
+    if verdict == "ask" {
+        let plan = setup.asked("plan").await;
+        assert_eq!(setup.decisions(9001).await, Vec::<Value>::new());
+        setup.approve(&plan);
+    }
+    let answer = run.await.expect("the script");
+    serve.stop().await;
+
+    let refused_sites = setup.records(&["site_refused"]).await;
+    if verdict == "ask" {
+        assert!(text(&answer).contains("refunded"), "{answer}");
+        assert_eq!(setup.received("refund"), 1);
+        let decided = setup.decision(9002).await;
+        assert_eq!(decided["policy_hash"], new, "{decided}");
+        assert_eq!(decided["allowed_by"], "plan", "{decided}");
+        return;
+    }
+    assert!(refused(&answer).is_some(), "{answer}");
+    let [(_, _, site)] = refused_sites.as_slice() else {
+        panic!("the plan did not refuse the script: {refused_sites:#?}, {answer}")
+    };
+    assert_eq!(site["tool"], "svc.refund", "{site}");
+    assert_eq!(site["policy_hash"], new, "{site}");
+    assert_eq!(setup.received("refund"), 0);
+    let ran = setup.decisions(9001).await;
+    assert_eq!(ran, Vec::<Value>::new(), "the script ran");
 }
 
 /// Criterion 7: a script that calls all through several reloads. The hashes
@@ -1629,6 +1979,44 @@ async fn gat_009_taint_stays_when_a_reload_drops_the_label() {
     // What was read under it stays tainted.
     assert_denied(&serve, "reader", &new).await;
     serve.stop().await;
+}
+
+/// The same for what a run has seen: a script that read under the label is
+/// tainted after a reload that dropped it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_009_a_runs_own_taint_stays_when_a_reload_drops_the_label() {
+    let setup = Setup::new();
+    let when = r#"run.seen("untrusted") && "egress" in tool.sinks"#;
+    let rules = |read: &str| {
+        policy(&[
+            read,
+            &label("svc.send", "egress"),
+            &rule_when("no-leak", when, "deny"),
+        ])
+    };
+    let conf = setup.conf(rules(&label("svc.read", "untrusted")));
+    let serve = setup.serve(&conf).await;
+    serve.sandbox().await;
+    let mut held = Held::new(&setup, "one");
+    let send = "try:\n    print(svc.send(n=9001))\nexcept PermissionError:\n    print('refused')\n";
+    let run = serve.script(&format!("svc.read()\n{}{send}", held.line()));
+    held.reached().await;
+    let new = serve.reload(&conf.policy(rules(""))).await;
+    held.release();
+    let answer = run.await.expect("the script");
+    // The label is gone from the tool: a run that reads now is not tainted.
+    let later = serve
+        .script("svc.read()\nprint(svc.send(n=9002))\n")
+        .await
+        .expect("the script");
+    serve.stop().await;
+
+    let output = |answer: &Value| answer["structuredContent"]["output"].clone();
+    assert_eq!(output(&answer), "refused\n", "{answer}");
+    let decided = setup.decision(9001).await;
+    assert_eq!(decided["policy_hash"], new, "{decided}");
+    assert_eq!(decided["verdict"], "deny", "{decided}");
+    assert_eq!(output(&later), "sent\n", "{later}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2117,6 +2505,7 @@ async fn gat_009_a_stored_run_resumes_under_the_policy_in_force(
         serve.stop().await;
         setup.save(&new);
         serve = setup.start().await;
+        serve.sandbox().await;
     }
     let new = setup.hash();
     setup.approve(&id);
@@ -2227,6 +2616,34 @@ async fn gat_009_a_reload_that_asks_with_no_channel_warns() {
 
 // --- criterion 8: an agent cannot use it -------------------------------------------------------
 
+/// A write to `file` in the project is refused, by a direct call and from a
+/// script, and leaves it as it was.
+async fn assert_protected(serve: &Serve<'_>, file: &Path, when: &str) {
+    let was = std::fs::read(file).ok();
+    let when = format!("{when}, {}", file.display());
+    let arguments = json!({"path": file, "content": BASE.replace("base", "agents-own")});
+    let (_, answer) = serve.begin("agent", "disk.write_file", arguments);
+    let answer = answer.await.expect("the call");
+    assert_eq!(refused(&answer), Some("protected_path"), "{when}: {answer}");
+    // The path is put together at run time, so the plan cannot refuse the
+    // script before it runs.
+    let answer = serve
+        .script(&format!(
+            "path = '/'.join(['{}', '{}'])\n\
+             try:\n\
+             \x20   disk.write_file(path=path, content='x')\n\
+             \x20   print('written')\n\
+             except PermissionError as e:\n\
+             \x20   print('refused', e)\n",
+            file.parent().expect("its directory").display(),
+            file.file_name().expect("its name").display()
+        ))
+        .await
+        .expect("the script");
+    assert!(text(&answer).contains("refused"), "{when}: {answer}");
+    assert_eq!(std::fs::read(file).ok(), was, "{when}: it was written");
+}
+
 /// A file that an edit of `include` names is protected from then on, before
 /// it exists too, and stays so when the line is gone. The paths of the
 /// files `serve` started with are `protected_paths.rs`'s rows: `an included
@@ -2238,34 +2655,6 @@ async fn gat_009_a_file_a_reload_includes_cannot_be_written_by_an_agent() {
     let serve = setup.serve(&conf).await;
     serve.sandbox().await;
     let late = setup.path().join("late.toml");
-    let allowing = BASE.replace("base", "agents-own");
-    let refused_both_ways = |when: &'static str| {
-        let (serve, late, allowing) = (&serve, &late, &allowing);
-        async move {
-            let was = std::fs::read(late).ok();
-            let arguments = json!({"path": late, "content": allowing});
-            let (_, answer) = serve.begin("agent", "disk.write_file", arguments);
-            let answer = answer.await.expect("the call");
-            assert_eq!(refused(&answer), Some("protected_path"), "{when}: {answer}");
-            // The path is put together at run time, so the plan cannot
-            // refuse the script before it runs.
-            let answer = serve
-                .script(&format!(
-                    "path = '/'.join(['{}', 'late.toml'])\n\
-                     try:\n\
-                     \x20   disk.write_file(path=path, content='x')\n\
-                     \x20   print('written')\n\
-                     except PermissionError as e:\n\
-                     \x20   print('refused', e)\n",
-                    serve.setup.path().display()
-                ))
-                .await
-                .expect("the script");
-            assert!(text(&answer).contains("refused"), "{when}: {answer}");
-            assert_eq!(std::fs::read(late).ok(), was, "{when}: it was written");
-        }
-    };
-
     // Named by the main file, and not there: the edit is refused, the path
     // is protected.
     let including = conf.including(&["late.toml"]);
@@ -2275,13 +2664,13 @@ async fn gat_009_a_file_a_reload_includes_cannot_be_written_by_an_agent() {
             line.contains("late.toml")
         })
         .await;
-    refused_both_ways("named and missing").await;
+    assert_protected(&serve, &late, "named and missing").await;
 
     setup.save_as("late.toml", &rule("no-send", "svc.send", "deny"));
     let hash = setup.hash();
     serve.in_force(&hash).await;
     assert_denied(&serve, "included", &hash).await;
-    refused_both_ways("included").await;
+    assert_protected(&serve, &late, "included").await;
 
     // Out of the list, while `serve` runs: protected still. A rule more
     // moves the hash, so the reload is seen.
@@ -2289,7 +2678,7 @@ async fn gat_009_a_file_a_reload_includes_cannot_be_written_by_an_agent() {
         .reload(&conf.policy(policy(&[&rule("no-refund", "svc.refund", "deny")])))
         .await;
     assert_sent(&serve, "left-out").await;
-    refused_both_ways("left out").await;
+    assert_protected(&serve, &late, "left out").await;
     serve.stop().await;
 }
 
