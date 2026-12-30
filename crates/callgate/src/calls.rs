@@ -8840,6 +8840,74 @@ mod tests {
         );
     }
 
+    /// GAT-009 (point 2 of the ruling 8237029298): an approval given under
+    /// another policy is decided again under one value, read once: its rules
+    /// never meet the labels of another, and its record names its hash. The
+    /// call is asked about under a first policy. When its answer is taken,
+    /// each read of the policy puts another of two values in force. Each of
+    /// the two asks only with the label its own entry gives the tool, so a
+    /// decision that read the policy twice would match no rule and be
+    /// denied.
+    ///
+    /// The mutant: the labels of the decision made again taken from the
+    /// policy in force then, not from the value the answer was taken under.
+    #[tokio::test]
+    async fn gat_009_an_approval_decided_again_never_meets_the_labels_of_another_policy() {
+        /// `svc.ping` has the one label `label`, and is asked about by
+        /// `refunds`, which the person was shown, only with it.
+        fn asked_only_as(label: &str) -> InForce {
+            let text = format!(
+                "version = 1\n\n[server.svc]\ncommand = \"true\"\n\n\
+                 [[label]]\ntools = [\"svc.ping\"]\nadd = [\"{label}\"]\n\n\
+                 [[rule]]\nid = \"refunds\"\nwhen = '\"{label}\" in tool.sinks'\nverdict = \"ask\"\n\n\
+                 [[rule]]\nid = \"{label}-only\"\nwhen = '\"{label}\" in tool.sinks'\nverdict = \"allow\"\n"
+            );
+            let loaded =
+                crate::config::load(std::path::Path::new("callgate.toml"), text.as_bytes())
+                    .unwrap_or_else(|problems| panic!("the config: {problems:?}"));
+            InForce::new(loaded.policy, loaded.labels, loaded.trusted_servers)
+        }
+
+        let tool = ping_tool();
+        for (taken, next) in [("egress", "write"), ("write", "egress")] {
+            let (calls, _requests, run_id, request) =
+                approved_under(&[("refunds", "true", "ask")], &CallContext::new()).await;
+            let shown_under = calls.policy().hash().to_string();
+            let begun = match calls
+                .begin(resumed_call(&run_id, &tool, &request), json!({}))
+                .await
+            {
+                Started::Begun(begun) => begun,
+                Started::Ended(end) => panic!("ended before its decision: {end:?}"),
+            };
+            let value = asked_only_as(taken);
+            let hash = value.hash().to_string();
+            calls.put_in_force(value);
+            *lock(&calls.swap_on_read) = Some(Arc::new(asked_only_as(next)));
+            let resolved = calls.resolve(*begun, None).await;
+
+            let decisions = decisions_of(&calls, &run_id).await;
+            assert!(
+                matches!(resolved, Resolved::Ready(_)),
+                "{taken}, then {next}: the approval does not count: {decisions:#?}"
+            );
+            let last = decisions.last().expect("a decision");
+            assert_eq!(last["verdict"], "allow", "{decisions:#?}");
+            assert_eq!(last["policy_hash"], hash, "{decisions:#?}");
+            assert_eq!(last["asked_policy_hash"], shown_under, "{decisions:#?}");
+            let mut rules = [format!("{taken}-only"), "refunds".to_owned()];
+            rules.sort();
+            assert_eq!(last["rules"], json!(rules), "{decisions:#?}");
+            let labels: Vec<&Value> = last["labels"]
+                .as_array()
+                .expect("the labels")
+                .iter()
+                .map(|used| &used["label"])
+                .collect();
+            assert_eq!(labels, [taken], "{decisions:#?}");
+        }
+    }
+
     /// GAT-009 (the ruling 8234564903): a decision that a site of the run's
     /// approved plan answers names the hash the plan was shown under,
     /// whenever that is not the hash in force. A plan is approved under one
