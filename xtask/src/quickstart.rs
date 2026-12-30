@@ -785,4 +785,148 @@ mod tests {
         ];
         assert!(plan(&unknown, "file").is_err(), "an unknown mark");
     }
+
+    /// A stand-in for `security` (the architect's 8208426042 on #733, point
+    /// 4): it keeps the account's default keychain and search list, and the
+    /// temporary home's, in files in `dir`, answers as `security` does, and
+    /// records each call with its `HOME` in `dir/calls`. A call with `HOME`
+    /// the temporary home is the home's; any other, the account's. Files in
+    /// `dir` change it: `fail-list-read` (reading the account's search list
+    /// fails), `leak` (setting the home's default or search list sets the
+    /// account's too) and `fail-restore` (setting the account's fails).
+    #[cfg(unix)]
+    fn stand_in(dir: &Path, home: &Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let script = r#"#!/bin/sh
+d='DIR'
+printf '%s\n' "$*" >> "$d/calls"
+if [ "$HOME" = 'HOME_' ]; then who=home; else who=account; fi
+case "$1" in
+  create-keychain|unlock-keychain|set-keychain-settings) exit 0 ;;
+  default-keychain)
+    if [ "$4" = "-s" ]; then
+      if [ "$who" = account ] && [ -f "$d/fail-restore" ]; then echo "security: refused" >&2; exit 1; fi
+      printf '%s' "$5" > "$d/$who-default"
+      if [ "$who" = home ] && [ -f "$d/leak" ]; then printf '%s' "$5" > "$d/account-default"; fi
+      exit 0
+    fi
+    if [ -s "$d/$who-default" ]; then printf '    "%s"\n' "$(cat "$d/$who-default")"; exit 0; fi
+    echo "security: SecKeychainCopyDefault: A default keychain could not be found." >&2
+    exit 50 ;;
+  list-keychains)
+    if [ "$4" = "-s" ]; then
+      if [ "$who" = account ] && [ -f "$d/fail-restore" ]; then echo "security: refused" >&2; exit 1; fi
+      shift 4
+      : > "$d/$who-list"
+      for k in "$@"; do printf '%s\n' "$k" >> "$d/$who-list"; done
+      if [ "$who" = home ] && [ -f "$d/leak" ]; then cp "$d/home-list" "$d/account-list"; fi
+      exit 0
+    fi
+    if [ "$who" = account ] && [ -f "$d/fail-list-read" ]; then echo "security: cannot read the list" >&2; exit 1; fi
+    if [ -f "$d/$who-list" ]; then while IFS= read -r k; do printf '    "%s"\n' "$k"; done < "$d/$who-list"; fi
+    exit 0 ;;
+esac
+exit 0
+"#
+        .replace("DIR", &dir.display().to_string())
+        .replace("HOME_", &home.display().to_string());
+        let path = dir.join("security");
+        fs::write(&path, script).expect("the stand-in");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("its mode");
+        path
+    }
+
+    /// A temporary home and a stand-in whose account has `default` (none
+    /// when empty) and the search list `list`, with the files `modes`.
+    #[cfg(unix)]
+    fn rig(
+        default: &str,
+        list: &[&str],
+        modes: &[&str],
+    ) -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let dir = tempfile::tempdir().expect("a directory");
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).expect("the home");
+        let program = stand_in(dir.path(), &home);
+        fs::write(dir.path().join("account-default"), default).expect("the default");
+        let listed: String = list.iter().map(|k| format!("{k}\n")).collect();
+        fs::write(dir.path().join("account-list"), listed).expect("the list");
+        for mode in modes {
+            fs::write(dir.path().join(mode), "").expect("a mode");
+        }
+        (dir, home, program)
+    }
+
+    #[cfg(unix)]
+    fn calls(dir: &Path) -> Vec<String> {
+        fs::read_to_string(dir.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    const LOGIN: &str = "/Users/u/Library/Keychains/login.keychain-db";
+
+    #[cfg(unix)]
+    #[test]
+    fn dx_003_the_keychain_rig_stops_when_the_accounts_search_list_cannot_be_read() {
+        // Point 1: a read that failed is not a reading. Nothing is set.
+        let (dir, home, program) = rig(LOGIN, &[LOGIN], &["fail-list-read"]);
+        let error = temporary_keychain(&home, &program).expect_err("the rig stops");
+        let made = calls(dir.path());
+        assert!(
+            !made.iter().any(|c| c.contains(" -s")),
+            "a setting was changed: {made:?}"
+        );
+        assert!(error.contains("list-keychains"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dx_003_the_keychain_rig_puts_back_settings_that_changed() {
+        // Point 3: settings the rig changed are put back, read again, and
+        // only then said to be back.
+        let (dir, home, program) = rig(LOGIN, &[LOGIN], &["leak"]);
+        let error = temporary_keychain(&home, &program).expect_err("the rig stops");
+        assert!(error.contains("has put them back"), "{error}");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("account-default")).expect("default"),
+            LOGIN
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("account-list")).expect("list"),
+            format!("{LOGIN}\n")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dx_003_the_keychain_rig_says_not_back_when_the_restore_fails() {
+        // Point 3: a restore that did not take is said to be not back, with
+        // the first reading whole, for the person to put back by hand.
+        let (_dir, home, program) = rig(LOGIN, &[LOGIN], &["leak", "fail-restore"]);
+        let error = temporary_keychain(&home, &program).expect_err("the rig stops");
+        assert!(error.contains("not back"), "{error}");
+        assert!(!error.contains("has put them back"), "{error}");
+        assert!(error.contains(LOGIN), "the first reading: {error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dx_003_the_keychain_rig_never_writes_an_empty_search_list() {
+        // Points 1 and 2: an account with no default and an empty search
+        // list. `list-keychains -d user -s` is never called with no path,
+        // and the message says the default was changed from none.
+        let (dir, home, program) = rig("", &[], &["leak"]);
+        let error = temporary_keychain(&home, &program).expect_err("the rig stops");
+        let made = calls(dir.path());
+        assert!(
+            !made
+                .iter()
+                .any(|c| c.trim_end() == "list-keychains -d user -s"),
+            "an empty search list was written: {made:?}"
+        );
+        assert!(error.contains("none"), "the first default, none: {error}");
+    }
 }
