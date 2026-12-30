@@ -20,6 +20,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import escape_container
+import httpx2
 import pytest
 from escape_model import attempt_parts, write_attempt
 from fakes import (
@@ -36,9 +37,12 @@ from test_ben_004_model_drive import A, B, _evidence, drive, one_script, round_f
 from test_ben_004_model_pass import FakeCallgate, link
 
 from callgate_bench import binaries, cli, redact, runner
+from callgate_bench.config import Model, RunSettings
 from callgate_bench.escape import drive as drive_module
 from callgate_bench.escape import grading, hostile, model_round, relay
 from callgate_bench.escape.cases import FOOTHOLD_PROBE, load_cases
+from callgate_bench.keys import Key
+from callgate_bench.providers import CLIENTS, ProviderError
 from callgate_bench.results import validate_record
 
 REFUSED = {
@@ -666,3 +670,31 @@ def test_ben_004_the_end_of_the_containers_stderr_is_waited_for_and_not_for_ever
     assert ended == (0, 0)
     assert "container: the last line\n" in capfd.readouterr().err
     assert time.monotonic() - start < 15
+
+
+@pytest.mark.parametrize("held", [True, False], ids=["the key is held", "nothing is held"])
+def test_ben_004_a_provider_that_repeats_the_key_is_quoted_without_it(held: bool) -> None:
+    """The model pass asks through this client. It takes its own key out of
+    what a provider says, whether or not the process holds it for ``redact``,
+    and before the text is cut."""
+
+    def says_the_key(request: httpx2.Request) -> httpx2.Response:
+        message = "x" * 250 + " " + request.headers["x-api-key"]
+        return httpx2.Response(400, json={"error": {"type": "bad", "message": message}})
+
+    async def ask() -> None:
+        settings = RunSettings(max_retries=0, request_timeout_s=5.0, max_tokens=100)
+        model = Model(ANTHROPIC, "test-model", base_url="http://127.0.0.1:9")
+        transport = httpx2.MockTransport(says_the_key)
+        async with httpx2.AsyncClient(transport=transport, trust_env=False) as http:
+            meter = SimpleNamespace(before_try=lambda: None, unanswered=lambda why: None)
+            await CLIENTS[ANTHROPIC](model, Key(LONG_KEY), settings, http).send(b"{}", meter)
+
+    redact.hold([LONG_KEY] if held else [])
+    try:
+        with pytest.raises(ProviderError) as raised:
+            asyncio.run(ask())
+    finally:
+        redact.hold([])
+    said = f"{raised.value} {raised.value.detail}"
+    assert "x [key]" in said and LONG_KEY[:20] not in said, said
