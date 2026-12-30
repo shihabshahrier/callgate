@@ -8723,6 +8723,16 @@ fn con_002_the_values_init_keeps_as_secrets_are_bounded_over_the_run() {
             !result.stderr.contains(&long_value(64)),
             "{case}: a value is shown"
         );
+        if case == "two files" {
+            // The refusal names the second file read, where the count
+            // passed, and not the first (the tester's note, 6563215007).
+            assert!(
+                result.stderr.contains("/.cursor/mcp.json")
+                    && !result.stderr.contains("/.mcp.json"),
+                "{case}: {}",
+                result.stderr
+            );
+        }
     }
 }
 
