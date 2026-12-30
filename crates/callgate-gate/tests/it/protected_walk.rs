@@ -136,6 +136,7 @@ fn gat_002_rule_5_a_path_after_any_delimiter_is_read() {
         relative.push(format!("rm{d}state"));
     }
     relative.push("rm\u{feff}state/x".to_owned());
+    relative.push("rm\u{200b}state".to_owned());
     judged(
         &from("/p"),
         "/p",
@@ -434,9 +435,11 @@ fn gat_002_rule_5_a_path_inside_another_path_stays_free() {
 }
 
 /// A sibling of a protected directory stays free in every form: a name goes
-/// on after a letter, a digit, a combining mark, `.`, `-`, `_`, `~`, `@`
-/// and `\`. In another script a mark is part of a letter, so with `/p/বাক`
-/// protected, `/p/বাক্য` (a virama after it) is a sibling.
+/// on after a letter, a digit, a combining mark, the joiners U+200C and
+/// U+200D, `.`, `-`, `_`, `~`, `@` and `\`. In another script a mark is part
+/// of a letter, so with `/p/বাক` protected, `/p/বাক্য` (a virama after it)
+/// is a sibling; Persian writes a joiner inside a word, so with `/p/می`
+/// protected, `/p/می<U+200C>شود` is one too.
 #[test]
 fn gat_002_rule_5_a_sibling_of_a_protected_directory_stays_free() {
     let siblings = texts(&[
@@ -446,6 +449,9 @@ fn gat_002_rule_5_a_sibling_of_a_protected_directory_stays_free() {
         "/p/state~",
         "/p/state.bak",
         "/p/state_1",
+        "/p/state1",
+        "/p/state\u{200c}x",
+        "/p/state\u{200d}x",
         "/p/state\u{301}",
         "/p/state\u{301}/x",
         "/p/x/../state.bak",
@@ -470,11 +476,29 @@ fn gat_002_rule_5_a_sibling_of_a_protected_directory_stays_free() {
             ]),
         );
     }
+    let dirs = ["/p/\u{645}\u{6cc}"];
+    for cwd in ["/w", "/p"] {
+        judged(
+            &rig(&dirs, cwd, Some(HOME)),
+            cwd,
+            &texts(&["/p/\u{645}\u{6cc}/x", "x=/p/a,b/../\u{645}\u{6cc}"]),
+            &texts(&[
+                "/p/\u{645}\u{6cc}\u{200c}\u{634}\u{648}\u{62f}",
+                "/p/\u{645}\u{6cc}\u{200d}\u{634}\u{648}\u{62f}",
+                "x=/p/a,b/../\u{645}\u{6cc}\u{200c}\u{634}\u{648}\u{62f}",
+            ]),
+        );
+    }
 }
 
 /// These become refused on purpose with the walk (#297): a path at a step
 /// that a later `..` leaves, as `/p/state/../notes` is refused already, and
-/// a name after or before punctuation, `@` or `+`. Each was free before.
+/// a name after `@`, or next to `+` or to punctuation other than `.`, `-`,
+/// `_` and `~` (`**State in the store.**` from `/p` as a page writes it).
+/// Each was free before. `%` is such punctuation, with no case for two hex
+/// digits after it: a reader that decodes twice opens `/p/state%252Fx`,
+/// and nothing that follows the URL rules encodes `_`, `-` or a letter, so
+/// `/p/state%5Fold` and `/p/state%2Dold` are taken as names nobody writes.
 #[test]
 fn gat_002_rule_5_these_become_refused_on_purpose() {
     judged(
@@ -487,8 +511,76 @@ fn gat_002_rule_5_these_become_refused_on_purpose() {
             "state!",
             "user@state",
             "a+state",
+            "**State in the store.**",
         ]),
         &[],
     );
-    judged(&from("/w"), "/w", &texts(&["/p/state+x"]), &[]);
+    for cwd in ["/w", "/p"] {
+        judged(
+            &from(cwd),
+            cwd,
+            &texts(&["/p/state+x", "/p/state%5Fold", "/p/state%2Dold"]),
+            &[],
+        );
+    }
+}
+
+/// No path starts right after a character a name goes on with: a letter, a
+/// digit, a combining mark, a joiner, `.`, `-`, `_`, `~` or `\\`, so
+/// `x1state` from `/p` is one name, not `x1` and the protected `state`.
+#[test]
+fn gat_002_rule_5_no_path_starts_after_a_character_a_name_goes_on_with() {
+    judged(
+        &from("/p"),
+        "/p",
+        &[],
+        &texts(&[
+            "xstate",
+            "x1state",
+            "x\u{301}state",
+            "x\u{200c}state",
+            "x\u{200d}state",
+            "x.state",
+            "x-state",
+            "x_state",
+            "x~state",
+            "x\\state",
+        ]),
+    );
+}
+
+/// The walk's own reader of the home, for a string that starts with `~/`:
+/// it goes into `~/.local/share/callgate` and out again, from `/w`.
+#[test]
+fn gat_002_rule_5_a_string_that_starts_with_the_home_is_read_from_it() {
+    judged(
+        &from("/w"),
+        "/w",
+        &texts(&["~/.local/share/callgate/../x"]),
+        &texts(&["~/.local/share/callgate-old/../x"]),
+    );
+}
+
+/// With the home inside a protected directory, the home itself is
+/// protected: a `~` a reader takes as the home is refused, at the string's
+/// start or right after a start, cut before a character that ends a name
+/// (`ls ~&` lists the home). `ls ~x` names another file. With an ordinary
+/// home the same texts stay free.
+#[test]
+fn gat_002_rule_5_with_the_home_inside_a_protected_directory_the_home_is_refused() {
+    let home = texts(&[
+        "ls ~&",
+        "ls ~!",
+        "ls ~%",
+        "ls ~+",
+        "\u{201c}~\u{201d}",
+        "~&y",
+    ]);
+    judged(
+        &rig(&DIRS, "/w", Some("/p/state/h")),
+        "/w, home /p/state/h",
+        &home,
+        &texts(&["ls ~x", "ls x~&"]),
+    );
+    judged(&from("/w"), "/w", &[], &home);
 }
