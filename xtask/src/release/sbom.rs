@@ -17,7 +17,8 @@ use crate::package::{BINARIES, NPM_PLATFORMS};
 
 const SCHEMA_WORKER: &str = "callgate-schema-worker";
 
-/// The package a shipped binary is built from.
+/// The package a shipped binary is built from: the schema worker has its own,
+/// and `callgate`, `callgate-worker` and `callgate-typecheck` share one.
 fn package_of(binary: &str) -> &'static str {
     match binary {
         SCHEMA_WORKER => "callgate-schema",
