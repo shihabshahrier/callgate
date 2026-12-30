@@ -8,20 +8,6 @@ all-features = true
 version = 2
 yanked = "deny"
 ignore = [
-    # zbus 5's helper crates were folded into zbus 6 (2026-10-16), so the
-    # standalone crates are marked unmaintained; no vulnerability is reported.
-    # They arrive through secret-service 5.2, which zbus-secret-service-keyring-store
-    # (the keychain backend on Linux, CRD-001) uses and which has no zbus 6
-    # release yet. Remove these when it does.
-    { id = "RUSTSEC-2026-0370", reason = "zvariant, merged into zbus 6; via secret-service 5.2 (keychain on Linux)" },
-    { id = "RUSTSEC-2026-0371", reason = "zbus_names, merged into zbus 6; via secret-service 5.2 (keychain on Linux)" },
-    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive, merged into zbus 6; via secret-service 5.2 (keychain on Linux)" },
-    # zbus 5.19.0, the newest 5.x: a message with an unknown header field can
-    # cut a program off from D-Bus, so a peer on the session bus can end the
-    # connection. zbus 5 arrives only through secret-service 5.2, for the
-    # keychain backend on Linux (CRD-001), so no lock change fixes it.
-    # Removed by #92, which moves that backend to secret-service 6.
-    { id = "RUSTSEC-2026-0724", reason = "zbus 5.19.0, a peer can cut the D-Bus connection; via secret-service 5.2 (keychain on Linux); removed by #92" },
     # The bundled SQLite before 3.54.0 returns uninitialized page-cache memory
     # for a database opened with a crafted `-wal` file. sqlx 0.9.0, the newest,
     # requires libsqlite3-sys 0.37, so no lock change fixes it (ruling (a) on
@@ -159,6 +145,13 @@ skip = [
     { crate = "rand@0.9", reason = "opentelemetry_sdk 0.33 (JRN-006) uses rand 0.9, proptest (dev only) uses 0.10; remove when opentelemetry_sdk moves to 0.10" },
     { crate = "rand_core@0.9", reason = "via rand 0.9 in opentelemetry_sdk 0.33; remove with rand@0.9" },
     { crate = "rand_chacha@0.9", reason = "via rand 0.9 in opentelemetry_sdk 0.33; rand 0.8 (unicode_names2's build script) uses 0.3; remove with rand@0.9" },
+    # The Linux keychain backend (CRD-001, #92). zbus below 6.10 has
+    # RUSTSEC-2026-0724 and RUSTSEC-2026-0740, and 6.10 moved to zruntime 0.3
+    # before secret-service did. The two windows crates are in the lock only:
+    # nothing of zbus is built for Windows.
+    { crate = "zruntime@0.2", reason = "secret-service 6.0 uses zruntime 0.2, zbus 6.10 uses 0.3; remove when secret-service moves to 0.3" },
+    { crate = "windows-sys@0.101", reason = "zbus 6.10 names windows-sys 0.101 for Windows, where callgate builds no zbus; remove when the rest of the tree moves on from 0.61" },
+    { crate = "windows-link@0.101", reason = "via windows-sys 0.101 in zbus 6.10; remove with windows-sys@0.101" },
 ]
 wildcards = "deny"
 # Path-only dev-dependencies (the unpublished test kit) are stripped on publish.
