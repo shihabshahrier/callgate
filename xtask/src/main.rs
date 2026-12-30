@@ -101,6 +101,14 @@ commands:
                  [--version <version> --dry-run true|false]
                                          whether this run of release.yml builds and
                                          publishes (TRU-004)
+  release prepare <version> [--date <date>] [--root <dir>]
+                                         write <version> wherever the tree holds the
+                                         workspace's, and move the changelog's fragments
+                                         under it; commits nothing
+  release wait-ci --repository <owner/name> --commit <commit> --seconds <n> --every <n>
+                                         wait until the ci.yml run of that push to main
+                                         has passed; fails when it ends otherwise, or
+                                         when it has not passed in <n> seconds
   release list <registry> --version <version>
                                          the files crates-io, pypi or npm gets, in order
   release missing <registry> --version <version> --built <dir> --digests <SHA256SUMS>

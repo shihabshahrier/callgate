@@ -4,6 +4,8 @@
 //! - `decide`: whether a run is a release, a dry run, or neither.
 //! - `list`: the files each registry gets, in the order it gets them.
 //! - `missing`: which of them a registry does not hold yet.
+//! - `wait-ci`: whether the commit's own CI on `main` passed.
+//! - `prepare`: the version and the changelog of the next release, in the tree.
 //!
 //! A command writes its answer to stdout only once all of it is known, and
 //! says why on stderr. What cannot be read or known is a refusal: the workflow
@@ -14,12 +16,16 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, ExitCode};
+use std::time::Duration;
 
 use serde_json::Value;
 use sha2::{Digest, Sha256, Sha512};
 use toml::de::DeTable;
 
 use crate::package::{NPM_PLATFORMS, PUBLISHED_CRATES};
+
+mod ci;
+mod prepare;
 
 const MAIN: &str = "refs/heads/main";
 
@@ -45,6 +51,21 @@ pub fn run(args: &[&str]) -> Option<ExitCode> {
                 Path::new(given.get("built")?),
                 Path::new(given.get("digests")?),
                 Path::new(given.get("held")?),
+            )
+        }
+        ["prepare", version, rest @ ..] => {
+            let given = options(rest, &["root", "date"])?;
+            let root = Path::new(given.get("root").copied().unwrap_or("."));
+            prepare::run(root, version, given.get("date").copied())
+        }
+        ["wait-ci", rest @ ..] => {
+            let given = options(rest, &["repository", "commit", "seconds", "every"])?;
+            let seconds = |name: &str| given.get(name)?.parse().ok().map(Duration::from_secs);
+            ci::wait(
+                given.get("repository")?,
+                given.get("commit")?,
+                seconds("seconds")?,
+                seconds("every")?,
             )
         }
         _ => return None,

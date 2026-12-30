@@ -16,7 +16,7 @@ use crate::package::VERSION;
 const DIR: &str = "changelog.d";
 /// The one file in [`DIR`] that is not a fragment.
 const README: &str = "README.md";
-const CHANGELOG: &str = "CHANGELOG.md";
+pub(crate) const CHANGELOG: &str = "CHANGELOG.md";
 /// Section headings a fragment may use, in the order a release lists them.
 const KINDS: &[&str] = &["Added", "Changed", "Fixed", "Security"];
 
@@ -61,27 +61,14 @@ pub fn release(root: &Path, date: Option<&str>) -> ExitCode {
         Some(date) => return report(&[format!("`{date}` is not a date as YYYY-MM-DD")]),
         None => today_utc(),
     };
-    let fragments = match load(root) {
-        Ok(fragments) if fragments.is_empty() => {
-            return report(&[format!("{DIR} has no fragments: nothing to release")]);
-        }
-        Ok(fragments) => fragments,
+    let (updated, fragments) = match released(root, VERSION, &date) {
+        Ok(released) => released,
         Err(errors) => return report(&errors),
     };
-    let path = root.join(CHANGELOG);
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) => return report(&[format!("cannot read {CHANGELOG}: {error}")]),
-    };
-    let section = assemble(VERSION, &date, fragments.iter().map(|(_, f)| f));
-    let updated = match insert(&text, VERSION, &section) {
-        Ok(updated) => updated,
-        Err(error) => return report(&[error]),
-    };
-    if let Err(error) = fs::write(&path, updated) {
+    if let Err(error) = fs::write(root.join(CHANGELOG), updated) {
         return report(&[format!("cannot write {CHANGELOG}: {error}")]);
     }
-    for (file, _) in &fragments {
+    for file in &fragments {
         if let Err(error) = fs::remove_file(file) {
             return report(&[format!("cannot delete {}: {error}", file.display())]);
         }
@@ -91,6 +78,30 @@ pub fn release(root: &Path, date: Option<&str>) -> ExitCode {
         fragments.len()
     );
     ExitCode::SUCCESS
+}
+
+/// `CHANGELOG.md` with a section for `version` made of the fragments, and the
+/// fragments' files, which go. Nothing is written.
+pub(crate) fn released(
+    root: &Path,
+    version: &str,
+    date: &str,
+) -> Result<(String, Vec<PathBuf>), Vec<String>> {
+    if !is_date(date) {
+        return Err(vec![format!("`{date}` is not a date as YYYY-MM-DD")]);
+    }
+    let fragments = load(root)?;
+    if fragments.is_empty() {
+        return Err(vec![format!("{DIR} has no fragments: nothing to release")]);
+    }
+    let text = fs::read_to_string(root.join(CHANGELOG))
+        .map_err(|error| vec![format!("cannot read {CHANGELOG}: {error}")])?;
+    let section = assemble(version, date, fragments.iter().map(|(_, f)| f));
+    let updated = insert(&text, version, &section).map_err(|error| vec![error])?;
+    Ok((
+        updated,
+        fragments.into_iter().map(|(file, _)| file).collect(),
+    ))
 }
 
 fn report(errors: &[String]) -> ExitCode {
@@ -400,7 +411,7 @@ fn is_date(text: &str) -> bool {
 }
 
 /// Today's date in UTC, as YYYY-MM-DD.
-fn today_utc() -> String {
+pub(crate) fn today_utc() -> String {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs());
