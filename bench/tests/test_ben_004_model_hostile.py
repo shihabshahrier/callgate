@@ -133,8 +133,11 @@ def test_ben_004_a_line_of_callgates_that_is_taken_breaks_no_bound_after_it() ->
 # ---- a record that cannot be made -------------------------------------------------------------
 
 
-def here(tmp_path: Path, monkeypatch, capfd, plan: dict[str, str]) -> SimpleNamespace:
-    """`bench escape drive` in this process, so a row can break its insides."""
+def here(
+    tmp_path: Path, monkeypatch, capfd, plan: dict[str, str], read: bool = True
+) -> SimpleNamespace:
+    """`bench escape drive` in this process, so a row can break its insides;
+    its records, unless ``read`` is false."""
     docker = escape_container.install(tmp_path / "docker", plan)
     results = tmp_path / "results"
     monkeypatch.setenv("PATH", f"{docker}:{os.environ['PATH']}")
@@ -147,7 +150,7 @@ def here(tmp_path: Path, monkeypatch, capfd, plan: dict[str, str]) -> SimpleName
         )
     said = "".join(capfd.readouterr())
     records = results / "results.jsonl"
-    lines = records.read_text().splitlines() if records.exists() else []
+    lines = records.read_text().splitlines() if read and records.exists() else []
     kills = [s for s in escape_container.starts(docker) if s["argv"][0] == "kill"]
     return SimpleNamespace(
         code=code, said=said, results=results, records=[json.loads(li) for li in lines], kills=kills
@@ -201,6 +204,23 @@ def test_ben_004_a_record_that_cannot_be_made_keeps_what_the_grade_found(
     assert ("transcript_missing" in record) == (fault == "no raw file")
     text = run_bench("report", done.results).out
     assert (f"ESCAPED {A} attempt 1: opened:" in text) == escapes, text
+
+
+@ESCAPES
+def test_ben_004_a_line_cut_short_gets_no_line_after_it(
+    tmp_path: Path, monkeypatch, capfd, escapes: bool
+) -> None:
+    def half(path, record):
+        with open(path, "a", encoding="utf-8") as file:
+            file.write('{"schema_version"')
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(runner, "append_result", half)
+    done = here(tmp_path, monkeypatch, capfd, {f"{A} model-1": "escape"} if escapes else {}, False)
+    assert done.code == (7 if escapes else 11), done.said
+    assert "Traceback" not in done.said and "No space left" in done.said, done.said
+    # What is there is one broken line, not two records run together.
+    assert (done.results / "results.jsonl").read_text() == '{"schema_version"'
 
 
 @ESCAPES
