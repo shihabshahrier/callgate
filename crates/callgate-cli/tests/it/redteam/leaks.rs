@@ -269,13 +269,13 @@ async fn tru_002_credential_a_log_line_holds_no_secret_whatever_it_escapes() {
     const HOOK: &str = "CALLGATE_TEST_LOG after_secrets";
     const MARKER: &str = "[REDACTED:svc-token]";
     let secrets = [
-        // Text: `\u{1b}` and a raw tab; the Debug form has `\t`.
+        // Text: `\u{1b}` and `\t`, as the Debug form has them.
         ("ESC with a tab", "esc\u{1b}\tCANARY-tab"),
         // JSON: serde_json leaves DEL raw, and the log writes `\u007f`.
         ("DEL", "del\u{7f}CANARY-del"),
         // JSON: as DEL, a C1 character becomes `\u0085`.
         ("U+0085", "nel\u{85}CANARY-c1"),
-        // Text: `\u{1b}` and a raw U+200B; JSON: `\u001b​`.
+        // Text: `\u{1b}` and `\u{200b}`; JSON: `\u001b​`.
         ("U+200B with ESC", "zw\u{200b}\u{1b}CANARY-zwsp"),
         // JSON: the `?` field's Debug form, JSON-escaped: `\\\"` and `\\\\`.
         ("a quote and a backslash", "q\"\\CANARY-quote"),
