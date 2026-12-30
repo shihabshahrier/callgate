@@ -837,7 +837,7 @@ mod tests {
     use std::sync::Arc;
 
     use callgate_catalog::plan::{Tools, extract};
-    use callgate_gate::{Call, Gate, MemoryDecisionLog, Outcome, RunState};
+    use callgate_gate::{Call, Gate, InForce, MemoryDecisionLog, Outcome, RunState};
     use callgate_policy::labels::split;
     use callgate_policy::{Caller, Unknowns, Verdict};
     use rmcp::model::Tool;
@@ -1006,7 +1006,8 @@ verdict = "ask"
         let loaded = crate::config::load(&path, text.as_bytes())
             .unwrap_or_else(|problems| panic!("the config: {problems:?}"));
         let log = Arc::new(MemoryDecisionLog::new());
-        let gate = Gate::new(loaded.policy, log.clone()).approvals(true);
+        let in_force = InForce::of(loaded.policy);
+        let gate = Gate::new(log.clone()).approvals(true);
         let labels = ToolLabels::new(loaded.labels, loaded.trusted_servers);
         let tools: Tools = [(
             "shop".to_owned(),
@@ -1051,8 +1052,8 @@ verdict = "ask"
                     let run = RunState::new("run_1")
                         .calls(calls)
                         .taint(taint.iter().cloned());
-                    let preview = gate.preview(&call, &run, &Unknowns::default());
-                    let outcome = gate.check(&call, &run).await;
+                    let preview = gate.preview(&in_force, &call, &run, &Unknowns::default());
+                    let outcome = gate.check(&in_force, &call, &run).await;
                     let decided = log.records().pop().expect("a decision");
                     let verdict = match outcome {
                         Outcome::Allowed(_) => Verdict::Allow,

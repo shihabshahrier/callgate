@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use callgate_gate::{Call, Gate, RunState, canonical_json};
+use callgate_gate::{Call, Gate, InForce, RunState, canonical_json};
 use callgate_journal::{
     CallRecord, Entry, EntryKind, EntryText, Journal, JournalConfig, MemoryStore, RunEnd,
     RunFinished, RunRecord, SqliteStore, Store, verify_chain,
@@ -84,11 +84,13 @@ async fn jrn_001_a_call_no_read_would_take_back_fails_only_its_run() {
     journal.call(call).await;
     journal.call(other).await;
     let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
-    let gate = Gate::new(policy, journal.clone());
+    let in_force = InForce::of(policy);
+    let gate = Gate::new(journal.clone());
     // Whatever the gate says, a call is sent only while its run is writable
     // (data.md, "Journal": no audit, no action), which is asked after it.
     let _ = gate
         .check(
+            &in_force,
             &Call::new("svc.refund", args).sequence(1),
             &RunState::new("run_1"),
         )

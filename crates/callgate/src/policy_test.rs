@@ -2199,12 +2199,10 @@ max_calls = 3
             let decider = Decider::new(load());
             let loaded = load();
             assert_eq!(loaded.approvals_in_use(), which == 1);
-            let gate = Gate::new(
-                loaded.policy.clone(),
-                Arc::new(callgate_gate::MemoryDecisionLog::new()),
-            )
-            .with_ledger(Arc::new(Fresh))
-            .approvals(loaded.approvals_in_use());
+            let in_force = InForce::of(loaded.policy.clone());
+            let gate = Gate::new(Arc::new(callgate_gate::MemoryDecisionLog::new()))
+                .with_ledger(Arc::new(Fresh))
+                .approvals(loaded.approvals_in_use());
 
             let mut seed: u64 = 0x2760_2026;
             let mut next = |n: u64| {
@@ -2292,7 +2290,7 @@ max_calls = 3
                 let run = RunState::new(format!("run_{i}"))
                     .calls(run_calls)
                     .taint(run_taint.iter().map(|t| (*t).to_owned()));
-                let by_gate: Seen = match gate.check(&request, &run).await {
+                let by_gate: Seen = match gate.check(&in_force, &request, &run).await {
                     Outcome::Allowed(permit) => {
                         ("allow".into(), None, None, permit.rules().to_vec())
                     }

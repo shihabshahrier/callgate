@@ -15,7 +15,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use callgate::config;
-use callgate_gate::{Call, Gate, MemoryDecisionLog, RunState};
+use callgate_gate::{Call, Gate, InForce, MemoryDecisionLog, RunState};
 use callgate_policy::Caller;
 use serde_json::{Map, Value, json};
 
@@ -118,7 +118,8 @@ async fn decide(cases: &Value, scratch: &Path) -> Result<Value, String> {
             }
             Ok(loaded) => {
                 let log = Arc::new(MemoryDecisionLog::new());
-                let gate = Gate::new(loaded.policy, log.clone());
+                let in_force = InForce::of(loaded.policy);
+                let gate = Gate::new(log.clone());
                 for call in &calls {
                     let run = RunState::new("run").calls(call.run_calls);
                     // Labels as `serve` resolves them, with no annotations:
@@ -131,7 +132,7 @@ async fn decide(cases: &Value, scratch: &Path) -> Result<Value, String> {
                     let request = Call::new(&call.tool, call.args.clone())
                         .caller(call.caller)
                         .labels(labels);
-                    let _ = gate.check(&request, &run).await;
+                    let _ = gate.check(&in_force, &request, &run).await;
                     let record = log.records().pop().ok_or_else(|| {
                         at(&format!("{}: the gate recorded no decision", call.name))
                     })?;

@@ -11374,7 +11374,8 @@ mod tests {
 
         let journal = Arc::new(callgate_journal::Journal::new(store, config));
         let policy = callgate_policy::Policy::new(Vec::new()).expect("policy");
-        let gate = callgate_gate::Gate::new(policy, journal.clone());
+        let in_force = callgate_gate::InForce::of(policy);
+        let gate = callgate_gate::Gate::new(journal.clone());
         let dispatcher = Arc::new(callgate_mcp::Dispatcher::new(Vec::new()).expect("dispatcher"));
         let calls = Calls::new(
             dispatcher,
@@ -11394,7 +11395,8 @@ mod tests {
             ),
             // The schema work in this process: a unit test has no worker.
             Arc::new(callgate_schema::InProcess::new()),
-        );
+        )
+        .in_force(in_force);
         (calls, journal)
     }
 
@@ -12439,8 +12441,10 @@ mod tests {
                 ))
                 .await;
             let policy = Policy::new(vec![Rule::new("all", Verdict::Allow)]).expect("policy");
-            let decided = callgate_gate::Gate::new(policy, journal.clone())
+            let in_force = callgate_gate::InForce::of(policy);
+            let decided = callgate_gate::Gate::new(journal.clone())
                 .check(
+                    &in_force,
                     &callgate_gate::Call::new("svc.ping", arguments).sequence(seq),
                     &callgate_gate::RunState::new(&self.run_id).calls(seq - 1),
                 )
@@ -12464,9 +12468,11 @@ mod tests {
                 ))
                 .await;
             let policy = Policy::new(vec![Rule::new("refunds", Verdict::Ask)]).expect("policy");
-            let gate = callgate_gate::Gate::new(policy, journal.clone()).approvals(true);
+            let in_force = callgate_gate::InForce::of(policy);
+            let gate = callgate_gate::Gate::new(journal.clone()).approvals(true);
             let asked = gate
                 .check(
+                    &in_force,
                     &callgate_gate::Call::new("svc.refund", arguments).sequence(2),
                     &callgate_gate::RunState::new(&self.run_id).calls(1),
                 )
@@ -12477,7 +12483,7 @@ mod tests {
             let denied = callgate_gate::Answered::Denied {
                 approval_id: self.request.clone(),
             };
-            let decided = gate.answer(ticket, denied).await;
+            let decided = gate.answer(&in_force, ticket, denied).await;
             assert!(matches!(decided, callgate_gate::Outcome::Denied(_)));
         }
 
@@ -13377,9 +13383,11 @@ mod tests {
                     arguments.clone(),
                 ))
                 .await;
-            let asked = callgate_gate::Gate::new(policy, other)
+            let in_force = callgate_gate::InForce::of(policy);
+            let asked = callgate_gate::Gate::new(other)
                 .approvals(true)
                 .check(
+                    &in_force,
                     &callgate_gate::Call::new("svc.refund", arguments.clone()).sequence(3),
                     &callgate_gate::RunState::new(&run.run_id).calls(2),
                 )

@@ -5812,7 +5812,8 @@ mod tests {
             JournalConfig::default(),
         ));
         let policy = callgate_policy::Policy::new(rules).expect("policy");
-        let gate = Gate::new(policy, journal.clone());
+        let in_force = InForce::of(policy);
+        let gate = Gate::new(journal.clone());
         let dispatcher = Arc::new(Dispatcher::new(Vec::new()).expect("dispatcher"));
         let secrets = LoadedSecrets::default();
         secrets.add(
@@ -5836,6 +5837,7 @@ mod tests {
             ),
             checker,
         )
+        .in_force(in_force)
         .conversations(store, Duration::from_secs(3600), Some([7; 32]))
     }
 
@@ -6512,9 +6514,14 @@ mod tests {
     /// The decision `policy` makes about `tool`.
     async fn decided(policy: Vec<callgate_policy::Rule>, tool: &str) -> Decision {
         let policy = callgate_policy::Policy::new(policy).expect("policy");
-        let gate = Gate::new(policy, Arc::new(callgate_gate::MemoryDecisionLog::new()));
+        let in_force = InForce::of(policy);
+        let gate = Gate::new(Arc::new(callgate_gate::MemoryDecisionLog::new()));
         match gate
-            .check(&Call::new(tool, json!({})), &RunState::new("run_1"))
+            .check(
+                &in_force,
+                &Call::new(tool, json!({})),
+                &RunState::new("run_1"),
+            )
             .await
         {
             Outcome::Denied(decision) => decision,
@@ -7834,7 +7841,8 @@ mod tests {
         let store = Arc::new(MemoryStore::new());
         let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
         let policy = callgate_policy::Policy::new(Vec::new()).expect("policy");
-        let gate = Gate::new(policy, journal.clone());
+        let in_force = InForce::of(policy);
+        let gate = Gate::new(journal.clone());
         let dispatcher = Arc::new(
             Dispatcher::new(vec![callgate_mcp::ServerConfig::http("svc", url)])
                 .expect("dispatcher"),
@@ -7866,6 +7874,7 @@ mod tests {
             ),
             Arc::new(callgate_schema::InProcess::new()),
         )
+        .in_force(in_force)
         .conversations(store.clone(), Duration::from_secs(3600), None)
         .with_approver(Arc::new(Approver::new(Arc::new(engine), journal)));
         // The site, under the policy and the tool's definition as pinned

@@ -1359,7 +1359,18 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use callgate_policy::Rule;
+    use callgate_policy::{Policy, Rule};
+
+    /// A gate with the policy it decides under, called as it was before
+    /// the gate took the policy at each call (#697), so a test line that
+    /// checks a call through it stays as it was.
+    struct Bound<'a>(&'a Gate, &'a InForce);
+
+    impl Bound<'_> {
+        async fn check(&self, call: &Call, run: &RunState) -> Outcome {
+            self.0.check(self.1, call, run).await
+        }
+    }
 
     /// #298: two gates with their own instances, as two `serve`s on one
     /// store, never share a decision id, an answer's included; a gate
@@ -1371,22 +1382,26 @@ mod tests {
         let run = RunState::new("run_1");
         let mut ids = std::collections::HashSet::new();
         for instance in ["A1", "B2"] {
-            let gate = Gate::new(policy(), Arc::new(MemoryDecisionLog::new()))
+            let in_force = InForce::of(policy());
+            let gate = Gate::new(Arc::new(MemoryDecisionLog::new()))
                 .approvals(true)
                 .instance(&Instance::new(instance).expect("an instance"));
-            let Outcome::NeedsApproval(ticket) = gate.check(&call, &run).await else {
+            let Outcome::NeedsApproval(ticket) = gate.check(&in_force, &call, &run).await else {
                 panic!("an ask");
             };
             let asked = ticket.decision().id.to_string();
             assert_eq!(asked, format!("dec_{instance}_1"));
-            let Outcome::Denied(answer) = gate.answer(ticket, Answered::Unavailable).await else {
+            let Outcome::Denied(answer) =
+                gate.answer(&in_force, ticket, Answered::Unavailable).await
+            else {
                 panic!("a denial");
             };
             assert!(ids.insert(asked));
             assert!(ids.insert(answer.id.to_string()));
         }
-        let plain = Gate::new(policy(), Arc::new(MemoryDecisionLog::new()));
-        let Outcome::Denied(decision) = plain.check(&call, &run).await else {
+        let in_force = InForce::of(policy());
+        let plain = Gate::new(Arc::new(MemoryDecisionLog::new()));
+        let Outcome::Denied(decision) = plain.check(&in_force, &call, &run).await else {
             panic!("refused: no approvals");
         };
         assert_eq!(decision.id.to_string(), "dec_1");
@@ -1403,13 +1418,14 @@ mod tests {
     async fn app_008_a_spent_conversation_comes_after_protected_paths_and_taint_and_before_the_policy()
      {
         let policy = Policy::new(vec![Rule::new("all", Verdict::Allow)]).expect("policy");
-        let gate =
-            Gate::new(policy, Arc::new(MemoryDecisionLog::new())).protecting(ProtectedPaths::new(
-                ["/p/callgate.toml".to_owned()],
-                ["/p/state".to_owned()],
-                "/p".to_owned(),
-                None,
-            ));
+        let in_force = InForce::of(policy).protecting(ProtectedPaths::new(
+            ["/p/callgate.toml".to_owned()],
+            ["/p/state".to_owned()],
+            "/p".to_owned(),
+            None,
+        ));
+        let gate = Gate::new(Arc::new(MemoryDecisionLog::new()));
+        let gate = Bound(&gate, &in_force);
         let plain = Call::new("svc.write", json!({"path": "/p/notes.txt"}));
         let protected = Call::new("svc.write", json!({"path": "/p/callgate.toml"}));
         let spent = || RunState::new("run_1").conversation_spent("five denials");
@@ -1493,13 +1509,13 @@ mod tests {
                 fails,
             });
             let log = Arc::new(MemoryDecisionLog::new());
-            let gate = Gate::new(policy.clone(), log.clone())
-                .protecting(paths())
-                .offloading(offload.clone());
+            let in_force = InForce::of(policy.clone()).protecting(paths());
+            let gate = Gate::new(log.clone()).offloading(offload.clone());
             for (args, offloaded, named) in &calls {
                 let before = offload.runs.load(Ordering::Relaxed);
                 let outcome = gate
                     .check(
+                        &in_force,
                         &Call::new("svc.write", args.clone()),
                         &RunState::new("run_1"),
                     )
@@ -1532,7 +1548,8 @@ mod tests {
         ])
         .expect("policy");
         let log = Arc::new(MemoryDecisionLog::new());
-        let gate = Gate::new(policy, log.clone()).approvals(true);
+        let in_force = InForce::of(policy);
+        let gate = Gate::new(log.clone()).approvals(true);
         let run = RunState::new("run_1");
         let denied = Refused::Denied {
             approval_id: "apr_1".to_owned(),
@@ -1549,7 +1566,7 @@ mod tests {
             let call = Call::new(tool, json!({}))
                 .sequence(2)
                 .refused_before(refused.clone());
-            let Outcome::Denied(decision) = gate.check(&call, &run).await else {
+            let Outcome::Denied(decision) = gate.check(&in_force, &call, &run).await else {
                 panic!("{tool}: not denied");
             };
             assert_eq!(decision.verdict, Verdict::Deny, "{tool}");
@@ -1560,6 +1577,7 @@ mod tests {
         assert_eq!(records[2].approval_id.as_deref(), Some("apr_2"));
         // With no refusal, the same call is allowed.
         let call = Call::new("svc.refund", json!({})).sequence(2);
+        let gate = Bound(&gate, &in_force);
         assert!(matches!(gate.check(&call, &run).await, Outcome::Allowed(_)));
     }
 
@@ -1593,10 +1611,15 @@ mod tests {
         .with_budgets(vec![budget])
         .expect("unique budget ids");
         let log = Arc::new(MemoryDecisionLog::new());
-        let gate = Gate::new(policy, log.clone()).with_ledger(Arc::new(Failing));
+        let in_force = InForce::of(policy);
+        let gate = Gate::new(log.clone()).with_ledger(Arc::new(Failing));
 
         let outcome = gate
-            .check(&Call::new("svc.echo", json!({})), &RunState::new("run_1"))
+            .check(
+                &in_force,
+                &Call::new("svc.echo", json!({})),
+                &RunState::new("run_1"),
+            )
             .await;
 
         assert!(matches!(outcome, Outcome::Denied(_)));
@@ -1648,10 +1671,15 @@ mod tests {
                 .with_budgets(vec![budget])
                 .expect("unique budget ids");
             let log = Arc::new(MemoryDecisionLog::new());
-            let gate = Gate::new(policy, log.clone()).with_ledger(Arc::new(Answers(answer)));
+            let in_force = InForce::of(policy);
+            let gate = Gate::new(log.clone()).with_ledger(Arc::new(Answers(answer)));
 
             let outcome = gate
-                .check(&Call::new("svc.echo", json!({})), &RunState::new("run_1"))
+                .check(
+                    &in_force,
+                    &Call::new("svc.echo", json!({})),
+                    &RunState::new("run_1"),
+                )
                 .await;
 
             assert!(
@@ -1677,8 +1705,9 @@ mod tests {
         let call = Call::new("svc.refund", json!({"order": "o-1"}));
         let run = RunState::new("run_1");
 
-        let off = Gate::new(asks(), Arc::new(MemoryDecisionLog::new()));
-        let Outcome::Denied(refused) = off.check(&call, &run).await else {
+        let in_force = InForce::of(asks());
+        let off = Gate::new(Arc::new(MemoryDecisionLog::new()));
+        let Outcome::Denied(refused) = off.check(&in_force, &call, &run).await else {
             panic!("without approvals an ask is refused")
         };
         assert_eq!(refused.code.as_deref(), Some("approval_unavailable"));
@@ -1703,15 +1732,16 @@ mod tests {
         for (answer, code) in answers {
             let answered = answer(&call);
             let log = Arc::new(MemoryDecisionLog::new());
-            let gate = Gate::new(asks(), log.clone()).approvals(true);
-            let Outcome::NeedsApproval(ticket) = gate.check(&call, &run).await else {
+            let in_force = InForce::of(asks());
+            let gate = Gate::new(log.clone()).approvals(true);
+            let Outcome::NeedsApproval(ticket) = gate.check(&in_force, &call, &run).await else {
                 panic!("with approvals an ask waits")
             };
             assert_eq!(ticket.decision().verdict, Verdict::Ask);
             assert_eq!(ticket.decision().code, None);
             let asked = ticket.decision().id.clone();
             let shown = format!("{answered:?}");
-            let outcome = gate.answer(ticket, answered).await;
+            let outcome = gate.answer(&in_force, ticket, answered).await;
             let records = log.records();
             let answered = shown;
             assert_eq!(records.len(), 2, "{answered:?}");
@@ -1779,23 +1809,24 @@ mod tests {
             .with_budgets(vec![budget])
             .expect("unique budget ids");
         let log = Arc::new(MemoryDecisionLog::new());
-        let gate = Gate::new(policy, log.clone())
+        let in_force = InForce::of(policy);
+        let gate = Gate::new(log.clone())
             .approvals(true)
             .with_ledger(Arc::new(OneCall(Mutex::new(0))));
         let call = Call::new("svc.refund", json!({"order": "o-1"}));
         let run = RunState::new("run_1");
-        let Outcome::NeedsApproval(first) = gate.check(&call, &run).await else {
+        let Outcome::NeedsApproval(first) = gate.check(&in_force, &call, &run).await else {
             panic!("the first ask waits")
         };
-        let Outcome::NeedsApproval(second) = gate.check(&call, &run).await else {
+        let Outcome::NeedsApproval(second) = gate.check(&in_force, &call, &run).await else {
             panic!("the second ask waits: an ask takes nothing")
         };
         let allowed = gate
-            .answer(first, Answered::Approved(approval(&call)))
+            .answer(&in_force, first, Answered::Approved(approval(&call)))
             .await;
         assert!(matches!(allowed, Outcome::Allowed(_)), "{allowed:?}");
         let refused = gate
-            .answer(second, Answered::Approved(approval(&call)))
+            .answer(&in_force, second, Answered::Approved(approval(&call)))
             .await;
         let Outcome::Denied(refused) = refused else {
             panic!("a spent budget let an approved call through: {refused:?}")
@@ -1854,13 +1885,15 @@ mod tests {
             Call::new("svc.refund", json!({"order": "o-2"})),
         ] {
             let log = Arc::new(MemoryDecisionLog::new());
-            let gate = Gate::new(asks(), log.clone()).approvals(true);
-            let Outcome::NeedsApproval(ticket) = gate.check(&asked, &RunState::new("run_1")).await
+            let in_force = InForce::of(asks());
+            let gate = Gate::new(log.clone()).approvals(true);
+            let Outcome::NeedsApproval(ticket) =
+                gate.check(&in_force, &asked, &RunState::new("run_1")).await
             else {
                 panic!("with approvals an ask waits")
             };
             let outcome = gate
-                .answer(ticket, Answered::Approved(approval(&other)))
+                .answer(&in_force, ticket, Answered::Approved(approval(&other)))
                 .await;
             assert!(matches!(outcome, Outcome::Denied(_)), "{outcome:?}");
             assert_eq!(
@@ -1869,13 +1902,15 @@ mod tests {
             );
         }
         let log = Arc::new(MemoryDecisionLog::new());
-        let gate = Gate::new(asks(), log.clone()).approvals(true);
-        let Outcome::NeedsApproval(ticket) = gate.check(&asked, &RunState::new("run_2")).await
+        let in_force = InForce::of(asks());
+        let gate = Gate::new(log.clone()).approvals(true);
+        let Outcome::NeedsApproval(ticket) =
+            gate.check(&in_force, &asked, &RunState::new("run_2")).await
         else {
             panic!("with approvals an ask waits")
         };
         let outcome = gate
-            .answer(ticket, Answered::Approved(approval(&asked)))
+            .answer(&in_force, ticket, Answered::Approved(approval(&asked)))
             .await;
         assert!(
             matches!(outcome, Outcome::Denied(_)),
@@ -1888,10 +1923,12 @@ mod tests {
     #[tokio::test]
     async fn gat_001_permit_is_bound_to_the_tool() {
         let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
-        let gate = Gate::new(policy, Arc::new(MemoryDecisionLog::new()));
+        let in_force = InForce::of(policy);
+        let gate = Gate::new(Arc::new(MemoryDecisionLog::new()));
         let call = Call::new("github.get_issue", json!({"owner": "acme"}));
 
-        let Outcome::Allowed(permit) = gate.check(&call, &RunState::new("run_1")).await else {
+        let Outcome::Allowed(permit) = gate.check(&in_force, &call, &RunState::new("run_1")).await
+        else {
             panic!("an allow-all policy allows the call");
         };
 
@@ -1912,7 +1949,8 @@ mod tests {
         ])
         .expect("policy");
         let log = Arc::new(MemoryDecisionLog::new());
-        let gate = Gate::new(policy, log.clone());
+        let in_force = InForce::of(policy);
+        let gate = Gate::new(log.clone());
         let read = LabelUse {
             label: "private".to_owned(),
             kind: Kind::Source,
@@ -1922,8 +1960,12 @@ mod tests {
         let labelled = Call::new("docs.read", json!({})).labels(vec![read.clone()]);
         let unlabelled = Call::new("docs.read", json!({}));
 
-        let allowed = gate.check(&labelled, &RunState::new("run_1")).await;
-        let denied = gate.check(&unlabelled, &RunState::new("run_1")).await;
+        let allowed = gate
+            .check(&in_force, &labelled, &RunState::new("run_1"))
+            .await;
+        let denied = gate
+            .check(&in_force, &unlabelled, &RunState::new("run_1"))
+            .await;
 
         assert!(matches!(allowed, Outcome::Allowed(_)));
         assert!(matches!(denied, Outcome::Denied(_)));
