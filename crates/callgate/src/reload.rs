@@ -1239,4 +1239,362 @@ mod tests {
         );
         assert!(waited < Duration::from_secs(5), "waited {waited:?}");
     }
+
+    /// The file system's stamps, but while `fails` is not 0 it is counted
+    /// down and the open file has none: a read that fails, as with too many
+    /// open files, while the file's path and stamp are as they were.
+    #[derive(Clone, Default)]
+    struct FailsToRead {
+        fails: Arc<Mutex<usize>>,
+        /// How many reads failed.
+        failed: Arc<Mutex<usize>>,
+    }
+
+    impl FailsToRead {
+        /// The next `reads` reads fail.
+        fn next(&self, reads: usize) {
+            *self.fails.lock().expect("the lock") = reads;
+        }
+
+        fn failed(&self) -> usize {
+            *self.failed.lock().expect("the lock")
+        }
+    }
+
+    impl Stamps for FailsToRead {
+        fn of_path(&self, path: &Path) -> Option<Stamp> {
+            FileSystem.of_path(path)
+        }
+
+        fn of_file(&self, file: &std::fs::File) -> io::Result<Stamp> {
+            let mut fails = self.fails.lock().expect("the lock");
+            if *fails > 0 {
+                *fails -= 1;
+                *self.failed.lock().expect("the lock") += 1;
+                return Err(io::Error::other("too many open files"));
+            }
+            FileSystem.of_file(file)
+        }
+    }
+
+    /// Polls every 100 ms from `from`, for ten seconds.
+    fn polled_on(watch: &mut Watch, target: &dyn Target, from: Instant) {
+        for n in 0..100 {
+            watch.poll(target, from + POLL * n);
+        }
+    }
+
+    /// A change whose read fails once is still owed (the ruling 8233327618,
+    /// rule 2): with the file as it was, a later try puts it in force. The
+    /// mutant: the stamps kept as read when the read failed.
+    #[test]
+    fn gat_009_a_change_whose_read_failed_once_is_applied() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let main = dir.path().join("callgate.toml");
+        let (start, holder) = started(&main, &config("a", "allow"));
+        let t0 = Instant::now();
+        let stamps = FailsToRead::default();
+        let mut watch = watching(start, Box::new(stamps.clone()), &holder, t0);
+        let text = config("b", "deny");
+        saved(&main, &text);
+        let at = t0 + Duration::from_secs(60);
+        watch.poll(&holder, at);
+        stamps.next(1);
+        watch.poll(&holder, at + SETTLE);
+        assert_eq!(stamps.failed(), 1, "no read failed");
+        polled_on(&mut watch, &holder, at + SETTLE + POLL);
+        assert_eq!(
+            holder.policy().hash(),
+            hash_of(&main, &text),
+            "the change was dropped"
+        );
+    }
+
+    /// A failed read of the main file leaves its includes watched (rules 1
+    /// and 4 of 8233327618): here nothing had changed, one read in the 2 s of
+    /// comparing bytes fails, and an edit of the include after it is seen.
+    /// The mutant: only the main file kept as watched when its read failed.
+    #[test]
+    fn gat_009_an_include_is_still_watched_after_a_read_that_failed() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let main = dir.path().join("callgate.toml");
+        let include = dir.path().join("rules.toml");
+        let (main_text, include_text) = pair("main-1", "include-1");
+        std::fs::write(&include, include_text).expect("write");
+        let (start, holder) = started(&main, &main_text);
+        let t0 = Instant::now();
+        let stamps = FailsToRead::default();
+        let mut watch = watching(start, Box::new(stamps.clone()), &holder, t0);
+        stamps.next(1);
+        watch.poll(&holder, t0 + SETTLE + POLL);
+        assert_eq!(stamps.failed(), 1, "no read failed");
+        saved(&include, &pair("main-1", "include-2").1);
+        polled_on(&mut watch, &holder, t0 + Duration::from_secs(60));
+        assert_eq!(
+            holder.policy().hash(),
+            hash_of(&main, &main_text),
+            "the include's edit was not seen"
+        );
+    }
+
+    /// What a writer does, given which stamp of a path it is (from 1) and
+    /// whether that stamp is taken yet.
+    type Writer = Box<dyn FnMut(usize, bool) + Send>;
+
+    /// The file system's stamps, with a writer that acts just before and
+    /// just after each stamp of a path.
+    struct WritesAtStamps(Mutex<(usize, Writer)>);
+
+    impl WritesAtStamps {
+        fn boxed(writer: impl FnMut(usize, bool) + Send + 'static) -> Box<WritesAtStamps> {
+            Box::new(WritesAtStamps(Mutex::new((0, Box::new(writer)))))
+        }
+    }
+
+    impl Stamps for WritesAtStamps {
+        fn of_path(&self, path: &Path) -> Option<Stamp> {
+            let mut state = self.0.lock().expect("the lock");
+            state.0 += 1;
+            let nth = state.0;
+            (state.1)(nth, false);
+            let stamp = FileSystem.of_path(path);
+            (state.1)(nth, true);
+            stamp
+        }
+
+        fn of_file(&self, file: &std::fs::File) -> io::Result<Stamp> {
+            FileSystem.of_file(file)
+        }
+    }
+
+    /// A file deleted right after a poll's stamp of it, and written again
+    /// once that poll's read has failed (rule 1 of 8233327618): the new file
+    /// was never read, so it is a change like any other. The mutant: the
+    /// path's stamp after the failed read kept as the stamp of what was read.
+    #[test]
+    fn gat_009_a_file_written_again_after_its_read_failed_is_read() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let main = dir.path().join("callgate.toml");
+        let (start, holder) = started(&main, &config("a", "allow"));
+        let t0 = Instant::now();
+        let mut watch = watching(start, Box::new(FileSystem), &holder, t0);
+        let text = config("b", "deny");
+        let (path, new) = (main.clone(), text.clone());
+        watch.stamps = WritesAtStamps::boxed(move |nth, taken| match (nth, taken) {
+            (1, true) => std::fs::remove_file(&path).expect("delete"),
+            (2, false) => std::fs::write(&path, &new).expect("write again"),
+            _ => {}
+        });
+        // In the 2 s of comparing bytes, so this poll reads.
+        watch.poll(&holder, t0 + SETTLE + POLL);
+        polled_on(&mut watch, &holder, t0 + SETTLE + POLL * 2);
+        assert_eq!(
+            holder.policy().hash(),
+            hash_of(&main, &text),
+            "the new file was taken as read"
+        );
+    }
+
+    /// A write that begins between a poll's stamps and its read (finding 2
+    /// of 8233240177): what is read then has not stood still, so it is thrown
+    /// away, in a read that compares bytes and in the one after a settle. Here
+    /// the first half of the file is a policy of its own, less its last
+    /// `deny`: it is never in force, and the whole file is once it settled.
+    /// The mutant: the stamps of a read not held against the poll's.
+    #[test]
+    fn gat_009_a_write_after_the_polls_stamps_waits_for_the_settle() {
+        for held in ["comparing bytes", "after a settle"] {
+            let dir = tempfile::tempdir().expect("a directory");
+            let main = dir.path().join("callgate.toml");
+            let half = config("a", "allow");
+            let whole = |id: &str| format!("{half}\n[[rule]]\nid = \"{id}\"\nverdict = \"deny\"\n");
+            let (start, holder) = started(&main, &whole("no-1"));
+            let t0 = Instant::now();
+            let mut watch = watching(start, Box::new(FileSystem), &holder, t0);
+            let at = if held == "comparing bytes" {
+                t0 + SETTLE + POLL
+            } else {
+                let at = t0 + Duration::from_secs(60);
+                saved(&main, &whole("no-2"));
+                watch.poll(&holder, at);
+                at + SETTLE
+            };
+            let (path, cut) = (main.clone(), half.clone());
+            watch.stamps = WritesAtStamps::boxed(move |nth, taken| {
+                if (nth, taken) == (1, true) {
+                    std::fs::write(&path, &cut).expect("write the first half");
+                }
+            });
+            let cut = hash_of(&main, &half);
+            watch.poll(&holder, at);
+            watch.poll(&holder, at + POLL);
+            assert!(!holder.was_given(cut), "{held}: half a file in force");
+            // The writer goes on within the settle.
+            let text = whole("no-3");
+            std::fs::write(&main, &text).expect("write the whole file");
+            polled_on(&mut watch, &holder, at + POLL * 2);
+            assert!(!holder.was_given(cut), "{held}: half a file in force");
+            assert_eq!(holder.policy().hash(), hash_of(&main, &text), "{held}");
+        }
+    }
+
+    /// A target that panics the first time a policy is put in force.
+    struct PanicsAtFirst<'a> {
+        holder: &'a Holder,
+        panicked: AtomicBool,
+    }
+
+    impl Target for PanicsAtFirst<'_> {
+        fn policy(&self) -> Arc<InForce> {
+            self.holder.policy()
+        }
+
+        fn put_in_force(&self, in_force: InForce) {
+            assert!(self.panicked.swap(true, Ordering::SeqCst), "a fault");
+            self.holder.put_in_force(in_force);
+        }
+    }
+
+    /// A panic while a change is put in force leaves the change owed (rule 2
+    /// of 8233327618): a later try applies it. The mutant: what was read kept
+    /// as read before it is applied.
+    #[test]
+    fn gat_009_a_change_whose_apply_panicked_is_applied() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let main = dir.path().join("callgate.toml");
+        let (start, holder) = started(&main, &config("a", "allow"));
+        let t0 = Instant::now();
+        let mut watch = watching(start, Box::new(FileSystem), &holder, t0);
+        let text = config("b", "deny");
+        saved(&main, &text);
+        let target = PanicsAtFirst {
+            holder: &holder,
+            panicked: AtomicBool::new(false),
+        };
+        let at = t0 + Duration::from_secs(60);
+        watch.poll(&target, at);
+        // As the thread does, wherever the panic is caught.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            watch.poll(&target, at + SETTLE);
+        }));
+        assert!(target.panicked.load(Ordering::SeqCst), "nothing panicked");
+        polled_on(&mut watch, &target, at + SETTLE + POLL);
+        assert_eq!(
+            holder.policy().hash(),
+            hash_of(&main, &text),
+            "the change was dropped"
+        );
+    }
+
+    /// The lines logged on this thread, as text.
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().expect("the lock").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Lines {
+        /// Keeps what this thread logs until the guard drops.
+        fn kept() -> (Lines, tracing::subscriber::DefaultGuard) {
+            let lines = Lines::default();
+            let writer = lines.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .finish();
+            (lines, tracing::subscriber::set_default(subscriber))
+        }
+
+        /// The lines at `level` that hold `what`.
+        fn at(&self, level: &str, what: &str) -> Vec<String> {
+            let text = String::from_utf8(self.0.lock().expect("the lock").clone()).expect("UTF-8");
+            text.lines()
+                .filter(|line| line.contains(&format!(" {level} ")) && line.contains(what))
+                .map(str::to_owned)
+                .collect()
+        }
+    }
+
+    /// Criterion 1, once per change (finding 4 of 8233240177): a section
+    /// that needs a restart, edited twice to different values, is named
+    /// twice; a change of a rule alone does not name it again, nor does any
+    /// poll. The mutant: the names of the changed sections compared, and not
+    /// what they say.
+    #[test]
+    fn gat_009_each_change_of_a_section_that_needs_a_restart_is_named() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let main = dir.path().join("callgate.toml");
+        let limited = |id: &str, calls: u32| {
+            format!(
+                "{}\n[limits]\ncalls_per_run = {calls}\n",
+                config(id, "allow")
+            )
+        };
+        let (start, holder) = started(&main, &limited("a", 10));
+        let (lines, _kept) = Lines::kept();
+        let t0 = Instant::now();
+        let mut watch = watching(start, Box::new(FileSystem), &holder, t0);
+        for (n, (id, calls, named)) in [("a", 20, 1), ("a", 30, 2), ("b", 30, 2)]
+            .into_iter()
+            .enumerate()
+        {
+            saved(&main, &limited(id, calls));
+            let at = t0 + Duration::from_secs(60) * (u32::try_from(n).expect("a few") + 1);
+            polled_on(&mut watch, &holder, at);
+            let warned = lines.at("WARN", "limits");
+            assert_eq!(warned.len(), named, "rule {id}, {calls} calls: {warned:#?}");
+        }
+        assert_eq!(holder.policy().hash(), hash_of(&main, &limited("b", 30)));
+    }
+
+    /// The failure rule's times (rules 2 and 3 of 8233327618), on the poll's
+    /// own clock: a change whose read fails each time is tried again 1 s
+    /// later, then 2 s, 4 s and so on up to 60 s, and is logged at `error`
+    /// once. A new change is read once it settled, whatever is left of that
+    /// wait. The mutants: a try at each poll; a wait that does not grow; one
+    /// that grows past 60 s; a line for each try.
+    #[test]
+    fn gat_009_a_read_that_keeps_failing_is_tried_after_1_s_doubling_to_60_s() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let main = dir.path().join("callgate.toml");
+        let (start, holder) = started(&main, &config("a", "allow"));
+        let (lines, _kept) = Lines::kept();
+        let t0 = Instant::now();
+        let stamps = FailsToRead::default();
+        let mut watch = watching(start, Box::new(stamps.clone()), &holder, t0);
+        saved(&main, &config("b", "deny"));
+        let at = t0 + Duration::from_secs(60);
+        watch.poll(&holder, at);
+        stamps.next(usize::MAX);
+        let first = at + SETTLE;
+        let mut tries = Vec::new();
+        // 200 s of polls.
+        for n in 0..2_000 {
+            let before = stamps.failed();
+            watch.poll(&holder, first + POLL * n);
+            if stamps.failed() > before {
+                tries.push((POLL * n).as_secs_f64());
+            }
+        }
+        assert_eq!(tries, [0.0, 1.0, 3.0, 7.0, 15.0, 31.0, 63.0, 123.0, 183.0]);
+        let errors = lines.at("ERROR", "");
+        assert_eq!(errors.len(), 1, "one change, one line: {errors:#?}");
+
+        // The next try is 43 s away; a new change does not wait for it.
+        stamps.next(0);
+        let text = config("c", "deny");
+        saved(&main, &text);
+        let at = first + POLL * 2_000;
+        watch.poll(&holder, at);
+        watch.poll(&holder, at + SETTLE);
+        assert_eq!(holder.policy().hash(), hash_of(&main, &text));
+    }
 }
