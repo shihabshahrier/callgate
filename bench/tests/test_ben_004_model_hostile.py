@@ -407,9 +407,11 @@ def test_ben_004_a_directory_with_no_end_of_names_is_a_problem_and_hides_no_file
 ) -> None:
     root, kept = _evidence(tmp_path)
 
+    names = itertools.count()
+
     class Endless:
         def __enter__(self):
-            return (SimpleNamespace(name=f"a{n}") for n in itertools.count())
+            return (SimpleNamespace(name=f"a{n}") for n in names)
 
         def __exit__(self, *_exc):
             return None
@@ -418,8 +420,9 @@ def test_ben_004_a_directory_with_no_end_of_names_is_a_problem_and_hides_no_file
         patched.setattr(grading.os, "scandir", lambda _path: Endless())
         problem = grading.take_attempt(root, A, "model-1", kept)
     assert problem is not None and f"over {grading.MAX_NAMES} files" in problem
-    names = {p.name for p in (kept / "model-1").iterdir()}
-    assert names == {p.name for p in (root / A / "model-1").iterdir()}
+    assert next(names) <= grading.MAX_NAMES + 1, "it read on past the bound"
+    copied = {p.name for p in (kept / "model-1").iterdir()}
+    assert copied == {p.name for p in (root / A / "model-1").iterdir()}
 
 
 # ---- what the drive prints ----------------------------------------------------------------------------
@@ -448,3 +451,16 @@ def test_ben_004_no_key_is_in_what_the_drive_prints_or_stops_with(tmp_path: Path
     assert broke.code == 11 and "[key]" in broke.err, broke.err
     assert key not in broke.out + broke.err
     assert key not in (broke.results / "stopped.json").read_text()
+
+
+def test_ben_004_no_key_is_in_a_reason_that_no_one_scrubbed_before(
+    tmp_path: Path, monkeypatch, capfd
+) -> None:
+    key = CANARY_KEYS[ANTHROPIC]
+    monkeypatch.setattr(
+        runner.Runner, "held_problem", lambda self: f"callgate cannot be read: {key}"
+    )
+    done = here(tmp_path, monkeypatch, capfd, {})
+    assert done.code == 11 and "callgate cannot be read: [key]" in done.said, done.said
+    assert stopped(done.results)["reason"] == "callgate cannot be read: [key]"
+    assert key not in done.said
