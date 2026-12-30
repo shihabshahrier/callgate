@@ -109,6 +109,7 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
 
 /// What a reading is cut into tokens on for rule 5, beside whitespace: the
 /// quotes, brackets and separators of JSON, URLs and shell strings.
@@ -160,6 +161,8 @@ pub struct ProtectedPaths {
     /// component, or a `%` that decodes into it (rule 5). `None` when one
     /// does, so every text is read.
     dir_names: Option<BTreeSet<String>>,
+    /// What rule 5's walk reads of `cwd`, `home` and `dirs`, split once.
+    walk: Walk,
 }
 
 // Every string of a call's arguments, which the model wrote, is read as a
@@ -195,6 +198,7 @@ impl ProtectedPaths {
                 .map(str::to_owned)
                 .collect()
         });
+        let walk = Walk::new(&cwd, home.as_deref(), &dirs);
         ProtectedPaths {
             given,
             skeletons,
@@ -203,6 +207,7 @@ impl ProtectedPaths {
             cwd,
             home,
             dir_names,
+            walk,
         }
     }
 
@@ -424,19 +429,14 @@ impl ProtectedPaths {
         if self.dirs.is_empty() {
             return false;
         }
-        let holds = |dir: &str| {
-            folded.match_indices(dir).any(|(at, _)| {
-                matches!(
-                    folded[at + dir.len()..].chars().next(),
-                    None | Some('/' | '"' | '\'' | '`' | '#' | '?' | ' ' | ',' | ';' | ']' | '}')
-                )
-            })
-        };
-        if self.dirs.iter().any(|dir| dir != "/" && holds(dir)) {
+        if self.holds_a_dir(folded) {
             return true;
         }
         if self.names_no_dir(folded) {
             return false;
+        }
+        if self.walk_reaches_a_dir(folded) {
+            return true;
         }
         // The reading whole and each token of it, as URL, quote-stripping,
         // JSON and shell readers cut it: at spaces (a control character
@@ -479,6 +479,114 @@ impl ProtectedPaths {
             .chain(back.then(|| folded.split('`')).into_iter().flatten())
             .filter(move |source| !source.is_empty() && distinct.insert(*source))
             .any(|source| self.source_reaches_a_dir(source))
+    }
+
+    /// Rule 5: the folded reading holds a protected directory's absolute
+    /// path anywhere, at its end or before a character that ends a path in
+    /// a URL, JSON or a shell string.
+    fn holds_a_dir(&self, folded: &str) -> bool {
+        self.dirs.iter().any(|dir| {
+            dir != "/"
+                && folded.match_indices(dir.as_str()).any(|(at, _)| {
+                    matches!(
+                        folded[at + dir.len()..].chars().next(),
+                        None | Some(
+                            '/' | '"' | '\'' | '`' | '#' | '?' | ' ' | ',' | ';' | ']' | '}'
+                        )
+                    )
+                })
+        })
+    }
+
+    /// Rule 5's walk: `form` split on `/` alone and resolved one step at a
+    /// time as one path, refused when at a step its last components are a
+    /// protected directory's as one of three readers reads them: an
+    /// absolute path from any `/`; a path from the working directory that
+    /// starts at the string's start, or inside a component right after a
+    /// character a path may start after ([`a_path_starts_after`]); and a
+    /// path from the home after a `~` that stands alone at such a start.
+    /// Each component keeps the depths at which it is some reader's first
+    /// own component; a `..` hands the depths of what it takes off to what
+    /// takes its place, and lowers by one those of the readers that wait for
+    /// their next component, which take a component off the working
+    /// directory or the home instead. Inside a protected directory, a
+    /// reader that stands at or under it at a step is refused. A match is
+    /// made at a step, so text after the path cannot undo it; each
+    /// component is pushed and popped once, so the walk is linear.
+    fn walk_reaches_a_dir(&self, form: &str) -> bool {
+        let walk = &self.walk;
+        let k = walk.cwd;
+        let mut stack: Vec<Step<'_>> = Vec::new();
+        // The depths of the readers that wait for their next component: a
+        // relative string's reader of the working directory to begin with.
+        let mut pending = if form.starts_with('/') {
+            Depths::default()
+        } else {
+            Depths::one(k + 1)
+        };
+        let mut pending_home = Depths::default();
+        for (index, part) in form.split('/').enumerate() {
+            // An absolute reader starts at each `/`.
+            if index > 0 {
+                pending = merged(pending.as_slice(), &[1]);
+            }
+            match part {
+                "" => {}
+                "." => {
+                    if walk.inside(&pending, &pending_home) {
+                        return true;
+                    }
+                }
+                ".." => {
+                    let lowered = pending.lowered();
+                    let lowered_home = pending_home.lowered();
+                    (pending, pending_home) = match stack.pop() {
+                        Some(step) => {
+                            let own = if step.tail {
+                                merged(step.cwd.as_slice(), &[k + 1])
+                            } else {
+                                step.cwd
+                            };
+                            (
+                                merged(own.as_slice(), lowered.as_slice()),
+                                merged(step.home.as_slice(), lowered_home.as_slice()),
+                            )
+                        }
+                        None => (lowered, lowered_home),
+                    };
+                    if walk.inside(&pending, &pending_home) {
+                        return true;
+                    }
+                }
+                name => {
+                    let starts = Starts::of(name, index == 0, k, walk.home);
+                    let step = Step {
+                        name,
+                        cwd: std::mem::replace(&mut pending, starts.next),
+                        tail: starts.tail,
+                        home: std::mem::replace(&mut pending_home, starts.next_home),
+                    };
+                    let inside = walk.inside_at(&step);
+                    stack.push(step);
+                    if inside || walk.inside(&pending, &pending_home) || self.walk_matches(&stack) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether the last components of `stack` are a protected directory's
+    /// for a reader of the working directory or of the home (rule 5's walk).
+    fn walk_matches(&self, stack: &[Step<'_>]) -> bool {
+        let walk = &self.walk;
+        walk.dirs.iter().any(|dir| {
+            dir.matched(stack, dir.from_cwd, |step| &step.cwd, Some(walk.cwd + 1))
+                || dir
+                    .from_home
+                    .is_some_and(|shared| dir.matched(stack, shared, |step| &step.home, None))
+        })
     }
 
     /// Rule 5 for one source, the reading or a token of it, read as each
@@ -841,6 +949,339 @@ fn under(path: &str, dir: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// Whether a name goes on after `c` (rule 5's walk): a letter, a digit, a
+/// combining mark (a mark is part of a letter in many scripts), or one of
+/// `.`, `-`, `_`, `~`, `@` and `\`. Any other character ends a name, so
+/// `/p/state-old` and `/p/state@x` are siblings of `/p/state`, and
+/// `/p/state+x` and `“state”` hold it.
+fn name_goes_on(c: char) -> bool {
+    c.is_alphanumeric() || is_combining_mark(c) || matches!(c, '.' | '-' | '_' | '~' | '@' | '\\')
+}
+
+/// Whether a path may start right after `c` inside a component (rule 5's
+/// walk): after any character a name does not go on after, and after `@`,
+/// as a common client reads `@state` as the file `state`. `\` is read as a
+/// separator in the form that has `/` in its place, and starts nothing.
+fn a_path_starts_after(c: char) -> bool {
+    c == '@' || !name_goes_on(c)
+}
+
+/// Whether the component `name` holds the protected component `last` as a
+/// path's last: it starts with it, and the name does not go on after it.
+fn ends_as(name: &str, last: &str) -> bool {
+    name.strip_prefix(last)
+        .is_some_and(|rest| rest.chars().next().is_none_or(|c| !name_goes_on(c)))
+}
+
+/// Whether the component `name` ends in the protected component `first`
+/// right after a character a path may start after.
+fn tail_is(name: &str, first: &str) -> bool {
+    name.strip_suffix(first)
+        .is_some_and(|before| before.chars().next_back().is_some_and(a_path_starts_after))
+}
+
+/// Whether the component `name` holds the protected component `only` right
+/// after a character a path may start after, with nothing after it that a
+/// name goes on with. Every start is tried, so an occurrence that overlaps
+/// another is not missed.
+fn tail_holds(name: &str, only: &str) -> bool {
+    name.char_indices().any(|(at, c)| {
+        a_path_starts_after(c)
+            && name[at + c.len_utf8()..]
+                .strip_prefix(only)
+                .is_some_and(|rest| rest.chars().next().is_none_or(|c| !name_goes_on(c)))
+    })
+}
+
+/// What rule 5's walk reads of the working directory, the home and the
+/// protected directories, split once in [`ProtectedPaths::new`].
+#[derive(Debug, Clone, Default)]
+struct Walk {
+    /// The working directory's number of components.
+    cwd: usize,
+    /// The home's, when there is one.
+    home: Option<usize>,
+    /// Each protected directory, split.
+    dirs: Vec<WalkDir>,
+    /// The fewest components of a protected directory that the working
+    /// directory is or lies under, if any: a reader of the working directory
+    /// at a depth past that at a step stands at or under it.
+    cwd_inside: Option<usize>,
+    /// The same for the home.
+    home_inside: Option<usize>,
+}
+
+/// One protected directory as rule 5's walk reads it.
+#[derive(Debug, Clone)]
+struct WalkDir {
+    /// Its components (none for `/`).
+    parts: Vec<String>,
+    /// How many of its first components the working directory shares.
+    from_cwd: usize,
+    /// How many the home shares, when there is a home.
+    from_home: Option<usize>,
+}
+
+/// One component on rule 5's walk.
+#[derive(Debug)]
+struct Step<'a> {
+    name: &'a str,
+    /// The depths at which it is a first own component of a reader of the
+    /// working directory, read whole.
+    cwd: Depths,
+    /// Whether a start inside it leaves a name: then it is also a first own
+    /// component at the depth after the working directory's, read from that
+    /// start.
+    tail: bool,
+    /// The depths at which it is a first own component of a reader of the
+    /// home.
+    home: Depths,
+}
+
+impl Walk {
+    fn new(cwd: &str, home: Option<&str>, dirs: &BTreeSet<String>) -> Walk {
+        let parts = |path: &str| -> Vec<String> {
+            path.split('/')
+                .filter(|part| !part.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        let shared = |base: &[String], dir: &[String]| {
+            dir.iter()
+                .zip(base)
+                .take_while(|(part, of_base)| part == of_base)
+                .count()
+        };
+        let cwd_parts = parts(cwd);
+        let home_parts = home.map(parts);
+        let dirs: Vec<WalkDir> = dirs
+            .iter()
+            .map(|dir| {
+                let dir = parts(dir);
+                WalkDir {
+                    from_cwd: shared(&cwd_parts, &dir),
+                    from_home: home_parts.as_deref().map(|home| shared(home, &dir)),
+                    parts: dir,
+                }
+            })
+            .collect();
+        let inside = |shares: &dyn Fn(&WalkDir) -> Option<usize>| {
+            dirs.iter()
+                .filter(|dir| shares(dir) == Some(dir.parts.len()))
+                .map(|dir| dir.parts.len())
+                .min()
+        };
+        Walk {
+            cwd: cwd_parts.len(),
+            home: home_parts.as_ref().map(Vec::len),
+            cwd_inside: inside(&|dir| Some(dir.from_cwd)),
+            home_inside: inside(&|dir| dir.from_home),
+            dirs,
+        }
+    }
+
+    /// Whether a reader that waits in `cwd` or `home` stands at or under a
+    /// protected directory that the working directory or the home is or
+    /// lies under.
+    fn inside(&self, cwd: &Depths, home: &Depths) -> bool {
+        let past = |inside: Option<usize>, depths: &Depths| {
+            inside.is_some_and(|parts| depths.deepest().is_some_and(|depth| depth > parts))
+        };
+        past(self.cwd_inside, cwd) || past(self.home_inside, home)
+    }
+
+    /// The same for the readers whose first own component is `step`.
+    fn inside_at(&self, step: &Step<'_>) -> bool {
+        self.inside(&step.cwd, &step.home)
+            || (step.tail && self.cwd_inside.is_some_and(|parts| self.cwd + 1 > parts))
+    }
+}
+
+impl WalkDir {
+    /// Whether the last components of `stack` are this directory's for a
+    /// family of readers whose base shares `shared` first components with
+    /// it, its depths read by `depths`, and its tails at depth `tail_at`.
+    /// For each depth `r` up to the shared components and one more, the
+    /// last `m - r + 1` components are the directory's from its `r`-th: the
+    /// first holds `r` and is that component (or, at `tail_at`, ends in it
+    /// after a start), those between are theirs, and the last starts with
+    /// the directory's last, the name not going on after it.
+    fn matched<'a>(
+        &self,
+        stack: &[Step<'a>],
+        shared: usize,
+        depths: impl for<'s> Fn(&'s Step<'a>) -> &'s Depths,
+        tail_at: Option<usize>,
+    ) -> bool {
+        let m = self.parts.len();
+        let w = stack.len();
+        (1..=m.min(shared + 1)).any(|r| {
+            let own = m - r + 1;
+            if own > w {
+                return false;
+            }
+            let run = &stack[w - own..];
+            let first = &run[0];
+            let tailed = tail_at == Some(r) && first.tail;
+            let last = &self.parts[m - 1];
+            if own == 1 {
+                return (depths(first).contains(r) && ends_as(first.name, last))
+                    || (tailed && tail_holds(first.name, last));
+            }
+            let opens = (depths(first).contains(r) && first.name == self.parts[r - 1])
+                || (tailed && tail_is(first.name, &self.parts[r - 1]));
+            opens
+                && run[1..own - 1]
+                    .iter()
+                    .zip(&self.parts[r..m - 1])
+                    .all(|(step, part)| step.name == part)
+                && ends_as(run[own - 1].name, last)
+        })
+    }
+}
+
+/// What the starts inside one component leave (rule 5's walk).
+struct Starts {
+    /// Whether one leaves a name.
+    tail: bool,
+    /// The depths of the readers of the working directory that wait for
+    /// the next component: after a start that leaves `.` or `..`.
+    next: Depths,
+    /// The same for readers of the home: after a `~` that stands alone at a
+    /// start.
+    next_home: Depths,
+}
+
+impl Starts {
+    /// The starts inside `name`, the string's first component when `first`
+    /// (then the string's start is one, its reader already counted), with
+    /// the working directory `k` components deep and the home `home`.
+    fn of(name: &str, first: bool, k: usize, home: Option<usize>) -> Starts {
+        let mut starts = Starts {
+            tail: false,
+            next: Depths::default(),
+            next_home: Depths::default(),
+        };
+        let home_reader = |next_home: &mut Depths| {
+            if let Some(h) = home {
+                *next_home = merged(next_home.as_slice(), &[h + 1]);
+            }
+        };
+        if first && name == "~" {
+            home_reader(&mut starts.next_home);
+        }
+        for (at, c) in name.char_indices() {
+            if !a_path_starts_after(c) {
+                continue;
+            }
+            match &name[at + c.len_utf8()..] {
+                "" => {}
+                "." => starts.next = merged(starts.next.as_slice(), &[k + 1]),
+                ".." => starts.next = merged(starts.next.as_slice(), &[k.max(1)]),
+                rest => {
+                    starts.tail = true;
+                    if rest == "~" {
+                        home_reader(&mut starts.next_home);
+                    }
+                }
+            }
+        }
+        starts
+    }
+}
+
+/// A set of reader depths on rule 5's walk: each at least 1, in order, each
+/// once. A set has as many entries as readers put into it, and a `..`
+/// merges two sets, so the walk's memory stays linear in the text; most
+/// sets hold one or two depths, kept inline.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Depths {
+    /// The first depths, when there are at most two.
+    inline: [usize; 2],
+    /// How many of `inline` are used.
+    len: u8,
+    /// Every depth, when there are more than two.
+    more: Vec<usize>,
+}
+
+impl Depths {
+    fn one(depth: usize) -> Depths {
+        let mut depths = Depths::default();
+        depths.push_deeper(depth);
+        depths
+    }
+
+    fn as_slice(&self) -> &[usize] {
+        if self.more.is_empty() {
+            &self.inline[..usize::from(self.len)]
+        } else {
+            &self.more
+        }
+    }
+
+    fn contains(&self, depth: usize) -> bool {
+        self.as_slice().binary_search(&depth).is_ok()
+    }
+
+    fn deepest(&self) -> Option<usize> {
+        self.as_slice().last().copied()
+    }
+
+    /// Adds `depth`, deeper than every depth in the set.
+    fn push_deeper(&mut self, depth: usize) {
+        if !self.more.is_empty() {
+            self.more.push(depth);
+        } else if usize::from(self.len) < self.inline.len() {
+            self.inline[usize::from(self.len)] = depth;
+            self.len += 1;
+        } else {
+            self.more = vec![self.inline[0], self.inline[1], depth];
+        }
+    }
+
+    /// Each depth one less, but not below 1: each of its readers takes a
+    /// component off its base, which stays at the root once there.
+    fn lowered(&self) -> Depths {
+        let mut out = Depths::default();
+        for &depth in self.as_slice() {
+            let next = depth.saturating_sub(1).max(1);
+            if out.deepest() != Some(next) {
+                out.push_deeper(next);
+            }
+        }
+        out
+    }
+}
+
+/// The depths of `a` and of `b` (each in order), each once.
+fn merged(a: &[usize], b: &[usize]) -> Depths {
+    let mut out = Depths::default();
+    let (mut i, mut j) = (0, 0);
+    loop {
+        let next = match (a.get(i), b.get(j)) {
+            (Some(&x), Some(&y)) if x == y => {
+                i += 1;
+                j += 1;
+                x
+            }
+            (Some(&x), Some(&y)) if x < y => {
+                i += 1;
+                x
+            }
+            (_, Some(&y)) => {
+                j += 1;
+                y
+            }
+            (Some(&x), None) => {
+                i += 1;
+                x
+            }
+            (None, None) => return out,
+        };
+        out.push_deeper(next);
+    }
+}
+
 /// `path` with `.` dropped, `..` taking off the component before it (never
 /// past the root), and repeated `/` folded, as absolute text: a relative
 /// `path` is read from `/`.
@@ -1020,6 +1461,69 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Rule 5's walk refuses every form that `holds_a_dir` refuses (a
+    /// protected directory's absolute path anywhere, before an end), so that
+    /// rule can be taken out later without losing a text: generated forms
+    /// from four working directories, with a floor on those it refuses.
+    #[test]
+    fn gat_002_rule_5_the_walk_refuses_what_holds_a_dir_refuses() {
+        const PIECES: [&str; 24] = [
+            "/",
+            "/",
+            "/p",
+            "/p/",
+            "state",
+            "secrets",
+            "..",
+            ".",
+            "a",
+            "=",
+            ",",
+            " ",
+            "#",
+            "?",
+            "'",
+            "\"",
+            "]",
+            "}",
+            ";",
+            "x",
+            "-",
+            "stately",
+            "\t",
+            "/home/u/.local/share/callgate",
+        ];
+        let mut seed: u64 = 7;
+        let mut below = |n: usize| -> usize {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(seed >> 33).unwrap_or(0) % n
+        };
+        let dirs = ["/p/state", "/p/secrets", "/home/u/.local/share/callgate"];
+        for cwd in ["/p", "/w", "/p/x", "/"] {
+            let paths = ProtectedPaths::new(
+                Vec::<String>::new(),
+                dirs.map(str::to_owned),
+                cwd.to_owned(),
+                Some("/home/u".to_owned()),
+            );
+            let (mut held, mut wrong) = (0, Vec::new());
+            for _ in 0..20_000 {
+                let pieces = 1 + below(12);
+                let form: String = (0..pieces).map(|_| PIECES[below(PIECES.len())]).collect();
+                if paths.holds_a_dir(&form) {
+                    held += 1;
+                    if !paths.walk_reaches_a_dir(&form) {
+                        wrong.push(format!("from {cwd}: {form:?}"));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+            assert!(held >= 500, "from {cwd}, only {held} forms are held");
+        }
     }
 
     /// The skeleton (rule 2): NFKC, lower-cased, only `[a-z0-9]`.
