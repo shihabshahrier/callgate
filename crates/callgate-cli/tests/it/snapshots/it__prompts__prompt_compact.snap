@@ -1,0 +1,205 @@
+---
+source: crates/callgate-cli/tests/it/prompts.rs
+expression: "serde_json::to_string_pretty(&told).expect(\"JSON\")"
+---
+{
+  "instructions": null,
+  "tools": [
+    {
+      "description": "Find tools by what they do. Returns `server.tool` names with their Python signatures.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "detail": {
+            "default": "signature",
+            "enum": [
+              "name",
+              "signature",
+              "full"
+            ],
+            "type": "string"
+          },
+          "limit": {
+            "default": 10,
+            "description": "At most 50.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "description": "Such as `list open issues`.",
+            "maxLength": 500,
+            "type": "string"
+          },
+          "servers": {
+            "description": "Only these servers.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "search_tools"
+    },
+    {
+      "description": "Get one tool's Python signature, types and description. Read it before the first call.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "language": {
+            "default": "python",
+            "enum": [
+              "python"
+            ],
+            "type": "string"
+          },
+          "name": {
+            "description": "As `server.tool`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "get_tool"
+    },
+    {
+      "description": "Call one tool. For loops, filtering or more than two calls, use `execute_code`.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "description": "Named as in the signature.",
+            "type": "object"
+          },
+          "tool": {
+            "description": "As `server.tool`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tool"
+        ],
+        "type": "object"
+      },
+      "name": "call_tool"
+    },
+    {
+      "description": "Run a Python script. Every tool is a function: `r = server.tool(name=value)`, keyword arguments only. `print` what you need: of the script's data, only what it prints, its last value and an error's message come back. No files, network or `yield`.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "language": {
+            "default": "python",
+            "enum": [
+              "python"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "name": "execute_code",
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "calls": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "error_code": {
+                  "type": "string"
+                },
+                "seq": {
+                  "type": "integer"
+                },
+                "status": {
+                  "type": "string"
+                },
+                "tool": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "seq",
+                "tool",
+                "status"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "output": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "truncated": {
+            "oneOf": [
+              {
+                "const": false
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "handle": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "returned_bytes": {
+                    "type": "integer"
+                  },
+                  "total_bytes": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "handle",
+                  "total_bytes",
+                  "returned_bytes"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "required": [
+          "output",
+          "run_id",
+          "calls",
+          "truncated"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Continue a script that waits for a person's approval. Call it with the `run_id` from `execute_code` once the user says the request is answered. It approves nothing.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "run_id": {
+            "description": "Leave it out to list this conversation's runs.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "resume_run"
+    }
+  ]
+}

@@ -813,8 +813,9 @@ fn npm_steps(
     };
     let built = build();
     let binary = root.join("target/release").join(platform.exe);
-    // Test hooks (`CALLGATE_TEST_KEYCHAIN` and the like, #32) exist only
-    // in builds with the `test-hooks` feature, which a release never has.
+    // Test hooks (`CALLGATE_TEST_KEYCHAIN` and the like, #32) and the taking
+    // of an unmeasured prompt (#703) exist only in builds with a feature that
+    // a release never has.
     let mut clean = built;
     for name in [
         platform.exe,
@@ -823,11 +824,12 @@ fn npm_steps(
         platform.typecheck,
     ] {
         let path = root.join("target/release").join(name);
-        match fs::read(&path).map(|bytes| has_test_hooks(&bytes)) {
-            Ok(true) => {
+        match fs::read(&path).map(|bytes| unshipped_features(&bytes)) {
+            Ok(features) if !features.is_empty() => {
                 eprintln!(
-                    "  {} contains `CALLGATE_TEST_`: a test hook is compiled in",
-                    path.display()
+                    "  {} was built with {}, which no shipped binary has",
+                    path.display(),
+                    features.join(" and ")
                 );
                 clean = false;
             }
@@ -835,11 +837,11 @@ fn npm_steps(
                 eprintln!("  cannot read {}: {error}", path.display());
                 clean = false;
             }
-            Ok(false) => {}
+            Ok(_) => {}
         }
     }
     steps.push((
-        "release binaries have no test hooks (no `CALLGATE_TEST_` string)".to_owned(),
+        "release binaries have neither `test-hooks` nor `unmeasured-prompts`".to_owned(),
         clean,
     ));
     let out = scratch.join("npm").join(platform.name);
@@ -962,7 +964,8 @@ const VERIFY_READ_LIMIT: u64 = 16 * 1024 * 1024;
 /// file's size (`sizes`) and first four bytes in hex (`heads`), and, in hex,
 /// the bytes of each `THIRD-PARTY-NOTICES` in it and of an npm package's
 /// `package/package.json` (`files`). A symbolic link (a tar's, or a zip
-/// member whose mode says so), a hard link or a directory is skipped. A zip
+/// member whose mode says so), a hard link or a directory is skipped; a
+/// zip's symbolic links are named (`links`). A zip
 /// (a wheel) or a tar.gz (the rest); Python reads both without another
 /// dependency here.
 const READ_ARCHIVE: &str = r#"
@@ -970,15 +973,22 @@ import json, stat, sys, tarfile, zipfile
 path, limit = sys.argv[1], int(sys.argv[2])
 def wanted(name):
     return name.rsplit("/", 1)[-1] == "THIRD-PARTY-NOTICES" or name == "package/package.json"
-files, sizes, heads = {}, {}, {}
+marks = [bytes.fromhex(mark) for mark in sys.argv[3:]]
+def marked(body):
+    return [mark.hex() for mark in marks if mark in body]
+files, sizes, heads, held, links = {}, {}, {}, {}, []
 if zipfile.is_zipfile(path):
     with zipfile.ZipFile(path) as archive:
         for info in archive.infolist():
-            if info.is_dir() or stat.S_ISLNK(info.external_attr >> 16):
+            if info.is_dir():
+                continue
+            if stat.S_ISLNK(info.external_attr >> 16):
+                links.append(info.filename)
                 continue
             sizes[info.filename] = info.file_size
             with archive.open(info) as member:
-                heads[info.filename] = member.read(4).hex()
+                body = member.read()
+            heads[info.filename], held[info.filename] = body[:4].hex(), marked(body)
             if wanted(info.filename):
                 if info.file_size > limit:
                     sys.exit(info.filename + " is too large to compare")
@@ -989,12 +999,13 @@ else:
             if not member.isfile():
                 continue
             sizes[member.name] = member.size
-            heads[member.name] = archive.extractfile(member).read(4).hex()
+            body = archive.extractfile(member).read()
+            heads[member.name], held[member.name] = body[:4].hex(), marked(body)
             if wanted(member.name):
                 if member.size > limit:
                     sys.exit(member.name + " is too large to compare")
                 files[member.name] = archive.extractfile(member).read().hex()
-json.dump({"files": files, "sizes": sizes, "heads": heads}, sys.stdout)
+json.dump({"files": files, "sizes": sizes, "heads": heads, "marks": held, "links": links}, sys.stdout)
 "#;
 
 /// Reads the container image's archive: `argv[1]` is an OCI layout in a tar
@@ -1007,6 +1018,7 @@ json.dump({"files": files, "sizes": sizes, "heads": heads}, sys.stdout)
 const READ_IMAGE: &str = r#"
 import hashlib, io, json, sys, tarfile
 path, limit = sys.argv[1], int(sys.argv[2])
+marks = [bytes.fromhex(mark) for mark in sys.argv[3:]]
 archive = tarfile.open(path, "r:")
 def member(name):
     try:
@@ -1087,14 +1099,18 @@ for entry in found[0]["layers"]:
             wanted = name == "THIRD-PARTY-NOTICES"
             if wanted and info.size > limit:
                 sys.exit(full + " is too large to compare")
-            head = body.read(4)
-            tree[full] = (info.size, head.hex(), (head + body.read()).hex() if wanted else None)
+            whole = body.read()
+            tree[full] = (
+                info.size, whole[:4].hex(), whole.hex() if wanted else None,
+                [mark.hex() for mark in marks if mark in whole],
+            )
 held = {name: file for name, file in tree.items() if isinstance(file, tuple)}
 json.dump({
     "platform": "%s/%s" % (config.get("os"), config.get("architecture")),
     "files": {name: file[2] for name, file in held.items() if file[2] is not None},
     "sizes": {name: file[0] for name, file in held.items()},
     "heads": {name: file[1] for name, file in held.items()},
+    "marks": {name: file[3] for name, file in held.items()},
 }, sys.stdout)
 "#;
 
@@ -1106,8 +1122,17 @@ struct ArchiveContents {
     files: std::collections::BTreeMap<String, Vec<u8>>,
     sizes: std::collections::BTreeMap<String, u64>,
     heads: std::collections::BTreeMap<String, Vec<u8>>,
+    /// Which of [`BUILD_MARKS`] each file holds.
+    marks: std::collections::BTreeMap<String, Vec<Vec<u8>>>,
+    /// The symbolic links of a zip, by name; a wheel's are looked at.
+    links: Vec<String>,
     /// `<os>/<architecture>`, of a container image only.
     platform: Option<String>,
+}
+
+/// `bytes` as text, two hex digits each.
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// `text` as bytes, two hex digits each.
@@ -1153,6 +1178,7 @@ fn read_archive(reader: &str, path: &Path) -> Result<ArchiveContents, String> {
         .args(["-I", "-c", reader])
         .arg(path)
         .arg(VERIFY_READ_LIMIT.to_string())
+        .args(BUILD_MARKS.map(|(mark, _)| to_hex(mark)))
         .output()
         .map_err(|error| format!("python: {error}"))?;
     if !output.status.success() {
@@ -1177,10 +1203,29 @@ fn contents(printed: &[u8]) -> Option<ArchiveContents> {
     for (name, hex) in read["heads"].as_object()? {
         heads.insert(name.clone(), from_hex(hex.as_str()?)?);
     }
+    let mut marks = std::collections::BTreeMap::new();
+    for (name, held) in read["marks"].as_object()? {
+        let held: Option<Vec<_>> = held
+            .as_array()?
+            .iter()
+            .map(|mark| from_hex(mark.as_str()?))
+            .collect();
+        marks.insert(name.clone(), held?);
+    }
+    let links = match &read["links"] {
+        Value::Null => Vec::new(),
+        named => named
+            .as_array()?
+            .iter()
+            .map(|name| name.as_str().map(str::to_owned))
+            .collect::<Option<_>>()?,
+    };
     Some(ArchiveContents {
         files,
         sizes,
         heads,
+        marks,
+        links,
         platform: read["platform"].as_str().map(str::to_owned),
     })
 }
@@ -1208,6 +1253,36 @@ fn where_kept(kind: Artifact) -> &'static str {
         Artifact::ReleaseArchive => "under its top directory",
         Artifact::Npm => "at the package's root (package/)",
         Artifact::Image => "in its usr/share/doc/callgate/",
+    }
+}
+
+/// The binaries a wheel holds under `<name>-<version>.data/scripts/`.
+const WHEEL_BINARIES: [&str; 4] = [
+    "callgate",
+    "callgate-worker",
+    "callgate-schema-worker",
+    "callgate-typecheck",
+];
+
+/// Whether a wheel whose file is called `file` may hold `member`: the
+/// architect's ruling on the SBOM (#575). The four binaries, the metadata of
+/// PEP 427, and the license files and notices are all of it. `licenses` is
+/// what [`required_license_files`] names. A file maturin writes on its own,
+/// such as an SBOM of one crate, is not among them.
+fn wheel_may_hold(file: &str, member: &str, licenses: &[String]) -> bool {
+    let mut parts = file.split('-');
+    let (Some(name), Some(version)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    if let Some(script) = member.strip_prefix(&format!("{name}-{version}.data/scripts/")) {
+        return WHEEL_BINARIES.contains(&script.strip_suffix(".exe").unwrap_or(script));
+    }
+    let Some(info) = member.strip_prefix(&format!("{name}-{version}.dist-info/")) else {
+        return false;
+    };
+    match info.strip_prefix("licenses/") {
+        Some(text) => text == THIRD_PARTY_NOTICES || licenses.iter().any(|file| file == text),
+        None => ["METADATA", "WHEEL", "RECORD"].contains(&info),
     }
 }
 
@@ -1318,6 +1393,38 @@ fn verify_failures(root: &Path, path: &Path) -> Vec<String> {
         wanted.push(THIRD_PARTY_NOTICES.to_owned());
     }
     let mut failures = Vec::new();
+    // A binary built for our tests or our rounds is not one to publish
+    // (CRD-001; DX-004, #703). Only an executable: a crate's source and the
+    // documents may name either feature.
+    for (member, held) in &contents.marks {
+        let head = contents.heads.get(member);
+        if !head.is_some_and(|head| is_executable(head)) {
+            continue;
+        }
+        for (mark, feature) in BUILD_MARKS {
+            if held.iter().any(|found| found == mark) {
+                failures.push(format!(
+                    "{shown}: its {member} was built with the feature `{feature}`, which no \
+                     shipped binary has"
+                ));
+            }
+        }
+    }
+    if kind == Artifact::Wheel {
+        for link in &contents.links {
+            failures.push(format!(
+                "{shown} holds {link}, a symbolic link, and a wheel of ours holds none"
+            ));
+        }
+        for member in contents.sizes.keys() {
+            if !wheel_may_hold(&name, member, &wanted) {
+                failures.push(format!(
+                    "{shown} holds {member}, which no wheel of ours does: only the four \
+                     binaries, METADATA, WHEEL and RECORD, and the license files"
+                ));
+            }
+        }
+    }
     for file in &wanted {
         let copies = kept_copies(kind, &names, file);
         if copies.is_empty() {
@@ -1386,14 +1493,22 @@ pub fn verify(root: &Path, artifacts: &[&str]) -> ExitCode {
     }
 }
 
-/// The prefix of every test hook's variable name (#32).
-const TEST_HOOK_MARKER: &[u8] = b"CALLGATE_TEST_";
+/// What a binary holds only when it was built with a feature that no
+/// shipped binary has, and that feature: the prefix of every test hook's
+/// variable name (#32), and the first words of what a build for prompt
+/// rounds says (DX-004; `UNMEASURED` in `crates/callgate/src/prompts.rs`).
+const BUILD_MARKS: [(&[u8], &str); 2] = [
+    (b"CALLGATE_TEST_", "test-hooks"),
+    (b"this is a build for prompt rounds", "unmeasured-prompts"),
+];
 
-/// Whether a binary has a test hook compiled in.
-fn has_test_hooks(binary: &[u8]) -> bool {
-    binary
-        .windows(TEST_HOOK_MARKER.len())
-        .any(|window| window == TEST_HOOK_MARKER)
+/// The features of [`BUILD_MARKS`] a binary was built with.
+fn unshipped_features(binary: &[u8]) -> Vec<&'static str> {
+    BUILD_MARKS
+        .iter()
+        .filter(|(mark, _)| binary.windows(mark.len()).any(|window| window == *mark))
+        .map(|(_, feature)| *feature)
+        .collect()
 }
 
 #[cfg(test)]
@@ -1402,10 +1517,11 @@ mod tests {
 
     #[test]
     fn crd_001_a_binary_with_a_test_hook_is_caught() {
-        assert!(has_test_hooks(b"\0\x7fELF..CALLGATE_TEST_KEYCHAIN\0mock"));
-        assert!(!has_test_hooks(
-            b"\0\x7fELF..CALLGATE_SECRET_GITHUB\0CALLGATE_TES"
-        ));
+        assert_eq!(
+            unshipped_features(b"\0\x7fELF..CALLGATE_TEST_KEYCHAIN\0mock"),
+            ["test-hooks"]
+        );
+        assert!(unshipped_features(b"\0\x7fELF..CALLGATE_SECRET_GITHUB\0CALLGATE_TES").is_empty());
     }
 
     fn root_manifest() -> Value {
@@ -2318,7 +2434,7 @@ mod tests {
             [
                 "npm pack --dry-run (callgate)",
                 "the npm package callgate holds NOTICE",
-                "release binaries have no test hooks (no `CALLGATE_TEST_` string)",
+                "release binaries have neither `test-hooks` nor `unmeasured-prompts`",
                 &format!("npm pack --dry-run ({})", platform.package()),
                 &format!("the npm package {} holds NOTICE", platform.package()),
             ]
@@ -2340,6 +2456,36 @@ mod tests {
         );
         let passed: Vec<bool> = failed.iter().map(|(_, ok)| *ok).collect();
         assert_eq!(passed, [false, false, true, false, false], "{failed:?}");
+
+        // DX-004 (#703, ruling 4) and #32: one binary of the four built with
+        // a feature that no shipped binary has fails its step alone.
+        for (mark, feature) in BUILD_MARKS {
+            for name in [
+                platform.exe,
+                platform.worker,
+                platform.schema_worker,
+                platform.typecheck,
+            ] {
+                let _ = fs::remove_dir_all(&out);
+                let steps = npm_steps(
+                    root.path(),
+                    "NOTICE",
+                    scratch.path(),
+                    Some(platform),
+                    || {
+                        build();
+                        fs::write(release.join(name), [b"..", mark, b".."].concat()).is_ok()
+                    },
+                    |_: &Path| Some("NOTICE\npackage.json\n".to_owned()),
+                );
+                let passed: Vec<bool> = steps.iter().map(|(_, ok)| *ok).collect();
+                assert_eq!(
+                    passed,
+                    [true, true, false, true, true],
+                    "{name}, {feature}: {steps:?}"
+                );
+            }
+        }
 
         // Off the 0.0.1 targets only the root package is packed.
         let packed = RefCell::new(Vec::new());
@@ -2583,7 +2729,9 @@ else:
             for at in places {
                 let dir = tempfile::tempdir().expect("an artifact directory");
                 let path = kind.write(root.path(), dir.path(), at, &kind.required());
-                let failures = verify_failures(root.path(), &path);
+                let mut failures = verify_failures(root.path(), &path);
+                // A wheel's misplaced file is also one no wheel holds (#575).
+                failures.retain(|failure| !failure.contains(", which no wheel of ours does"));
                 assert_eq!(
                     failures.len(),
                     kind.required().len(),
@@ -2615,6 +2763,77 @@ else:
             } else {
                 assert_eq!(failures, Vec::<String>::new(), "{}", kind.name);
             }
+        }
+    }
+
+    /// The ruling on the SBOM (#575): a wheel that holds a file that is none
+    /// of the four binaries, the metadata and the license files is refused,
+    /// and the file is named. An SBOM is one, whoever wrote it.
+    #[test]
+    fn tru_004_verify_refuses_a_file_that_a_wheel_does_not_hold() {
+        let root = verify_root();
+        let kind = &KINDS[1];
+        let license: Vec<(&str, &str)> = kind
+            .required()
+            .into_iter()
+            .map(|file| (file, "<root>"))
+            .collect();
+        let failures = |members: &[(&str, &str)]| {
+            let dir = tempfile::tempdir().expect("an artifact directory");
+            let path = write_with(kind, root.path(), dir.path(), &license, members);
+            verify_failures(root.path(), &path)
+        };
+        let whole = [
+            ("callgate-0.0.1.data/scripts/callgate-worker", "a binary\n"),
+            (
+                "callgate-0.0.1.data/scripts/callgate-schema-worker.exe",
+                "a binary\n",
+            ),
+            (
+                "callgate-0.0.1.data/scripts/callgate-typecheck",
+                "a binary\n",
+            ),
+            ("callgate-0.0.1.dist-info/WHEEL", "Wheel-Version: 1.0\n"),
+            ("callgate-0.0.1.dist-info/RECORD", "\n"),
+        ];
+        assert_eq!(failures(&whole), Vec::<String>::new());
+        for stray in [
+            "callgate-0.0.1.dist-info/sboms/callgate-cli.cyclonedx.json",
+            "callgate-0.0.1.dist-info/sboms/auditwheel.cdx.json",
+            "callgate-0.0.1.dist-info/entry_points.txt",
+            "callgate-0.0.1.dist-info/licenses/README.md",
+            "callgate-0.0.1.data/scripts/callgate-bench",
+            "callgate-0.0.1.data/purelib/callgate.py",
+            "callgate-0.0.2.data/scripts/callgate",
+            "callgate.libs/libz.so.1",
+            "callgate/__init__.py",
+        ] {
+            let failures = failures(&[(stray, "{}\n")]);
+            assert!(
+                failures.len() == 1 && failures[0].contains(&format!(" holds {stray},")),
+                "{stray}: {failures:?}"
+            );
+        }
+        // No link at all, whatever its name: nothing read what it points at.
+        for link in [
+            "callgate-0.0.1.data/scripts/python3",
+            "callgate-0.0.1.data/scripts/callgate-worker",
+            "callgate-0.0.1.dist-info/METADATA",
+        ] {
+            let dir = tempfile::tempdir().expect("an artifact directory");
+            let path = write_odd(
+                kind,
+                root.path(),
+                dir.path(),
+                &kind.required(),
+                &[(link, "symlink", "/usr/bin/python3")],
+            );
+            let failures = verify_failures(root.path(), &path);
+            assert!(
+                failures.len() == 1
+                    && failures[0].contains(&format!(" holds {link}, a symbolic link")),
+                "{link}: {failures:?}"
+            );
         }
     }
 
@@ -2789,9 +3008,57 @@ else:
         ]
     }
 
-    /// `verify` fails `path` once, as an artifact that has no `file`.
+    /// DX-004 (#703, ruling 4), and the same for test hooks (#32): an
+    /// artifact whose binary was built with a feature no shipped binary has
+    /// fails, naming the member and the feature. A document that names one
+    /// does not.
+    #[test]
+    fn dx_004_verify_refuses_a_binary_built_for_prompt_rounds() {
+        let root = verify_root();
+        let dir = tempfile::tempdir().expect("an artifact directory");
+        for (mark, feature) in BUILD_MARKS {
+            let mark = std::str::from_utf8(mark).expect("text");
+            for (kind, binary) in binary_archives() {
+                let license = ["LICENSE", "NOTICE", "licenses/MPL-2.0.txt"];
+                let notices = format!("{}THIRD-PARTY-NOTICES", kind.at);
+                // A wheel holds no file of another name (#575).
+                let document = if kind.name.ends_with(".whl") {
+                    "callgate-0.0.1.dist-info/METADATA"
+                } else {
+                    "docs.md"
+                };
+                let write = |held: &str, said: &str| {
+                    let members = [
+                        (binary, "file", held),
+                        (&notices, "file", ROOT_NOTICES),
+                        (document, "file", said),
+                    ];
+                    write_odd(&kind, root.path(), dir.path(), &license, &members)
+                };
+                let built = format!("{ELF_MEMBER}..{mark}..");
+                let failures = verify_failures(root.path(), &write(&built, ""));
+                assert!(
+                    failures.len() == 1
+                        && failures[0].contains(binary)
+                        && failures[0].contains(feature),
+                    "{}: {failures:?}",
+                    kind.name
+                );
+                let failures = verify_failures(root.path(), &write(ELF_MEMBER, mark));
+                assert_eq!(failures, Vec::<String>::new(), "{}", kind.name);
+            }
+            assert_eq!(
+                unshipped_features(format!("..{mark}..").as_bytes()),
+                [feature]
+            );
+        }
+    }
+
+    /// `verify` fails `path` once, as an artifact that has no `file`. A
+    /// wheel's link is also refused as a link (#575), whatever it stands for.
     fn assert_has_no(root: &Path, path: &Path, file: &str) {
-        let failures = verify_failures(root, path);
+        let mut failures = verify_failures(root, path);
+        failures.retain(|failure| !failure.contains(", a symbolic link, and a wheel"));
         assert!(
             failures.len() == 1
                 && failures[0].starts_with(&format!("{} has no {file} ", path.display())),
@@ -4227,6 +4494,37 @@ with tarfile.open(path, "w") as archive:
             "a failure does not name the artifact: {failures:?}"
         );
         failures
+    }
+
+    /// DX-004 (#703, ruling 4), and #32: `verify` reads an image with a
+    /// script of its own, which looks for a build that nothing ships too.
+    #[test]
+    fn dx_004_verify_refuses_an_image_built_for_prompt_rounds() {
+        let root = verify_root();
+        let dir = tempfile::tempdir().expect("an artifact directory");
+        for (mark, feature) in BUILD_MARKS {
+            let mark = std::str::from_utf8(mark).expect("text");
+            let built = format!("{ELF_MEMBER}..{mark}..");
+            let mut layers = image_layers(root.path(), IMAGE_AT, &[]);
+            layers.push(vec![member("usr/local/bin/callgate", "file", &built)]);
+            let failures = image_failures(root.path(), dir.path(), &layers, "");
+            assert!(
+                failures.len() == 1
+                    && failures[0].contains("usr/local/bin/callgate")
+                    && failures[0].contains(feature),
+                "{failures:?}"
+            );
+            // A layer over it holds the binary that ships, and a document
+            // may name the feature.
+            layers.push(vec![
+                member("usr/local/bin/callgate", "file", ELF_MEMBER),
+                member(&format!("{IMAGE_AT}README.md"), "file", mark),
+            ]);
+            assert_eq!(
+                image_failures(root.path(), dir.path(), &layers, ""),
+                Vec::<String>::new()
+            );
+        }
     }
 
     /// #692, criterion 3: an image that holds each license file under

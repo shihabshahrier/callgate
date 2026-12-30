@@ -653,6 +653,12 @@ pub trait Surface: Send + Sync + fmt::Debug + 'static {
     /// The tools a client sees now.
     async fn list_tools(&self) -> Result<Vec<Tool>, ErrorData>;
 
+    /// The `instructions` a client gets when it connects (DX-004). The
+    /// default gives none.
+    fn instructions(&self) -> Option<&str> {
+        None
+    }
+
     /// The answer to one `tools/call` from `from`. A refusal the model
     /// should read (a denial, an unknown tool) is a result with `isError:
     /// true` ([`error_result`]), not an `Err`, which is a protocol error.
@@ -961,8 +967,12 @@ impl FrontEnd {
 /// does not declare.
 impl ServerHandler for FrontEnd {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("callgate", env!("CARGO_PKG_VERSION")))
+        let info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("callgate", env!("CARGO_PKG_VERSION")));
+        match self.surface.instructions() {
+            Some(instructions) => info.with_instructions(instructions),
+            None => info,
+        }
     }
 
     /// `logging/setLevel` (2025-11-25) is accepted and changes nothing:
