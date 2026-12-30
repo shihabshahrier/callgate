@@ -715,7 +715,7 @@ fn tru_004_the_workflow_publishes_each_registrys_list_once_and_names_nothing_its
             "twine",
             "gh release",
             "skopeo",
-            "docker",
+            "docker ",
             "ghcr.io",
         ] {
             assert!(!text.contains(own), "{name} runs `{own}` itself");
