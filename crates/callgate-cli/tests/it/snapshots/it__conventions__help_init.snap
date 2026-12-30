@@ -20,20 +20,22 @@ Options:
 Reads Claude Code (~/.claude.json and ./.mcp.json), Cursor (~/.cursor/mcp.json
 and ./.cursor/mcp.json), Claude Desktop (Claude/claude_desktop_config.json in
 the user config directory), Codex ($CODEX_HOME/config.toml, ~/.codex by
-default, and ./.codex/config.toml) and VS Code (./.vscode/mcp.json, the
+default, and ./.codex/config.toml), VS Code (./.vscode/mcp.json, the
 profile's Code/User/mcp.json, the Copilot file $COPILOT_HOME/mcp-config.json,
-~/.copilot by default, and ./.mcp.json). A file that several programs read is
-read and changed once.
+~/.copilot by default, and ./.mcp.json) and goose (config.yaml in
+$GOOSE_PATH_ROOT/config, else in $XDG_CONFIG_HOME/goose, ~/.config/goose by
+default, or %APPDATA%\Block\goose\config on Windows). A file that several
+programs read is read and changed once.
 
 Each literal value in a server's env, and every header value, becomes a secret
 named <server>-<key> in the --secrets store, referenced as secret:<name>: a
 bearer token in Authorization goes to the server's auth, and other headers to
 its headers. Values are never printed. Env values shorter than 4 characters
 stay literal and are listed by name; a header value that short stops the
-import. A VS Code input (${input:<id>}) becomes a secret the store must hold
-before init goes on. Before a client file changes, it is copied to
-<file>.callgate-<time>.bak, readable only by you because it holds the
-original's tokens.
+import. A VS Code input (${input:<id>}) or a goose env_keys entry becomes a
+secret the store must hold before init goes on. Before a client file changes,
+it is copied to <file>.callgate-<time>.bak, readable only by you because it
+holds the original's tokens.
 
 Only the imported entries of a client file change: one callgate entry takes
 their place, and everything else in the file, comments included, keeps its
