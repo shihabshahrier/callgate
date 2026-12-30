@@ -3238,13 +3238,21 @@ impl Calls {
         // which it answers. That request's rules are what its answer
         // counts for (8208437923).
         let mut resumed = None;
+        // Whether the run's approved plan, if it has one, may answer: not
+        // when its hash cannot be read (ruling 8234564903). Then no site
+        // answers this call and nothing is kept; the next call reads again.
+        let mut plan_known = true;
         if let Some(approver) = &self.approver {
             if let Some(plan) = self.plan_of(run_id)
                 && resume.is_none()
-                && let Some(plan_hash) = self.plan_hash(approver, &plan).await
-                && plan_hash != policy_hash
             {
-                call = call.asked_under(plan_hash);
+                match self.plan_hash(approver, &plan).await {
+                    Some(plan_hash) if plan_hash != policy_hash => {
+                        call = call.asked_under(plan_hash);
+                    }
+                    Some(_) => {}
+                    None => plan_known = false,
+                }
             }
             if let Some(approval_id) = resume {
                 let shown = approver.engine().asked_with(approval_id).await;
@@ -3268,6 +3276,7 @@ impl Calls {
         // each rule that asks now must be among its rules (ruling 7).
         let mut planned = None;
         if let (Some(approver), None, Some(plan)) = (&self.approver, resume, self.plan_of(run_id))
+            && plan_known
             && let Some(asking) = self.gate.asking(&in_force, &call, &state).await
         {
             let engine = approver.engine();
