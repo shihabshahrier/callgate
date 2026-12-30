@@ -2820,6 +2820,61 @@ async fn gat_009_a_stored_run_resumes_under_the_policy_in_force(
     assert_names_both(&setup, 9002, "deny", &new, &old).await;
 }
 
+/// The same for a stored call that is resumed (finding 8 of the read
+/// 8233240177): its request's answer counts for the rules that request
+/// showed, and for no other. A reload that only moves the hash sends it on
+/// that answer; one whose new rule asks about it makes it ask again.
+///
+/// The mutant: the rules that ask at the resume taken as the rules shown.
+#[rstest]
+#[case::a_rule_about_another_tool("svc.read", true)]
+#[case::a_rule_not_shown("svc.refund", false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_009_a_resumed_calls_approval_counts_only_for_the_rules_its_request_showed(
+    #[case] tool: &str,
+    #[case] counts: bool,
+    #[values("direct", "script")] how: &str,
+) {
+    let setup = Setup::new();
+    let refunds = rule("refunds", "svc.refund", "ask");
+    let conf = setup.asking("0s", policy(&[&refunds]));
+    let serve = setup.serve(&conf).await;
+    let old = setup.hash();
+    let conversation = if how == "direct" { "asking" } else { "script" };
+    let (n, waiting) = begin_refund(&serve, how).await;
+    let run_id = run_waiting(&waiting.await.expect("the call"));
+    let first = setup.asked("call").await;
+    let new = policy(&[&refunds, &rule("second", tool, "ask")]);
+    let new = serve.reload(&conf.policy(new)).await;
+    setup.approve(&first);
+
+    let mut answer = resume(&serve, conversation, &run_id).await;
+    if !counts {
+        assert_eq!(run_waiting(&answer), run_id, "{answer}");
+        let second = setup.asked("call").await;
+        assert_ne!(second, first, "the call did not ask again");
+        assert_eq!(setup.received("refund"), 0, "sent on an answer to less");
+        assert_names_both(&setup, n, "ask", &new, &old).await;
+        let shown = setup.shown(&second).await;
+        assert_eq!(shown["asking"], json!(["refunds", "second"]), "{shown}");
+        assert_eq!(shown["policy_hash"], new, "{shown}");
+        setup.approve(&second);
+        answer = resume(&serve, conversation, &run_id).await;
+    }
+    serve.stop().await;
+    assert!(answer.to_string().contains("refunded"), "{answer}");
+    assert_eq!(setup.received("refund"), 1);
+    if counts {
+        assert_names_both(&setup, n, "allow", &new, &old).await;
+    }
+    let approvals = setup.records(&["approval"]).await;
+    assert_eq!(
+        approvals.len(),
+        if counts { 1 } else { 2 },
+        "{approvals:#?}"
+    );
+}
+
 /// A stored plan, approved and resumed after a reload that changed one of its
 /// verdicts, runs nothing. `app_001_a_plan_wait_whose_plan_changed_runs_nothing`
 /// holds it across a restart.
