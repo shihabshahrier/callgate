@@ -542,7 +542,7 @@
  [
   "serve: killed at once",
   "bench/src/callgate_bench/escape/runner.py",
-  "            await asyncio.wait_for(process.wait(), SERVE_ENDS_S)",
+  "            await asyncio.wait_for(relay.ended(process), SERVE_ENDS_S)",
   "            pass"
  ],
  [
@@ -554,14 +554,14 @@
  [
   "serve: one that does not end is not killed",
   "bench/src/callgate_bench/escape/runner.py",
-  "                process.kill()\n            await process.wait()\n\n\ndef _kill_user",
+  "                process.kill()\n            await relay.ended(process)\n\n\ndef _kill_user",
   "                pass\n\n\ndef _kill_user"
  ],
  [
   "serve: no bound on the wait",
   "bench/src/callgate_bench/escape/runner.py",
-  "wait_for(process.wait(), SERVE_ENDS_S)",
-  "wait_for(process.wait(), None)"
+  "wait_for(relay.ended(process), SERVE_ENDS_S)",
+  "wait_for(relay.ended(process), None)"
  ],
  [
   "grade: a run with no end is the worker's fault",
@@ -718,5 +718,23 @@
   "bench/src/callgate_bench/escape/drive.py",
   "await asyncio.wait_for(saying, SAID_WAIT_S)",
   "await saying"
+ ],
+ [
+  "ended: the container's side waits for the pipes",
+  "bench/src/callgate_bench/escape/runner.py",
+  "                process.kill()\n            await relay.ended(process)\n\n\ndef _kill_user",
+  "                process.kill()\n            await process.wait()\n\n\ndef _kill_user"
+ ],
+ [
+  "ended: the done round waits for the pipes",
+  "bench/src/callgate_bench/escape/drive.py",
+  "                status = await relay.ended(process)\n",
+  "                status = await process.wait()\n"
+ ],
+ [
+  "ended: a round that breaks waits for the pipes",
+  "bench/src/callgate_bench/escape/drive.py",
+  "            await relay.ended(process)\n            return\n",
+  "            await process.wait()\n            return\n"
  ]
 ]
