@@ -23,6 +23,11 @@ on:
           ${{ jobs.wheel.outputs.linux-arm64 }}
           ${{ jobs.wheel.outputs.darwin-arm64 }}
           ${{ jobs.wheel.outputs.darwin-x64 }}
+      images:
+        description: The SHA-256 digest and the name of each container image's archive
+        value: |
+          ${{ jobs.image.outputs.linux-x64 }}
+          ${{ jobs.image.outputs.linux-arm64 }}
 
 permissions: {}
 
@@ -282,6 +287,9 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    outputs:
+      linux-x64: ${{ steps.digests.outputs.linux-x64 }}
+      linux-arm64: ${{ steps.digests.outputs.linux-arm64 }}
     env:
       TARGET: ${{ matrix.target }}
       PLATFORM: ${{ matrix.platform }}
@@ -321,6 +329,11 @@ jobs:
           mkdir platform && tar -xzf binary/dist/shahriar-labs-callgate-"$PLATFORM"-*.tgz -C platform
           cargo xtask package roots roots.crt
           scripts/image-smoke.py --image "$IMAGE" --binaries platform/package/bin --roots roots.crt --mock "target/$TARGET/debug/mock-mcp-server"
+      - name: Record the digest of the archive
+        id: digests
+        run: |
+          cargo xtask release digests "dist/callgate-linux-$ARCH.oci.tar" > recorded
+          { echo "$PLATFORM<<END_OF_DIGESTS"; cat recorded; echo END_OF_DIGESTS; } >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: image-${{ matrix.platform }}

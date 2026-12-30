@@ -12,7 +12,6 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -109,6 +108,44 @@ with open(out + "/index.json", "wb") as file:
         "manifests": [dict(index, annotations={"org.opencontainers.image.ref.name": version})]}))
 print("\n".join(entry["digest"] for entry in [index] + made))
 "#;
+
+/// `release image login`: the file from which `actions/attest` reads the
+/// registry's token. The workflow gives the action a home that holds only it.
+pub fn login(out: &Path) -> Answer {
+    let dir = out.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(dir).map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+    private(out, &auth_file(&auth()?))?;
+    Ok(String::new())
+}
+
+/// The image by the digest of its index, as `docker pull` takes it.
+pub fn name(digests: &Path) -> Answer {
+    let record = recorded(digests)?;
+    let index = record.get(INDEX).ok_or("there is no record of the image")?;
+    Ok(format!("{REGISTRY}/{REPOSITORY}@sha256:{index}"))
+}
+
+/// `release image status`: the image's line of the summary's table. It answers
+/// whatever happened, as the other lines do.
+pub fn status(version: &str, digests: &Path) -> Answer {
+    let (what, now) = match name(digests) {
+        Err(_) => (version.to_owned(), "**not known**: this run made no image"),
+        Ok(name) => {
+            let there = Login::none().and_then(|login| login.manifest(version));
+            let now = match there {
+                Err(why) => {
+                    eprintln!("{why}");
+                    "**not known**: it cannot be read without a token"
+                }
+                Ok(None) => "**not published**",
+                Ok(Some(body)) if name.ends_with(&sha256(&body)) => "published",
+                Ok(Some(_)) => "**another image** is there",
+            };
+            (name, now)
+        }
+    };
+    Ok(format!("| container registry | `{what}` | {now} |\n"))
+}
 
 /// The digests of the index and of each platform's manifest, by those names.
 type Record = BTreeMap<String, String>;
@@ -346,6 +383,34 @@ fn whole(login: &Login, record: &Record) -> Result<(), String> {
 /// The environment variable that has the registry's token.
 const TOKEN: &str = "REGISTRY_TOKEN";
 
+/// The job's user and the token, in base64.
+fn auth() -> Answer {
+    let var = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| format!("{name} is not set"))
+    };
+    Ok(STANDARD.encode(format!("{}:{}", var("GITHUB_ACTOR")?, var(TOKEN)?)))
+}
+
+/// What `skopeo` and `actions/attest` read it from.
+fn auth_file(auth: &str) -> String {
+    json!({"auths": {REGISTRY: {"auth": auth}}}).to_string()
+}
+
+/// Writes a new file that only this user can read.
+fn private(path: &Path, text: &str) -> Result<(), String> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+        .open(path)
+        .and_then(|mut file| file.write_all(text.as_bytes()))
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))
+}
+
 /// Who asks the registry. The token is in files of a directory that goes with
 /// this, readable by this user only, and never in an argument.
 struct Login {
@@ -357,16 +422,9 @@ struct Login {
 impl Login {
     /// As the job, which may push.
     fn new() -> Result<Self, String> {
-        let var = |name: &str| {
-            std::env::var(name)
-                .ok()
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| format!("{name} is not set"))
-        };
-        let auth = STANDARD.encode(format!("{}:{}", var("GITHUB_ACTOR")?, var(TOKEN)?));
+        let auth = auth()?;
         let login = Self::with(Some(&auth), "pull,push")?;
-        let file = json!({"auths": {REGISTRY: {"auth": auth}}});
-        login.private("auth.json", &file.to_string())?;
+        login.private("auth.json", &auth_file(&auth))?;
         Ok(login)
     }
 
@@ -408,13 +466,7 @@ impl Login {
     /// Writes a file only this user can read; `@<path>`, as curl takes one.
     fn private(&self, name: &str, text: &str) -> Answer {
         let path: PathBuf = self.dir.path().join(name);
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .and_then(|mut file| file.write_all(text.as_bytes()))
-            .map_err(|error| format!("cannot write {name}: {error}"))?;
+        private(&path, text)?;
         Ok(format!("@{}", path.display()))
     }
 

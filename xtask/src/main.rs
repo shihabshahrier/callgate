@@ -138,6 +138,9 @@ commands:
                                          back; then, once anyone can read it, move
                                          latest. Asks as GITHUB_ACTOR, with the token in
                                          REGISTRY_TOKEN
+  release image login --out <file>       the file with that token for actions/attest
+  release image status --version <version> --digests <file>
+                                         the image's line of the summary
   release image dry-run --version <version> --layout <dir> --digests <file>
                                          the same copy, into a layout here
   release publish crates-io|npm|github <options>

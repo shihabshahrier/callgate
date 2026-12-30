@@ -146,6 +146,11 @@ pub fn run(args: &[&str]) -> Option<ExitCode> {
                 _ => image.dry_run(),
             }
         }
+        ["image", "login", "--out", out] => image::login(Path::new(out)),
+        ["image", "status", rest @ ..] => {
+            let given = options(rest, &["version", "digests"])?;
+            image::status(given.get("version")?, Path::new(given.get("digests")?))
+        }
         ["prepare", version, rest @ ..] => {
             let given = options(rest, &["root", "date"])?;
             let root = Path::new(given.get("root").copied().unwrap_or("."));
@@ -182,6 +187,9 @@ fn on_registry(verb: &str, registry: &str, rest: &[&str]) -> Option<Answer> {
     if verb == "stage" {
         known.push("out");
     }
+    if (verb, registry) == ("publish", "github") {
+        known.push("image");
+    }
     let given = options(rest, &known)?;
     let seconds = |name: &str| given.get(name)?.parse().ok().map(Duration::from_secs);
     let release = publish::Release {
@@ -192,6 +200,7 @@ fn on_registry(verb: &str, registry: &str, rest: &[&str]) -> Option<Answer> {
         repository: given.get("repository")?,
         commit: given.get("commit")?,
         root: Path::new(given.get("root").copied().unwrap_or(".")),
+        image: given.get("image").map(Path::new),
         within: seconds("seconds")?,
         every: seconds("every")?,
     };
