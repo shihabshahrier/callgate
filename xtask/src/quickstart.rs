@@ -871,7 +871,11 @@ mod tests {
     /// the temporary home is the home's; any other, the account's. Files in
     /// `dir` change it: `fail-list-read` (reading the account's search list
     /// fails), `leak` (setting the home's default or search list sets the
-    /// account's too) and `fail-restore` (setting the account's fails).
+    /// account's too), `fail-restore` (setting the account's fails), and,
+    /// for a reading in no known form (8209997708 on #733), `odd-default`
+    /// (the default is read as a line that is no quoted path),
+    /// `two-defaults` (two quoted paths) and `odd-list` (a line of the
+    /// search list that is no quoted path).
     #[cfg(unix)]
     fn stand_in(dir: &Path, home: &Path) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt as _;
@@ -888,6 +892,8 @@ case "$1" in
       if [ "$who" = home ] && [ -f "$d/leak" ]; then printf '%s' "$5" > "$d/account-default"; fi
       exit 0
     fi
+    if [ -f "$d/odd-default" ]; then echo "keychain: login"; exit 0; fi
+    if [ -f "$d/two-defaults" ]; then printf '    "%s"\n    "%s"\n' /a /b; exit 0; fi
     if [ -s "$d/$who-default" ]; then printf '    "%s"\n' "$(cat "$d/$who-default")"; exit 0; fi
     echo "security: SecKeychainCopyDefault: A default keychain could not be found." >&2
     exit 50 ;;
@@ -902,6 +908,7 @@ case "$1" in
     fi
     if [ "$who" = account ] && [ -f "$d/fail-list-read" ]; then echo "security: cannot read the list" >&2; exit 1; fi
     if [ -f "$d/$who-list" ]; then while IFS= read -r k; do printf '    "%s"\n' "$k"; done < "$d/$who-list"; fi
+    if [ -f "$d/odd-list" ]; then echo "    not a quoted path"; fi
     exit 0 ;;
 esac
 exit 0
@@ -1006,5 +1013,40 @@ exit 0
             "an empty search list was written: {made:?}"
         );
         assert!(error.contains("none"), "the first default, none: {error}");
+    }
+
+    /// The 8209997708 point on #733: a reading is taken only in a known
+    /// form. The default: exit 0 with exactly one quoted path, or the
+    /// could-not-be-found failure. The search list: exit 0, and every
+    /// non-empty line one quoted path. Anything else stops the rig before
+    /// any setting changes.
+    #[cfg(unix)]
+    fn stops_before_any_change(mode: &str, command: &str) {
+        let (dir, home, program) = rig(LOGIN, &[LOGIN], &[mode]);
+        let error = temporary_keychain(&home, &program).expect_err("the rig stops");
+        let made = calls(dir.path());
+        assert!(
+            !made.iter().any(|c| c.contains(" -s")),
+            "{mode}: a setting was changed: {made:?}"
+        );
+        assert!(error.contains(command), "{mode}: {error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dx_003_the_keychain_rig_stops_on_a_default_in_no_known_form() {
+        stops_before_any_change("odd-default", "default-keychain");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dx_003_the_keychain_rig_stops_on_two_defaults() {
+        stops_before_any_change("two-defaults", "default-keychain");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dx_003_the_keychain_rig_stops_on_a_search_list_line_in_no_known_form() {
+        stops_before_any_change("odd-list", "list-keychains");
     }
 }
