@@ -1696,10 +1696,18 @@ fn json_unescaped(text: &str) -> String {
     out
 }
 
+/// The readers that cut a path out of a longer string, written from the
+/// ruling apart from the walk: what the walk is held to, in a unit row
+/// below, as the walk is private.
+#[cfg(test)]
+#[path = "../tests/it/protected_readers/cut_readers.rs"]
+mod cut_readers;
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
+    use super::cut_readers;
     use super::*;
 
     fn paths() -> ProtectedPaths {
@@ -1731,6 +1739,36 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Rule 5's walk alone, on one form as it is, opens exactly what the
+    /// readers that cut a path out of a longer string open: the generated
+    /// texts of [`cut_readers::rows::agree`] from its eleven places, both
+    /// ways, with up to 40 texts listed for each place that differs.
+    #[test]
+    fn gat_002_rule_5_the_walk_opens_what_the_readers_that_cut_open() {
+        // Each place's paths, made once.
+        let made = std::cell::RefCell::new(Vec::<(String, Option<String>, ProtectedPaths)>::new());
+        cut_readers::rows::agree(|place, form| {
+            let mut made = made.borrow_mut();
+            let at = made
+                .iter()
+                .position(|(cwd, home, _)| cwd == place.cwd && home.as_deref() == place.home)
+                .unwrap_or_else(|| {
+                    made.push((
+                        place.cwd.to_owned(),
+                        place.home.map(str::to_owned),
+                        ProtectedPaths::new(
+                            [],
+                            place.dirs.iter().map(|dir| (*dir).to_owned()),
+                            place.cwd.to_owned(),
+                            place.home.map(str::to_owned),
+                        ),
+                    ));
+                    made.len() - 1
+                });
+            made[at].2.walk_reaches_a_dir(form)
+        });
     }
 
     /// Rule 5's walk refuses every form that `holds_a_dir` refuses (a
