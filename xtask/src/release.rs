@@ -281,7 +281,7 @@ fn workspace_version(manifest: &str) -> Result<Version, String> {
 
 // ---- decide --------------------------------------------------------------------------------
 
-/// Criterion 1. A push to `main` that changed the workspace version is a
+/// Criterion 1. A push to `main` that raised the workspace version is a
 /// release, and so is a dispatch on `main` that names the tree's version, to
 /// finish one that stopped. Neither is when the version has its tag, which is
 /// made last, or is not above the latest. A dry run builds and never publishes.
@@ -334,6 +334,13 @@ fn decide(given: &BTreeMap<&str, &str>) -> Answer {
             return nothing(format!(
                 "this push does not change the version, {}",
                 was.text
+            ));
+        }
+        // The revert of a release that failed, for one.
+        if was > version {
+            return nothing(format!(
+                "this push lowers the version, from {} to {}",
+                was.text, version.text
             ));
         }
     }
