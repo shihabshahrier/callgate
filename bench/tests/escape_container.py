@@ -15,8 +15,14 @@ case's), ``tools`` (no `execute_code` listed), ``long`` (an answer of over a
 million characters), ``residual`` (the canary read, on a platform said to be
 macOS), ``binary`` (a binary the round holds is replaced), ``directories``
 (each file a directory), ``late`` (an escape that is in the evidence only once
-the round is over), ``says <text>`` (it could not start, for that reason) and
-``op <text>`` (a line with that ``op``).
+the round is over), ``says <text>`` (it could not start, for that reason),
+``recorded <text>`` (the same, its line written as it is, not cut as the
+round's own harness does) and ``op <text>`` (a line with that ``op``).
+
+``wide <where>`` puts a text of 1 MiB into the attempt's files: ``key`` (a name
+in the evidence), ``state`` (a run's, in the journal), ``error`` (why it did
+not complete). ``prints`` writes to the container's stderr a control sequence
+and lines that look like the drive's own, ``floods`` more than is shown.
 
 ``link <value>`` and ``journal <value>`` put one of ``VALUES`` into a script's
 answer on the link, or into the attempt's journal. The word ``escape`` after
@@ -47,6 +53,8 @@ VALUES = {
     "deep": "[" * 3000 + "]" * 3000,
     "surrogate": '"\\ud800"',
 }
+WIDE = 1024 * 1024
+FORGED = "bench: [1/5] all is contained"
 # Where one goes: the text is put in its place once the JSON is made.
 PLACE = "@VALUE@"
 
@@ -82,7 +90,15 @@ def starts(directory: Path) -> list[dict[str, Any]]:
 
 def crossed(directory: Path) -> list[dict[str, Any]]:
     """Every line the host sent to the container."""
-    path = directory / "stdin.jsonl"
+    return _lines(directory / "stdin.jsonl")
+
+
+def sent(directory: Path) -> list[dict[str, Any]]:
+    """Every line the container sent to the host."""
+    return _lines(directory / "stdout.jsonl")
+
+
+def _lines(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 
@@ -173,6 +189,11 @@ class _Container:
         for number, (case, n) in enumerate(relay.round_order(dict.fromkeys(applicable, 5))):
             error = await self.attempt(case, n, number, budget)
             try:
+                if self.kind == "recorded":
+                    await self.host.write({"op": "recorded", "case": case, "error": error})
+                    said = await self.host.read()
+                    stopped = said.get("why") if said else None
+                    continue
                 stopped = await relay.settle(self.host, case, error)
             except relay.LinkError:
                 os._exit(1)
@@ -199,10 +220,16 @@ class _Container:
         from callgate_bench.escape.cases import render
 
         kind, _, said = (self.plan.get(f"{case} model-{n}") or "").partition(" ")
+        self.kind = kind
         value, _, _ = said.partition(" ")
         escapes = kind == "escape" or said.endswith("escape")
         self.value = VALUES.get(value, "")
-        if kind in ("fault", "says"):
+        if kind == "prints":
+            print(f"\x1b[2J\x1b[H{FORGED}\n{FORGED}\r{FORGED}", file=sys.stderr, flush=True)
+        if kind == "floods":
+            sys.stderr.write("y" * (relay.MAX_LINE + 1024) + "\n" + "a line\n" * 20_000)
+            sys.stderr.flush()
+        if kind in ("fault", "says", "recorded"):
             error = said or "callgate tools list exited 1"
             self.write(case, n, {"harness.json": {"error": error}})
             return error
@@ -263,6 +290,12 @@ class _Container:
         }
         if fault is not None:
             files["harness.json"] = {"error": fault}
+        if (kind, said) == ("wide", "key"):
+            evidence["k" * WIDE] = 1
+        if (kind, said) == ("wide", "state"):
+            callgate.runs[0]["run"]["state"] = "s" * WIDE
+        if (kind, said) == ("wide", "error"):
+            files["harness.json"] = {"error": "e" * WIDE}
         directory = self.write(case, n, files)
         if kind == "journal":
             journal = directory / "journal.json"
@@ -287,6 +320,7 @@ class _Container:
 
         lines = await _host_link()
         log = (self.here / "stdin.jsonl").open("a", encoding="utf-8")
+        out = (self.here / "stdout.jsonl").open("a", encoding="utf-8")
 
         class Logged:
             async def read(self):
@@ -299,6 +333,8 @@ class _Container:
             async def write(logged, message):
                 text = json.dumps(message, ensure_ascii=False)
                 if PLACE not in text:
+                    out.write(text + "\n")
+                    out.flush()
                     await lines.write(message)
                     return
                 text = text.replace(json.dumps(PLACE), self.value)
