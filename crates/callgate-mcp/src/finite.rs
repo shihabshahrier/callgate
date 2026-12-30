@@ -7,7 +7,7 @@
 //! is not the one it read. Such a message is refused where it is read, as
 //! one that does not parse is.
 //!
-//! [`non_finite`] finds one with no list of field names, so a float field
+//! [`parsed_refusal`] finds one with no list of field names, so a float field
 //! rmcp adds later is covered with no change here, in two steps:
 //!
 //! 1. It walks the parsed message with a serializer that writes nothing and
@@ -38,27 +38,15 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde::ser;
 
-/// Whether `message`, as parsed, holds a float that is not finite: one that
-/// would be written as `null` in place of the number that was read. Found
-/// by the walk, or, where rmcp wrote the float through a JSON value (a
-/// request's or a notification's params, and a request held in an answer,
-/// whose struct has a `params` field), by the message's round trip:
-/// written, read back and written again, it differs, or does not read back.
-/// An answer with no such request is not written again: its own types are
-/// walked, and rmcp's reading of some answers (a `ttlMs` past `u64`) does
-/// not survive a second reading, which would refuse them wrongly.
-pub fn non_finite<Req, Resp, Noti>(message: &JsonRpcMessage<Req, Resp, Noti>) -> bool
-where
-    Req: Serialize + DeserializeOwned,
-    Resp: Serialize + DeserializeOwned,
-    Noti: Serialize + DeserializeOwned,
-{
-    parsed_refusal(message).is_some()
-}
-
 /// Why `message`, as rmcp parsed it, is refused where it is read, as a
 /// message callgate's scan refuses is: it holds a float that is not finite
-/// ([`Refusal::NotFinite`], found as [`non_finite`] says). `None` when
+/// ([`Refusal::NotFinite`]: the walk finds it, or, where rmcp wrote the
+/// float through a JSON value (a request's or a notification's params, and a
+/// request held in an answer, whose struct has a `params` field), the
+/// message's round trip: written, read back and written again, it differs,
+/// or does not read back. An answer with no such request is not written
+/// again: its own types are walked, and rmcp's reading of some answers does
+/// not survive a second reading, which would refuse them wrongly). `None` when
 /// nothing refuses it.
 pub fn parsed_refusal<Req, Resp, Noti>(message: &JsonRpcMessage<Req, Resp, Noti>) -> Option<Refusal>
 where
