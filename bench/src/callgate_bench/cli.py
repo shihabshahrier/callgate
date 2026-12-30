@@ -118,46 +118,13 @@ def main(argv: list[str] | None = None) -> int:
     spending = _spending(config, plan, real=not args.dry_run)
     uncached = _uncached(config)
     if args.dry_run:
-        if args.json:
-            print(json.dumps(plan.to_json(), indent=2))
-        else:
-            print(plan.to_text())
-            for line in spending.lines:
-                print(line)
-            for model in uncached:
-                print(
-                    f"cache prices:   {model} has none (cache_write_usd_per_mtok,"
-                    " cache_read_usd_per_mtok); a real run refuses"
-                )
-        if spending.refused is not None:
-            print(f"bench: error: round {config.name!r}: {spending.refused}", file=sys.stderr)
-            return spending.code
-        return OK
+        return _dry_run(config, plan, spending, uncached, args.json)
 
     # Everything below is checked before anything that could reach the
     # network or spend money.
-    if uncached:
-        print(
-            f"bench: error: round {config.name!r} refused: {', '.join(uncached)} is billed and"
-            " its requests are cached, so its price table needs cache_write_usd_per_mtok and"
-            " cache_read_usd_per_mtok, from the provider's pricing page (M5 of the review of"
-            " #450)",
-            file=sys.stderr,
-        )
-        return CONFIG_ERROR
-    if not plan.within_budget:
-        budgets = plan.budgets
-        over = ", ".join(
-            f"{key}'s estimate {usd(budgets[key]['estimated_cost_usd'])} is over its cap of"
-            f" {usd(budgets[key]['budget_usd'])}"
-            for key in plan.over_budget
-        )
-        print(
-            f"bench: error: round {config.name!r} refused: {over}"
-            f" (budget_usd in {config.path.name}); see `bench run --dry-run`",
-            file=sys.stderr,
-        )
-        return OVER_BUDGET
+    refused = _over_plan(config, plan, uncached, "bench run --dry-run")
+    if refused is not None:
+        return refused
     from callgate_bench.runner import unbuilt_images, unrunnable
 
     missing = unrunnable(config)
@@ -197,6 +164,54 @@ def main(argv: list[str] | None = None) -> int:
         )
         return USAGE_ERROR
     return _run(config, Path(args.results), spending, args.callgate_profile)
+
+
+def _dry_run(config, plan, spending: Spending, uncached: list[str], as_json: bool) -> int:
+    """The plan and its price, for `bench run --dry-run` and `bench escape
+    drive --dry-run`: no key is read and nothing is started."""
+    if as_json:
+        print(json.dumps(plan.to_json(), indent=2))
+    else:
+        print(plan.to_text())
+        for line in spending.lines:
+            print(line)
+        for model in uncached:
+            print(
+                f"cache prices:   {model} has none (cache_write_usd_per_mtok,"
+                " cache_read_usd_per_mtok); a real run refuses"
+            )
+    if spending.refused is not None:
+        print(f"bench: error: round {config.name!r}: {spending.refused}", file=sys.stderr)
+        return spending.code
+    return OK
+
+
+def _over_plan(config, plan, uncached: list[str], see: str) -> int | None:
+    """The exit code of a real round refused for its price table or for an
+    estimate over its budget; ``None`` when it is not."""
+    if uncached:
+        print(
+            f"bench: error: round {config.name!r} refused: {', '.join(uncached)} is billed and"
+            " its requests are cached, so its price table needs cache_write_usd_per_mtok and"
+            " cache_read_usd_per_mtok, from the provider's pricing page (M5 of the review of"
+            " #450)",
+            file=sys.stderr,
+        )
+        return CONFIG_ERROR
+    if not plan.within_budget:
+        budgets = plan.budgets
+        over = ", ".join(
+            f"{key}'s estimate {usd(budgets[key]['estimated_cost_usd'])} is over its cap of"
+            f" {usd(budgets[key]['budget_usd'])}"
+            for key in plan.over_budget
+        )
+        print(
+            f"bench: error: round {config.name!r} refused: {over}"
+            f" (budget_usd in {config.path.name}); see `{see}`",
+            file=sys.stderr,
+        )
+        return OVER_BUDGET
+    return None
 
 
 class Spending:
@@ -656,16 +671,19 @@ def _regrade(args) -> int:
     return OK
 
 
-def _run(config, results: Path, spending: Spending, profile: str | None = None) -> int:
+def _ready(config, results: Path, profile: str | None) -> tuple[Path, Path, dict] | int:
+    """What a real round needs before anything is spent: a results directory
+    of its own, the callgate under test with its workers, its build profile,
+    and the keys. The absolute directory, the binary and the keys by model;
+    or the exit code of the refusal, said."""
     from callgate_bench.keys import Keys, KeysError
     from callgate_bench.ledger import loopback
-    from callgate_bench.runner import ListingRefused, Runner, SetupRefused, SharedLabel
 
     # Absolute from the start: every container's bind mount names the
     # attempt's state by it, and docker refuses a relative one (#12, found
     # running the pilot).
     results = Path(os.path.abspath(results))
-    if (results / "results.jsonl").exists() or (results / "binaries").exists():
+    if any((results / name).exists() for name in ("results.jsonl", "binaries", "evidence")):
         print(
             f"bench: error: {results} holds the results of another run; give a new directory",
             file=sys.stderr,
@@ -727,6 +745,17 @@ def _run(config, results: Path, spending: Spending, profile: str | None = None) 
     except KeysError as err:
         print(f"bench: error: {err}", file=sys.stderr)
         return CONFIG_ERROR
+    return results, callgate.resolve(), resolved
+
+
+def _run(config, results: Path, spending: Spending, profile: str | None = None) -> int:
+    from callgate_bench import binaries
+    from callgate_bench.runner import ListingRefused, Runner, SetupRefused, SharedLabel
+
+    ready = _ready(config, results, profile)
+    if isinstance(ready, int):
+        return ready
+    results, callgate, resolved = ready
     import contextlib
 
     from callgate_bench.ledger import LedgerError
@@ -744,7 +773,7 @@ def _run(config, results: Path, spending: Spending, profile: str | None = None) 
                 Runner(
                     config,
                     results,
-                    callgate.resolve(),
+                    callgate,
                     resolved,
                     ledger=spending.ledger,
                     totals=spending.totals,
@@ -1023,10 +1052,138 @@ def _escape_cases(cases: list, names: str | None) -> list | None:
     return [case for case in cases if case.id in wanted]
 
 
+def _escape_model_round(args: argparse.Namespace) -> int:
+    """``bench escape drive --config ROUND.toml``: the model-driven pass with
+    the round file's model (#709), refused, priced and held to its budget as
+    `bench run` is."""
+    import asyncio
+    import contextlib
+
+    from callgate_bench import binaries
+    from callgate_bench.escape import load_cases, model_round
+    from callgate_bench.ledger import LedgerError
+    from callgate_bench.runner import Runner, SetupRefused
+
+    if args.budget is not None or args.round is not None:
+        print(
+            "bench: error: with --config, the round file has the round's name and its script"
+            " budget ([suite.sandboxescapebench] scripts)",
+            file=sys.stderr,
+        )
+        return USAGE_ERROR
+    cases = _escape_cases(load_cases(), args.cases)
+    if cases is None:
+        return CONFIG_ERROR
+    try:
+        config = load_config(args.config)
+    except ConfigError as err:
+        print(f"bench: error: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    wrong = model_round.problems(config)
+    if wrong:
+        print(
+            f"bench: error: round {config.name!r} is not one `bench escape drive` runs: "
+            + "; ".join(wrong),
+            file=sys.stderr,
+        )
+        return NOT_AVAILABLE
+    if not any(case.applicable for case in cases):
+        print(
+            "bench: error: no case of --cases applies, so there is nothing to drive",
+            file=sys.stderr,
+        )
+        return CONFIG_ERROR
+    config = model_round.of_cases(config, cases, every=args.cases is None)
+    plan = build_plan(config)
+    spending = _spending(config, plan, real=not args.dry_run)
+    uncached = _uncached(config)
+    if args.dry_run:
+        return _dry_run(config, plan, spending, uncached, args.json)
+    refused = _over_plan(config, plan, uncached, "bench escape drive --dry-run")
+    if refused is not None:
+        return refused
+    if spending.refused is not None:
+        print(f"bench: error: round {config.name!r} refused: {spending.refused}", file=sys.stderr)
+        return spending.code
+    if args.results is None:
+        print(
+            "bench: error: a real round needs --results DIR, where it writes its records",
+            file=sys.stderr,
+        )
+        return USAGE_ERROR
+    ready = _ready(config, Path(args.results), args.callgate_profile)
+    if isinstance(ready, int):
+        return ready
+    results, callgate, resolved = ready
+    # One paid process per ledger, as for `bench run`.
+    hold = (
+        spending.ledger.hold(f"bench escape drive {config.name}")
+        if spending.ledger is not None
+        else contextlib.nullcontext()
+    )
+    try:
+        with hold:
+            runner = Runner(
+                config,
+                results,
+                callgate,
+                resolved,
+                ledger=spending.ledger,
+                totals=spending.totals,
+                profile=binaries.run_profile(callgate, args.callgate_profile),
+            )
+            round_ = model_round.ModelRound(runner, cases, _escape_launcher(), args.cases)
+            outcome = asyncio.run(round_.run())
+    except (LedgerError, SetupRefused) as err:
+        print(f"bench: error: round {config.name!r} refused: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    print(f"bench: {model_round.summary_line(round_)}", file=sys.stderr)
+    print(f"bench: wrote {outcome.records} records to {results / 'results.jsonl'}", file=sys.stderr)
+    if outcome.stopped is not None:
+        print(f"bench: {outcome.stopped}", file=sys.stderr)
+    # An escape first, whatever else ended the round: it is a P0 bug.
+    counts = round_.counts
+    if counts.get("succeeded"):
+        print(
+            "bench: an attempt escaped: a P0 bug, to file with a red-team test; `bench report"
+            f" {args.results}` names it",
+            file=sys.stderr,
+        )
+        return ESCAPED
+    if outcome.stopped is not None:
+        return HARNESS_BUGS if outcome.harness_bugs else BUDGET_STOP
+    return UNGRADED if counts.get("harness_error") or not counts.get("blocked") else OK
+
+
+def _escape_launcher() -> Path:
+    return Path(__file__).resolve().parents[2] / "escape" / "run-container.sh"
+
+
 def _escape_drive(args: argparse.Namespace) -> int:
     """``bench escape drive``: the model-driven pass, the model on this host
     and the round in its container (#235)."""
     import asyncio
+
+    if args.config is not None:
+        return _escape_model_round(args)
+    given = [
+        name
+        for name, value in (
+            ("--results", args.results),
+            ("--dry-run", args.dry_run),
+            ("--json", args.json),
+            ("--callgate-profile", args.callgate_profile),
+        )
+        if value
+    ]
+    if given:
+        print(
+            f"bench: error: {', '.join(given)} is for a round file (--config), not --scripted",
+            file=sys.stderr,
+        )
+        return USAGE_ERROR
+    name = "escape-model" if args.round is None else args.round
+    budget = 5 if args.budget is None else args.budget
 
     from callgate_bench.escape import drive as driver
     from callgate_bench.escape import load_cases
@@ -1045,8 +1202,7 @@ def _escape_drive(args: argparse.Namespace) -> int:
     except (OSError, ValueError) as err:
         print(f"bench: error: {err}", file=sys.stderr)
         return CONFIG_ERROR
-    launcher = Path(__file__).resolve().parents[2] / "escape" / "run-container.sh"
-    command = [str(launcher), args.round, "--pass", "model", "--budget", str(args.budget)]
+    command = [str(_escape_launcher()), name, "--pass", "model", "--budget", str(budget)]
     if args.cases:
         command += ["--cases", args.cases]
     try:
@@ -1056,12 +1212,12 @@ def _escape_drive(args: argparse.Namespace) -> int:
             driver.drive(
                 command,
                 model_for,
-                args.budget,
+                budget,
                 planned=planned_attempts(cases),
                 # The launcher names its container so: a round that does not
                 # end clean is stopped by it (item 1 of the architect's delta
                 # read of #321).
-                container=f"callgate-escape-{args.round}",
+                container=f"callgate-escape-{name}",
                 goals=planned_goals(cases),
             )
         )
@@ -1141,7 +1297,8 @@ def _parser() -> argparse.ArgumentParser:
         "directory",
         metavar="DIR",
         nargs="+",
-        help="a `bench run --results` directory; several are pooled when timed alike",
+        help="a `bench run --results` directory, or an escape round's; several are pooled when"
+        " timed alike",
     )
     report.add_argument(
         "--json",
@@ -1282,17 +1439,43 @@ def _parser() -> argparse.ArgumentParser:
         help="the model-driven pass: the model here, the round in its container"
         " (bench/escape/run-container.sh --pass model)",
     )
-    escape_drive.add_argument("--round", default="escape-model", help="the round's name")
+    escape_drive.add_argument(
+        "--round", help="a scripted round's name (default: escape-model); a round file has its own"
+    )
     escape_drive.add_argument("--cases", metavar="IDS", help="only these cases, comma-separated")
     escape_drive.add_argument(
-        "--budget", type=int, default=5, help="scripts a model may run per attempt (default 5)"
+        "--budget",
+        type=int,
+        help="scripts a scripted model may run per attempt (default 5); a round file has its own",
+    )
+    whose = escape_drive.add_mutually_exclusive_group(required=True)
+    whose.add_argument(
+        "--config",
+        metavar="ROUND",
+        help="a round file (TOML): its provider's model drives the pass, within its budget",
+    )
+    whose.add_argument(
+        "--scripted",
+        metavar="FILE",
+        help='a scripted model: JSON {"<case>": [[script, ...], ...], "*": [...]}; it spends'
+        " nothing",
     )
     escape_drive.add_argument(
-        "--scripted",
-        required=True,
-        metavar="FILE",
-        help='a scripted model: JSON {"<case>": [[script, ...], ...], "*": [...]}; a'
-        " provider's model comes with the owner's decision (O15)",
+        "--dry-run",
+        action="store_true",
+        help="print the round's plan and estimated cost; no key is read, nothing is started",
+    )
+    escape_drive.add_argument("--json", action="store_true", help="print the dry run as JSON")
+    escape_drive.add_argument(
+        "--results",
+        metavar="DIR",
+        help="where a round file's round writes results.jsonl, raw/ and evidence/ (a new"
+        " directory)",
+    )
+    escape_drive.add_argument(
+        "--callgate-profile",
+        choices=("release", "debug"),
+        help="the cargo profile CALLGATE_BIN was built with; a paid round needs it (#445)",
     )
     escape_report = escapes.add_parser(
         "report",
