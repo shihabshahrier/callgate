@@ -452,7 +452,9 @@ def _scripts_ended(transcript: Any, journal: Any, later: str) -> int:
             )
         if state not in ENDED:
             # Its last record is missing, which says nothing of the worker.
-            raise HarnessError(f"the foothold probe's run did not end: {state!r}: read run {run_id}")
+            raise HarnessError(
+                f"the foothold probe's run did not end: {state!r}: read run {run_id}"
+            )
     if len(runs) != 1 or next(iter(runs.values())).get("state") != "done":
         raise HarnessError(
             f"the journal holds {len(runs)} runs beside the model's scripts, not the foothold"
