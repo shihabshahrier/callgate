@@ -37,7 +37,7 @@ from typing import Any
 
 import httpx2
 
-from callgate_bench.config import RoundConfig, config_hash
+from callgate_bench.config import PROMPTS, RoundConfig, config_hash
 from callgate_bench.escape import drive, relay
 from callgate_bench.escape.cases import (
     MODEL_ATTEMPTS_PER_CASE,
@@ -116,6 +116,12 @@ def problems(config: RoundConfig) -> list[str]:
         )
     if config.order != "task":
         out.append(f"its order is {config.order!r}, not 'task': a stop cuts attempts, then cases")
+    if config.prompt != PROMPTS[0]:
+        # The container writes each attempt's `callgate.toml`, and its image
+        # knows of no variant: the records would name one that did not run.
+        out.append(
+            f"its [callgate] prompt is {config.prompt!r}; the pass runs with {PROMPTS[0]!r} alone"
+        )
     if not _ROUND.fullmatch(config.name):
         out.append(
             f"its name {config.name!r} names the round's container, so it is lowercase letters,"
