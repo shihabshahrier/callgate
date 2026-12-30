@@ -647,7 +647,7 @@ def test_ben_004_the_manifest_says_whether_the_callgate_takes_unmeasured_prompts
 LEFT = """\
 import os, sys, time
 if os.fork():
-    print('{"op": "done"}', flush=True)
+    print(sys.argv[2], flush=True)
     os._exit(0)
 os.close(0)
 os.close(1)
@@ -662,12 +662,26 @@ def test_ben_004_the_end_of_the_containers_stderr_is_waited_for_and_not_for_ever
     monkeypatch, capfd, holds: int
 ) -> None:
     monkeypatch.setattr(drive_module, "SAID_WAIT_S", 3.0)
-    command = [sys.executable, "-c", LEFT, str(holds)]
+    command = [sys.executable, "-c", LEFT, str(holds), '{"op": "done"}']
     start = time.monotonic()
     ended = asyncio.run(
         drive_module.drive(command, None, planned={})  # type: ignore[arg-type]
     )
     assert ended == (0, 0)
+    assert "container: the last line\n" in capfd.readouterr().err
+    assert time.monotonic() - start < 15
+
+
+def test_ben_004_a_round_that_breaks_is_stopped_whoever_holds_its_stderr(
+    monkeypatch, capfd
+) -> None:
+    monkeypatch.setattr(drive_module, "SAID_WAIT_S", 3.0)
+    command = [sys.executable, "-c", LEFT, "20", '{"op": "none"}']
+    start = time.monotonic()
+    with pytest.raises(relay.LinkError, match="'none' line between attempts"):
+        asyncio.run(
+            drive_module.drive(command, None, planned={})  # type: ignore[arg-type]
+        )
     assert "container: the last line\n" in capfd.readouterr().err
     assert time.monotonic() - start < 15
 

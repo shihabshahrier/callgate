@@ -97,6 +97,9 @@ NAMED_CHARS = 40
 # How much of an attempt's error, either side's, crosses the link and is kept.
 ERROR_CHARS = 300
 
+# How often a process is looked at, while its exit is waited for.
+ENDED_EVERY_S = 0.05
+
 PROTOCOL_VERSION = "2025-11-25"
 
 # What the harness fills a marker in with: `MARK-proc-<hex>`,
@@ -216,6 +219,15 @@ class StreamLines:
         if len(data) > MAX_LINE:
             raise LinkError(f"a message over {MAX_LINE} bytes")
         await self.send(data)
+
+
+async def ended(process: asyncio.subprocess.Process) -> int:
+    """``process``'s exit status, once it has exited. ``Process.wait`` waits for
+    its pipes to close too on some Pythons (3.12), and a process that one left
+    behind may hold them for as long as it likes."""
+    while process.returncode is None:
+        await asyncio.sleep(ENDED_EVERY_S)
+    return process.returncode
 
 
 # ---- the container's side ---------------------------------------------------------

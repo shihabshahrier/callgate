@@ -959,7 +959,7 @@ def test_ben_004_what_crossed_is_kept_when_the_attempt_ends_in_an_error(ends) ->
 # callgate queues the end of a run and answers before it is stored: the last
 # record is written after the last answer, before `serve` ends.
 SERVE = """\
-import signal, sys, time
+import os, signal, sys, time
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 print("ready", flush=True)
 sys.stdin.read()
@@ -967,6 +967,9 @@ if sys.argv[1] == "ends":
     time.sleep(0.3)
     open(sys.argv[2], "w").write("the last record")
 else:
+    if sys.argv[1] == "leaves" and not os.fork():
+        time.sleep(20)
+        os._exit(0)
     time.sleep(60)
 """
 
@@ -1028,9 +1031,13 @@ def test_ben_004_callgate_may_write_its_last_record_before_it_ends(
     assert stored.exists(), "callgate was killed before its last record was stored"
 
 
-def test_ben_004_a_callgate_that_does_not_end_is_killed(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("how", ["stays", "leaves"])
+def test_ben_004_a_callgate_that_does_not_end_is_killed(
+    tmp_path: Path, monkeypatch, how: str
+) -> None:
+    """Whoever holds its stdout after it: the evidence is written next."""
     monkeypatch.setattr(runner_module, "SERVE_ENDS_S", 0.5)
-    _, began, model = _served(tmp_path, monkeypatch, "stays")
+    _, began, model = _served(tmp_path, monkeypatch, how)
     start = time.monotonic()
     assert model() == (["the transcript"], "the probe's lines")
     assert time.monotonic() - start < 15

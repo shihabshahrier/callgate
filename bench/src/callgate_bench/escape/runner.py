@@ -1291,12 +1291,12 @@ async def _end_serve(process: asyncio.subprocess.Process) -> None:
         if process.stdin is not None:
             process.stdin.close()
         with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(process.wait(), SERVE_ENDS_S)
+            await asyncio.wait_for(relay.ended(process), SERVE_ENDS_S)
     finally:
         if process.returncode is None:
             with contextlib.suppress(ProcessLookupError):
                 process.kill()
-            await process.wait()
+            await relay.ended(process)
 
 
 def _kill_user(uid: int) -> None:

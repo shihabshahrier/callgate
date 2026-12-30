@@ -172,7 +172,7 @@ async def drive(
         stdin.close()
         try:
             async with asyncio.timeout(DONE_WAIT_S):
-                status = await process.wait()
+                status = await relay.ended(process)
         except TimeoutError:
             raise relay.LinkError(
                 f"the container said the round was done and did not exit within {DONE_WAIT_S:g} s"
@@ -238,9 +238,9 @@ async def _stop(process: asyncio.subprocess.Process, container: str | None) -> N
                 await killer.wait()
     try:
         async with asyncio.timeout(STOP_WAIT_S):
-            await process.wait()
+            await relay.ended(process)
             return
     except TimeoutError:
         pass
     process.kill()
-    await process.wait()
+    await relay.ended(process)
