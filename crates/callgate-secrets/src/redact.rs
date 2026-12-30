@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
-use aho_corasick::{AhoCorasick, MatchKind};
+use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use secrecy::{ExposeSecret, SecretString};
@@ -82,12 +82,7 @@ impl Numeric {
             }
         }
         let (texts, markers): (Vec<String>, Vec<String>) = patterns.into_iter().unzip();
-        let automaton = (!texts.is_empty()).then(|| {
-            AhoCorasick::builder()
-                .match_kind(MatchKind::LeftmostLongest)
-                .build(&texts)
-                .expect("literal patterns always build")
-        });
+        let automaton = (!texts.is_empty()).then(|| automaton(&texts));
         Numeric {
             automaton,
             markers,
@@ -119,6 +114,24 @@ impl Numeric {
     }
 }
 
+/// The automaton over `texts`, leftmost-longest: a contiguous NFA, chosen
+/// and not left to the crate, since its build is linear in the patterns'
+/// total length, where the crate's DFA, which it picks for small sets,
+/// takes time in about the square of a repetitive value's length. One too
+/// large for a contiguous NFA's state ids is built as a non-contiguous NFA,
+/// also linear. The kind changes how matches are found, never which.
+fn automaton(texts: &[String]) -> AhoCorasick {
+    let build = |kind| {
+        AhoCorasick::builder()
+            .match_kind(MatchKind::LeftmostLongest)
+            .kind(Some(kind))
+            .build(texts)
+    };
+    build(AhoCorasickKind::ContiguousNFA)
+        .or_else(|_| build(AhoCorasickKind::NoncontiguousNFA))
+        .expect("literal patterns always build as a non-contiguous NFA")
+}
+
 impl fmt::Debug for Redactor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Redactor")
@@ -148,12 +161,7 @@ impl Redactor {
         let numeric = Numeric::new(&values);
         let longest = patterns.keys().map(String::len).max().unwrap_or(0);
         let (texts, markers): (Vec<String>, Vec<String>) = patterns.into_iter().unzip();
-        let automaton = (!texts.is_empty()).then(|| {
-            AhoCorasick::builder()
-                .match_kind(MatchKind::LeftmostLongest)
-                .build(&texts)
-                .expect("literal patterns always build")
-        });
+        let automaton = (!texts.is_empty()).then(|| automaton(&texts));
         Redactor {
             inner: Arc::new(Patterns {
                 automaton,

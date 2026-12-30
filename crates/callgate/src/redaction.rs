@@ -45,13 +45,34 @@ pub(crate) struct LoadedSecrets {
 
 struct Inner {
     secrets: BTreeMap<String, (SecretName, SecretString)>,
-    redactor: Redactor,
+    /// The redactor for `secrets`, built at its first use after a value is
+    /// added (`None` until then): adding values builds none, so `n` values
+    /// cost one build, not `n` (CRD-003).
+    redactor: Option<Redactor>,
     /// Bumped whenever a value is added, so what was redacted with fewer
     /// secrets can be redone.
     generation: u64,
     /// The redactors built for this set, for the rows that hold how often
     /// one is built.
     builds: u64,
+}
+
+impl Inner {
+    /// The redactor for the values held now: the one built since the last
+    /// value was added, or one built now, once, over all of them.
+    fn built(&mut self) -> Redactor {
+        if let Some(redactor) = &self.redactor {
+            return redactor.clone();
+        }
+        let redactor = Redactor::new(
+            self.secrets
+                .values()
+                .map(|(name, value)| (name.clone(), value.clone())),
+        );
+        self.builds += 1;
+        self.redactor = Some(redactor.clone());
+        redactor
+    }
 }
 
 impl fmt::Debug for LoadedSecrets {
@@ -67,7 +88,7 @@ impl Default for LoadedSecrets {
         Self {
             inner: Mutex::new(Inner {
                 secrets: BTreeMap::new(),
-                redactor: Redactor::new(Vec::new()),
+                redactor: None,
                 generation: 0,
                 builds: 0,
             }),
@@ -178,11 +199,11 @@ pub fn redact_panic_message(text: &str) -> Option<String> {
         lock_soon(&LIVE)?.iter().filter_map(Weak::upgrade).collect();
     let mut text = text.to_owned();
     for secrets in live {
-        let inner = lock_soon(&secrets.inner)?;
+        let mut inner = lock_soon(&secrets.inner)?;
         if inner.secrets.is_empty() {
             continue;
         }
-        let redactor = inner.redactor.clone();
+        let redactor = inner.built();
         drop(inner);
         text = redactor.redact(&text);
     }
@@ -250,7 +271,8 @@ impl LoadedSecrets {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Adds `value` as `name`'s, and rebuilds the redactor when it is new.
+    /// Adds `value` as `name`'s. When it is new, the redactor is built again
+    /// at its next use, over every value held then.
     pub(crate) fn add(&self, name: &SecretName, value: &SecretString) {
         let mut inner = self.lock();
         let known = inner
@@ -263,14 +285,7 @@ impl LoadedSecrets {
         inner
             .secrets
             .insert(name.to_string(), (name.clone(), value.clone()));
-        let redactor = Redactor::new(
-            inner
-                .secrets
-                .values()
-                .map(|(name, value)| (name.clone(), value.clone())),
-        );
-        inner.redactor = redactor;
-        inner.builds += 1;
+        inner.redactor = None;
         inner.generation += 1;
     }
 
@@ -283,8 +298,8 @@ impl LoadedSecrets {
     /// The redactor for the secrets loaded now, or `None` while there are
     /// none (nothing to redact, so nothing to copy).
     fn redactor(&self) -> Option<Redactor> {
-        let inner = self.lock();
-        (!inner.secrets.is_empty()).then(|| inner.redactor.clone())
+        let mut inner = self.lock();
+        (!inner.secrets.is_empty()).then(|| inner.built())
     }
 
     /// `text` with every loaded secret redacted.
