@@ -698,6 +698,35 @@ mod tests {
 
     use super::*;
 
+    /// CRD-003: adding values builds no redactor; the first use after
+    /// them builds one, over all of them, and a use with no value added
+    /// since builds none. Counted, not timed.
+    #[test]
+    fn crd_003_added_values_build_the_redactor_once_at_its_first_use() {
+        let loaded = LoadedSecrets::default();
+        for n in 0..50 {
+            loaded.add(
+                &SecretName::parse(&format!("s{n}")).expect("name"),
+                &SecretString::from(format!("value-number-{n}-xyz")),
+            );
+        }
+        assert_eq!(
+            loaded.lock().builds,
+            0,
+            "a redactor was built while values were added"
+        );
+        assert_eq!(loaded.text("a value-number-7-xyz b"), "a [REDACTED:s7] b");
+        assert_eq!(loaded.lock().builds, 1, "one use after the adds");
+        assert_eq!(loaded.text("value-number-9-xyz"), "[REDACTED:s9]");
+        assert_eq!(loaded.lock().builds, 1, "a use with nothing added since");
+        loaded.add(
+            &SecretName::parse("late").expect("name"),
+            &SecretString::from("late-value-xyz".to_owned()),
+        );
+        assert_eq!(loaded.text("late-value-xyz"), "[REDACTED:late]");
+        assert_eq!(loaded.lock().builds, 2, "one more value, one more build");
+    }
+
     /// #43: a panic's message is redacted with every set of secrets alive in
     /// the process, in every encoding; a set dropped no longer counts.
     #[test]

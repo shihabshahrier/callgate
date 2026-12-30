@@ -466,6 +466,59 @@ mod tests {
 
     use super::*;
 
+    /// A redactor for one value, `long`, and the all-digit `pin`.
+    fn with_long(value: String) -> Redactor {
+        Redactor::new([
+            (
+                SecretName::parse("long").expect("name"),
+                SecretString::from(value),
+            ),
+            (
+                SecretName::parse("pin").expect("name"),
+                SecretString::from("4111111111111111".to_owned()),
+            ),
+        ])
+    }
+
+    /// CRD-003: the redactor's automata are contiguous NFAs, a kind chosen
+    /// and not left to the crate, whose build is linear in the patterns'
+    /// total length: a long repetitive value does not cost time in the
+    /// square of its length, as the crate's DFA build does. Matching is
+    /// leftmost-longest as before.
+    #[test]
+    fn crd_003_the_redactor_builds_its_automata_as_contiguous_nfas() {
+        let value = "v".repeat(1000);
+        let redactor = with_long(value.clone());
+        let kind = |automaton: &Option<AhoCorasick>| automaton.as_ref().map(AhoCorasick::kind);
+        assert_eq!(
+            kind(&redactor.inner.automaton),
+            Some(aho_corasick::AhoCorasickKind::ContiguousNFA)
+        );
+        assert_eq!(
+            kind(&redactor.inner.numeric.automaton),
+            Some(aho_corasick::AhoCorasickKind::ContiguousNFA)
+        );
+        assert_eq!(
+            redactor.redact(&format!("a {value} b")),
+            "a [REDACTED:long] b"
+        );
+    }
+
+    /// CRD-003: the work of the redactor's build, counted as the size of
+    /// what it builds, grows with a value's length and no faster: for 1x,
+    /// 2x and 4x a repetitive value, at most 2.2 and 4.4 times the first.
+    #[test]
+    fn crd_003_the_redactors_automaton_grows_in_proportion_to_a_value() {
+        let size = |length: usize| {
+            let redactor = with_long("v".repeat(length));
+            let automaton = redactor.inner.automaton.as_ref().expect("an automaton");
+            automaton.memory_usage() as f64
+        };
+        let (one, two, four) = (size(500), size(1000), size(2000));
+        assert!(two / one <= 2.2, "2x: {two} of {one}");
+        assert!(four / one <= 4.4, "4x: {four} of {one}");
+    }
+
     fn entry(original: &str, shown: &str, value: &str) -> (String, String, Value) {
         (original.into(), shown.into(), json!(value))
     }
