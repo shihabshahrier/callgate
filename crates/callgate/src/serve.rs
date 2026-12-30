@@ -519,9 +519,12 @@ impl Service {
         if let Some(sweeper) = parts.sweeper.take() {
             sweeper.stop().await;
         }
-        // `begin_stop` set `stopping`: the poll of the policy files ends
-        // within one poll and a read (GAT-009), and puts no policy in force
-        // after this.
+        // `begin_stop` set `stopping`: the poll of the policy files ends at
+        // its next turn (GAT-009), once a pass under way has finished, and
+        // puts no policy in force after it has ended. It is waited for no
+        // longer than `STOP_SETTLE`: a thread that has not ended by then is
+        // left, and could still put a policy in force until the process
+        // exits.
         // It is waited for no longer than the rest (`STOP_SETTLE`): a read
         // that hangs must not hold the stop.
         if let Some(reload) = parts.reload.take() {
