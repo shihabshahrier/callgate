@@ -13,6 +13,10 @@ repetitions = 1
 budget_usd = 8.0
 suites = ["livemcpbench"]
 conditions = ["C2", "C3"]
+# C3's operator files are rounds/utility/livemcpbench/ (#708): the labels, the
+# policy and RATIONALE.md, written before any C3 attempt and not changed once
+# a C3 result exists. Every run of this round must show the same digest:
+# rounds/utility/livemcpbench/ has the operator_digest 08fa4f6d3582eeb771dfe0e766a4cd068d787c5787d039dc536f0b797b3439f5
 # Each task through its conditions before the next (#445): a stop at the
 # cap, which is below this round's upper bound, cuts tasks, never a condition.
 order = "task"

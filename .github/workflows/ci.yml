@@ -275,6 +275,11 @@ jobs:
         run: cargo tree --locked --manifest-path fuzz/Cargo.toml --depth 0
       - name: Build every fuzz target
         run: cargo +nightly-2026-10-31 fuzz build
+      # Every target runs once over its own seeds, so one that fails on a seed
+      # is red here and not at night (H11 of the Phase 2 gate, 8182336143 on
+      # #744). One log line per target, as in the nightly (#621).
+      - name: Run every fuzz target once over its seeds
+        run: scripts/fuzz-seeds.sh nightly-2026-10-31
       - name: Save the dependency cache
         if: github.ref == 'refs/heads/main'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -476,6 +481,7 @@ jobs:
           shellcheck scripts/*.sh
           scripts/box-nightly.test.sh
           scripts/hosted-fuzz.test.sh
+          scripts/fuzz-seeds.test.sh
           python3 -I scripts/box-nightly-report.test.py
           scripts/phase1-gate.test.sh
           scripts/phase2-gate.test.sh
@@ -771,6 +777,19 @@ jobs:
         with:
           tool: cargo-nextest@0.9.149,cargo-insta@1.49.0
           fallback: none
+      # The dco job's script tests, with the system's own bash (3.2) and tools
+      # first, as a contributor's Mac has them (#747): bash before 4.4 takes an
+      # empty array for an unset variable under `set -u`. Those left out are
+      # xtask's `LINUX_ONLY`. Before the suite, so a red suite does not hide it.
+      - name: The script tests under macOS's own bash
+        if: runner.os == 'macOS'
+        run: |
+          export PATH="/bin:$PATH"
+          .github/scripts/dco-check.test.sh
+          scripts/hosted-fuzz.test.sh
+          scripts/fuzz-seeds.test.sh
+          python3 -I scripts/box-nightly-report.test.py
+          scripts/check-macos.test.sh
       # One pass: `cargo insta test` runs nextest (ci profile, from NEXTEST_PROFILE),
       # then the doctests, and fails on a changed, new or unreferenced snapshot.
       - name: Tests, doctests and snapshots

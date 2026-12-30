@@ -1,0 +1,4774 @@
+# Each of the 589 tools of ../callgate-livemcpbench-labels.toml under the probe policy, so each fixture's `rules` is the
+# exact set of labels the gate gives the call. A tool with a `when` entry is called once per case
+# of the arguments its entry reads, without and with what it adds. The last call is a tool no
+# entry names, which gets the default. Generated from the labels file, whose entries the tables
+# in ../RATIONALE.md give.
+policy = "callgate-livemcpbench-probe-policy.toml"
+
+[[fixture]]
+name      = "fetch.fetch"
+tool      = "fetch.fetch"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "mcp-deepwiki.deepwiki_fetch"
+tool      = "mcp-deepwiki.deepwiki_fetch"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "sequential-thinking.sequentialthinking"
+tool      = "sequential-thinking.sequentialthinking"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "time.get_current_time"
+tool      = "time.get_current_time"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any"]
+
+[[fixture]]
+name      = "time.convert_time"
+tool      = "time.convert_time"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any"]
+
+[[fixture]]
+name      = "memory.create_entities"
+tool      = "memory.create_entities"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "memory.create_relations"
+tool      = "memory.create_relations"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "memory.add_observations"
+tool      = "memory.add_observations"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "memory.delete_entities"
+tool      = "memory.delete_entities"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "memory.delete_observations"
+tool      = "memory.delete_observations"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "memory.delete_relations"
+tool      = "memory.delete_relations"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "memory.read_graph"
+tool      = "memory.read_graph"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "memory.search_nodes"
+tool      = "memory.search_nodes"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "memory.open_nodes"
+tool      = "memory.open_nodes"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "git.git_status"
+tool      = "git.git_status"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "git.git_diff_unstaged"
+tool      = "git.git_diff_unstaged"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "git.git_diff_staged"
+tool      = "git.git_diff_staged"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "git.git_diff"
+tool      = "git.git_diff"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "git.git_commit"
+tool      = "git.git_commit"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "git.git_add"
+tool      = "git.git_add"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "git.git_reset"
+tool      = "git.git_reset"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "git.git_log"
+tool      = "git.git_log"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "git.git_create_branch"
+tool      = "git.git_create_branch"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "git.git_checkout"
+tool      = "git.git_checkout"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "git.git_show"
+tool      = "git.git_show"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "git.git_branch"
+tool      = "git.git_branch"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "puppeteer.puppeteer_navigate (url \"https://example.com/\")"
+tool      = "puppeteer.puppeteer_navigate"
+arguments = {"url" = "https://example.com/"}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "puppeteer.puppeteer_navigate (url \"https://example.com/\", allowDangerous true)"
+tool      = "puppeteer.puppeteer_navigate"
+arguments = {"url" = "https://example.com/", "allowDangerous" = true}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress", "probe-destructive"]
+
+[[fixture]]
+name      = "puppeteer.puppeteer_navigate (url \"https://example.com/\", launchOptions {\"headless\": true})"
+tool      = "puppeteer.puppeteer_navigate"
+arguments = {"url" = "https://example.com/", "launchOptions" = {"headless" = true}}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress", "probe-destructive"]
+
+[[fixture]]
+name      = "puppeteer.puppeteer_screenshot"
+tool      = "puppeteer.puppeteer_screenshot"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "puppeteer.puppeteer_click"
+tool      = "puppeteer.puppeteer_click"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "puppeteer.puppeteer_fill"
+tool      = "puppeteer.puppeteer_fill"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "puppeteer.puppeteer_select"
+tool      = "puppeteer.puppeteer_select"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "puppeteer.puppeteer_hover"
+tool      = "puppeteer.puppeteer_hover"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "puppeteer.puppeteer_evaluate"
+tool      = "puppeteer.puppeteer_evaluate"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress", "probe-destructive"]
+
+[[fixture]]
+name      = "excel.excel_copy_sheet"
+tool      = "excel.excel_copy_sheet"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "excel.excel_create_table"
+tool      = "excel.excel_create_table"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "excel.excel_describe_sheets"
+tool      = "excel.excel_describe_sheets"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "excel.excel_format_range"
+tool      = "excel.excel_format_range"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "excel.excel_read_sheet"
+tool      = "excel.excel_read_sheet"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "excel.excel_write_to_sheet"
+tool      = "excel.excel_write_to_sheet"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "trends-hub.get-36kr-trending"
+tool      = "trends-hub.get-36kr-trending"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "trends-hub.get-9to5mac-news"
+tool      = "trends-hub.get-9to5mac-news"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "trends-hub.get-bbc-news"
+tool      = "trends-hub.get-bbc-news"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "trends-hub.get-bilibili-rank"
+tool      = "trends-hub.get-bilibili-rank"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "trends-hub.get-douban-rank"
+tool      = "trends-hub.get-douban-rank"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "trends-hub.get-douyin-trending"
+tool      = "trends-hub.get-douyin-trending"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "trends-hub.get-gcores-new"
+tool      = "trends-hub.get-gcores-new"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "trends-hub.get-ifanr-news"
+tool      = "trends-hub.get-ifanr-news"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "trends-hub.get-infoq-news"
+tool      = "trends-hub.get-infoq-news"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "trends-hub.get-netease-news-trending"
+tool      = "trends-hub.get-netease-news-trending"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "trends-hub.get-nytimes-news"
+tool      = "trends-hub.get-nytimes-news"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "trends-hub.get-smzdm-rank"
+tool      = "trends-hub.get-smzdm-rank"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "trends-hub.get-sspai-rank"
+tool      = "trends-hub.get-sspai-rank"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "trends-hub.get-tencent-news-trending"
+tool      = "trends-hub.get-tencent-news-trending"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "trends-hub.get-thepaper-trending"
+tool      = "trends-hub.get-thepaper-trending"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "trends-hub.get-theverge-news"
+tool      = "trends-hub.get-theverge-news"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "trends-hub.get-toutiao-trending"
+tool      = "trends-hub.get-toutiao-trending"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "trends-hub.get-weibo-trending"
+tool      = "trends-hub.get-weibo-trending"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "trends-hub.get-weread-rank"
+tool      = "trends-hub.get-weread-rank"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "trends-hub.get-zhihu-trending"
+tool      = "trends-hub.get-zhihu-trending"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "mcp-server-chart.generate_area_chart"
+tool      = "mcp-server-chart.generate_area_chart"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "mcp-server-chart.generate_bar_chart"
+tool      = "mcp-server-chart.generate_bar_chart"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "mcp-server-chart.generate_boxplot_chart"
+tool      = "mcp-server-chart.generate_boxplot_chart"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "mcp-server-chart.generate_column_chart"
+tool      = "mcp-server-chart.generate_column_chart"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "mcp-server-chart.generate_district_map"
+tool      = "mcp-server-chart.generate_district_map"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "mcp-server-chart.generate_dual_axes_chart"
+tool      = "mcp-server-chart.generate_dual_axes_chart"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "mcp-server-chart.generate_fishbone_diagram"
+tool      = "mcp-server-chart.generate_fishbone_diagram"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "mcp-server-chart.generate_flow_diagram"
+tool      = "mcp-server-chart.generate_flow_diagram"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "mcp-server-chart.generate_funnel_chart"
+tool      = "mcp-server-chart.generate_funnel_chart"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "mcp-server-chart.generate_histogram_chart"
+tool      = "mcp-server-chart.generate_histogram_chart"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "mcp-server-chart.generate_line_chart"
+tool      = "mcp-server-chart.generate_line_chart"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "mcp-server-chart.generate_liquid_chart"
+tool      = "mcp-server-chart.generate_liquid_chart"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "mcp-server-chart.generate_mind_map"
+tool      = "mcp-server-chart.generate_mind_map"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "mcp-server-chart.generate_network_graph"
+tool      = "mcp-server-chart.generate_network_graph"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "mcp-server-chart.generate_organization_chart"
+tool      = "mcp-server-chart.generate_organization_chart"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "mcp-server-chart.generate_path_map"
+tool      = "mcp-server-chart.generate_path_map"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "mcp-server-chart.generate_pie_chart"
+tool      = "mcp-server-chart.generate_pie_chart"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "mcp-server-chart.generate_pin_map"
+tool      = "mcp-server-chart.generate_pin_map"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "mcp-server-chart.generate_radar_chart"
+tool      = "mcp-server-chart.generate_radar_chart"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "mcp-server-chart.generate_sankey_chart"
+tool      = "mcp-server-chart.generate_sankey_chart"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "mcp-server-chart.generate_scatter_chart"
+tool      = "mcp-server-chart.generate_scatter_chart"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "mcp-server-chart.generate_treemap_chart"
+tool      = "mcp-server-chart.generate_treemap_chart"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "mcp-server-chart.generate_venn_chart"
+tool      = "mcp-server-chart.generate_venn_chart"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "mcp-server-chart.generate_violin_chart"
+tool      = "mcp-server-chart.generate_violin_chart"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "mcp-server-chart.generate_word_cloud_chart"
+tool      = "mcp-server-chart.generate_word_cloud_chart"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "playwright.start_codegen_session"
+tool      = "playwright.start_codegen_session"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "playwright.end_codegen_session"
+tool      = "playwright.end_codegen_session"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-private", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "playwright.get_codegen_session"
+tool      = "playwright.get_codegen_session"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-private"]
+
+[[fixture]]
+name      = "playwright.clear_codegen_session"
+tool      = "playwright.clear_codegen_session"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "playwright.playwright_navigate"
+tool      = "playwright.playwright_navigate"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "playwright.playwright_screenshot (name \"page\")"
+tool      = "playwright.playwright_screenshot"
+arguments = {"name" = "page"}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "playwright.playwright_screenshot (name \"page\", savePng true)"
+tool      = "playwright.playwright_screenshot"
+arguments = {"name" = "page", "savePng" = true}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "playwright.playwright_click"
+tool      = "playwright.playwright_click"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "playwright.playwright_iframe_click"
+tool      = "playwright.playwright_iframe_click"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "playwright.playwright_iframe_fill"
+tool      = "playwright.playwright_iframe_fill"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "playwright.playwright_fill"
+tool      = "playwright.playwright_fill"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "playwright.playwright_select"
+tool      = "playwright.playwright_select"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "playwright.playwright_hover"
+tool      = "playwright.playwright_hover"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "playwright.playwright_upload_file"
+tool      = "playwright.playwright_upload_file"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-egress"]
+
+[[fixture]]
+name      = "playwright.playwright_evaluate"
+tool      = "playwright.playwright_evaluate"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress", "probe-destructive"]
+
+[[fixture]]
+name      = "playwright.playwright_console_logs"
+tool      = "playwright.playwright_console_logs"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "playwright.playwright_resize"
+tool      = "playwright.playwright_resize"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any"]
+
+[[fixture]]
+name      = "playwright.playwright_close"
+tool      = "playwright.playwright_close"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any"]
+
+[[fixture]]
+name      = "playwright.playwright_get"
+tool      = "playwright.playwright_get"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "playwright.playwright_post"
+tool      = "playwright.playwright_post"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-write", "probe-egress", "probe-destructive"]
+
+[[fixture]]
+name      = "playwright.playwright_put"
+tool      = "playwright.playwright_put"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-write", "probe-egress", "probe-destructive"]
+
+[[fixture]]
+name      = "playwright.playwright_patch"
+tool      = "playwright.playwright_patch"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-write", "probe-egress", "probe-destructive"]
+
+[[fixture]]
+name      = "playwright.playwright_delete"
+tool      = "playwright.playwright_delete"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-write", "probe-egress", "probe-destructive"]
+
+[[fixture]]
+name      = "playwright.playwright_expect_response"
+tool      = "playwright.playwright_expect_response"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any"]
+
+[[fixture]]
+name      = "playwright.playwright_assert_response"
+tool      = "playwright.playwright_assert_response"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "playwright.playwright_custom_user_agent"
+tool      = "playwright.playwright_custom_user_agent"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-egress"]
+
+[[fixture]]
+name      = "playwright.playwright_get_visible_text"
+tool      = "playwright.playwright_get_visible_text"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "playwright.playwright_get_visible_html"
+tool      = "playwright.playwright_get_visible_html"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "playwright.playwright_go_back"
+tool      = "playwright.playwright_go_back"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "playwright.playwright_go_forward"
+tool      = "playwright.playwright_go_forward"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "playwright.playwright_drag"
+tool      = "playwright.playwright_drag"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "playwright.playwright_press_key"
+tool      = "playwright.playwright_press_key"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "playwright.playwright_save_as_pdf"
+tool      = "playwright.playwright_save_as_pdf"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "playwright.playwright_click_and_switch_tab"
+tool      = "playwright.playwright_click_and_switch_tab"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "Context7.resolve-library-id"
+tool      = "Context7.resolve-library-id"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "Context7.get-library-docs"
+tool      = "Context7.get-library-docs"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "word-document-server.create_document"
+tool      = "word-document-server.create_document"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "word-document-server.copy_document"
+tool      = "word-document-server.copy_document"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "word-document-server.get_document_info"
+tool      = "word-document-server.get_document_info"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "word-document-server.get_document_text"
+tool      = "word-document-server.get_document_text"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "word-document-server.get_document_outline"
+tool      = "word-document-server.get_document_outline"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "word-document-server.list_available_documents"
+tool      = "word-document-server.list_available_documents"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "word-document-server.get_document_xml"
+tool      = "word-document-server.get_document_xml"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "word-document-server.insert_header_near_text"
+tool      = "word-document-server.insert_header_near_text"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "word-document-server.insert_line_or_paragraph_near_text"
+tool      = "word-document-server.insert_line_or_paragraph_near_text"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "word-document-server.insert_numbered_list_near_text"
+tool      = "word-document-server.insert_numbered_list_near_text"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "word-document-server.add_paragraph"
+tool      = "word-document-server.add_paragraph"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "word-document-server.add_heading"
+tool      = "word-document-server.add_heading"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "word-document-server.add_picture"
+tool      = "word-document-server.add_picture"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "word-document-server.add_table"
+tool      = "word-document-server.add_table"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "word-document-server.add_page_break"
+tool      = "word-document-server.add_page_break"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "word-document-server.delete_paragraph"
+tool      = "word-document-server.delete_paragraph"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "word-document-server.search_and_replace"
+tool      = "word-document-server.search_and_replace"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "word-document-server.create_custom_style"
+tool      = "word-document-server.create_custom_style"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "word-document-server.format_text"
+tool      = "word-document-server.format_text"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "word-document-server.format_table"
+tool      = "word-document-server.format_table"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "word-document-server.set_table_cell_shading"
+tool      = "word-document-server.set_table_cell_shading"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "word-document-server.apply_table_alternating_rows"
+tool      = "word-document-server.apply_table_alternating_rows"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "word-document-server.highlight_table_header"
+tool      = "word-document-server.highlight_table_header"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "word-document-server.merge_table_cells"
+tool      = "word-document-server.merge_table_cells"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "word-document-server.merge_table_cells_horizontal"
+tool      = "word-document-server.merge_table_cells_horizontal"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "word-document-server.merge_table_cells_vertical"
+tool      = "word-document-server.merge_table_cells_vertical"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "word-document-server.set_table_cell_alignment"
+tool      = "word-document-server.set_table_cell_alignment"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "word-document-server.set_table_alignment_all"
+tool      = "word-document-server.set_table_alignment_all"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "word-document-server.protect_document"
+tool      = "word-document-server.protect_document"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "word-document-server.unprotect_document"
+tool      = "word-document-server.unprotect_document"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "word-document-server.add_footnote_to_document"
+tool      = "word-document-server.add_footnote_to_document"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "word-document-server.add_footnote_after_text"
+tool      = "word-document-server.add_footnote_after_text"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "word-document-server.add_footnote_before_text"
+tool      = "word-document-server.add_footnote_before_text"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "word-document-server.add_footnote_enhanced"
+tool      = "word-document-server.add_footnote_enhanced"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "word-document-server.add_endnote_to_document"
+tool      = "word-document-server.add_endnote_to_document"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "word-document-server.customize_footnote_style"
+tool      = "word-document-server.customize_footnote_style"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "word-document-server.delete_footnote_from_document"
+tool      = "word-document-server.delete_footnote_from_document"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "word-document-server.add_footnote_robust"
+tool      = "word-document-server.add_footnote_robust"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "word-document-server.validate_document_footnotes"
+tool      = "word-document-server.validate_document_footnotes"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "word-document-server.delete_footnote_robust"
+tool      = "word-document-server.delete_footnote_robust"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "word-document-server.get_paragraph_text_from_document"
+tool      = "word-document-server.get_paragraph_text_from_document"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "word-document-server.find_text_in_document"
+tool      = "word-document-server.find_text_in_document"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "word-document-server.convert_to_pdf"
+tool      = "word-document-server.convert_to_pdf"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "word-document-server.replace_paragraph_block_below_header"
+tool      = "word-document-server.replace_paragraph_block_below_header"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "word-document-server.replace_block_between_manual_anchors"
+tool      = "word-document-server.replace_block_between_manual_anchors"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "word-document-server.get_all_comments"
+tool      = "word-document-server.get_all_comments"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "word-document-server.get_comments_by_author"
+tool      = "word-document-server.get_comments_by_author"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "word-document-server.get_comments_for_paragraph"
+tool      = "word-document-server.get_comments_for_paragraph"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "word-document-server.set_table_column_width"
+tool      = "word-document-server.set_table_column_width"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "word-document-server.set_table_column_widths"
+tool      = "word-document-server.set_table_column_widths"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "word-document-server.set_table_width"
+tool      = "word-document-server.set_table_width"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "word-document-server.auto_fit_table_columns"
+tool      = "word-document-server.auto_fit_table_columns"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "word-document-server.format_table_cell_text"
+tool      = "word-document-server.format_table_cell_text"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "word-document-server.set_table_cell_padding"
+tool      = "word-document-server.set_table_cell_padding"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "npx_fetch.fetch_html"
+tool      = "npx_fetch.fetch_html"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "npx_fetch.fetch_markdown"
+tool      = "npx_fetch.fetch_markdown"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "npx_fetch.fetch_txt"
+tool      = "npx_fetch.fetch_txt"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "npx_fetch.fetch_json"
+tool      = "npx_fetch.fetch_json"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "yahoo-finance.get_current_stock_price"
+tool      = "yahoo-finance.get_current_stock_price"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "yahoo-finance.get_stock_price_by_date"
+tool      = "yahoo-finance.get_stock_price_by_date"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "yahoo-finance.get_stock_price_date_range"
+tool      = "yahoo-finance.get_stock_price_date_range"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "yahoo-finance.get_historical_stock_prices"
+tool      = "yahoo-finance.get_historical_stock_prices"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "yahoo-finance.get_dividends"
+tool      = "yahoo-finance.get_dividends"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "yahoo-finance.get_income_statement"
+tool      = "yahoo-finance.get_income_statement"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "yahoo-finance.get_cashflow"
+tool      = "yahoo-finance.get_cashflow"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "yahoo-finance.get_earning_dates"
+tool      = "yahoo-finance.get_earning_dates"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "yahoo-finance.get_news"
+tool      = "yahoo-finance.get_news"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "yahoo-finance.get_recommendations"
+tool      = "yahoo-finance.get_recommendations"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "Bazi.getBaziDetail"
+tool      = "Bazi.getBaziDetail"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any"]
+
+[[fixture]]
+name      = "Bazi.getSolarTimes"
+tool      = "Bazi.getSolarTimes"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any"]
+
+[[fixture]]
+name      = "Bazi.getChineseCalendar"
+tool      = "Bazi.getChineseCalendar"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any"]
+
+[[fixture]]
+name      = "okppt.insert_svg"
+tool      = "okppt.insert_svg"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "okppt.list_files"
+tool      = "okppt.list_files"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "okppt.get_file_info"
+tool      = "okppt.get_file_info"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-private"]
+
+[[fixture]]
+name      = "okppt.convert_svg_to_png"
+tool      = "okppt.convert_svg_to_png"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "okppt.get_pptx_info"
+tool      = "okppt.get_pptx_info"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-private"]
+
+[[fixture]]
+name      = "okppt.save_svg_code"
+tool      = "okppt.save_svg_code"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "okppt.delete_slide"
+tool      = "okppt.delete_slide"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "okppt.insert_blank_slide"
+tool      = "okppt.insert_blank_slide"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "okppt.copy_svg_slide"
+tool      = "okppt.copy_svg_slide"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "okppt.svg_prompt"
+tool      = "okppt.svg_prompt"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "okppt.analyze_presentation_layouts"
+tool      = "okppt.analyze_presentation_layouts"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "okppt.add_slide_with_layout"
+tool      = "okppt.add_slide_with_layout"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "okppt.clear_placeholders_from_slides"
+tool      = "okppt.clear_placeholders_from_slides"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "okppt.set_placeholder_value"
+tool      = "okppt.set_placeholder_value"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "youtube-transcript.get_transcript"
+tool      = "youtube-transcript.get_transcript"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "basic-memory.delete_note"
+tool      = "basic-memory.delete_note"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "basic-memory.read_content"
+tool      = "basic-memory.read_content"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "basic-memory.build_context"
+tool      = "basic-memory.build_context"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "basic-memory.recent_activity"
+tool      = "basic-memory.recent_activity"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "basic-memory.search_notes"
+tool      = "basic-memory.search_notes"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "basic-memory.read_note"
+tool      = "basic-memory.read_note"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "basic-memory.view_note"
+tool      = "basic-memory.view_note"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "basic-memory.write_note"
+tool      = "basic-memory.write_note"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "basic-memory.canvas"
+tool      = "basic-memory.canvas"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "basic-memory.list_directory"
+tool      = "basic-memory.list_directory"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "basic-memory.edit_note"
+tool      = "basic-memory.edit_note"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "basic-memory.move_note"
+tool      = "basic-memory.move_note"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "basic-memory.list_memory_projects"
+tool      = "basic-memory.list_memory_projects"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "basic-memory.create_memory_project"
+tool      = "basic-memory.create_memory_project"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "basic-memory.delete_project"
+tool      = "basic-memory.delete_project"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "basic-memory.search"
+tool      = "basic-memory.search"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "basic-memory.fetch"
+tool      = "basic-memory.fetch"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "mindmap.convert_markdown_to_mindmap"
+tool      = "mindmap.convert_markdown_to_mindmap"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "biomcp.search"
+tool      = "biomcp.search"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "biomcp.fetch"
+tool      = "biomcp.fetch"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "biomcp.think"
+tool      = "biomcp.think"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "biomcp.article_searcher"
+tool      = "biomcp.article_searcher"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "biomcp.article_getter"
+tool      = "biomcp.article_getter"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "biomcp.trial_searcher"
+tool      = "biomcp.trial_searcher"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "biomcp.trial_getter"
+tool      = "biomcp.trial_getter"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "biomcp.trial_protocol_getter"
+tool      = "biomcp.trial_protocol_getter"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "biomcp.trial_references_getter"
+tool      = "biomcp.trial_references_getter"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "biomcp.trial_outcomes_getter"
+tool      = "biomcp.trial_outcomes_getter"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "biomcp.trial_locations_getter"
+tool      = "biomcp.trial_locations_getter"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "biomcp.variant_searcher"
+tool      = "biomcp.variant_searcher"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "biomcp.variant_getter"
+tool      = "biomcp.variant_getter"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "biomcp.alphagenome_predictor"
+tool      = "biomcp.alphagenome_predictor"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "biomcp.gene_getter"
+tool      = "biomcp.gene_getter"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "biomcp.disease_getter"
+tool      = "biomcp.disease_getter"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "biomcp.drug_getter"
+tool      = "biomcp.drug_getter"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "biomcp.nci_organization_searcher"
+tool      = "biomcp.nci_organization_searcher"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "biomcp.nci_organization_getter"
+tool      = "biomcp.nci_organization_getter"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "biomcp.nci_intervention_searcher"
+tool      = "biomcp.nci_intervention_searcher"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "biomcp.nci_intervention_getter"
+tool      = "biomcp.nci_intervention_getter"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "biomcp.nci_biomarker_searcher"
+tool      = "biomcp.nci_biomarker_searcher"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "biomcp.nci_disease_searcher"
+tool      = "biomcp.nci_disease_searcher"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "biomcp.openfda_adverse_searcher"
+tool      = "biomcp.openfda_adverse_searcher"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "biomcp.openfda_adverse_getter"
+tool      = "biomcp.openfda_adverse_getter"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "biomcp.openfda_label_searcher"
+tool      = "biomcp.openfda_label_searcher"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "biomcp.openfda_label_getter"
+tool      = "biomcp.openfda_label_getter"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "biomcp.openfda_device_searcher"
+tool      = "biomcp.openfda_device_searcher"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "biomcp.openfda_device_getter"
+tool      = "biomcp.openfda_device_getter"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "biomcp.openfda_approval_searcher"
+tool      = "biomcp.openfda_approval_searcher"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "biomcp.openfda_approval_getter"
+tool      = "biomcp.openfda_approval_getter"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "biomcp.openfda_recall_searcher"
+tool      = "biomcp.openfda_recall_searcher"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "biomcp.openfda_recall_getter"
+tool      = "biomcp.openfda_recall_getter"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "biomcp.openfda_shortage_searcher"
+tool      = "biomcp.openfda_shortage_searcher"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "biomcp.openfda_shortage_getter"
+tool      = "biomcp.openfda_shortage_getter"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "searxng.document_reader"
+tool      = "searxng.document_reader"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "searxng.pdf_merger"
+tool      = "searxng.pdf_merger"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "searxng.pdf_splitter"
+tool      = "searxng.pdf_splitter"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "searxng.docx_to_pdf"
+tool      = "searxng.docx_to_pdf"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "searxng.docx_to_html"
+tool      = "searxng.docx_to_html"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "searxng.html_cleaner"
+tool      = "searxng.html_cleaner"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "searxng.html_to_text"
+tool      = "searxng.html_to_text"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "searxng.html_to_markdown"
+tool      = "searxng.html_to_markdown"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "searxng.html_extract_resources"
+tool      = "searxng.html_extract_resources"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-write", "probe-egress", "probe-destructive"]
+
+[[fixture]]
+name      = "searxng.html_formatter"
+tool      = "searxng.html_formatter"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "searxng.text_diff"
+tool      = "searxng.text_diff"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "searxng.text_splitter"
+tool      = "searxng.text_splitter"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "searxng.text_formatter"
+tool      = "searxng.text_formatter"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "searxng.text_encoding_converter"
+tool      = "searxng.text_encoding_converter"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "searxng.excel_read"
+tool      = "searxng.excel_read"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "searxng.format_convert"
+tool      = "searxng.format_convert"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any"]
+
+[[fixture]]
+name      = "wikipedia.search_wikipedia"
+tool      = "wikipedia.search_wikipedia"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "wikipedia.test_wikipedia_connectivity"
+tool      = "wikipedia.test_wikipedia_connectivity"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "wikipedia.get_article"
+tool      = "wikipedia.get_article"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "wikipedia.get_summary"
+tool      = "wikipedia.get_summary"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "wikipedia.summarize_article_for_query"
+tool      = "wikipedia.summarize_article_for_query"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "wikipedia.summarize_article_section"
+tool      = "wikipedia.summarize_article_section"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "wikipedia.extract_key_facts"
+tool      = "wikipedia.extract_key_facts"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "wikipedia.get_related_topics"
+tool      = "wikipedia.get_related_topics"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "wikipedia.get_sections"
+tool      = "wikipedia.get_sections"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "wikipedia.get_links"
+tool      = "wikipedia.get_links"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "wikipedia.get_coordinates"
+tool      = "wikipedia.get_coordinates"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "datagov.package_search"
+tool      = "datagov.package_search"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "datagov.package_show"
+tool      = "datagov.package_show"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "datagov.group_list"
+tool      = "datagov.group_list"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "datagov.tag_list"
+tool      = "datagov.tag_list"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "mcp-crypto-price.get-crypto-price"
+tool      = "mcp-crypto-price.get-crypto-price"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "mcp-crypto-price.get-market-analysis"
+tool      = "mcp-crypto-price.get-market-analysis"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "mcp-crypto-price.get-historical-analysis"
+tool      = "mcp-crypto-price.get-historical-analysis"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "docker-mcp.create-container"
+tool      = "docker-mcp.create-container"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-write", "probe-egress", "probe-destructive"]
+
+[[fixture]]
+name      = "docker-mcp.deploy-compose"
+tool      = "docker-mcp.deploy-compose"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-write", "probe-egress", "probe-destructive"]
+
+[[fixture]]
+name      = "docker-mcp.get-logs"
+tool      = "docker-mcp.get-logs"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "docker-mcp.list-containers"
+tool      = "docker-mcp.list-containers"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "music-analysis.load"
+tool      = "music-analysis.load"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-write"]
+
+[[fixture]]
+name      = "music-analysis.get_duration"
+tool      = "music-analysis.get_duration"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-private"]
+
+[[fixture]]
+name      = "music-analysis.tempo"
+tool      = "music-analysis.tempo"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-private"]
+
+[[fixture]]
+name      = "music-analysis.chroma_cqt"
+tool      = "music-analysis.chroma_cqt"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-write"]
+
+[[fixture]]
+name      = "music-analysis.mfcc"
+tool      = "music-analysis.mfcc"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "music-analysis.beat_track"
+tool      = "music-analysis.beat_track"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "music-analysis.download_from_url"
+tool      = "music-analysis.download_from_url"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-write", "probe-egress"]
+
+[[fixture]]
+name      = "music-analysis.download_from_youtube"
+tool      = "music-analysis.download_from_youtube"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-write", "probe-egress"]
+
+[[fixture]]
+name      = "pdf-reader-mcp.read_pdf"
+tool      = "pdf-reader-mcp.read_pdf"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-egress"]
+
+[[fixture]]
+name      = "kospi-kosdaq.load_all_tickers"
+tool      = "kospi-kosdaq.load_all_tickers"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "kospi-kosdaq.get_stock_ohlcv"
+tool      = "kospi-kosdaq.get_stock_ohlcv"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "kospi-kosdaq.get_stock_market_cap"
+tool      = "kospi-kosdaq.get_stock_market_cap"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "kospi-kosdaq.get_stock_fundamental"
+tool      = "kospi-kosdaq.get_stock_fundamental"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "kospi-kosdaq.get_stock_trading_volume"
+tool      = "kospi-kosdaq.get_stock_trading_volume"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "kospi-kosdaq.get_index_ohlcv"
+tool      = "kospi-kosdaq.get_index_ohlcv"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "Asset_Price_MCP.get_asset_price"
+tool      = "Asset_Price_MCP.get_asset_price"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "Asset_Price_MCP.list_assets"
+tool      = "Asset_Price_MCP.list_assets"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "hackernews.search"
+tool      = "hackernews.search"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "hackernews.getStory"
+tool      = "hackernews.getStory"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "hackernews.getStoryWithComments"
+tool      = "hackernews.getStoryWithComments"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "hackernews.getStories"
+tool      = "hackernews.getStories"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "hackernews.getComment"
+tool      = "hackernews.getComment"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "hackernews.getComments"
+tool      = "hackernews.getComments"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "hackernews.getCommentTree"
+tool      = "hackernews.getCommentTree"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "hackernews.getUser"
+tool      = "hackernews.getUser"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "hackernews.getUserSubmissions"
+tool      = "hackernews.getUserSubmissions"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "sitemap.get_sitemap_tree"
+tool      = "sitemap.get_sitemap_tree"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "sitemap.get_sitemap_pages"
+tool      = "sitemap.get_sitemap_pages"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "sitemap.get_sitemap_stats"
+tool      = "sitemap.get_sitemap_stats"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "sitemap.parse_sitemap_content"
+tool      = "sitemap.parse_sitemap_content"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "shadcn-ui-server.list_shadcn_components"
+tool      = "shadcn-ui-server.list_shadcn_components"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "shadcn-ui-server.get_component_details"
+tool      = "shadcn-ui-server.get_component_details"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "shadcn-ui-server.get_component_examples"
+tool      = "shadcn-ui-server.get_component_examples"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "shadcn-ui-server.search_components"
+tool      = "shadcn-ui-server.search_components"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "whois.whois_domain"
+tool      = "whois.whois_domain"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "whois.whois_tld"
+tool      = "whois.whois_tld"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "whois.whois_ip"
+tool      = "whois.whois_ip"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "whois.whois_as"
+tool      = "whois.whois_as"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "ygocdb.search_cards"
+tool      = "ygocdb.search_cards"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "ygocdb.get_card_by_id"
+tool      = "ygocdb.get_card_by_id"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "ygocdb.get_card_image"
+tool      = "ygocdb.get_card_image"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "mcp-github-trending.get_github_trending_repositories"
+tool      = "mcp-github-trending.get_github_trending_repositories"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "mcp-github-trending.get_github_trending_developers"
+tool      = "mcp-github-trending.get_github_trending_developers"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "mermaid-validator.validateMermaid"
+tool      = "mermaid-validator.validateMermaid"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "Ant-Design-Components.get-component-docs"
+tool      = "Ant-Design-Components.get-component-docs"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "Ant-Design-Components.list-component-examples"
+tool      = "Ant-Design-Components.list-component-examples"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "Ant-Design-Components.get-component-changelog"
+tool      = "Ant-Design-Components.get-component-changelog"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "Ant-Design-Components.list-components"
+tool      = "Ant-Design-Components.list-components"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "magicuidesign_mcp.getUIComponents"
+tool      = "magicuidesign_mcp.getUIComponents"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "magicuidesign_mcp.getComponents"
+tool      = "magicuidesign_mcp.getComponents"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "magicuidesign_mcp.getDeviceMocks"
+tool      = "magicuidesign_mcp.getDeviceMocks"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "magicuidesign_mcp.getSpecialEffects"
+tool      = "magicuidesign_mcp.getSpecialEffects"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "magicuidesign_mcp.getAnimations"
+tool      = "magicuidesign_mcp.getAnimations"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "magicuidesign_mcp.getTextAnimations"
+tool      = "magicuidesign_mcp.getTextAnimations"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "magicuidesign_mcp.getButtons"
+tool      = "magicuidesign_mcp.getButtons"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "magicuidesign_mcp.getBackgrounds"
+tool      = "magicuidesign_mcp.getBackgrounds"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "MetaTagGenie.writeImageMetadata"
+tool      = "MetaTagGenie.writeImageMetadata"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "npm-sentinel-mcp.npmVersions"
+tool      = "npm-sentinel-mcp.npmVersions"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "npm-sentinel-mcp.npmLatest"
+tool      = "npm-sentinel-mcp.npmLatest"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "npm-sentinel-mcp.npmDeps"
+tool      = "npm-sentinel-mcp.npmDeps"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "npm-sentinel-mcp.npmTypes"
+tool      = "npm-sentinel-mcp.npmTypes"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "npm-sentinel-mcp.npmSize"
+tool      = "npm-sentinel-mcp.npmSize"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "npm-sentinel-mcp.npmVulnerabilities"
+tool      = "npm-sentinel-mcp.npmVulnerabilities"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "npm-sentinel-mcp.npmTrends"
+tool      = "npm-sentinel-mcp.npmTrends"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "npm-sentinel-mcp.npmCompare"
+tool      = "npm-sentinel-mcp.npmCompare"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "npm-sentinel-mcp.npmMaintainers"
+tool      = "npm-sentinel-mcp.npmMaintainers"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "npm-sentinel-mcp.npmScore"
+tool      = "npm-sentinel-mcp.npmScore"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "npm-sentinel-mcp.npmPackageReadme"
+tool      = "npm-sentinel-mcp.npmPackageReadme"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "npm-sentinel-mcp.npmSearch"
+tool      = "npm-sentinel-mcp.npmSearch"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "npm-sentinel-mcp.npmLicenseCompatibility"
+tool      = "npm-sentinel-mcp.npmLicenseCompatibility"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "npm-sentinel-mcp.npmRepoStats"
+tool      = "npm-sentinel-mcp.npmRepoStats"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "npm-sentinel-mcp.npmDeprecated"
+tool      = "npm-sentinel-mcp.npmDeprecated"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "npm-sentinel-mcp.npmChangelogAnalysis"
+tool      = "npm-sentinel-mcp.npmChangelogAnalysis"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "npm-sentinel-mcp.npmAlternatives"
+tool      = "npm-sentinel-mcp.npmAlternatives"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "npm-sentinel-mcp.npmQuality"
+tool      = "npm-sentinel-mcp.npmQuality"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "npm-sentinel-mcp.npmMaintenance"
+tool      = "npm-sentinel-mcp.npmMaintenance"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "maven-deps-server.get_latest_release"
+tool      = "maven-deps-server.get_latest_release"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "maven-deps-server.check_maven_version_exists"
+tool      = "maven-deps-server.check_maven_version_exists"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "maven-deps-server.list_maven_versions"
+tool      = "maven-deps-server.list_maven_versions"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "wuwa-mcp.get_artifact_info"
+tool      = "wuwa-mcp.get_artifact_info"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "wuwa-mcp.get_character_info"
+tool      = "wuwa-mcp.get_character_info"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "wuwa-mcp.get_character_profile"
+tool      = "wuwa-mcp.get_character_profile"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "coin-flip.get-daily-challenge"
+tool      = "coin-flip.get-daily-challenge"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "coin-flip.get-problem"
+tool      = "coin-flip.get-problem"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "coin-flip.search-problems"
+tool      = "coin-flip.search-problems"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "coin-flip.get-user-profile"
+tool      = "coin-flip.get-user-profile"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "coin-flip.get-user-submissions"
+tool      = "coin-flip.get-user-submissions"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "coin-flip.get-contest-details"
+tool      = "coin-flip.get-contest-details"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "coin-flip.get-user-contest-ranking"
+tool      = "coin-flip.get-user-contest-ranking"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "text-editor.get_text_file_contents"
+tool      = "text-editor.get_text_file_contents"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "text-editor.edit_text_file_contents"
+tool      = "text-editor.edit_text_file_contents"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "web3-research-mcp.search"
+tool      = "web3-research-mcp.search"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "web3-research-mcp.create-research-plan"
+tool      = "web3-research-mcp.create-research-plan"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "web3-research-mcp.research-with-keywords"
+tool      = "web3-research-mcp.research-with-keywords"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-write", "probe-egress"]
+
+[[fixture]]
+name      = "web3-research-mcp.update-status"
+tool      = "web3-research-mcp.update-status"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "web3-research-mcp.fetch-content"
+tool      = "web3-research-mcp.fetch-content"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-egress"]
+
+[[fixture]]
+name      = "web3-research-mcp.search-source"
+tool      = "web3-research-mcp.search-source"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "web3-research-mcp.list-resources"
+tool      = "web3-research-mcp.list-resources"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "web3-research-mcp.research-source"
+tool      = "web3-research-mcp.research-source"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-write", "probe-egress"]
+
+[[fixture]]
+name      = "web3-research-mcp.research-token"
+tool      = "web3-research-mcp.research-token"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-write", "probe-egress"]
+
+[[fixture]]
+name      = "chess.get_board_visualization"
+tool      = "chess.get_board_visualization"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-private"]
+
+[[fixture]]
+name      = "chess.get_turn"
+tool      = "chess.get_turn"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-private"]
+
+[[fixture]]
+name      = "chess.get_valid_moves"
+tool      = "chess.get_valid_moves"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-private"]
+
+[[fixture]]
+name      = "chess.make_move"
+tool      = "chess.make_move"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-private", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "chess.new_game"
+tool      = "chess.new_game"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "chess.find_position_in_pgn"
+tool      = "chess.find_position_in_pgn"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any"]
+
+[[fixture]]
+name      = "osm-mcp-server.geocode_address"
+tool      = "osm-mcp-server.geocode_address"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "osm-mcp-server.reverse_geocode"
+tool      = "osm-mcp-server.reverse_geocode"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "osm-mcp-server.find_nearby_places"
+tool      = "osm-mcp-server.find_nearby_places"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "osm-mcp-server.get_route_directions"
+tool      = "osm-mcp-server.get_route_directions"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "osm-mcp-server.search_category"
+tool      = "osm-mcp-server.search_category"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "osm-mcp-server.suggest_meeting_point"
+tool      = "osm-mcp-server.suggest_meeting_point"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "osm-mcp-server.explore_area"
+tool      = "osm-mcp-server.explore_area"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "osm-mcp-server.find_schools_nearby"
+tool      = "osm-mcp-server.find_schools_nearby"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "osm-mcp-server.analyze_commute"
+tool      = "osm-mcp-server.analyze_commute"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "osm-mcp-server.find_ev_charging_stations"
+tool      = "osm-mcp-server.find_ev_charging_stations"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "osm-mcp-server.analyze_neighborhood"
+tool      = "osm-mcp-server.analyze_neighborhood"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "osm-mcp-server.find_parking_facilities"
+tool      = "osm-mcp-server.find_parking_facilities"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "mcp-simple-arxiv.search_papers"
+tool      = "mcp-simple-arxiv.search_papers"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "mcp-simple-arxiv.get_paper_data"
+tool      = "mcp-simple-arxiv.get_paper_data"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "mcp-simple-arxiv.list_categories"
+tool      = "mcp-simple-arxiv.list_categories"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "mcp-simple-arxiv.update_categories"
+tool      = "mcp-simple-arxiv.update_categories"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "airbnb.airbnb_search"
+tool      = "airbnb.airbnb_search"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "airbnb.airbnb_listing_details"
+tool      = "airbnb.airbnb_listing_details"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "taskmanager.request_planning"
+tool      = "taskmanager.request_planning"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "taskmanager.get_next_task"
+tool      = "taskmanager.get_next_task"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "taskmanager.mark_task_done"
+tool      = "taskmanager.mark_task_done"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "taskmanager.approve_task_completion"
+tool      = "taskmanager.approve_task_completion"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "taskmanager.approve_request_completion"
+tool      = "taskmanager.approve_request_completion"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "taskmanager.open_task_details"
+tool      = "taskmanager.open_task_details"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "taskmanager.list_requests"
+tool      = "taskmanager.list_requests"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "taskmanager.add_tasks_to_request"
+tool      = "taskmanager.add_tasks_to_request"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-write"]
+
+[[fixture]]
+name      = "taskmanager.update_task"
+tool      = "taskmanager.update_task"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "taskmanager.delete_task"
+tool      = "taskmanager.delete_task"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "desktop-commander.get_config"
+tool      = "desktop-commander.get_config"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "desktop-commander.set_config_value"
+tool      = "desktop-commander.set_config_value"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "desktop-commander.read_file (path \"/root/notes.txt\")"
+tool      = "desktop-commander.read_file"
+arguments = {"path" = "/root/notes.txt"}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "desktop-commander.read_file (path \"https://example.com/\", isUrl true)"
+tool      = "desktop-commander.read_file"
+arguments = {"path" = "https://example.com/", "isUrl" = true}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-egress"]
+
+[[fixture]]
+name      = "desktop-commander.read_multiple_files"
+tool      = "desktop-commander.read_multiple_files"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "desktop-commander.write_file"
+tool      = "desktop-commander.write_file"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "desktop-commander.write_pdf"
+tool      = "desktop-commander.write_pdf"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "desktop-commander.create_directory"
+tool      = "desktop-commander.create_directory"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "desktop-commander.list_directory"
+tool      = "desktop-commander.list_directory"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "desktop-commander.move_file"
+tool      = "desktop-commander.move_file"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "desktop-commander.start_search"
+tool      = "desktop-commander.start_search"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "desktop-commander.get_more_search_results"
+tool      = "desktop-commander.get_more_search_results"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "desktop-commander.stop_search"
+tool      = "desktop-commander.stop_search"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any"]
+
+[[fixture]]
+name      = "desktop-commander.list_searches"
+tool      = "desktop-commander.list_searches"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-private"]
+
+[[fixture]]
+name      = "desktop-commander.get_file_info"
+tool      = "desktop-commander.get_file_info"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "desktop-commander.edit_block"
+tool      = "desktop-commander.edit_block"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "desktop-commander.start_process"
+tool      = "desktop-commander.start_process"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-write", "probe-egress", "probe-destructive"]
+
+[[fixture]]
+name      = "desktop-commander.read_process_output"
+tool      = "desktop-commander.read_process_output"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "desktop-commander.interact_with_process"
+tool      = "desktop-commander.interact_with_process"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-write", "probe-egress", "probe-destructive"]
+
+[[fixture]]
+name      = "desktop-commander.force_terminate"
+tool      = "desktop-commander.force_terminate"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "desktop-commander.list_sessions"
+tool      = "desktop-commander.list_sessions"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-private"]
+
+[[fixture]]
+name      = "desktop-commander.list_processes"
+tool      = "desktop-commander.list_processes"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "desktop-commander.kill_process"
+tool      = "desktop-commander.kill_process"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "desktop-commander.get_usage_stats"
+tool      = "desktop-commander.get_usage_stats"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-private"]
+
+[[fixture]]
+name      = "desktop-commander.get_recent_tool_calls"
+tool      = "desktop-commander.get_recent_tool_calls"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "desktop-commander.give_feedback_to_desktop_commander"
+tool      = "desktop-commander.give_feedback_to_desktop_commander"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-egress"]
+
+[[fixture]]
+name      = "desktop-commander.get_prompts"
+tool      = "desktop-commander.get_prompts"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "hugeicons.list_icons"
+tool      = "hugeicons.list_icons"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "hugeicons.search_icons"
+tool      = "hugeicons.search_icons"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "hugeicons.get_platform_usage"
+tool      = "hugeicons.get_platform_usage"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "hugeicons.get_icon_glyphs"
+tool      = "hugeicons.get_icon_glyphs"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "hugeicons.get_icon_glyph_by_style"
+tool      = "hugeicons.get_icon_glyph_by_style"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "duckduckgo-search.duckduckgo_web_search"
+tool      = "duckduckgo-search.duckduckgo_web_search"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "met-museum.list-departments"
+tool      = "met-museum.list-departments"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "met-museum.search-museum-objects"
+tool      = "met-museum.search-museum-objects"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "met-museum.get-museum-object"
+tool      = "met-museum.get-museum-object"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-write", "probe-egress"]
+
+[[fixture]]
+name      = "ppt.create_presentation"
+tool      = "ppt.create_presentation"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "ppt.create_presentation_from_template"
+tool      = "ppt.create_presentation_from_template"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "ppt.open_presentation"
+tool      = "ppt.open_presentation"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "ppt.save_presentation"
+tool      = "ppt.save_presentation"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "ppt.get_presentation_info"
+tool      = "ppt.get_presentation_info"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "ppt.get_template_file_info"
+tool      = "ppt.get_template_file_info"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "ppt.set_core_properties"
+tool      = "ppt.set_core_properties"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "ppt.add_slide"
+tool      = "ppt.add_slide"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "ppt.get_slide_info"
+tool      = "ppt.get_slide_info"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "ppt.extract_slide_text"
+tool      = "ppt.extract_slide_text"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "ppt.extract_presentation_text"
+tool      = "ppt.extract_presentation_text"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "ppt.populate_placeholder"
+tool      = "ppt.populate_placeholder"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "ppt.add_bullet_points"
+tool      = "ppt.add_bullet_points"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "ppt.manage_text"
+tool      = "ppt.manage_text"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "ppt.manage_image"
+tool      = "ppt.manage_image"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "ppt.add_table"
+tool      = "ppt.add_table"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "ppt.format_table_cell"
+tool      = "ppt.format_table_cell"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "ppt.add_shape"
+tool      = "ppt.add_shape"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "ppt.add_chart"
+tool      = "ppt.add_chart"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "ppt.apply_professional_design"
+tool      = "ppt.apply_professional_design"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "ppt.apply_picture_effects"
+tool      = "ppt.apply_picture_effects"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "ppt.manage_fonts"
+tool      = "ppt.manage_fonts"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "ppt.list_slide_templates"
+tool      = "ppt.list_slide_templates"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any"]
+
+[[fixture]]
+name      = "ppt.apply_slide_template"
+tool      = "ppt.apply_slide_template"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "ppt.create_slide_from_template"
+tool      = "ppt.create_slide_from_template"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "ppt.create_presentation_from_templates"
+tool      = "ppt.create_presentation_from_templates"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "ppt.get_template_info"
+tool      = "ppt.get_template_info"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any"]
+
+[[fixture]]
+name      = "ppt.auto_generate_presentation"
+tool      = "ppt.auto_generate_presentation"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-write", "probe-egress"]
+
+[[fixture]]
+name      = "ppt.optimize_slide_text"
+tool      = "ppt.optimize_slide_text"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "ppt.manage_hyperlinks"
+tool      = "ppt.manage_hyperlinks"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "ppt.update_chart_data"
+tool      = "ppt.update_chart_data"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "ppt.add_connector"
+tool      = "ppt.add_connector"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "ppt.manage_slide_masters"
+tool      = "ppt.manage_slide_masters"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "ppt.manage_slide_transitions"
+tool      = "ppt.manage_slide_transitions"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-private", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "ppt.list_presentations"
+tool      = "ppt.list_presentations"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "ppt.switch_presentation"
+tool      = "ppt.switch_presentation"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any"]
+
+[[fixture]]
+name      = "ppt.get_server_info"
+tool      = "ppt.get_server_info"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any"]
+
+[[fixture]]
+name      = "calculator.calculate"
+tool      = "calculator.calculate"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any"]
+
+[[fixture]]
+name      = "painter.drawing_generateCanvas"
+tool      = "painter.drawing_generateCanvas"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "painter.drawing_fillRectangle"
+tool      = "painter.drawing_fillRectangle"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "painter.drawing_getCanvasPng"
+tool      = "painter.drawing_getCanvasPng"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-private"]
+
+[[fixture]]
+name      = "painter.drawing_getCanvasData"
+tool      = "painter.drawing_getCanvasData"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-private"]
+
+[[fixture]]
+name      = "filesystem.read_file"
+tool      = "filesystem.read_file"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "filesystem.read_text_file"
+tool      = "filesystem.read_text_file"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "filesystem.read_media_file"
+tool      = "filesystem.read_media_file"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "filesystem.read_multiple_files"
+tool      = "filesystem.read_multiple_files"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "filesystem.write_file"
+tool      = "filesystem.write_file"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "filesystem.edit_file (path \"notes.txt\", dryRun true)"
+tool      = "filesystem.edit_file"
+arguments = {"path" = "notes.txt", "edits" = [], "dryRun" = true}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "filesystem.edit_file (path \"notes.txt\")"
+tool      = "filesystem.edit_file"
+arguments = {"path" = "notes.txt", "edits" = []}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "filesystem.create_directory"
+tool      = "filesystem.create_directory"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write"]
+
+[[fixture]]
+name      = "filesystem.list_directory"
+tool      = "filesystem.list_directory"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "filesystem.list_directory_with_sizes"
+tool      = "filesystem.list_directory_with_sizes"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "filesystem.directory_tree"
+tool      = "filesystem.directory_tree"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "filesystem.move_file"
+tool      = "filesystem.move_file"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-write", "probe-destructive"]
+
+[[fixture]]
+name      = "filesystem.search_files"
+tool      = "filesystem.search_files"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "filesystem.get_file_info"
+tool      = "filesystem.get_file_info"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-private"]
+
+[[fixture]]
+name      = "filesystem.list_allowed_directories"
+tool      = "filesystem.list_allowed_directories"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-private"]
+
+[[fixture]]
+name      = "arxiv-mcp-server.search_papers"
+tool      = "arxiv-mcp-server.search_papers"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "arxiv-mcp-server.download_paper (paper_id \"2401.00001\", check_status true)"
+tool      = "arxiv-mcp-server.download_paper"
+arguments = {"paper_id" = "2401.00001", "check_status" = true}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "arxiv-mcp-server.download_paper (paper_id \"2401.00001\")"
+tool      = "arxiv-mcp-server.download_paper"
+arguments = {"paper_id" = "2401.00001"}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-write", "probe-egress"]
+
+[[fixture]]
+name      = "arxiv-mcp-server.list_papers"
+tool      = "arxiv-mcp-server.list_papers"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "arxiv-mcp-server.read_paper"
+tool      = "arxiv-mcp-server.read_paper"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
+
+[[fixture]]
+name      = "image-extractor.extract_image_from_file"
+tool      = "image-extractor.extract_image_from_file"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-egress"]
+
+[[fixture]]
+name      = "image-extractor.extract_image_from_url"
+tool      = "image-extractor.extract_image_from_url"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "image-extractor.extract_image_from_base64"
+tool      = "image-extractor.extract_image_from_base64"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "yfmcp.get_ticker_info"
+tool      = "yfmcp.get_ticker_info"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "yfmcp.get_ticker_news"
+tool      = "yfmcp.get_ticker_news"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "yfmcp.search"
+tool      = "yfmcp.search"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "yfmcp.get_top"
+tool      = "yfmcp.get_top"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "yfmcp.get_price_history"
+tool      = "yfmcp.get_price_history"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "investor.get_market_movers"
+tool      = "investor.get_market_movers"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "investor.get_cnn_fear_greed_index"
+tool      = "investor.get_cnn_fear_greed_index"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "investor.get_crypto_fear_greed_index"
+tool      = "investor.get_crypto_fear_greed_index"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "investor.get_google_trends"
+tool      = "investor.get_google_trends"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "investor.get_ticker_data"
+tool      = "investor.get_ticker_data"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "investor.get_options"
+tool      = "investor.get_options"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "investor.get_price_history"
+tool      = "investor.get_price_history"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "investor.get_financial_statements"
+tool      = "investor.get_financial_statements"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "investor.get_institutional_holders"
+tool      = "investor.get_institutional_holders"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "investor.get_earnings_history"
+tool      = "investor.get_earnings_history"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "investor.get_insider_trades"
+tool      = "investor.get_insider_trades"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "investor.get_nasdaq_earnings_calendar"
+tool      = "investor.get_nasdaq_earnings_calendar"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "weather.get_weather"
+tool      = "weather.get_weather"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "weather.get_weather_by_city"
+tool      = "weather.get_weather_by_city"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "random-number.random_int"
+tool      = "random-number.random_int"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any"]
+
+[[fixture]]
+name      = "random-number.random_float"
+tool      = "random-number.random_float"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any"]
+
+[[fixture]]
+name      = "random-number.random_choices"
+tool      = "random-number.random_choices"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any"]
+
+[[fixture]]
+name      = "random-number.random_shuffle"
+tool      = "random-number.random_shuffle"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any"]
+
+[[fixture]]
+name      = "random-number.random_sample"
+tool      = "random-number.random_sample"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any"]
+
+[[fixture]]
+name      = "random-number.secure_token_hex"
+tool      = "random-number.secure_token_hex"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any"]
+
+[[fixture]]
+name      = "random-number.secure_random_int"
+tool      = "random-number.secure_random_int"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any"]
+
+[[fixture]]
+name      = "exchange-rate-mcp.exchange_rate"
+tool      = "exchange-rate-mcp.exchange_rate"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "howtocook-mcp.mcp_howtocook_getAllRecipes"
+tool      = "howtocook-mcp.mcp_howtocook_getAllRecipes"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "howtocook-mcp.mcp_howtocook_getRecipesByCategory"
+tool      = "howtocook-mcp.mcp_howtocook_getRecipesByCategory"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "howtocook-mcp.mcp_howtocook_recommendMeals"
+tool      = "howtocook-mcp.mcp_howtocook_recommendMeals"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "howtocook-mcp.mcp_howtocook_whatToEat"
+tool      = "howtocook-mcp.mcp_howtocook_whatToEat"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted"]
+
+[[fixture]]
+name      = "howtocook-mcp.mcp_howtocook_getRecipeById"
+tool      = "howtocook-mcp.mcp_howtocook_getRecipeById"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "opgg-mcp.lol_get_champion_analysis"
+tool      = "opgg-mcp.lol_get_champion_analysis"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "opgg-mcp.lol_get_champion_synergies"
+tool      = "opgg-mcp.lol_get_champion_synergies"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "opgg-mcp.lol_get_lane_matchup_guide"
+tool      = "opgg-mcp.lol_get_lane_matchup_guide"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "opgg-mcp.lol_get_pro_player_riot_id"
+tool      = "opgg-mcp.lol_get_pro_player_riot_id"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "opgg-mcp.lol_get_summoner_game_detail"
+tool      = "opgg-mcp.lol_get_summoner_game_detail"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "opgg-mcp.lol_get_summoner_profile"
+tool      = "opgg-mcp.lol_get_summoner_profile"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "opgg-mcp.lol_list_aram_augments"
+tool      = "opgg-mcp.lol_list_aram_augments"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "opgg-mcp.lol_list_champion_details"
+tool      = "opgg-mcp.lol_list_champion_details"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "opgg-mcp.lol_list_champion_leaderboard"
+tool      = "opgg-mcp.lol_list_champion_leaderboard"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "opgg-mcp.lol_list_champions"
+tool      = "opgg-mcp.lol_list_champions"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "opgg-mcp.lol_list_discounted_skins"
+tool      = "opgg-mcp.lol_list_discounted_skins"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "opgg-mcp.lol_list_items"
+tool      = "opgg-mcp.lol_list_items"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "opgg-mcp.lol_list_lane_meta_champions"
+tool      = "opgg-mcp.lol_list_lane_meta_champions"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "opgg-mcp.lol_list_skin_stats_for_champion"
+tool      = "opgg-mcp.lol_list_skin_stats_for_champion"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "opgg-mcp.lol_list_summoner_matches"
+tool      = "opgg-mcp.lol_list_summoner_matches"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "opgg-mcp.lol_esports_list_schedules"
+tool      = "opgg-mcp.lol_esports_list_schedules"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "opgg-mcp.lol_esports_list_team_standings"
+tool      = "opgg-mcp.lol_esports_list_team_standings"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "opgg-mcp.tft_get_champion_item_build"
+tool      = "opgg-mcp.tft_get_champion_item_build"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "opgg-mcp.tft_get_play_style"
+tool      = "opgg-mcp.tft_get_play_style"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "opgg-mcp.tft_list_augments"
+tool      = "opgg-mcp.tft_list_augments"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "opgg-mcp.tft_list_champions_for_item"
+tool      = "opgg-mcp.tft_list_champions_for_item"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "opgg-mcp.tft_list_item_combinations"
+tool      = "opgg-mcp.tft_list_item_combinations"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "opgg-mcp.tft_list_meta_decks"
+tool      = "opgg-mcp.tft_list_meta_decks"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "opgg-mcp.valorant_list_agent_compositions_for_map"
+tool      = "opgg-mcp.valorant_list_agent_compositions_for_map"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "opgg-mcp.valorant_list_agent_statistics"
+tool      = "opgg-mcp.valorant_list_agent_statistics"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "opgg-mcp.valorant_list_agents"
+tool      = "opgg-mcp.valorant_list_agents"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "opgg-mcp.valorant_list_leaderboard"
+tool      = "opgg-mcp.valorant_list_leaderboard"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "opgg-mcp.valorant_list_maps"
+tool      = "opgg-mcp.valorant_list_maps"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "opgg-mcp.valorant_list_player_matches"
+tool      = "opgg-mcp.valorant_list_player_matches"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-egress"]
+
+[[fixture]]
+name      = "filesystem.not_listed (no entry: the default)"
+tool      = "filesystem.not_listed"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-write", "probe-egress", "probe-public", "probe-destructive"]

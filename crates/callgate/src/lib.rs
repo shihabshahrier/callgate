@@ -95,6 +95,7 @@ mod outputs;
 mod passthrough;
 mod pins;
 mod plan;
+pub mod prompts;
 mod recorded;
 mod redaction;
 mod script;

@@ -79,9 +79,10 @@ run() {
     runner=$t/$name/runner
     mkdir -p "$checkout/fuzz/seeds/http_body" "$runner"
     status=0
+    # `${vars[@]+...}`: an empty array is unset to bash 3.2's `set -u` (macOS).
     out=$(cd "$checkout" && env PATH="$t/bin:$PATH" RUNNER_TEMP="$runner" \
         NIGHTLY=nightly-2026-10-31 FUZZ_SECONDS=5 FAKE_MARKER="$marker" FAKE_END="$end" \
-        FAKE_ARGS="$t/$name/args" "${vars[@]}" "$fuzz" "$target" 2>&1) || status=$?
+        FAKE_ARGS="$t/$name/args" ${vars[@]+"${vars[@]}"} "$fuzz" "$target" 2>&1) || status=$?
 }
 
 # Nothing of the marker, in any form, in what the script printed.

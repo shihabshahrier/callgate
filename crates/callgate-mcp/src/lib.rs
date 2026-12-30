@@ -13,6 +13,7 @@ mod child;
 mod connection;
 mod dispatcher;
 mod error;
+mod finite;
 mod front;
 mod group;
 mod http;
@@ -33,6 +34,7 @@ pub use dispatcher::{
     Answer, Dispatcher, Listed, NOT_PASSED_ON, Page, TtlHint, inheritable, page_of,
 };
 pub use error::DispatchError;
+pub use finite::parsed_refusal;
 pub use front::{
     CONVERSATION_HEADER, CONVERSATION_META_KEY, CallContext, ClientAsk, Conversation,
     ConversationSource, FrontEnd, FrontEndError, HTTP_PATH, HttpFrontEnd, InputSender,
@@ -49,7 +51,12 @@ pub use http::{BoundedBody, read_sse_events};
 pub use keys::{
     KeyScan, MAX_NESTING, Refusal, is_refused_answer, refusal, refuse_lines, repeated_key,
 };
-pub use line::scan_lines as scan_stdio_lines;
+// TRU-003's fuzz target `stdio_line_scan` scans lines as the reader does.
+#[doc(hidden)]
+pub use line::{
+    ScannedLines as ScannedStdioLines, keeps_id as stdio_scan_keeps_id,
+    scan_lines as scan_stdio_lines,
+};
 pub use listing::{ListingLimits, MAX_MESSAGE_BYTES};
 // TRU-003's fuzz target `tools_list_pages` counts pages as listings do.
 #[doc(hidden)]
