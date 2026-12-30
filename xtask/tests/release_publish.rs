@@ -125,6 +125,23 @@ fn text(path: &Path) -> &str {
     path.to_str().expect("text")
 }
 
+/// `sha512-<base64>`, as npm says it.
+fn integrity(path: &Path) -> String {
+    let output = Command::new("python3")
+        .args(["-I", "-c"])
+        .arg(
+            "import base64,hashlib,sys;d=hashlib.sha512(open(sys.argv[1],'rb').read()).digest();\
+             print('sha512-'+base64.b64encode(d).decode())",
+        )
+        .arg(path)
+        .output()
+        .expect("python3");
+    String::from_utf8(output.stdout)
+        .expect("text")
+        .trim()
+        .to_owned()
+}
+
 fn sha256(path: &Path) -> String {
     let output = Command::new("python3")
         .args(["-I", "-c"])
@@ -392,6 +409,37 @@ fn holds(world: &World, registry: &str, name: &str, digest: &str, yanked: bool) 
     world.set(&state);
 }
 
+/// The same for npm: a file it holds with other bytes, whichever it is, stops
+/// the release before anything goes out, and stays as it was.
+#[test]
+fn tru_004_another_package_of_ours_on_npm_stops_the_release() {
+    let names = World::new().list("npm");
+    for name in &names {
+        let package = name
+            .trim_end_matches(&format!("-{VERSION}.tgz"))
+            .replace("shahriar-labs-", "@shahriar-labs%2f");
+        let url = format!("https://registry.npmjs.org/{package}/{VERSION}");
+        let world = World::new();
+        fs::write(world.at("other"), "other bytes").expect("write");
+        let ours = integrity(&world.file("npm", name));
+        let theirs = integrity(&world.at("other"));
+        for (integrity, expected) in [(theirs, 1), (ours, 0)] {
+            let world = World::new();
+            let body = json!({"version": VERSION, "dist": {"integrity": integrity}}).to_string();
+            world.with("held", json!({ url.as_str(): body }));
+            let output = world.release("publish", "npm", &[]);
+            assert_eq!(code(&output), Some(expected), "{name}: {}", said(&output));
+            assert_eq!(world.state()["held"][&url], body, "{name} was overwritten");
+            if expected == 1 {
+                assert!(said(&output).contains(name.as_str()), "{}", said(&output));
+                assert_eq!(world.log(), Vec::<String>::new(), "{name}");
+            } else {
+                assert_eq!(world.uploaded().len(), names.len() - 1, "{name}");
+            }
+        }
+    }
+}
+
 /// Point 4: the version is there with other bytes, so nothing goes out.
 #[test]
 fn tru_004_another_file_under_our_name_stops_the_release() {
@@ -415,6 +463,7 @@ fn tru_004_another_file_under_our_name_stops_the_release() {
             let ours = sha256(&world.file(registry, &name));
             let digest = if digest.is_empty() { &ours } else { &digest };
             holds(&world, registry, &name, digest, yanked);
+            let before = world.state();
             let out = out(&world);
             let more: &[&str] = if registry == "pypi" {
                 &["--out", &out]
@@ -427,6 +476,7 @@ fn tru_004_another_file_under_our_name_stops_the_release() {
             if expected == 1 {
                 assert!(said(&output).contains(&name), "{what}");
                 assert_eq!(world.log(), Vec::<String>::new(), "{what}");
+                assert_eq!(world.state(), before, "{what}: it was changed");
             } else {
                 assert!(!world.uploaded().contains(&name), "{what}");
             }
