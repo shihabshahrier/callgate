@@ -1309,14 +1309,20 @@ mod tests {
 
     /// TRU-003 (#756): what the check answers when the cause is missing, each
     /// way, with exact words: a text with no number a 32-bit float cannot
-    /// hold, one still refused with those numbers made `1.5`, and a refusal
-    /// only callgate's scan gives.
+    /// hold (one in a string is not a number, after an escaped quote too),
+    /// one still refused with those numbers made `1.5`, and a refusal only
+    /// callgate's scan gives.
     #[test]
     fn tru_003_the_check_says_which_part_of_the_cause_is_missing() {
         let finite = r#"{"jsonrpc":"2.0","id":1,"result":{"model":"m","role":"assistant","content":{"type":"text","text":"t","annotations":{"priority":0.5}}}}"#;
         let every = |_: &Value| Some(Refusal::NotFinite);
         assert_eq!(
             holds(finite, true, &Refusal::NotFinite, &every),
+            Err(NO_WIDE_NUMBER)
+        );
+        let strings = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"a","arguments":{"s":"1e39","t":"a\"1e39 \\","u":"\\\"-1e39"}}}"#;
+        assert_eq!(
+            holds(strings, true, &Refusal::NotFinite, &every),
             Err(NO_WIDE_NUMBER)
         );
         let wide = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"a","arguments":{"n":1e39}}}"#;
