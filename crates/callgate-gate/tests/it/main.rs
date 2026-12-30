@@ -21,6 +21,7 @@ mod conversation_taint;
 mod grant_asking;
 mod grant_offers;
 mod protected_dirs;
+mod protected_forms;
 mod protected_readers;
 mod run_taint;
 mod source_paths;
