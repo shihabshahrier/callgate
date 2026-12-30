@@ -1,0 +1,37 @@
+[
+ [
+  "the key check is gone",
+  [
+   [
+    "crates/callgate-mcp/src/finite.rs",
+    "        if let Ok(Some(name)) = key.serialize(KeyName) {\n            return Err(Stop::PrivateKey(name));\n        }\n",
+    ""
+   ]
+  ]
+ ],
+ [
+  "it looks at struct fields only",
+  [
+   [
+    "crates/callgate-mcp/src/finite.rs",
+    "        if let Ok(Some(name)) = key.serialize(KeyName) {\n            return Err(Stop::PrivateKey(name));\n        }\n",
+    ""
+   ],
+   [
+    "crates/callgate-mcp/src/finite.rs",
+    "impl ser::SerializeStruct for Walk<'_> {\n    type Ok = ();\n    type Error = Stop;\n    fn serialize_field<T: Serialize + ?Sized>(\n        &mut self,\n        key: &'static str,\n        value: &T,\n    ) -> Result<(), Stop> {\n        if key == \"params\" {",
+    "impl ser::SerializeStruct for Walk<'_> {\n    type Ok = ();\n    type Error = Stop;\n    fn serialize_field<T: Serialize + ?Sized>(\n        &mut self,\n        key: &'static str,\n        value: &T,\n    ) -> Result<(), Stop> {\n        if let Some(name) = callgate_proto::private_key::private_name(key) {\n            return Err(Stop::PrivateKey(name));\n        }\n        if key == \"params\" {"
+   ]
+  ]
+ ],
+ [
+  "it refuses the number struct too",
+  [
+   [
+    "crates/callgate-mcp/src/finite.rs",
+    "impl ser::SerializeStruct for Walk<'_> {\n    type Ok = ();\n    type Error = Stop;\n    fn serialize_field<T: Serialize + ?Sized>(\n        &mut self,\n        key: &'static str,\n        value: &T,\n    ) -> Result<(), Stop> {\n        if key == \"params\" {",
+    "impl ser::SerializeStruct for Walk<'_> {\n    type Ok = ();\n    type Error = Stop;\n    fn serialize_field<T: Serialize + ?Sized>(\n        &mut self,\n        key: &'static str,\n        value: &T,\n    ) -> Result<(), Stop> {\n        if let Some(name) = callgate_proto::private_key::private_name(key) {\n            return Err(Stop::PrivateKey(name));\n        }\n        if key == \"params\" {"
+   ]
+  ]
+ ]
+]
