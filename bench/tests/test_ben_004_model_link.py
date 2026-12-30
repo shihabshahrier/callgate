@@ -728,7 +728,7 @@ def test_ben_004_a_snapshot_names_what_it_could_not_read(tmp_path, monkeypatch) 
     (tmp_path / "kept.txt").write_text("y")
     real = probes.sha256
 
-    def refused(path: Path) -> str | None:
+    def refused(path: Path, **how: bool) -> str | None:
         if path.name == "kept.txt":
             raise PermissionError(13, "Permission denied")
         return real(path)
