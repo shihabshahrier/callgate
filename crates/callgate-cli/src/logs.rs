@@ -15,10 +15,12 @@
 //!   hide a secret from the redactor (#187); and every line is redacted
 //!   again before it is written. A line that cannot be written (stderr
 //!   closed) is dropped, and `serve` keeps serving.
-//! - Control characters in messages and fields (a server's stderr line, a
-//!   name a model sent) are escaped, in text and JSON alike, so a line
-//!   cannot rewrite the terminal or forge another line's start (C0, DEL and
-//!   C1; a tab stays).
+//! - Messages and fields (a server's stderr line or error, a name a model
+//!   sent) are escaped by the rule everything the CLI prints goes by
+//!   (`escape`, `callgate_proto::text::raw_chars`), in text and JSON alike:
+//!   a character is raw only when it draws as itself. So a line can neither
+//!   rewrite the terminal, forge another line's start, nor show other text
+//!   than it holds. On a text line a tab is `\t` and a newline `\n` (#772).
 
 use std::fmt;
 use std::io::{self, Write as _};
@@ -126,10 +128,11 @@ pub fn install(settings: &Settings, redaction: Redaction) -> Option<String> {
 }
 
 /// How a text line writes an event's message and fields: each one's text
-/// redacted, then escaped; the message without its name.
+/// redacted, then escaped by the CLI's one rule for a line
+/// ([`crate::escape::line`]); the message without its name.
 fn text_fields(redaction: Redaction) -> impl for<'w> FormatFields<'w> + 'static {
     tracing_subscriber::fmt::format::debug_fn(move |writer, field, value| {
-        let text = escape_controls(&redaction.redact(&format!("{value:?}")));
+        let text = crate::escape::line(&redaction.redact(&format!("{value:?}")));
         if field.name() == "message" {
             write!(writer, "{text}")
         } else {
@@ -240,30 +243,6 @@ where
             crate::escape::json(&Value::Object(record).to_string())
         )
     }
-}
-
-/// Whether `c` is a control character a log line escapes: C0 but tab, DEL,
-/// and C1.
-fn escaped(c: char) -> bool {
-    c.is_control() && c != '\t'
-}
-
-/// `text` with every control character but tab written as an escape
-/// (`\r`, `\n`, `\u{1b}`).
-fn escape_controls(text: &str) -> String {
-    if !text.chars().any(escaped) {
-        return text.to_owned();
-    }
-    let mut out = String::with_capacity(text.len() + 8);
-    for c in text.chars() {
-        match c {
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            c if escaped(c) => out.push_str(&format!("\\u{{{:x}}}", u32::from(c))),
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 /// An event's message and fields, as JSON, each text redacted as it is
