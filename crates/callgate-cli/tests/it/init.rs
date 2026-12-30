@@ -8648,9 +8648,10 @@ fn con_002_a_files_variables_expand_within_a_client_files_bound() {
     assert!(!result.stderr.contains(&value[..64]), "the value is shown");
 }
 
-/// CON-002: what `init` holds as secrets from one client file (each literal
-/// value of 4 characters or more, and each header value) is bounded in all,
-/// at 1 MiB: past it, `init` refuses the file, naming it and no value.
+/// CON-002: what `init` holds as secrets (each literal value of 4
+/// characters or more, and each header value) is bounded in all, at 1 MiB
+/// for the whole run (`..._bounded_over_the_run`); here one client file
+/// passes it alone, and `init` refuses it, naming it and no value.
 #[test]
 fn con_002_the_values_init_keeps_as_secrets_from_a_file_are_bounded() {
     let machine = Machine::new();

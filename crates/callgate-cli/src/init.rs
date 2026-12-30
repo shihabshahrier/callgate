@@ -3169,8 +3169,12 @@ mod tests {
     /// it until someone has decided that it does not print (the architect's
     /// 6561248829, point 3, and 6561566842, finding 1):
     /// - every macro it uses is on `MACROS`;
-    /// - every `crate::` path, and every name in `use crate::{…}`, is on
-    ///   `ITEMS`;
+    /// - every `crate` is `crate::` and a name on `ITEMS`, or `crate::{…}`
+    ///   closed on the same line with only names on `ITEMS`, or the
+    ///   visibility `pub(crate)`; what the row cannot read this way fails it
+    ///   (the architect's 6562748336);
+    /// - the word `super` does not stand in `init.rs`, nor `super::super` in
+    ///   the files of `init/`;
     /// - the words `stdout` and `stderr` do not stand in it at all;
     /// - `io::Write` is named in `init.rs` alone, and `write!` and
     ///   `writeln!` write into a plain local name.
@@ -3230,25 +3234,57 @@ mod tests {
                         ));
                     }
                 }
-                // The CLI's own items.
-                for (start, _) in code.match_indices("crate::") {
-                    let rest = &code[start + "crate::".len()..];
-                    let names: Vec<&str> = match rest.strip_prefix('{') {
-                        Some(list) => list
-                            .split('}')
-                            .next()
-                            .unwrap_or_default()
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|name| !name.is_empty())
-                            .collect(),
-                        None => vec![rest.split(|c: char| !word(c)).next().unwrap_or_default()],
+                // The CLI's own items, by their spelling: every `crate` is
+                // `crate::` and an allowed name, or `crate::{…}` closed on
+                // the same line with only allowed names; anything else
+                // (a group over lines, `crate as`, `crate::*`) the row
+                // cannot read, and fails.
+                for (start, _) in code.match_indices("crate") {
+                    let before = code[..start].chars().next_back();
+                    let rest = &code[start + "crate".len()..];
+                    if before.is_some_and(word) || rest.starts_with(word) {
+                        continue;
+                    }
+                    // `pub(crate)`, a visibility, names no item of the CLI.
+                    if code[..start].ends_with("pub(") && rest.starts_with(')') {
+                        continue;
+                    }
+                    let allowed = if let Some(list) = rest.strip_prefix("::{") {
+                        list.split_once('}').is_some_and(|(names, _)| {
+                            names
+                                .split(',')
+                                .map(str::trim)
+                                .filter(|name| !name.is_empty())
+                                .all(|name| ITEMS.contains(&name))
+                        })
+                    } else if let Some(path) = rest.strip_prefix("::") {
+                        ITEMS.contains(&path.split(|c: char| !word(c)).next().unwrap_or_default())
+                    } else {
+                        false
                     };
-                    for name in names.into_iter().filter(|name| !ITEMS.contains(name)) {
-                        fail(format!(
-                            "names `crate::{name}`, which this row does not allow: decide first \
-                             whether it prints, and add it to ITEMS only if it does not"
-                        ));
+                    if !allowed {
+                        fail(
+                            "names `crate` in a way this row does not allow: put a `use` of the \
+                             CLI's items on one line, and decide first whether a new item \
+                             prints, adding it to ITEMS only if it does not"
+                                .to_owned(),
+                        );
+                    }
+                }
+                // `super`: in init.rs the crate's root, and `super::super` in
+                // the files of init/.
+                for (start, _) in code.match_indices("super") {
+                    let before = code[..start].chars().next_back();
+                    let rest = &code[start + "super".len()..];
+                    if before.is_some_and(word) || rest.starts_with(word) {
+                        continue;
+                    }
+                    if main || rest.starts_with("::super") {
+                        fail(
+                            "names the crate's root by `super`: name it as `crate::` and an \
+                             allowed item"
+                                .to_owned(),
+                        );
                     }
                 }
                 // `stdout` and `stderr`, as words.
