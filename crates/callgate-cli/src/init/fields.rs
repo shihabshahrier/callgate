@@ -60,11 +60,15 @@ impl<'a> Expansion<'a> {
         server: &str,
         what: &str,
     ) -> Result<(), Failure> {
-        let file = self
-            .file
-            .map(|file| format!(" in {}", file.display()))
-            .unwrap_or_default();
+        // The file's path is written only into a refusal: a piece that is
+        // added costs no allocation for it.
+        let file = || {
+            self.file
+                .map(|file| format!(" in {}", file.display()))
+                .unwrap_or_default()
+        };
         if out.len().saturating_add(piece.len()) > super::MAX_TEXT {
+            let file = file();
             return Err(Failure::server(format!(
                 "`{what}` of server `{server}`{file} comes to more than 64 KiB once its variables \
                  are expanded, so callgate init left the file as it is"
@@ -75,6 +79,7 @@ impl<'a> Expansion<'a> {
             .get()
             .saturating_add(u64::try_from(piece.len()).unwrap_or(u64::MAX));
         if total > super::MAX_CLIENT_FILE {
+            let file = file();
             return Err(Failure::client_file(format!(
                 "the text the variables of the servers{file} expand to comes to more than 64 MiB, \
                  the bound of a client file, so callgate init left the file as it is"
