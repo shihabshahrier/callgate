@@ -8495,13 +8495,24 @@ fn con_002_init_prints_no_control_character_a_client_file_holds() {
                     assert!(raw.is_empty(), "{case}: {stream} holds {raw:?}:\n{text}");
                 }
                 let both = format!("{}{}", result.stdout, result.stderr);
+                // The names as `escape::line` writes them.
+                let name = callgate_proto::text::escape_untrusted(TERMINAL_NAME, false);
+                let key = callgate_proto::text::escape_untrusted(TERMINAL_KEY, false);
                 if matches!(terminal, Terminal::Name) && ["codex", "goose"].contains(&client) {
+                    let warning = result
+                        .stderr
+                        .lines()
+                        .find(|line| line.contains("which limits the tools the model gets"));
                     assert!(
-                        result
-                            .stderr
-                            .contains("which limits the tools the model gets"),
-                        "{case}: no warning names the server:\n{}",
+                        warning.is_some_and(|line| line.contains(&name)),
+                        "{case}: no warning's own line names the server, escaped:\n{}",
                         result.stderr
+                    );
+                }
+                if matches!(terminal, Terminal::Key) {
+                    assert!(
+                        both.contains(&key),
+                        "{case}: the variable's name is not printed, escaped:\n{both}"
                     );
                 }
                 assert!(
