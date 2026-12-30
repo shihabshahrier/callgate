@@ -1450,4 +1450,92 @@ mod tests {
             Err(CHANGED_KIND)
         );
     }
+
+    /// TRU-003 (#756, finding 1 of 8219602789 on #767, as 8219876430 rules):
+    /// a refusal for a key the parse made holds only under serde_json's
+    /// number key. The text holds a number and the same number as a string,
+    /// and a stand-in refuses it for a made key whatever it holds: no key of
+    /// its writing is the number key, so it is not held.
+    #[test]
+    fn tru_003_a_made_key_is_held_only_under_the_number_key() {
+        let text = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"a","arguments":{"n":7.5,"s":"7.5"}}}"#;
+        let made = |_: &Value| Some(Refusal::PrivateKey(NUMBER));
+        assert_eq!(parsed_refusal(&client(text)), None);
+        assert_eq!(
+            holds(text, true, &Refusal::PrivateKey(NUMBER), &made),
+            Err(NO_MADE_KEY)
+        );
+    }
+
+    /// TRU-003 (#756, finding 2 of 8219602789 on #767, as 8219876430 rules):
+    /// every number a 32-bit float cannot hold is made 1.5, not only the
+    /// first. A tool result with two of them is refused for a float that is
+    /// not finite, and holds.
+    #[test]
+    fn tru_003_every_wide_number_is_made_1_5() {
+        let text = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"t","annotations":{"priority":1e39}},{"type":"text","text":"t","annotations":{"priority":-1e40}}]}}"#;
+        assert_eq!(parsed_refusal(&server(text)), Some(Refusal::NotFinite));
+        assert_eq!(holds_for_callgate(text, false, &Refusal::NotFinite), Ok(()));
+    }
+
+    /// TRU-003 (#756, finding 3 of 8219602789 on #767, as 8219876430 rules):
+    /// a wide number is made 1.5 whole, with its `+`, its capital `E` and
+    /// its point. A tool result with each spelling is refused for a float
+    /// that is not finite, and holds.
+    #[test]
+    fn tru_003_a_wide_number_is_made_1_5_whole_in_each_spelling() {
+        for number in ["1e+39", "1E39", "1E+39", "1.0e39", "-1.5E+40"] {
+            let text = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"result":{{"content":[{{"type":"text","text":"t","annotations":{{"priority":{number}}}}}]}}}}"#
+            );
+            assert_eq!(
+                parsed_refusal(&server(&text)),
+                Some(Refusal::NotFinite),
+                "{number}"
+            );
+            assert_eq!(
+                holds_for_callgate(&text, false, &Refusal::NotFinite),
+                Ok(()),
+                "{number}"
+            );
+        }
+    }
+
+    /// TRU-003 (#756, finding 4 of 8219602789 on #767, as 8219876430 rules):
+    /// the kind of one of rmcp's messages is its JSON-RPC kind and the
+    /// variant of rmcp's request, answer or notification it was read as.
+    /// Two requests, two answers and two notifications, each pair of one
+    /// JSON-RPC kind, are of different kinds.
+    #[test]
+    fn tru_003_rmcp_messages_of_one_json_rpc_kind_differ_by_variant() {
+        let sampling = server(
+            r#"{"jsonrpc":"2.0","id":1,"method":"sampling/createMessage","params":{"messages":[],"maxTokens":1}}"#,
+        );
+        let ping = server(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#);
+        assert!(sampling.kind().0 == ping.kind().0, "both are requests");
+        assert!(
+            sampling.kind() != ping.kind(),
+            "a sampling request and a ping"
+        );
+        let sampled = client(
+            r#"{"jsonrpc":"2.0","id":1,"result":{"model":"m","role":"assistant","content":{"type":"text","text":"t"}}}"#,
+        );
+        let roots = client(r#"{"jsonrpc":"2.0","id":2,"result":{"roots":[]}}"#);
+        assert!(sampled.kind().0 == roots.kind().0, "both are answers");
+        assert!(
+            sampled.kind() != roots.kind(),
+            "a sampling answer and a roots list"
+        );
+        let initialized = client(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+        let roots_changed =
+            client(r#"{"jsonrpc":"2.0","method":"notifications/roots/list_changed"}"#);
+        assert!(
+            initialized.kind().0 == roots_changed.kind().0,
+            "both are notifications"
+        );
+        assert!(
+            initialized.kind() != roots_changed.kind(),
+            "initialized and the roots list changed"
+        );
+    }
 }
