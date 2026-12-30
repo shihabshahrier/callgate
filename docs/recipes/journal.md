@@ -60,7 +60,7 @@ callgate runs show <RUN>
 
 `runs show` prints the run in full: its script, each call with its arguments, the gate's decision and the rules behind it, the result, the output and the status. A prefix of the id of 6 characters or more is enough.
 
-The run's entries are chained: each holds the hash of the one before. `runs show` checks the chain of the run it shows. If an entry was changed, or one is missing, it still prints the run, says where the chain breaks and why, and exits 1. The chain is not keyed, so it shows an entry edited, removed, reordered or inserted by someone who did not chain the run again; whoever can write the store can rewrite a run and chain it anew, and that it does not show ([threat model](../security/threat-model.md#b5-store)).
+The run's entries are chained: each holds the hash of the one before. `runs show` checks the chain of the run it shows. If an entry was changed, or one is missing from the middle, it still prints the run, says where the chain breaks and why, and exits 1. The chain is not keyed, so it shows an entry edited, reordered, inserted or removed from the middle by someone who did not chain the run again. It does not show a run cut at its end, whose entries left are an intact, shorter chain, nor a run that whoever can write the store rewrote and chained anew ([threat model](../security/threat-model.md#b5-store)).
 
 ## Replay
 

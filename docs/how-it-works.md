@@ -71,7 +71,7 @@ The design: [gate.md](architecture/gate.md#approvals).
 
 ## The journal
 
-callgate records every run, call, decision and approval in a journal on your machine, a SQLite file, before and after each call, with each result's hash. A script's results themselves are kept when approvals are in use, or when `[journal] record_results` is set (it is off by default). The entries are chained by hashes, so an entry edited, removed, reordered or inserted breaks its run's chain. The chain is not keyed: whoever can write the store can rewrite a run and chain it again ([threat model](security/threat-model.md#b5-store)).
+callgate records every run, call, decision and approval in a journal on your machine, a SQLite file, before and after each call, with each result's hash. A script's results themselves are kept when approvals are in use, or when `[journal] record_results` is set (it is off by default). The entries are chained by hashes, so an entry edited, reordered, inserted or removed from the middle breaks its run's chain. The chain is not keyed: whoever can write the store can cut a run at its end, which leaves an intact, shorter chain, or rewrite a run and chain it again ([threat model](security/threat-model.md#b5-store)).
 
 - `callgate runs list` and `callgate runs show <ID>` read it, and `runs show` checks the run's chain.
 - A script's run whose results were kept can be replayed against them, with no server started: `callgate replay <RUN>`.
