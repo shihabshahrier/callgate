@@ -28,7 +28,9 @@ fail() {
 # names it otherwise); plain (exit 1, no file). FAKE_SEED and FAKE_RUNS are
 # what it says of its seed and its runs. With FAKE_DICT set, its last lines
 # are the dictionary block libFuzzer prints after a run that found new
-# inputs (#753).
+# inputs (#753). With FAKE_INPUT_LINE set, a crash also prints that line
+# after its last status line, as libFuzzer prints a crashing input: bytes 32
+# to 126 as they are, every other byte escaped, so never a tab.
 mkdir -p "$t/bin"
 cat > "$t/bin/cargo" << 'FAKE'
 #!/usr/bin/env bash
@@ -62,6 +64,9 @@ case $FAKE_END in
         file=${FAKE_FILE:-$FAKE_END-0123abcd}
         mkdir -p "fuzz/artifacts/$target"
         printf '%s' "$FAKE_MARKER" > "fuzz/artifacts/$target/$file"
+        if [ -n "${FAKE_INPUT_LINE:-}" ]; then
+            printf '%s\n' "$FAKE_INPUT_LINE" >&2
+        fi
         echo "artifact_prefix='./'; Test unit written to ./fuzz/artifacts/$target/$file" >&2
         printf '0x%s,\n' "$(printf '%s' "$FAKE_MARKER" | od -An -tx1 | tr -d ' \n')" >&2
         echo "Base64: $(printf '%s' "$FAKE_MARKER" | base64)" >&2
@@ -133,6 +138,14 @@ for kind in crash oom timeout leak; do
     [ "$out" = "fuzz http_body: $kind, 1234 runs, seed 4242" ] || fail "$kind: printed '$out'"
     [ -f "$t/$kind/checkout/fuzz/artifacts/http_body/$kind-0123abcd" ] || fail "$kind: the crash file is gone"
 done
+
+# 2b. A crashing input that starts like a status line, `#777` and a space,
+# printed after the last status line: its digits are the input's, not a
+# count, so the count is still the last status line's (8214942350 on #764).
+run input crash "FAKE_INPUT_LINE=#777 x"
+quiet input
+[ "$status" -ne 0 ] || fail "input: exit 0"
+[ "$out" = "fuzz http_body: crash, 1234 runs, seed 4242" ] || fail "input: printed '$out'"
 
 # 3. An exit with no crash file: `failed`.
 run plain plain
