@@ -1175,4 +1175,37 @@ mod tests {
         stopping.store(true, Ordering::SeqCst);
         thread.join().expect("the thread ends without a panic");
     }
+
+    /// Finding 5 of the reviewer's read 8233240177 (ruling 8233327618): the
+    /// stop says so when the poll's thread ended with a panic.
+    #[tokio::test]
+    async fn gat_009_the_stop_reports_a_poll_thread_that_ended_with_a_panic() {
+        let thread = std::thread::spawn(|| panic!("a poll thread that fails"));
+        assert_eq!(end(thread, Duration::from_secs(5)).await, Ended::Panicked);
+    }
+
+    /// The same finding: the stop waits for the poll's thread no longer
+    /// than its limit (`STOP_SETTLE` in `serve`), then goes on without it.
+    #[tokio::test]
+    async fn gat_009_the_stop_waits_for_the_poll_thread_no_longer_than_its_limit() {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let _ = held.recv();
+        });
+        let began = Instant::now();
+        let ended = tokio::time::timeout(
+            Duration::from_secs(10),
+            end(thread, Duration::from_millis(200)),
+        )
+        .await;
+        let waited = began.elapsed();
+        drop(release);
+        let ended = ended.expect("the stop waited for the thread past its limit");
+        assert_ne!(
+            ended,
+            Ended::Cleanly,
+            "a thread still running ended cleanly"
+        );
+        assert!(waited < Duration::from_secs(5), "waited {waited:?}");
+    }
 }
