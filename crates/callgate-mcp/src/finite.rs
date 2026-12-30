@@ -376,24 +376,35 @@ mod tests {
                 ),
             ] {
                 let message = client(&format!(r#"{{"jsonrpc":"2.0","id":1,"result":{result}}}"#));
-                assert!(non_finite(&message), "{p}: {result}");
+                assert_eq!(
+                    parsed_refusal(&message),
+                    Some(Refusal::NotFinite),
+                    "{p}: {result}"
+                );
             }
             let server: ServerJsonRpcMessage = serde_json::from_str(&format!(
                 r#"{{"jsonrpc":"2.0","id":1,"result":{{"content":[{b}]}}}}"#
             ))
             .expect("a server message");
-            assert!(non_finite(&server), "{p}: a tool result");
+            assert_eq!(
+                parsed_refusal(&server),
+                Some(Refusal::NotFinite),
+                "{p}: a tool result"
+            );
         }
         for p in ["0", "0.5", "1e38", "-3.4e38"] {
             let message = client(&format!(
                 r#"{{"jsonrpc":"2.0","id":1,"result":{{"model":"m","role":"assistant","content":{}}}}}"#,
                 block(p)
             ));
-            assert!(!non_finite(&message), "{p}");
+            assert_eq!(parsed_refusal(&message), None, "{p}");
         }
-        assert!(!non_finite(&client(
-            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"a","arguments":{"n":1e300}}}"#
-        )));
+        assert_eq!(
+            parsed_refusal(&client(
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"a","arguments":{"n":1e300}}}"#
+            )),
+            None
+        );
     }
 
     /// TRU-003 (#742; the reviewer's second read of 8acf6ece, 8187235865):
@@ -436,11 +447,15 @@ mod tests {
             ),
         ];
         for (what, text) in &cases {
-            assert!(non_finite(&server(text)), "{what}: {text}");
+            assert_eq!(
+                parsed_refusal(&server(text)),
+                Some(Refusal::NotFinite),
+                "{what}: {text}"
+            );
         }
         let finite = server(&request(
             r#"{"messages":[],"maxTokens":1,"temperature":0.7,"modelPreferences":{"costPriority":0.5}}"#,
         ));
-        assert!(!non_finite(&finite), "finite numbers");
+        assert_eq!(parsed_refusal(&finite), None, "finite numbers");
     }
 }
