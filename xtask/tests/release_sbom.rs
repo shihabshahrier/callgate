@@ -80,14 +80,17 @@ fn sboms(dir: &Path, left_out: &str) -> Output {
         .expect("run xtask")
 }
 
-/// The crates of each package's binaries, itself left out, as the release builds
-/// them: both packages in one `cargo build`, whose features are the two
-/// packages' together. Cargo writes the whole tree of each here, with nothing
-/// left out as said before.
-fn resolved(target: &str) -> BTreeMap<String, BTreeSet<String>> {
+/// What the release's archives are built from: both packages in one `cargo
+/// build`, whose features are the two packages' together.
+const TOGETHER: [&str; 2] = ["callgate-cli", "callgate-schema"];
+
+/// The crates of the binaries of each package, itself left out, when one `cargo
+/// build` makes `packages`. Cargo writes the whole tree of each here, with
+/// nothing left out as said before.
+fn resolved(packages: &[&str], target: &str) -> BTreeMap<String, BTreeSet<String>> {
     let output = Command::new(env!("CARGO"))
         .args(["tree", "--locked", "--no-dedupe", "--target", target])
-        .args(["-p", "callgate-cli", "-p", "callgate-schema"])
+        .args(packages.iter().flat_map(|name| ["-p", name]))
         .args(["-e", "normal", "--prefix", "depth", "--format", " {p}"])
         .current_dir(repository())
         .output()
@@ -108,8 +111,36 @@ fn resolved(target: &str) -> BTreeMap<String, BTreeSet<String>> {
             _ => panic!("cargo tree said {line:?}"),
         }
     }
-    assert_eq!(found.len(), 2, "{:?}", found.keys());
+    assert_eq!(found.len(), packages.len(), "{:?}", found.keys());
     found
+}
+
+/// The ruling 8215744090 on finding 1: the SBOMs are of the archives, and a
+/// wheel's binaries are built apart: `callgate-schema` alone, and on Linux for
+/// glibc. No crate of them is missing from the SBOM of the same system.
+#[test]
+fn tru_004_an_sbom_leaves_out_no_crate_of_a_wheels_binary() {
+    // As the build's wheel job does it.
+    let read = |name: &str| fs::read_to_string(repository().join(name)).expect("read");
+    let workflow = read(".github/workflows/prerelease-build.yml");
+    assert!(workflow.contains("manylinux: auto"));
+    assert!(workflow.contains("--out dist -m crates/callgate-cli/Cargo.toml\n"));
+    let script = read(".github/scripts/stage-schema-worker.sh");
+    assert!(script.contains("args=(build --release --locked -p callgate-schema --bin "));
+    std::thread::scope(|scope| {
+        for target in TARGETS {
+            scope.spawn(move || {
+                let listed = resolved(&TOGETHER, target);
+                let wheels = target.replace("-musl", "-gnu");
+                for package in TOGETHER {
+                    let held = &resolved(&[package], &wheels)[package];
+                    assert!(held.len() > 100, "{package} for {wheels}: {held:?}");
+                    let lacks: Vec<_> = held.difference(&listed[package]).collect();
+                    assert!(lacks.is_empty(), "{package} for {wheels}: {lacks:?}");
+                }
+            });
+        }
+    });
 }
 
 /// The build that the SBOMs describe is that one.
@@ -129,7 +160,7 @@ fn tru_004_each_binary_and_target_has_an_sbom_of_what_is_in_it() {
     assert!(output.status.success(), "{said}");
     let mut names = BTreeSet::new();
     for target in TARGETS {
-        let resolved = resolved(target);
+        let resolved = resolved(&TOGETHER, target);
         for (binary, package) in BINARIES {
             let name = format!("{binary}-{VERSION}-{target}.cdx.json");
             let text = fs::read_to_string(dir.path().join("out").join(&name)).expect(&name);
