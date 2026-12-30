@@ -353,14 +353,16 @@ impl ProtectedPaths {
         // A scheme's rest, as it is and as an absolute path (WHATWG reads
         // `file:p/state` as `/p/state`): of the reading whole, and of each
         // token cut as rule 4 cuts, not at `:`, so a URL keeps its scheme.
-        // Each is trimmed first. Only text with a `:` can have a scheme;
-        // each distinct one is read once.
+        // Each loses what a trimming reader drops at its start first, and
+        // only there: its rest is read as it is and trimmed (`resolves`),
+        // since `..` and a Unicode space is a name. Only text with a `:`
+        // can have a scheme; each distinct one is read once.
         let separator = |c: char| c != ':' && DIR_SEPARATORS.contains(&c);
         let mut distinct_urls = BTreeSet::new();
         let mut urls = std::iter::once(folded)
             .chain(folded.split(move |c: char| c.is_whitespace() || separator(c)))
             .chain(folded.split(separator))
-            .map(|url| url.trim_matches(trimmed_off))
+            .map(|url| url.trim_start_matches(trimmed_off))
             .filter(move |url| url.contains(':') && distinct_urls.insert(*url));
         // As the kernel resolves it, and as a URL reader does before it
         // decodes.
