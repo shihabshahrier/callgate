@@ -1,6 +1,9 @@
 //! The panic hook (#43): a panic's message is a log line, so it is printed
 //! redacted of every secret value the command has loaded, in any of its
-//! encodings (CRD-003), before it reaches stderr. The location prints as is.
+//! encodings (CRD-003), and then escaped as a log line's text is
+//! (`escape::line`, on one line: a break in it is written `\n`), before it
+//! reaches stderr; a message may hold text a client file put there. The
+//! thread's name, the location and the backtrace print as they are.
 //! A message that cannot be redacted (a set of secrets stays locked, as when
 //! the panic came while it was) is withheld, never printed as it is. Under
 //! `--json` logs, the panic is one JSON log line like the others, written
@@ -101,8 +104,11 @@ fn said(info: &PanicHookInfo<'_>) {
 
 /// The text form of a panic's line: the thread's name, where it panicked,
 /// the message, already redacted, and the backtrace's note or the
-/// backtrace, as the default hook writes them.
+/// backtrace, as the default hook writes them. The message is escaped on
+/// one line (`escape::line`): redacted first, then escaped, as `logs.rs`
+/// writes a log line's fields (DX-001).
 fn text_line(name: &str, location: &str, message: &str, tail: &str) -> String {
+    let message = crate::escape::line(message);
     format!("\nthread '{name}' panicked{location}:\n{message}\n{tail}")
 }
 
