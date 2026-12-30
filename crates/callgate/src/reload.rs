@@ -634,6 +634,11 @@ mod tests {
             holder.put_in_force(in_force);
             holder
         }
+
+        /// Whether the policy with hash `hash` was ever in force.
+        fn was_given(&self, hash: PolicyHash) -> bool {
+            self.given.lock().expect("the lock").contains(&hash)
+        }
     }
 
     impl Target for Holder {
@@ -678,6 +683,13 @@ mod tests {
     fn started(main: &Path, text: &str) -> (Start, Holder) {
         std::fs::write(main, text).expect("write the config");
         loaded(main)
+    }
+
+    /// `text` written beside `path` and renamed over it, as editors save.
+    fn saved(path: &Path, text: &str) {
+        let new = path.with_extension("new");
+        std::fs::write(&new, text).expect("write");
+        std::fs::rename(&new, path).expect("rename into place");
     }
 
     /// A watch of the files of `start` whose first read is done at `t0`:
@@ -731,6 +743,109 @@ mod tests {
             std::fs::write(&main, &text).expect("write in place");
             watch.poll(&holder, t0 + SETTLE + Duration::from_millis(900 * n));
             assert_eq!(holder.policy().hash(), hash_of(&main, &text), "write {n}");
+        }
+    }
+
+    /// A main file that includes `rules.toml`, with rule `main`, and its
+    /// include with rule `include`.
+    fn pair(main: &str, include: &str) -> (String, String) {
+        (
+            format!(
+                "include = [\"rules.toml\"]\nversion = 1\n\n[server.svc]\ncommand = \"true\"\n\n\
+                 [[rule]]\nid = \"{main}\"\ntools = [\"svc.a\"]\nverdict = \"allow\"\n"
+            ),
+            format!("[[rule]]\nid = \"{include}\"\ntools = [\"svc.b\"]\nverdict = \"allow\"\n"),
+        )
+    }
+
+    /// The file system's stamps; the third stamp taken of the main file's
+    /// path, the one at the end of its read in the second poll, runs `write`
+    /// once it is taken, so a writer changes the files while the pass is
+    /// between them.
+    struct WritesDuringRead {
+        main: PathBuf,
+        write: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        taken: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Stamps for WritesDuringRead {
+        fn of_path(&self, path: &Path) -> Option<Stamp> {
+            let stamp = FileSystem.of_path(path);
+            if path == self.main
+                && self.taken.fetch_add(1, Ordering::SeqCst) == 2
+                && let Some(write) = self.write.lock().expect("the lock").take()
+            {
+                write();
+            }
+            stamp
+        }
+
+        fn of_file(&self, file: &std::fs::File) -> io::Result<Stamp> {
+            FileSystem.of_file(file)
+        }
+    }
+
+    /// The main file and an include changed together (8208998803): a pair
+    /// that was never on disk at once is never in force, whether a poll
+    /// comes between the two writes or a read is held between the two
+    /// files while both are written.
+    #[test]
+    fn gat_009_a_main_file_and_an_include_changed_together_are_never_in_force_apart() {
+        for held in ["a poll between the writes", "a read between the files"] {
+            let dir = tempfile::tempdir().expect("a directory");
+            let main = dir.path().join("callgate.toml");
+            let include = dir.path().join("rules.toml");
+            let (old_main, old_include) = pair("main-1", "include-1");
+            let (new_main, new_include) = pair("main-2", "include-2");
+            std::fs::write(&include, &old_include).expect("write");
+            let (start, holder) = started(&main, &old_main);
+            // The two pairs that are never on disk at once.
+            std::fs::write(&include, &new_include).expect("write");
+            let apart = [hash_of(&main, &old_main), {
+                std::fs::write(&include, &old_include).expect("write");
+                hash_of(&main, &new_main)
+            }];
+            let t0 = Instant::now();
+            let at = t0 + Duration::from_secs(60);
+            let mut watch = if held == "a poll between the writes" {
+                let mut watch = watching(start, Box::new(FileSystem), &holder, t0);
+                saved(&main, &new_main);
+                watch.poll(&holder, at);
+                watch.poll(&holder, at + SETTLE - POLL);
+                saved(&include, &new_include);
+                watch.poll(&holder, at + SETTLE);
+                watch
+            } else {
+                let (main_at, include_at) = (main.clone(), include.clone());
+                let (written_main, written_include) = (new_main.clone(), new_include.clone());
+                let stamps = WritesDuringRead {
+                    main: main.clone(),
+                    write: Mutex::new(None),
+                    taken: std::sync::atomic::AtomicUsize::new(0),
+                };
+                let mut watch = watching(start, Box::new(FileSystem), &holder, t0);
+                // A change to the include starts a read; the writer changes
+                // both files while the read is between them.
+                saved(&include, &old_include);
+                *stamps.write.lock().expect("the lock") = Some(Box::new(move || {
+                    saved(&main_at, &written_main);
+                    saved(&include_at, &written_include);
+                }));
+                watch.stamps = Box::new(stamps);
+                watch.poll(&holder, at);
+                watch.poll(&holder, at + SETTLE);
+                watch
+            };
+            for n in 1..=4 {
+                watch.poll(&holder, at + SETTLE * (n + 1));
+            }
+            for hash in apart {
+                assert!(
+                    !holder.was_given(hash),
+                    "{held}: a pair never on disk at once"
+                );
+            }
+            assert_eq!(holder.policy().hash(), hash_of(&main, &new_main), "{held}");
         }
     }
 }
