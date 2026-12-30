@@ -474,6 +474,19 @@ fn tru_004_only_the_files_the_build_recorded_are_published() {
     }
 }
 
+/// What a build job records of its files, in `sha256sum`'s format.
+#[test]
+fn tru_004_a_build_job_records_its_files_by_name() {
+    let built = Built::new("npm");
+    let paths: Vec<PathBuf> = built.names.iter().map(|name| built.file(name)).collect();
+    let mut args = vec!["release", "digests"];
+    args.extend(paths.iter().map(|path| path.to_str().expect("UTF-8")));
+    let run = xtask(&args);
+    let sums = fs::read_to_string(built.dir.path().join("SHA256SUMS")).expect("read");
+    assert_eq!((run.code, run.stdout), (Some(0), sums));
+    refused(&xtask(&["release", "digests", "/no/such"]), "/no/such");
+}
+
 // ---- criterion 7: the lists cannot drift -----------------------------------------------------
 
 fn metadata() -> Vec<Value> {
@@ -636,39 +649,201 @@ fn jobs() -> Vec<(String, Yaml<'static>, Vec<String>)> {
         .collect()
 }
 
+/// The publishing jobs, in the order of criterion 4, and what each one runs.
+/// PyPI's own action uploads what `stage` gives it, and `confirm` looks.
+const PUBLISHES: [(&str, &[&str]); 4] = [
+    ("crates-io", &["publish crates-io"]),
+    ("pypi", &["stage pypi", "confirm pypi"]),
+    ("npm", &["publish npm"]),
+    ("github", &["publish github"]),
+];
+
 #[test]
 fn tru_004_the_workflow_publishes_each_registrys_list_once_and_names_nothing_itself() {
     let mut asked: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    for (name, job, runs) in jobs() {
+    for (name, _, runs) in jobs() {
         let text = runs.join("\n");
-        for registry in REGISTRIES {
-            if text.contains(&format!("cargo xtask release publish {registry}")) {
-                asked.entry(registry).or_default().push(name.clone());
-                assert_eq!(
-                    get(&job, &["environment"]).and_then(Yaml::as_str),
-                    Some("release"),
-                    "{name} publishes"
-                );
+        for verb in PUBLISHES.iter().flat_map(|(_, verbs)| *verbs) {
+            if text.contains(&format!("cargo xtask release {verb} ")) {
+                asked.entry(verb).or_default().push(name.clone());
             }
         }
         // What is published, and its order, is `xtask`'s to say.
-        for own in ["cargo publish", "npm publish", "uv publish", "twine upload"] {
+        for own in [
+            "cargo publish",
+            "npm publish",
+            "uv publish",
+            "twine",
+            "gh release",
+        ] {
             assert!(!text.contains(own), "{name} runs `{own}` itself");
         }
         for crate_name in crates() {
-            let named = format!("-p {crate_name}");
             assert!(
-                !text.split('\n').any(|line| line.contains(&named)),
-                "{name}: {named}"
+                !text.contains(&format!("-p {crate_name}")),
+                "{name}: {crate_name}"
             );
         }
     }
-    for registry in REGISTRIES {
+    for (job, verbs) in PUBLISHES {
+        for verb in verbs {
+            assert_eq!(
+                asked.get(verb),
+                Some(&vec![job.to_owned()]),
+                "{verb}: {asked:?}"
+            );
+        }
+    }
+}
+
+fn list_of(node: Option<&Yaml<'static>>) -> Vec<String> {
+    match node {
+        Some(one) if one.as_str().is_some() => vec![one.as_str().expect("text").to_owned()],
+        Some(all) => all
+            .as_sequence()
+            .into_iter()
+            .flatten()
+            .filter_map(Yaml::as_str)
+            .map(str::to_owned)
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+/// Criteria 3 and 4: only these four jobs are in the environment the owner
+/// approves, each after the one before it, after the commit's CI and after the
+/// files; and `decide` said so.
+#[test]
+fn tru_004_the_publishing_jobs_run_in_order_after_everything_is_known() {
+    let mut before: Option<&str> = None;
+    let all = jobs();
+    for (name, _) in PUBLISHES {
+        let (_, job, _) = all.iter().find(|(one, ..)| one == name).expect(name);
         assert_eq!(
-            asked.get(registry).map(Vec::len),
-            Some(1),
-            "{registry}: {asked:?}"
+            get(job, &["environment"]).and_then(Yaml::as_str),
+            Some("release")
         );
+        let needs = list_of(get(job, &["needs"]));
+        for one in ["decide", "files", "installer", "ci"]
+            .into_iter()
+            .chain(before)
+        {
+            assert!(
+                needs.iter().any(|need| need == one),
+                "{name} waits for {one}"
+            );
+        }
+        // No `always()`, `failure()` or `cancelled()`: a failure stops it.
+        assert_eq!(
+            get(job, &["if"]).and_then(Yaml::as_str),
+            Some("needs.decide.outputs.publish == 'true'"),
+            "{name}"
+        );
+        before = Some(name);
+    }
+    for (name, job, runs) in &all {
+        let publishes = PUBLISHES.iter().any(|(one, _)| one == name);
+        assert_eq!(get(job, &["environment"]).is_some(), publishes, "{name}");
+        // A step that may fail hides a failure from what follows.
+        let steps = get(job, &["steps"]).and_then(Yaml::as_sequence);
+        for step in steps.into_iter().flatten() {
+            let hides = get(step, &["continue-on-error"]).is_some();
+            assert!(
+                !hides || name == "summary",
+                "{name} goes on after a failure"
+            );
+        }
+        if name == "ci" {
+            assert!(runs.join("\n").contains("cargo xtask release wait-ci "));
+        }
+    }
+}
+
+/// Criterion 2: the build is called, not copied, and what its jobs recorded is
+/// what it answers.
+#[test]
+fn tru_004_the_build_is_called_and_answers_each_files_digest() {
+    let (_, build, _) = jobs()
+        .into_iter()
+        .find(|(name, ..)| name == "build")
+        .expect("a build job");
+    assert_eq!(
+        get(&build, &["uses"]).and_then(Yaml::as_str),
+        Some("./.github/workflows/prerelease-build.yml")
+    );
+    assert!(get(&build, &["secrets"]).is_none());
+    let called = workflow("prerelease-build.yml");
+    let answer = get(
+        &called,
+        &["on", "workflow_call", "outputs", "digests", "value"],
+    )
+    .and_then(Yaml::as_str)
+    .expect("the digests");
+    let mut wanted = vec![
+        "check.outputs.crates".to_owned(),
+        "binary.outputs.npm".to_owned(),
+    ];
+    let made = get(
+        &called,
+        &["jobs", "binary", "strategy", "matrix", "include"],
+    );
+    for entry in made.and_then(Yaml::as_sequence).expect("a matrix") {
+        let platform = get(entry, &["platform"])
+            .and_then(Yaml::as_str)
+            .expect("one");
+        wanted.push(format!("binary.outputs.{platform}"));
+        wanted.push(format!("wheel.outputs.{platform}"));
+    }
+    for output in &wanted {
+        assert!(
+            answer.contains(&format!("${{{{ jobs.{output} }}}}")),
+            "{output}"
+        );
+        let mut parts = output.split('.');
+        let (job, name) = (parts.next().expect("a job"), parts.nth(1).expect("a name"));
+        let from = get(&called, &["jobs", job, "outputs", name]).and_then(Yaml::as_str);
+        assert_eq!(
+            from,
+            Some(&*format!("${{{{ steps.digests.outputs.{name} }}}}"))
+        );
+    }
+    assert_eq!(answer.matches("${{").count(), wanted.len(), "{answer}");
+    // The build may write nothing and know no secret, whoever calls it.
+    for job in keys(get(&called, &["jobs"]).expect("jobs")) {
+        let permissions = get(&called, &["jobs", &job, "permissions"]).expect(&job);
+        assert_eq!(keys(permissions), ["contents"], "{job}");
+        let read = get(permissions, &["contents"]).and_then(Yaml::as_str);
+        assert_eq!(read, Some("read"), "{job}");
+        assert!(
+            get(&called, &["jobs", &job, "environment"]).is_none(),
+            "{job}"
+        );
+    }
+}
+
+#[test]
+fn tru_004_every_action_of_the_release_is_pinned_by_commit() {
+    for name in ["release.yml", "prerelease-build.yml"] {
+        let path = repository().join(".github/workflows").join(name);
+        let text = fs::read_to_string(path).expect("read");
+        let mut seen = 0;
+        for line in text.lines() {
+            let Some((_, uses)) = line.split_once("uses: ") else {
+                continue;
+            };
+            seen += 1;
+            if uses.starts_with("./") {
+                continue;
+            }
+            let (_, pin) = uses.split_once('@').expect("a pin");
+            let (commit, version) = pin.split_once(" # v").expect("the version it is");
+            assert!(
+                commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()),
+                "{uses}"
+            );
+            assert!(!version.is_empty());
+        }
+        assert!(seen > 3, "{name}");
     }
 }
 
@@ -723,7 +898,7 @@ fn tru_004_only_a_publishing_job_can_ask_for_an_identity() {
     }
     let path = repository().join(".github/workflows/release.yml");
     let text = fs::read_to_string(path).expect("read");
-    for word in ["secrets.", "secrets[", "secrets: inherit"] {
+    for word in ["secrets.", "secrets[", "secrets:"] {
         assert!(!text.contains(word), "a repository secret is read: {word}");
     }
 }
