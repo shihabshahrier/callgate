@@ -329,8 +329,8 @@ impl Visit for Fields<'_> {
     /// A value given with `?` or `%`. One that prints as a JSON array or
     /// object (a list of rule ids) is kept as JSON, unless it holds
     /// a key serde_json keeps for itself: that can log another value than it
-    /// prints (#588). The text is redacted before it is read as JSON, so a
-    /// secret that spans its parts goes too.
+    /// prints (#588). The text is redacted before it is read as JSON: a
+    /// secret that is JSON itself would not be found once read.
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
         let text = self.redaction.redact(&format!("{value:?}"));
         let json = ((text.starts_with('[') || text.starts_with('{'))

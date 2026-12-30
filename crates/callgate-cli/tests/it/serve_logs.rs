@@ -744,6 +744,35 @@ async fn crd_003_every_value_of_a_json_log_line_goes_by_the_one_rule(
     assert_eq!(record["flag"], json!(true), "{record}");
 }
 
+/// #774, criterion 7: what a `?` or `%` field prints is redacted as text
+/// before it is read as JSON. A secret that is JSON itself, such as a
+/// service account's key, would else be read as an object and written
+/// without its spaces, and no longer be the text the redactor looks for.
+#[tokio::test]
+async fn crd_003_a_secret_that_is_json_is_redacted_from_a_json_log_line() {
+    let setup = setup(vec![]);
+    let env = [
+        (
+            "CALLGATE_SECRET_ECHO_TOKEN",
+            r#"{"user": "CANARY-user", "key": "CANARY-key"}"#,
+        ),
+        ("CALLGATE_TEST_LOG", "after_secrets"),
+    ];
+    let session = setup.serve(&["--json"], &env).await;
+    let (_, stderr) = session.stop().await;
+
+    assert!(
+        !stderr.contains("CANARY"),
+        "the secret is logged:\n{stderr}"
+    );
+    let records = records(&stderr);
+    let said = records
+        .iter()
+        .find(|r| message(r).contains("CALLGATE_TEST_LOG after_secrets"))
+        .unwrap_or_else(|| panic!("the test hook logged nothing: {records:#?}"));
+    assert_eq!(said["shown"], json!(REDACTED), "{said:?}");
+}
+
 /// #774, criteria 1 and 3: the whole line is redacted once more before it is
 /// written. Each secret here is held by the line that says `echo` started
 /// and by no one value of it: in text, the message's end and the field after
