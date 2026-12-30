@@ -1293,7 +1293,8 @@ fn dns_rebinding_checked(
 }
 
 /// A client's POST whose JSON repeats a key in one of its objects, has a key
-/// serde_json keeps for itself (#588), or nests too deep, is refused as an
+/// serde_json keeps for itself (#588), nests too deep, or, as rmcp parses
+/// it, holds a number its field cannot hold (#742), is refused as an
 /// invalid request (`-32600`, HTTP 400) before rmcp reads it, and nothing of
 /// it reaches a server (TRU-003, the ruling on #336). The `Host` and `Origin`
 /// are checked first, as rmcp checks them, so no web page the Origin check
@@ -1333,7 +1334,16 @@ async fn refuse_repeated_keys(
     for &byte in bytes.iter() {
         scan.byte(byte);
     }
-    if let Some(refused) = scan.refused().cloned() {
+    // TRU-003 (#742): what the scan passes is parsed as rmcp's service
+    // parses it, and a float that is not finite there refuses it as the scan
+    // would. The service parses the same bytes again; this parse is only
+    // looked at.
+    let refused = scan.refused().cloned().or_else(|| {
+        serde_json::from_slice::<rmcp::model::ClientJsonRpcMessage>(&bytes)
+            .ok()
+            .and_then(|message| crate::parsed_refusal(&message))
+    });
+    if let Some(refused) = refused {
         if LOGGED.swap(true, Ordering::Relaxed) {
             tracing::debug!("another client message was refused");
         } else {
@@ -1562,6 +1572,62 @@ mod tests {
             .await
             .expect("post");
         assert_eq!(own.status(), 200);
+        server.abort();
+    }
+
+    /// TRU-003 (#742): the HTTP front end refuses a client's POST with a
+    /// number its 32-bit float field cannot hold (`1e39`, which would read
+    /// as infinity and be written back as `null`), as it refuses a repeated
+    /// key: an invalid request, with callgate's own text, before the service
+    /// behind it sees it. A number that narrows to a finite one passes.
+    #[tokio::test]
+    async fn tru_003_the_http_front_end_refuses_a_number_its_float_cannot_hold() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let router = axum::Router::new()
+            .route(
+                "/mcp",
+                axum::routing::post(|body: String| async move { format!("passed {body}") }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                address.port(),
+                refuse_repeated_keys,
+            ));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let client = reqwest::Client::new();
+        let post = |body: String| {
+            client
+                .post(format!("http://{address}/mcp"))
+                .header("content-type", "application/json")
+                .body(body)
+                .send()
+        };
+        let answer = |priority: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":1,"result":{{"model":"m","role":"assistant","content":{{"type":"text","text":"t","annotations":{{"priority":{priority}}}}}}}}}"#
+            )
+        };
+        let refused = post(answer("1e39")).await.expect("post");
+        assert_eq!(refused.status(), 400);
+        let refusal: serde_json::Value = refused.json().await.expect("json");
+        assert_eq!(refusal["error"]["code"], -32600, "{refusal}");
+        assert_eq!(
+            refusal["error"]["message"],
+            "callgate refused the message: it holds a number its field cannot hold, which would \
+             read as infinity",
+            "{refusal}"
+        );
+        // An answer: its id is not guessed (F7 of the review of #339).
+        assert_eq!(refusal.get("id"), None, "{refusal}");
+        let finite = answer("1e38");
+        let passed = post(finite.clone()).await.expect("post");
+        assert_eq!(passed.status(), 200);
+        assert_eq!(
+            passed.text().await.expect("text"),
+            format!("passed {finite}")
+        );
         server.abort();
     }
 

@@ -429,10 +429,13 @@ fn pipx_needs(wheels: &Path) -> Result<(), String> {
 
 /// On macOS the keychain follows `HOME`: the temporary home gets one of its
 /// own before the blocks run, with an empty password, unlocked, as that
-/// home's default, and gone with the home. Nothing of the account's own
-/// keychain is read, written or made the default: every `security` here
-/// runs with `HOME` the temporary home. Not timed.
-fn temporary_keychain(home: &Path) -> Result<(), String> {
+/// home's default, and gone with the home. The calls that set it up run
+/// with `HOME` the temporary home. The account's own default keychain and
+/// search list are read before and after, with the environment the xtask
+/// was started with: if they changed, they are put back and the run stops,
+/// so nothing of the account's keychain settings is left changed. Not
+/// timed. `program` is `security` (a stand-in in the rows).
+fn temporary_keychain(home: &Path, program: &Path) -> Result<(), String> {
     let keychain = home.join("Library/Keychains/quickstart.keychain-db");
     // The user's keychain preferences (the default, the search list) are
     // kept in `Library/Preferences` under the home, which a new home has
@@ -444,14 +447,173 @@ fn temporary_keychain(home: &Path) -> Result<(), String> {
         fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     let path = keychain.display().to_string();
+    // The account's own keychain settings, read as the xtask was started
+    // (the person's own home on a Mac of theirs), before and after: the
+    // calls below are made with the temporary home, and that they leave
+    // the account's settings alone is checked, not assumed (the
+    // architect's 8208281087 on #733).
+    let before = account_keychains(program)?;
+    let changed = set_up(home, &keychain, &path, program);
+    let after = account_keychains(program);
+    if after.as_ref() != Ok(&before) {
+        let what = match &after {
+            Ok(after) => format!("they were {after}"),
+            Err(error) => format!("they could not be read again ({error})"),
+        };
+        let restore = restore_keychains(program, &before);
+        return Err(match account_keychains(program) {
+            Ok(again) if again == before => format!(
+                "the rig changed the account's own keychain settings, and has put them back: \
+                 before the rig they were {before}; {what}"
+            ),
+            again => format!(
+                "the rig changed the account's own keychain settings, and they are not back \
+                 ({restore}; read again: {}): before the rig they were {before}, so put them \
+                 back by hand; {what}",
+                match again {
+                    Ok(again) => again.to_string(),
+                    Err(error) => format!("unreadable, {error}"),
+                }
+            ),
+        });
+    }
+    let (default, list) = changed?;
+    println!(
+        "quickstart: the temporary home has a keychain of its own, {} (not timed): \
+         its default is {default}, its search list {list}; the account's own settings before \
+         the rig: {before}, after: {}",
+        keychain.display(),
+        after.map(|after| after.to_string()).unwrap_or_default()
+    );
+    Ok(())
+}
+
+/// One reading of the account's own keychain settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Account {
+    /// The default keychain, or `None`: the account has no default.
+    default: Option<String>,
+    /// The search list, in order.
+    list: Vec<String>,
+}
+
+impl std::fmt::Display for Account {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let default = self.default.as_deref().unwrap_or("none");
+        let list = if self.list.is_empty() {
+            "empty".to_owned()
+        } else {
+            self.list.join(", ")
+        };
+        write!(f, "default {default}, search list {list}")
+    }
+}
+
+/// The account's own `security default-keychain -d user` and
+/// `security list-keychains -d user`, with the environment the xtask was
+/// started with. A read that failed is not a reading: it is an error (the
+/// architect's 8208426042 on #733, point 1). "No default keychain" is a
+/// state of its own, told by the exit status and the text together.
+fn account_keychains(program: &Path) -> Result<Account, String> {
+    let read = |args: &[&str]| -> Result<(bool, String), String> {
+        let output = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("security {}: {e}", args[0]))?;
+        Ok((
+            output.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout).trim(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        ))
+    };
+    let (ok, text) = read(&["default-keychain", "-d", "user"])?;
+    let default = if ok {
+        quoted_paths(&text).into_iter().next()
+    } else if text.contains("could not be found") {
+        None
+    } else {
+        return Err(format!(
+            "`security default-keychain -d user` failed, so the account's keychain settings \
+             cannot be read: {text:?}"
+        ));
+    };
+    let (ok, text) = read(&["list-keychains", "-d", "user"])?;
+    if !ok {
+        return Err(format!(
+            "`security list-keychains -d user` failed, so the account's keychain settings \
+             cannot be read: {text:?}"
+        ));
+    }
+    Ok(Account {
+        default,
+        list: quoted_paths(&text),
+    })
+}
+
+/// Puts back the account's settings as `before` read them, and says what
+/// it did. An empty search list is never written (point 2), and a default
+/// of none cannot be set back: each is said instead.
+fn restore_keychains(program: &Path, before: &Account) -> String {
+    let set = |args: &[&str]| {
+        Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    };
+    let mut done = Vec::new();
+    if before.list.is_empty() {
+        done.push("the search list was empty, and an empty one is not written".to_owned());
+    } else {
+        let mut args = vec!["list-keychains", "-d", "user", "-s"];
+        args.extend(before.list.iter().map(String::as_str));
+        done.push(if set(&args) {
+            "the search list was set".to_owned()
+        } else {
+            "setting the search list failed".to_owned()
+        });
+    }
+    match &before.default {
+        Some(default) => done.push(if set(&["default-keychain", "-d", "user", "-s", default]) {
+            "the default was set".to_owned()
+        } else {
+            "setting the default failed".to_owned()
+        }),
+        None => done.push("the default was none before, and none cannot be set back".to_owned()),
+    }
+    done.join("; ")
+}
+
+/// The paths `security` prints, each in double quotes.
+fn quoted_paths(text: &str) -> Vec<String> {
+    text.split('"')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The five calls that give the temporary home its keychain, and what the
+/// home's own `security` then reads back: its default and its search list.
+fn set_up(
+    home: &Path,
+    keychain: &Path,
+    path: &str,
+    program: &Path,
+) -> Result<(String, String), String> {
     for args in [
-        vec!["create-keychain", "-p", "", &path],
-        vec!["unlock-keychain", "-p", "", &path],
-        vec!["set-keychain-settings", &path],
-        vec!["list-keychains", "-d", "user", "-s", &path],
-        vec!["default-keychain", "-d", "user", "-s", &path],
+        vec!["create-keychain", "-p", "", path],
+        vec!["unlock-keychain", "-p", "", path],
+        vec!["set-keychain-settings", path],
+        vec!["list-keychains", "-d", "user", "-s", path],
+        vec!["default-keychain", "-d", "user", "-s", path],
     ] {
-        let output = security(home, &args)?;
+        let output = security(program, home, &args)?;
         if !output.status.success() {
             return Err(format!(
                 "security {} failed: {}",
@@ -464,7 +626,7 @@ fn temporary_keychain(home: &Path) -> Result<(), String> {
     // the home's own `security` now sees, and stop before any block when
     // its default is not the new keychain.
     let shown = |args: &[&str]| -> Result<String, String> {
-        let output = security(home, args)?;
+        let output = security(program, home, args)?;
         Ok(format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout).trim(),
@@ -473,28 +635,23 @@ fn temporary_keychain(home: &Path) -> Result<(), String> {
     };
     let default = shown(&["default-keychain", "-d", "user"])?;
     let list = shown(&["list-keychains", "-d", "user"])?;
-    let real = fs::canonicalize(&keychain)
+    let real = fs::canonicalize(keychain)
         .map(|real| real.display().to_string())
-        .unwrap_or_else(|_| path.clone());
-    if !default.contains(&path) && !default.contains(&real) {
+        .unwrap_or_else(|_| path.to_owned());
+    if !default.contains(path) && !default.contains(&real) {
         return Err(format!(
             "the temporary home's default keychain is not the one made for it ({path}): \
              `security default-keychain -d user` says {default:?}, and \
              `security list-keychains -d user` says {list:?}"
         ));
     }
-    println!(
-        "quickstart: the temporary home has a keychain of its own, {} (not timed): \
-         its default is {default}, its search list {list}",
-        keychain.display()
-    );
-    Ok(())
+    Ok((default, list))
 }
 
 /// `security <args>` with `HOME` the temporary home, so nothing of the
 /// account's own keychain is read or changed.
-fn security(home: &Path, args: &[&str]) -> Result<std::process::Output, String> {
-    Command::new("security")
+fn security(program: &Path, home: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    Command::new(program)
         .args(args)
         .env_clear()
         .env("HOME", home)
@@ -609,7 +766,7 @@ fn quickstart(
             pipx_needs(wheels)?;
         }
         if secrets == "keychain" && cfg!(target_os = "macos") {
-            temporary_keychain(&home)?;
+            temporary_keychain(&home, Path::new("security"))?;
         }
         let run = Run {
             home: &home,
@@ -705,5 +862,149 @@ mod tests {
             block(Some("client"), "c"),
         ];
         assert!(plan(&unknown, "file").is_err(), "an unknown mark");
+    }
+
+    /// A stand-in for `security` (the architect's 8208426042 on #733, point
+    /// 4): it keeps the account's default keychain and search list, and the
+    /// temporary home's, in files in `dir`, answers as `security` does, and
+    /// records each call with its `HOME` in `dir/calls`. A call with `HOME`
+    /// the temporary home is the home's; any other, the account's. Files in
+    /// `dir` change it: `fail-list-read` (reading the account's search list
+    /// fails), `leak` (setting the home's default or search list sets the
+    /// account's too) and `fail-restore` (setting the account's fails).
+    #[cfg(unix)]
+    fn stand_in(dir: &Path, home: &Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let script = r#"#!/bin/sh
+d='DIR'
+printf '%s\n' "$*" >> "$d/calls"
+if [ "$HOME" = 'HOME_' ]; then who=home; else who=account; fi
+case "$1" in
+  create-keychain|unlock-keychain|set-keychain-settings) exit 0 ;;
+  default-keychain)
+    if [ "$4" = "-s" ]; then
+      if [ "$who" = account ] && [ -f "$d/fail-restore" ]; then echo "security: refused" >&2; exit 1; fi
+      printf '%s' "$5" > "$d/$who-default"
+      if [ "$who" = home ] && [ -f "$d/leak" ]; then printf '%s' "$5" > "$d/account-default"; fi
+      exit 0
+    fi
+    if [ -s "$d/$who-default" ]; then printf '    "%s"\n' "$(cat "$d/$who-default")"; exit 0; fi
+    echo "security: SecKeychainCopyDefault: A default keychain could not be found." >&2
+    exit 50 ;;
+  list-keychains)
+    if [ "$4" = "-s" ]; then
+      if [ "$who" = account ] && [ -f "$d/fail-restore" ]; then echo "security: refused" >&2; exit 1; fi
+      shift 4
+      : > "$d/$who-list"
+      for k in "$@"; do printf '%s\n' "$k" >> "$d/$who-list"; done
+      if [ "$who" = home ] && [ -f "$d/leak" ]; then cp "$d/home-list" "$d/account-list"; fi
+      exit 0
+    fi
+    if [ "$who" = account ] && [ -f "$d/fail-list-read" ]; then echo "security: cannot read the list" >&2; exit 1; fi
+    if [ -f "$d/$who-list" ]; then while IFS= read -r k; do printf '    "%s"\n' "$k"; done < "$d/$who-list"; fi
+    exit 0 ;;
+esac
+exit 0
+"#
+        .replace("DIR", &dir.display().to_string())
+        .replace("HOME_", &home.display().to_string());
+        let path = dir.join("security");
+        fs::write(&path, script).expect("the stand-in");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("its mode");
+        path
+    }
+
+    /// A temporary home and a stand-in whose account has `default` (none
+    /// when empty) and the search list `list`, with the files `modes`.
+    #[cfg(unix)]
+    fn rig(
+        default: &str,
+        list: &[&str],
+        modes: &[&str],
+    ) -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let dir = tempfile::tempdir().expect("a directory");
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).expect("the home");
+        let program = stand_in(dir.path(), &home);
+        fs::write(dir.path().join("account-default"), default).expect("the default");
+        let listed: String = list.iter().map(|k| format!("{k}\n")).collect();
+        fs::write(dir.path().join("account-list"), listed).expect("the list");
+        for mode in modes {
+            fs::write(dir.path().join(mode), "").expect("a mode");
+        }
+        (dir, home, program)
+    }
+
+    #[cfg(unix)]
+    fn calls(dir: &Path) -> Vec<String> {
+        fs::read_to_string(dir.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    const LOGIN: &str = "/Users/u/Library/Keychains/login.keychain-db";
+
+    #[cfg(unix)]
+    #[test]
+    fn dx_003_the_keychain_rig_stops_when_the_accounts_search_list_cannot_be_read() {
+        // Point 1: a read that failed is not a reading. Nothing is set.
+        let (dir, home, program) = rig(LOGIN, &[LOGIN], &["fail-list-read"]);
+        let error = temporary_keychain(&home, &program).expect_err("the rig stops");
+        let made = calls(dir.path());
+        assert!(
+            !made.iter().any(|c| c.contains(" -s")),
+            "a setting was changed: {made:?}"
+        );
+        assert!(error.contains("list-keychains"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dx_003_the_keychain_rig_puts_back_settings_that_changed() {
+        // Point 3: settings the rig changed are put back, read again, and
+        // only then said to be back.
+        let (dir, home, program) = rig(LOGIN, &[LOGIN], &["leak"]);
+        let error = temporary_keychain(&home, &program).expect_err("the rig stops");
+        assert!(error.contains("has put them back"), "{error}");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("account-default")).expect("default"),
+            LOGIN
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("account-list")).expect("list"),
+            format!("{LOGIN}\n")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dx_003_the_keychain_rig_says_not_back_when_the_restore_fails() {
+        // Point 3: a restore that did not take is said to be not back, with
+        // the first reading whole, for the person to put back by hand.
+        let (_dir, home, program) = rig(LOGIN, &[LOGIN], &["leak", "fail-restore"]);
+        let error = temporary_keychain(&home, &program).expect_err("the rig stops");
+        assert!(error.contains("not back"), "{error}");
+        assert!(!error.contains("has put them back"), "{error}");
+        assert!(error.contains(LOGIN), "the first reading: {error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dx_003_the_keychain_rig_never_writes_an_empty_search_list() {
+        // Points 1 and 2: an account with no default and an empty search
+        // list. `list-keychains -d user -s` is never called with no path,
+        // and the message says the default was changed from none.
+        let (dir, home, program) = rig("", &[], &["leak"]);
+        let error = temporary_keychain(&home, &program).expect_err("the rig stops");
+        let made = calls(dir.path());
+        assert!(
+            !made
+                .iter()
+                .any(|c| c.trim_end() == "list-keychains -d user -s"),
+            "an empty search list was written: {made:?}"
+        );
+        assert!(error.contains("none"), "the first default, none: {error}");
     }
 }

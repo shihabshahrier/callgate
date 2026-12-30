@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"result":{"model":"m","role":"user","content":{"type":"tool_result","toolUseId":"u","content":[{"type":"text","text":"t","annotations":{"priority":1e39}}]}}}
