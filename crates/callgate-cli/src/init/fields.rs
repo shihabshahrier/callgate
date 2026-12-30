@@ -1699,6 +1699,26 @@ mod tests {
         }
     }
 
+    /// CON-002: a piece that would take a field past its bound is refused
+    /// before it is added: `out` at 64 KiB, one byte more is an `Err`, and
+    /// `out` is as it was (the tester's 6561581788, point 3).
+    #[test]
+    fn con_002_a_piece_past_the_fields_bound_is_refused_before_it_is_added() {
+        let expansion = Expansion::new(None);
+        let mut out = "v".repeat(super::super::MAX_TEXT);
+        let Err(failure) = expansion.push(&mut out, "w", "s", "args") else {
+            panic!("one byte past the bound, and not refused");
+        };
+        assert_eq!(out.len(), super::super::MAX_TEXT, "{}", failure.message);
+        assert!(
+            out.bytes().all(|b| b == b'v'),
+            "a byte was added before the refusal"
+        );
+        let mut within = String::new();
+        assert!(expansion.push(&mut within, "w", "s", "args").is_ok());
+        assert_eq!(within, "w");
+    }
+
     #[test]
     fn con_002_vscode_variables_expand_or_stop_the_import() {
         let lookup = |name: &str| (name == "REGION").then(|| "bd".to_owned());
