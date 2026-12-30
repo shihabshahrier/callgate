@@ -1009,6 +1009,23 @@ mod tests {
         assert_eq!(plan.before, ["check"]);
     }
 
+    /// #733 (8213893075, point 3).
+    #[test]
+    fn dx_003_the_plan_refuses_a_page_that_runs_doctor_without_the_mark() {
+        for code in [
+            "callgate doctor\n",
+            "callgate check x\n  callgate doctor --json\n",
+        ] {
+            let page = [
+                block(None, "install"),
+                block(None, code),
+                block(Some("client"), "runs"),
+            ];
+            let error = plan(&page, "file").expect_err(code);
+            assert!(error.contains("without the doctor mark"), "{code}: {error}");
+        }
+    }
+
     #[test]
     fn dx_003_the_plan_refuses_a_doctor_mark_it_cannot_read() {
         for mark in [

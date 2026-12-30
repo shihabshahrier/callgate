@@ -973,3 +973,27 @@ fn dx_003_the_readme_says_what_doctor_prints_on_each_system() {
         }
     }
 }
+
+/// #733 (8213893075, point 2): `cargo xtask quickstart` holds `doctor` to
+/// the same six checks, in the same order, as these rows: its
+/// `DOCTOR_CHECKS` is `CHECKS`.
+#[test]
+fn dx_003_the_runner_and_the_readme_rows_hold_doctor_to_the_same_six_checks() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../xtask/src/quickstart.rs");
+    let source = std::fs::read_to_string(&path).expect("xtask/src/quickstart.rs");
+    let start = source
+        .find("const DOCTOR_CHECKS: [&str; 6] = [")
+        .expect("the runner's list of doctor's checks, DOCTOR_CHECKS");
+    let list = &source[start..];
+    let list = &list[list.find('[').expect("[") + 1..];
+    let list = &list[list.find('[').expect("[") + 1..list.find("];").expect("];")];
+    let runner: Vec<&str> = list
+        .split(',')
+        .map(|item| item.trim().trim_matches('"'))
+        .filter(|item| !item.is_empty())
+        .collect();
+    assert_eq!(
+        runner, CHECKS,
+        "the runner's DOCTOR_CHECKS and these rows' CHECKS"
+    );
+}

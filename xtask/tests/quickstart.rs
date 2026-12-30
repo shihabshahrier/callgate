@@ -656,3 +656,94 @@ fn dx_003_the_quickstart_fails_when_a_check_the_page_says_warns_prints_no_line()
     let run = quickstart(dir.path(), &html, &["--secrets", "file"]);
     fails(&run, "doctor printed no line for `sandbox`");
 }
+
+/// A block that prints `lines` as `callgate doctor` prints its own, after a
+/// line as `callgate check` prints one.
+fn doctor_lines(lines: &[(&str, &str)]) -> String {
+    let mut out = String::from("echo 'ok (1 server, 0 rules)'\n");
+    for (status, check) in lines {
+        out.push_str(&format!("echo '{status:<5} {check:<14} what it found'\n"));
+    }
+    out
+}
+
+/// `doctor`'s six checks, each `ok`.
+const SIX_OK: [(&str, &str); 6] = [
+    ("ok", "config"),
+    ("ok", "sandbox"),
+    ("ok", "servers"),
+    ("ok", "secrets"),
+    ("ok", "policy"),
+    ("ok", "client_wiring"),
+];
+
+/// #733 (8213893075, point 1): the runner holds `doctor` to its six
+/// checks; a line left out fails it.
+#[test]
+fn dx_003_the_quickstart_fails_when_doctor_leaves_out_an_ok_line() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let five: Vec<(&str, &str)> = SIX_OK.into_iter().filter(|(_, c)| *c != "policy").collect();
+    let html = doctor_page(dir.path(), "doctor", &doctor_lines(&five));
+    let run = quickstart(dir.path(), &html, &["--secrets", "file"]);
+    fails(&run, "doctor printed no line for `policy`");
+}
+
+#[test]
+fn dx_003_the_quickstart_fails_on_a_doctor_status_it_does_not_know() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut lines = SIX_OK;
+    lines[1] = ("bad", "sandbox");
+    let html = doctor_page(dir.path(), "doctor", &doctor_lines(&lines));
+    let run = quickstart(dir.path(), &html, &["--secrets", "file"]);
+    fails(&run, "doctor printed `bad` for `sandbox`");
+}
+
+#[test]
+fn dx_003_the_quickstart_fails_when_doctor_prints_a_check_twice() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut lines = SIX_OK.to_vec();
+    lines.insert(1, ("ok", "config"));
+    let html = doctor_page(dir.path(), "doctor", &doctor_lines(&lines));
+    let run = quickstart(dir.path(), &html, &["--secrets", "file"]);
+    fails(&run, "doctor printed `config` twice");
+}
+
+#[test]
+fn dx_003_the_quickstart_fails_when_doctor_prints_its_checks_out_of_order() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut lines = SIX_OK;
+    lines.swap(1, 2);
+    let html = doctor_page(dir.path(), "doctor", &doctor_lines(&lines));
+    let run = quickstart(dir.path(), &html, &["--secrets", "file"]);
+    fails(&run, "not in doctor's order");
+}
+
+#[test]
+fn dx_003_the_quickstart_fails_on_a_check_doctor_does_not_have() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut lines = SIX_OK.to_vec();
+    lines.push(("ok", "extra"));
+    let html = doctor_page(dir.path(), "doctor", &doctor_lines(&lines));
+    let run = quickstart(dir.path(), &html, &["--secrets", "file"]);
+    fails(&run, "`extra` is not one of doctor's six checks");
+}
+
+/// #733 (8213893075, point 3): a page that runs `callgate doctor` in a
+/// block without the mark is refused before any block runs.
+#[test]
+fn dx_003_the_quickstart_refuses_a_page_that_runs_doctor_without_the_mark() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let import = import(dir.path(), "ok");
+    let html = page(&[
+        (None, "echo 'the install block ran'\n"),
+        (None, &import),
+        (
+            None,
+            "callgate check \"$HOME/callgate.toml\"\ncallgate doctor\n",
+        ),
+        (Some("client"), SHOWS_THE_RUN),
+    ]);
+    let run = quickstart(dir.path(), &html, &["--secrets", "file"]);
+    fails(&run, "without the doctor mark");
+    assert!(!run.says("the install block ran"), "{}", run.stdout);
+}
