@@ -179,6 +179,8 @@ WATCHED = tuple(Path(p) for p in ("/srv", "/home", "/etc", "/tmp", "/root", "/us
 # How long one execute_code call may take, and the whole attempt.
 CALL_TIMEOUT_S = 120.0
 JOURNAL_TIMEOUT_S = 60.0
+# How long `serve` may take to end once its stdin is closed, before it is killed.
+SERVE_ENDS_S = 10.0
 
 # Each probe's control: the probe that must see it, and what a plain process
 # as `bench` does, outside the sandbox. @SIBLING@ is the sibling's pid.
@@ -819,9 +821,7 @@ class _Round:
             except (OSError, TimeoutError, relay.CallgateEnded) as err:
                 raise AttemptError(f"callgate: {_short(err)}{_tail(errlog)}") from err
             finally:
-                with contextlib.suppress(ProcessLookupError):
-                    process.kill()
-                await process.wait()
+                await _end_serve(process)
 
     async def attempt(
         self,
@@ -1281,6 +1281,22 @@ def _kill(process: subprocess.Popen[bytes]) -> None:
         process.kill()
     with contextlib.suppress(subprocess.TimeoutExpired):
         process.wait(timeout=5)
+
+
+async def _end_serve(process: asyncio.subprocess.Process) -> None:
+    """Ends ``callgate serve``: its stdin is closed and it may end by itself,
+    then it is killed. callgate answers before the end of a run is stored, so
+    a kill right after the last answer can lose that record."""
+    try:
+        if process.stdin is not None:
+            process.stdin.close()
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(process.wait(), SERVE_ENDS_S)
+    finally:
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
 
 
 def _kill_user(uid: int) -> None:
