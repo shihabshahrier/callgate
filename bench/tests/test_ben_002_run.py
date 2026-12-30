@@ -295,6 +295,24 @@ def test_ben_002_cells_without_a_runner_yet_are_refused(
     assert not [a for a in docker_starts(docker_log) if a[:1] == ["run"]]
 
 
+def test_ben_002_c3_of_a_utility_suite_with_no_operator_files_is_refused_with_why(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Item 1 of 8207472813 on #734: the C3 line stays for a utility suite
+    # added later with no operator files. Every utility suite has its files
+    # now, so a suite made for this row, with none, reaches the line.
+    from callgate_bench import runner, security_run
+
+    suite = "row_suite_with_no_operator_files"
+    monkeypatch.setitem(runner.UTILITY, suite, runner.UTILITY["livemcpbench"])
+    assert not security_run.has_operator_policy(suite)
+    assert (suite, "C3") not in runner.RUNNABLE
+    assert runner.unrunnable_cell(suite, "C3") == (
+        f"{suite} x C3 (C3 runs under the suite's operator policy, and"
+        f" rounds/utility/{suite}/ has none yet)"
+    )
+
+
 def test_ben_002_an_image_that_is_not_built_refuses_the_round(tmp_path: Path) -> None:
     done, out, _, docker_log = run_suite(tmp_path, replay(), missing_image=True)
     assert done.code == 4, done.err
