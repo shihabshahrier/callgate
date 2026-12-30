@@ -38,21 +38,35 @@
 //!    follows a link when it reaches it, so `/dev/x/../fd/..` passes
 //!    `/dev/fd` before its last `..`. No link is followed, and every check
 //!    is linear.
-//! 5. **Directories, best effort:** a reading, folded and without control
-//!    characters, that holds a protected directory's absolute path anywhere
-//!    (followed by `/`, a quote, `#`, `?`, a space or its end), or that,
-//!    with a leading `scheme:` and `//host` removed and `~` read both as the
-//!    home and literally, resolves lexically to a protected directory or
-//!    under one (as the kernel resolves `..`, and as a URL reader does
-//!    before it decodes), is refused. Each reading and token is read as it
-//!    is and with what a trimming reader drops at either end (Unicode
-//!    spaces, controls, U+FEFF) taken off, and a scheme's rest is read as
-//!    it is and as an absolute path (`file:p/state` is `/p/state`), for the
-//!    reading whole and for each token cut as rule 4 cuts, not at `:`. A
-//!    new file with a
-//!    name that is not protected, written into a protected directory by a
-//!    spelling this does not resolve, is a documented residual (callgate
-//!    never reads it), as are relocations at run time (#313).
+//! 5. **Directories:** a string is read in every way the modelled readers
+//!    read it (the oracle of the `protected_paths` fuzz target, kept in the
+//!    gate crate's `tests/it/protected_readers/readers.rs`), from any
+//!    working directory. A reading, NFKC-folded or only lower-cased, with
+//!    control characters removed or kept as the characters they are, and
+//!    with `\` as it is or read as `/`, is refused when it holds a protected
+//!    directory's absolute path anywhere (followed by `/`, a quote, `#`,
+//!    `?`, a space or its end), or when it or a token of it resolves
+//!    lexically to a protected directory or under one: as the kernel
+//!    resolves `..`, and as a URL reader does before it decodes; a relative
+//!    path from the working directory; `~` both as the home and literally.
+//!    Tokens are cut at spaces and separators, at separators only, both
+//!    again but not at `:` (so a URL keeps its scheme), at quotes and
+//!    brackets only (as rule 4 cuts), and at each quote mark alone (as a
+//!    JSON or shell reader takes a string out). Each reading and token is
+//!    read as it is; with what a trimming reader drops at either end taken
+//!    off (Unicode spaces, controls, U+FEFF; a U+FFFD that was in the text
+//!    is a character and stays); with only what a WHATWG URL reader drops
+//!    there taken off (C0 controls and U+0020); without the quotes around
+//!    it; each of those up to its first `?` or `#`; and as a URL, without
+//!    what a trimming reader drops at its start, its `scheme:` and `//host`
+//!    removed (with no scheme, a leading `//host`), its rest as it is and
+//!    as an absolute path (`file:p/state` is `/p/state`), whole and up to
+//!    its first `?` or `#`. So ` file:p/state/x`, `file:p/state `,
+//!    `"/p/a=b/../state"`, `file:///p/a,b/../state?q` and `//h/p/state` are
+//!    refused from any working directory. A new file with a name that is
+//!    not protected, written into a protected directory by a spelling no
+//!    modelled reader reads, is a documented residual (callgate never
+//!    reads it), as are relocations at run time (#313).
 //!
 //! 6. **NUL, `?` and `#`:** each reading is also read up to its first NUL,
 //!    as a C reader reads it, and, for rule 5, up to its first `?` or `#`,
@@ -113,6 +127,12 @@ pub struct ProtectedPaths {
     /// (rule 4).
     work_dirs: BTreeSet<String>,
     home: Option<String>,
+    /// The last component of each protected directory, when neither `cwd`
+    /// nor `home` lies in one (nor is one `/`): then text resolves into a
+    /// protected directory only if it holds that directory's last
+    /// component, or a `%` that decodes into it (rule 5). `None` when one
+    /// does, so every text is read.
+    dir_names: Option<BTreeSet<String>>,
 }
 
 // Every string of a call's arguments, which the model wrote, is read as a
@@ -139,14 +159,33 @@ impl ProtectedPaths {
             .filter(|name| !name.is_empty())
             .collect();
         let cwd = lexical(&fold(&cwd));
+        let dirs: BTreeSet<String> = dirs.iter().map(|dir| lexical(&fold(dir))).collect();
+        let home = home.map(|home| lexical(&fold(&home)));
+        let inside = |path: &str| dirs.iter().any(|dir| path == dir || under(path, dir));
+        let dir_names = (!inside(&cwd) && !home.as_deref().is_some_and(inside)).then(|| {
+            dirs.iter()
+                .filter_map(|dir| dir.rsplit('/').next())
+                .map(str::to_owned)
+                .collect()
+        });
         ProtectedPaths {
             given,
             skeletons,
-            dirs: dirs.iter().map(|dir| lexical(&fold(dir))).collect(),
+            dirs,
             work_dirs: BTreeSet::from([cwd.clone()]),
             cwd,
-            home: home.map(|home| lexical(&fold(&home))),
+            home,
+            dir_names,
         }
+    }
+
+    /// Whether `text` cannot resolve into a protected directory, by
+    /// [`Self::dir_names`]: it holds no protected directory's last
+    /// component and no `%`.
+    fn names_no_dir(&self, text: &str) -> bool {
+        self.dir_names.as_ref().is_some_and(|names| {
+            !text.contains('%') && !names.iter().any(|name| text.contains(name.as_str()))
+        })
     }
 
     /// The same, with `dirs` also working directories callgate knows (such
@@ -322,9 +361,10 @@ impl ProtectedPaths {
     }
 
     /// Rule 5: the folded reading holds a protected directory's absolute
-    /// path anywhere (in a URL, JSON or a shell string), or, its scheme and
-    /// host removed, resolves lexically to a protected directory or under
-    /// one.
+    /// path anywhere (in a URL, JSON or a shell string), or the reading or a
+    /// token of it, read as each modelled reader reads it
+    /// ([`Self::source_reaches_a_dir`]), resolves lexically to a protected
+    /// directory or under one.
     fn reaches_a_dir(&self, folded: &str) -> bool {
         if self.dirs.is_empty() {
             return false;
@@ -340,54 +380,135 @@ impl ProtectedPaths {
         if self.dirs.iter().any(|dir| dir != "/" && holds(dir)) {
             return true;
         }
-        // The reading whole, without a scheme and host, and each token of
-        // it, as URL, quote-stripping and JSON readers cut it: a URL reader
-        // stops at `?` or `#`.
-        // Tokens two ways: at spaces and separators, and at separators only
-        // (a JSON string may start with a space a reader keeps).
-        // Each distinct token once: a long string of one repeated token
-        // costs one check.
+        if self.names_no_dir(folded) {
+            return false;
+        }
+        // The reading whole and each token of it, as URL, quote-stripping,
+        // JSON and shell readers cut it: at spaces (a control character
+        // that is also a space stays in its token, to be trimmed at its
+        // ends, as when it is no separator) and separators; at
+        // separators only (a JSON string may start with a space a reader
+        // keeps); both again but not at `:`, so a URL keeps its scheme; and
+        // at quotes and brackets only, as rule 4 cuts, so `=`, `,`, `;`,
+        // `|`, `:`, `?` and `#` stay inside a quoted path; and at each quote
+        // mark alone, as a JSON or shell reader takes a string out, so
+        // brackets and the other quote marks stay inside it. A cut that can
+        // give nothing new is skipped: not at `:` when there is no `:`, at
+        // quotes and brackets only when no other separator is there, at one
+        // quote mark when no other quote or bracket is there. Each distinct
+        // source once: a long string of one repeated token costs one check.
+        // One `char` at a time: a search for one `char` is a byte search.
+        let holds_any = |chars: &[char]| chars.iter().any(|&c| folded.contains(c));
+        let colon = folded.contains(':');
+        let inner = holds_any(&[',', ';', '=', '|', ':', '?', '#']);
+        let alone = |mark: char| {
+            folded.contains(mark) && QUOTES.iter().any(|&c| c != mark && folded.contains(c))
+        };
+        let [double, single, back] = ['"', '\'', '`'].map(alone);
+        let no_colon = |c: char| c != ':' && DIR_SEPARATORS.contains(&c);
+        let space = |c: char| c.is_whitespace() && !c.is_control();
         let mut distinct = BTreeSet::new();
-        let tokens = folded
-            .split(|c: char| c.is_whitespace() || DIR_SEPARATORS.contains(&c))
+        std::iter::once(folded)
+            .chain(folded.split(move |c: char| space(c) || DIR_SEPARATORS.contains(&c)))
             .chain(folded.split(|c: char| DIR_SEPARATORS.contains(&c)))
-            .filter(move |token| !token.is_empty() && distinct.insert(*token));
-        // A scheme's rest, as it is and as an absolute path (WHATWG reads
-        // `file:p/state` as `/p/state`): of the reading whole, and of each
-        // token cut as rule 4 cuts, not at `:`, so a URL keeps its scheme.
-        // Each loses what a trimming reader drops at its start first, and
-        // only there: its rest is read as it is and trimmed (`resolves`),
-        // since `..` and a Unicode space is a name. Only text with a `:`
-        // can have a scheme; each distinct one is read once.
-        let separator = |c: char| c != ':' && DIR_SEPARATORS.contains(&c);
-        let mut distinct_urls = BTreeSet::new();
-        let mut urls = std::iter::once(folded)
-            .chain(folded.split(move |c: char| c.is_whitespace() || separator(c)))
-            .chain(folded.split(separator))
-            .map(|url| url.trim_start_matches(trimmed_off))
-            .filter(move |url| url.contains(':') && distinct_urls.insert(*url));
-        // As the kernel resolves it, and as a URL reader does before it
-        // decodes.
-        let resolves_as_written = |form: &str| {
-            self.starts(form).into_iter().any(|start| {
-                [lexical(&start), lexical(&url_lexical(&start))]
-                    .iter()
-                    .any(|path| self.dirs.iter().any(|dir| path == dir || under(path, dir)))
+            .chain(
+                colon
+                    .then(|| folded.split(move |c: char| space(c) || no_colon(c)))
+                    .into_iter()
+                    .flatten(),
+            )
+            .chain(colon.then(|| folded.split(no_colon)).into_iter().flatten())
+            .chain(inner.then(|| folded.split(QUOTES)).into_iter().flatten())
+            .chain(double.then(|| folded.split('"')).into_iter().flatten())
+            .chain(single.then(|| folded.split('\'')).into_iter().flatten())
+            .chain(back.then(|| folded.split('`')).into_iter().flatten())
+            .filter(move |source| !source.is_empty() && distinct.insert(*source))
+            .any(|source| self.source_reaches_a_dir(source))
+    }
+
+    /// Rule 5 for one source, the reading or a token of it, read as each
+    /// modelled reader reads it: as it is; with what a trimming reader
+    /// drops at either end taken off ([`trimmed_off`]); and that without
+    /// the quotes around it. Each is read whole and up to its first `?` or
+    /// `#`, as a URL reader stops there; and, with what a trimming reader
+    /// drops at its start taken off, as a URL: its scheme and host removed,
+    /// its rest as it is and as an absolute path (WHATWG reads
+    /// `file:p/state` as `/p/state`), whole and up to its first `?` or `#`.
+    fn source_reaches_a_dir(&self, source: &str) -> bool {
+        if self.names_no_dir(source) {
+            return false;
+        }
+        let trimmed = source.trim_matches(trimmed_off);
+        let unquoted = trimmed.trim_matches(['"', '\'', '`']);
+        let quoted = unquoted.len() != trimmed.len();
+        // As it is and trimmed both ways ([`Self::resolves`]), and without
+        // its quotes.
+        self.resolves(source)
+            || (quoted && self.resolves(unquoted))
+            || [source, trimmed, unquoted].into_iter().any(|form| {
+                let cut = up_to_query(form);
+                cut.len() != form.len() && self.resolves(cut)
             })
-        };
-        // And with what a trimming reader drops at either end taken off.
-        let resolves = |form: &str| {
-            let trimmed = form.trim_matches(trimmed_off);
-            resolves_as_written(form)
-                || (trimmed.len() != form.len() && resolves_as_written(trimmed))
-        };
-        std::iter::once(folded).chain(tokens).any(resolves)
-            || (folded.contains(':')
-                && urls.any(|url| {
-                    without_scheme(url).is_some_and(|rest| {
-                        resolves(rest) || (!rest.starts_with('/') && resolves(&format!("/{rest}")))
-                    })
-                }))
+            // `source` and `trimmed` start the same once trimmed.
+            || self.rest_reaches_a_dir(source)
+            || (quoted && self.rest_reaches_a_dir(unquoted))
+    }
+
+    /// Rule 5 for a URL: `form` without what a trimming reader drops at
+    /// its start, its scheme and host removed, or with no scheme its
+    /// leading `//host` (a URL reader reads it against a base URL), its
+    /// rest read as it is and as an absolute path, whole and up to its
+    /// first `?` or `#`. Only text with a `:` has a scheme.
+    fn rest_reaches_a_dir(&self, form: &str) -> bool {
+        let start = form.trim_start_matches(trimmed_off);
+        if !start.contains(':') && !start.starts_with("//") {
+            return false;
+        }
+        let rest =
+            without_scheme(start).or_else(|| start.starts_with("//").then(|| without_host(start)));
+        rest.is_some_and(|rest| {
+            let cut = up_to_query(rest);
+            let rests: &[&str] = if cut.len() == rest.len() {
+                &[rest]
+            } else {
+                &[rest, cut]
+            };
+            rests.iter().any(|rest| {
+                self.resolves(rest)
+                    || (!rest.starts_with('/') && self.resolves(&format!("/{rest}")))
+            })
+        })
+    }
+
+    /// Whether `form`, as it is, with what a trimming reader drops at
+    /// either end taken off, or with only what a WHATWG URL reader drops
+    /// there taken off (C0 controls and U+0020), resolves to a protected
+    /// directory or under one ([`Self::resolves_as_written`]).
+    fn resolves(&self, form: &str) -> bool {
+        if self.names_no_dir(form) {
+            return false;
+        }
+        let trimmed = form.trim_matches(trimmed_off);
+        let url_trimmed = form.trim_matches(|c: char| c <= ' ');
+        self.resolves_as_written(form)
+            || (trimmed.len() != form.len() && self.resolves_as_written(trimmed))
+            || (url_trimmed.len() != form.len()
+                && url_trimmed.len() != trimmed.len()
+                && self.resolves_as_written(url_trimmed))
+    }
+
+    /// Whether `form`, from each place it may start ([`Self::starts`]),
+    /// resolves lexically to a protected directory or under one: as the
+    /// kernel resolves it, and as a URL reader does before it decodes. The
+    /// two differ only for text with a `%`, or with `..` after an empty
+    /// segment, so the second is read only then.
+    fn resolves_as_written(&self, form: &str) -> bool {
+        let inside = |path: &str| self.dirs.iter().any(|dir| path == dir || under(path, dir));
+        self.starts(form).into_iter().any(|start| {
+            inside(&lexical(&start))
+                || ((start.contains('%') || (start.contains("//") && start.contains("..")))
+                    && inside(&lexical(&url_lexical(&start))))
+        })
     }
 
     /// Where `form` may start: absolute as it is; under the working
@@ -561,6 +682,16 @@ fn collapsed(text: &str) -> String {
     out
 }
 
+/// `text` up to its first `?` or `#`, as a URL reader reads its path.
+fn up_to_query(text: &str) -> &str {
+    // Two searches for one `char` each: each is a byte search.
+    match (text.find('?'), text.find('#')) {
+        (Some(a), Some(b)) => &text[..a.min(b)],
+        (Some(at), None) | (None, Some(at)) => &text[..at],
+        (None, None) => text,
+    }
+}
+
 /// What a trimming reader drops at either end of a string (rule 5): Unicode
 /// spaces (JavaScript's `trim()`, Python's `strip()`), controls (a WHATWG URL
 /// reader drops C0 controls and spaces) and U+FEFF.
@@ -580,11 +711,15 @@ fn without_scheme(text: &str) -> Option<&str> {
     {
         return None;
     }
-    let rest = &text[colon + 1..];
-    Some(match rest.strip_prefix("//") {
+    Some(without_host(&text[colon + 1..]))
+}
+
+/// `rest` without a leading `//host` authority (`//localhost`, or empty).
+fn without_host(rest: &str) -> &str {
+    match rest.strip_prefix("//") {
         Some(authority) => authority.find('/').map_or("", |at| &authority[at..]),
         None => rest,
-    })
+    }
 }
 
 /// Whether `path` lies under the directory `dir` (both absolute, normal).
