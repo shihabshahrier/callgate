@@ -835,6 +835,46 @@ mod tests {
         assert_eq!(holder.policy().hash(), hash_of(&main, &text));
     }
 
+    /// The file system's stamps with the modification time `at`.
+    struct Modified(SystemTime);
+
+    impl Stamps for Modified {
+        fn of_path(&self, path: &Path) -> Option<Stamp> {
+            FileSystem.of_path(path).map(|stamp| Stamp {
+                modified: Some(self.0),
+                ..stamp
+            })
+        }
+
+        fn of_file(&self, file: &std::fs::File) -> io::Result<Stamp> {
+            FileSystem.of_file(file).map(|stamp| Stamp {
+                modified: Some(self.0),
+                ..stamp
+            })
+        }
+    }
+
+    /// A modification time later than the read (8208998803), here one in
+    /// 2100 that every write keeps: a write long after the last read, of
+    /// the same size, is seen by its change time.
+    #[test]
+    fn gat_009_a_modification_time_later_than_the_read_hides_no_write() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let main = dir.path().join("callgate.toml");
+        let (start, holder) = started(&main, &config("a", "allow"));
+        let ahead = Modified(SystemTime::UNIX_EPOCH + Duration::from_secs(4_102_444_800));
+        let t0 = Instant::now();
+        let mut watch = watching(start, Box::new(ahead), &holder, t0);
+        for (n, id) in [(1, "b"), (2, "c")] {
+            let text = config(id, "allow");
+            std::fs::write(&main, &text).expect("write in place, the same size");
+            let at = t0 + Duration::from_secs(60 * n);
+            watch.poll(&holder, at);
+            watch.poll(&holder, at + SETTLE);
+            assert_eq!(holder.policy().hash(), hash_of(&main, &text), "write {n}");
+        }
+    }
+
     /// A main file that includes `rules.toml`, with rule `main`, and its
     /// include with rule `include`.
     fn pair(main: &str, include: &str) -> (String, String) {
