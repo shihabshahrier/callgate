@@ -1,0 +1,7 @@
+extensions:
+  e:
+    type: stdio
+    cmd: a # note GOOSE_MODE: auto
+    enabled: true
+  f:
+    cmd: b

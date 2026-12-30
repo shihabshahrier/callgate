@@ -1,0 +1,5 @@
+defaults: &d
+  k: 1
+extensions:
+  e:
+    v: 2
