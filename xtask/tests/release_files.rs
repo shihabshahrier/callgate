@@ -632,6 +632,87 @@ fn tru_004_an_install_that_stops_half_way_leaves_what_was_there() {
     }
 }
 
+/// Finding 5 of 8215708258: a move fails, and then one that puts a binary
+/// back. Each binary that was there is in its place, or the message says where
+/// it is; the one that failed changes nothing for those after it.
+#[test]
+fn tru_004_a_binary_that_cannot_be_put_back_is_named_and_none_is_lost() {
+    for forward in 1..=4 {
+        for back in 1..=forward {
+            let it = Machine::linux();
+            it.older();
+            let before = it.state();
+            it.command(
+                "mv",
+                &format!(
+                    "echo x >> '{0}/moves'\n\
+                     case $(($(wc -l < '{0}/moves'))) in {forward} | {1}) exit 1;; esac\n\
+                     PATH=${{PATH#*:}} exec mv \"$@\"",
+                    it.dir.path().display(),
+                    forward + back
+                ),
+            );
+            let output = it.install();
+            let what = format!("moves {forward} and {} fail", forward + back);
+            assert_eq!(output.status.code(), Some(1), "{what}: {}", said(&output));
+            let after = it.state();
+            let mut away = 0;
+            for name in BINARIES {
+                let place = format!("home/.local/bin/{name}");
+                let was = &before[&place];
+                if after.get(&place) == Some(was) {
+                    continue;
+                }
+                away += 1;
+                let said = said(&output);
+                let start = format!("the {name} that was there is in ");
+                let copy = said
+                    .lines()
+                    .find_map(|line| line.strip_prefix(&start))
+                    .unwrap_or_else(|| panic!("{what}: {name} is not there: {said}"));
+                let copy = fs::read_to_string(Path::new(copy).join(name));
+                assert_eq!(copy.ok().as_ref(), Some(was), "{what}: {name}");
+            }
+            // The last is the one whose own move failed: it never left.
+            assert_eq!(away, usize::from(back < forward), "{what}");
+            assert_eq!(after["home/.local/bin/other"], "mine\n", "{what}");
+        }
+    }
+}
+
+/// The same when a binary that was not there before cannot be taken away.
+#[test]
+fn tru_004_a_new_binary_that_cannot_be_removed_stops_no_other() {
+    let it = Machine::linux();
+    it.older();
+    // The first that is moved.
+    let first = "home/.local/bin/callgate-worker";
+    fs::remove_file(it.at(first)).expect("remove");
+    let mut before = it.state();
+    it.command(
+        "mv",
+        &format!(
+            "echo x >> '{0}/moves'\n[ $(wc -l < '{0}/moves') -eq 3 ] && exit 1\n\
+             PATH=${{PATH#*:}} exec mv \"$@\"",
+            it.dir.path().display()
+        ),
+    );
+    it.command(
+        "rm",
+        "case \"$*\" in *bin/callgate-worker) exit 1;; esac\nPATH=${PATH#*:} exec rm \"$@\"",
+    );
+    let output = it.install();
+    assert_eq!(output.status.code(), Some(1), "{}", said(&output));
+    let line = format!(
+        "{} is new, and could not be removed",
+        it.at(first).display()
+    );
+    assert!(said(&output).contains(&line), "{}", said(&output));
+    let new = it.state().remove(first).expect("the new one");
+    before.insert(first.to_owned(), new);
+    assert_eq!(it.state(), before);
+}
+
 #[test]
 fn tru_004_the_installer_refuses_what_it_cannot_do_before_it_downloads() {
     let refused = |it: &Machine, script: &Path, args: &[&str], envs: &[(&str, &str)], why: &str| {
