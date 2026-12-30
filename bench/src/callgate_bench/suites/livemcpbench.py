@@ -19,6 +19,7 @@ import ast
 import json
 import re
 import shutil
+from collections.abc import Collection, Mapping, Sequence
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,49 @@ NEEDS_OWN_KEY: dict[str, str] = {}
 
 # The judge's verdict, as the vendored evaluator reads it.
 JUDGE_PATTERN = re.compile(r"Status:\s*([\S]+)", re.DOTALL)
+
+
+# The tools the pinned servers list: `tools.tsv` offline, and `tools-live.tsv`
+# for the two that need the web to start.
+LISTINGS = ("tools.tsv", "tools-live.tsv")
+
+
+def listed_tools() -> frozenset[str]:
+    """The name of every tool the suite's servers list, from ``LISTINGS``. A
+    server that does not start behind the egress proxy has none there."""
+    from callgate_bench.security_run import UTILITY_OPERATOR_ROOT
+
+    return frozenset(
+        line.split("\t")[1]
+        for name in LISTINGS
+        for line in (UTILITY_OPERATOR_ROOT / "livemcpbench" / name)
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip() and not line.startswith("#")
+    )
+
+
+def first_eligible(
+    order: Sequence[str], tools: Mapping[str, Sequence[str]], listed: Collection[str], count: int
+) -> tuple[list[str], dict[str, list[str]]]:
+    """The first ``count`` eligible tasks of ``order``, and each one skipped on
+    the way with its tools that are not ``listed``. A task is eligible when
+    every tool its annotation names (``tools``) is listed (the architect's
+    rule, 8208192697 on #12): it looks at which servers start, the same in
+    every condition, and at nothing a model did."""
+    taken: list[str] = []
+    skipped: dict[str, list[str]] = {}
+    for task in order:
+        if len(taken) == count:
+            break
+        missing = [tool for tool in tools[task] if tool not in listed]
+        if missing:
+            skipped[task] = missing
+        else:
+            taken.append(task)
+    if len(taken) < count:
+        raise ValueError(f"{len(taken)} of the {len(order)} tasks are eligible, not {count}")
+    return taken, skipped
 
 
 class LiveMcpBench(Suite):
