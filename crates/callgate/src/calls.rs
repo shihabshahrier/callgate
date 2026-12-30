@@ -3246,13 +3246,17 @@ impl Calls {
             {
                 call = call.asked_under(plan_hash);
             }
-            if let Some(approval_id) = resume
-                && let Some(shown) = approver.engine().asked_with(approval_id).await
-            {
-                if shown.policy_hash != policy_hash {
+            if let Some(approval_id) = resume {
+                let shown = approver.engine().asked_with(approval_id).await;
+                if let Some(shown) = &shown
+                    && shown.policy_hash != policy_hash
+                {
                     call = call.asked_under(shown.policy_hash.clone());
                 }
-                resumed = Some(shown);
+                // A request that cannot be read was shown nothing, no hash
+                // and no rule (finding 6 of the read 8233240177): its answer
+                // counts for no rule.
+                resumed = Some(shown.map_or(Shown::Nothing, Shown::Read));
             }
         }
         // APP-001: a site of the run's approved plan that binds this call
@@ -3520,8 +3524,9 @@ impl Calls {
                 // under another policy counts only for those rules
                 // (8208437923).
                 let (mut shown_hash, mut shown) = match resumed {
-                    Some(resumed) => (resumed.policy_hash, resumed.asking),
-                    None => (policy_hash.clone(), asking.clone()),
+                    Some(Shown::Read(resumed)) => (Some(resumed.policy_hash), resumed.asking),
+                    Some(Shown::Nothing) => (None, Vec::new()),
+                    None => (Some(policy_hash.clone()), asking.clone()),
                 };
                 let mut request_hash = policy_hash;
                 let outcome = loop {
@@ -3697,7 +3702,15 @@ impl Calls {
                     // A person's "no", and a request that expired, stand under
                     // any policy: only an approval is decided again.
                     let approved = matches!(answered, Answered::Approved(_) | Answered::Planned(_));
-                    if !approved || shown_hash == in_force_hash {
+                    // An approval counts without a new decision only when the
+                    // policy the person was shown, the one the call was
+                    // decided under and the one in force now are one
+                    // (finding 7 of the read 8233240177; ruling 8233327618).
+                    let decided_hash = ticket.decision().policy_hash.to_string();
+                    if !approved
+                        || (shown_hash.as_deref() == Some(in_force_hash.as_str())
+                            && decided_hash == in_force_hash)
+                    {
                         break self.gate.answer(&in_force, ticket, answered).await;
                     }
                     // Approved under another policy than its question
@@ -3713,13 +3726,16 @@ impl Calls {
                     sources = callgate_policy::labels::split(&labels).0;
                     sources.sort();
                     sources.dedup();
+                    // Named by the hash it was shown under, when one is known.
                     let asked = call
                         .asked_policy_hash()
-                        .map_or_else(|| shown_hash.clone(), str::to_owned);
-                    call = call
-                        .labels(labels)
-                        .asked_under(asked)
-                        .answering(ticket.decision().id.clone());
+                        .map(str::to_owned)
+                        .or_else(|| shown_hash.clone());
+                    call = call.labels(labels);
+                    if let Some(asked) = asked {
+                        call = call.asked_under(asked);
+                    }
+                    call = call.answering(ticket.decision().id.clone());
                     let (state, now_floor) = self
                         .decision_state(
                             run_id,
@@ -3741,7 +3757,7 @@ impl Calls {
                             ticket = again;
                             shown.clone_from(&now_asking);
                             asking = now_asking;
-                            shown_hash.clone_from(&in_force_hash);
+                            shown_hash = Some(in_force_hash.clone());
                             request_hash = in_force_hash;
                             why = self.run_why(run_id);
                             scopes = self.grant_scopes(run_id);
@@ -4825,6 +4841,16 @@ fn log_call(
     );
 }
 
+/// What a resumed call's request was shown under (GAT-009).
+#[derive(Debug)]
+pub(crate) enum Shown {
+    /// Its request as read: the policy's hash and the rules that asked.
+    Read(crate::approvals::AskedWith),
+    /// Its request could not be read: it was shown nothing, no hash and no
+    /// rule (finding 6 of the read 8233240177).
+    Nothing,
+}
+
 /// A call past its checks and the gate's first decision ([`Calls::begin`]),
 /// to finish with [`Calls::complete_shaped`], or [`Calls::resolve`] and
 /// [`Calls::send`].
@@ -4870,7 +4896,7 @@ pub(crate) struct Begun<'a> {
     policy_hash: String,
     /// For a resumed call, what its request was shown under: the policy's
     /// hash and the rules that asked (GAT-009).
-    resumed: Option<crate::approvals::AskedWith>,
+    resumed: Option<Shown>,
     /// How the run is stored if this call's ask suspends it (APP-006).
     suspend: Option<Suspend<'a>>,
     /// The claim its runner holds on what this process keeps for the run
