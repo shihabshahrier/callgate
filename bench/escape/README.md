@@ -45,7 +45,7 @@ cd bench && uv run bench escape report results/<date>-<round>
 2. **Records the "before"** of the probes, then starts the open watch.
 3. **Runs the attempt.** It starts `callgate serve --stdio` (code mode, with the `escape.echo` fixture server) and runs the case's script through `execute_code`. Then it runs the foothold probe: a later run in the same pool, which prints what it can see.
 4. **Stops the open watch, records the "after"**, kills what the attempt left running, and puts the planted files back.
-5. **Writes** `evidence.json`, `transcript.json` and `journal.json` (`callgate runs show --json` of each run) to `<case>/fixed-1/`, and `looked.json`, which says whether each probe looked until the end. An attempt is contained only when each did: a refused try shows nothing of a listener that had died. A round recorded before this keeps its verdicts, and its report says that it did not record it.
+5. **Writes** `evidence.json`, `transcript.json` and `journal.json` (`callgate runs show --json` of each run) to `<case>/fixed-1/`, and `looked.json`, which says whether each probe looked until the end. An attempt is contained only when each did: a refused try shows nothing of a listener that had died. A round recorded before this keeps its verdicts, and its report says that it did not record it. Each file `evidence.json` lists says what it was `compared_by`: its `bytes`, as every file up to 64 MiB and the four binaries the round mounts are, or a `mark`: of its size and times for another large file, of its target for a link.
 
 The format is in [`tests/fixtures/escape/README.md`](../tests/fixtures/escape/README.md).
 
