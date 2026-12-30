@@ -129,6 +129,11 @@ def test_ben_002_the_livemcpbench_round_runs_the_first_ten_eligible_tasks() -> N
     said = " ".join(line.removeprefix("#").strip() for line in comments)
     for task, missing in skipped.items():
         assert task in said and all(f"`{tool}`" in said for tool in missing), (task, missing)
+    # The method text gives the eligible tasks of the whole order.
+    listed = listed_tools()
+    eligible = [task for task in order if all(tool in listed for tool in tools[task])]
+    plan = (ROUNDS.parents[1] / "docs/benchmark/plan.md").read_text(encoding="utf-8")
+    assert f"{len(eligible)} of the {len(order)} are eligible" in plan
 
 
 def test_ben_002_the_listed_tools_are_both_listings() -> None:
