@@ -3032,6 +3032,53 @@ fn parse_undo(bytes: &[u8]) -> Option<Vec<Changed>> {
 mod tests {
     use super::*;
 
+    /// CON-002: `init` prints only through `init/printed.rs`, which escapes
+    /// what it prints (`escape::line`, `escape::json`). No other file of
+    /// `init` writes to stdout or stderr, so text from a client file cannot
+    /// reach the terminal by another way. A line that names a way to print
+    /// fails this row whatever it prints.
+    #[test]
+    fn con_002_init_prints_only_through_its_printer() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let printer = src.join("init/printed.rs");
+        assert!(printer.is_file(), "init has no printer, init/printed.rs");
+        let mut files = vec![src.join("init.rs")];
+        for entry in std::fs::read_dir(src.join("init")).expect("src/init") {
+            files.push(entry.expect("an entry").path());
+        }
+        let ways = [
+            "outln!",
+            "errln!",
+            "println!",
+            "eprintln!",
+            "print!(",
+            "eprint!(",
+            "stdout()",
+            "stderr()",
+            "dbg!(",
+        ];
+        let mut found = Vec::new();
+        for file in files.iter().filter(|file| **file != printer) {
+            let text = std::fs::read_to_string(file).expect("a source file");
+            for (number, line) in text.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or_default();
+                if ways.iter().any(|way| code.contains(way)) {
+                    found.push(format!(
+                        "{}:{}: {}",
+                        file.display(),
+                        number + 1,
+                        line.trim()
+                    ));
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "init prints around its printer:\n{}",
+            found.join("\n")
+        );
+    }
+
     /// `init --help` with its lines joined, as a reader takes it.
     fn init_help() -> String {
         crate::INIT_HELP

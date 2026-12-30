@@ -8339,3 +8339,180 @@ fn con_002_undo_puts_a_kept_goose_extension_back_between_the_imported_ones() {
         original.replacen("GOOSE_MODE: auto", "GOOSE_MODE: chat", 1)
     );
 }
+
+// --- what init prints of a client file --------------------------------------------
+
+/// A name as a client file may hold it: ESC with a CSI, an OSC 8 link ended
+/// by BEL, a carriage return, a C1 CSI and U+202E.
+const TERMINAL_NAME: &str =
+    "a\u{1b}[31mRED\u{1b}]8;;http://x\u{7}link\u{1b}]8;;\u{7}\rb\u{9b}2J\u{202e}z";
+/// An environment variable's name with the same.
+const TERMINAL_KEY: &str = "K\u{1b}[2J\u{7}\r\u{9b}1m\u{202e}";
+
+/// `text` as a TOML basic string or a YAML double-quoted one: every
+/// character outside printable ASCII as `\uXXXX`.
+fn quoted(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            ' '..='~' => out.push(c),
+            _ => out.push_str(&format!("\\u{:04X}", u32::from(c))),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Each client `init` reads: its `--client`, and a file of its own in
+/// `machine` with one server named [`TERMINAL_NAME`] whose environment has
+/// [`TERMINAL_KEY`] (a value too short to be a secret, so it is listed by
+/// name). With `broken`, the server's command is a number, which `init`
+/// refuses, naming the server.
+fn terminal_clients(machine: &Machine, broken: bool) -> Vec<&'static str> {
+    let command = if broken { json!(5) } else { json!("true") };
+    let server = json!({"command": command, "args": [], "env": {TERMINAL_KEY: "ab"}});
+    write_json(
+        &machine.claude_project(),
+        &json!({"mcpServers": {TERMINAL_NAME: server}}),
+    );
+    write_json(
+        &machine.cursor_project(),
+        &json!({"mcpServers": {TERMINAL_NAME: server}}),
+    );
+    let desktop = machine.claude_desktop();
+    std::fs::create_dir_all(desktop.parent().expect("a parent")).expect("mkdir");
+    write_json(&desktop, &json!({"mcpServers": {TERMINAL_NAME: server}}));
+    let mut vscode = server.clone();
+    vscode["type"] = json!("stdio");
+    write_json(
+        &machine.vscode_workspace(),
+        &json!({"servers": {TERMINAL_NAME: vscode}}),
+    );
+    let codex = machine.codex_project();
+    std::fs::create_dir_all(codex.parent().expect("a parent")).expect("mkdir");
+    let command = if broken {
+        "5".to_owned()
+    } else {
+        quoted("true")
+    };
+    std::fs::write(
+        &codex,
+        format!(
+            "[mcp_servers.{}]\ncommand = {command}\nargs = []\nenv = {{ {} = \"ab\" }}\n",
+            quoted(TERMINAL_NAME),
+            quoted(TERMINAL_KEY)
+        ),
+    )
+    .expect("write");
+    let goose = machine.goose();
+    std::fs::create_dir_all(goose.parent().expect("a parent")).expect("mkdir");
+    let cmd = if broken { "5" } else { "\"true\"" };
+    std::fs::write(
+        &goose,
+        format!(
+            "extensions:\n  {}:\n    name: x\n    type: stdio\n    enabled: true\n    cmd: {cmd}\n    args: []\n    envs:\n      {}: ab\n",
+            quoted(TERMINAL_NAME),
+            quoted(TERMINAL_KEY)
+        ),
+    )
+    .expect("write");
+    vec![
+        "claude-code",
+        "cursor",
+        "claude-desktop",
+        "codex",
+        "vscode",
+        "goose",
+    ]
+}
+
+/// The characters of `text` a terminal would get raw although the CLI's
+/// rule (`escape::line`, `callgate_proto::text::raw_chars`) does not show
+/// them raw: every one is a failure, whichever line it is on, so a line
+/// the row cannot read is not passed over.
+fn not_raw(text: &str) -> Vec<char> {
+    callgate_proto::text::raw_chars(text)
+        .filter(|(c, raw)| !raw && *c != '\n')
+        .map(|(c, _)| c)
+        .collect()
+}
+
+/// CON-002: whatever `init` prints of a client file, on stdout and on
+/// stderr, for a run and a dry run, a success and a refusal, for each
+/// client it reads, goes through the CLI's escape: no control character,
+/// C1 character or bidirectional override of a server's or a variable's
+/// name reaches the terminal. And the names are there, escaped, so the
+/// row does not pass on output that leaves them out.
+#[test]
+fn con_002_init_prints_no_control_character_a_client_file_holds() {
+    for broken in [false, true] {
+        let probe = Machine::new();
+        for client in terminal_clients(&probe, broken) {
+            for dry in [true, false] {
+                let machine = Machine::new();
+                terminal_clients(&machine, broken);
+                let mut args = vec!["--client", client, "--secrets", "env", "--color", "never"];
+                if dry {
+                    args.push("--dry-run");
+                }
+                let result = machine.init(&args);
+                let case = format!("--client {client}, dry run {dry}, refused {broken}");
+                for (stream, text) in [("stdout", &result.stdout), ("stderr", &result.stderr)] {
+                    let raw = not_raw(text);
+                    assert!(raw.is_empty(), "{case}: {stream} holds {raw:?}:\n{text}");
+                }
+                let both = format!("{}{}", result.stdout, result.stderr);
+                assert!(
+                    both.contains("RED") && both.contains("\\u{202e}"),
+                    "{case}: the server's name is not printed:\n{both}"
+                );
+            }
+        }
+    }
+}
+
+/// CON-002: `init --json` prints its document as the other commands do
+/// (`escape::json`): every character the CLI's rule does not show raw is a
+/// `\uXXXX` escape, and the document still reads back with the names as
+/// the file holds them.
+#[test]
+fn con_002_init_json_prints_no_control_character_a_client_file_holds() {
+    for client in ["claude-code", "codex", "vscode", "goose"] {
+        let machine = Machine::new();
+        terminal_clients(&machine, false);
+        let result = machine.init(&[
+            "--client",
+            client,
+            "--secrets",
+            "env",
+            "--dry-run",
+            "--json",
+        ]);
+        let raw = not_raw(&result.stdout);
+        assert!(
+            raw.is_empty(),
+            "--client {client}: --json holds {raw:?}:\n{}",
+            result.stdout
+        );
+        let document: Value = serde_json::from_str(result.stdout.trim()).expect("one document");
+        fn strings(value: &Value, out: &mut Vec<String>) {
+            match value {
+                Value::String(text) => out.push(text.clone()),
+                Value::Array(items) => items.iter().for_each(|v| strings(v, out)),
+                Value::Object(map) => map.iter().for_each(|(k, v)| {
+                    out.push(k.clone());
+                    strings(v, out);
+                }),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        strings(&document, &mut found);
+        assert!(
+            found.iter().any(|text| text.contains(TERMINAL_NAME)),
+            "--client {client}: the document does not hold the server's name as the file does: {document}"
+        );
+    }
+}
