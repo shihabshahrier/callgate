@@ -1943,4 +1943,110 @@ mod tests {
             assert_eq!(holder.policy().hash(), hash, "{held}");
         }
     }
+
+    /// A target that keeps every value put in force, with its hash and the
+    /// files it protects.
+    #[cfg(unix)]
+    struct KeepsEach<'a> {
+        holder: &'a Holder,
+        values: Mutex<Vec<InForce>>,
+    }
+
+    #[cfg(unix)]
+    impl Target for KeepsEach<'_> {
+        fn policy(&self) -> Arc<InForce> {
+            self.holder.policy()
+        }
+
+        fn put_in_force(&self, in_force: InForce) {
+            self.values.lock().expect("the lock").push(in_force.clone());
+            self.holder.put_in_force(in_force);
+        }
+    }
+
+    /// A file is protected before what it says is in force, not just after
+    /// (8208998803; point 1 of 8237029298): of an include that is a link, no
+    /// value with the new policy's hash lacks the include's name or the file
+    /// its bytes were read from. At the pass that first takes the include, and
+    /// when a watched link is swapped to a file that says something else.
+    ///
+    /// In both, the link is swapped once more in that pass, after its file is
+    /// read: the set resolves the include's name again when it is built, so
+    /// while the link stands it holds the file in any order. The mutant: the
+    /// protected set grown after the policy is put in force.
+    #[cfg(unix)]
+    #[test]
+    fn gat_009_no_policy_is_in_force_before_its_files_are_protected() {
+        for link in ["first taken", "swapped"] {
+            let dir = tempfile::tempdir().expect("a directory");
+            let dir = std::fs::canonicalize(dir.path()).expect("the directory");
+            let main = dir.join("callgate.toml");
+            let include = dir.join("rules.toml");
+            let linked = |to: &str, from: &Path| {
+                let swap = dir.join("swap");
+                std::os::unix::fs::symlink(dir.join(to), &swap).expect("link");
+                std::fs::rename(&swap, from).expect("put the link in place");
+            };
+            for file in ["one", "two", "three"] {
+                let text = pair("main-1", &format!("include-{file}")).1;
+                std::fs::write(dir.join(format!("{file}.toml")), text).expect("write");
+            }
+            // An include read after the link's.
+            std::fs::write(dir.join("last.toml"), "").expect("write");
+            let main_text = pair("main-1", "")
+                .0
+                .replace("[\"rules.toml\"]", "[\"rules.toml\", \"last.toml\"]");
+            linked("two.toml", &include);
+            let new = hash_of(&main, &main_text);
+
+            let start_text = if link == "swapped" {
+                linked("one.toml", &include);
+                main_text.clone()
+            } else {
+                config("a", "allow")
+            };
+            let (start, holder) = started(&main, &start_text);
+            let t0 = Instant::now();
+            let mut watch = watching(start, Box::new(FileSystem), &holder, t0);
+            let mut at = t0 + Duration::from_secs(60);
+            if link == "swapped" {
+                linked("two.toml", &include);
+            } else {
+                saved(&main, &main_text);
+                // The pass that names the includes, which takes neither.
+                watch.poll(&holder, at);
+                watch.poll(&holder, at + SETTLE);
+                at += SETTLE + POLL;
+            }
+            watch.poll(&holder, at);
+            assert!(!holder.was_given(new), "{link}: taken before its settle");
+
+            // The poll stamps the three files, then each is read, with one
+            // stamp of its path: the sixth is the last file's.
+            let (from, to, swap) = (include.clone(), dir.join("three.toml"), dir.join("again"));
+            watch.stamps = WritesAtStamps::boxed(move |nth, taken| {
+                if (nth, taken) == (6, false) {
+                    std::os::unix::fs::symlink(&to, &swap).expect("link");
+                    std::fs::rename(&swap, &from).expect("swap the link again");
+                }
+            });
+            let target = KeepsEach {
+                holder: &holder,
+                values: Mutex::default(),
+            };
+            watch.poll(&target, at + SETTLE);
+            assert_eq!(holder.policy().hash(), new, "{link}: not taken");
+            let led = std::fs::canonicalize(&include).expect("the link");
+            assert_eq!(led, dir.join("three.toml"), "{link}: not swapped again");
+            for value in target.values.into_inner().expect("the lock") {
+                for file in [&include, &dir.join("two.toml")] {
+                    let file = file.to_string_lossy();
+                    assert!(
+                        value.hash() != new || value.protected().names(&file),
+                        "{link}: the new policy is in force and {file} is not protected"
+                    );
+                }
+            }
+        }
+    }
 }
