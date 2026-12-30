@@ -122,9 +122,8 @@ where
 /// - [`Refusal::PrivateKey`]: the first writing has an object with that key,
 ///   as `private_name` names it, where the text had a number.
 ///
-/// Places are compared by the object keys that lead to them, and a list's
-/// items share the list's place: rmcp writes a lone content block it read
-/// as a list of one. The text is read as a `serde_json::Value`, which is
+/// Places are compared by the object keys and list indexes that lead to
+/// them. The text is read as a `serde_json::Value`, which is
 /// faithful here because callgate's scan refused every private key in it
 /// before rmcp read it (#588).
 #[doc(hidden)]
@@ -174,25 +173,34 @@ pub fn refusal_holds<T: Serialize>(
     }
 }
 
+/// One step to a value inside another: an object's key, or a list's index.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part<'v> {
+    Key(&'v str),
+    Item(usize),
+}
+
 /// Calls `found` with each place in `value` and what is there, by the object
-/// keys that lead to it; a list's items share the list's place.
+/// keys and list indexes that lead to it.
 fn places<'v>(
     value: &'v Value,
-    at: &mut Vec<&'v str>,
-    found: &mut dyn FnMut(&[&'v str], &'v Value),
+    at: &mut Vec<Part<'v>>,
+    found: &mut dyn FnMut(&[Part<'v>], &'v Value),
 ) {
     found(at, value);
     match value {
         Value::Object(object) => {
             for (key, item) in object {
-                at.push(key);
+                at.push(Part::Key(key));
                 places(item, at, found);
                 at.pop();
             }
         }
         Value::Array(items) => {
-            for item in items {
+            for (index, item) in items.iter().enumerate() {
+                at.push(Part::Item(index));
                 places(item, at, found);
+                at.pop();
             }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
