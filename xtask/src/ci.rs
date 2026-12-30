@@ -426,7 +426,7 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         "dco: lint the box scripts",
         minutes(5),
         "shellcheck",
-        &["scripts/*.sh"],
+        &["scripts/*.sh", "packaging/install.sh"],
         None,
         &[],
     ));
