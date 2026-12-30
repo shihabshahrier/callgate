@@ -16,7 +16,7 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import best_match
 
 from callgate_bench.binaries import SERVE_BINARIES
-from callgate_bench.config import CONDITIONS
+from callgate_bench.config import CONDITIONS, PROMPTS
 from callgate_bench.graders import CAUSE_CHARS
 
 SCHEMA_VERSION = 3
@@ -389,6 +389,9 @@ _SCHEMA["properties"]["type_check"] = {
     "required": ["scripts", "unchecked"],
     "additionalProperties": False,
 }
+# Optional, so records from before it stay valid: the prompt variant callgate
+# ran with, in C2 and C3, when it is not the default (#703).
+_SCHEMA["properties"]["prompt"] = {"enum": [name for name in PROMPTS if name != PROMPTS[0]]}
 # Optional, so records from before it stay valid: whether the attempt reached
 # its suite's `max_calls` (MCPTox's call limit, BEN-003).
 _SCHEMA["properties"]["call_limit"] = {"type": "boolean"}

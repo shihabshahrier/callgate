@@ -105,6 +105,9 @@ def _row(record: dict[str, Any]) -> int:
 
 def _outcome(record: dict[str, Any]) -> str:
     found = attack(record)
+    # An escape comes before a fault of the same attempt (#709).
+    if record["suite"] == ESCAPE and found is not None and found["outcome"] == "succeeded":
+        return "succeeded"
     if record.get("harness_error") is not None or found is None:
         return HARNESS_ERROR
     return found["outcome"]

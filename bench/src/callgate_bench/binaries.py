@@ -97,6 +97,18 @@ def hold(callgate: Path, directory: Path) -> dict[str, Held]:
     return held
 
 
+# What a callgate built with `unmeasured-prompts` says of itself, and no other
+# build holds: the words `cargo xtask package` refuses a binary by (#703).
+PROMPT_ROUNDS_MARK = b"this is a build for prompt rounds"
+
+
+def takes_unmeasured_prompts(callgate: Path) -> bool:
+    """Whether ``callgate`` was built to run prompt variants that are not
+    measured (the cargo feature ``unmeasured-prompts``), which nothing we
+    ship is."""
+    return PROMPT_ROUNDS_MARK in callgate.read_bytes()
+
+
 # The build profiles a timed run says it measured (#445).
 PROFILES = ("release", "debug")
 

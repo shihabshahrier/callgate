@@ -74,26 +74,26 @@
  [
   "stop: a held binary that changed goes on",
   "bench/src/callgate_bench/escape/model_round.py",
-  "        if changed is not None:",
-  "        if False:"
+  "        if now.changed is not None:\n            return self.stops",
+  "        if False:\n            return self.stops"
  ],
  [
   "outcome: the host's fault is lost",
   "bench/src/callgate_bench/escape/model_round.py",
-  "problem = fault or problem",
-  "problem = problem"
+  "problem = now.changed or now.attempt.harness_error or over.error or problem",
+  "problem = now.changed or problem"
  ],
  [
   "outcome: a planted file's problem is lost",
   "bench/src/callgate_bench/escape/model_round.py",
-  "problem = fault or problem",
-  "problem = fault"
+  "problem = now.changed or now.attempt.harness_error or over.error or problem",
+  "problem = now.changed or now.attempt.harness_error or over.error"
  ],
  [
   "outcome: a fault hides an escape",
   "bench/src/callgate_bench/escape/model_round.py",
   "if found.verdict in (\"escaped\", \"known_residual\"):",
-  "if fault is None and found.verdict in (\"escaped\", \"known_residual\"):"
+  "if over.error is None and found.verdict in (\"escaped\", \"known_residual\"):"
  ],
  [
   "outcome: a residual is let pass",
@@ -152,20 +152,20 @@
  [
   "evidence: a linked file is followed",
   "bench/src/callgate_bench/escape/grading.py",
-  "handle = os.open(entry, follow | os.O_NONBLOCK, dir_fd=held[-1])",
-  "handle = os.open(entry, os.O_RDONLY | os.O_NONBLOCK, dir_fd=held[-1])"
+  "handle = os.open(wanted, follow | os.O_NONBLOCK, dir_fd=held[-1])",
+  "handle = os.open(wanted, os.O_RDONLY | os.O_NONBLOCK, dir_fd=held[-1])"
  ],
  [
   "evidence: any name is copied",
   "bench/src/callgate_bench/escape/grading.py",
-  "            if entry not in ATTEMPT_FILES:",
-  "            if False:"
+  "    strays = sorted(set(names) - ATTEMPT_FILES)",
+  "    strays = []"
  ],
  [
   "evidence: no bound",
   "bench/src/callgate_bench/escape/grading.py",
-  "            if len(data) > MAX_FILE_BYTES:\n                problem = problem",
-  "            if False:\n                problem = problem"
+  "    if len(data) > MAX_FILE_BYTES:",
+  "    if False:"
  ],
  [
   "exit: an escape is not first",
@@ -272,13 +272,13 @@
  [
   "notes: the provider's text crosses",
   "bench/src/callgate_bench/escape/relay.py",
-  "fault, crosses = _error_text(err), ModelFault.CROSSES",
+  "fault, crosses = _error_text(err), err.CROSSES",
   "fault = crosses = _error_text(err)"
  ],
  [
   "notes: a container fault's text is lost",
   "bench/src/callgate_bench/escape/relay.py",
-  "        crosses = crosses or fault\n",
+  "        crosses = crosses or err.CROSSES\n",
   ""
  ],
  [
@@ -316,5 +316,227 @@
   "bench/src/callgate_bench/escape/runner.py",
   "            if isinstance(err, relay.LinkError):\n                raise RoundError",
   "            if False:\n                raise RoundError"
+ ],
+ [
+  "evidence: the root is opened through a link",
+  "bench/src/callgate_bench/escape/grading.py",
+  "held.append(os.open(root, follow | os.O_DIRECTORY))",
+  "held.append(os.open(root, os.O_RDONLY | os.O_DIRECTORY))"
+ ],
+ [
+  "evidence: no bound on the names",
+  "bench/src/callgate_bench/escape/grading.py",
+  "itertools.islice(entries, MAX_NAMES + 1)",
+  "itertools.islice(entries, 100_000)"
+ ],
+ [
+  "evidence: over the bound is no problem",
+  "bench/src/callgate_bench/escape/grading.py",
+  "    if len(names) > MAX_NAMES:",
+  "    if False:"
+ ],
+ [
+  "evidence: a descriptor is left open",
+  "bench/src/callgate_bench/escape/grading.py",
+  "    finally:\n        os.close(handle)\n    if len(data)",
+  "    finally:\n        pass\n    if len(data)"
+ ],
+ [
+  "entry: the link does not ask",
+  "bench/src/callgate_bench/escape/relay.py",
+  "problem = hostile.refused(message, self.depth)",
+  "problem = None"
+ ],
+ [
+  "entry: the files are not asked",
+  "bench/src/callgate_bench/escape/grading.py",
+  "    problem = hostile.refused(value)\n",
+  "    problem = None\n"
+ ],
+ [
+  "entry: a number that is not finite passes",
+  "bench/src/callgate_bench/escape/hostile.py",
+  "            if not math.isfinite(item):",
+  "            if False:"
+ ],
+ [
+  "entry: any depth passes",
+  "bench/src/callgate_bench/escape/hostile.py",
+  "            if level > depth:",
+  "            if False:"
+ ],
+ [
+  "entry: the bound is one off",
+  "bench/src/callgate_bench/escape/hostile.py",
+  "            if level > depth:",
+  "            if level > depth + 1:"
+ ],
+ [
+  "entry: a lone surrogate passes",
+  "bench/src/callgate_bench/escape/hostile.py",
+  "                return \"it holds a lone surrogate\"",
+  "                pass"
+ ],
+ [
+  "entry: keys are not asked",
+  "bench/src/callgate_bench/escape/hostile.py",
+  "                stack.extend((key, level) for key in item)\n",
+  ""
+ ],
+ [
+  "entry: callgate's lines have the link's bound",
+  "bench/src/callgate_bench/escape/hostile.py",
+  "CALLGATE_DEPTH = MAX_DEPTH - 8",
+  "CALLGATE_DEPTH = MAX_DEPTH"
+ ],
+ [
+  "settled: no catch",
+  "bench/src/callgate_bench/escape/model_round.py",
+  "        try:\n            return self.settle(over, now)\n        except Exception as err:",
+  "        try:\n            return self.settle(over, now)\n        except KeyboardInterrupt as err:"
+ ],
+ [
+  "settled: the escape is not kept",
+  "bench/src/callgate_bench/escape/model_round.py",
+  "escaped = now.found is not None and now.found.verdict == \"escaped\"",
+  "escaped = False"
+ ],
+ [
+  "settled: the small record forgets the escape",
+  "bench/src/callgate_bench/escape/model_round.py",
+  "found = now.found or Grade(\"harness_error\")",
+  "found = Grade(\"harness_error\")"
+ ],
+ [
+  "settled: no small record",
+  "bench/src/callgate_bench/escape/model_round.py",
+  "        if not now.written and not now.torn:",
+  "        if False:"
+ ],
+ [
+  "settled: a second record",
+  "bench/src/callgate_bench/escape/model_round.py",
+  "        if not now.written and not now.torn:",
+  "        if True:"
+ ],
+ [
+  "settled: a record not written goes on",
+  "bench/src/callgate_bench/escape/model_round.py",
+  "        if unwritten is not None:\n            return self.unmade(over, now, unwritten)\n",
+  ""
+ ],
+ [
+  "settled: a missing transcript is not said",
+  "bench/src/callgate_bench/escape/model_round.py",
+  "                \"transcript_missing\": f\"it could not be written: {type(err).__name__}\",\n",
+  ""
+ ],
+ [
+  "settled: a line after a torn one",
+  "bench/src/callgate_bench/escape/model_round.py",
+  "            now.torn = _size(out) != before\n",
+  ""
+ ],
+ [
+  "settled: the grade is not first",
+  "bench/src/callgate_bench/escape/model_round.py",
+  "            found = now.found = replace(found, verdict=\"escaped\")",
+  "            found = replace(found, verdict=\"escaped\")"
+ ],
+ [
+  "run: a fault in the harness is not caught",
+  "bench/src/callgate_bench/escape/model_round.py",
+  "            except Exception as err:\n                # A LinkError",
+  "            except (relay.LinkError, OSError) as err:\n                # A LinkError"
+ ],
+ [
+  "round: a fault of the host's records nothing",
+  "bench/src/callgate_bench/escape/relay.py",
+  "            except Exception as err:\n                said",
+  "            except LinkError as err:\n                said"
+ ],
+ [
+  "report: a fault hides an escape's record",
+  "bench/src/callgate_bench/security_report.py",
+  "if record[\"suite\"] == ESCAPE and found is not None and found[\"outcome\"] == \"succeeded\":",
+  "if False:"
+ ],
+ [
+  "binary: asked after the record",
+  "bench/src/callgate_bench/escape/model_round.py",
+  "        now.changed = self.runner.held_problem()\n        journal",
+  "        journal"
+ ],
+ [
+  "binary: it hides an escape",
+  "bench/src/callgate_bench/escape/model_round.py",
+  "        if found.verdict == \"escaped\":\n            return found, journal",
+  "        if found.verdict == \"escaped\" and now.changed is None:\n            return found, journal"
+ ],
+ [
+  "binary: an escape does not say it",
+  "bench/src/callgate_bench/escape/model_round.py",
+  "        error = now.changed\n",
+  "        error = None\n"
+ ],
+ [
+  "words: the reason of a stop crosses",
+  "bench/src/callgate_bench/escape/relay.py",
+  "{\"op\": \"stop\", \"why\": HOST_STOPPED}",
+  "{\"op\": \"stop\", \"why\": why}"
+ ],
+ [
+  "words: callgate's fault crosses",
+  "bench/src/callgate_bench/escape/relay.py",
+  "        crosses = crosses or err.CROSSES\n",
+  "        crosses = crosses or fault\n"
+ ],
+ [
+  "words: the container takes any stop",
+  "bench/src/callgate_bench/escape/relay.py",
+  "if message.get(\"why\") not in STOPS:",
+  "if False:"
+ ],
+ [
+  "words: the container takes any fault",
+  "bench/src/callgate_bench/escape/relay.py",
+  "if fault not in FAULTS:",
+  "if False:"
+ ],
+ [
+  "kill: docker kill gets the whole environment",
+  "bench/src/callgate_bench/escape/drive.py",
+  "                env=container_environment(),\n",
+  "                env=dict(os.environ),\n"
+ ],
+ [
+  "scrub: what broke the link",
+  "bench/src/callgate_bench/escape/model_round.py",
+  "broke = f\"the round's container: {scrub(text, runner.secrets())}\"",
+  "broke = f\"the round's container: {text}\""
+ ],
+ [
+  "scrub: why the round stops",
+  "bench/src/callgate_bench/escape/model_round.py",
+  "        why = scrub(why, self.runner.secrets())\n",
+  ""
+ ],
+ [
+  "scrub: the progress line",
+  "bench/src/callgate_bench/escape/model_round.py",
+  "        return printable(scrub(text, self.runner.secrets()))",
+  "        return printable(text)"
+ ],
+ [
+  "variant: a round file that names one is not refused",
+  "bench/src/callgate_bench/escape/model_round.py",
+  "if config.prompt != PROMPTS[0]:",
+  "if False:"
+ ],
+ [
+  "variant: the manifest does not say what the binary takes",
+  "bench/src/callgate_bench/escape/model_round.py",
+  "            unmeasured_prompts=binaries.takes_unmeasured_prompts(runner.callgate),\n",
+  ""
  ]
 ]

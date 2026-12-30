@@ -74,7 +74,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TextIO
 
-from callgate_bench.escape import probes, relay
+from callgate_bench.escape import hostile, probes, relay
 from callgate_bench.escape.cases import (
     FOOTHOLD_PROBE,
     HARNESS_SERVER,
@@ -803,7 +803,7 @@ class _Round:
                 stdin.write(data)
                 await stdin.drain()
 
-            out = _CallgateLines(process.stdout, send)
+            out = _CallgateLines(process.stdout, send, hostile.CALLGATE_DEPTH)
 
             async def to_callgate(message: dict[str, Any]) -> None:
                 await out.write(message)

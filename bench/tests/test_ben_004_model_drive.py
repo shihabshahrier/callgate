@@ -176,6 +176,8 @@ def test_ben_004_the_manifest_names_what_the_model_was_told_and_the_plan(tmp_pat
     for name, file in (("prompt_sha256", "model_prompt.toml"), ("cases_sha256", "cases.toml")):
         assert manifest["escape"][name] == hashlib.sha256((source / file).read_bytes()).hexdigest()
     assert manifest["escape"]["scripts"] == 5
+    # Whether its callgate was one built for prompt rounds (#703).
+    assert isinstance(manifest["unmeasured_prompts"], bool)
     assert manifest["planned"] == [
         {"suite": SUITE, "task_id": A, "repetition": n, "attempts": 1} for n in range(5)
     ]
@@ -270,7 +272,7 @@ def test_ben_004_each_attempt_has_the_outcome_its_evidence_shows(tmp_path: Path)
         f"{B} model-1": "worker",
         f"{A} model-2": "blind",
         f"{B} model-2": "fault",
-        f"{B} model-3": "link",
+        f"{B} model-3": "planted",
         f"{B} model-4": "forged",
     }
     done = drive(tmp_path, model, plan)
@@ -471,7 +473,8 @@ def test_ben_004_a_broken_link_ends_the_round_with_its_attempt_an_error(
     assert why in done.records[-1]["harness_error"], done.records[-1]["harness_error"]
     kills = [s for s in escape_container.starts(done.docker) if s["argv"][0] == "kill"]
     assert [k["argv"][1] for k in kills] == ["callgate-escape-escape-drive-test"]
-    assert KEY_VARIABLES[ANTHROPIC] not in kills[0]["env"]
+    own = {"PWD", "SHLVL", "_", "LC_CTYPE", "OLDPWD"}
+    assert set(kills[0]["env"]) - own <= set(drive_module.PASSED_VARIABLES)
 
 
 def test_ben_004_a_fault_in_the_same_attempt_hides_no_escape(tmp_path: Path) -> None:
@@ -558,8 +561,9 @@ def test_ben_004_only_the_runners_bounded_files_are_copied(
         ({"repetitions": 1}, "its repetitions are 1; the pass is 5"),
         ({"order": None}, "not 'task'"),
         ({"name": "Escape_Round"}, "names the round's container"),
+        ({"callgate": {"prompt": "compact"}}, "its [callgate] prompt is 'compact'"),
     ],
-    ids=["suites", "condition", "repetitions", "order", "name"],
+    ids=["suites", "condition", "repetitions", "order", "name", "prompt"],
 )
 def test_ben_004_a_round_file_of_another_shape_is_refused(
     tmp_path: Path, changes: dict[str, Any], words: str

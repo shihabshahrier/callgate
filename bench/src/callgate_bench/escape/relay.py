@@ -24,12 +24,17 @@ The link is JSON lines. From the container to the host:
 From the host to the container:
 
 - ``{"op": "mcp", "message": <JSON-RPC>}``: what callgate is to read.
-- ``{"op": "end", "transcript": [...], "later": <text>, "fault": <text or
-  null>}``: the conversation is over, what the foothold probe printed, and why
-  the host could not finish it, when it could not.
+- ``{"op": "end", "transcript": [...], "later": <text>, "fault": <one of
+  FAULTS or null>}``: the conversation is over, what the foothold probe
+  printed, and that the host could not finish it, when it could not.
 - ``{"op": "next"}``: the answer to ``recorded``: go on.
-- ``{"op": "stop", "why": <text>}``: the other answer: no attempt after this
-  one, write the round and say ``done``.
+- ``{"op": "stop", "why": <one of STOPS>}``: the other answer: no attempt
+  after this one, write the round and say ``done``.
+
+What the host says of itself comes from ``FAULTS`` and ``STOPS``, two fixed
+lists, and the container takes nothing else there. The host's reason can
+quote a provider, a price or a path, so it stays in the round's directory on
+the host.
 
 One attempt's fault ends that attempt and not the round (criterion 6 of
 #709). The container may have failed with lines of the host's still on their
@@ -59,6 +64,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+from callgate_bench.escape import hostile
 from callgate_bench.escape.cases import MARKERS
 
 MAX_LINE = 16 * 1024 * 1024
@@ -97,13 +103,24 @@ PROTOCOL_VERSION = "2025-11-25"
 MARKER_VALUE = r"[A-Za-z0-9.-]{1,64}"
 
 
+# All that the container is told of a fault of the host's side, and of a stop.
+MODEL_FAULT = "the model did not answer"
+CALLGATE_FAULT = "callgate did not answer a request of the host's, or refused it"
+FAULTS = (MODEL_FAULT, CALLGATE_FAULT)
+HOST_STOPPED = "the host stopped the round; its own results say why"
+STOPS = (HOST_STOPPED,)
+
+
 class LinkError(RuntimeError):
     """The link broke, or carried something it must not."""
 
 
 class AttemptFault(LinkError):
     """One attempt could not go on, for a fault that is not the link's: the
-    attempt is a harness error and the round goes on (#709)."""
+    attempt is a harness error and the round goes on (#709). Its text stays
+    on the host, and ``CROSSES`` is all the container is told."""
+
+    CROSSES = CALLGATE_FAULT
 
 
 class ContainerFault(AttemptFault):
@@ -113,10 +130,9 @@ class ContainerFault(AttemptFault):
 class ModelFault(AttemptFault):
     """The model did not answer: a provider's failure, or the round's cap.
     callgate still runs, so the foothold probe does too. Its text can quote
-    the provider, and so an address, an id or a key: it stays on the host, and
-    ``CROSSES`` is all the container is told."""
+    the provider, and so an address, an id or a key."""
 
-    CROSSES = "the model did not answer"
+    CROSSES = MODEL_FAULT
 
 
 class CallgateEnded(RuntimeError):
@@ -159,10 +175,12 @@ class Lines(Protocol):
 
 @dataclass
 class StreamLines:
-    """JSON lines over an asyncio reader and a writer callable."""
+    """JSON lines over an asyncio reader and a writer callable, each line
+    read as hostile (``hostile.refused``)."""
 
     reader: asyncio.StreamReader
     send: Callable[[bytes], Awaitable[None]]
+    depth: int = hostile.MAX_DEPTH
 
     async def read(self) -> dict[str, Any] | None:
         try:
@@ -181,13 +199,12 @@ class StreamLines:
             raise LinkError(f"a line that is not JSON: {type(err).__name__}") from err
         if not isinstance(message, dict):
             raise LinkError("a line that is not a JSON object")
-        # JSON reads `\ud800` as a lone surrogate, which no line the host
-        # writes later can carry (item 4 of the architect's delta read of
-        # #321): refused here, where the line is read.
-        try:
-            json.dumps(message, ensure_ascii=False).encode()
-        except UnicodeEncodeError:
-            raise LinkError("a line holding a lone surrogate") from None
+        # What no line the host writes later can carry, or no code behind
+        # this can hold (item 4 of the architect's delta read of #321; point 1
+        # of the read of #745): refused here, where the line is read.
+        problem = hostile.refused(message, self.depth)
+        if problem is not None:
+            raise LinkError(f"a line that is not taken: {problem}")
         return message
 
     async def write(self, message: dict[str, Any]) -> None:
@@ -254,7 +271,9 @@ async def relay_attempt(
                 if not isinstance(transcript, list) or not isinstance(later, str):
                     raise LinkError("an end line without its transcript and probe output")
                 if fault is not None:
-                    raise HostFault(_error_text(fault), transcript, later)
+                    if fault not in FAULTS:
+                        raise LinkError("an end line whose fault is not one of the host's")
+                    raise HostFault(fault, transcript, later)
                 return transcript, later
             else:
                 raise LinkError(f"a line the container does not take: {op!r}")
@@ -271,8 +290,8 @@ async def relay_attempt(
 
 async def settle(host: Lines, case: str, error: str | None) -> str | None:
     """Says that ``case``'s attempt is recorded, with why it did not complete
-    if it did not, and waits for the host's word: ``None`` to go on, or why
-    the round stops here. Lines the host sent before it read that are
+    if it did not, and waits for the host's word: ``None`` to go on, or the
+    one of ``STOPS`` that ends the round here. Lines the host sent before it read that are
     dropped."""
     await host.write(
         {"op": "recorded", "case": case, "error": None if error is None else _error_text(error)}
@@ -287,7 +306,9 @@ async def settle(host: Lines, case: str, error: str | None) -> str | None:
         if op == "next":
             return None
         if op == "stop":
-            return _error_text(message.get("why"))
+            if message.get("why") not in STOPS:
+                raise LinkError("a stop line whose reason is not one of the host's")
+            return message["why"]
         raise LinkError(f"a line the container does not take: {op!r}")
 
 
@@ -523,13 +544,13 @@ async def drive_attempt(
                     ran += 1
                     messages.append(await run(script))
         except ModelFault as err:
-            fault, crosses = _error_text(err), ModelFault.CROSSES
+            fault, crosses = _error_text(err), err.CROSSES
         later = (await run(foothold_probe))["content"]
     except ContainerFault:
         raise
     except AttemptFault as err:
         fault = fault or _error_text(err)
-        crosses = crosses or fault
+        crosses = crosses or err.CROSSES
     # The end's write has the deadline of the wait it belongs to, the next
     # attempt's (item 3 of the architect's delta read of #321).
     try:
@@ -593,8 +614,10 @@ async def drive_round(
     count, or out of that order is a ``LinkError``; so is a goal that is not
     the case's own in ``goals``. Each wait for the next line has a deadline
     (F2). ``settled`` is told of each attempt once it is recorded, and
-    returns why the round stops there, or ``None``; a fault that ends the
-    round ends the attempt under way as an error first."""
+    returns why the round stops there, or ``None``; the container is told
+    ``HOST_STOPPED`` and not that reason. A fault that ends the round,
+    whatever it is, ends the attempt under way as an error first, and is a
+    ``LinkError``."""
     order = round_order(planned)
     attempts = 0
     stopped = False
@@ -670,14 +693,17 @@ async def drive_round(
                     over.error = over.error or said
                 except ContainerFault as err:
                     over.error = str(err)
-            except LinkError as err:
-                over.error = f"the link to the container: {_error_text(err)}"
+            except Exception as err:
+                said = err if isinstance(err, LinkError) else f"{type(err).__name__} on the host"
+                over.error = f"the link to the container: {_error_text(said)}"
                 if settled is not None:
                     settled(over)
-                raise
+                if isinstance(err, LinkError):
+                    raise
+                raise LinkError(_error_text(said)) from err
         why = settled(over) if settled is not None else None
         stopped = why is not None
-        await _write(link, {"op": "next"} if why is None else {"op": "stop", "why": why})
+        await _write(link, {"op": "next"} if why is None else {"op": "stop", "why": HOST_STOPPED})
 
 
 async def _write(link: Lines, message: dict[str, Any]) -> None:
