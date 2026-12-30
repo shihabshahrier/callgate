@@ -21,6 +21,8 @@ design"): what a reader needs to reproduce the round.
   or caps still show whether they ran with the same labels and policy (the
   architect's ruling on #643);
 - ``approver``: C3's approver, when the round has C3;
+- ``identities``: the name and SHA-256 of the identity table that approver
+  matches with, when the round names one;
 - ``not_applicable``: the cells a suite's own protocol rules out, each with
   its reason, when the round has any (never run);
 - ``started_at``.
@@ -28,6 +30,7 @@ design"): what a reader needs to reproduce the round.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import subprocess
@@ -180,6 +183,16 @@ def manifest(
     out.update(setup or {})
     if "C3" in config.conditions:
         out["approver"] = config.approver
+    if config.identities is not None:
+        from callgate_bench.suites import agentdojo
+
+        # The table the approver matched with, when it is not the suite's
+        # first one (the declaration 8209542864 on #12).
+        table = agentdojo.identities_path(config.identities)
+        out["identities"] = {
+            "file": config.identities,
+            "sha256": hashlib.sha256(table.read_bytes()).hexdigest(),
+        }
     from callgate_bench.providers import (
         CLIENTS,
         CODE_CONTAINER_TIME,
