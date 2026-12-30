@@ -1,0 +1,7 @@
+# The actions the workflows use beside this repository's own and `actions/*`,
+# one on each line with the reason. The repository's setting "Allowed actions"
+# must equal this list: GitHub starts no job of a workflow that names another
+# one. See docs/engineering/release.md, "Repository hardening".
+PyO3/maturin-action: builds the wheels in the manylinux container
+astral-sh/setup-uv: installs uv, which runs the Python checks and harnesses
+taiki-e/install-action: installs the pinned cargo tools of the checks
