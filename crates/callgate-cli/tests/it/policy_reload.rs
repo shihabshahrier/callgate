@@ -22,7 +22,7 @@
 //! How a row sees a reload: `policy explain` gives the hash of the files as
 //! they are, and `serve`'s own decision on an allowed call gives the hash in
 //! force. [`Serve::in_force`] calls until the two are the same, under a
-//! bound. No row tells two behaviours apart by a sleep (A4). Two depend on
+//! bound. No row tells two behaviours apart by a sleep (A4). Three depend on
 //! the clock:
 //!
 //! - `gat_009_a_new_policy_decides_within_a_second`, which is that second;
@@ -30,7 +30,10 @@
 //!   must pause for less than the settle of 300 ms. A round whose write took
 //!   longer than 250 ms is not judged but tried again, so a pause of the
 //!   machine is not taken for a fault of the build. After twenty tries
-//!   without three such rounds the row fails, and says that this is why.
+//!   without three such rounds the row fails, and says that this is why;
+//! - `gat_009_a_write_by_rename_and_a_write_in_place_are_both_seen`, which
+//!   waits until `serve` no longer compares bytes before each of its two
+//!   steps. A slow machine makes the wait longer, which changes nothing.
 //!
 //! A call that must be in flight during a reload reads a FIFO ([`Held`]):
 //! the row knows the call has reached its server when the FIFO has a reader,
@@ -1242,10 +1245,13 @@ async fn gat_009_a_write_by_rename_and_a_write_in_place_are_both_seen() {
     std::fs::write(setup.main_file(), conf("cc").text()).expect("write in place");
     serve.in_force(&setup.hash()).await;
 
-    // The two steps below keep a modification time of an hour ago, and
-    // `serve` has read a file with that time first. So no file it reads is
-    // new enough for the rule on coarse timestamps, which would compare the
-    // bytes: only the stamp can tell.
+    // For 2 s after a read that found a change, `serve` compares the bytes
+    // at each poll. Each of the two steps below comes later than that after
+    // the read before it, so only the stamp can tell it: the file keeps its
+    // size and a modification time of an hour ago. The first step is told by
+    // the change time alone. The second also puts another inode in place, so
+    // it holds neither by itself: the rows beside the code hold the inode.
+    const PAST_THE_BYTES: Duration = Duration::from_millis(2_500);
     let hour_ago = SystemTime::now() - Duration::from_secs(3600);
     let by_rename = |id: &str| {
         let new = setup.path().join("new");
@@ -1266,6 +1272,7 @@ async fn gat_009_a_write_by_rename_and_a_write_in_place_are_both_seen() {
     let before = stamp();
 
     // In place, of the same size at every moment, its time put back.
+    tokio::time::sleep(PAST_THE_BYTES).await;
     let mut file = File::options()
         .write(true)
         .open(setup.main_file())
@@ -1278,6 +1285,7 @@ async fn gat_009_a_write_by_rename_and_a_write_in_place_are_both_seen() {
     serve.in_force(&setup.hash()).await;
 
     // By rename, with the size and the time of the file it replaces.
+    tokio::time::sleep(PAST_THE_BYTES).await;
     by_rename("ff");
     assert_eq!(stamp(), before);
     serve.in_force(&setup.hash()).await;
