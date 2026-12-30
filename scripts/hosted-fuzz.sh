@@ -55,10 +55,12 @@ if [ "$status" -ne 0 ]; then
         fi
     done
 fi
-# libFuzzer's last status line starts with `#<runs>`, and it names its seed
-# once, `INFO: Seed: <n>`. Each is read whole and printed only if it is all
-# digits.
-runs=$(awk '/^#/ { token = substr($1, 2) } END { print token }' "$out")
+# libFuzzer's status lines start with `#<runs>` and a tab, and it names its
+# seed once, `INFO: Seed: <n>`. The count is the last status line's: a run
+# that found new inputs ends with a dictionary block whose lines start with
+# `#` too, and is not a status line (#753). Each is read whole and printed
+# only if it is all digits.
+runs=$(awk '/^#[0-9]+[[:space:]]/ { token = substr($1, 2) } END { print token }' "$out")
 seed=$(awk '/^INFO: Seed: / { print substr($0, 13); exit }' "$out")
 line="fuzz $target: $result"
 if [[ $runs =~ ^[0-9]+$ ]]; then
