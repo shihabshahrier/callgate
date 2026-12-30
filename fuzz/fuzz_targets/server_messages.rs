@@ -17,6 +17,12 @@
 //! refused once rmcp has parsed it (`callgate_mcp::parsed_refusal`, #742), so
 //! the target returns for it too. The `infinite_priority_*` seeds are such
 //! messages.
+//!
+//! So is a message whose parse made a key serde_json keeps for itself: a
+//! number that does not fit 64 bits where rmcp reads an object, which
+//! serde_json hands over as a map keyed `$serde_json::private::Number`
+//! (`made_key_*` seeds). And what the target writes must pass callgate's
+//! own scan: what callgate writes, callgate would read.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -32,11 +38,18 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     // What callgate refuses after the parse never reaches it either (#742):
-    // a float its field cannot hold reads as infinity, and writes as null.
+    // a float its field cannot hold, or a key serde_json keeps for itself
+    // that the parse made.
     if callgate_mcp::parsed_refusal(&message).is_some() {
         return;
     }
     let written = serde_json::to_vec(&message).expect("a parsed message writes");
+    // What callgate writes, callgate would read: its own scan passes it
+    // (#742; the architect's ruling 8207388802 on #746).
+    assert!(
+        callgate_mcp::repeated_key(&written).is_none(),
+        "callgate's own scan refuses what callgate wrote"
+    );
     let again: ServerJsonRpcMessage =
         serde_json::from_slice(&written).expect("what callgate writes parses");
     let once: Value = serde_json::from_slice(&written).expect("JSON");

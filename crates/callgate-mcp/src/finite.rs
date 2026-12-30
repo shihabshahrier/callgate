@@ -39,15 +39,26 @@ use serde::de::DeserializeOwned;
 use serde::ser;
 
 /// Why `message`, as rmcp parsed it, is refused where it is read, as a
-/// message callgate's scan refuses is: it holds a float that is not finite
-/// ([`Refusal::NotFinite`]: the walk finds it, or, where rmcp wrote the
-/// float through a JSON value (a request's or a notification's params, and a
-/// request held in an answer, whose struct has a `params` field), the
-/// message's round trip: written, read back and written again, it differs,
-/// or does not read back. An answer with no such request is not written
-/// again: its own types are walked, and rmcp's reading of some answers does
-/// not survive a second reading, which would refuse them wrongly). `None` when
-/// nothing refuses it.
+/// message callgate's scan refuses is:
+///
+/// - it holds a map key that starts with serde_json's private prefix
+///   ([`Refusal::PrivateKey`], #588). The scan refused every such key in the
+///   text, so one in the parsed message was made by the parse: serde_json,
+///   with `arbitrary_precision`, hands a number that does not fit 64 bits as
+///   a map with the key `$serde_json::private::Number`, and rmcp keeps that
+///   map where it reads an object (the architect's ruling 8207388802 on
+///   #746). A real number reaches the walk as a struct of that name, and
+///   passes; only a map key is the made object;
+/// - or it holds a float that is not finite ([`Refusal::NotFinite`]): the
+///   walk finds it, or, where rmcp wrote the float through a JSON value (a
+///   request's or a notification's params, and a request held in an answer,
+///   whose struct has a `params` field), the message's round trip: written,
+///   read back and written again, it differs, or does not read back. An
+///   answer with no such request is not written again: its own types are
+///   walked, and rmcp's reading of some answers does not survive a second
+///   reading, which would refuse them wrongly.
+///
+/// `None` when nothing refuses it.
 pub fn parsed_refusal<Req, Resp, Noti>(message: &JsonRpcMessage<Req, Resp, Noti>) -> Option<Refusal>
 where
     Req: Serialize + DeserializeOwned,
@@ -55,8 +66,10 @@ where
     Noti: Serialize + DeserializeOwned,
 {
     let params = Cell::new(false);
-    if matches!(message.serialize(Walk(&params)), Err(Stop::NotFinite)) {
-        return Some(Refusal::NotFinite);
+    match message.serialize(Walk(&params)) {
+        Err(Stop::NotFinite) => return Some(Refusal::NotFinite),
+        Err(Stop::PrivateKey(name)) => return Some(Refusal::PrivateKey(name)),
+        Ok(()) | Err(Stop::Other) => {}
     }
     let changed = match message {
         JsonRpcMessage::Request(_) | JsonRpcMessage::Notification(_) => changes(message),
@@ -68,12 +81,16 @@ where
 
 /// Whether `message`, written, read back and written again, is written
 /// differently, or does not read back at all.
+///
+/// The writings are compared as text, as a peer reads them: a round trip
+/// through `serde_json::Value` is not stable for a number that does not fit
+/// 64 bits, and would refuse such a real number.
 fn changes<T: Serialize + DeserializeOwned>(message: &T) -> bool {
-    let Ok(once) = serde_json::to_value(message) else {
+    let Ok(once) = serde_json::to_vec(message) else {
         return false;
     };
-    match serde_json::from_value::<T>(once.clone()) {
-        Ok(again) => serde_json::to_value(&again).map_or(true, |twice| twice != once),
+    match serde_json::from_slice::<T>(&once) {
+        Ok(again) => serde_json::to_vec(&again).map_or(true, |twice| twice != once),
         Err(_) => true,
     }
 }
@@ -83,6 +100,9 @@ fn changes<T: Serialize + DeserializeOwned>(message: &T) -> bool {
 enum Stop {
     /// A float that is not finite.
     NotFinite,
+    /// A map key that starts with serde_json's private prefix, as
+    /// `private_name` names it.
+    PrivateKey(&'static str),
     /// The value's own `Serialize` failed: not this check's to judge.
     Other,
 }
@@ -91,6 +111,7 @@ impl fmt::Display for Stop {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::NotFinite => "a float that is not finite",
+            Self::PrivateKey(name) => name,
             Self::Other => "the value did not serialize",
         })
     }
@@ -287,10 +308,147 @@ impl ser::SerializeTupleVariant for Walk<'_> {
     }
 }
 
+/// Names a map key that starts with serde_json's private prefix, as
+/// `callgate_proto::private_key::private_name` names it; `None` for any
+/// other key. A key that is not a string is no such key.
+struct KeyName;
+
+impl ser::Serializer for KeyName {
+    type Ok = Option<&'static str>;
+    type Error = Stop;
+    type SerializeSeq = ser::Impossible<Self::Ok, Stop>;
+    type SerializeTuple = ser::Impossible<Self::Ok, Stop>;
+    type SerializeTupleStruct = ser::Impossible<Self::Ok, Stop>;
+    type SerializeTupleVariant = ser::Impossible<Self::Ok, Stop>;
+    type SerializeMap = ser::Impossible<Self::Ok, Stop>;
+    type SerializeStruct = ser::Impossible<Self::Ok, Stop>;
+    type SerializeStructVariant = ser::Impossible<Self::Ok, Stop>;
+
+    fn serialize_str(self, value: &str) -> Result<Self::Ok, Stop> {
+        Ok(callgate_proto::private_key::private_name(value))
+    }
+    fn serialize_char(self, _: char) -> Result<Self::Ok, Stop> {
+        Ok(None)
+    }
+    fn serialize_bool(self, _: bool) -> Result<Self::Ok, Stop> {
+        Ok(None)
+    }
+    fn serialize_i8(self, _: i8) -> Result<Self::Ok, Stop> {
+        Ok(None)
+    }
+    fn serialize_i16(self, _: i16) -> Result<Self::Ok, Stop> {
+        Ok(None)
+    }
+    fn serialize_i32(self, _: i32) -> Result<Self::Ok, Stop> {
+        Ok(None)
+    }
+    fn serialize_i64(self, _: i64) -> Result<Self::Ok, Stop> {
+        Ok(None)
+    }
+    fn serialize_u8(self, _: u8) -> Result<Self::Ok, Stop> {
+        Ok(None)
+    }
+    fn serialize_u16(self, _: u16) -> Result<Self::Ok, Stop> {
+        Ok(None)
+    }
+    fn serialize_u32(self, _: u32) -> Result<Self::Ok, Stop> {
+        Ok(None)
+    }
+    fn serialize_u64(self, _: u64) -> Result<Self::Ok, Stop> {
+        Ok(None)
+    }
+    fn serialize_f32(self, _: f32) -> Result<Self::Ok, Stop> {
+        Ok(None)
+    }
+    fn serialize_f64(self, _: f64) -> Result<Self::Ok, Stop> {
+        Ok(None)
+    }
+    fn serialize_bytes(self, _: &[u8]) -> Result<Self::Ok, Stop> {
+        Ok(None)
+    }
+    fn serialize_none(self) -> Result<Self::Ok, Stop> {
+        Ok(None)
+    }
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<Self::Ok, Stop> {
+        value.serialize(self)
+    }
+    fn serialize_unit(self) -> Result<Self::Ok, Stop> {
+        Ok(None)
+    }
+    fn serialize_unit_struct(self, _: &'static str) -> Result<Self::Ok, Stop> {
+        Ok(None)
+    }
+    fn serialize_unit_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+    ) -> Result<Self::Ok, Stop> {
+        Ok(None)
+    }
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(
+        self,
+        _: &'static str,
+        value: &T,
+    ) -> Result<Self::Ok, Stop> {
+        value.serialize(self)
+    }
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: &T,
+    ) -> Result<Self::Ok, Stop> {
+        Ok(None)
+    }
+    fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, Stop> {
+        Err(Stop::Other)
+    }
+    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, Stop> {
+        Err(Stop::Other)
+    }
+    fn serialize_tuple_struct(
+        self,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleStruct, Stop> {
+        Err(Stop::Other)
+    }
+    fn serialize_tuple_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleVariant, Stop> {
+        Err(Stop::Other)
+    }
+    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, Stop> {
+        Err(Stop::Other)
+    }
+    fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeStruct, Stop> {
+        Err(Stop::Other)
+    }
+    fn serialize_struct_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStructVariant, Stop> {
+        Err(Stop::Other)
+    }
+}
+
 impl ser::SerializeMap for Walk<'_> {
     type Ok = ();
     type Error = Stop;
     fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), Stop> {
+        // A key serde_json keeps for itself, made by the parse (#588).
+        if let Ok(Some(name)) = key.serialize(KeyName) {
+            return Err(Stop::PrivateKey(name));
+        }
         key.serialize(*self)
     }
     fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Stop> {
