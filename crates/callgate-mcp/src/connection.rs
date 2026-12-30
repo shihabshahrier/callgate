@@ -567,7 +567,7 @@ async fn connect(
             let refused = Arc::new(crate::http::Refused::default());
             let client = crate::http::BoundedHttp::new(
                 name,
-                oversized,
+                Arc::clone(&oversized),
                 config.lists.clone(),
                 Arc::clone(&refused),
             )
@@ -575,6 +575,9 @@ async fn connect(
                 unavailable(name, format!("could not set up the HTTP client: {error}"))
             })?;
             let transport = StreamableHttpClientTransport::with_client(client, transport_config);
+            // TRU-003 (#742): each message is checked once rmcp has parsed
+            // it, the JSON bodies and the SSE events alike.
+            let transport = crate::line::CheckedAfterParse::new(transport, name, oversized);
             // A slow server's late answer to the `server/discover` probe
             // is dropped once rmcp falls back to `initialize` (#295).
             // A late answer to a given-up probe is dropped (#295).

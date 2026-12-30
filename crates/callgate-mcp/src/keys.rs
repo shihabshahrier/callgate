@@ -52,6 +52,10 @@ pub enum Refusal {
     PrivateKey(&'static str),
     /// It nests [`MAX_NESTING`] + 1 deep or more.
     TooDeep,
+    /// As parsed, it holds a float that is not finite: a number its field
+    /// cannot hold, which would be written back as `null` (#742;
+    /// [`crate::parsed_refusal`]). Found after the parse, not by the scan.
+    NotFinite,
 }
 
 impl Refusal {
@@ -84,6 +88,7 @@ impl Refusal {
             }
             Self::PrivateKey(name) => (*name).to_owned(),
             Self::TooDeep => format!("nesting deeper than {MAX_NESTING}"),
+            Self::NotFinite => "a number its field cannot hold".to_owned(),
         }
     }
 
@@ -95,7 +100,7 @@ impl Refusal {
             Self::RepeatedKey { .. } => {
                 "it repeats a key in one of its objects, so it reads two ways".to_owned()
             }
-            Self::PrivateKey(_) | Self::TooDeep => self.reason(None),
+            Self::PrivateKey(_) | Self::TooDeep | Self::NotFinite => self.reason(None),
         };
         format!("callgate refused the message: {reason}")
     }
@@ -116,6 +121,9 @@ impl Refusal {
             }
             Self::TooDeep => {
                 format!("it nests deeper than {MAX_NESTING}, which callgate does not read")
+            }
+            Self::NotFinite => {
+                "it holds a number its field cannot hold, which would read as infinity".to_owned()
             }
         }
     }
@@ -493,8 +501,9 @@ pub fn repeated_key(message: &[u8]) -> Option<String> {
 /// What callgate's own request gets when the client's answer to it is
 /// refused (F7): the answer's content is not quoted.
 pub(crate) const REFUSED_ANSWER: &str = "callgate refused the client's answer: it repeats a key in \
-                                         one of its objects, has a key serde_json keeps for itself, or \
-                                         nests too deep, so it was not read";
+                                         one of its objects, has a key serde_json keeps for itself, \
+                                         nests too deep, or holds a number its field cannot hold, so it \
+                                         was not read";
 
 /// Whether `error`, a client's answer to callgate's own request, is the one
 /// callgate made of an answer it refused (F7; [`REFUSED_ANSWER`]): the
@@ -523,20 +532,26 @@ pub(crate) struct RefusingLines<R> {
     pending: VecDeque<u8>,
     /// The line passed the bound: the rest of it passes as it is.
     overflow: bool,
-    logged: bool,
+    /// Whether a refused message was logged: once at `warn`, then `debug`.
+    /// Shared with [`Answering`], which refuses after rmcp's parse (#742).
+    logged: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Nothing more is read while one waits to be sent.
     answers: Answers,
 }
 
 impl<R> RefusingLines<R> {
-    fn new(inner: R, answers: Answers) -> Self {
+    fn new(
+        inner: R,
+        answers: Answers,
+        logged: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
         Self {
             answers,
             inner,
             line: Vec::new(),
             pending: VecDeque::new(),
             overflow: false,
-            logged: false,
+            logged,
         }
     }
 
@@ -551,16 +566,7 @@ impl<R> RefusingLines<R> {
                 }
             }
             Some((refusal, becomes)) => {
-                if !self.logged {
-                    self.logged = true;
-                    tracing::warn!(
-                        refused = %refusal.named(None),
-                        "a client message was refused: {}; later ones are logged at debug",
-                        refusal.reason(None)
-                    );
-                } else {
-                    tracing::debug!("another client message was refused");
-                }
+                log_refused(&self.logged, &refusal);
                 match becomes {
                     Becomes::Answered(id) => waiting(&self.answers).push_back((id, refusal.told())),
                     Becomes::Line(instead) => {
@@ -707,6 +713,20 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for RefusingLines<R> 
     }
 }
 
+/// Logs a client's refused message: the first at `warn`, with why, and the
+/// later ones at `debug`.
+fn log_refused(logged: &std::sync::atomic::AtomicBool, refusal: &Refusal) {
+    if logged.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::debug!("another client message was refused");
+    } else {
+        tracing::warn!(
+            refused = %refusal.named(None),
+            "a client message was refused: {}; later ones are logged at debug",
+            refusal.reason(None)
+        );
+    }
+}
+
 fn waiting(answers: &Answers) -> std::sync::MutexGuard<'_, VecDeque<(Option<RequestId>, String)>> {
     answers
         .lock()
@@ -720,6 +740,7 @@ fn waiting(answers: &Answers) -> std::sync::MutexGuard<'_, VecDeque<(Option<Requ
 pub(crate) struct Answering<T> {
     inner: T,
     answers: Answers,
+    logged: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// An answer still being written. It is kept here, since rmcp may drop
     /// a [`receive`](Transport::receive) half-way and call it again.
     sending: Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>>,
@@ -732,10 +753,12 @@ where
     W: tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
     let answers = Answers::default();
-    let lines = RefusingLines::new(input, answers.clone());
+    let logged = std::sync::Arc::default();
+    let lines = RefusingLines::new(input, answers.clone(), std::sync::Arc::clone(&logged));
     Answering {
         inner: rmcp::transport::async_rw::AsyncRwTransport::new(lines, output),
         answers,
+        logged,
         sending: None,
     }
 }
@@ -778,8 +801,30 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for Answering<T> {
                 Poll::Pending => Poll::Pending,
             })
             .await;
-            if let Some(message) = received {
-                return message;
+            let Some(message) = received else {
+                continue;
+            };
+            let message = message?;
+            // TRU-003 (#742): a float that is not finite is found only once
+            // rmcp has parsed the message. It is refused as a line the scan
+            // refuses ([`refused_line`]): a request is answered `-32600`, an
+            // answer becomes an error for its id, and the rest is dropped.
+            let Some(refusal) = crate::parsed_refusal(&message) else {
+                return Some(message);
+            };
+            log_refused(&self.logged, &refusal);
+            match message {
+                rmcp::model::JsonRpcMessage::Request(request) => {
+                    waiting(&self.answers).push_back((Some(request.id), refusal.told()));
+                }
+                rmcp::model::JsonRpcMessage::Response(response) => {
+                    return Some(RxJsonRpcMessage::<RoleServer>::error(
+                        ErrorData::invalid_request(REFUSED_ANSWER, None),
+                        Some(response.id),
+                    ));
+                }
+                rmcp::model::JsonRpcMessage::Notification(_)
+                | rmcp::model::JsonRpcMessage::Error(_) => {}
             }
         }
     }
@@ -888,5 +933,64 @@ mod tests {
         assert_eq!(repeated_key(br#"[{"a":1},{"a":1}]"#), None);
         assert_eq!(repeated_key(br#"{"a":[1,{"a":2}],"b":3}"#), None);
         assert_eq!(repeated_key(br#"{"a":[1,2],"a":3}"#), Some("a".to_owned()));
+    }
+
+    /// TRU-003 (#742): a client's message with a number its 32-bit float
+    /// field cannot hold (`1e39`) would read as infinity, and be written
+    /// back with `null` in its place. rmcp gets no such message: a client's
+    /// answer becomes a JSON-RPC error for its id ([`REFUSED_ANSWER`]), as
+    /// an answer that repeats a key does. A number that narrows to a finite
+    /// one passes, and keeps its value.
+    #[tokio::test]
+    async fn tru_003_a_clients_answer_with_a_number_its_float_cannot_hold_is_refused() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let block = r#"{"type":"text","text":"t","annotations":{"priority":1e39}}"#;
+        let answers = [
+            (
+                "one block",
+                format!(r#"{{"model":"m","role":"assistant","content":{block}}}"#),
+            ),
+            (
+                "in a list",
+                format!(
+                    r#"{{"model":"m","role":"assistant","content":[{{"type":"text","text":"a"}},{block}]}}"#
+                ),
+            ),
+            (
+                "inside a tool-result block",
+                format!(
+                    r#"{{"model":"m","role":"user","content":{{"type":"tool_result","toolUseId":"u","content":[{block}]}}}}"#
+                ),
+            ),
+        ];
+        let (mut client_input, input) = tokio::io::duplex(1 << 16);
+        let (output, _client_output) = tokio::io::duplex(1 << 16);
+        let mut transport = stdio(input, output);
+        for (n, (what, result)) in answers.iter().enumerate() {
+            let line = format!(r#"{{"jsonrpc":"2.0","id":{},"result":{result}}}"#, n + 1);
+            client_input.write_all(line.as_bytes()).await.unwrap();
+            client_input.write_all(b"\n").await.unwrap();
+            let received = transport.receive().await.expect("a message");
+            let written = serde_json::to_value(&received).unwrap();
+            assert_eq!(written["id"], n + 1, "{what}: {written}");
+            assert_eq!(written["error"]["code"], -32600, "{what}: {written}");
+            assert_eq!(
+                written["error"]["message"], REFUSED_ANSWER,
+                "{what}: {written}"
+            );
+            assert!(!written.to_string().contains("null"), "{what}: {written}");
+        }
+        let finite = r#"{"jsonrpc":"2.0","id":9,"result":{"model":"m","role":"assistant","content":{"type":"text","text":"t","annotations":{"priority":1e38}}}}"#;
+        client_input.write_all(finite.as_bytes()).await.unwrap();
+        client_input.write_all(b"\n").await.unwrap();
+        let received = transport.receive().await.expect("a message");
+        let written = serde_json::to_value(&received).unwrap();
+        assert_eq!(written["id"], 9, "{written}");
+        let priority = written["result"]["content"]["annotations"]["priority"].as_f64();
+        assert!(
+            priority.is_some_and(|p| (p - 1e38).abs() < 1e32),
+            "the finite value is kept: {written}"
+        );
     }
 }

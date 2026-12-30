@@ -485,6 +485,25 @@ def test_ben_006_a_bundle_holds_the_records_the_manifest_the_transcripts_and_bun
     assert run_cli("publish", "check", out).code == 0
 
 
+def test_dx_004_a_round_of_a_prompt_variant_can_be_published(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    """The variant is in each record and, with the build, in the manifest
+    (#703): the allow list names all three."""
+    results = write_results(tmp_path / "results", [one("agentdojo")])
+    (record,) = lines(results / "results.jsonl")
+    (results / "results.jsonl").write_text(
+        json.dumps({**record, "prompt": "compact"}, separators=(",", ":")) + "\n"
+    )
+    manifest = json.loads((results / "manifest.json").read_text())
+    manifest |= {"prompt": "compact", "unmeasured_prompts": True}
+    (results / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    out = built(run_cli, results, tmp_path / "bundle")
+    assert lines(out / "results.jsonl")[0]["prompt"] == "compact"
+    published = json.loads((out / "manifest.json").read_text())
+    assert (published["prompt"], published["unmeasured_prompts"]) == ("compact", True)
+
+
 def test_ben_006_bundle_json_names_the_round_its_commit_and_the_allow_list_it_was_built_under(
     run_cli, home: Path, tmp_path: Path
 ) -> None:

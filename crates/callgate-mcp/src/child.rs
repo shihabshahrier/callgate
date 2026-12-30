@@ -38,6 +38,10 @@ pub(crate) struct ChildTransport {
     /// Whether the transport closed (and waited for the server).
     closed: bool,
     transport: AsyncRwTransport<RoleClient, Lines<ChildStdout>, ChildStdin>,
+    /// The server's name and its connection's record of refused answers,
+    /// for what is refused after rmcp's parse (#742).
+    server: String,
+    oversized: Arc<Oversized>,
 }
 
 impl ChildTransport {
@@ -58,12 +62,15 @@ impl ChildTransport {
             return Err(io::Error::other("the server's pipes were not set up"));
         };
         let stderr = child.stderr.take();
-        let transport = AsyncRwTransport::new(Lines::new(stdout, server, oversized), stdin);
+        let transport =
+            AsyncRwTransport::new(Lines::new(stdout, server, Arc::clone(&oversized)), stdin);
         Ok((
             Self {
                 leader: Leader::new(server, child),
                 closed: false,
                 transport,
+                server: server.to_owned(),
+                oversized,
             },
             stderr,
         ))
@@ -127,8 +134,15 @@ impl Transport<RoleClient> for ChildTransport {
         self.transport.send(item)
     }
 
-    fn receive(&mut self) -> impl Future<Output = Option<RxJsonRpcMessage<RoleClient>>> + Send {
-        self.transport.receive()
+    /// Each message rmcp parses, less those refused after the parse
+    /// (TRU-003, #742; `line::refused_after_parse`).
+    async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleClient>> {
+        loop {
+            let message = self.transport.receive().await?;
+            if !crate::line::refused_after_parse(&self.server, &self.oversized, &message) {
+                return Some(message);
+            }
+        }
     }
 
     fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {

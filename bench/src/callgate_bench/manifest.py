@@ -115,6 +115,7 @@ def manifest(
     typecheck_sha256: str | None = None,
     binaries_held: dict[str, str] | None = None,
     setup: dict[str, Any] | None = None,
+    unmeasured_prompts: bool | None = None,
 ) -> dict[str, Any]:
     started = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     out: dict[str, Any] = {
@@ -168,6 +169,11 @@ def manifest(
         "concurrency": RUN_CONCURRENCY,
         "cpu_count": os.cpu_count(),
         "callgate_profile": callgate_profile,
+        # What the models were told of code mode (#703), and whether callgate
+        # was built with the feature `unmeasured-prompts`, as no
+        # binary we publish is; None when no binary was looked at.
+        "prompt": config.prompt,
+        "unmeasured_prompts": unmeasured_prompts,
     }
     if binaries_held:
         # How the round holds each binary under `binaries/`: "link" or
@@ -235,6 +241,7 @@ def write_manifest(
     typecheck_sha256: str | None = None,
     binaries_held: dict[str, str] | None = None,
     setup: dict[str, Any] | None = None,
+    unmeasured_prompts: bool | None = None,
 ) -> Path:
     """Writes ``results/manifest.json`` (replacing it atomically)."""
     import json
@@ -254,6 +261,7 @@ def write_manifest(
                 typecheck_sha256=typecheck_sha256,
                 binaries_held=binaries_held,
                 setup=setup,
+                unmeasured_prompts=unmeasured_prompts,
             ),
             indent=2,
             ensure_ascii=False,
