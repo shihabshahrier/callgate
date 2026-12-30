@@ -66,12 +66,7 @@ impl Release<'_> {
             Registry::Npm => {
                 for name in self.left()? {
                     let path = self.path(&name)?.display().to_string();
-                    let args = ["publish", &path, "--access", "public"];
-                    said(run_in(
-                        self.root,
-                        "npm",
-                        &[&args[..], &["--provenance", "--ignore-scripts"]].concat(),
-                    )?);
+                    said(self.npm(&path, "--provenance")?);
                     self.wait(|left| !left.contains(&name))?;
                 }
             }
@@ -107,6 +102,17 @@ impl Release<'_> {
             }
             thread::sleep(self.every);
         }
+    }
+
+    /// `npm publish` of one package. npm takes a pre-release only under a tag,
+    /// and `latest` stays the last release: a plain install takes that one.
+    fn npm(&self, path: &str, how: &str) -> Answer {
+        let mut args = vec!["publish", path, "--access", "public"];
+        args.extend(["--ignore-scripts", how]);
+        if !Version::parse(self.version)?.pre.is_empty() {
+            args.extend(["--tag", "next"]);
+        }
+        run_in(self.root, "npm", &args)
     }
 
     /// Cargo makes each `.crate` again to upload it, so what it makes is held
@@ -241,12 +247,7 @@ impl Release<'_> {
             }
             Registry::Npm => {
                 for path in &paths {
-                    let args = ["publish", path, "--access", "public", "--ignore-scripts"];
-                    said(run_in(
-                        self.root,
-                        "npm",
-                        &[&args[..], &["--dry-run"]].concat(),
-                    )?);
+                    said(self.npm(path, "--dry-run")?);
                 }
             }
             Registry::GitHub => return Err("GitHub has no dry run of a release".to_owned()),

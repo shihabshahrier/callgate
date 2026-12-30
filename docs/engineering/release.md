@@ -45,6 +45,8 @@ callgate holds credentials for every connected service, so a compromised release
 
 The Homebrew tap is another repository, so no job here writes to it.
 
+**A pre-release** (`0.2.0-rc.1`) goes the same way and is never what a plain install takes: crates.io and PyPI (as `0.2.0rc1`) give it only to who asks for it, npm has it under the tag `next` and not `latest`, and GitHub marks it as a pre-release.
+
 **When a release stops.** "Re-run failed jobs" on the same run finishes it: the files are the same, what a registry holds already is skipped, and nothing is overwritten. When the reason was the commit's `ci` run (the next push to `main` cancels one that is still going), re-run that first. A new dispatch builds everything again, and a new build of a binary is not promised to be the same bytes. So a dispatch finishes only a release that stopped before anything was published; after that it stops at the first file a registry holds with other bytes. A release that cannot be finished is followed by one with the next version.
 
 ## Provenance and signing
