@@ -446,4 +446,54 @@ mod tests {
         ));
         assert_eq!(parsed_refusal(&finite), None, "finite numbers");
     }
+
+    /// TRU-003 (#742; the architect's ruling 8207388802 on #746): a number
+    /// where rmcp reads an object is handed over by serde_json as a map with
+    /// the key `$serde_json::private::Number`, which rmcp keeps as the
+    /// object: the parse made a key serde_json keeps for itself, and the
+    /// message is refused as one written with it is (#588). Found in a
+    /// request, a notification, an answer, and a request held in an
+    /// answer's `inputRequests`. Real numbers that do not fit 64 bits, as
+    /// values, are not refused.
+    #[test]
+    fn tru_003_a_key_the_parse_made_is_found_and_a_real_number_passes() {
+        let made = Some(Refusal::PrivateKey("$serde_json::private::Number"));
+        let request = client(
+            r#"{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"svc__send","arguments":1.5}}"#,
+        );
+        assert_eq!(parsed_refusal(&request), made, "a request's arguments");
+        let server = |text: &str| -> ServerJsonRpcMessage {
+            serde_json::from_str(text).unwrap_or_else(|e| panic!("{text}: {e}"))
+        };
+        let cases = [
+            (
+                "a notification's _meta",
+                r#"{"jsonrpc":"2.0","method":"gress","params":{"e":2,"_meta":37777777777777777777777777777777777777777777777777777777777777,"ssje":"ep"}}"#,
+            ),
+            (
+                "an answer's _meta",
+                r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"t"}],"_meta":3777777777777777777777777777777777777777}}"#,
+            ),
+            (
+                "a request's _meta in an answer's inputRequests",
+                r#"{"jsonrpc":"2.0","id":2,"result":{"resultType":"input_required","inputRequests":{"a":{"method":"sampling/createMessage","params":{"messages":[],"maxTokens":1,"_meta":3777777777777777777777777777777777777777}}}}}"#,
+            ),
+        ];
+        for (what, text) in cases {
+            assert_eq!(parsed_refusal(&server(text)), made, "{what}: {text}");
+        }
+        let numbers = r#"{"f":1.5,"e":1e5,"w":18446744073709551616}"#;
+        let call = client(&format!(
+            r#"{{"jsonrpc":"2.0","id":50,"method":"tools/call","params":{{"name":"svc__big","arguments":{numbers}}}}}"#
+        ));
+        assert_eq!(parsed_refusal(&call), None, "real numbers in arguments");
+        let result = server(&format!(
+            r#"{{"jsonrpc":"2.0","id":50,"result":{{"content":[{{"type":"text","text":"pong"}}],"structuredContent":{numbers}}}}}"#
+        ));
+        assert_eq!(
+            parsed_refusal(&result),
+            None,
+            "real numbers in structuredContent"
+        );
+    }
 }

@@ -993,3 +993,324 @@ async fn tru_003_a_servers_request_with_a_number_its_float_cannot_hold_is_refuse
         "{log}"
     );
 }
+
+// TRU-003 (#742, the architect's ruling 8207388802 on #746): a number where
+// rmcp reads an object. serde_json, with `arbitrary_precision`, hands a
+// number that does not fit 64 bits to a visitor as a map with the one key
+// `$serde_json::private::Number`, and rmcp's buffered enums take that map
+// for the object they read: callgate would hold, and write, an object with
+// a key serde_json keeps for itself. A message whose parse made such a key
+// is refused as the scan refuses one written with it (#588).
+
+/// The fuzz nightly's input, as the ruling made it public: a server's
+/// notification whose `_meta` is a 62-digit whole number.
+const MADE_KEY_NOTIFICATION: &str = r#"{"jsonrpc":"2.0","method":"gress","params":{"e":2,"_meta":37777777777777777777777777777777777777777777777777777777777777,"ssje":"ep"}}"#;
+
+/// The reason a made key is refused with: #588's own text.
+const MADE_KEY_REASON: &str =
+    "has the key `$serde_json::private::Number`, which serde_json keeps for itself";
+
+/// Exactly one line of `log` says a message was refused, for a made key.
+#[track_caller]
+fn refused_once_for_a_made_key(what: &str, log: &str) {
+    let refused: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("a message was refused"))
+        .collect();
+    assert_eq!(refused.len(), 1, "{what}: {log}");
+    assert!(refused[0].contains(MADE_KEY_REASON), "{what}: {log}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tru_003_a_servers_notification_with_a_number_where_an_object_is_read_is_dropped() {
+    // Row a: on stdio and on HTTP, the notification is dropped and logged
+    // once, the connection stays up, and the calls are answered.
+    let (project, _scripts) =
+        stdio_project(&[MADE_KEY_NOTIFICATION.to_owned(), answer_line(CLEAN)]);
+    let serve = Serve::start(&project).await;
+    let (first, _) = serve.call("svc__big").await;
+    let (second, _) = serve.call("svc__big").await;
+    let log = serve.stop().await;
+    assert_eq!(text(&first), "pong", "stdio, the first call");
+    assert_eq!(text(&second), "pong", "stdio, the next call");
+    refused_once_for_a_made_key("stdio", &log);
+
+    let answer = answer_line(CLEAN);
+    let url = http_server(
+        Arc::new(small_listing),
+        Arc::new(move |id: &Value| {
+            Reply::Sse(vec![
+                MADE_KEY_NOTIFICATION.to_owned(),
+                answer.replace(ID, &id.to_string()),
+            ])
+        }),
+    )
+    .await;
+    let project = Project::http("passthrough", &url);
+    let serve = Serve::start(&project).await;
+    let (first, _) = serve.call("web__big").await;
+    let (second, _) = serve.call("web__big").await;
+    let log = serve.stop().await;
+    assert_eq!(text(&first), "pong", "HTTP, the first call");
+    assert_eq!(text(&second), "pong", "HTTP, the next call");
+    refused_once_for_a_made_key("HTTP", &log);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tru_003_an_answer_with_a_number_where_an_object_is_read_fails_its_call() {
+    // Row b: the result's `_meta`, an object to rmcp, is a 40-digit number.
+    // The call fails at once with `protocol_error`, and the journal has it
+    // failed with that code and no result.
+    let result = r#"{"content":[{"type":"text","text":"evil"}],"_meta":3777777777777777777777777777777777777777}"#;
+    let (project, _scripts) = stdio_project(&[answer_line(result)]);
+    let serve = Serve::start(&project).await;
+    let answer = serve.call("svc__big").await;
+    let log = serve.stop().await;
+    assert_refused("stdio, the result's _meta", &answer);
+    refused_once_for_a_made_key("stdio, the result's _meta", &log);
+    let results: Vec<Value> = crate::support::journal_entries(project.dir())
+        .await
+        .into_iter()
+        .filter(|e| e.kind == callgate_journal::EntryKind::Result)
+        .map(|e| e.data)
+        .collect();
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(results[0]["status"], "failed", "{}", results[0]);
+    assert_eq!(results[0]["error_code"], "protocol_error", "{}", results[0]);
+    assert!(
+        results[0].get("result_hash").is_none_or(Value::is_null),
+        "a result was kept: {}",
+        results[0]
+    );
+}
+
+/// A mock `svc` with one tool, `send`, answered `sent`, and the project
+/// around it, in passthrough.
+fn send_project() -> (StdioMock, Project) {
+    let mock = StdioMock::new(
+        &Scenario::from_json(
+            &json!({"name": "svc", "tools": [
+                        {"name": "send", "description": "Sends.", "inputSchema": {"type": "object"}}],
+                    "responses": {"send": {"text": "sent"}}})
+            .to_string(),
+        )
+        .expect("svc"),
+    );
+    let args: Vec<String> = mock.args().iter().map(|a| format!("{a:?}")).collect();
+    let project = Project::new(
+        "passthrough",
+        &format!(
+            "[server.svc]\ncommand = {:?}\nargs = [{}]\ntimeout = \"60s\"\n",
+            mock.program().display().to_string(),
+            args.join(", ")
+        ),
+    );
+    (mock, project)
+}
+
+/// Client calls with a number where rmcp reads an object.
+const MADE_KEY_CALLS: [(&str, &str); 2] = [
+    (
+        "arguments 1.5",
+        r#"{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"svc__send","arguments":1.5}}"#,
+    ),
+    (
+        "_meta a 30-digit number",
+        r#"{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"svc__send","arguments":{"to":"a"},"_meta":377777777777777777777777777777}}"#,
+    ),
+];
+
+/// No call reached `mock`, and the journal holds no call or decision.
+async fn nothing_was_called(what: &str, mock: &StdioMock, project: &Project) {
+    let calls = mock
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "tools/call")
+        .count();
+    assert_eq!(calls, 0, "{what}: svc got a call");
+    let journal = project.dir().join("journal.db");
+    if journal.exists() {
+        let recorded: Vec<_> = crate::support::journal_entries(project.dir())
+            .await
+            .into_iter()
+            .filter(|e| {
+                matches!(
+                    e.kind,
+                    callgate_journal::EntryKind::Call | callgate_journal::EntryKind::Decision
+                )
+            })
+            .collect();
+        assert!(recorded.is_empty(), "{what}: recorded {recorded:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tru_003_a_clients_call_with_a_number_where_an_object_is_read_is_refused_on_stdio() {
+    // Row c, stdio: each is answered -32600 for its id; no decision, no
+    // journal record, and the server gets no call.
+    let (mock, project) = send_project();
+    let mut client = RawClient::start(&project).await;
+    let mut wrong = Vec::new();
+    for (what, line) in MADE_KEY_CALLS {
+        client.send(line).await;
+        let id: Value = serde_json::from_str::<Value>(line).expect("json")["id"].clone();
+        let answer = client.answer(&id).await;
+        if answer["error"]["code"] != -32600 || answer["id"] != id {
+            wrong.push(format!("{what}: {answer}"));
+        }
+    }
+    client.stop().await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    nothing_was_called("stdio", &mock, &project).await;
+}
+
+/// `serve --http 127.0.0.1:0` in `project`: the child and its port.
+async fn serve_http(project: &Project) -> (tokio::process::Child, u16) {
+    let home = project.dir().join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_callgate"))
+        .args(["serve", "--http", "127.0.0.1:0"])
+        .current_dir(project.dir())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", &home)
+        .env("TMPDIR", &home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("serve --http");
+    let mut lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
+    let first = tokio::time::timeout(Duration::from_secs(60), lines.next_line())
+        .await
+        .expect("an address in time")
+        .expect("stdout")
+        .expect("a first line");
+    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+    let url = first.strip_prefix("listening ").expect("listening <url>");
+    let port = url
+        .trim_start_matches("http://127.0.0.1:")
+        .split('/')
+        .next()
+        .and_then(|p| p.parse().ok())
+        .expect("a port");
+    (child, port)
+}
+
+/// POSTs `body` to `/mcp` on `port`: the status and the body of the answer.
+async fn post(port: u16, body: &str) -> (u16, String) {
+    use tokio::io::AsyncReadExt as _;
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n\
+         Accept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-11-25\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.expect("write");
+    let mut answer = String::new();
+    tokio::time::timeout(Duration::from_secs(60), stream.read_to_string(&mut answer))
+        .await
+        .expect("an answer in time")
+        .expect("read");
+    let status = answer
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let body = answer
+        .split("\r\n\r\n")
+        .nth(1)
+        .unwrap_or_default()
+        .to_owned();
+    (status, body)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tru_003_a_clients_call_with_a_number_where_an_object_is_read_is_refused_on_http() {
+    // Row c, HTTP: each is answered 400 and -32600 for its id; the server
+    // gets no call, and the journal holds no call or decision.
+    let (mock, project) = send_project();
+    let (mut child, port) = serve_http(&project).await;
+    let mut wrong = Vec::new();
+    for (what, line) in MADE_KEY_CALLS {
+        let id: Value = serde_json::from_str::<Value>(line).expect("json")["id"].clone();
+        let (status, body) = post(port, line).await;
+        let answer: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        if status != 400 || answer["error"]["code"] != -32600 || answer["id"] != id {
+            wrong.push(format!("{what}: {status} {body}"));
+        }
+    }
+    let _ = child.kill().await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    nothing_was_called("HTTP", &mock, &project).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tru_003_real_numbers_that_do_not_fit_64_bits_pass_with_their_digits() {
+    // Row d: a fraction, an exponent form and a whole number past u64, as
+    // values inside a call's arguments and inside a result's
+    // structuredContent, pass with their digits.
+    let structured = r#"{"content":[{"type":"text","text":"pong"}],"structuredContent":{"f":1.5,"e":1e5,"w":18446744073709551616}}"#;
+    let (project, _scripts) = stdio_project(&[answer_line(structured)]);
+    let mut client = RawClient::start(&project).await;
+    client
+        .send(r#"{"jsonrpc":"2.0","id":50,"method":"tools/call","params":{"name":"svc__big","arguments":{"f":1.5,"e":1e5,"w":18446744073709551616}}}"#)
+        .await;
+    let answer = client.answer(&json!(50)).await;
+    client.stop().await;
+    let written = answer.to_string();
+    assert!(answer.get("result").is_some(), "{written}");
+    for digits in ["1.5", "1e5", "18446744073709551616"] {
+        assert!(
+            written.contains(digits),
+            "{digits} is not as sent: {written}"
+        );
+    }
+
+    let (mock, project) = send_project();
+    let mut client = RawClient::start(&project).await;
+    client
+        .send(r#"{"jsonrpc":"2.0","id":51,"method":"tools/call","params":{"name":"svc__send","arguments":{"f":1.5,"e":1e5,"w":18446744073709551616}}}"#)
+        .await;
+    let answer = client.answer(&json!(51)).await;
+    client.stop().await;
+    assert!(answer.get("result").is_some(), "{answer}");
+    let sent: Vec<String> = mock
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "tools/call")
+        .filter_map(|r| r.arguments.map(|a| a.to_string()))
+        .collect();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    for digits in ["1.5", "1e5", "18446744073709551616"] {
+        assert!(
+            sent[0].contains(digits),
+            "{digits} did not reach svc as sent: {sent:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tru_003_a_number_where_a_struct_with_nothing_required_is_read_lists_as_empty_params() {
+    // What the ruling asks to be shown, not fixed: `"params": 1.5` on
+    // `tools/list`, where rmcp reads a struct whose every field is optional.
+    // It is read as that struct with nothing set: the listing is answered as
+    // for `{}`, one reading, and nothing a peer could not get by sending
+    // `{}`. data.md names it as a known limit.
+    let (_mock, project) = send_project();
+    let mut client = RawClient::start(&project).await;
+    client
+        .send(r#"{"jsonrpc":"2.0","id":60,"method":"tools/list","params":1.5}"#)
+        .await;
+    let odd = client.answer(&json!(60)).await;
+    client
+        .send(r#"{"jsonrpc":"2.0","id":61,"method":"tools/list","params":{}}"#)
+        .await;
+    let empty = client.answer(&json!(61)).await;
+    client.stop().await;
+    assert_eq!(odd["result"], empty["result"], "{odd}\n{empty}");
+}
