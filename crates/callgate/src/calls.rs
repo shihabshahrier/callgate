@@ -130,6 +130,11 @@ pub(crate) struct Calls {
     /// call, and each plan's analysis, takes one value and reads all of it
     /// from that value, and a reload puts a new one in its place.
     policy: RwLock<Arc<InForce>>,
+    /// Tests only: a value each read of [`policy`](Self::policy) puts in
+    /// force in place of the one it returns, so two reads in a row return
+    /// two values (GAT-009, one value per decision).
+    #[cfg(test)]
+    swap_on_read: Mutex<Option<Arc<InForce>>>,
     /// Who an ask goes to when approvals are in use (APP-005).
     approver: Option<Arc<Approver>>,
     /// Whether scripts' outcomes are recorded, sealed (JRN-004).
@@ -406,6 +411,8 @@ impl Calls {
             modes: Arc::new(CallingModes::default()),
             scripts: true,
             policy: RwLock::new(Arc::new(InForce::of(Policy::default()))),
+            #[cfg(test)]
+            swap_on_read: Mutex::default(),
             approver: None,
             recording: false,
             observations: None,
@@ -2174,6 +2181,13 @@ impl Calls {
     /// The policy in force now: the value a call, or a plan's analysis,
     /// takes once and reads all of (GAT-009; A1 of the ruling on #697).
     pub(crate) fn policy(&self) -> Arc<InForce> {
+        #[cfg(test)]
+        if let Some(next) = lock(&self.swap_on_read).take() {
+            let mut held = self.policy.write().unwrap_or_else(PoisonError::into_inner);
+            let read = std::mem::replace(&mut *held, next);
+            *lock(&self.swap_on_read) = Some(Arc::clone(&read));
+            return read;
+        }
         Arc::clone(&self.policy.read().unwrap_or_else(PoisonError::into_inner))
     }
 
@@ -8322,6 +8336,59 @@ mod tests {
             (1, 0),
             "a direct call, to its decision: (reads, writes)"
         );
+    }
+
+    // --- GAT-009: one value per decision ------------------------------------------------
+
+    /// A policy whose one rule allows `svc.ping` only with the sink label
+    /// `label`, which its own `[[label]]` entry gives the tool.
+    fn allowed_only_as(label: &str) -> InForce {
+        let text = format!(
+            "version = 1\n\n[server.svc]\ncommand = \"true\"\n\n\
+             [[label]]\ntools = [\"svc.ping\"]\nadd = [\"{label}\"]\n\n\
+             [[rule]]\nid = \"{label}-only\"\nwhen = '\"{label}\" in tool.sinks'\nverdict = \"allow\"\n"
+        );
+        let loaded = crate::config::load(std::path::Path::new("callgate.toml"), text.as_bytes())
+            .unwrap_or_else(|problems| panic!("the config: {problems:?}"));
+        InForce::new(loaded.policy, loaded.labels, loaded.trusted_servers)
+    }
+
+    /// GAT-009 (the read of the rows, 8208998803): a decision takes one
+    /// value of the policy, so the rules of one policy never meet the labels
+    /// of another. Here each read of the policy puts the other value in
+    /// force: a decision that read it twice would meet the other's labels,
+    /// and its call would be denied, since each rule allows only with its
+    /// own policy's label.
+    #[tokio::test]
+    async fn gat_009_a_decision_never_meets_the_labels_of_another_policy() {
+        let (egress, write) = (allowed_only_as("egress"), allowed_only_as("write"));
+        let rule_of = [
+            (egress.hash().to_string(), "egress-only"),
+            (write.hash().to_string(), "write-only"),
+        ];
+        let calls = calls_over(Arc::new(MemoryStore::new())).in_force(egress);
+        *lock(&calls.swap_on_read) = Some(Arc::new(write));
+        let tool = ping_tool();
+        let mut decided_under = BTreeSet::new();
+        for _ in 0..6 {
+            let run_id = calls.start("direct", &CallContext::new(), None).await;
+            let begun = match calls.begin(direct_call(&run_id, &tool), json!({})).await {
+                Started::Begun(begun) => begun,
+                Started::Ended(end) => panic!("ended before its decision: {end:?}"),
+            };
+            let Outcome::Allowed(permit) = &begun.outcome else {
+                panic!("not allowed: {:?}", begun.outcome);
+            };
+            let hash = &begun.policy_hash;
+            let rule = rule_of
+                .iter()
+                .find(|(known, _)| known == hash)
+                .map(|(_, rule)| *rule)
+                .unwrap_or_else(|| panic!("decided under neither policy: {hash}"));
+            assert_eq!(permit.rules(), [rule], "decided under {hash}");
+            decided_under.insert(hash.clone());
+        }
+        assert_eq!(decided_under.len(), 2, "each read did not swap the policy");
     }
 
     /// The same ruling for a new script: the read at its start gives the
