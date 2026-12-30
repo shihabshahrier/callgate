@@ -3060,7 +3060,10 @@ mod tests {
         let mut found = Vec::new();
         for file in files.iter().filter(|file| **file != printer) {
             let text = std::fs::read_to_string(file).expect("a source file");
-            for (number, line) in text.lines().enumerate() {
+            // init's own code: its rows print to the test's output, not to a
+            // user's terminal, and name the ways to print themselves.
+            let code_end = text.find("#[cfg(test)]\nmod tests {").unwrap_or(text.len());
+            for (number, line) in text[..code_end].lines().enumerate() {
                 let code = line.split("//").next().unwrap_or_default();
                 if ways.iter().any(|way| code.contains(way)) {
                     found.push(format!(
