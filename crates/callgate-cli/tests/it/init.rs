@@ -8410,6 +8410,14 @@ fn terminal_clients(machine: &Machine, terminal: Terminal) -> Vec<&'static str> 
     );
     let codex = machine.codex_project();
     std::fs::create_dir_all(codex.parent().expect("a parent")).expect("mkdir");
+    // A field that limits the tools draws a warning naming the server as
+    // the file names it: Codex's `enabled_tools`, below goose's
+    // `available_tools`.
+    let limit = if matches!(terminal, Terminal::Name) {
+        "enabled_tools = [\"a\"]\n"
+    } else {
+        ""
+    };
     let command = if broken {
         "5".to_owned()
     } else {
@@ -8418,7 +8426,7 @@ fn terminal_clients(machine: &Machine, terminal: Terminal) -> Vec<&'static str> 
     std::fs::write(
         &codex,
         format!(
-            "[mcp_servers.{}]\ncommand = {command}\nargs = []\nenv = {{ {} = \"ab\" }}\n",
+            "[mcp_servers.{}]\ncommand = {command}\nargs = []\nenv = {{ {} = \"ab\" }}\n{limit}",
             quoted(TERMINAL_NAME),
             quoted(key)
         ),
@@ -8427,10 +8435,15 @@ fn terminal_clients(machine: &Machine, terminal: Terminal) -> Vec<&'static str> 
     let goose = machine.goose();
     std::fs::create_dir_all(goose.parent().expect("a parent")).expect("mkdir");
     let cmd = if broken { "5" } else { "\"true\"" };
+    let limit = if matches!(terminal, Terminal::Name) {
+        "    available_tools:\n    - a\n"
+    } else {
+        ""
+    };
     std::fs::write(
         &goose,
         format!(
-            "extensions:\n  {}:\n    name: x\n    type: stdio\n    enabled: true\n    cmd: {cmd}\n    args: []\n    envs:\n      {}: ab\n",
+            "extensions:\n  {}:\n    name: x\n    type: stdio\n    enabled: true\n    cmd: {cmd}\n    args: []\n    envs:\n      {}: ab\n{limit}",
             quoted(TERMINAL_NAME),
             quoted(key)
         ),
@@ -8482,6 +8495,15 @@ fn con_002_init_prints_no_control_character_a_client_file_holds() {
                     assert!(raw.is_empty(), "{case}: {stream} holds {raw:?}:\n{text}");
                 }
                 let both = format!("{}{}", result.stdout, result.stderr);
+                if matches!(terminal, Terminal::Name) && ["codex", "goose"].contains(&client) {
+                    assert!(
+                        result
+                            .stderr
+                            .contains("which limits the tools the model gets"),
+                        "{case}: no warning names the server:\n{}",
+                        result.stderr
+                    );
+                }
                 assert!(
                     both.contains("RED") && both.contains("\\u{202e}"),
                     "{case}: the server's name is not printed:\n{both}"
