@@ -49,6 +49,9 @@ struct Inner {
     /// Bumped whenever a value is added, so what was redacted with fewer
     /// secrets can be redone.
     generation: u64,
+    /// The redactors built for this set, for the rows that hold how often
+    /// one is built.
+    builds: u64,
 }
 
 impl fmt::Debug for LoadedSecrets {
@@ -66,6 +69,7 @@ impl Default for LoadedSecrets {
                 secrets: BTreeMap::new(),
                 redactor: Redactor::new(Vec::new()),
                 generation: 0,
+                builds: 0,
             }),
         }
     }
@@ -266,6 +270,7 @@ impl LoadedSecrets {
                 .map(|(name, value)| (name.clone(), value.clone())),
         );
         inner.redactor = redactor;
+        inner.builds += 1;
         inner.generation += 1;
     }
 
