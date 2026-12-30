@@ -1341,8 +1341,7 @@ async fn refuse_repeated_keys(
     let refused = scan.refused().cloned().or_else(|| {
         serde_json::from_slice::<rmcp::model::ClientJsonRpcMessage>(&bytes)
             .ok()
-            .filter(crate::non_finite)
-            .map(|_| crate::keys::Refusal::NotFinite)
+            .and_then(|message| crate::parsed_refusal(&message))
     });
     if let Some(refused) = refused {
         if LOGGED.swap(true, Ordering::Relaxed) {

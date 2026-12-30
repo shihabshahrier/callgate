@@ -54,7 +54,7 @@ pub enum Refusal {
     TooDeep,
     /// As parsed, it holds a float that is not finite: a number its field
     /// cannot hold, which would be written back as `null` (#742;
-    /// [`crate::non_finite`]). Found after the parse, not by the scan.
+    /// [`crate::parsed_refusal`]). Found after the parse, not by the scan.
     NotFinite,
 }
 
@@ -809,13 +809,13 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for Answering<T> {
             // rmcp has parsed the message. It is refused as a line the scan
             // refuses ([`refused_line`]): a request is answered `-32600`, an
             // answer becomes an error for its id, and the rest is dropped.
-            if !crate::non_finite(&message) {
+            let Some(refusal) = crate::parsed_refusal(&message) else {
                 return Some(message);
-            }
-            log_refused(&self.logged, &Refusal::NotFinite);
+            };
+            log_refused(&self.logged, &refusal);
             match message {
                 rmcp::model::JsonRpcMessage::Request(request) => {
-                    waiting(&self.answers).push_back((Some(request.id), Refusal::NotFinite.told()));
+                    waiting(&self.answers).push_back((Some(request.id), refusal.told()));
                 }
                 rmcp::model::JsonRpcMessage::Response(response) => {
                     return Some(RxJsonRpcMessage::<RoleServer>::error(

@@ -32,6 +32,8 @@ use std::cell::Cell;
 use std::fmt;
 
 use rmcp::model::JsonRpcMessage;
+
+use crate::keys::Refusal;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde::ser;
@@ -51,15 +53,29 @@ where
     Resp: Serialize + DeserializeOwned,
     Noti: Serialize + DeserializeOwned,
 {
+    parsed_refusal(message).is_some()
+}
+
+/// Why `message`, as rmcp parsed it, is refused where it is read, as a
+/// message callgate's scan refuses is: it holds a float that is not finite
+/// ([`Refusal::NotFinite`], found as [`non_finite`] says). `None` when
+/// nothing refuses it.
+pub fn parsed_refusal<Req, Resp, Noti>(message: &JsonRpcMessage<Req, Resp, Noti>) -> Option<Refusal>
+where
+    Req: Serialize + DeserializeOwned,
+    Resp: Serialize + DeserializeOwned,
+    Noti: Serialize + DeserializeOwned,
+{
     let params = Cell::new(false);
     if matches!(message.serialize(Walk(&params)), Err(Stop::NotFinite)) {
-        return true;
+        return Some(Refusal::NotFinite);
     }
-    match message {
+    let changed = match message {
         JsonRpcMessage::Request(_) | JsonRpcMessage::Notification(_) => changes(message),
         JsonRpcMessage::Response(_) if params.get() => changes(message),
         JsonRpcMessage::Response(_) | JsonRpcMessage::Error(_) => false,
-    }
+    };
+    changed.then_some(Refusal::NotFinite)
 }
 
 /// Whether `message`, written, read back and written again, is written

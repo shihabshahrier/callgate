@@ -285,7 +285,7 @@ pub(crate) fn handle(server: &str, oversized: &Oversized, seen: Seen) {
 }
 
 /// TRU-003 (#742): whether `message`, as rmcp parsed it from `server`, is
-/// refused for a float that is not finite ([`crate::non_finite`]). It is
+/// refused after the parse ([`crate::parsed_refusal`]). It is
 /// handled as a message the scan refuses ([`Seen::Refused`]): logged once
 /// for the connection, and an answer fails its request with
 /// `protocol_error`. The caller drops it.
@@ -294,9 +294,9 @@ pub(crate) fn refused_after_parse(
     oversized: &Oversized,
     message: &rmcp::service::RxJsonRpcMessage<rmcp::RoleClient>,
 ) -> bool {
-    if !crate::non_finite(message) {
+    let Some(refusal) = crate::parsed_refusal(message) else {
         return false;
-    }
+    };
     let id = match message {
         rmcp::model::JsonRpcMessage::Response(response) => Some(response.id.clone()),
         rmcp::model::JsonRpcMessage::Error(error) => error.id.clone(),
@@ -304,14 +304,7 @@ pub(crate) fn refused_after_parse(
             None
         }
     };
-    handle(
-        server,
-        oversized,
-        Seen::Refused {
-            id,
-            refusal: crate::keys::Refusal::NotFinite,
-        },
-    );
+    handle(server, oversized, Seen::Refused { id, refusal });
     true
 }
 

@@ -14,7 +14,7 @@
 //!
 //! A message that, as parsed, holds a float its field cannot hold
 //! (`priority` `1e39`, which reads as infinity and writes as `null`) is
-//! refused once rmcp has parsed it (`callgate_mcp::non_finite`, #742), so
+//! refused once rmcp has parsed it (`callgate_mcp::parsed_refusal`, #742), so
 //! the target returns for it too. The `infinite_priority_*` seeds are such
 //! messages.
 #![no_main]
@@ -33,7 +33,7 @@ fuzz_target!(|data: &[u8]| {
     };
     // What callgate refuses after the parse never reaches it either (#742):
     // a float its field cannot hold reads as infinity, and writes as null.
-    if callgate_mcp::non_finite(&message) {
+    if callgate_mcp::parsed_refusal(&message).is_some() {
         return;
     }
     let written = serde_json::to_vec(&message).expect("a parsed message writes");
