@@ -8365,14 +8365,32 @@ fn quoted(text: &str) -> String {
     out
 }
 
+/// What a client file in [`terminal_clients`] holds of [`TERMINAL_NAME`]
+/// and [`TERMINAL_KEY`].
+#[derive(Clone, Copy, Debug)]
+enum Terminal {
+    /// The server is named [`TERMINAL_NAME`], with a short value under `K`:
+    /// `init` imports it, so a dry run lists it on stdout and a run warns
+    /// on stderr that it did not list its tools.
+    Name,
+    /// The server's environment names [`TERMINAL_KEY`], which `init`
+    /// refuses as a variable's name, naming the server and the variable.
+    Key,
+    /// The server's command is a number, which `init` refuses, naming the
+    /// server.
+    Broken,
+}
+
 /// Each client `init` reads: its `--client`, and a file of its own in
-/// `machine` with one server named [`TERMINAL_NAME`] whose environment has
-/// [`TERMINAL_KEY`] (a value too short to be a secret, so it is listed by
-/// name). With `broken`, the server's command is a number, which `init`
-/// refuses, naming the server.
-fn terminal_clients(machine: &Machine, broken: bool) -> Vec<&'static str> {
+/// `machine` with one server named [`TERMINAL_NAME`], as `terminal` says.
+fn terminal_clients(machine: &Machine, terminal: Terminal) -> Vec<&'static str> {
+    let broken = matches!(terminal, Terminal::Broken);
+    let key = match terminal {
+        Terminal::Key => TERMINAL_KEY,
+        Terminal::Name | Terminal::Broken => "K",
+    };
     let command = if broken { json!(5) } else { json!("true") };
-    let server = json!({"command": command, "args": [], "env": {TERMINAL_KEY: "ab"}});
+    let server = json!({"command": command, "args": [], "env": {key: "ab"}});
     write_json(
         &machine.claude_project(),
         &json!({"mcpServers": {TERMINAL_NAME: server}}),
@@ -8402,7 +8420,7 @@ fn terminal_clients(machine: &Machine, broken: bool) -> Vec<&'static str> {
         format!(
             "[mcp_servers.{}]\ncommand = {command}\nargs = []\nenv = {{ {} = \"ab\" }}\n",
             quoted(TERMINAL_NAME),
-            quoted(TERMINAL_KEY)
+            quoted(key)
         ),
     )
     .expect("write");
@@ -8414,7 +8432,7 @@ fn terminal_clients(machine: &Machine, broken: bool) -> Vec<&'static str> {
         format!(
             "extensions:\n  {}:\n    name: x\n    type: stdio\n    enabled: true\n    cmd: {cmd}\n    args: []\n    envs:\n      {}: ab\n",
             quoted(TERMINAL_NAME),
-            quoted(TERMINAL_KEY)
+            quoted(key)
         ),
     )
     .expect("write");
@@ -8440,25 +8458,25 @@ fn not_raw(text: &str) -> Vec<char> {
 }
 
 /// CON-002: whatever `init` prints of a client file, on stdout and on
-/// stderr, for a run and a dry run, a success and a refusal, for each
-/// client it reads, goes through the CLI's escape: no control character,
+/// stderr, for a run and a dry run, an import (its plan and its warnings)
+/// and two refusals, for each client it reads, goes through the CLI's escape: no control character,
 /// C1 character or bidirectional override of a server's or a variable's
 /// name reaches the terminal. And the names are there, escaped, so the
 /// row does not pass on output that leaves them out.
 #[test]
 fn con_002_init_prints_no_control_character_a_client_file_holds() {
-    for broken in [false, true] {
+    for terminal in [Terminal::Name, Terminal::Key, Terminal::Broken] {
         let probe = Machine::new();
-        for client in terminal_clients(&probe, broken) {
+        for client in terminal_clients(&probe, terminal) {
             for dry in [true, false] {
                 let machine = Machine::new();
-                terminal_clients(&machine, broken);
+                terminal_clients(&machine, terminal);
                 let mut args = vec!["--client", client, "--secrets", "env", "--color", "never"];
                 if dry {
                     args.push("--dry-run");
                 }
                 let result = machine.init(&args);
-                let case = format!("--client {client}, dry run {dry}, refused {broken}");
+                let case = format!("--client {client}, dry run {dry}, {terminal:?}");
                 for (stream, text) in [("stdout", &result.stdout), ("stderr", &result.stderr)] {
                     let raw = not_raw(text);
                     assert!(raw.is_empty(), "{case}: {stream} holds {raw:?}:\n{text}");
@@ -8481,7 +8499,7 @@ fn con_002_init_prints_no_control_character_a_client_file_holds() {
 fn con_002_init_json_prints_no_control_character_a_client_file_holds() {
     for client in ["claude-code", "codex", "vscode", "goose"] {
         let machine = Machine::new();
-        terminal_clients(&machine, false);
+        terminal_clients(&machine, Terminal::Name);
         let result = machine.init(&[
             "--client",
             client,
