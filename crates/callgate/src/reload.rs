@@ -1254,4 +1254,62 @@ mod tests {
             "the include's edit was not seen"
         );
     }
+
+    /// What a writer does, given which stamp of a path it is (from 1) and
+    /// whether that stamp is taken yet.
+    type Writer = Box<dyn FnMut(usize, bool) + Send>;
+
+    /// The file system's stamps, with a writer that acts just before and
+    /// just after each stamp of a path.
+    struct WritesAtStamps(Mutex<(usize, Writer)>);
+
+    impl WritesAtStamps {
+        fn boxed(writer: impl FnMut(usize, bool) + Send + 'static) -> Box<WritesAtStamps> {
+            Box::new(WritesAtStamps(Mutex::new((0, Box::new(writer)))))
+        }
+    }
+
+    impl Stamps for WritesAtStamps {
+        fn of_path(&self, path: &Path) -> Option<Stamp> {
+            let mut state = self.0.lock().expect("the lock");
+            state.0 += 1;
+            let nth = state.0;
+            (state.1)(nth, false);
+            let stamp = FileSystem.of_path(path);
+            (state.1)(nth, true);
+            stamp
+        }
+
+        fn of_file(&self, file: &std::fs::File) -> io::Result<Stamp> {
+            FileSystem.of_file(file)
+        }
+    }
+
+    /// A file deleted right after a poll's stamp of it, and written again
+    /// once that poll's read has failed (rule 1 of 8233327618): the new file
+    /// was never read, so it is a change like any other. The mutant: the
+    /// path's stamp after the failed read kept as the stamp of what was read.
+    #[test]
+    fn gat_009_a_file_written_again_after_its_read_failed_is_read() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let main = dir.path().join("callgate.toml");
+        let (start, holder) = started(&main, &config("a", "allow"));
+        let t0 = Instant::now();
+        let mut watch = watching(start, Box::new(FileSystem), &holder, t0);
+        let text = config("b", "deny");
+        let (path, new) = (main.clone(), text.clone());
+        watch.stamps = WritesAtStamps::boxed(move |nth, taken| match (nth, taken) {
+            (1, true) => std::fs::remove_file(&path).expect("delete"),
+            (2, false) => std::fs::write(&path, &new).expect("write again"),
+            _ => {}
+        });
+        // In the 2 s of comparing bytes, so this poll reads.
+        watch.poll(&holder, t0 + SETTLE + POLL);
+        polled_on(&mut watch, &holder, t0 + SETTLE + POLL * 2);
+        assert_eq!(
+            holder.policy().hash(),
+            hash_of(&main, &text),
+            "the new file was taken as read"
+        );
+    }
 }
