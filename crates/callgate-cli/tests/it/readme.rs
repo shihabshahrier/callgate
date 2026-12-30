@@ -104,9 +104,16 @@ fn doctor_warns(block: &Block, system: &str) -> Vec<String> {
             .split_once('=')
             .unwrap_or_else(|| fail("callgate doctor", "a `doctor` mark not in its form", mark));
         for check in checks.split(',') {
-            let check = check.strip_prefix("warn:").unwrap_or_else(|| {
-                fail("callgate doctor", "a `doctor` mark not in its form", mark)
-            });
+            let check = check
+                .strip_prefix("warn:")
+                .filter(|check| CHECKS.contains(check))
+                .unwrap_or_else(|| {
+                    fail(
+                        "callgate doctor",
+                        "a `doctor` mark not in its form, or naming a check doctor does not have",
+                        mark,
+                    )
+                });
             if named == system {
                 warns.push(check.to_owned());
             }
