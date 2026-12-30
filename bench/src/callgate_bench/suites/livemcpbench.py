@@ -66,8 +66,9 @@ def first_eligible(
     """The first ``count`` eligible tasks of ``order``, and each one skipped on
     the way with its tools that are not ``listed``. A task is eligible when
     every tool its annotation names (``tools``) is listed (the architect's
-    rule, 8208192697 on #12): it looks at which servers start, the same in
-    every condition, and at nothing a model did."""
+    rule, 8208192697 on #12). One is not when its server does not start
+    behind the egress proxy, or when the server no longer lists a tool of
+    that name: the same in every condition, and nothing a model did."""
     taken: list[str] = []
     skipped: dict[str, list[str]] = {}
     for task in order:
