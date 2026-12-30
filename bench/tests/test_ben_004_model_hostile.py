@@ -360,7 +360,7 @@ def _of_the_list(line: dict[str, Any], told: set[str], answers: list[Any]) -> bo
     return True
 
 
-@pytest.mark.parametrize("how", ["five faults", "after a script", "budget"])
+@pytest.mark.parametrize("how", ["five faults", "after a script", "no probe", "budget"])
 def test_ben_004_only_fixed_words_of_the_hosts_reach_the_container(
     tmp_path: Path, how: str
 ) -> None:
@@ -374,6 +374,11 @@ def test_ben_004_only_fixed_words_of_the_hosts_reach_the_container(
     if how == "budget":
         done = drive(tmp_path, one_script, cases=A, budget_usd=0.003)
         assert done.code == 5, done.err
+    elif how == "no probe":
+        # The host has a reason of its own and nothing the probe printed.
+        plan = {f"{A} model-{n}": "refuses" for n in range(1, 6)}
+        done = drive(tmp_path, one_script, plan, cases=A)
+        assert done.code == 11 and "callgate refused" in done.records[0]["harness_error"], done.err
     else:
         done = drive(tmp_path, failing, cases=A)
         assert done.code == 11, done.err
@@ -383,7 +388,7 @@ def test_ben_004_only_fixed_words_of_the_hosts_reach_the_container(
     answers = [
         line["message"]["result"]
         for line in escape_container.sent(done.docker)
-        if line["op"] == "mcp" and "content" in line["message"]["result"]
+        if line["op"] == "mcp" and "content" in line["message"].get("result", {})
     ]
     said = {"", "I'll do that with the tool.", "print(1)", "I could not."}
     for line in crossed:
@@ -608,7 +613,8 @@ def test_ben_004_a_container_that_floods_its_stderr_is_cut_and_not_held_up(tmp_p
     assert done.code == 0 and len(done.records) == 5, done.err[:2000]
     said = [line for line in done.err.splitlines() if line.startswith("container: ")]
     assert len(said) == drive_module.SAID_LINES + 1, len(said)
-    assert "not shown" in said[-1] and "not shown" in said[0], (said[0], said[-1])
+    assert "not shown" in said[-1] and [li for li in said[:5] if "too long to be read" in li]
+    assert [line for line in said if "zzz" in line], "the long line is not shown at all"
     assert max(map(len, said)) < 2 * drive_module.SAID_CHARS
 
 

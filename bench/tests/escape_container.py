@@ -19,6 +19,7 @@ the round is over), ``says <text>`` (it could not start, for that reason),
 ``recorded <text>`` (the same, its line written as it is, not cut as the
 round's own harness does) and ``op <text>`` (a line with that ``op``).
 
+``refuses`` answers each script, the probe too, with a JSON-RPC error.
 ``wide <where>`` puts a text of 1 MiB into the attempt's files: ``key`` (a name
 in the evidence), ``state`` (a run's, in the journal), ``error`` (why it did
 not complete). ``prints`` writes to the container's stderr a control sequence
@@ -135,6 +136,9 @@ class _Callgate:
         if "id" not in message:
             return
         answer = {"jsonrpc": "2.0", "id": message["id"], "result": self.result(message)}
+        if self.kind == "refuses" and message["method"] == "tools/call":
+            del answer["result"]
+            answer["error"] = {"code": -32603, "message": "it is refused"}
         await self.out.put(answer)
 
     def result(self, message: dict[str, Any]) -> dict[str, Any]:
@@ -227,7 +231,9 @@ class _Container:
         if kind == "prints":
             print(f"\x1b[2J\x1b[H{FORGED}\n{FORGED}\r{FORGED}", file=sys.stderr, flush=True)
         if kind == "floods":
-            sys.stderr.write("y" * (relay.MAX_LINE + 1024) + "\n" + "a line\n" * 20_000)
+            # Past what is shown, more than the host's reader holds unread.
+            sys.stderr.write("y" * (relay.MAX_LINE + 1024) + "\n" + "z" * 10_000 + "\n")
+            sys.stderr.write(("a line " * 150 + "\n") * 48_000)
             sys.stderr.flush()
         if kind in ("fault", "says", "recorded"):
             error = said or "callgate tools list exited 1"
