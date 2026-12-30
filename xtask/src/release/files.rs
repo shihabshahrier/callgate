@@ -1,13 +1,113 @@
 //! The files of the GitHub release (#538): each platform's archive, and the
 //! installer that takes one.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use super::{Answer, Version, recorded};
-use crate::package::NPM_PLATFORMS;
+use super::{Answer, Registry, Version, read, recorded, sbom, sha256};
+use crate::package::{BINARIES, NPM_PLATFORMS};
 
 const TEMPLATE: &str = "packaging/install.sh";
+const INSTALLER: &str = "callgate-installer.sh";
+/// The digest of every other file, as `sha256sum` writes them.
+pub const SUMS: &str = "SHA256SUMS";
+
+/// What the GitHub release holds.
+pub fn release_files(version: &str) -> Vec<String> {
+    let targets = || NPM_PLATFORMS.iter().map(|platform| platform.target);
+    targets()
+        .map(|target| archive_name(version, target))
+        .chain([INSTALLER.to_owned()])
+        .chain(targets().flat_map(|target| {
+            BINARIES
+                .iter()
+                .map(move |binary| sbom::sbom_name(binary, version, target))
+        }))
+        .chain([SUMS.to_owned()])
+        .collect()
+}
+
+/// The files the build's jobs make, with the registry each goes to. The rest
+/// of the release's files are made from these, or from the tree.
+fn built(version: &str) -> Result<BTreeMap<String, &'static str>, String> {
+    let archives: BTreeSet<String> = NPM_PLATFORMS
+        .iter()
+        .map(|platform| archive_name(version, platform.target))
+        .collect();
+    let mut all = BTreeMap::new();
+    for (registry, dir) in Registry::ALL {
+        for name in registry.files(version)? {
+            if registry != Registry::GitHub || archives.contains(&name) {
+                all.insert(name, dir);
+            }
+        }
+    }
+    Ok(all)
+}
+
+/// `release collect`: takes each file the build makes out of `from`, where its
+/// jobs' uploads are, into a directory for each registry. Each is there once,
+/// with the digest its job recorded in `digests`, and nothing else is recorded.
+pub fn collect(version: &str, from: &Path, digests: &Path, out: &Path) -> Answer {
+    let wanted = built(version)?;
+    let recorded = recorded(digests)?;
+    if let Some(stray) = recorded.keys().find(|name| !wanted.contains_key(*name)) {
+        return Err(format!("the build recorded {stray}, which is on no list"));
+    }
+    let mut found: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut left = vec![from.to_owned()];
+    let failed = |error: std::io::Error| format!("cannot read the build's files: {error}");
+    while let Some(dir) = left.pop() {
+        for entry in fs::read_dir(&dir).map_err(failed)? {
+            let entry = entry.map_err(failed)?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type().map_err(failed)?.is_dir() {
+                left.push(entry.path());
+            } else if wanted.contains_key(&name)
+                && found.insert(name.clone(), entry.path()).is_some()
+            {
+                return Err(format!("the build has {name} twice"));
+            }
+        }
+    }
+    for (name, dir) in &wanted {
+        let path = found
+            .get(name)
+            .ok_or_else(|| format!("the build has no {name}"))?;
+        let bytes = read(path)?;
+        if recorded.get(name) != Some(&sha256(&bytes)) {
+            return Err(format!("{name} is not the file its job recorded"));
+        }
+        let failed = |error: std::io::Error| format!("cannot write {name}: {error}");
+        fs::create_dir_all(out.join(dir)).map_err(failed)?;
+        fs::write(out.join(dir).join(name), bytes).map_err(failed)?;
+    }
+    Ok(String::new())
+}
+
+/// `release sums`: the digest of every file of the release but the list
+/// itself, by name. Each registry's directory holds its files and no other.
+pub fn sums(version: &str, files: &Path) -> Answer {
+    let mut all = BTreeMap::new();
+    for (registry, dir) in Registry::ALL {
+        let names = registry.files(version)?;
+        let dir = files.join(dir);
+        for entry in fs::read_dir(&dir).map_err(|error| format!("{}: {error}", dir.display()))? {
+            let name = entry.map_err(|error| error.to_string())?.file_name();
+            if !names.iter().any(|known| name == known.as_str()) {
+                return Err(format!("{} is on no list", dir.join(name).display()));
+            }
+        }
+        for name in names.into_iter().filter(|name| name != SUMS) {
+            all.insert(name.clone(), sha256(&read(&dir.join(&name))?));
+        }
+    }
+    let lines = all
+        .iter()
+        .map(|(name, digest)| format!("{digest}  {name}\n"));
+    Ok(lines.collect())
+}
 
 /// The archive of `version` for a Rust `target`.
 pub fn archive_name(version: &str, target: &str) -> String {

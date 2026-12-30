@@ -26,7 +26,7 @@ sqlx.workspace = true
 # Rust; every place the trait's name is written, with its line; and each
 # crate's package name.
 proc-macro2.workspace = true
-# `release` (TRU-004): the digests of what is published.
+# `release` (TRU-004): the digests of what is published, npm's in base64.
 sha2.workspace = true
 tempfile.workspace = true
 syn.workspace = true

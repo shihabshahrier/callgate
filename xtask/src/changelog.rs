@@ -104,6 +104,30 @@ pub(crate) fn released(
     ))
 }
 
+/// The text under the heading of `version` in `CHANGELOG.md`: a release's
+/// notes. GitHub takes at most 125,000 characters, so a longer one is a link.
+pub(crate) fn section_of(root: &Path, version: &str) -> Result<String, String> {
+    let text = fs::read_to_string(root.join(CHANGELOG))
+        .map_err(|error| format!("cannot read {CHANGELOG}: {error}"))?;
+    let heading = format!("## [{version}]");
+    let mut lines = text.lines().skip_while(|line| !line.starts_with(&heading));
+    lines
+        .next()
+        .ok_or_else(|| format!("{CHANGELOG} has no section for {version}"))?;
+    let section: Vec<&str> = lines.take_while(|line| !line.starts_with("## ")).collect();
+    let section = section.join("\n").trim().to_owned();
+    if section.is_empty() {
+        return Err(format!("{CHANGELOG} says nothing of {version}"));
+    }
+    if section.chars().count() > 100_000 {
+        return Ok(format!(
+            "What changed: [{CHANGELOG}]\
+             (https://github.com/shihabshahrier/callgate/blob/v{version}/{CHANGELOG}).\n"
+        ));
+    }
+    Ok(section + "\n")
+}
+
 fn report(errors: &[String]) -> ExitCode {
     for error in errors {
         eprintln!("error: {error}");

@@ -115,8 +115,30 @@ commands:
   release sboms --version <version> --out <dir>
                                          write the SBOM of each binary and target, by
                                          cargo-cyclonedx, cut to what cargo tree resolves
+  release collect --version <version> --from <dir> --digests <file> --out <dir>
+                                         take the files the build's jobs uploaded, each
+                                         with the digest its job recorded, into a
+                                         directory for each registry
+  release sums --version <version> --files <dir>
+                                         the SHA256SUMS of those directories; fails when
+                                         a file is missing or on no list
+  release publish crates-io|npm|github <options>
+  release stage pypi <options> --out <dir>
+  release confirm <registry> <options>
+  release dry-run crates-io|pypi|npm <options>
+                                         upload what the registry does not hold; copy it
+                                         to <dir>, for PyPI's action; wait until the
+                                         registry shows all of it; or each registry's
+                                         own dry run. <options>: --version <version>
+                                         --built <dir> --digests <SHA256SUMS>
+                                         --repository <owner/name> --commit <commit>
+                                         --seconds <n> --every <n> [--root <dir>]
+  release summary --version <version> --files <dir> --digests <SHA256SUMS>
+                  --repository <owner/name>
+                                         a table of what is published and what is not
   release list <registry> --version <version>
-                                         the files crates-io, pypi or npm gets, in order
+                                         the files crates-io, pypi, npm or github gets,
+                                         in order
   release missing <registry> --version <version> --built <dir> --digests <SHA256SUMS>
                   --held <json>          those the registry does not hold; fails when it
                                          holds one that is not this build's

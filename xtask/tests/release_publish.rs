@@ -460,8 +460,8 @@ fn tru_004_a_registry_that_cannot_be_read_stops_the_release() {
             assert_eq!(code(&output), Some(1), "{registry} {status}");
             assert_eq!(world.log(), Vec::<String>::new(), "{registry} {status}");
         }
-        world.with("status", json!({}));
         for body in ["", "{", "[]", "{}", "<html>"] {
+            let world = World::new();
             world.with("held", json!({ url.as_str(): body }));
             let output = world.release(verb, registry, more);
             // An index file with no line of our version holds nothing of it.
@@ -555,6 +555,34 @@ fn tru_004_the_release_is_a_draft_until_it_holds_every_file() {
         body.contains("- This one.") && !body.contains("- An older one."),
         "{body}"
     );
+}
+
+/// GitHub refuses notes of more than 125,000 characters.
+#[test]
+fn tru_004_notes_too_long_for_github_are_a_link_and_none_are_a_failure() {
+    let world = World::new();
+    let line = format!("- {}\n", "x".repeat(98));
+    let long = format!("## [{VERSION}] - 2027-02-03\n\n{}", line.repeat(1300));
+    fs::write(world.at("root/CHANGELOG.md"), long).expect("write");
+    let output = world.release("publish", "github", &[]);
+    assert_eq!(code(&output), Some(0), "{}", said(&output));
+    let state = world.state();
+    let body = state["releases"][0]["body"].as_str().expect("notes");
+    let link = format!("/blob/v{VERSION}/CHANGELOG.md");
+    assert!(body.len() < 500 && body.contains(&link), "{body}");
+
+    for text in [
+        "# Changelog\n".to_owned(),
+        format!("## [{VERSION}] - x\n\n## [0.0.0]\n\n- y\n"),
+    ] {
+        let world = World::new();
+        fs::write(world.at("root/CHANGELOG.md"), text).expect("write");
+        assert_eq!(
+            world.release("publish", "github", &[]).status.code(),
+            Some(1)
+        );
+        assert_eq!(world.log(), Vec::<String>::new());
+    }
 }
 
 #[test]

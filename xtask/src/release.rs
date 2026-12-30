@@ -4,6 +4,9 @@
 //! - `decide`: whether a run is a release, a dry run, or neither.
 //! - `list`: the files each registry gets, in the order it gets them.
 //! - `missing`: which of them a registry does not hold yet.
+//! - `collect`, `sums`: the files, from the build's jobs, and their digests.
+//! - `publish`, `stage`, `confirm`, `dry-run`: what a registry is given.
+//! - `summary`: what is published and what is not.
 //! - `installer`: the installer, with the version and the checksums in it.
 //! - `sboms`: an SBOM for each binary and target.
 //! - `wait-ci`: whether the commit's own CI on `main` passed.
@@ -29,6 +32,8 @@ use crate::package::{NPM_PLATFORMS, PUBLISHED_CRATES};
 mod ci;
 pub mod files;
 mod prepare;
+mod publish;
+mod registries;
 mod sbom;
 
 const MAIN: &str = "refs/heads/main";
@@ -55,6 +60,33 @@ pub fn run(args: &[&str]) -> Option<ExitCode> {
                 Path::new(given.get("built")?),
                 Path::new(given.get("digests")?),
                 Path::new(given.get("held")?),
+            )
+        }
+        [
+            verb @ ("publish" | "stage" | "confirm" | "dry-run"),
+            registry,
+            rest @ ..,
+        ] => on_registry(verb, registry, rest)?,
+        ["collect", rest @ ..] => {
+            let given = options(rest, &["version", "from", "digests", "out"])?;
+            files::collect(
+                given.get("version")?,
+                Path::new(given.get("from")?),
+                Path::new(given.get("digests")?),
+                Path::new(given.get("out")?),
+            )
+        }
+        ["sums", rest @ ..] => {
+            let given = options(rest, &["version", "files"])?;
+            files::sums(given.get("version")?, Path::new(given.get("files")?))
+        }
+        ["summary", rest @ ..] => {
+            let given = options(rest, &["version", "files", "digests", "repository"])?;
+            publish::summary(
+                given.get("version")?,
+                Path::new(given.get("files")?),
+                Path::new(given.get("digests")?),
+                given.get("repository")?,
             )
         }
         ["installer", rest @ ..] => {
@@ -97,6 +129,34 @@ pub fn run(args: &[&str]) -> Option<ExitCode> {
             eprintln!("error: {why}");
             ExitCode::FAILURE
         }
+    })
+}
+
+/// The commands that work on one registry and the files it gets.
+fn on_registry(verb: &str, registry: &str, rest: &[&str]) -> Option<Answer> {
+    let mut known = vec!["version", "built", "digests", "repository", "commit"];
+    known.extend(["root", "seconds", "every"]);
+    if verb == "stage" {
+        known.push("out");
+    }
+    let given = options(rest, &known)?;
+    let seconds = |name: &str| given.get(name)?.parse().ok().map(Duration::from_secs);
+    let release = publish::Release {
+        registry: Registry::named(registry)?,
+        version: given.get("version")?,
+        built: Path::new(given.get("built")?),
+        digests: Path::new(given.get("digests")?),
+        repository: given.get("repository")?,
+        commit: given.get("commit")?,
+        root: Path::new(given.get("root").copied().unwrap_or(".")),
+        within: seconds("seconds")?,
+        every: seconds("every")?,
+    };
+    Some(match verb {
+        "publish" => release.publish(),
+        "stage" => release.stage(Path::new(given.get("out")?)),
+        "confirm" => release.confirm(),
+        _ => release.dry_run(),
     })
 }
 
@@ -334,16 +394,23 @@ pub enum Registry {
     CratesIo,
     PyPi,
     Npm,
+    GitHub,
 }
 
 impl Registry {
+    /// In the order they are published, each as its files' directory is named.
+    pub const ALL: [(Self, &'static str); 4] = [
+        (Self::CratesIo, "crates-io"),
+        (Self::PyPi, "pypi"),
+        (Self::Npm, "npm"),
+        (Self::GitHub, "github"),
+    ];
+
     fn named(name: &str) -> Option<Self> {
-        match name {
-            "crates-io" => Some(Self::CratesIo),
-            "pypi" => Some(Self::PyPi),
-            "npm" => Some(Self::Npm),
-            _ => None,
-        }
+        let all = Self::ALL.iter();
+        all.copied()
+            .find(|(_, known)| *known == name)
+            .map(|(registry, _)| registry)
     }
 
     /// The files this registry gets for `version`, in the order it gets them:
@@ -370,15 +437,27 @@ impl Registry {
                 .map(|platform| format!("shahriar-labs-callgate-{}-{version}.tgz", platform.name))
                 .chain([format!("callgate-{version}.tgz")])
                 .collect(),
+            Self::GitHub => files::release_files(&version),
         })
     }
 
     /// The digest this registry gives of a file, as `missing` compares it.
     fn digest(self, bytes: &[u8]) -> String {
         match self {
-            Self::CratesIo | Self::PyPi => format!("sha256:{}", hex(&Sha256::digest(bytes))),
+            Self::CratesIo | Self::PyPi | Self::GitHub => format!("sha256:{}", sha256(bytes)),
             Self::Npm => format!("sha512:{}", hex(&Sha512::digest(bytes))),
         }
+    }
+
+    /// The digest of `name` among the files of every registry, once it is
+    /// what the build recorded.
+    fn ours(self, files: &Path, digests: &Path, name: &str) -> Answer {
+        let (_, dir) = Self::ALL[self as usize];
+        let bytes = read(&files.join(dir).join(name))?;
+        if recorded_for(self, digests)?.get(name) != Some(&sha256(&bytes)) {
+            return Err(format!("{name} is not the file the build recorded"));
+        }
+        Ok(self.digest(&bytes))
     }
 }
 
@@ -402,11 +481,25 @@ fn python_version(version: &str) -> Result<String, String> {
     }
 }
 
+fn sha256(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
+}
+
+fn read(path: &Path) -> Result<Vec<u8>, String> {
+    fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))
+}
+
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 // ---- missing -------------------------------------------------------------------------------
+
+fn missing(registry: Registry, version: &str, built: &Path, digests: &Path, held: &Path) -> Answer {
+    let held = serde_json::from_slice(&read(held)?)
+        .map_err(|error| format!("what the registry holds does not parse: {error}"))?;
+    lacking(registry, version, built, digests, &held).map(lines)
+}
 
 /// Criterion 5, and points 3 and 4 of 8214024108. The files of `registry` that
 /// it does not hold, in order. `built` is the directory of the files to
@@ -414,12 +507,15 @@ pub fn hex(bytes: &[u8]) -> String {
 /// `digests` (`sha256sum`'s format). `held` is what the registry has of this
 /// version, `{file: "<algorithm>:<hex>"}`: a file it holds is left out only
 /// when that digest is the file's, and any other stops the release.
-fn missing(registry: Registry, version: &str, built: &Path, digests: &Path, held: &Path) -> Answer {
+fn lacking(
+    registry: Registry,
+    version: &str,
+    built: &Path,
+    digests: &Path,
+    held: &BTreeMap<String, Value>,
+) -> Result<Vec<String>, String> {
     let names = registry.files(version)?;
-    let recorded = recorded(digests)?;
-    let read = |path: &Path| {
-        fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))
-    };
+    let recorded = recorded_for(registry, digests)?;
     for entry in fs::read_dir(built).map_err(|error| format!("cannot read the files: {error}"))? {
         let name = entry
             .map_err(|error| format!("cannot read the files: {error}"))?
@@ -428,8 +524,6 @@ fn missing(registry: Registry, version: &str, built: &Path, digests: &Path, held
             return Err(format!("{} is not on this registry's list", name.display()));
         }
     }
-    let held: BTreeMap<String, Value> = serde_json::from_slice(&read(held)?)
-        .map_err(|error| format!("what the registry holds does not parse: {error}"))?;
     if let Some(stray) = held.keys().find(|name| !names.contains(name)) {
         return Err(format!(
             "the registry holds {stray} for {version}, which this build does not make"
@@ -438,7 +532,7 @@ fn missing(registry: Registry, version: &str, built: &Path, digests: &Path, held
     let mut left = Vec::new();
     for name in names {
         let bytes = read(&built.join(&name))?;
-        if recorded.get(&name) != Some(&hex(&Sha256::digest(&bytes))) {
+        if recorded.get(&name) != Some(&sha256(&bytes)) {
             return Err(format!("{name} is not the file the build recorded"));
         }
         match held.get(&name) {
@@ -453,7 +547,16 @@ fn missing(registry: Registry, version: &str, built: &Path, digests: &Path, held
             }
         }
     }
-    Ok(lines(left))
+    Ok(left)
+}
+
+/// The recorded digests; GitHub gets the record itself too.
+fn recorded_for(registry: Registry, path: &Path) -> Result<BTreeMap<String, String>, String> {
+    let mut found = recorded(path)?;
+    if registry == Registry::GitHub {
+        found.insert(files::SUMS.to_owned(), sha256(&read(path)?));
+    }
+    Ok(found)
 }
 
 /// The files and SHA-256 digests in the text of `sha256sum`.
@@ -461,7 +564,7 @@ fn recorded(path: &Path) -> Result<BTreeMap<String, String>, String> {
     let text = fs::read_to_string(path)
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     let mut found = BTreeMap::new();
-    for line in text.lines() {
+    for line in text.lines().filter(|line| !line.is_empty()) {
         let (digest, name) = line
             .split_once("  ")
             .ok_or_else(|| format!("{line:?} is not a digest and a file"))?;
