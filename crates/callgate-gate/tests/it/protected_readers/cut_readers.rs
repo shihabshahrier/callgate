@@ -458,6 +458,9 @@ pub mod rows {
         "\u{301}",
         "\u{9cd}",
         "\u{200c}",
+        "\u{200d}",
+        "\u{200b}",
+        "1",
         "%",
         ":",
         "?",
@@ -506,6 +509,8 @@ pub mod rows {
                 usize::try_from((state >> 11) % n as u64).expect("below n")
             };
             let (mut opened, mut free) = (0, 0);
+            // Up to 40 for each place, so that none hides another.
+            let mut differ = Vec::new();
             for _ in 0..COUNT {
                 let mut text = String::new();
                 // One in three has a protected path in it, whole or from its
@@ -533,13 +538,15 @@ pub mod rows {
                 } else {
                     free += 1;
                 }
-                if walk(place, &text) != expected && wrong.len() < 40 {
+                if walk(place, &text) != expected && differ.len() < 40 {
                     let (cwd, home) = (place.cwd, place.home);
-                    wrong.push(format!(
+                    differ.push(format!(
                         "cwd {cwd}, home {home:?}, opened {expected}: {text:?}"
                     ));
                 }
             }
+            differ.sort_by_key(String::len);
+            wrong.append(&mut differ);
             let floor = COUNT / 50;
             assert!(
                 opened >= floor && free >= floor,
@@ -547,7 +554,6 @@ pub mod rows {
                 place.cwd
             );
         }
-        wrong.sort_by_key(String::len);
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 }
