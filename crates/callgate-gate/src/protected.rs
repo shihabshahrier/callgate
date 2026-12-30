@@ -290,19 +290,21 @@ impl ProtectedPaths {
     }
 
     /// Rule 5 over the forms of `form` readers may see: controls removed,
-    /// or kept as characters (removing them could make `.` `\x01` `.` a
-    /// `..` no reader sees); NFKC-folded, or only lower-cased (NFKC makes
-    /// fullwidth dots a `..`); and with `\` read as `/` (WHATWG URLs).
-    /// `folded` is `form` without controls, NFKC-folded, as `names` made it.
+    /// or kept as the characters they are (removing them could make `.`
+    /// `\x01` `.` a `..` no reader sees), so one at either end of the
+    /// reading or of a token is taken off as a trimming reader takes it
+    /// off, and one inside stays part of its component; NFKC-folded, or
+    /// only lower-cased (NFKC makes fullwidth dots a `..`); and with `\`
+    /// read as `/` (WHATWG URLs). `folded` is `form` without controls,
+    /// NFKC-folded, as `names` made it.
     fn reaches_any_dir(&self, form: &str, folded: &str) -> bool {
         if self.dirs.is_empty() {
             return false;
         }
         let mut seen: Vec<String> = Vec::new();
-        let replaced = controls_replaced(form);
         for (controls, folded) in [
             (without_controls(form), folded.to_owned()),
-            (replaced.clone(), fold(&replaced)),
+            (form.to_owned(), fold(form)),
         ] {
             for case in [folded, controls.to_lowercase()] {
                 let slashed = case.replace('\\', "/");
@@ -557,20 +559,6 @@ fn collapsed(text: &str) -> String {
         }
     }
     out
-}
-
-/// `text` with each control character (and U+FEFF) replaced by U+FFFD, so
-/// it stays a character of its path component.
-fn controls_replaced(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            if c.is_control() || c == '\u{feff}' {
-                '\u{fffd}'
-            } else {
-                c
-            }
-        })
-        .collect()
 }
 
 /// What a trimming reader drops at either end of a string (rule 5): Unicode
