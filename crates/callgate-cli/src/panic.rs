@@ -105,3 +105,36 @@ fn said(info: &PanicHookInfo<'_>) {
 fn text_line(name: &str, location: &str, message: &str, tail: &str) -> String {
     format!("\nthread '{name}' panicked{location}:\n{message}\n{tail}")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TAIL: &str =
+        "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n";
+
+    /// DX-001: a panic's message is escaped where the hook prints it, after
+    /// its redaction, on one line (the architect's 6563215007): ESC, a C1
+    /// CSI, U+202E, U+2028, `\r` and `\n` in it come out escaped, the
+    /// line's breaks are the hook's own and no more, and a message already
+    /// redacted comes out unchanged.
+    #[test]
+    fn dx_001_a_panics_message_is_escaped_where_it_is_printed() {
+        let message = "server a\u{1b}[31mRED\u{9b}2J\u{202e}z\u{2028}x\ry\nforged line";
+        let line = text_line("main", " at src/init.rs:1:1", message, TAIL);
+        assert_eq!(
+            line.matches('\n').count(),
+            4,
+            "the hook's own breaks: {line:?}"
+        );
+        assert!(
+            callgate_proto::text::raw_chars(&line).all(|(c, raw)| raw || c == '\n'),
+            "{line:?}"
+        );
+        let redacted = "token [REDACTED:github-token] refused";
+        assert!(
+            text_line("main", "", redacted, TAIL).contains(&format!(":\n{redacted}\n")),
+            "a redacted message changed"
+        );
+    }
+}
