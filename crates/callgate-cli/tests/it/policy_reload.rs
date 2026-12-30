@@ -275,14 +275,25 @@ impl Setup {
 
     /// `conf` saved with its lock, and `serve` started on it.
     async fn serve(&self, conf: &Conf) -> Serve<'_> {
+        self.serve_with(conf, &[]).await
+    }
+
+    /// [`Setup::serve`], with `env` too.
+    async fn serve_with(&self, conf: &Conf, env: &[(&str, String)]) -> Serve<'_> {
         callgate_testkit::home::write_config(&self.main_file(), &conf.text());
-        self.start().await
+        self.start_with(env).await
     }
 
     /// `serve --stdio --json` on the files as they are.
     async fn start(&self) -> Serve<'_> {
+        self.start_with(&[]).await
+    }
+
+    /// [`Setup::start`], with `env` too.
+    async fn start_with(&self, env: &[(&str, String)]) -> Serve<'_> {
         let mut child = self
             .command(&["serve", "--stdio", "--json"])
+            .envs(env.iter().map(|(name, value)| (*name, value)))
             .stderr(Stdio::piped())
             .spawn()
             .expect("start callgate serve");
@@ -780,6 +791,48 @@ impl Held {
     fn release(&mut self) {
         let mut writer = self.writer.take().expect("reached first");
         writer.write_all(b"go").expect("write to the FIFO");
+    }
+}
+
+// --- the test stages ---------------------------------------------------------------------------
+
+/// One stage of `CALLGATE_TEST_STORE=hold:<stages>:<dir>`, in a directory of
+/// its own: `serve` writes `<stage>-held` there when it comes to it.
+struct Stage {
+    dir: PathBuf,
+    name: &'static str,
+}
+
+impl Stage {
+    fn new(setup: &Setup, name: &'static str) -> Stage {
+        let dir = setup.path().join("holds");
+        std::fs::create_dir_all(&dir).expect("a directory");
+        Stage { dir, name }
+    }
+
+    /// The variable that names the stage to `serve`.
+    fn env(&self) -> (&'static str, String) {
+        let hold = format!("hold:{}:{}", self.name, self.dir.display());
+        ("CALLGATE_TEST_STORE", hold)
+    }
+
+    /// Writes `<stage>-<what>`, which `serve` looks for.
+    fn put(&self, what: &str) {
+        std::fs::write(self.dir.join(format!("{}-{what}", self.name)), b"").expect("write");
+    }
+
+    /// Waits until `serve` is at the stage.
+    async fn held(&self) {
+        let held = self.dir.join(format!("{}-held", self.name));
+        let until = Instant::now() + LIMIT;
+        while !held.exists() {
+            assert!(
+                Instant::now() < until,
+                "`serve` never came to {}",
+                self.name
+            );
+            tokio::time::sleep(PAUSE).await;
+        }
     }
 }
 
@@ -1356,6 +1409,43 @@ async fn gat_009_a_file_caught_half_written_is_never_in_force(#[case] file: &str
             "a call was decided under the cut file"
         );
     }
+    serve.stop().await;
+}
+
+/// A2 and the ruling 8208998803: a panic inside a poll (the test stage
+/// `reload_panic`) is caught and logged at `error`, `serve` goes on under the
+/// policy it had, and a change made after it is put in force and logged as
+/// any other.
+///
+/// The mutant: `catch_unwind` around the poll taken out, which ends the
+/// thread: no such line comes, and no later change is ever read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_009_a_poll_that_panics_is_logged_and_a_later_change_reloads() {
+    let setup = Setup::new();
+    let conf = setup.conf(policy(&[]));
+    let stage = Stage::new(&setup, "reload_panic");
+    let serve = setup.serve_with(&conf, &[stage.env()]).await;
+    let old = setup.hash();
+    stage.put("go");
+    stage.held().await;
+    // The stage's file is written just before the panic, so the line may
+    // come a moment after it.
+    serve
+        .logs("error", "about the poll that failed", |line| {
+            line.contains("poll") && line.contains("reload_panic")
+        })
+        .await;
+    let n = assert_sent(&serve, "after-the-panic").await;
+    assert_eq!(setup.decision(n).await["policy_hash"], old);
+
+    let denied = policy(&[&rule("no-send", "svc.send", "deny")]);
+    let new = serve.reload(&conf.policy(denied)).await;
+    assert_denied(&serve, "after-the-edit", &new).await;
+    serve
+        .logs("info", "of the reload after the panic", |line| {
+            line.contains("reloaded") && line.contains(&old) && line.contains(&new)
+        })
+        .await;
     serve.stop().await;
 }
 
