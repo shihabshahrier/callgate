@@ -12,7 +12,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The crates published to crates.io: `callgate`, `callgate-cli`,
 /// `callgate-schema` (the schema worker's, #347) and the workspace crates
-/// they depend on (decisions.md), each after what it depends on. Every other
+/// they depend on (decisions.md), each after what its published manifest names,
+/// dev-dependencies included (8148512565 on #538). Every other
 /// workspace crate has `publish = false`.
 pub const PUBLISHED_CRATES: &[&str] = &[
     "callgate-proto",
@@ -20,12 +21,12 @@ pub const PUBLISHED_CRATES: &[&str] = &[
     "callgate-policy",
     "callgate-gate",
     "callgate-journal",
-    "callgate-catalog",
     "callgate-exec",
-    "callgate-mcp",
     "callgate-secrets",
+    "callgate-mcp",
     "callgate-worker",
     "callgate-schema",
+    "callgate-catalog",
     "callgate-typecheck",
     "callgate",
     "callgate-cli",
@@ -68,6 +69,8 @@ pub struct NpmPlatform {
     /// The type checker binary's file name, beside `exe` (EXE-005).
     pub typecheck: &'static str,
     pub label: &'static str,
+    /// What the wheel's file name says of its platform, as maturin writes it.
+    pub wheel_tag: &'static str,
 }
 
 /// The 0.0.1 targets (#6). Linux binaries are static (musl), so they run on
@@ -83,6 +86,7 @@ pub const NPM_PLATFORMS: &[NpmPlatform] = &[
         schema_worker: "callgate-schema-worker",
         typecheck: "callgate-typecheck",
         label: "macOS arm64",
+        wheel_tag: "macosx_11_0_arm64",
     },
     NpmPlatform {
         name: "darwin-x64",
@@ -94,6 +98,7 @@ pub const NPM_PLATFORMS: &[NpmPlatform] = &[
         schema_worker: "callgate-schema-worker",
         typecheck: "callgate-typecheck",
         label: "macOS x64",
+        wheel_tag: "macosx_10_12_x86_64",
     },
     NpmPlatform {
         name: "linux-arm64",
@@ -105,6 +110,7 @@ pub const NPM_PLATFORMS: &[NpmPlatform] = &[
         schema_worker: "callgate-schema-worker",
         typecheck: "callgate-typecheck",
         label: "Linux arm64, static",
+        wheel_tag: "manylinux2014_aarch64.manylinux_2_17_aarch64",
     },
     NpmPlatform {
         name: "linux-x64",
@@ -116,6 +122,7 @@ pub const NPM_PLATFORMS: &[NpmPlatform] = &[
         schema_worker: "callgate-schema-worker",
         typecheck: "callgate-typecheck",
         label: "Linux x64, static",
+        wheel_tag: "manylinux2014_x86_64.manylinux_2_17_x86_64",
     },
 ];
 

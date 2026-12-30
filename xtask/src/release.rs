@@ -1,0 +1,429 @@
+//! `cargo xtask release` (TRU-004, #538): every decision of the release
+//! workflow, so that `release.yml` decides nothing itself.
+//!
+//! - `decide`: whether a run is a release, a dry run, or neither.
+//! - `list`: the files each registry gets, in the order it gets them.
+//! - `missing`: which of them a registry does not hold yet.
+//!
+//! A command writes its answer to stdout only once all of it is known, and
+//! says why on stderr. What cannot be read or known is a refusal: the workflow
+//! stops there, and a later dispatch finishes the release.
+
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::process::{Command, ExitCode};
+
+use serde_json::Value;
+use sha2::{Digest, Sha256, Sha512};
+use toml::de::DeTable;
+
+use crate::package::{NPM_PLATFORMS, PUBLISHED_CRATES};
+
+const MAIN: &str = "refs/heads/main";
+
+/// `Ok` is what goes to stdout, `Err` why there is no answer.
+type Answer = Result<String, String>;
+
+/// `cargo xtask release <args>`, or `None` for arguments it does not take.
+pub fn run(args: &[&str]) -> Option<ExitCode> {
+    let answer = match args {
+        ["decide", rest @ ..] => decide(&options(
+            rest,
+            &["root", "event", "ref", "before", "version", "dry-run"],
+        )?),
+        ["list", registry, "--version", version] => {
+            Registry::named(registry)?.files(version).map(lines)
+        }
+        ["missing", registry, rest @ ..] => {
+            let given = options(rest, &["version", "built", "digests", "held"])?;
+            let registry = Registry::named(registry)?;
+            missing(
+                registry,
+                given.get("version")?,
+                Path::new(given.get("built")?),
+                Path::new(given.get("digests")?),
+                Path::new(given.get("held")?),
+            )
+        }
+        _ => return None,
+    };
+    Some(match answer {
+        Ok(text) => {
+            print!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(why) => {
+            eprintln!("error: {why}");
+            ExitCode::FAILURE
+        }
+    })
+}
+
+/// `--name value` pairs, each name one of `known` and there once.
+fn options<'a>(args: &[&'a str], known: &[&str]) -> Option<BTreeMap<&'a str, &'a str>> {
+    let mut found = BTreeMap::new();
+    for pair in args.chunks(2) {
+        let [name, value] = pair else { return None };
+        let name = name.strip_prefix("--")?;
+        if !known.contains(&name) || found.insert(name, *value).is_some() {
+            return None;
+        }
+    }
+    Some(found)
+}
+
+fn lines(names: Vec<String>) -> String {
+    names.iter().map(|name| format!("{name}\n")).collect()
+}
+
+// ---- versions ------------------------------------------------------------------------------
+
+/// A SemVer version with no build metadata, ordered as SemVer orders them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Version {
+    text: String,
+    numbers: [u64; 3],
+    /// The parts of a pre-release; none for a release.
+    pre: Vec<String>,
+}
+
+impl Version {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        Self::read(text).ok_or_else(|| {
+            format!("{text:?} is not a version as `1.2.3` or `1.2.3-rc.1`, so it is not released")
+        })
+    }
+
+    fn read(text: &str) -> Option<Self> {
+        let (numbers, pre) = match text.split_once('-') {
+            Some((numbers, pre)) => (numbers, Some(pre)),
+            None => (text, None),
+        };
+        let numbers: Vec<u64> = numbers.split('.').map(number).collect::<Option<_>>()?;
+        let pre = match pre {
+            None => Vec::new(),
+            Some(pre) => pre
+                .split('.')
+                .map(|part| {
+                    let plain = !part.is_empty()
+                        && part
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
+                    let digits = part.bytes().all(|byte| byte.is_ascii_digit());
+                    (plain && (!digits || number(part).is_some())).then(|| part.to_owned())
+                })
+                .collect::<Option<_>>()?,
+        };
+        Some(Self {
+            text: text.to_owned(),
+            numbers: numbers.try_into().ok()?,
+            pre,
+        })
+    }
+}
+
+/// A number with no sign and no leading zero.
+fn number(text: &str) -> Option<u64> {
+    let plain = text.bytes().all(|byte| byte.is_ascii_digit());
+    (plain && (text == "0" || !text.starts_with('0')))
+        .then(|| text.parse().ok())
+        .flatten()
+}
+
+impl Ord for Version {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // A release is above its own pre-releases.
+        let released = |version: &Self| version.pre.is_empty();
+        self.numbers
+            .cmp(&other.numbers)
+            .then_with(|| released(self).cmp(&released(other)))
+            .then_with(|| {
+                let parts = self.pre.iter().zip(&other.pre);
+                parts
+                    .map(|(own, their)| match (number(own), number(their)) {
+                        (Some(own), Some(their)) => own.cmp(&their),
+                        // A number is below a word.
+                        (Some(_), None) => Ordering::Less,
+                        (None, Some(_)) => Ordering::Greater,
+                        (None, None) => own.cmp(their),
+                    })
+                    .find(|order| order.is_ne())
+                    .unwrap_or_else(|| self.pre.len().cmp(&other.pre.len()))
+            })
+    }
+}
+
+impl PartialOrd for Version {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// The workspace version in the text of a `Cargo.toml`.
+fn workspace_version(manifest: &str) -> Result<Version, String> {
+    let manifest =
+        DeTable::parse(manifest).map_err(|error| format!("Cargo.toml does not parse: {error}"))?;
+    let version = manifest
+        .get_ref()
+        .get("workspace")
+        .and_then(|workspace| workspace.get_ref().get("package"))
+        .and_then(|package| package.get_ref().get("version"))
+        .and_then(|version| version.get_ref().as_str())
+        .ok_or("Cargo.toml has no workspace.package.version")?;
+    Version::parse(version)
+}
+
+// ---- decide --------------------------------------------------------------------------------
+
+/// Criterion 1. A push to `main` that changed the workspace version is a
+/// release, and so is a dispatch on `main` that names the tree's version, to
+/// finish one that stopped. Neither is when the version has its tag, which is
+/// made last, or is not above the latest. A dry run builds and never publishes.
+fn decide(given: &BTreeMap<&str, &str>) -> Answer {
+    let option = |name: &str| given.get(name).copied().unwrap_or("");
+    let root = Path::new(given.get("root").copied().unwrap_or("."));
+    let manifest = fs::read_to_string(root.join("Cargo.toml"))
+        .map_err(|error| format!("cannot read Cargo.toml: {error}"))?;
+    let version = workspace_version(&manifest)?;
+    let answer = |build: bool, publish: bool| {
+        Ok(format!(
+            "build={build}\npublish={publish}\nversion={}\n",
+            version.text
+        ))
+    };
+    let nothing = |why: String| {
+        eprintln!("nothing to release: {why}");
+        answer(false, false)
+    };
+
+    let event = option("event");
+    let dry_run = match (event, option("dry-run")) {
+        ("workflow_dispatch", "true") => true,
+        ("workflow_dispatch", "false") | ("push", "") => false,
+        ("workflow_dispatch" | "push", other) => {
+            return Err(format!("dry-run is {other:?} on the event {event}"));
+        }
+        _ => return Err(format!("the event {event:?} releases nothing")),
+    };
+    if event == "workflow_dispatch" && option("version") != version.text {
+        return Err(format!(
+            "the version asked for is {:?}, and the tree's is {}",
+            option("version"),
+            version.text
+        ));
+    }
+    if dry_run {
+        eprintln!("a dry run of {}: nothing is published", version.text);
+        return answer(true, false);
+    }
+    if option("ref") != MAIN {
+        return Err(format!(
+            "only {MAIN} publishes, and this is {:?}",
+            option("ref")
+        ));
+    }
+    if event == "push" {
+        let was = version_at(root, option("before"))?;
+        if was == version {
+            return nothing(format!(
+                "this push does not change the version, {}",
+                was.text
+            ));
+        }
+    }
+    let tags = release_tags(root)?;
+    if let Some(latest) = tags.iter().max().filter(|latest| **latest >= version) {
+        return nothing(format!(
+            "{} is not above the latest release, v{}",
+            version.text, latest.text
+        ));
+    }
+    eprintln!("a release: {}", version.text);
+    answer(true, true)
+}
+
+/// The workspace version at the commit `before`, which `main` was at.
+fn version_at(root: &Path, before: &str) -> Result<Version, String> {
+    let whole = before.len() == 40 && before.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if !whole {
+        return Err(format!("before is {before:?}, not a commit"));
+    }
+    let manifest = git(root, &["show", &format!("{before}:Cargo.toml")])
+        .map_err(|error| format!("what the version was before, at {before}: {error}"))?;
+    workspace_version(&manifest)
+}
+
+/// The versions with a release tag. A `v` and a digit begin one, and one that
+/// is no version is refused: the latest release would not be known.
+fn release_tags(root: &Path) -> Result<Vec<Version>, String> {
+    git(root, &["tag", "--list", "v[0-9]*"])?
+        .lines()
+        .map(|tag| {
+            Version::parse(tag.trim_start_matches('v'))
+                .map_err(|error| format!("the tag {tag}: {error}"))
+        })
+        .collect()
+}
+
+fn git(root: &Path, args: &[&str]) -> Result<String, String> {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .output()
+        .map_err(|error| format!("cannot run git: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args[0],
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    String::from_utf8(output.stdout).map_err(|_| format!("git {} wrote no text", args[0]))
+}
+
+// ---- list ----------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Registry {
+    CratesIo,
+    PyPi,
+    Npm,
+}
+
+impl Registry {
+    fn named(name: &str) -> Option<Self> {
+        match name {
+            "crates-io" => Some(Self::CratesIo),
+            "pypi" => Some(Self::PyPi),
+            "npm" => Some(Self::Npm),
+            _ => None,
+        }
+    }
+
+    /// The files this registry gets for `version`, in the order it gets them:
+    /// each crate after what it depends on, npm's root package after the
+    /// platform packages it names.
+    pub fn files(self, version: &str) -> Result<Vec<String>, String> {
+        let version = Version::parse(version)?.text;
+        Ok(match self {
+            Self::CratesIo => PUBLISHED_CRATES
+                .iter()
+                .map(|name| format!("{name}-{version}.crate"))
+                .collect(),
+            Self::PyPi => {
+                let version = python_version(&version)?;
+                NPM_PLATFORMS
+                    .iter()
+                    .map(|platform| {
+                        format!("callgate_mcp-{version}-py3-none-{}.whl", platform.wheel_tag)
+                    })
+                    .collect()
+            }
+            Self::Npm => NPM_PLATFORMS
+                .iter()
+                .map(|platform| format!("shahriar-labs-callgate-{}-{version}.tgz", platform.name))
+                .chain([format!("callgate-{version}.tgz")])
+                .collect(),
+        })
+    }
+
+    /// The digest this registry gives of a file, as `missing` compares it.
+    fn digest(self, bytes: &[u8]) -> String {
+        match self {
+            Self::CratesIo | Self::PyPi => format!("sha256:{}", hex(&Sha256::digest(bytes))),
+            Self::Npm => format!("sha512:{}", hex(&Sha512::digest(bytes))),
+        }
+    }
+}
+
+/// The version as a wheel's name has it: `0.2.0-rc.1` is `0.2.0rc1` there.
+fn python_version(version: &str) -> Result<String, String> {
+    let Some((release, pre)) = version.split_once('-') else {
+        return Ok(version.to_owned());
+    };
+    let (kind, count) = pre.split_once('.').unwrap_or((pre, ""));
+    let short = match kind {
+        "alpha" => "a",
+        "beta" => "b",
+        "rc" => "rc",
+        _ => "",
+    };
+    match number(count) {
+        Some(count) if !short.is_empty() => Ok(format!("{release}{short}{count}")),
+        _ => Err(format!(
+            "{version}: PyPI takes a pre-release as alpha.N, beta.N or rc.N"
+        )),
+    }
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+// ---- missing -------------------------------------------------------------------------------
+
+/// Criterion 5, and points 3 and 4 of 8214024108. The files of `registry` that
+/// it does not hold, in order. `built` is the directory of the files to
+/// publish: exactly the list's, each with the digest the build recorded in
+/// `digests` (`sha256sum`'s format). `held` is what the registry has of this
+/// version, `{file: "<algorithm>:<hex>"}`: a file it holds is left out only
+/// when that digest is the file's, and any other stops the release.
+fn missing(registry: Registry, version: &str, built: &Path, digests: &Path, held: &Path) -> Answer {
+    let names = registry.files(version)?;
+    let recorded = recorded(digests)?;
+    let read = |path: &Path| {
+        fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))
+    };
+    for entry in fs::read_dir(built).map_err(|error| format!("cannot read the files: {error}"))? {
+        let name = entry
+            .map_err(|error| format!("cannot read the files: {error}"))?
+            .file_name();
+        if !names.iter().any(|known| name == known.as_str()) {
+            return Err(format!("{} is not on this registry's list", name.display()));
+        }
+    }
+    let held: BTreeMap<String, Value> = serde_json::from_slice(&read(held)?)
+        .map_err(|error| format!("what the registry holds does not parse: {error}"))?;
+    if let Some(stray) = held.keys().find(|name| !names.contains(name)) {
+        return Err(format!(
+            "the registry holds {stray} for {version}, which this build does not make"
+        ));
+    }
+    let mut left = Vec::new();
+    for name in names {
+        let bytes = read(&built.join(&name))?;
+        if recorded.get(&name) != Some(&hex(&Sha256::digest(&bytes))) {
+            return Err(format!("{name} is not the file the build recorded"));
+        }
+        match held.get(&name) {
+            None => left.push(name),
+            Some(theirs) if theirs.as_str() == Some(&registry.digest(&bytes)) => {
+                eprintln!("{name}: the registry has it, and it is this build's");
+            }
+            Some(theirs) => {
+                return Err(format!(
+                    "the registry has a {name} that is not this build's (it says {theirs})"
+                ));
+            }
+        }
+    }
+    Ok(lines(left))
+}
+
+/// The files and SHA-256 digests in the text of `sha256sum`.
+fn recorded(path: &Path) -> Result<BTreeMap<String, String>, String> {
+    let text = fs::read_to_string(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let mut found = BTreeMap::new();
+    for line in text.lines() {
+        let (digest, name) = line
+            .split_once("  ")
+            .ok_or_else(|| format!("{line:?} is not a digest and a file"))?;
+        if found.insert(name.to_owned(), digest.to_owned()).is_some() {
+            return Err(format!("{name} is recorded twice"));
+        }
+    }
+    Ok(found)
+}

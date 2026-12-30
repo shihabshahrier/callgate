@@ -18,6 +18,7 @@ mod oracle;
 mod package;
 mod protected_diff;
 mod reconcile;
+mod release;
 mod roots;
 mod schema_deps;
 mod search_eval;
@@ -96,6 +97,15 @@ commands:
                                          Python readers (GAT-002): the corpus of earlier
                                          misses, then 100000 cases at seed 309; any miss
                                          fails (needs python3 and node)
+  release decide [--root <dir>] --event <event> --ref <ref> [--before <commit>]
+                 [--version <version> --dry-run true|false]
+                                         whether this run of release.yml builds and
+                                         publishes (TRU-004)
+  release list <registry> --version <version>
+                                         the files crates-io, pypi or npm gets, in order
+  release missing <registry> --version <version> --built <dir> --digests <SHA256SUMS>
+                  --held <json>          those the registry does not hold; fails when it
+                                         holds one that is not this build's
   version                                print the workspace version
   worker-deps                            check that callgate-worker depends only on the
                                          allowlist in xtask/data/worker-dependencies.txt
@@ -175,6 +185,10 @@ fn main() -> ExitCode {
             })
         }
         ["schema-deps"] => schema_deps::run(&workspace_root()),
+        ["release", rest @ ..] => release::run(rest).unwrap_or_else(|| {
+            eprintln!("{USAGE}");
+            ExitCode::from(2)
+        }),
         ["bench-ab-build", out] => bench_ab::build(&workspace_root(), Path::new(out)),
         ["bench-ab", base, head] => bench_ab::run(Path::new(base), Path::new(head)),
         ["install-check"] => worker::install(&workspace_root()),
