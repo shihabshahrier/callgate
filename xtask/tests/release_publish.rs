@@ -21,7 +21,8 @@ const PUBLISHING: [&str; 3] = ["crates-io", "npm", "github"];
 /// `state.json`: `held` is `{url: body}`, `releases` GitHub's list, `status`
 /// what a URL answers instead, `fail` a file whose upload fails, `lost` one
 /// whose upload is accepted and never shown, `changed` a crate that is packaged
-/// with other bytes. `log` has a line for each command that changes a registry.
+/// with other bytes, `cut` one whose upload to GitHub breaks off. `tags` is
+/// what npm was told of each package. `log` has a line for each command that changes a registry.
 const WORLD: &str = r##"#!/usr/bin/env python3
 import base64, hashlib, json, os, sys
 home, tool, args = os.environ["WORLD"], os.path.basename(sys.argv[0]), sys.argv[1:]
@@ -69,8 +70,13 @@ elif tool == "cargo":
 elif tool == "npm":
     assert args[0] == "publish" and after("--access") == "public" and "--ignore-scripts" in args, args
     path = args[1]; name = os.path.basename(path)
+    # npm 11 asks a pre-release for the tag it goes under; "latest" is the rest's.
+    if "-" in state["version"] and "--tag" not in args:
+        sys.exit("npm error You must specify a tag using --tag when publishing a prerelease version.")
+    tag = after("--tag") if "--tag" in args else "latest"
     if "--dry-run" in args:
-        log("dry npm " + name); sys.exit()
+        log("dry npm " + name)
+        state.setdefault("tags", {})[name] = tag; save(); sys.exit()
     assert "--provenance" in args, args
     lost = broken(name)
     log("npm " + name)
@@ -79,6 +85,7 @@ elif tool == "npm":
     if not lost:
         state["held"][f"https://registry.npmjs.org/{package}/{state['version']}"] = json.dumps(
             {"version": state["version"], "dist": {"integrity": "sha512-" + digest}})
+        state.setdefault("tags", {})[name] = tag
     save()
 elif tool == "uvx":
     assert args[0].startswith("twine==") and args[1:3] == ["check", "--strict"], args
@@ -100,10 +107,18 @@ elif tool == "gh":
         for path in args[3:args.index("--repo")]:
             name = os.path.basename(path); lost = broken(name)
             log("gh upload " + name)
+            assert name not in [a["name"] for a in release()["assets"]], "422 already_exists"
+            if state.get("cut") == name:
+                release()["assets"].append({"name": name, "state": "starter", "digest": None})
+                save(); sys.exit("the connection broke")
             if not lost:
                 release()["assets"].append({"name": name, "state": "uploaded",
                     "digest": "sha256:" + sha256(open(path, "rb").read())})
             save()
+    elif args[1] == "delete-asset":
+        assert "--yes" in args and release()["draft"], args
+        log("gh delete " + args[3])
+        release()["assets"] = [a for a in release()["assets"] if a["name"] != args[3]]
     else:
         assert args[1] == "edit" and "--draft=false" in args, args
         log("gh publish"); release()["draft"] = False
@@ -119,6 +134,7 @@ fn repository() -> PathBuf {
 
 struct World {
     dir: tempfile::TempDir,
+    version: &'static str,
 }
 
 fn text(path: &Path) -> &str {
@@ -168,8 +184,13 @@ impl World {
     /// The files of a release, each with its name as its text, and registries
     /// that hold none of them.
     fn new() -> Self {
+        Self::of(VERSION)
+    }
+
+    fn of(version: &'static str) -> Self {
         let world = Self {
             dir: tempfile::tempdir().expect("a directory"),
+            version,
         };
         for tool in ["curl", "cargo", "npm", "gh", "uvx"] {
             let path = world.at("commands").join(tool);
@@ -178,14 +199,14 @@ impl World {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
         }
         world.set(&json!({
-            "version": VERSION, "files": world.at("files"), "held": {}, "releases": [],
+            "version": version, "files": world.at("files"), "held": {}, "releases": [],
         }));
         // A changelog that has this version, as the tree of a release does.
         fs::create_dir_all(world.at("root")).expect("create");
         fs::write(
             world.at("root/CHANGELOG.md"),
             format!(
-                "# Changelog\n\n## [{VERSION}] - 2027-02-03\n\n### Added\n\n- This one.\n\n\
+                "# Changelog\n\n## [{version}] - 2027-02-03\n\n### Added\n\n- This one.\n\n\
                  ## [0.0.0] - 2026-01-01\n\n- An older one.\n"
             ),
         )
@@ -226,7 +247,7 @@ impl World {
 
     fn sums(&self) -> Output {
         let (files, recorded) = (self.at("files"), self.at("recorded"));
-        let mut args = vec!["sums", "--version", VERSION, "--files", text(&files)];
+        let mut args = vec!["sums", "--version", self.version, "--files", text(&files)];
         args.extend(["--digests", text(&recorded)]);
         self.run(&args)
     }
@@ -253,7 +274,7 @@ impl World {
     }
 
     fn list(&self, registry: &str) -> Vec<String> {
-        let output = self.run(&["list", registry, "--version", VERSION]);
+        let output = self.run(&["list", registry, "--version", self.version]);
         assert_eq!(code(&output), Some(0), "{}", said(&output));
         String::from_utf8(output.stdout)
             .expect("text")
@@ -269,7 +290,7 @@ impl World {
             self.at("SHA256SUMS"),
             self.at("root"),
         );
-        let mut args = vec![verb, registry, "--version", VERSION];
+        let mut args = vec![verb, registry, "--version", self.version];
         args.extend(["--built", text(&built), "--digests", text(&sums)]);
         args.extend(["--repository", REPOSITORY, "--commit", COMMIT]);
         args.extend(["--root", text(&root), "--seconds", "2", "--every", "1"]);
@@ -304,7 +325,7 @@ impl World {
         self.log()
             .iter()
             .filter_map(|line| match line.split_once(' ')? {
-                ("cargo", name) => Some(format!("{name}-{VERSION}.crate")),
+                ("cargo", name) => Some(format!("{name}-{}.crate", self.version)),
                 ("npm", name) => Some(name.to_owned()),
                 ("gh", rest) => rest.strip_prefix("upload ").map(str::to_owned),
                 _ => None,
@@ -327,6 +348,61 @@ fn tru_004_each_registry_gets_its_files_in_order_and_a_second_run_none() {
         assert_eq!(code(&output), Some(0), "{registry}: {}", said(&output));
         assert_eq!(world.log(), log, "{registry}: a second run did something");
     }
+}
+
+/// Finding 2 of 8215708258: npm publishes a pre-release only under a tag, and
+/// it is not `latest`, which `npm install callgate` takes.
+#[test]
+fn tru_004_a_pre_release_goes_to_every_registry() {
+    let world = World::of("0.2.0-rc.1");
+    let output = world.release("publish", "crates-io", &[]);
+    assert_eq!(code(&output), Some(0), "{}", said(&output));
+    assert_eq!(world.uploaded(), world.list("crates-io"));
+
+    let out = world.at("out");
+    let output = world.release("stage", "pypi", &["--out", text(&out)]);
+    assert_eq!(code(&output), Some(0), "{}", said(&output));
+    let wheels = world.list("pypi");
+    let files: Vec<Value> = wheels
+        .iter()
+        .map(|name| {
+            assert!(name.starts_with("callgate_mcp-0.2.0rc1-"), "{name}");
+            json!({"filename": name, "yanked": false, "hashes": {"sha256": sha256(&out.join(name))}})
+        })
+        .collect();
+    let mut held = world.state()["held"].clone();
+    held["https://pypi.org/simple/callgate-mcp/"] = json!(json!({"files": files}).to_string());
+    world.with("held", held);
+    let output = world.release("confirm", "pypi", &[]);
+    assert_eq!(code(&output), Some(0), "{}", said(&output));
+
+    let output = world.release("dry-run", "npm", &[]);
+    assert_eq!(code(&output), Some(0), "{}", said(&output));
+    let tagged = |world: &World, tag: &str| {
+        let tags = world.state()["tags"].as_object().expect("tags").clone();
+        assert_eq!(tags.len(), 5, "{tags:?}");
+        assert!(tags.values().all(|one| one == tag), "{tags:?}");
+    };
+    tagged(&world, "next");
+    world.with("tags", json!({}));
+    let output = world.release("publish", "npm", &[]);
+    assert_eq!(code(&output), Some(0), "{}", said(&output));
+    tagged(&world, "next");
+
+    let output = world.release("publish", "github", &[]);
+    assert_eq!(code(&output), Some(0), "{}", said(&output));
+    let release = &world.state()["releases"][0];
+    assert_eq!(release["prerelease"], true);
+    assert_eq!(release["draft"], false);
+
+    // One without a pre-release part goes out as npm does it by itself.
+    let world = World::of("0.2.0");
+    let output = world.release("publish", "npm", &[]);
+    assert_eq!(code(&output), Some(0), "{}", said(&output));
+    tagged(&world, "latest");
+    let output = world.release("publish", "github", &[]);
+    assert_eq!(code(&output), Some(0), "{}", said(&output));
+    assert_eq!(world.state()["releases"][0]["prerelease"], false);
 }
 
 /// Criterion 5: each place a run can stop at, and the next one goes on there.
@@ -709,7 +785,9 @@ fn tru_004_a_dry_run_asks_each_registrys_own_and_uploads_nothing() {
         let before = world.state();
         let output = world.release("dry-run", registry, &[]);
         assert_eq!(code(&output), Some(0), "{registry}: {}", said(&output));
-        assert_eq!(world.state(), before, "{registry}");
+        let mut after = world.state();
+        after.as_object_mut().expect("an object").remove("tags");
+        assert_eq!(after, before, "{registry}");
         let log = world.log();
         assert!(
             !log.is_empty() && log.iter().all(|line| line.starts_with("dry ")),
