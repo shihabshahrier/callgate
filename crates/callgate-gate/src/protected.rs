@@ -82,6 +82,7 @@
 //! mentions a protected name, such as a note saying "edit callgate.toml",
 //! is refused too.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use serde_json::Value;
@@ -97,6 +98,10 @@ const DIR_SEPARATORS: &[char] = &[
 /// 4): JSON, shell and URL quoting, but none of the punctuation a path
 /// component may hold.
 const QUOTES: &[char] = &['"', '\'', '`', '{', '}', '[', ']', '(', ')', '<', '>'];
+
+/// The delimiters of a shell's and C's words (rule 5): space, tab, LF, VT,
+/// FF and CR.
+const ASCII_WHITESPACE: [char; 6] = [' ', '\t', '\n', '\u{b}', '\u{c}', '\r'];
 
 /// Rounds of each decoder (rule 1).
 const DECODE_ROUNDS: usize = 3;
@@ -237,26 +242,42 @@ impl ProtectedPaths {
         None
     }
 
-    /// Whether any reading of `text` (module docs) names a protected path.
+    /// Whether any reading of `text` (module docs) names a protected path:
+    /// `text` read as one string, or a word of it read as a string of its
+    /// own ([`words`]).
     pub fn names(&self, text: &str) -> bool {
         if self.is_empty() || text.is_empty() {
             return false;
         }
-        readings(text).iter().any(|reading| {
-            // A C reader stops at the first NUL (rule 6); without one, the
-            // cut is the reading itself.
-            let cut = reading.split('\0').next().unwrap_or("");
-            let forms = if cut.len() == reading.len() {
-                vec![cut]
-            } else {
-                vec![reading.as_str(), cut]
-            };
-            forms.into_iter().any(|form| {
-                let folded = fold(&without_controls(form));
-                self.links(&folded)
-                    || self.contains_a_name(form)
-                    || self.reaches_any_dir(form, &folded)
-            })
+        self.names_as_one(text) || words(text).any(|word| self.names_as_one(word))
+    }
+
+    /// Whether any reading of `text`, read as one string, names a protected
+    /// path (rules 1 to 6).
+    fn names_as_one(&self, text: &str) -> bool {
+        // Without these, `text` is its only reading.
+        if !text.contains(['%', '\\', '\t', '\n', '\r']) {
+            return self.reading_names(text);
+        }
+        readings(text)
+            .iter()
+            .any(|reading| self.reading_names(reading))
+    }
+
+    /// Whether one reading names a protected path (rules 3 to 6).
+    fn reading_names(&self, reading: &str) -> bool {
+        // A C reader stops at the first NUL (rule 6); without one, the cut
+        // is the reading itself.
+        let cut = reading.split('\0').next().unwrap_or("");
+        let forms: &[&str] = if cut.len() == reading.len() {
+            &[cut]
+        } else {
+            &[reading, cut]
+        };
+        forms.iter().any(|&form| {
+            let removed = without_controls_cow(form);
+            let folded = fold_cow(&removed);
+            self.links(&folded) || self.contains_a_name(form) || self.reaches_any_dir(form, &folded)
         })
     }
 
@@ -279,7 +300,11 @@ impl ProtectedPaths {
         std::iter::once(folded)
             .chain(slashed.as_deref())
             .any(|text| {
-                holds_link(text) || holds_link(&collapsed(text)) || self.resolves_to_link(text)
+                // Collapsing changes only text with `//` or `/./`.
+                holds_link(text)
+                    || ((text.contains("//") || text.contains("/./"))
+                        && holds_link(&collapsed(text)))
+                    || self.resolves_to_link(text)
             })
     }
 
@@ -340,20 +365,27 @@ impl ProtectedPaths {
         if self.dirs.is_empty() {
             return false;
         }
-        let mut seen: Vec<String> = Vec::new();
-        for (controls, folded) in [
-            (without_controls(form), folded.to_owned()),
-            (form.to_owned(), fold(form)),
+        // Each form once, and no copy of one a step leaves as it is.
+        let mut seen: Vec<Cow<'_, str>> = Vec::new();
+        let removed = without_controls_cow(form);
+        let lowered_removed = lower_cow(&removed);
+        let lowered_kept = lower_cow(form);
+        let folded_kept = fold_cow(form);
+        for case in [
+            Cow::Borrowed(folded),
+            lowered_removed,
+            folded_kept,
+            lowered_kept,
         ] {
-            for case in [folded, controls.to_lowercase()] {
-                let slashed = case.replace('\\', "/");
-                for variant in [case, slashed] {
-                    if !seen.contains(&variant) {
-                        if self.reaches_a_dir(&variant) {
-                            return true;
-                        }
-                        seen.push(variant);
+            let slashed = case
+                .contains('\\')
+                .then(|| Cow::Owned(case.replace('\\', "/")));
+            for variant in std::iter::once(case).chain(slashed) {
+                if !seen.contains(&variant) {
+                    if self.reaches_a_dir(&variant) {
+                        return true;
                     }
+                    seen.push(variant);
                 }
             }
         }
@@ -556,6 +588,33 @@ pub fn text_over(args: &Value, limit: usize) -> bool {
     false
 }
 
+/// The words of `text` (rule 5), each distinct one once and none the whole
+/// of `text`: what lies between two delimiters, or between a delimiter and
+/// an end, in `text` as it is given, before any reading decodes it. Both
+/// kinds of word: with every whitespace character a delimiter (Python's
+/// `split()`, Go's `Fields`, JavaScript's `\s`), and with only the six
+/// [`ASCII_WHITESPACE`] (a shell's and C's), so U+00A0, U+0085 and the
+/// other Unicode spaces stay inside a word of the second kind. Without
+/// whitespace, `text` is its only word; without whitespace outside the
+/// six, the second kind gives the words of the first.
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    let delimited = text.contains(char::is_whitespace);
+    let unicode =
+        delimited && text.contains(|c: char| c.is_whitespace() && !ASCII_WHITESPACE.contains(&c));
+    let mut seen = BTreeSet::from([text]);
+    delimited
+        .then(|| text.split(char::is_whitespace))
+        .into_iter()
+        .flatten()
+        .chain(
+            unicode
+                .then(|| text.split(ASCII_WHITESPACE))
+                .into_iter()
+                .flatten(),
+        )
+        .filter(move |word| !word.is_empty() && seen.insert(*word))
+}
+
 /// `text` and its decoded forms (rule 1): lossy percent-decoding and
 /// lexical JSON-unescaping, up to [`DECODE_ROUNDS`] rounds each, each
 /// applied to every reading so far, at most [`MAX_READINGS`] in all.
@@ -611,6 +670,35 @@ fn fold(text: &str) -> String {
         return text.to_ascii_lowercase();
     }
     text.nfkc().collect::<String>().to_lowercase()
+}
+
+/// [`without_controls`], with no copy when `text` holds none.
+fn without_controls_cow(text: &str) -> Cow<'_, str> {
+    if text.contains(|c: char| c.is_control() || c == '\u{feff}') {
+        Cow::Owned(without_controls(text))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// [`fold`], with no copy when it leaves `text` as it is (ASCII with no
+/// capital letter).
+fn fold_cow(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() && !text.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(fold(text))
+    }
+}
+
+/// `text` lower-cased, with no copy when that leaves it as it is (ASCII
+/// with no capital letter).
+fn lower_cow(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() && !text.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(text.to_lowercase())
+    }
 }
 
 /// `text` without control characters (C0, C1, DEL) or U+FEFF, which
