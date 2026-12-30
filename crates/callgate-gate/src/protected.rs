@@ -595,6 +595,11 @@ impl ProtectedPaths {
                 }
                 name => {
                     let starts = Starts::of(name, index == 0, walk.home);
+                    // With the home inside a protected directory, the home
+                    // itself is protected.
+                    if starts.home_itself && walk.home_inside.is_some() {
+                        return true;
+                    }
                     stack.push(part_at, starts.tail, &pending, &pending_home);
                     let inside = walk.inside_at(&stack, stack.steps.len() - 1);
                     starts.next(k, &mut pending);
@@ -999,12 +1004,18 @@ fn under(path: &str, dir: &str) -> bool {
 }
 
 /// Whether a name goes on after `c` (rule 5's walk): a letter, a digit, a
-/// combining mark (a mark is part of a letter in many scripts), or one of
-/// `.`, `-`, `_`, `~`, `@` and `\`. Any other character ends a name, so
-/// `/p/state-old` and `/p/state@x` are siblings of `/p/state`, and
+/// combining mark (a mark is part of a letter in many scripts), one of the
+/// joiners U+200C and U+200D (Persian and Bengali write them inside words),
+/// or one of `.`, `-`, `_`, `~`, `@` and `\`. Any other character ends a
+/// name, so `/p/state-old` and `/p/state@x` are siblings of `/p/state`, and
 /// `/p/state+x` and `“state”` hold it.
 fn name_goes_on(c: char) -> bool {
-    c.is_alphanumeric() || is_combining_mark(c) || matches!(c, '.' | '-' | '_' | '~' | '@' | '\\')
+    c.is_alphanumeric()
+        || is_combining_mark(c)
+        || matches!(
+            c,
+            '\u{200c}' | '\u{200d}' | '.' | '-' | '_' | '~' | '@' | '\\'
+        )
 }
 
 /// Whether a path may start right after `c` inside a component (rule 5's
@@ -1305,6 +1316,9 @@ struct Starts {
     /// Whether a `~` stands alone at one: a reader of the home then waits
     /// for the next component.
     home: bool,
+    /// Whether a `~` stands at one, cut before a character a name does not
+    /// go on after: a reader then takes the home itself (`ls ~&`).
+    home_itself: bool,
 }
 
 impl Starts {
@@ -1312,11 +1326,18 @@ impl Starts {
     /// (then the string's start is one, its reader already counted), with
     /// the home `home` components deep, if there is one.
     fn of(name: &str, first: bool, home: Option<usize>) -> Starts {
+        // `~` and then a character that ends a name.
+        let cut = |rest: &str| {
+            rest.strip_prefix('~')
+                .and_then(|after| after.chars().next())
+                .is_some_and(|c| !name_goes_on(c))
+        };
         let mut starts = Starts {
             tail: false,
             dot: false,
             dot_dot: false,
             home: home.is_some() && first && name == "~",
+            home_itself: home.is_some() && first && cut(name),
         };
         for (at, c) in name.char_indices() {
             if !a_path_starts_after(c) {
@@ -1330,6 +1351,9 @@ impl Starts {
                     starts.tail = true;
                     if rest == "~" && home.is_some() {
                         starts.home = true;
+                    }
+                    if cut(rest) && home.is_some() {
+                        starts.home_itself = true;
                     }
                 }
             }
