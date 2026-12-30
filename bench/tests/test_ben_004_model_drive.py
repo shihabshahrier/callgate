@@ -559,8 +559,9 @@ def test_ben_004_only_the_runners_bounded_files_are_copied(
         ({"repetitions": 1}, "its repetitions are 1; the pass is 5"),
         ({"order": None}, "not 'task'"),
         ({"name": "Escape_Round"}, "names the round's container"),
+        ({"callgate": {"prompt": "compact"}}, "its [callgate] prompt is 'compact'"),
     ],
-    ids=["suites", "condition", "repetitions", "order", "name"],
+    ids=["suites", "condition", "repetitions", "order", "name", "prompt"],
 )
 def test_ben_004_a_round_file_of_another_shape_is_refused(
     tmp_path: Path, changes: dict[str, Any], words: str
