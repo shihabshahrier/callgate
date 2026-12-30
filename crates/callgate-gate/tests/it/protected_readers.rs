@@ -8,7 +8,7 @@
 //! judges the same texts every time; a larger run is the same program with
 //! another seed and count.
 
-mod readers;
+pub(super) mod readers;
 
 use callgate_gate::ProtectedPaths;
 
@@ -126,24 +126,24 @@ const BASES: &[&[&str]] = &[
 ];
 const ENDS: &[&str] = &["", "", "/", "/x", "?q", "#f", "/..\u{a0}", "/x?q#f"];
 
-struct Rng(u64);
+pub(super) struct Rng(pub(super) u64);
 
 impl Rng {
-    fn below(&mut self, n: usize) -> usize {
+    pub(super) fn below(&mut self, n: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         usize::try_from((self.0 >> 11) % n as u64).expect("below n")
     }
 
-    fn of<'a, T: ?Sized>(&mut self, items: &[&'a T]) -> &'a T {
+    pub(super) fn of<'a, T: ?Sized>(&mut self, items: &[&'a T]) -> &'a T {
         items[self.below(items.len())]
     }
 }
 
 /// One spelling: an edge, a scheme, a path with pieces put in, an end, an
 /// edge.
-fn spelling(rng: &mut Rng) -> String {
+pub(super) fn spelling(rng: &mut Rng) -> String {
     let mut parts = rng.of(BASES).to_vec();
     for _ in 0..rng.below(4) {
         let at = rng.below(parts.len() + 1);

@@ -23,6 +23,7 @@ mod grant_offers;
 mod protected_dirs;
 mod protected_forms;
 mod protected_readers;
+mod protected_words;
 mod run_taint;
 mod source_paths;
 mod support;
