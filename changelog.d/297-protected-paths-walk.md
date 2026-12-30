@@ -7,6 +7,6 @@
   protected directory every relative reading is. A name that only begins like a protected
   directory (`/p/state-old`, `/p/state@x`, or one with a combining mark or the joiner
   U+200C or U+200D after it) stays free; a name after `@`, or next to `+` or to punctuation
-  other than `.`, `-`, `_` and `~` (`$state`, `user@state`, `/p/state+x`), is now refused.
+  other than `.`, `-`, `_`, `~` and `\` (`$state`, `user@state`, `/p/state+x`), is now refused.
   With the home inside a protected directory, the home itself is refused, as in `ls ~&`
   (#297).
