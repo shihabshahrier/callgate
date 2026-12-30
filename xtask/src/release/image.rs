@@ -41,7 +41,9 @@ const PLATFORMS: [(&str, &str); 2] = [
 /// Writes the layout into `argv[1]`, of the archives in `argv[4..]`, and prints
 /// each manifest's digest. An archive holds one image, for the platform its
 /// name says, of plain layers that are what its config says. Each layer is
-/// compressed, always to the same bytes; each config is kept as it is.
+/// compressed with no name and no time in it, so one zlib always makes the same
+/// bytes and another may not: the index is made once in a run, and only its
+/// record says what is published. Each config is kept as it is.
 const MAKE: &str = r#"
 import gzip, hashlib, io, json, os, sys, tarfile
 out, version, source = sys.argv[1:4]
