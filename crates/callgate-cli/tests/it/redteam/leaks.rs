@@ -354,7 +354,9 @@ async fn tru_002_credential_a_log_line_holds_no_secret_whatever_it_escapes() {
 }
 
 /// Every form of `secret` the CRD-003 redactor knows: plain, base64 with
-/// and without padding, URL-encoded.
+/// and without padding, URL-encoded; and the form the CLI's escape writes
+/// (`escape::line`), which a panic's line would show if its message were
+/// escaped before it was redacted (the reviewer's 6563341645).
 fn forms(secret: &str) -> Vec<String> {
     let encoded = base64(secret.as_bytes());
     vec![
@@ -362,6 +364,7 @@ fn forms(secret: &str) -> Vec<String> {
         encoded.trim_end_matches('=').to_owned(),
         encoded,
         url_encoded(secret),
+        callgate_proto::text::escape_untrusted(secret, false),
     ]
 }
 
@@ -435,6 +438,10 @@ fn tru_002_credential_doctor_and_tools_panic_messages_hold_no_secret() {
 #[test]
 fn tru_002_credential_an_init_panic_message_holds_no_secret() {
     const RESOLVED: &str = "var/CANARY+env=17&c";
+    // Made up, with a quote and an ESC, which the CLI's escape writes
+    // otherwise than JSON and `{:?}` do. It is the first value `init`
+    // reads (servers in name order), so the test hook's panic holds it.
+    const QUOTED: &str = "canary\"q\u{1b}value-77";
     let mut wrong = Vec::new();
     for args in [&["init"][..], &["init", "--json"][..]] {
         let project = tempfile::tempdir().expect("project");
@@ -442,6 +449,7 @@ fn tru_002_credential_an_init_panic_message_holds_no_secret() {
         std::fs::write(
             project.path().join(".mcp.json"),
             json!({"mcpServers": {
+                "a-quoted": {"command": "quoted-mcp", "env": {"Q_TOKEN": QUOTED}},
                 "github": {"command": "github-mcp-server", "args": ["stdio"],
                            "env": {"GITHUB_PERSONAL_ACCESS_TOKEN": TOKEN}},
                 "linear": {"command": "linear-mcp",
@@ -460,7 +468,11 @@ fn tru_002_credential_an_init_panic_message_holds_no_secret() {
             ],
             args,
         );
-        wrong.extend(panic_problems(&args.join(" "), &run, &[TOKEN, RESOLVED]));
+        wrong.extend(panic_problems(
+            &args.join(" "),
+            &run,
+            &[QUOTED, TOKEN, RESOLVED],
+        ));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
