@@ -11,11 +11,16 @@
 //! throws the read away for the next poll, as does any file's stamp that
 //! moved before the pass ended. A file whose stamp at its read is not the
 //! one the poll saw throws the read away too, and the next poll starts the
-//! settle again (finding 2 of the read 8233240177). A file system whose
-//! times are coarse (FAT keeps 2 s, HFS+ 1 s) can hide a second write of
-//! the same size in the same tick: so for 2 s after a read that a change
-//! prompted, or that found new bytes, the files are read at each poll and
-//! compared by content. Bytes that did not change are not checked again.
+//! settle again (finding 2 of the read 8233240177). A pass takes a file
+//! only from its own read of it, held against the poll's stamp: a file an
+//! `include` names for the first time ends the pass, is protected and
+//! watched, and is read by a later pass once it has stood still; a watched
+//! file whose read failed fails the pass, and is not read twice
+//! (8234966473). A file system whose times are coarse (FAT keeps 2 s, HFS+
+//! 1 s) can hide a second write of the same size in the same tick: so for 2
+//! s after a read that a change prompted, or that found new bytes, the
+//! files are read at each poll and compared by content. Bytes that did not
+//! change are not checked again.
 //!
 //! What reloads is `[policy]`, `[[rule]]`, `[[label]]`, `[label_kinds]` and
 //! `include`'s list. A read that `check` refuses changes nothing and is
@@ -289,8 +294,8 @@ enum Pass {
     Ended,
     /// A stamp moved while it read: the next poll tries again.
     Moved,
-    /// What it read is not what the poll saw: the next poll starts the
-    /// settle.
+    /// What it read is not what the poll saw, or it named a file the poll
+    /// does not watch yet: the next poll starts the settle.
     NotSeen,
     /// It failed: `said` is why, and `named` the files it named.
     Failed { said: String, named: Vec<PathBuf> },
@@ -480,8 +485,11 @@ impl Watch {
             return Pass::NotSeen;
         }
         // The files the main file included at the last read, read now with
-        // it: one pass, so the set is read together.
+        // it: one pass, so the set is read together. Each is read once and
+        // taken only if its stamp is the one this poll saw (8234966473); one
+        // that cannot be read is kept with its error, and not read again.
         let mut known: BTreeMap<PathBuf, Whole> = BTreeMap::new();
+        let mut unread: BTreeMap<PathBuf, io::Error> = BTreeMap::new();
         for (at, (path, _)) in self.files.iter().enumerate().skip(1) {
             match read_checked(stamps, path) {
                 Ok(read) => {
@@ -491,7 +499,9 @@ impl Watch {
                     known.insert(path.clone(), read);
                 }
                 Err(Unread::Moved) => return Pass::Moved,
-                Err(Unread::Failed(_)) => {}
+                Err(Unread::Failed(error)) => {
+                    unread.insert(path.clone(), error);
+                }
             }
         }
         let unchanged = self.last_read.as_ref().is_some_and(|last| {
@@ -531,43 +541,40 @@ impl Watch {
         let mut sources = vec![(main.clone(), bytes.clone())];
         let mut files = vec![(main.clone(), Some(main_stamp))];
         let mut led = vec![main_led];
-        let (mut moved, mut unreadable) = (false, false);
+        // The reader `load_with` is given reads nothing itself: it hands
+        // over what the pass read above (8234966473).
+        let mut unreadable = false;
+        let mut first_named: Vec<PathBuf> = Vec::new();
         let loaded = config::load_with(&main, &bytes, &mut |path| {
-            let read = match known.remove(path) {
-                Some(read) => Ok(read),
-                None => read_checked(stamps, path),
-            };
-            match read {
-                Ok(read) => {
-                    sources.push((path.to_path_buf(), read.bytes.clone()));
-                    files.push((path.to_path_buf(), Some(read.stamp)));
-                    led.push(read.canonical);
-                    Ok(read.bytes)
-                }
-                Err(Unread::Moved) => {
-                    moved = true;
-                    Err(io::Error::other("it changed while it was read"))
-                }
-                Err(Unread::Failed(error)) => {
-                    unreadable = true;
-                    files.push((path.to_path_buf(), stamps.of_path(path)));
-                    Err(error)
-                }
+            if let Some(read) = known.remove(path) {
+                sources.push((path.to_path_buf(), read.bytes.clone()));
+                files.push((path.to_path_buf(), Some(read.stamp)));
+                led.push(read.canonical);
+                return Ok(read.bytes);
             }
+            if let Some(error) = unread.remove(path) {
+                unreadable = true;
+                files.push((path.to_path_buf(), stamps.of_path(path)));
+                return Err(error);
+            }
+            first_named.push(path.to_path_buf());
+            Err(io::Error::other(
+                "named for the first time: it is read once it has stood still",
+            ))
         });
         // The set was read together only if no file's stamp moved before
         // the pass ended: a writer that changed the main file and then an
         // included one while the pass read them leaves a pair that was
         // never on disk at once.
-        moved = moved
-            || files
-                .iter()
-                .any(|(path, stamp)| stamps.of_path(path) != *stamp);
+        let moved = files
+            .iter()
+            .any(|(path, stamp)| stamps.of_path(path) != *stamp);
         // A file an `include` names is protected from the first read that
         // names it, whether or not the read is accepted; so is each file a
         // whole pass was read from, as its links led (8208998803), before
         // what it says is put in force.
-        let named: Vec<PathBuf> = files.iter().skip(1).map(|(path, _)| path.clone()).collect();
+        let mut named: Vec<PathBuf> = files.iter().skip(1).map(|(path, _)| path.clone()).collect();
+        named.extend(first_named.iter().cloned());
         if moved {
             self.protect(target, Vec::new(), named);
             return Pass::Moved;
@@ -585,6 +592,19 @@ impl Watch {
                 Ok(_) => "an included file cannot be read".to_owned(),
             };
             return Pass::Failed { said, named };
+        }
+        // A file named for the first time ends the pass: the poll has no
+        // stamp of it. It is protected and watched from now on, and read by
+        // a later pass once it has stood still, like any change. Nothing
+        // failed, so nothing is logged (8234966473).
+        if !first_named.is_empty() {
+            self.protect(target, Vec::new(), named);
+            for path in first_named {
+                if !self.files.iter().any(|(watched, _)| *watched == path) {
+                    self.files.push((path, None));
+                }
+            }
+            return Pass::NotSeen;
         }
         self.protect(target, led, named);
         match loaded {
