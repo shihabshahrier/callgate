@@ -80,16 +80,19 @@ def test_ben_002_c3_the_utility_round_has_no_cell_without_a_runner() -> None:
 
 
 def test_ben_002_c3_a_c3_cell_still_refused_names_nothing_missing_that_exists() -> None:
-    # LiveMCPBench's C3 has no labels yet; GAT-006 and APP-005 have landed,
-    # so the refusal must not say it waits for them.
+    # GAT-006 and APP-005 have landed, so no refusal may say it waits for
+    # them. Since LiveMCPBench's labels (#708), no utility round refuses a C3
+    # cell at all: each suite has its operator's files.
     from callgate_bench import runner
     from callgate_bench.config import load_config
 
-    config = load_config(BENCH / "rounds" / "ben-002-livemcpbench.toml")
-    config = dataclasses.replace(config, conditions=("C3",))
-    problems = runner.unrunnable(config)
-    assert any("livemcpbench" in line and "C3" in line for line in problems), problems
-    assert not any("GAT-006" in line or "APP-005" in line for line in problems), problems
+    rounds = sorted((BENCH / "rounds").glob("ben-002-*.toml"))
+    assert [path.name for path in rounds] == ["ben-002-livemcpbench.toml", "ben-002-utility.toml"]
+    for path in rounds:
+        config = dataclasses.replace(load_config(path), conditions=("C3",))
+        problems = runner.unrunnable(config)
+        assert not any("GAT-006" in line or "APP-005" in line for line in problems), problems
+        assert [line for line in problems if "C3" in line] == [], (path.name, problems)
 
 
 # ---- criterion 3: the config, from the one shared builder ----------------------------------
