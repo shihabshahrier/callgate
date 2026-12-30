@@ -3179,7 +3179,7 @@ mod tests {
     /// - `io::Write` is named in `init.rs` alone, and `write!` and
     ///   `writeln!` write into a plain local name.
     ///
-    /// A line with a `"` before its first `//` is read whole; the rows, after
+    /// A line is cut at `//` only when it holds no `"` at all; the rows, after
     /// `mod tests`, are not read.
     #[test]
     fn con_002_init_prints_only_through_its_printer() {
@@ -3208,11 +3208,14 @@ mod tests {
             let text = std::fs::read_to_string(file).expect("a source file");
             let code_end = text.find("#[cfg(test)]\nmod tests {").unwrap_or(text.len());
             let main = file.ends_with("init.rs");
-            // The code of each line, before a comment.
+            // The code of each line: cut at `//` only when the line holds no
+            // `"` at all, so what is dropped is a comment and never code; a
+            // line of a string over lines is read whole, `//` in it or not
+            // (the architect's 6562880643).
             let lines: Vec<&str> = text[..code_end]
                 .lines()
                 .map(|line| match line.find("//") {
-                    Some(at) if !line[..at].contains('"') => &line[..at],
+                    Some(at) if !line.contains('"') => &line[..at],
                     _ => line,
                 })
                 .collect();
