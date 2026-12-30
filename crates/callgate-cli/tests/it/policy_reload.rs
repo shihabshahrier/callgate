@@ -275,14 +275,25 @@ impl Setup {
 
     /// `conf` saved with its lock, and `serve` started on it.
     async fn serve(&self, conf: &Conf) -> Serve<'_> {
+        self.serve_with(conf, &[]).await
+    }
+
+    /// [`Setup::serve`], with `env` too.
+    async fn serve_with(&self, conf: &Conf, env: &[(&str, String)]) -> Serve<'_> {
         callgate_testkit::home::write_config(&self.main_file(), &conf.text());
-        self.start().await
+        self.start_with(env).await
     }
 
     /// `serve --stdio --json` on the files as they are.
     async fn start(&self) -> Serve<'_> {
+        self.start_with(&[]).await
+    }
+
+    /// [`Setup::start`], with `env` too.
+    async fn start_with(&self, env: &[(&str, String)]) -> Serve<'_> {
         let mut child = self
             .command(&["serve", "--stdio", "--json"])
+            .envs(env.iter().map(|(name, value)| (*name, value)))
             .stderr(Stdio::piped())
             .spawn()
             .expect("start callgate serve");
@@ -422,6 +433,50 @@ impl Setup {
                 return one["id"].as_str().expect("id").to_owned();
             }
             assert!(Instant::now() < until, "no single request: {pending:?}");
+            tokio::time::sleep(PAUSE).await;
+        }
+    }
+
+    /// What request `id` was made with, as its one item keeps it.
+    async fn shown(&self, id: &str) -> Value {
+        let path = self.path().join("state/journal.db");
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&path)
+                    .busy_timeout(LIMIT)
+                    .read_only(true),
+            )
+            .await
+            .expect("open the store read-only");
+        let data: String = sqlx::query_scalar("SELECT data FROM approvals WHERE approval_id = ?")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .expect("the request");
+        pool.close().await;
+        let request: Value = serde_json::from_str(&data).expect("JSON");
+        let mut shown = request["items"][0]["detail"].clone();
+        shown["tool"] = request["items"][0]["tool"].clone();
+        shown
+    }
+
+    /// Waits for `count` pending requests: each one's id, by its call's tool.
+    async fn asked_by_tool(&self, count: usize) -> BTreeMap<String, String> {
+        let until = Instant::now() + LIMIT;
+        loop {
+            let pending = self.pending();
+            if pending.len() == count {
+                let mut ids = BTreeMap::new();
+                for request in &pending {
+                    let id = request["id"].as_str().expect("id");
+                    let tool = self.shown(id).await["tool"].clone();
+                    ids.insert(tool.as_str().expect("a tool").to_owned(), id.to_owned());
+                }
+                assert_eq!(ids.len(), count, "{pending:?}");
+                return ids;
+            }
+            assert!(Instant::now() < until, "not {count} requests: {pending:?}");
             tokio::time::sleep(PAUSE).await;
         }
     }
@@ -709,6 +764,23 @@ impl Serve<'_> {
     }
 }
 
+/// The run that `answer` says waits for a person.
+fn run_waiting(answer: &Value) -> String {
+    assert_eq!(refused(answer), Some("approval_pending"), "{answer}");
+    answer["structuredContent"]["details"]["run_id"]
+        .as_str()
+        .expect("run_id")
+        .to_owned()
+}
+
+/// `resume_run` of run `run_id`, in `conversation`.
+async fn resume(serve: &Serve<'_>, conversation: &str, run_id: &str) -> Value {
+    let run = json!({"run_id": run_id});
+    spawn(&serve.client, conversation, "resume_run", run)
+        .await
+        .expect("resume_run")
+}
+
 /// `svc.send`, by a direct call, is refused by a rule and does not reach the
 /// server.
 async fn assert_denied(serve: &Serve<'_>, conversation: &str, hash: &str) {
@@ -780,6 +852,48 @@ impl Held {
     fn release(&mut self) {
         let mut writer = self.writer.take().expect("reached first");
         writer.write_all(b"go").expect("write to the FIFO");
+    }
+}
+
+// --- the test stages ---------------------------------------------------------------------------
+
+/// One stage of `CALLGATE_TEST_STORE=hold:<stages>:<dir>`, in a directory of
+/// its own: `serve` writes `<stage>-held` there when it comes to it.
+struct Stage {
+    dir: PathBuf,
+    name: &'static str,
+}
+
+impl Stage {
+    fn new(setup: &Setup, name: &'static str) -> Stage {
+        let dir = setup.path().join("holds");
+        std::fs::create_dir_all(&dir).expect("a directory");
+        Stage { dir, name }
+    }
+
+    /// The variable that names the stage to `serve`.
+    fn env(&self) -> (&'static str, String) {
+        let hold = format!("hold:{}:{}", self.name, self.dir.display());
+        ("CALLGATE_TEST_STORE", hold)
+    }
+
+    /// Writes `<stage>-<what>`, which `serve` looks for.
+    fn put(&self, what: &str) {
+        std::fs::write(self.dir.join(format!("{}-{what}", self.name)), b"").expect("write");
+    }
+
+    /// Waits until `serve` is at the stage.
+    async fn held(&self) {
+        let held = self.dir.join(format!("{}-held", self.name));
+        let until = Instant::now() + LIMIT;
+        while !held.exists() {
+            assert!(
+                Instant::now() < until,
+                "`serve` never came to {}",
+                self.name
+            );
+            tokio::time::sleep(PAUSE).await;
+        }
     }
 }
 
@@ -1356,6 +1470,43 @@ async fn gat_009_a_file_caught_half_written_is_never_in_force(#[case] file: &str
             "a call was decided under the cut file"
         );
     }
+    serve.stop().await;
+}
+
+/// A2 and the ruling 8208998803: a panic inside a poll (the test stage
+/// `reload_panic`) is caught and logged at `error`, `serve` goes on under the
+/// policy it had, and a change made after it is put in force and logged as
+/// any other.
+///
+/// The mutant: `catch_unwind` around the poll taken out, which ends the
+/// thread: no such line comes, and no later change is ever read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_009_a_poll_that_panics_is_logged_and_a_later_change_reloads() {
+    let setup = Setup::new();
+    let conf = setup.conf(policy(&[]));
+    let stage = Stage::new(&setup, "reload_panic");
+    let serve = setup.serve_with(&conf, &[stage.env()]).await;
+    let old = setup.hash();
+    stage.put("go");
+    stage.held().await;
+    // The stage's file is written just before the panic, so the line may
+    // come a moment after it.
+    serve
+        .logs("error", "about the poll that failed", |line| {
+            line.contains("poll") && line.contains("reload_panic")
+        })
+        .await;
+    let n = assert_sent(&serve, "after-the-panic").await;
+    assert_eq!(setup.decision(n).await["policy_hash"], old);
+
+    let denied = policy(&[&rule("no-send", "svc.send", "deny")]);
+    let new = serve.reload(&conf.policy(denied)).await;
+    assert_denied(&serve, "after-the-edit", &new).await;
+    serve
+        .logs("info", "of the reload after the panic", |line| {
+            line.contains("reloaded") && line.contains(&old) && line.contains(&new)
+        })
+        .await;
     serve.stop().await;
 }
 
@@ -2255,6 +2406,152 @@ async fn gat_009_an_approval_counts_only_for_the_rules_it_was_shown_with(
     );
 }
 
+/// 8208998803: a reload between a decision and its request (the test stage
+/// `ask_requesting`). The person is shown what the gate decided: that
+/// decision's rules, and the hash of its policy. Their approval is then
+/// decided again under the policy in force, whose second rule was not shown,
+/// so the call asks again.
+///
+/// The mutant: the request made with the hash in force when it is made, which
+/// puts the new policy's name on the old policy's rules.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_009_a_reload_before_the_request_shows_the_decision_that_asked() {
+    let setup = Setup::new();
+    let refunds = rule("refunds", "svc.refund", "ask");
+    let conf = setup.asking("5m", policy(&[&refunds]));
+    let stage = Stage::new(&setup, "ask_requesting");
+    let serve = setup.serve_with(&conf, &[stage.env()]).await;
+    let old = setup.hash();
+    let (n, answer) = serve.begin("asking", "svc.refund", json!({}));
+    stage.held().await;
+    assert_eq!(setup.pending(), Vec::<Value>::new(), "its request is made");
+    let new = policy(&[&refunds, &rule("second", "svc.refund", "ask")]);
+    let new = serve.reload(&conf.policy(new)).await;
+    stage.put("release");
+
+    let first = setup.asked("call").await;
+    let shown = setup.shown(&first).await;
+    assert_eq!(shown["asking"], json!(["refunds"]), "{shown}");
+    assert_eq!(shown["policy_hash"], old, "{shown}");
+    setup.approve(&first);
+
+    let second = setup.asked("call").await;
+    assert_ne!(second, first, "the call did not ask again");
+    assert_eq!(setup.received("refund"), 0, "sent on an answer to less");
+    assert_names_both(&setup, n, "ask", &new, &old).await;
+    let shown = setup.shown(&second).await;
+    assert_eq!(shown["asking"], json!(["refunds", "second"]), "{shown}");
+    assert_eq!(shown["policy_hash"], new, "{shown}");
+    setup.approve(&second);
+    let answer = answer.await.expect("the call");
+    serve.stop().await;
+    assert!(text(&answer).contains("refunded"), "{answer}");
+    assert_eq!(setup.received("refund"), 1);
+}
+
+/// 8208437923 for a batch (finding 8 of the read 8233240177): two calls of
+/// one `gather` ask together, a reload adds a second asking rule for one of
+/// them, and both are approved. The call whose rules were all shown is sent
+/// once. The other asks again, and is sent once after that approval. Live,
+/// and stored and resumed; the call that asks again first in the batch, and
+/// second.
+///
+/// The mutants: live, an approval counted whatever rules ask now; stored, the
+/// rules that ask at the resume taken as the rules shown.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_009_a_batch_across_a_reload_asks_again_only_about_a_new_rule(
+    #[values("live", "stored")] how: &str,
+    #[values("first", "second")] again: &str,
+) {
+    const REFUND: u64 = 9001;
+    const SEND: u64 = 9002;
+
+    let setup = Setup::new();
+    let asks = [
+        rule("refunds", "svc.refund", "ask"),
+        rule("sends", "svc.send", "ask"),
+    ]
+    .concat();
+    let short_wait = if how == "live" { "5m" } else { "0s" };
+    let conf = setup.asking(short_wait, policy(&[&asks]));
+    let serve = setup.serve(&conf).await;
+    serve.sandbox().await;
+    let old = setup.hash();
+    let (refund, send) = (format!("refund(n={REFUND})"), format!("send(n={SEND})"));
+    let together = if again == "first" {
+        format!("{send}, {refund}")
+    } else {
+        format!("{refund}, {send}")
+    };
+    // Through aliases, which the plan cannot follow, so the calls ask when
+    // they are made.
+    let mut run = serve.script(&format!(
+        "import asyncio\n\
+         refund = svc.refund\n\
+         send = svc.send\n\
+         print(await asyncio.gather({together}))\n"
+    ));
+    let mut stored = None;
+    if how == "stored" {
+        stored = Some(run_waiting(&run.await.expect("the script")));
+        run = tokio::spawn(async { Value::Null });
+    }
+    let first = setup.asked_by_tool(2).await;
+    let new = policy(&[&asks, &rule("second", "svc.send", "ask")]);
+    let new = serve.reload(&conf.policy(new)).await;
+    for id in first.values() {
+        setup.approve(id);
+    }
+    if let Some(run_id) = &stored {
+        let waiting = resume(&serve, "script", run_id).await;
+        assert_eq!(&run_waiting(&waiting), run_id, "{waiting}");
+    }
+
+    let second = setup.asked("call").await;
+    assert!(
+        first.values().all(|id| *id != second),
+        "no call asked again: {second} of {first:?}"
+    );
+    let shown = setup.shown(&second).await;
+    assert_eq!(shown["asking"], json!(["second", "sends"]), "{shown}");
+    assert_eq!(shown["policy_hash"], new, "{shown}");
+    assert_eq!(setup.received("send"), 0, "sent on an answer to less");
+    assert_names_both(&setup, SEND, "ask", &new, &old).await;
+    setup.approve(&second);
+    let answer = match &stored {
+        Some(run_id) => resume(&serve, "script", run_id).await,
+        None => run.await.expect("the script"),
+    };
+    serve.stop().await;
+
+    let answer = answer.to_string();
+    assert!(
+        answer.contains("refunded") && answer.contains("sent"),
+        "{answer}"
+    );
+    assert_eq!(setup.received("refund"), 1, "{answer}");
+    assert_eq!(setup.received("send"), 1, "{answer}");
+    assert_names_both(&setup, REFUND, "allow", &new, &old).await;
+    let last = setup.decision(SEND).await;
+    assert_eq!(last["verdict"], "allow", "{last}");
+    assert_eq!(last["policy_hash"], new, "{last}");
+    // Each of the three answers is journaled once.
+    let mut answered: Vec<String> = setup
+        .records(&["approval"])
+        .await
+        .iter()
+        .map(|(_, _, a)| {
+            assert_eq!(a["response"], "approved", "{a}");
+            a["approval_id"].as_str().expect("an id").to_owned()
+        })
+        .collect();
+    let mut asked: Vec<String> = first.into_values().chain([second]).collect();
+    answered.sort();
+    asked.sort();
+    assert_eq!(answered, asked);
+}
+
 /// The same for a site of an approved plan (gate.md, "What approving
 /// binds"): asked about by a rule the plan did not show, its call asks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2521,6 +2818,61 @@ async fn gat_009_a_stored_run_resumes_under_the_policy_in_force(
     assert_eq!(setup.received("refund"), 0, "an approval outlived a deny");
     assert_eq!(setup.decision(9001).await["policy_hash"], old);
     assert_names_both(&setup, 9002, "deny", &new, &old).await;
+}
+
+/// The same for a stored call that is resumed (finding 8 of the read
+/// 8233240177): its request's answer counts for the rules that request
+/// showed, and for no other. A reload that only moves the hash sends it on
+/// that answer; one whose new rule asks about it makes it ask again.
+///
+/// The mutant: the rules that ask at the resume taken as the rules shown.
+#[rstest]
+#[case::a_rule_about_another_tool("svc.read", true)]
+#[case::a_rule_not_shown("svc.refund", false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_009_a_resumed_calls_approval_counts_only_for_the_rules_its_request_showed(
+    #[case] tool: &str,
+    #[case] counts: bool,
+    #[values("direct", "script")] how: &str,
+) {
+    let setup = Setup::new();
+    let refunds = rule("refunds", "svc.refund", "ask");
+    let conf = setup.asking("0s", policy(&[&refunds]));
+    let serve = setup.serve(&conf).await;
+    let old = setup.hash();
+    let conversation = if how == "direct" { "asking" } else { "script" };
+    let (n, waiting) = begin_refund(&serve, how).await;
+    let run_id = run_waiting(&waiting.await.expect("the call"));
+    let first = setup.asked("call").await;
+    let new = policy(&[&refunds, &rule("second", tool, "ask")]);
+    let new = serve.reload(&conf.policy(new)).await;
+    setup.approve(&first);
+
+    let mut answer = resume(&serve, conversation, &run_id).await;
+    if !counts {
+        assert_eq!(run_waiting(&answer), run_id, "{answer}");
+        let second = setup.asked("call").await;
+        assert_ne!(second, first, "the call did not ask again");
+        assert_eq!(setup.received("refund"), 0, "sent on an answer to less");
+        assert_names_both(&setup, n, "ask", &new, &old).await;
+        let shown = setup.shown(&second).await;
+        assert_eq!(shown["asking"], json!(["refunds", "second"]), "{shown}");
+        assert_eq!(shown["policy_hash"], new, "{shown}");
+        setup.approve(&second);
+        answer = resume(&serve, conversation, &run_id).await;
+    }
+    serve.stop().await;
+    assert!(answer.to_string().contains("refunded"), "{answer}");
+    assert_eq!(setup.received("refund"), 1);
+    if counts {
+        assert_names_both(&setup, n, "allow", &new, &old).await;
+    }
+    let approvals = setup.records(&["approval"]).await;
+    assert_eq!(
+        approvals.len(),
+        if counts { 1 } else { 2 },
+        "{approvals:#?}"
+    );
 }
 
 /// A stored plan, approved and resumed after a reload that changed one of its

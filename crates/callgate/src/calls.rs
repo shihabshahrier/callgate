@@ -8422,6 +8422,370 @@ mod tests {
         }
     }
 
+    // --- GAT-009: what a resumed call's approval counts for ------------------------------
+
+    /// Approval requests in memory. With `fail_at` at `n`, the `n`th read of
+    /// a request from then on fails, once; at 0, none does.
+    struct FailsARead {
+        inner: MemoryStore,
+        fail_at: Mutex<u64>,
+    }
+
+    #[async_trait::async_trait]
+    impl callgate_journal::ApprovalStore for FailsARead {
+        async fn insert_approval(
+            &self,
+            row: &callgate_journal::ApprovalRow,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.inner.insert_approval(row).await
+        }
+        async fn approval(
+            &self,
+            id: &str,
+        ) -> Result<Option<callgate_journal::ApprovalRow>, callgate_journal::StoreError> {
+            let left = std::mem::take(&mut *lock(&self.fail_at));
+            *lock(&self.fail_at) = left.saturating_sub(1);
+            if left == 1 {
+                return Err(callgate_journal::StoreError::new(
+                    "this read of a request fails",
+                ));
+            }
+            self.inner.approval(id).await
+        }
+        async fn decide_approval(
+            &self,
+            row: &callgate_journal::ApprovalRow,
+            now: u64,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.decide_approval(row, now).await
+        }
+        async fn spend_approval(
+            &self,
+            id: &str,
+            item: u32,
+            spender: Option<&str>,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.spend_approval(id, item, spender).await
+        }
+        async fn unspend_approval(
+            &self,
+            id: &str,
+            item: u32,
+            spender: &str,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.unspend_approval(id, item, spender).await
+        }
+        async fn approval_spent(
+            &self,
+            id: &str,
+            item: u32,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.approval_spent(id, item).await
+        }
+        async fn claim_approval(
+            &self,
+            id: &str,
+            claim: u32,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.claim_approval(id, claim).await
+        }
+        async fn seal_grant_expiry(
+            &self,
+            id: &str,
+            item: u32,
+            sealed: &callgate_journal::GrantExpiry,
+        ) -> Result<Option<callgate_journal::GrantExpiry>, callgate_journal::StoreError> {
+            self.inner.seal_grant_expiry(id, item, sealed).await
+        }
+        async fn expire_approval(
+            &self,
+            id: &str,
+            now: u64,
+        ) -> Result<Option<callgate_journal::ApprovalRow>, callgate_journal::StoreError> {
+            self.inner.expire_approval(id, now).await
+        }
+        async fn close_approval(
+            &self,
+            id: &str,
+            now: u64,
+        ) -> Result<Option<callgate_journal::ApprovalRow>, callgate_journal::StoreError> {
+            self.inner.close_approval(id, now).await
+        }
+        async fn pending_approvals(
+            &self,
+            now: u64,
+        ) -> Result<Vec<callgate_journal::ApprovalRow>, callgate_journal::StoreError> {
+            self.inner.pending_approvals(now).await
+        }
+        async fn note_delivery_failure(
+            &self,
+            id: &str,
+            channel: &str,
+            cap: u32,
+        ) -> Result<Option<u32>, callgate_journal::StoreError> {
+            self.inner.note_delivery_failure(id, channel, cap).await
+        }
+        async fn delivery_failures(
+            &self,
+            id: &str,
+        ) -> Result<BTreeMap<String, u32>, callgate_journal::StoreError> {
+            self.inner.delivery_failures(id).await
+        }
+    }
+
+    /// A policy of `rules`: each one's id, condition and verdict.
+    fn policy_of(rules: &[(&str, &str, &str)]) -> InForce {
+        let mut text = "version = 1\n\n[server.svc]\ncommand = \"true\"\n".to_owned();
+        for (id, when, verdict) in rules {
+            text.push_str(&format!(
+                "\n[[rule]]\nid = \"{id}\"\nwhen = '{when}'\nverdict = \"{verdict}\"\n"
+            ));
+        }
+        let loaded = crate::config::load(std::path::Path::new("callgate.toml"), text.as_bytes())
+            .unwrap_or_else(|problems| panic!("the config: {problems:?}"));
+        InForce::new(loaded.policy, loaded.labels, loaded.trusted_servers)
+    }
+
+    /// A direct `svc.ping` that asked, under a policy of `rules`, and whose
+    /// request, which shows the rule `refunds`, a person approved: the
+    /// calls, their requests, the run and the request.
+    async fn approved_under(
+        rules: &[(&str, &str, &str)],
+        context: &CallContext,
+    ) -> (Calls, Arc<FailsARead>, String, String) {
+        use base64::Engine as _;
+
+        let calls = calls_over(Arc::new(MemoryStore::new())).in_force(policy_of(rules));
+        let ring = crate::approvals::parse_key_ring(
+            &base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
+        )
+        .expect("a ring");
+        let requests = Arc::new(FailsARead {
+            inner: MemoryStore::new(),
+            fail_at: Mutex::default(),
+        });
+        let journal = calls.journal.clone();
+        let engine = crate::approvals::Approvals::new(
+            Arc::new(ring),
+            requests.clone(),
+            journal.clone(),
+            Duration::from_secs(60),
+        );
+        let mut calls = calls.with_approver(Arc::new(Approver::new(Arc::new(engine), journal)));
+        calls.gate = calls.gate.approvals(true);
+
+        let run_id = calls.start("direct", context, None).await;
+        let tool = ping_tool();
+        let begun = match calls.begin(direct_call(&run_id, &tool), json!({})).await {
+            Started::Begun(begun) => begun,
+            Started::Ended(end) => panic!("ended before its decision: {end:?}"),
+        };
+        let Outcome::NeedsApproval(ticket) = &begun.outcome else {
+            panic!("it does not ask: {:?}", begun.outcome);
+        };
+        assert_eq!(begun.asking, ["refunds"]);
+        let asked = crate::approvals::Asked {
+            tool: begun.namespaced.clone(),
+            arguments: json!({}),
+            labels: Vec::new(),
+            verdict: "ask".to_owned(),
+            rules: ticket.decision().rules.clone(),
+            asking: begun.asking.clone(),
+            scopes: Vec::new(),
+            policy_hash: begun.policy_hash.clone(),
+            tool_hash: begun.tool_hash.clone(),
+            rule: Some("refunds".to_owned()),
+            reason: None,
+            why: Vec::new(),
+            sequence: Some(SEQUENCE),
+        };
+        drop(begun);
+        let engine = calls.approver().expect("an approver").engine();
+        let now = engine.now_ms();
+        let request = engine
+            .request(&run_id, crate::approvals::Kind::Call, vec![asked], now)
+            .await
+            .expect("requested");
+        let answer = crate::approvals::Answer::Approve;
+        engine
+            .answer(&request.approval_id, answer, "local", "terminal", now)
+            .await
+            .expect("approved");
+        (calls, requests, run_id, request.approval_id)
+    }
+
+    /// [`direct_call`] of run `run_id`, resumed with its request `asked`.
+    fn resumed_call<'a>(run_id: &'a str, tool: &'a Tool, asked: &'a str) -> Dispatch<'a> {
+        Dispatch {
+            resume: Some(asked),
+            ..direct_call(run_id, tool)
+        }
+    }
+
+    /// The decisions of run `run_id`, in order.
+    async fn decisions_of(calls: &Calls, run_id: &str) -> Vec<Value> {
+        calls.journal().flush().await.expect("flushed");
+        let entries = calls.journal().entries(run_id).await.expect("the records");
+        entries
+            .into_iter()
+            .filter(|entry| entry.kind == callgate_journal::EntryKind::Decision)
+            .map(|entry| entry.data)
+            .collect()
+    }
+
+    /// GAT-009 (finding 6 of the read 8233240177; 8233259209): a resumed
+    /// call whose request the store fails to read once was shown nothing,
+    /// so its approval counts for no rule. The request shows `refunds`; the
+    /// policy in force at the resume has `second` ask too. Whichever one of
+    /// the resume's reads of the request fails, the call is not allowed on
+    /// that answer: it asks again, with `second` shown, or it is refused.
+    /// The failed read that the ruling is about, the one of what the request
+    /// was shown with, asks again.
+    ///
+    /// The mutant: what the person was shown, taken from the policy in force
+    /// when the request cannot be read.
+    #[tokio::test]
+    async fn gat_009_a_request_that_cannot_be_read_was_shown_nothing() {
+        let refunds = ("refunds", "true", "ask");
+        let tool = ping_tool();
+        let mut asked_again = Vec::new();
+        for nth in 1..=4 {
+            let (calls, requests, run_id, first) =
+                approved_under(&[refunds], &CallContext::new()).await;
+            calls.put_in_force(policy_of(&[refunds, ("second", "true", "ask")]));
+            *lock(&requests.fail_at) = nth;
+            let begun = match calls
+                .begin(resumed_call(&run_id, &tool, &first), json!({}))
+                .await
+            {
+                Started::Begun(begun) => begun,
+                Started::Ended(end) => panic!("read {nth}: ended before its decision: {end:?}"),
+            };
+            let request = async {
+                loop {
+                    let pending = callgate_journal::ApprovalStore::pending_approvals(&*requests, 0)
+                        .await
+                        .expect("read");
+                    if let Some(request) = pending.into_iter().next() {
+                        return request;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            let ended = tokio::time::timeout(Duration::from_secs(30), async {
+                tokio::select! {
+                    resolved = calls.resolve(*begun, None) => Some(resolved),
+                    request = request => {
+                        assert_ne!(request.approval_id, first);
+                        assert_eq!(
+                            request.items[0].detail["asking"],
+                            json!(["refunds", "second"]),
+                            "read {nth}: {request:?}"
+                        );
+                        asked_again.push(nth);
+                        None
+                    }
+                }
+            })
+            .await
+            .expect("an end, or a request, in time");
+            let decisions = decisions_of(&calls, &run_id).await;
+            assert!(
+                !matches!(ended, Some(Resolved::Ready(_))),
+                "read {nth} of the request failed, and the call is allowed on an answer that \
+                 never covered `second`: {decisions:#?}"
+            );
+            assert!(
+                decisions.iter().all(|d| d["verdict"] != "allow"),
+                "read {nth}: {decisions:#?}"
+            );
+        }
+        // The first read, of whether the request was refused, has no part in
+        // what it was shown with; the second is that read.
+        assert!(
+            asked_again.contains(&2),
+            "asked again only after the failed reads {asked_again:?}"
+        );
+    }
+
+    /// A `svc.ping` asked about under a first policy, resumed under a second
+    /// that asks too, and the first put back before its answer is taken: how
+    /// it was resolved, its run's decisions, and the first policy's hash. The
+    /// first policy also denies a call of a conversation that has read `pii`,
+    /// which, when `tainted`, this one's has since the request.
+    async fn first_policy_put_back(tainted: bool) -> (Option<CallEnd>, Vec<Value>, String) {
+        let first_rules = [
+            ("refunds", "true", "ask"),
+            ("no-pii", "conv.seen(\"pii\")", "deny"),
+        ];
+        let tool = ping_tool();
+        let conversation = Conversation::named("chat-7").expect("an id");
+        let context = CallContext::new().with_conversation(conversation.clone());
+        let (calls, _requests, run_id, request) = approved_under(&first_rules, &context).await;
+        let first = calls.policy().hash().to_string();
+        calls.put_in_force(policy_of(&[("second", "true", "ask")]));
+        if tainted {
+            calls
+                .seed_conversation(&conversation, &["pii".to_owned()])
+                .await
+                .expect("another run's taint");
+        }
+        let begun = match calls
+            .begin(resumed_call(&run_id, &tool, &request), json!({}))
+            .await
+        {
+            Started::Begun(begun) => begun,
+            Started::Ended(end) => panic!("ended before its decision: {end:?}"),
+        };
+        assert_ne!(begun.policy_hash, first, "the second policy decided it");
+        assert!(matches!(begun.outcome, Outcome::NeedsApproval(_)));
+        calls.put_in_force(policy_of(&first_rules));
+        let ended = match calls.resolve(*begun, None).await {
+            Resolved::Ended(end) => Some(end),
+            Resolved::Ready(_) => None,
+        };
+        (ended, decisions_of(&calls, &run_id).await, first)
+    }
+
+    /// GAT-009 (finding 7 of the read 8233240177; the ruling 8233327618): an
+    /// approval counts without a new decision only when the policy the
+    /// person was shown, the policy the call was decided under and the
+    /// policy in force when the answer is taken are one. Here the first and
+    /// the last are, and the call was decided under another: the policy in
+    /// force decides it again, with the taint its conversation has now, and
+    /// its `deny` holds.
+    ///
+    /// The mutant: the comparison without the hash of the ticket's own
+    /// decision.
+    #[tokio::test]
+    async fn gat_009_a_policy_put_back_can_deny_a_resumed_call() {
+        let (ended, decisions, first) = first_policy_put_back(true).await;
+        assert!(
+            matches!(ended, Some(CallEnd::Denied(_))),
+            "the policy in force denies it, and it did not end denied: {decisions:#?}"
+        );
+        let last = decisions.last().expect("a decision");
+        assert_eq!(last["verdict"], "deny", "{decisions:#?}");
+        assert_eq!(last["policy_hash"], first, "{decisions:#?}");
+    }
+
+    /// The same, when the first policy asks still: the approval counts, and
+    /// the record names that policy's rules with its hash, never the second
+    /// policy's. The same mutant.
+    #[tokio::test]
+    async fn gat_009_a_policy_put_back_allows_a_resumed_call_by_its_own_rules() {
+        let (ended, decisions, first) = first_policy_put_back(false).await;
+        assert!(ended.is_none(), "{ended:?}: {decisions:#?}");
+        let last = decisions.last().expect("a decision");
+        assert_eq!(last["verdict"], "allow", "{decisions:#?}");
+        assert_eq!(last["policy_hash"], first, "{decisions:#?}");
+        assert_eq!(
+            last["rules"],
+            json!(["refunds"]),
+            "one policy's hash on another's rules: {decisions:#?}"
+        );
+    }
+
     /// The same ruling for a new script: the read at its start gives the
     /// denials `refused_script` checks, so the script reads its
     /// conversation once before it runs.
