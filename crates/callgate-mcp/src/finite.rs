@@ -929,7 +929,11 @@ mod tests {
     /// float cannot hold in arguments rmcp keeps as JSON, a `null` that was
     /// in the text, a finite priority, and a number past 64 bits. Each
     /// refused message is also refused for the other reason, which it does
-    /// not hold, and for a private key of another name.
+    /// not hold, and for a private key of another name. A key under
+    /// serde_json's private prefix that the text held itself, where it had
+    /// no number, is refused by the walk, but the parse did not make it, so
+    /// the check fails it too (callgate's scan refuses such a text first,
+    /// #588).
     #[test]
     fn tru_003_a_refusal_with_no_cause_fails_the_client_messages_check() {
         let clean = [
@@ -958,12 +962,25 @@ mod tests {
                 );
             }
         }
+        let held = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"a","arguments":{"k":{"$serde_json::private::x":"s"},"n":1}}}"#;
+        let message = client(held);
+        let refusal = Refusal::PrivateKey("$serde_json::private::…");
+        assert_eq!(
+            parsed_refusal_step(&message),
+            Some((refusal.clone(), RefusalStep::Walk)),
+            "{held}"
+        );
+        assert!(
+            refusal_holds(held.as_bytes(), &message, &refusal).is_err(),
+            "{held}"
+        );
     }
 
     /// TRU-003 (#756, criterion 4): `server_messages`' check fails a refusal
     /// with no such cause, as the client's does: a finite temperature, a
     /// `null` and a number a 32-bit float cannot hold at different places of
-    /// a tool's structured content, and a number past 64 bits there. Each
+    /// a tool's structured content, also in two items of one list, and a
+    /// number past 64 bits there. Each
     /// refused message is also refused for the other reason, and for a
     /// private key of another name.
     #[test]
@@ -971,6 +988,7 @@ mod tests {
         let clean = [
             r#"{"jsonrpc":"2.0","id":1,"method":"sampling/createMessage","params":{"messages":[],"maxTokens":1,"temperature":0.7}}"#,
             r#"{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"t"}],"structuredContent":{"a":null,"b":1e39}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"t"}],"structuredContent":{"a":[null,1e39]}}}"#,
             r#"{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"t"}],"structuredContent":{"w":18446744073709551616}}}"#,
         ];
         for text in clean {
