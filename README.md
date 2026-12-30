@@ -156,6 +156,7 @@ callgate runs list
 | [Benchmark report](docs/benchmark/report.md) | What the published rounds measured, what they do not show, and how to rebuild every table |
 | [CLI reference](docs/reference/cli.md) | Every command, flag, exit status and `--json` document |
 | [Config reference](docs/reference/config.md) | Every key of `callgate.toml` |
+| [Prompt variants](docs/reference/prompts.md) | The texts that describe callgate's tools to a model, and how to choose them |
 | [Docker](docs/reference/docker.md) | The container image: how to run it, its files, and what it cannot run |
 | [Errors](docs/reference/errors.md) | What the model is told when a call does not succeed |
 | [Engineering](docs/engineering/workflow.md) | How we work, test-first rules, releases |
