@@ -617,17 +617,37 @@ fn canonical(value: &DeValue<'_>) -> String {
 pub(crate) enum Ended {
     /// It ended by itself.
     Cleanly,
-    /// It did not end cleanly.
+    /// It ended with a panic.
     Panicked,
+    /// It had not ended within the stop's limit: the stop goes on
+    /// without it.
+    NotInTime,
 }
 
 /// Waits for the poll's thread `thread` to end, once `serve`'s stop has
-/// told it to; `_limit` is not used yet.
-pub(crate) async fn end(thread: std::thread::JoinHandle<()>, _limit: Duration) -> Ended {
-    match tokio::task::spawn_blocking(move || thread.join()).await {
-        Ok(_) => Ended::Cleanly,
+/// told it to, no longer than `limit` (finding 5 of the reviewer's read
+/// 8233240177): a file system that hangs a read must not hold the stop.
+pub(crate) async fn end(thread: std::thread::JoinHandle<()>, limit: Duration) -> Ended {
+    let until = tokio::time::Instant::now() + limit;
+    while !thread.is_finished() {
+        if tokio::time::Instant::now() >= until {
+            return Ended::NotInTime;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    match thread.join() {
+        Ok(()) => Ended::Cleanly,
         Err(_) => Ended::Panicked,
     }
+}
+
+/// The text of a caught panic `panic`, when it has one.
+fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_owned())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_default()
 }
 
 /// Starts the poll for `target`, `serve`'s calls, from what `serve`
@@ -650,7 +670,23 @@ fn spawn_with<T: Target + Send + Sync + 'static>(
     std::thread::Builder::new()
         .name("callgate-reload".to_owned())
         .spawn(move || {
-            let mut watch = Watch::new(start, stamps);
+            // Inside the catch as the polls are: a panic here ends the
+            // thread with a word, and the policy `serve` started with stays
+            // in force.
+            let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Watch::new(start, stamps)
+            }));
+            let mut watch = match started {
+                Ok(watch) => watch,
+                Err(panic) => {
+                    tracing::error!(
+                        panic = %panic_text(panic.as_ref()),
+                        "the poll of the policy files could not start; the policy `serve` \
+                         started with stays in force until it restarts"
+                    );
+                    return;
+                }
+            };
             while !stopping.load(Ordering::SeqCst) {
                 let began = Instant::now();
                 let Some(target) = target.upgrade() else {
@@ -662,13 +698,8 @@ fn spawn_with<T: Target + Send + Sync + 'static>(
                 }));
                 drop(target);
                 if let Err(panic) = polled {
-                    let what = panic
-                        .downcast_ref::<&str>()
-                        .map(|text| (*text).to_owned())
-                        .or_else(|| panic.downcast_ref::<String>().cloned())
-                        .unwrap_or_default();
                     tracing::error!(
-                        panic = %what,
+                        panic = %panic_text(panic.as_ref()),
                         "a poll of the policy files failed; the next poll runs"
                     );
                 }

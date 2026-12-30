@@ -522,10 +522,22 @@ impl Service {
         // `begin_stop` set `stopping`: the poll of the policy files ends
         // within one poll and a read (GAT-009), and puts no policy in force
         // after this.
-        if let Some(reload) = parts.reload.take()
-            && crate::reload::end(reload, STOP_SETTLE).await != crate::reload::Ended::Cleanly
-        {
-            tracing::error!("the policy reload thread did not end cleanly");
+        // It is waited for no longer than the rest (`STOP_SETTLE`): a read
+        // that hangs must not hold the stop.
+        if let Some(reload) = parts.reload.take() {
+            match crate::reload::end(reload, STOP_SETTLE).await {
+                crate::reload::Ended::Cleanly => {}
+                crate::reload::Ended::Panicked => {
+                    tracing::error!("the poll of the policy files ended with a panic");
+                }
+                crate::reload::Ended::NotInTime => {
+                    tracing::error!(
+                        seconds = STOP_SETTLE.as_secs(),
+                        "the poll of the policy files did not end in time; the stop goes on \
+                         without it"
+                    );
+                }
+            }
         }
         if let Some(listener) = &parts.listener {
             listener.abort();
