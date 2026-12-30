@@ -14,8 +14,8 @@ use callgate::secrets::{ExposeSecret, MIN_SECRET_CHARS, SecretName, SecretString
 use serde_json::{Map, Value};
 
 use super::{
-    Failure, Names, RESERVED_HEADERS, Setting, Transport, Unfilled, bearer_token, expand_with,
-    is_env_name, is_http_token, secret_base, string, string_map,
+    Failure, Names, RESERVED_HEADERS, Setting, Transport, Unfilled, bearer_token, expand_into,
+    expand_within, is_env_name, is_http_token, secret_base, string, string_map,
 };
 
 /// A text value of an entry, its variables expanded.
@@ -32,11 +32,78 @@ pub(super) enum Text {
     },
 }
 
+/// The text the variables of one client file expand to, counted as it is
+/// built: a field at most 64 KiB (`MAX_TEXT`), the file in all at most a
+/// client file's bound, 64 MiB, so the text never grows past either before
+/// `init` refuses it. A refusal names the file, when it is known, and the
+/// field, never the value.
+pub(super) struct Expansion<'a> {
+    file: Option<&'a Path>,
+    bytes: std::cell::Cell<u64>,
+}
+
+impl<'a> Expansion<'a> {
+    pub(super) fn new(file: Option<&'a Path>) -> Self {
+        Expansion {
+            file,
+            bytes: std::cell::Cell::new(0),
+        }
+    }
+
+    /// `piece` added to `out`, the expanded `what` of server `server`; or,
+    /// when `out` would pass the field's bound or the file's text its own,
+    /// the refusal, before anything is added.
+    pub(super) fn push(
+        &self,
+        out: &mut String,
+        piece: &str,
+        server: &str,
+        what: &str,
+    ) -> Result<(), Failure> {
+        let file = self
+            .file
+            .map(|file| format!(" in {}", file.display()))
+            .unwrap_or_default();
+        if out.len().saturating_add(piece.len()) > super::MAX_TEXT {
+            return Err(Failure::server(format!(
+                "`{what}` of server `{server}`{file} comes to more than 64 KiB once its variables \
+                 are expanded, so callgate init left the file as it is"
+            )));
+        }
+        let total = self
+            .bytes
+            .get()
+            .saturating_add(u64::try_from(piece.len()).unwrap_or(u64::MAX));
+        if total > super::MAX_CLIENT_FILE {
+            return Err(Failure::client_file(format!(
+                "the text the variables of the servers{file} expand to comes to more than 64 MiB, \
+                 the bound of a client file, so callgate init left the file as it is"
+            )));
+        }
+        self.bytes.set(total);
+        out.push_str(piece);
+        Ok(())
+    }
+}
+
 /// How a client's text values are expanded.
 pub(super) trait Variables {
-    /// `text`, the `what` of server `server`, expanded. `whole` is set for
-    /// an env or header value, where a VS Code input may be the whole value.
-    fn expand(&self, text: &str, server: &str, what: &str, whole: bool) -> Result<Text, Failure>;
+    /// `text`, the `what` of server `server`, expanded, its text counted
+    /// against `expansion`. `whole` is set for an env or header value, where
+    /// a VS Code input may be the whole value.
+    fn expand_in(
+        &self,
+        text: &str,
+        server: &str,
+        what: &str,
+        whole: bool,
+        expansion: &Expansion<'_>,
+    ) -> Result<Text, Failure>;
+
+    /// `text` expanded on its own, as one field of a file of its own.
+    fn expand(&self, text: &str, server: &str, what: &str, whole: bool) -> Result<Text, Failure> {
+        self.expand_in(text, server, what, whole, &Expansion::new(None))
+    }
 
     /// Whether `url` refers to a variable, which `callgate.toml` cannot
     /// keep in a URL.
@@ -53,8 +120,45 @@ pub(super) type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
 pub(super) struct Claude<'a>(pub(super) Lookup<'a>);
 
 impl Variables for Claude<'_> {
-    fn expand(&self, text: &str, server: &str, what: &str, _whole: bool) -> Result<Text, Failure> {
-        expand_with(text, server, what, self.0).map(Text::Plain)
+    fn expand_in(
+        &self,
+        text: &str,
+        server: &str,
+        what: &str,
+        _whole: bool,
+        expansion: &Expansion<'_>,
+    ) -> Result<Text, Failure> {
+        expand_within(text, server, what, self.0, expansion).map(Text::Plain)
+    }
+}
+
+/// A client's variables with the [`Expansion`] of the file being read:
+/// every field of the file is counted against it.
+pub(super) struct InFile<'a> {
+    pub(super) variables: &'a dyn Variables,
+    pub(super) expansion: &'a Expansion<'a>,
+}
+
+impl Variables for InFile<'_> {
+    fn expand_in(
+        &self,
+        text: &str,
+        server: &str,
+        what: &str,
+        whole: bool,
+        _expansion: &Expansion<'_>,
+    ) -> Result<Text, Failure> {
+        self.variables
+            .expand_in(text, server, what, whole, self.expansion)
+    }
+
+    fn expand(&self, text: &str, server: &str, what: &str, whole: bool) -> Result<Text, Failure> {
+        self.variables
+            .expand_in(text, server, what, whole, self.expansion)
+    }
+
+    fn in_url(&self, url: &str) -> bool {
+        self.variables.in_url(url)
     }
 }
 
@@ -71,14 +175,21 @@ pub(super) struct Vscode<'a> {
 }
 
 impl Variables for Vscode<'_> {
-    fn expand(&self, text: &str, server: &str, what: &str, whole: bool) -> Result<Text, Failure> {
+    fn expand_in(
+        &self,
+        text: &str,
+        server: &str,
+        what: &str,
+        whole: bool,
+        expansion: &Expansion<'_>,
+    ) -> Result<Text, Failure> {
         let mut out = String::new();
         let mut rest = text;
         while let Some(start) = rest.find("${") {
-            out.push_str(&rest[..start]);
+            expansion.push(&mut out, &rest[..start], server, what)?;
             let after = &rest[start + 2..];
             let Some(end) = after.find('}') else {
-                out.push_str(&rest[start..]);
+                expansion.push(&mut out, &rest[start..], server, what)?;
                 return Ok(Text::Plain(out));
             };
             let inner = &after[..end];
@@ -99,12 +210,12 @@ impl Variables for Vscode<'_> {
                          value only in a workspace's .vscode/mcp.json"
                     )));
                 };
-                out.push_str(&workspace.display().to_string());
+                expansion.push(&mut out, &workspace.display().to_string(), server, what)?;
             } else if inner == "userHome" {
-                out.push_str(&self.home.display().to_string());
+                expansion.push(&mut out, &self.home.display().to_string(), server, what)?;
             } else if let Some(variable) = inner.strip_prefix("env:") {
                 match (self.lookup)(variable).filter(|value| !value.is_empty()) {
-                    Some(value) => out.push_str(&value),
+                    Some(value) => expansion.push(&mut out, &value, server, what)?,
                     None => {
                         return Err(Failure::server(format!(
                             "server `{server}` refers to the variable `{variable}` in its {what} \
@@ -121,7 +232,7 @@ impl Variables for Vscode<'_> {
             }
             rest = &after[end + 1..];
         }
-        out.push_str(rest);
+        expansion.push(&mut out, rest, server, what)?;
         Ok(Text::Plain(out))
     }
 }
@@ -136,18 +247,25 @@ pub(super) struct Copilot<'a>(pub(super) Lookup<'a>);
 const COPILOT_PREFIX: &str = "COPILOT_MCP_";
 
 impl Variables for Copilot<'_> {
-    fn expand(&self, text: &str, server: &str, what: &str, _whole: bool) -> Result<Text, Failure> {
+    fn expand_in(
+        &self,
+        text: &str,
+        server: &str,
+        what: &str,
+        _whole: bool,
+        expansion: &Expansion<'_>,
+    ) -> Result<Text, Failure> {
         let mut out = String::new();
         let mut rest = text;
         while let Some(at) = rest.find('$') {
-            out.push_str(&rest[..at]);
+            expansion.push(&mut out, &rest[..at], server, what)?;
             let after = &rest[at..];
             if after.starts_with("${") {
                 let Some(end) = after.find('}') else {
-                    out.push_str(after);
+                    expansion.push(&mut out, after, server, what)?;
                     return Ok(Text::Plain(out));
                 };
-                out.push_str(&expand_with(&after[..=end], server, what, self.0)?);
+                expand_into(&mut out, &after[..=end], server, what, self.0, expansion)?;
                 rest = &after[end + 1..];
                 continue;
             }
@@ -162,14 +280,14 @@ impl Variables for Copilot<'_> {
                          is not set; set it and run `callgate init` again"
                     )));
                 };
-                out.push_str(&value);
+                expansion.push(&mut out, &value, server, what)?;
                 rest = &after[1 + name_len..];
             } else {
-                out.push('$');
+                expansion.push(&mut out, "$", server, what)?;
                 rest = &after[1..];
             }
         }
-        out.push_str(rest);
+        expansion.push(&mut out, rest, server, what)?;
         Ok(Text::Plain(out))
     }
 
@@ -487,7 +605,7 @@ pub(super) fn vscode(
     name: &str,
     entry: &Value,
     secrets: &mut Names,
-    variables: &Vscode<'_>,
+    variables: &dyn Variables,
 ) -> Result<Read, Failure> {
     let shown = original;
     if let Some(map) = entry.as_object() {
@@ -553,7 +671,7 @@ pub(super) fn copilot(
     name: &str,
     entry: &Value,
     secrets: &mut Names,
-    variables: &Copilot<'_>,
+    variables: &dyn Variables,
 ) -> Result<Read, Failure> {
     let shown = original;
     let mut warnings = Vec::new();
@@ -755,12 +873,13 @@ pub(super) fn codex(
 struct Literal;
 
 impl Variables for Literal {
-    fn expand(
+    fn expand_in(
         &self,
         text: &str,
         _server: &str,
         _what: &str,
         _whole: bool,
+        _expansion: &Expansion<'_>,
     ) -> Result<Text, Failure> {
         Ok(Text::Plain(text.to_owned()))
     }

@@ -620,22 +620,52 @@ fn callgate_entry(entry: &Value) -> Option<Option<&str>> {
 }
 
 /// `${VAR}` and `${VAR:-default}` in `text` replaced from the environment
-/// (`lookup`), as Claude Code does. An unset variable without a default stops
-/// the import.
+/// (`lookup`), as Claude Code does, on its own: as one field of a file of
+/// its own. An unset variable without a default stops the import.
+#[cfg(test)]
 fn expand_with(
     text: &str,
     server: &str,
     what: &str,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<String, Failure> {
+    expand_within(text, server, what, lookup, &fields::Expansion::new(None))
+}
+
+/// [`expand_into`] a new string: the `what` of `server`, expanded, counted
+/// against `expansion`.
+fn expand_within(
+    text: &str,
+    server: &str,
+    what: &str,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    expansion: &fields::Expansion<'_>,
+) -> Result<String, Failure> {
     let mut out = String::new();
+    expand_into(&mut out, text, server, what, lookup, expansion)?;
+    Ok(out)
+}
+
+/// `${VAR}` and `${VAR:-default}` in `text` replaced from the environment
+/// (`lookup`), as Claude Code does, onto `out`. Each piece goes through
+/// `expansion`, which refuses one that takes `out` past the field's bound
+/// or the file's text past its own, before it is added: so the text never
+/// grows past either. An unset variable without a default stops the
+/// import.
+fn expand_into(
+    out: &mut String,
+    text: &str,
+    server: &str,
+    what: &str,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    expansion: &fields::Expansion<'_>,
+) -> Result<(), Failure> {
     let mut rest = text;
     while let Some(start) = rest.find("${") {
-        out.push_str(&rest[..start]);
+        expansion.push(out, &rest[..start], server, what)?;
         let after = &rest[start + 2..];
         let Some(end) = after.find('}') else {
-            out.push_str(&rest[start..]);
-            return Ok(out);
+            return expansion.push(out, &rest[start..], server, what);
         };
         let inner = &after[..end];
         let (variable, default) = match inner.split_once(":-") {
@@ -643,12 +673,12 @@ fn expand_with(
             None => (inner, None),
         };
         if !is_env_name(variable) {
-            out.push_str(&rest[start..start + 2 + end + 1]);
+            expansion.push(out, &rest[start..start + 2 + end + 1], server, what)?;
         } else {
             match lookup(variable).filter(|value| !value.is_empty()) {
-                Some(value) => out.push_str(&value),
+                Some(value) => expansion.push(out, &value, server, what)?,
                 None => match default {
-                    Some(default) => out.push_str(default),
+                    Some(default) => expansion.push(out, default, server, what)?,
                     None => {
                         return Err(Failure::server(format!(
                             "server `{server}` refers to the variable `{variable}` in its {what}, \
@@ -660,8 +690,7 @@ fn expand_with(
         }
         rest = &after[end + 1..];
     }
-    out.push_str(rest);
-    Ok(out)
+    expansion.push(out, rest, server, what)
 }
 
 fn is_env_name(name: &str) -> bool {
@@ -802,6 +831,10 @@ fn read_clients(options: &Options, home: &Path, project: &Path) -> Result<Client
             // The text goose's references fill over this file (8174381135,
             // point 2).
             let mut filled = fields::Filled::new(&source.path);
+            // The text the other clients' variables expand to over this
+            // file: each field within its bound, the file within a client
+            // file's, counted as it is built.
+            let expansion = fields::Expansion::new(Some(&source.path));
             for (original, entry) in map {
                 let own = if goose {
                     is_goose_callgate_entry(entry)
@@ -853,7 +886,9 @@ fn read_clients(options: &Options, home: &Path, project: &Path) -> Result<Client
                 let secrets = &mut secret_names;
                 let read = match source.dialect {
                     Dialect::Claude => fields::Read {
-                        transport: transport_with_lookup(original, &name, entry, secrets, &lookup)?,
+                        transport: transport_with_lookup(
+                            original, &name, entry, secrets, &lookup, &expansion,
+                        )?,
                         warnings: Vec::new(),
                     },
                     Dialect::Vscode { workspace } => {
@@ -862,10 +897,18 @@ fn read_clients(options: &Options, home: &Path, project: &Path) -> Result<Client
                             home: dirs.home.clone(),
                             lookup: &lookup,
                         };
+                        let variables = fields::InFile {
+                            variables: &variables,
+                            expansion: &expansion,
+                        };
                         fields::vscode(original, &name, entry, secrets, &variables)?
                     }
                     Dialect::Copilot => {
-                        fields::copilot(original, &name, entry, secrets, &fields::Copilot(&lookup))?
+                        let variables = fields::InFile {
+                            variables: &fields::Copilot(&lookup),
+                            expansion: &expansion,
+                        };
+                        fields::copilot(original, &name, entry, secrets, &variables)?
                     }
                     Dialect::Codex => fields::codex(original, &name, entry, secrets, &lookup)?,
                     Dialect::Goose => fields::goose(original, &name, entry, secrets, &mut filled)?,
@@ -1054,9 +1097,14 @@ fn transport(
     entry: &Value,
     secrets: &mut Names,
 ) -> Result<Transport, Failure> {
-    transport_with_lookup(original, name, entry, secrets, &|name| {
-        std::env::var(name).ok()
-    })
+    transport_with_lookup(
+        original,
+        name,
+        entry,
+        secrets,
+        &|name| std::env::var(name).ok(),
+        &fields::Expansion::new(None),
+    )
 }
 
 /// One server entry as Claude Code, Cursor and Claude Desktop write it,
@@ -1067,13 +1115,17 @@ fn transport_with_lookup(
     entry: &Value,
     secrets: &mut Names,
     lookup: fields::Lookup<'_>,
+    expansion: &fields::Expansion<'_>,
 ) -> Result<Transport, Failure> {
     fields::transport_with(
         original,
         name,
         entry,
         secrets,
-        &fields::Claude(lookup),
+        &fields::InFile {
+            variables: &fields::Claude(lookup),
+            expansion,
+        },
         fields::Types { local: false },
     )
 }
