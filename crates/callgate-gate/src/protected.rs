@@ -1312,6 +1312,97 @@ mod tests {
         );
     }
 
+    /// The protected paths of [`paths`], read from the working directory
+    /// `cwd`: `/p` is the protected directories' parent, `/w` is not.
+    fn from(cwd: &str) -> ProtectedPaths {
+        ProtectedPaths::new(
+            [
+                "/p/callgate.toml".to_owned(),
+                "/p/callgate.lock".to_owned(),
+                "/p/state/journal.db".to_owned(),
+            ],
+            ["/p/state".to_owned(), "/p/secrets".to_owned()],
+            cwd.to_owned(),
+            Some("/home/u".to_owned()),
+        )
+    }
+
+    /// Rule 5: a scheme's rest is read as it is, and trimmed only as well:
+    /// `..` followed by a Unicode space is a name, so `file:p/state/..`
+    /// and U+00A0 is a file under `/p/state`, as a WHATWG reader keeps it.
+    #[test]
+    fn gat_002_rule_5_a_schemes_rest_is_read_as_it_is_and_trimmed() {
+        for cwd in ["/p", "/w"] {
+            judged(
+                &from(cwd),
+                &[
+                    "file:p/state/..\u{a0}",
+                    "file:p/state/..\u{2028}",
+                    "x:p/secrets/..\u{3000}",
+                ],
+                &["file:p/state/..", "file:p/notes/..\u{a0}"],
+            );
+        }
+    }
+
+    /// Rule 5: where control characters are kept as characters, one at
+    /// either end of the reading or of a token is taken off as a trimming
+    /// reader takes it off; one inside stays part of its component, so
+    /// `.` U+0001 `.` is no parent step.
+    #[test]
+    fn gat_002_rule_5_a_control_at_either_end_is_taken_off_where_controls_are_kept() {
+        for cwd in ["/p", "/w"] {
+            judged(
+                &from(cwd),
+                &[
+                    "\u{1}file:p/state/a/.\u{1}./../x",
+                    " \u{1}file:p/state/a/.\u{1}./../x",
+                    "file:p/a/.\u{1}./../../state\u{1}",
+                    "'\u{1}file:p/state/a/.\u{1}./../x'",
+                ],
+                &["\u{1}file:p/notes/a/.\u{1}./../x"],
+            );
+        }
+    }
+
+    /// Rule 5: the reading whole, not only its tokens, is read up to its
+    /// first `?` or `#`, as a URL reader reads it, from any working
+    /// directory.
+    #[test]
+    fn gat_002_rule_5_a_reading_is_read_up_to_its_first_question_mark_or_hash() {
+        judged(
+            &from("/w"),
+            &[
+                "file:///p/a=b/../state?q",
+                "/p/a=b/../state#f",
+                "file:///p/a,b/../secrets?x",
+            ],
+            &["file:///p/a=b/../notes?q", "/p/a=b/../stately#f"],
+        );
+        judged(
+            &from("/p"),
+            &["\"../../state#f", "'c:../../state#'"],
+            &["\"../../notes#f"],
+        );
+    }
+
+    /// Rule 5: a string is also cut at quotes and brackets alone, as rule 4
+    /// cuts it, and read without the quotes around it once trimmed, so `=`,
+    /// `,`, `;` or `:` inside a quoted path stay in it.
+    #[test]
+    fn gat_002_rule_5_a_string_is_cut_at_quotes_and_brackets_alone() {
+        judged(
+            &from("/w"),
+            &["\"/p/a=b/../state\"", "('/p/a;b/../secrets')"],
+            &["\"/p/a=b/../notes\""],
+        );
+        judged(
+            &from("/p"),
+            &["'c://../state\"", " \"STATE/..;"],
+            &["'c://../notes\""],
+        );
+    }
+
     /// Rule 5: a URL inside a quoted, JSON or shell string keeps its
     /// scheme, as rule 4 cuts its tokens, so its rest is read as an
     /// absolute path too.
