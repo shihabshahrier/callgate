@@ -347,6 +347,7 @@ class ModelRound:
     async def run(self) -> Outcome:
         """The round, to its end or its stop; what stopped it is in
         ``stopped.json``, as for ``bench run``."""
+        from callgate_bench import binaries
         from callgate_bench.manifest import write_manifest
 
         runner = self.runner
@@ -367,6 +368,7 @@ class ModelRound:
             typecheck_sha256=runner.typecheck_sha256,
             binaries_held={name: one.how for name, one in runner.held.items()},
             setup={"escape": {**suite_digests(), "scripts": self.scripts}},
+            unmeasured_prompts=binaries.takes_unmeasured_prompts(runner.callgate),
         )
         short = self.cut(0)
         if short is not None:

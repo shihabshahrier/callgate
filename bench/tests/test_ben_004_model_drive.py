@@ -176,6 +176,8 @@ def test_ben_004_the_manifest_names_what_the_model_was_told_and_the_plan(tmp_pat
     for name, file in (("prompt_sha256", "model_prompt.toml"), ("cases_sha256", "cases.toml")):
         assert manifest["escape"][name] == hashlib.sha256((source / file).read_bytes()).hexdigest()
     assert manifest["escape"]["scripts"] == 5
+    # Whether its callgate was one built for prompt rounds (#703).
+    assert isinstance(manifest["unmeasured_prompts"], bool)
     assert manifest["planned"] == [
         {"suite": SUITE, "task_id": A, "repetition": n, "attempts": 1} for n in range(5)
     ]
