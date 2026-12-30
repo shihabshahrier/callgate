@@ -183,9 +183,11 @@ fn doctor_mark(mark: &str) -> Result<Vec<(String, String)>, String> {
             let check = entry
                 .strip_prefix("warn:")
                 .ok_or_else(|| wrong(&format!("{entry:?} is not warn:<check>")))?;
-            if check.is_empty() || !check.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+            // On every system, whichever it names (8214176345, point 1).
+            if !DOCTOR_CHECKS.contains(&check) {
                 return Err(wrong(&format!(
-                    "{check:?} is not the name of one of doctor's checks"
+                    "{check:?} is not one of doctor's six checks ({})",
+                    DOCTOR_CHECKS.join(", ")
                 )));
             }
             let pair = (system.to_owned(), check.to_owned());
@@ -215,10 +217,16 @@ fn read(blocks: &[Block], secrets: &str) -> Result<(Plan, Option<Doctor>), Strin
             .mark
             .as_deref()
             .is_some_and(|mark| mark == "doctor" || mark.starts_with("doctor "));
-        let runs_doctor = block
-            .code
-            .lines()
-            .any(|line| line.trim_start().starts_with("callgate doctor"));
+        // The word doctor anywhere in the block, however callgate is
+        // started (8214176345, point 2).
+        let runs_doctor = block.code.match_indices("doctor").any(|(at, word)| {
+            let part = |c: char| c.is_alphanumeric() || c == '_';
+            !block.code[..at].chars().next_back().is_some_and(part)
+                && !block.code[at + word.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(part)
+        });
         if runs_doctor && !marked {
             return Err(
                 "the page runs `callgate doctor` in a block without the doctor mark, \
