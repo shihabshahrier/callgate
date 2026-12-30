@@ -1,0 +1,729 @@
+//! TRU-004 (#538): `cargo xtask release`, which makes every decision of the
+//! release workflow. The criteria are the issue's, as 8214024108 amends them.
+//!
+//! - `release decide` is the first job's: is this a release at all.
+//! - `release missing` is each publishing job's: which files its registry
+//!   does not hold yet. What the registry holds counts only when it is ours,
+//!   by its digest.
+//! - `release list` is what is published where, in order. The rows hold it to
+//!   the packages' own manifests and to what the workflows build.
+//!
+//! What a command decides goes to stdout, in full or not at all, and why goes
+//! to stderr.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use saphyr::{LoadableYamlNode, Yaml};
+use serde_json::{Value, json};
+
+struct Run {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+fn xtask(args: &[&str]) -> Run {
+    let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(args)
+        .output()
+        .expect("run xtask");
+    Run {
+        code: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+/// A refusal: it fails, decides nothing, and says `why`.
+#[track_caller]
+fn refused(run: &Run, why: &str) {
+    assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.stdout, "", "a refusal decides nothing");
+    assert!(run.stderr.contains(why), "{why:?} in {}", run.stderr);
+}
+
+fn repository() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("the workspace")
+        .to_path_buf()
+}
+
+// ---- criterion 1: is this a release ------------------------------------------------------
+
+/// A git repository whose `Cargo.toml` has a version.
+struct Repo {
+    dir: tempfile::TempDir,
+}
+
+impl Repo {
+    fn new(version: &str) -> Self {
+        let repo = Self {
+            dir: tempfile::tempdir().expect("a directory"),
+        };
+        repo.git(&["init", "-q", "-b", "main"]);
+        repo.commit(version);
+        repo
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+            .args(args)
+            .current_dir(self.dir.path())
+            .output()
+            .expect("run git");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8(output.stdout)
+            .expect("text")
+            .trim()
+            .to_owned()
+    }
+
+    /// A commit whose workspace has `version`; the commit's id.
+    fn commit(&self, version: &str) -> String {
+        let manifest = format!("[workspace]\n\n[workspace.package]\nversion = {version:?}\n");
+        fs::write(self.dir.path().join("Cargo.toml"), manifest).expect("write");
+        self.git(&["add", "."]);
+        self.git(&["commit", "-q", "--allow-empty", "-m", "c"]);
+        self.git(&["rev-parse", "HEAD"])
+    }
+
+    fn decide(&self, args: &[&str]) -> Run {
+        let root = self.dir.path().to_str().expect("UTF-8");
+        xtask(&[&["release", "decide", "--root", root], args].concat())
+    }
+
+    fn push(&self, before: &str) -> Run {
+        self.decide(&[
+            "--event",
+            "push",
+            "--ref",
+            "refs/heads/main",
+            "--before",
+            before,
+        ])
+    }
+
+    fn dispatch(&self, git_ref: &str, version: &str, dry_run: bool) -> Run {
+        let dry_run = if dry_run { "true" } else { "false" };
+        self.decide(&[
+            "--event",
+            "workflow_dispatch",
+            "--ref",
+            git_ref,
+            "--version",
+            version,
+            "--dry-run",
+            dry_run,
+        ])
+    }
+}
+
+#[track_caller]
+fn decides(run: &Run, build: bool, publish: bool, version: &str) {
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(
+        run.stdout,
+        format!("build={build}\npublish={publish}\nversion={version}\n"),
+        "{}",
+        run.stderr
+    );
+}
+
+const MAIN: &str = "refs/heads/main";
+
+#[test]
+fn tru_004_a_push_that_raises_the_version_is_a_release() {
+    let repo = Repo::new("0.1.0");
+    let before = repo.git(&["rev-parse", "HEAD"]);
+    repo.git(&["tag", "v0.1.0"]);
+    // Not of a release, whatever a tag's name holds.
+    repo.git(&["tag", "bench-labels-v9"]);
+    repo.commit("0.2.0");
+    decides(&repo.push(&before), true, true, "0.2.0");
+    // The first release of all has no tag to be higher than.
+    repo.git(&["tag", "-d", "v0.1.0"]);
+    decides(&repo.push(&before), true, true, "0.2.0");
+}
+
+#[test]
+fn tru_004_a_push_that_leaves_the_version_does_nothing() {
+    let repo = Repo::new("0.1.0");
+    let before = repo.git(&["rev-parse", "HEAD"]);
+    repo.commit("0.1.0");
+    let run = repo.push(&before);
+    decides(&run, false, false, "0.1.0");
+    assert!(run.stderr.contains("does not change"), "{}", run.stderr);
+}
+
+/// The versions a push raises in several commits count as one change: what
+/// `main` had before the push, not the last commit's parent.
+#[test]
+fn tru_004_a_push_of_two_commits_is_held_against_what_main_had() {
+    let repo = Repo::new("0.1.0");
+    let before = repo.git(&["rev-parse", "HEAD"]);
+    repo.commit("0.2.0");
+    repo.commit("0.2.0");
+    decides(&repo.push(&before), true, true, "0.2.0");
+}
+
+#[test]
+fn tru_004_a_version_with_its_tag_or_not_above_the_latest_does_nothing() {
+    for (tags, version, why) in [
+        (&["v0.2.0"][..], "0.2.0", "v0.2.0"),
+        (&["v0.3.0"], "0.2.0", "v0.3.0"),
+        // By number, not by letter, and whatever order the tags were made in.
+        (&["v0.10.0", "v0.9.0"], "0.9.1", "v0.10.0"),
+        // A release is above its own candidates, which are ordered too.
+        (&["v0.2.0"], "0.2.0-rc.1", "v0.2.0"),
+        (&["v0.2.0-rc.10"], "0.2.0-rc.9", "v0.2.0-rc.10"),
+    ] {
+        let repo = Repo::new("0.1.0");
+        let before = repo.git(&["rev-parse", "HEAD"]);
+        for tag in tags {
+            repo.git(&["tag", tag]);
+        }
+        repo.commit(version);
+        for run in [repo.push(&before), repo.dispatch(MAIN, version, false)] {
+            decides(&run, false, false, version);
+            assert!(run.stderr.contains(why), "{why} in {}", run.stderr);
+        }
+    }
+    let repo = Repo::new("0.1.0");
+    let before = repo.git(&["rev-parse", "HEAD"]);
+    repo.git(&["tag", "v0.2.0-rc.10"]);
+    repo.commit("0.2.0");
+    decides(&repo.push(&before), true, true, "0.2.0");
+}
+
+/// What the latest release is cannot be known then.
+#[test]
+fn tru_004_a_release_tag_that_is_no_version_stops_the_release() {
+    let repo = Repo::new("0.1.0");
+    let before = repo.git(&["rev-parse", "HEAD"]);
+    repo.git(&["tag", "v0.2"]);
+    repo.commit("0.2.0");
+    refused(&repo.push(&before), "v0.2");
+}
+
+#[test]
+fn tru_004_a_dispatch_finishes_the_release_of_the_trees_version_only() {
+    let repo = Repo::new("0.1.0");
+    repo.git(&["tag", "v0.1.0"]);
+    repo.commit("0.2.0");
+    repo.commit("0.2.0");
+    decides(&repo.dispatch(MAIN, "0.2.0", false), true, true, "0.2.0");
+    for version in ["0.1.0", "0.3.0", "v0.2.0", "", "0.2.0 "] {
+        refused(&repo.dispatch(MAIN, version, false), "0.2.0");
+    }
+}
+
+#[test]
+fn tru_004_only_main_publishes() {
+    let repo = Repo::new("0.1.0");
+    let before = repo.git(&["rev-parse", "HEAD"]);
+    repo.commit("0.2.0");
+    for git_ref in ["refs/heads/x", "refs/tags/main", "main", "refs/heads/main2"] {
+        refused(&repo.dispatch(git_ref, "0.2.0", false), "refs/heads/main");
+        let run = repo.decide(&["--event", "push", "--ref", git_ref, "--before", &before]);
+        refused(&run, "refs/heads/main");
+    }
+}
+
+#[test]
+fn tru_004_a_dry_run_builds_on_any_branch_and_never_publishes() {
+    let repo = Repo::new("0.2.0");
+    for git_ref in [MAIN, "refs/heads/x"] {
+        decides(&repo.dispatch(git_ref, "0.2.0", true), true, false, "0.2.0");
+    }
+    refused(&repo.dispatch(MAIN, "0.3.0", true), "0.2.0");
+    // Released already: a dry run is a test of the workflow.
+    repo.git(&["tag", "v0.2.0"]);
+    decides(&repo.dispatch(MAIN, "0.2.0", true), true, false, "0.2.0");
+}
+
+#[test]
+fn tru_004_no_other_event_is_a_release() {
+    let repo = Repo::new("0.1.0");
+    let before = repo.git(&["rev-parse", "HEAD"]);
+    repo.commit("0.2.0");
+    for event in ["pull_request_target", "workflow_run", "schedule", ""] {
+        let run = repo.decide(&["--event", event, "--ref", MAIN, "--before", &before]);
+        refused(&run, "event");
+    }
+}
+
+/// A clone without `main`'s last commit (a shallow one), or a new branch's
+/// zeros: whether the push changed the version is not known.
+#[test]
+fn tru_004_a_push_whose_start_is_not_there_stops_the_release() {
+    let repo = Repo::new("0.1.0");
+    repo.commit("0.2.0");
+    for before in ["0000000000000000000000000000000000000000", "", "--all"] {
+        refused(&repo.push(before), "before");
+    }
+}
+
+/// The answer's lines are the workflow's outputs.
+#[test]
+fn tru_004_a_version_that_is_no_version_writes_no_output() {
+    for version in ["0.2.0\npublish=true", "0.2", "0.2.0+build", "latest"] {
+        let repo = Repo::new("0.1.0");
+        let before = repo.git(&["rev-parse", "HEAD"]);
+        repo.commit(version);
+        refused(&repo.push(&before), "version");
+        refused(&repo.dispatch(MAIN, version, true), "version");
+    }
+}
+
+// ---- criterion 5: what is missing ----------------------------------------------------------
+
+const REGISTRIES: [&str; 3] = ["crates-io", "pypi", "npm"];
+
+/// The files of one registry as the build made them: a directory, the digests
+/// the build recorded, and what a registry says when it holds them.
+struct Built {
+    dir: tempfile::TempDir,
+    registry: &'static str,
+    names: Vec<String>,
+}
+
+fn list(registry: &str) -> Vec<String> {
+    let run = xtask(&["release", "list", registry, "--version", "0.2.0"]);
+    assert_eq!(run.code, Some(0), "{registry}: {}", run.stderr);
+    run.stdout.lines().map(str::to_owned).collect()
+}
+
+fn digest(tool: &str, path: &Path) -> String {
+    let output = Command::new("python3")
+        .args(["-I", "-c"])
+        .arg("import hashlib,sys;print(hashlib.new(sys.argv[1],open(sys.argv[2],'rb').read()).hexdigest())")
+        .arg(tool)
+        .arg(path)
+        .output()
+        .expect("run python3");
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout)
+        .expect("text")
+        .trim()
+        .to_owned()
+}
+
+impl Built {
+    fn new(registry: &'static str) -> Self {
+        let dir = tempfile::tempdir().expect("a directory");
+        let names = list(registry);
+        assert!(names.len() > 2, "{names:?}");
+        fs::create_dir(dir.path().join("files")).expect("a directory");
+        let built = Self {
+            dir,
+            registry,
+            names,
+        };
+        let mut sums = String::new();
+        for name in &built.names {
+            fs::write(built.file(name), format!("the bytes of {name}")).expect("write");
+            sums += &format!("{}  {name}\n", digest("sha256", &built.file(name)));
+        }
+        fs::write(built.dir.path().join("SHA256SUMS"), sums).expect("write");
+        built
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.dir.path().join("files").join(name)
+    }
+
+    /// What this registry says of one of our files: npm has a SHA-512.
+    fn ours(&self, name: &str) -> String {
+        let tool = if self.registry == "npm" {
+            "sha512"
+        } else {
+            "sha256"
+        };
+        format!("{tool}:{}", digest(tool, &self.file(name)))
+    }
+
+    fn missing(&self, held: &Value) -> Run {
+        let path = |name: &str| {
+            self.dir
+                .path()
+                .join(name)
+                .to_str()
+                .expect("UTF-8")
+                .to_owned()
+        };
+        fs::write(path("held.json"), held.to_string()).expect("write");
+        xtask(&[
+            "release",
+            "missing",
+            self.registry,
+            "--version",
+            "0.2.0",
+            "--built",
+            &path("files"),
+            "--digests",
+            &path("SHA256SUMS"),
+            "--held",
+            &path("held.json"),
+        ])
+    }
+}
+
+#[track_caller]
+fn prints(run: &Run, names: &[String]) {
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(run.stdout.lines().collect::<Vec<_>>(), names);
+}
+
+#[test]
+fn tru_004_a_registry_that_holds_nothing_gets_every_file_in_order() {
+    for registry in REGISTRIES {
+        let built = Built::new(registry);
+        prints(&built.missing(&json!({})), &built.names);
+    }
+}
+
+#[test]
+fn tru_004_a_second_run_publishes_only_what_is_missing() {
+    for registry in REGISTRIES {
+        let built = Built::new(registry);
+        // Each place a first run can have stopped at.
+        for stopped in 1..=built.names.len() {
+            let (there, left) = built.names.split_at(stopped);
+            let held: BTreeMap<_, _> = there.iter().map(|n| (n, built.ours(n))).collect();
+            prints(&built.missing(&json!(held)), left);
+        }
+        // Not only a run that stopped: any one file.
+        let first = &built.names[0];
+        let held: BTreeMap<_, _> = built.names[1..]
+            .iter()
+            .map(|n| (n, built.ours(n)))
+            .collect();
+        prints(&built.missing(&json!(held)), std::slice::from_ref(first));
+    }
+}
+
+/// The version is there, and it is not what was built: not a skip, and
+/// nothing after it is published either.
+#[test]
+fn tru_004_a_version_that_is_there_and_is_not_ours_stops_the_release() {
+    for registry in REGISTRIES {
+        let built = Built::new(registry);
+        let name = built.names.last().expect("a file");
+        let ours = built.ours(name);
+        let (tool, hex) = ours.split_once(':').expect("a digest");
+        let first = if hex.starts_with('0') { "1" } else { "0" };
+        for theirs in [
+            json!(format!("{tool}:{first}{}", &hex[1..])),
+            // No digest to compare is not a match.
+            json!(null),
+            json!(""),
+            json!(hex),
+            json!(format!("{tool}:")),
+            json!(format!("{tool}:{}", &hex[1..])),
+            json!(format!("md5:{hex}")),
+        ] {
+            let mut held = serde_json::Map::new();
+            held.insert(name.clone(), theirs);
+            refused(&built.missing(&Value::Object(held)), name);
+        }
+    }
+}
+
+#[test]
+fn tru_004_a_file_there_that_no_build_of_ours_makes_stops_the_release() {
+    for registry in REGISTRIES {
+        let built = Built::new(registry);
+        let stray = "callgate_mcp-0.2.0.tar.gz";
+        let held = json!({ stray: format!("sha256:{}", "a".repeat(64)) });
+        refused(&built.missing(&held), stray);
+    }
+}
+
+#[test]
+fn tru_004_only_the_files_the_build_recorded_are_published() {
+    for registry in REGISTRIES {
+        let one = Built::new(registry);
+        let name = &one.names[1];
+        fs::write(one.file(name), "other bytes").expect("write");
+        refused(&one.missing(&json!({})), name);
+
+        let gone = Built::new(registry);
+        fs::remove_file(gone.file(name)).expect("remove");
+        refused(&gone.missing(&json!({})), name);
+
+        let more = Built::new(registry);
+        fs::write(more.file("extra-0.2.0.tgz"), "x").expect("write");
+        refused(&more.missing(&json!({})), "extra-0.2.0.tgz");
+
+        let unrecorded = Built::new(registry);
+        let sums = unrecorded.dir.path().join("SHA256SUMS");
+        let kept: String = fs::read_to_string(&sums)
+            .expect("read")
+            .lines()
+            .filter(|line| !line.ends_with(&format!("  {name}")))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        fs::write(&sums, kept).expect("write");
+        refused(&unrecorded.missing(&json!({})), name);
+    }
+}
+
+// ---- criterion 7: the lists cannot drift -----------------------------------------------------
+
+fn metadata() -> Vec<Value> {
+    let output = Command::new(env!("CARGO"))
+        .args(["metadata", "--no-deps", "--format-version", "1", "--locked"])
+        .current_dir(repository())
+        .output()
+        .expect("run cargo metadata");
+    assert!(output.status.success(), "{output:?}");
+    let all: Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    all["packages"].as_array().expect("packages").clone()
+}
+
+/// The names in `release list crates-io`: `<name>-0.2.0.crate`.
+fn crates() -> Vec<String> {
+    list("crates-io")
+        .iter()
+        .map(|file| {
+            file.strip_suffix("-0.2.0.crate")
+                .expect("a crate")
+                .to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn tru_004_the_published_crates_are_those_that_allow_it() {
+    let allowed: BTreeSet<String> = metadata()
+        .iter()
+        .filter(|package| package["publish"].is_null())
+        .map(|package| package["name"].as_str().expect("a name").to_owned())
+        .collect();
+    let listed = crates();
+    assert_eq!(listed.iter().cloned().collect::<BTreeSet<_>>(), allowed);
+    assert_eq!(listed.len(), allowed.len(), "a crate twice: {listed:?}");
+}
+
+/// Dev-dependencies too: the published manifest keeps one that has a version,
+/// so its registry must hold it first (8148512565).
+#[test]
+fn tru_004_each_crate_is_published_after_every_crate_its_manifest_names() {
+    let order = crates();
+    let place = |name: &str| order.iter().position(|one| one == name);
+    let mut late = Vec::new();
+    for package in metadata() {
+        let name = package["name"].as_str().expect("a name");
+        let Some(own) = place(name) else { continue };
+        for needs in package["dependencies"].as_array().expect("dependencies") {
+            let needed = needs["name"].as_str().expect("a name");
+            // One with a path and no version is not in the published manifest.
+            let kept = needs["req"] != "*";
+            if kept && needed != name && place(needed).is_some_and(|there| there > own) {
+                late.push(format!("{name} before {needed}"));
+            }
+        }
+    }
+    assert!(late.is_empty(), "{late:?}");
+}
+
+#[test]
+fn tru_004_npm_gets_each_platform_package_and_then_the_root() {
+    let path = repository().join("packaging/npm/callgate/package.json");
+    let root: Value = serde_json::from_str(&fs::read_to_string(path).expect("read")).expect("JSON");
+    let platforms: BTreeSet<String> = root["optionalDependencies"]
+        .as_object()
+        .expect("the platform packages")
+        .keys()
+        .map(|name| {
+            format!(
+                "{}-0.2.0.tgz",
+                name.trim_start_matches('@').replace('/', "-")
+            )
+        })
+        .collect();
+    let listed = list("npm");
+    let (last, first) = listed.split_last().expect("packages");
+    assert_eq!(last, "callgate-0.2.0.tgz");
+    assert_eq!(first.iter().cloned().collect::<BTreeSet<_>>(), platforms);
+    assert_eq!(first.len(), platforms.len(), "one twice: {listed:?}");
+}
+
+fn workflow(name: &str) -> Yaml<'static> {
+    let path = repository().join(".github/workflows").join(name);
+    let text = fs::read_to_string(&path).unwrap_or_else(|error| panic!("{name}: {error}"));
+    let mut documents = Yaml::load_from_str(text.leak()).expect("YAML");
+    assert_eq!(documents.len(), 1, "{name}");
+    documents.remove(0)
+}
+
+fn keys(node: &Yaml<'_>) -> Vec<String> {
+    node.as_mapping()
+        .map(|map| {
+            map.keys()
+                .filter_map(Yaml::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn get<'n>(node: &'n Yaml<'static>, path: &[&str]) -> Option<&'n Yaml<'static>> {
+    path.iter().try_fold(node, |at, key| at.as_mapping_get(key))
+}
+
+/// The four platforms, of `release list pypi` and npm's: a wheel and a package
+/// for each, and a job of the build for each.
+#[test]
+fn tru_004_the_build_makes_what_is_published_and_nothing_else() {
+    let platforms: BTreeSet<String> = list("npm")
+        .iter()
+        .filter_map(|file| file.strip_prefix("shahriar-labs-callgate-"))
+        .map(|file| file.trim_end_matches("-0.2.0.tgz").to_owned())
+        .collect();
+    let wheels = list("pypi");
+    assert_eq!(wheels.len(), platforms.len(), "{wheels:?}");
+    assert!(
+        wheels
+            .iter()
+            .all(|file| file.starts_with("callgate_mcp-0.2.0-") && file.ends_with(".whl")),
+        "wheels only, no sdist: {wheels:?}"
+    );
+    let build = workflow("prerelease-build.yml");
+    for job in ["binary", "wheel"] {
+        let made: Vec<String> = get(&build, &["jobs", job, "strategy", "matrix", "include"])
+            .and_then(Yaml::as_sequence)
+            .unwrap_or_else(|| panic!("{job} has a matrix"))
+            .iter()
+            .filter_map(|entry| get(entry, &["platform"])?.as_str())
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            made.iter().cloned().collect::<BTreeSet<_>>(),
+            platforms,
+            "{job}"
+        );
+        assert_eq!(made.len(), platforms.len(), "{job}: one twice");
+    }
+}
+
+/// Every job of `release.yml`, and each one's steps' text.
+fn jobs() -> Vec<(String, Yaml<'static>, Vec<String>)> {
+    let release = workflow("release.yml");
+    let jobs = get(&release, &["jobs"]).expect("jobs");
+    keys(jobs)
+        .into_iter()
+        .map(|name| {
+            let job = get(jobs, &[&name]).expect("a job").clone();
+            let runs = get(&job, &["steps"])
+                .and_then(Yaml::as_sequence)
+                .map(|steps| {
+                    steps
+                        .iter()
+                        .filter_map(|step| get(step, &["run"])?.as_str())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            (name, job, runs)
+        })
+        .collect()
+}
+
+#[test]
+fn tru_004_the_workflow_publishes_each_registrys_list_once_and_names_nothing_itself() {
+    let mut asked: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for (name, job, runs) in jobs() {
+        let text = runs.join("\n");
+        for registry in REGISTRIES {
+            if text.contains(&format!("cargo xtask release publish {registry}")) {
+                asked.entry(registry).or_default().push(name.clone());
+                assert_eq!(
+                    get(&job, &["environment"]).and_then(Yaml::as_str),
+                    Some("release"),
+                    "{name} publishes"
+                );
+            }
+        }
+        // What is published, and its order, is `xtask`'s to say.
+        for own in ["cargo publish", "npm publish", "uv publish", "twine upload"] {
+            assert!(!text.contains(own), "{name} runs `{own}` itself");
+        }
+        for crate_name in crates() {
+            let named = format!("-p {crate_name}");
+            assert!(
+                !text.split('\n').any(|line| line.contains(&named)),
+                "{name}: {named}"
+            );
+        }
+    }
+    for registry in REGISTRIES {
+        assert_eq!(
+            asked.get(registry).map(Vec::len),
+            Some(1),
+            "{registry}: {asked:?}"
+        );
+    }
+}
+
+#[test]
+fn tru_004_the_workflow_starts_on_main_and_by_hand_only() {
+    let release = workflow("release.yml");
+    let on = get(&release, &["on"]).expect("on");
+    let mut events = keys(on);
+    events.sort();
+    assert_eq!(events, ["push", "workflow_dispatch"]);
+    let branches = get(on, &["push", "branches"]).and_then(Yaml::as_sequence);
+    let branches: Vec<_> = branches
+        .expect("branches")
+        .iter()
+        .map(Yaml::as_str)
+        .collect();
+    assert_eq!(branches, [Some("main")]);
+    assert_eq!(keys(get(on, &["push"]).expect("push")), ["branches"]);
+}
+
+/// Point 2 of 8214024108: permissions are an allow list.
+#[test]
+fn tru_004_only_a_publishing_job_can_ask_for_an_identity() {
+    let release = workflow("release.yml");
+    let top = get(&release, &["permissions"]).expect("permissions");
+    assert!(
+        top.as_mapping().is_some_and(|map| map.is_empty()),
+        "{top:?}"
+    );
+    for (name, job, _) in jobs() {
+        let permissions = get(&job, &["permissions"]).unwrap_or_else(|| panic!("{name} says"));
+        assert!(
+            permissions.as_mapping().is_some(),
+            "{name}: {permissions:?}"
+        );
+        let publishes = get(&job, &["environment"]).is_some();
+        for scope in keys(permissions) {
+            let writes = get(permissions, &[&scope]).and_then(Yaml::as_str) == Some("write");
+            assert!(!writes || publishes, "{name} may write {scope}");
+        }
+        for step in get(&job, &["steps"])
+            .and_then(Yaml::as_sequence)
+            .into_iter()
+            .flatten()
+        {
+            let action = get(step, &["uses"]).and_then(Yaml::as_str).unwrap_or("");
+            if action.starts_with("actions/checkout@") {
+                let kept = get(step, &["with", "persist-credentials"]).and_then(Yaml::as_bool);
+                assert_eq!(kept, Some(false), "{name} keeps the checkout's token");
+            }
+        }
+    }
+    let path = repository().join(".github/workflows/release.yml");
+    let text = fs::read_to_string(path).expect("read");
+    for word in ["secrets.", "secrets[", "secrets: inherit"] {
+        assert!(!text.contains(word), "a repository secret is read: {word}");
+    }
+}

@@ -6298,6 +6298,7 @@ dependencies = [
  "html5ever",
  "proc-macro2",
  "pulldown-cmark",
+ "saphyr",
  "serde",
  "serde_json",
  "sqlx",

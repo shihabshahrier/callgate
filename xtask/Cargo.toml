@@ -37,6 +37,8 @@ webpki-root-certs.workspace = true
 
 [dev-dependencies]
 callgate-policy.workspace = true
+# The release workflows, read by the rows of TRU-004 (#538).
+saphyr.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 
