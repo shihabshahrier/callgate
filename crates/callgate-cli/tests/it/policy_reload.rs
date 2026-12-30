@@ -437,6 +437,30 @@ impl Setup {
         }
     }
 
+    /// What request `id` was made with, as its one item keeps it.
+    async fn shown(&self, id: &str) -> Value {
+        let path = self.path().join("state/journal.db");
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&path)
+                    .busy_timeout(LIMIT)
+                    .read_only(true),
+            )
+            .await
+            .expect("open the store read-only");
+        let data: String = sqlx::query_scalar("SELECT data FROM approvals WHERE approval_id = ?")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .expect("the request");
+        pool.close().await;
+        let request: Value = serde_json::from_str(&data).expect("JSON");
+        let mut shown = request["items"][0]["detail"].clone();
+        shown["tool"] = request["items"][0]["tool"].clone();
+        shown
+    }
+
     fn approve(&self, id: &str) {
         let run = self.callgate(&["approvals", "approve", id]);
         assert_eq!(run.code, Some(0), "approve: {}", run.stderr);
@@ -2343,6 +2367,49 @@ async fn gat_009_an_approval_counts_only_for_the_rules_it_was_shown_with(
             .all(|(_, _, a)| a["response"] == "approved"),
         "{approvals:#?}"
     );
+}
+
+/// 8208998803: a reload between a decision and its request (the test stage
+/// `ask_requesting`). The person is shown what the gate decided: that
+/// decision's rules, and the hash of its policy. Their approval is then
+/// decided again under the policy in force, whose second rule was not shown,
+/// so the call asks again.
+///
+/// The mutant: the request made with the hash in force when it is made, which
+/// puts the new policy's name on the old policy's rules.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_009_a_reload_before_the_request_shows_the_decision_that_asked() {
+    let setup = Setup::new();
+    let refunds = rule("refunds", "svc.refund", "ask");
+    let conf = setup.asking("5m", policy(&[&refunds]));
+    let stage = Stage::new(&setup, "ask_requesting");
+    let serve = setup.serve_with(&conf, &[stage.env()]).await;
+    let old = setup.hash();
+    let (n, answer) = serve.begin("asking", "svc.refund", json!({}));
+    stage.held().await;
+    assert_eq!(setup.pending(), Vec::<Value>::new(), "its request is made");
+    let new = policy(&[&refunds, &rule("second", "svc.refund", "ask")]);
+    let new = serve.reload(&conf.policy(new)).await;
+    stage.put("release");
+
+    let first = setup.asked("call").await;
+    let shown = setup.shown(&first).await;
+    assert_eq!(shown["asking"], json!(["refunds"]), "{shown}");
+    assert_eq!(shown["policy_hash"], old, "{shown}");
+    setup.approve(&first);
+
+    let second = setup.asked("call").await;
+    assert_ne!(second, first, "the call did not ask again");
+    assert_eq!(setup.received("refund"), 0, "sent on an answer to less");
+    assert_names_both(&setup, n, "ask", &new, &old).await;
+    let shown = setup.shown(&second).await;
+    assert_eq!(shown["asking"], json!(["refunds", "second"]), "{shown}");
+    assert_eq!(shown["policy_hash"], new, "{shown}");
+    setup.approve(&second);
+    let answer = answer.await.expect("the call");
+    serve.stop().await;
+    assert!(text(&answer).contains("refunded"), "{answer}");
+    assert_eq!(setup.received("refund"), 1);
 }
 
 /// The same for a site of an approved plan (gate.md, "What approving
