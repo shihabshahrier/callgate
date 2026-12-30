@@ -1355,4 +1355,52 @@ mod tests {
             assert_eq!(holder.policy().hash(), hash_of(&main, &text), "{held}");
         }
     }
+
+    /// A target that panics the first time a policy is put in force.
+    struct PanicsAtFirst<'a> {
+        holder: &'a Holder,
+        panicked: AtomicBool,
+    }
+
+    impl Target for PanicsAtFirst<'_> {
+        fn policy(&self) -> Arc<InForce> {
+            self.holder.policy()
+        }
+
+        fn put_in_force(&self, in_force: InForce) {
+            assert!(self.panicked.swap(true, Ordering::SeqCst), "a fault");
+            self.holder.put_in_force(in_force);
+        }
+    }
+
+    /// A panic while a change is put in force leaves the change owed (rule 2
+    /// of 8233327618): a later try applies it. The mutant: what was read kept
+    /// as read before it is applied.
+    #[test]
+    fn gat_009_a_change_whose_apply_panicked_is_applied() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let main = dir.path().join("callgate.toml");
+        let (start, holder) = started(&main, &config("a", "allow"));
+        let t0 = Instant::now();
+        let mut watch = watching(start, Box::new(FileSystem), &holder, t0);
+        let text = config("b", "deny");
+        saved(&main, &text);
+        let target = PanicsAtFirst {
+            holder: &holder,
+            panicked: AtomicBool::new(false),
+        };
+        let at = t0 + Duration::from_secs(60);
+        watch.poll(&target, at);
+        // As the thread does, wherever the panic is caught.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            watch.poll(&target, at + SETTLE);
+        }));
+        assert!(target.panicked.load(Ordering::SeqCst), "nothing panicked");
+        polled_on(&mut watch, &target, at + SETTLE + POLL);
+        assert_eq!(
+            holder.policy().hash(),
+            hash_of(&main, &text),
+            "the change was dropped"
+        );
+    }
 }
