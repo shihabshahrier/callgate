@@ -460,6 +460,7 @@ fn setting(
         }
         Text::Plain(value) => {
             let name = secret_name(name, key, secrets, shown)?;
+            secrets.hold(&value)?;
             let value = SecretString::from(value);
             // Held while the command runs, so a panic's message is redacted
             // of it (#43).

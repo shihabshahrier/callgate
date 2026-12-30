@@ -48,6 +48,10 @@ const MAX_CLIENT_FILE: u64 = 64 * 1024 * 1024;
 const MAX_SERVERS: usize = 1000;
 /// The longest command, argument, URL or value accepted from a client.
 const MAX_TEXT: usize = 64 * 1024;
+/// What `init` holds as secrets from one client file, in all (CON-002):
+/// each value is at most [`MAX_TEXT`], and every value held is redacted from
+/// a panic's message, so their total is bounded too.
+const MAX_HELD: u64 = 1024 * 1024;
 /// The longest server or secret name callgate writes.
 const MAX_NAME: usize = 64;
 
@@ -835,6 +839,9 @@ fn read_clients(options: &Options, home: &Path, project: &Path) -> Result<Client
             // file: each field within its bound, the file within a client
             // file's, counted as it is built.
             let expansion = fields::Expansion::new(Some(&source.path));
+            // The values held as secrets from this file, counted against
+            // their bound.
+            secret_names.reading(&source.path);
             for (original, entry) in map {
                 let own = if goose {
                     is_goose_callgate_entry(entry)
@@ -1156,9 +1163,15 @@ fn bearer_token(value: &str) -> Option<String> {
         .then(|| token.trim().to_owned())
 }
 
-/// Names already used, compared without case, so `a` and `A` do not both appear.
+/// Names already used, compared without case, so `a` and `A` do not both appear;
+/// for secrets, also the values `init` holds from the client file being read.
 #[derive(Default)]
-struct Names(BTreeSet<String>);
+struct Names {
+    used: BTreeSet<String>,
+    /// The client file whose values are being held as secrets, and their
+    /// bytes so far (CON-002): `None` outside a file.
+    held: Option<(PathBuf, u64)>,
+}
 
 impl Names {
     /// `base`, or `base-2`, `base-3` and so on, whichever is free.
@@ -1173,11 +1186,34 @@ impl Names {
                 stem.truncate(MAX_NAME - suffix.len());
                 format!("{stem}{suffix}")
             };
-            if self.0.insert(candidate.to_lowercase()) {
+            if self.used.insert(candidate.to_lowercase()) {
                 return candidate;
             }
             n += 1;
         }
+    }
+
+    /// Counts the values held from now on as `file`'s.
+    fn reading(&mut self, file: &Path) {
+        self.held = Some((file.to_path_buf(), 0));
+    }
+
+    /// Counts `value`, one more value `init` holds as a secret, against
+    /// [`MAX_HELD`], what it holds from one client file in all: past it,
+    /// the refusal names the file and no value, before the value is held.
+    fn hold(&mut self, value: &str) -> Result<(), Failure> {
+        let Some((file, bytes)) = &mut self.held else {
+            return Ok(());
+        };
+        *bytes = bytes.saturating_add(u64::try_from(value.len()).unwrap_or(u64::MAX));
+        if *bytes > MAX_HELD {
+            return Err(Failure::client_file(format!(
+                "{}: the values callgate init would keep as secrets from it come to more than \
+                 1 MiB, so callgate init left the file as it is",
+                file.display()
+            )));
+        }
+        Ok(())
     }
 }
 
