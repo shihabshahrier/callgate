@@ -94,11 +94,46 @@ jobs:
           cargo xtask release wait-ci --repository "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" \
             --seconds 7800 --every 60
 
-  # Every file of the release, each with the digest its build job recorded; the
-  # installer and the SBOMs, made here; and the digest of all of them, which the
-  # jobs below hold the files to.
+  # An SBOM for each binary and target. The tool that writes them is other
+  # people's code, so it runs here, where no file of the release is, and this
+  # job records what it made as the build's jobs do.
+  sboms:
+    needs: decide
+    if: needs.decide.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      digests: ${{ steps.digests.outputs.digests }}
+    env:
+      VERSION: ${{ needs.decide.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Install cargo-cyclonedx
+        run: cargo install --locked cargo-cyclonedx --version 0.5.10
+      - name: Write the SBOMs
+        run: cargo xtask release sboms --version "$VERSION" --out sboms
+      - name: Record the digest of each SBOM
+        id: digests
+        run: |
+          cargo xtask release digests sboms/*.cdx.json > recorded
+          { echo 'digests<<END_OF_DIGESTS'; cat recorded; echo END_OF_DIGESTS; } >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sboms
+          path: sboms/*.cdx.json
+          if-no-files-found: error
+
+  # Every file of the release, each with the digest its own job recorded; the
+  # installer, made here; and the digest of all of them, which the jobs below
+  # hold the files to. No code but this repository's runs beside the files.
   files:
-    needs: [decide, build]
+    needs: [decide, build, sboms]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -117,21 +152,18 @@ jobs:
         with:
           pattern: "!image-*"
           path: built
-      - name: Take the files the build recorded
+      - name: Take the files their jobs recorded
         env:
-          DIGESTS: ${{ needs.build.outputs.digests }}
+          BUILD: ${{ needs.build.outputs.digests }}
+          SBOMS: ${{ needs.sboms.outputs.digests }}
         run: |
-          printf '%s\n' "$DIGESTS" > recorded
+          printf '%s\n' "$BUILD" "$SBOMS" > recorded
           cargo xtask release collect --version "$VERSION" --from built --digests recorded --out files
       - name: Write the version and the checksums into the installer
         run: |
           cargo xtask release installer --version "$VERSION" --digests recorded \
             --out files/github/callgate-installer.sh
           shellcheck files/github/callgate-installer.sh
-      - name: Install cargo-cyclonedx
-        run: cargo install --locked cargo-cyclonedx --version 0.5.10
-      - name: Write the SBOMs
-        run: cargo xtask release sboms --version "$VERSION" --out files/github
       - name: Verify every archive again
         run: |
           cargo xtask package verify files/crates-io/*.crate files/pypi/*.whl files/npm/*.tgz \
@@ -139,7 +171,7 @@ jobs:
       - name: Record the digest of every file
         id: sums
         run: |
-          cargo xtask release sums --version "$VERSION" --files files > SHA256SUMS
+          cargo xtask release sums --version "$VERSION" --digests recorded --files files > SHA256SUMS
           cp SHA256SUMS files/github/SHA256SUMS
           { echo 'digests<<END_OF_DIGESTS'; cat SHA256SUMS; echo END_OF_DIGESTS; } >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

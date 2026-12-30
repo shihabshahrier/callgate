@@ -1,7 +1,7 @@
 //! The files of the GitHub release (#538): each platform's archive, and the
 //! installer that takes one.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -28,17 +28,14 @@ pub fn release_files(version: &str) -> Vec<String> {
         .collect()
 }
 
-/// The files the build's jobs make, with the registry each goes to. The rest
-/// of the release's files are made from these, or from the tree.
+/// The files other jobs make and record, the build's and the SBOMs', with the
+/// registry each goes to. The job that has them all makes [`INSTALLER`] and
+/// [`SUMS`], and no other.
 fn built(version: &str) -> Result<BTreeMap<String, &'static str>, String> {
-    let archives: BTreeSet<String> = NPM_PLATFORMS
-        .iter()
-        .map(|platform| archive_name(version, platform.target))
-        .collect();
     let mut all = BTreeMap::new();
     for (registry, dir) in Registry::ALL {
         for name in registry.files(version)? {
-            if registry != Registry::GitHub || archives.contains(&name) {
+            if name != INSTALLER && name != SUMS {
                 all.insert(name, dir);
             }
         }
@@ -57,7 +54,7 @@ pub fn digests(files: &[&str]) -> Answer {
     Ok(lines)
 }
 
-/// `release collect`: takes each file the build makes out of `from`, where its
+/// `release collect`: takes each file other jobs make out of `from`, where its
 /// jobs' uploads are, into a directory for each registry. Each is there once,
 /// with the digest its job recorded in `digests`, and nothing else is recorded.
 pub fn collect(version: &str, from: &Path, digests: &Path, out: &Path) -> Answer {
@@ -98,8 +95,11 @@ pub fn collect(version: &str, from: &Path, digests: &Path, out: &Path) -> Answer
 }
 
 /// `release sums`: the digest of every file of the release but the list
-/// itself, by name. Each registry's directory holds its files and no other.
-pub fn sums(version: &str, files: &Path) -> Answer {
+/// itself, by name. Each registry's directory holds its files and no other. A
+/// file has the digest its job recorded in `digests`, or there is no list: one
+/// that was changed since is not published. Only the installer is made here.
+pub fn sums(version: &str, files: &Path, digests: &Path) -> Answer {
+    let recorded = recorded(digests)?;
     let mut all = BTreeMap::new();
     for (registry, dir) in Registry::ALL {
         let names = registry.files(version)?;
@@ -111,7 +111,14 @@ pub fn sums(version: &str, files: &Path) -> Answer {
             }
         }
         for name in names.into_iter().filter(|name| name != SUMS) {
-            all.insert(name.clone(), sha256(&read(&dir.join(&name))?));
+            let digest = sha256(&read(&dir.join(&name))?);
+            match recorded.get(&name) {
+                Some(theirs) if *theirs == digest => {}
+                None if name == INSTALLER => {}
+                Some(_) => return Err(format!("{name} is not the file its job recorded")),
+                None => return Err(format!("no job recorded {name}")),
+            }
+            all.insert(name, digest);
         }
     }
     let lines = all

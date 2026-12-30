@@ -78,8 +78,12 @@ pub fn run(args: &[&str]) -> Option<ExitCode> {
         }
         ["digests", files @ ..] if !files.is_empty() => files::digests(files),
         ["sums", rest @ ..] => {
-            let given = options(rest, &["version", "files"])?;
-            files::sums(given.get("version")?, Path::new(given.get("files")?))
+            let given = options(rest, &["version", "files", "digests"])?;
+            files::sums(
+                given.get("version")?,
+                Path::new(given.get("files")?),
+                Path::new(given.get("digests")?),
+            )
         }
         ["summary", rest @ ..] => {
             let given = options(rest, &["version", "files", "digests", "repository"])?;
