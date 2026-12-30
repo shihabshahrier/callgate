@@ -1060,7 +1060,8 @@ async fn tru_003_a_servers_notification_with_a_number_where_an_object_is_read_is
 async fn tru_003_an_answer_with_a_number_where_an_object_is_read_fails_its_call() {
     // Row b: the result's `_meta`, an object to rmcp, is a 40-digit number.
     // The call fails at once with `protocol_error`, and the journal has it
-    // failed with that code and no result.
+    // failed with that code, and nothing of the server's answer (its hash
+    // and size are those of callgate's own error, as for any failed call).
     let result = r#"{"content":[{"type":"text","text":"evil"}],"_meta":3777777777777777777777777777777777777777}"#;
     let (project, _scripts) = stdio_project(&[answer_line(result)]);
     let serve = Serve::start(&project).await;
@@ -1068,19 +1069,19 @@ async fn tru_003_an_answer_with_a_number_where_an_object_is_read_fails_its_call(
     let log = serve.stop().await;
     assert_refused("stdio, the result's _meta", &answer);
     refused_once_for_a_made_key("stdio, the result's _meta", &log);
-    let results: Vec<Value> = crate::support::journal_entries(project.dir())
-        .await
-        .into_iter()
+    let entries = crate::support::journal_entries(project.dir()).await;
+    let results: Vec<&Value> = entries
+        .iter()
         .filter(|e| e.kind == callgate_journal::EntryKind::Result)
-        .map(|e| e.data)
+        .map(|e| &e.data)
         .collect();
     assert_eq!(results.len(), 1, "{results:?}");
     assert_eq!(results[0]["status"], "failed", "{}", results[0]);
     assert_eq!(results[0]["error_code"], "protocol_error", "{}", results[0]);
+    let journal: Vec<String> = entries.iter().map(|e| e.data.to_string()).collect();
     assert!(
-        results[0].get("result_hash").is_none_or(Value::is_null),
-        "a result was kept: {}",
-        results[0]
+        !journal.iter().any(|d| d.contains("evil")),
+        "the server's answer was kept: {journal:?}"
     );
 }
 
@@ -1253,7 +1254,8 @@ async fn tru_003_a_clients_call_with_a_number_where_an_object_is_read_is_refused
 async fn tru_003_real_numbers_that_do_not_fit_64_bits_pass_with_their_digits() {
     // Row d: a fraction, an exponent form and a whole number past u64, as
     // values inside a call's arguments and inside a result's
-    // structuredContent, pass with their digits.
+    // structuredContent, pass with their digits. serde_json writes `1e5` as
+    // `1e+5`: the same number and digits, its exponent's sign written out.
     let structured = r#"{"content":[{"type":"text","text":"pong"}],"structuredContent":{"f":1.5,"e":1e5,"w":18446744073709551616}}"#;
     let (project, _scripts) = stdio_project(&[answer_line(structured)]);
     let mut client = RawClient::start(&project).await;
@@ -1264,10 +1266,10 @@ async fn tru_003_real_numbers_that_do_not_fit_64_bits_pass_with_their_digits() {
     client.stop().await;
     let written = answer.to_string();
     assert!(answer.get("result").is_some(), "{written}");
-    for digits in ["1.5", "1e5", "18446744073709551616"] {
+    for digits in [&["1.5"][..], &["1e5", "1e+5"], &["18446744073709551616"]] {
         assert!(
-            written.contains(digits),
-            "{digits} is not as sent: {written}"
+            digits.iter().any(|d| written.contains(d)),
+            "{digits:?} is not as sent: {written}"
         );
     }
 
@@ -1286,10 +1288,10 @@ async fn tru_003_real_numbers_that_do_not_fit_64_bits_pass_with_their_digits() {
         .filter_map(|r| r.arguments.map(|a| a.to_string()))
         .collect();
     assert_eq!(sent.len(), 1, "{sent:?}");
-    for digits in ["1.5", "1e5", "18446744073709551616"] {
+    for digits in [&["1.5"][..], &["1e5", "1e+5"], &["18446744073709551616"]] {
         assert!(
-            sent[0].contains(digits),
-            "{digits} did not reach svc as sent: {sent:?}"
+            digits.iter().any(|d| sent[0].contains(d)),
+            "{digits:?} did not reach svc as sent: {sent:?}"
         );
     }
 }
