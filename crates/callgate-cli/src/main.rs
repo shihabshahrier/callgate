@@ -212,7 +212,7 @@ fn cli() -> Command {
                     Arg::new("client")
                         .long("client")
                         .value_name("CLIENT")
-                        .value_parser(["claude-code", "cursor", "claude-desktop", "codex", "vscode"])
+                        .value_parser(["claude-code", "cursor", "claude-desktop", "codex", "vscode", "goose"])
                         .help("Import from this client only [default: every client with a config]"),
                 )
                 .arg(
