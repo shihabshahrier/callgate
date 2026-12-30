@@ -3319,24 +3319,51 @@ mod tests {
     }
 
     /// CON-002: a name is claimed in a few tries however many names share
-    /// its base: for 200, 400 and 800 claims of one base, the tries made are
-    /// at most 2.2 and 4.4 times the first, for server names and for secret
-    /// names (the architect's 6561566842). Counted, not timed.
+    /// its base or the stem a suffix cuts it to (the architect's 6561566842
+    /// and 6562002589). Two shapes, for server names and for secret names:
+    /// one base used n times, and n bases of 64 characters that differ in
+    /// their last characters, each used twice. For n, 2n and 4n claims, the
+    /// tries made are at most 2.2 and 4.4 times the first. Counted, not
+    /// timed.
     #[test]
     fn con_002_a_name_is_claimed_in_a_few_tries_however_many_share_its_base() {
-        let tries = |count: usize, base: &str| {
+        fn tries(bases: &[String], uses: usize) -> f64 {
             let mut names = Names::default();
-            for _ in 0..count {
-                names.claim(base);
+            for base in bases {
+                for _ in 0..uses {
+                    names.claim(base);
+                }
             }
             names.tries as f64
-        };
-        let bases = [
-            ("server names", server_name("my server")),
-            ("secret names", secret_base("srv", "TOKEN")),
+        }
+        type Shape = fn(usize) -> (Vec<String>, usize);
+        let shapes: [(&str, Shape); 4] = [
+            ("server names, one base", |n| {
+                (vec![server_name("my server")], n)
+            }),
+            ("secret names, one base", |n| {
+                (vec![secret_base("srv", "TOKEN")], n)
+            }),
+            ("server names, bases of 64 characters", |n| {
+                let bases = (0..n)
+                    .map(|i| server_name(&format!("{}{i:05}", "a".repeat(59))))
+                    .collect();
+                (bases, 2)
+            }),
+            ("secret names, bases of 64 characters", |n| {
+                let bases = (0..n)
+                    .map(|i| secret_base(&"a".repeat(57), &format!("K{i:05}")))
+                    .collect();
+                (bases, 2)
+            }),
         ];
-        for (what, base) in bases {
-            let (one, two, four) = (tries(200, &base), tries(400, &base), tries(800, &base));
+        for (what, shape) in shapes {
+            let count = |n: usize| {
+                let (bases, uses) = shape(n);
+                assert!(bases.iter().all(|base| base.len() <= MAX_NAME), "{what}");
+                tries(&bases, uses)
+            };
+            let (one, two, four) = (count(200), count(400), count(800));
             assert!(two / one <= 2.2, "{what}: 2x: {two} tries of {one}");
             assert!(four / one <= 4.4, "{what}: 4x: {four} tries of {one}");
         }
