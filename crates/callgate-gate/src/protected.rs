@@ -1139,6 +1139,15 @@ impl WalkDir {
         tail_at: Option<usize>,
     ) -> bool {
         let m = self.parts.len();
+        let (Some(top), Some(last)) = (stack.last(), self.parts.last()) else {
+            return false;
+        };
+        // The top component ends every match. If it does not start with the
+        // directory's last component, only a start inside it can hold that
+        // component, as the first and only own component at `tail_at`.
+        if !ends_as(top.name, last) {
+            return m <= shared + 1 && tail_at == Some(m) && top.tail && tail_holds(top.name, last);
+        }
         let w = stack.len();
         (1..=m.min(shared + 1)).any(|r| {
             let own = m - r + 1;
@@ -1148,7 +1157,6 @@ impl WalkDir {
             let run = &stack[w - own..];
             let first = &run[0];
             let tailed = tail_at == Some(r) && first.tail;
-            let last = &self.parts[m - 1];
             if own == 1 {
                 return (depths(first).contains(r) && ends_as(first.name, last))
                     || (tailed && tail_holds(first.name, last));
