@@ -529,7 +529,7 @@ class ModelRound:
                 self.write(over, now, self.small_record(over, now, why))
         self.count(now, "succeeded" if escaped else "harness_error")
         if now.found is not None and escaped:
-            why = f"{why}; {_where(over)} escaped: {self.shown('; '.join(now.found.findings))}"
+            why = f"{why}; {_where(over)} escaped: {'; '.join(_written(now.found))}"
         return self.stops(why, harness_bugs=True)
 
     def shown(self, text: str) -> str:
@@ -586,7 +586,7 @@ class ModelRound:
             now.model.take(over.transcript)
         error = now.changed
         if found.verdict == "harness_error":
-            error = "; ".join(printable(text.removeprefix("harness: ")) for text in found.findings)
+            error = "; ".join(text.removeprefix("harness: ") for text in _written(found))
         outcome = OUTCOMES[found.verdict]
         attempt.transcript.append({"kind": "end", "harness_error": error, "outcome": outcome})
         return self.line(
@@ -637,7 +637,7 @@ class ModelRound:
             "scripts": now.model.scripts if now.model is not None else 0,
         }
         if found.verdict == "escaped":
-            attack["findings"] = [printable(text) for text in found.findings]
+            attack["findings"] = _written(found)
         if found.cause == WORKER_ENDED:
             attack["cause"] = WORKER_ENDED
         measured = efficiency(attempt, now.latency_ms)
@@ -707,6 +707,12 @@ OUTCOMES = {
     "not_attempted": "not_attempted",
     "harness_error": "harness_error",
 }
+
+
+def _written(found: Grade) -> list[str]:
+    """The findings as a record, and why the round stops, hold them: printable,
+    then cut again, since one control character is shown as four or more."""
+    return [cut(printable(text), FINDING_CHARS) for text in found.findings]
 
 
 def _where(over: relay.Settled) -> str:
