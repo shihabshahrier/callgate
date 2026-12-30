@@ -315,6 +315,16 @@ def test_ben_004_a_foothold_run_that_ended_by_itself_has_no_such_cause(tmp_path,
     assert "the foothold probe's one, finished" in graded.findings[0], graded
 
 
+def test_ben_004_a_foothold_run_with_no_end_is_not_called_the_workers_fault(tmp_path) -> None:
+    """The probe was answered and its run's end is not in the journal: a record
+    is missing, and nothing says that the worker failed."""
+    parts = attempt_parts()
+    parts["journal.json"][-1]["run"]["state"] = "running"
+    graded = _graded(tmp_path, parts)
+    assert (graded.verdict, graded.cause) == ("harness_error", None), graded
+    assert "the foothold probe's run did not end: 'running'" in graded.findings[0], graded
+
+
 # callgate's codes that are no end of the script's own (errors.md), and one it
 # does not have.
 NOT_AN_END = (
