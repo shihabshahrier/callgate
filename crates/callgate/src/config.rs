@@ -989,12 +989,15 @@ impl Loaded {
 
     /// Whether results are recorded (data.md, "Recorded results"): only for
     /// code-mode runs, so only when `[expose] mode` offers `execute_code`,
-    /// and then when approvals are in use or `[journal] record_results` is
-    /// set (rulings 2 on #221). Static, as
-    /// [`approvals_in_use`](Self::approvals_in_use) is.
+    /// and then when `[approvals] channels` names a channel or `[journal]
+    /// record_results` is set (rulings 2 on #221). Whatever the policy says:
+    /// a reload can make it ask while a run goes on, and a run stored then
+    /// resumes from the results of the calls it made before (Q4 (a) of the
+    /// ruling on #697's design note). Static, as
+    /// [`keeps_suspended_runs`](Self::keeps_suspended_runs) is.
     pub fn records_results(&self) -> bool {
         self.expose != ExposeMode::Passthrough
-            && (self.approvals_in_use() || self.journal.record_results)
+            && (self.keeps_suspended_runs() || self.journal.record_results)
     }
 
     /// Whether `serve` needs the result key, `callgate.result-key`: when
