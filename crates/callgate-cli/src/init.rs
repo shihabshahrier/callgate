@@ -3032,6 +3032,59 @@ fn parse_undo(bytes: &[u8]) -> Option<Vec<Changed>> {
 mod tests {
     use super::*;
 
+    /// `init --help` with its lines joined, as a reader takes it.
+    fn init_help() -> String {
+        crate::INIT_HELP
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// #762, criterion 2: `init --help` names the files of every client
+    /// `--client` takes, as "<client> (<files>)". A client the flag takes and
+    /// the help does not name fails here.
+    #[test]
+    fn dx_001_init_help_names_the_files_of_every_client_the_flag_takes() {
+        let command = crate::cli();
+        let init = command.find_subcommand("init").expect("init");
+        let flag = init
+            .get_arguments()
+            .find(|arg| arg.get_id() == "client")
+            .expect("--client");
+        let taken = flag.get_possible_values();
+        assert!(!taken.is_empty(), "--client takes no value");
+        let help = init_help();
+        let missing: Vec<&str> = taken
+            .iter()
+            .map(|value| {
+                Client::parse(value.get_name())
+                    .unwrap_or_else(|| panic!("--client {} is no client", value.get_name()))
+            })
+            .filter(|client| !help.contains(&format!("{} (", client.label())))
+            .map(Client::label)
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "init --help names no files of {missing:?}"
+        );
+    }
+
+    /// #762, criterion 1: the help says that a goose `env_keys` entry becomes
+    /// a secret the store must already hold, as it says of a VS Code input.
+    #[test]
+    fn dx_001_init_help_says_a_goose_env_keys_entry_is_a_secret_the_store_must_hold() {
+        let help = init_help();
+        let said = help.split(". ").any(|sentence| {
+            sentence.contains("goose")
+                && sentence.contains("env_keys")
+                && sentence.contains("becomes a secret the store must")
+        });
+        assert!(
+            said,
+            "init --help does not say what becomes of goose's env_keys: {help}"
+        );
+    }
+
     #[test]
     fn con_002_server_names_follow_the_rule_and_collisions_get_a_suffix() {
         let mut names = Names::default();
