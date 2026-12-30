@@ -935,6 +935,47 @@ mod tests {
         }
     }
 
+    /// The file system's stamps with nothing but the device and the inode:
+    /// a size, modification and change time that never move.
+    struct InodeOnly;
+
+    impl Stamps for InodeOnly {
+        fn of_path(&self, path: &Path) -> Option<Stamp> {
+            FileSystem.of_path(path).map(|stamp| Stamp {
+                size: 0,
+                modified: None,
+                changed: (0, 0),
+                ..stamp
+            })
+        }
+
+        fn of_file(&self, file: &std::fs::File) -> io::Result<Stamp> {
+            FileSystem.of_file(file).map(|stamp| Stamp {
+                size: 0,
+                modified: None,
+                changed: (0, 0),
+                ..stamp
+            })
+        }
+    }
+
+    /// A rename that changes nothing a stamp holds but the inode
+    /// (8208998803), long after the last read, is seen.
+    #[test]
+    fn gat_009_a_rename_that_changes_only_the_inode_is_seen() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let main = dir.path().join("callgate.toml");
+        let (start, holder) = started(&main, &config("a", "allow"));
+        let t0 = Instant::now();
+        let mut watch = watching(start, Box::new(InodeOnly), &holder, t0);
+        let text = config("b", "deny");
+        saved(&main, &text);
+        let at = t0 + Duration::from_secs(60);
+        watch.poll(&holder, at);
+        watch.poll(&holder, at + SETTLE);
+        assert_eq!(holder.policy().hash(), hash_of(&main, &text));
+    }
+
     /// A main file that includes `rules.toml`, with rule `main`, and its
     /// include with rule `include`.
     fn pair(main: &str, include: &str) -> (String, String) {
