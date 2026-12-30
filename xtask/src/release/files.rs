@@ -46,6 +46,17 @@ fn built(version: &str) -> Result<BTreeMap<String, &'static str>, String> {
     Ok(all)
 }
 
+/// `release digests`: what a build job records of its files, by name.
+pub fn digests(files: &[&str]) -> Answer {
+    let mut lines = String::new();
+    for file in files {
+        let path = Path::new(file);
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        lines += &format!("{}  {name}\n", sha256(&read(path)?));
+    }
+    Ok(lines)
+}
+
 /// `release collect`: takes each file the build makes out of `from`, where its
 /// jobs' uploads are, into a directory for each registry. Each is there once,
 /// with the digest its job recorded in `digests`, and nothing else is recorded.

@@ -460,7 +460,7 @@ jobs:
       # here because this job already has shellcheck.
       - name: Lint and test the nightly scripts
         run: |
-          shellcheck scripts/*.sh
+          shellcheck scripts/*.sh packaging/install.sh
           scripts/box-nightly.test.sh
           scripts/hosted-fuzz.test.sh
           scripts/fuzz-seeds.test.sh

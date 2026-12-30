@@ -115,6 +115,7 @@ commands:
   release sboms --version <version> --out <dir>
                                          write the SBOM of each binary and target, by
                                          cargo-cyclonedx, cut to what cargo tree resolves
+  release digests <file>…                the SHA-256 digest and the name of each file
   release collect --version <version> --from <dir> --digests <file> --out <dir>
                                          take the files the build's jobs uploaded, each
                                          with the digest its job recorded, into a

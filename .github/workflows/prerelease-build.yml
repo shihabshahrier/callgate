@@ -1,12 +1,28 @@
-# Builds every 0.0.1 artifact (#6) on its own runner, smoke-tests each one there,
-# and uploads them as workflow artifacts. It never publishes: the owner publishes
-# by hand (docs/engineering/release.md). No secrets, read-only token.
+# Builds every artifact of a release (#6) on its own runner, smoke-tests each one
+# there, and uploads them as workflow artifacts. It never publishes: release.yml
+# calls it, and publishes in its own jobs (#538, docs/engineering/release.md).
+# No secrets, read-only token.
 name: prerelease-build
 
 on:
-  # Manual only while the repository is private (each run uses two macOS
-  # runners, which count 10x against the Actions quota).
   workflow_dispatch:
+  workflow_call:
+    outputs:
+      # What each job recorded of the files it uploaded: the release takes a
+      # file only by it.
+      digests:
+        description: The SHA-256 digest and the name of each file to publish
+        value: |
+          ${{ jobs.check.outputs.crates }}
+          ${{ jobs.binary.outputs.npm }}
+          ${{ jobs.binary.outputs.linux-x64 }}
+          ${{ jobs.binary.outputs.linux-arm64 }}
+          ${{ jobs.binary.outputs.darwin-arm64 }}
+          ${{ jobs.binary.outputs.darwin-x64 }}
+          ${{ jobs.wheel.outputs.linux-x64 }}
+          ${{ jobs.wheel.outputs.linux-arm64 }}
+          ${{ jobs.wheel.outputs.darwin-arm64 }}
+          ${{ jobs.wheel.outputs.darwin-x64 }}
 
 permissions: {}
 
@@ -25,6 +41,8 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
+    outputs:
+      crates: ${{ steps.digests.outputs.crates }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,6 +71,11 @@ jobs:
       # predicate `package --check` uses.
       - name: Verify the crate packages
         run: cargo xtask package verify target/package-check/cargo/package/*.crate
+      - name: Record the digest of each crate package
+        id: digests
+        run: |
+          cargo xtask release digests target/package-check/cargo/package/*.crate > recorded
+          { echo 'crates<<END_OF_DIGESTS'; cat recorded; echo END_OF_DIGESTS; } >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: crates
@@ -74,6 +97,13 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    # Each platform's job answers under its own name.
+    outputs:
+      npm: ${{ steps.digests.outputs.npm }}
+      linux-x64: ${{ steps.digests.outputs.linux-x64 }}
+      linux-arm64: ${{ steps.digests.outputs.linux-arm64 }}
+      darwin-arm64: ${{ steps.digests.outputs.darwin-arm64 }}
+      darwin-x64: ${{ steps.digests.outputs.darwin-x64 }}
     defaults:
       run:
         shell: bash
@@ -205,16 +235,29 @@ jobs:
           npm install --no-audit --no-fund --offline
           npx --offline callgate --version
           npx --offline callgate check ../smoke.toml
+      - name: Pack the release archive
+        run: cargo xtask package archive "$PLATFORM" "target/$TARGET/release/$EXE" dist
       # The bare binary stays inside the workflow (#451, ruling 5); the
-      # tarballs are what is published.
-      - name: Verify the npm packages
-        run: cargo xtask package verify dist/shahriar-labs-callgate-*.tgz dist/callgate-*.tgz
+      # archives are what is published.
+      - name: Verify the npm packages and the release archive
+        run: cargo xtask package verify dist/shahriar-labs-callgate-*.tgz dist/callgate-*.tgz dist/callgate-*.tar.gz
+      # npm's root package is the same on each platform, and one job uploads it.
+      - name: Record the digest of each archive
+        id: digests
+        run: |
+          cargo xtask release digests dist/shahriar-labs-callgate-*.tgz dist/callgate-*.tar.gz > recorded
+          { echo "$PLATFORM<<END_OF_DIGESTS"; cat recorded; echo END_OF_DIGESTS; } >> "$GITHUB_OUTPUT"
+          if [ "$PLATFORM" = linux-x64 ]; then
+            cargo xtask release digests dist/callgate-*.tgz > recorded
+            { echo 'npm<<END_OF_DIGESTS'; cat recorded; echo END_OF_DIGESTS; } >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binary-${{ matrix.platform }}
           path: |
             target/${{ matrix.target }}/release/${{ matrix.exe }}
             dist/shahriar-labs-callgate-*.tgz
+            dist/callgate-*.tar.gz
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: matrix.platform == 'linux-x64'
@@ -300,6 +343,11 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    outputs:
+      linux-x64: ${{ steps.digests.outputs.linux-x64 }}
+      linux-arm64: ${{ steps.digests.outputs.linux-arm64 }}
+      darwin-arm64: ${{ steps.digests.outputs.darwin-arm64 }}
+      darwin-x64: ${{ steps.digests.outputs.darwin-x64 }}
     defaults:
       run:
         shell: bash
@@ -351,6 +399,13 @@ jobs:
         run: rustup toolchain install
       - name: Verify the wheel
         run: cargo xtask package verify dist/*.whl
+      - name: Record the wheel's digest
+        id: digests
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          cargo xtask release digests dist/*.whl > recorded
+          { echo "$PLATFORM<<END_OF_DIGESTS"; cat recorded; echo END_OF_DIGESTS; } >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheel-${{ matrix.platform }}

@@ -4,7 +4,7 @@
 //! - `decide`: whether a run is a release, a dry run, or neither.
 //! - `list`: the files each registry gets, in the order it gets them.
 //! - `missing`: which of them a registry does not hold yet.
-//! - `collect`, `sums`: the files, from the build's jobs, and their digests.
+//! - `digests`, `collect`, `sums`: the files, from the build's jobs, and their digests.
 //! - `publish`, `stage`, `confirm`, `dry-run`: what a registry is given.
 //! - `summary`: what is published and what is not.
 //! - `installer`: the installer, with the version and the checksums in it.
@@ -76,6 +76,7 @@ pub fn run(args: &[&str]) -> Option<ExitCode> {
                 Path::new(given.get("out")?),
             )
         }
+        ["digests", files @ ..] if !files.is_empty() => files::digests(files),
         ["sums", rest @ ..] => {
             let given = options(rest, &["version", "files"])?;
             files::sums(given.get("version")?, Path::new(given.get("files")?))
