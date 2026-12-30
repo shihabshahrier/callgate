@@ -72,23 +72,24 @@ import io, json, sys, tarfile
 kinds = {'file': tarfile.REGTYPE, 'dir': tarfile.DIRTYPE, 'sym': tarfile.SYMTYPE,
          'hard': tarfile.LNKTYPE, 'fifo': tarfile.FIFOTYPE}
 with tarfile.open(sys.argv[1], 'w:gz') as archive:
-    for name, kind, body in json.loads(sys.argv[2]):
-        member = tarfile.TarInfo(name)
+    for name, kind, body in json.load(open(sys.argv[2])):
+        member, body = tarfile.TarInfo(name), body.encode()
         member.type, member.mode = kinds[kind], 0o755
         if kind in ('sym', 'hard'):
-            member.linkname = body
+            member.linkname = body.decode()
             archive.addfile(member)
         else:
             member.size = len(body) if kind == 'file' else 0
-            archive.addfile(member, io.BytesIO(body.encode()))
+            archive.addfile(member, io.BytesIO(body))
 ";
-    let members = serde_json::to_string(members).expect("JSON");
+    let list = path.with_extension("json");
+    fs::write(&list, serde_json::to_string(members).expect("JSON")).expect("write");
     let status = Command::new("python3")
         .args(["-I", "-c", WRITE])
-        .arg(path)
-        .arg(members)
+        .args([path, &list])
         .status()
         .expect("python3");
+    fs::remove_file(&list).expect("remove");
     assert!(status.success());
 }
 
@@ -699,7 +700,9 @@ fn tru_004_the_installer_is_filled_with_what_the_build_recorded() {
     let it = Machine::linux();
     let text = fs::read_to_string(it.at("installer.sh")).expect("the script");
     let digests = fs::read_to_string(it.at("SHA256SUMS")).expect("the digests");
-    assert!(!text.contains('@'), "a place is not filled");
+    for place in ["@VERSION", "@SHA256"] {
+        assert!(!text.contains(place), "a {place} is not filled");
+    }
     assert!(text.contains(VERSION));
     for line in digests.lines() {
         let (digest, _) = line.split_once("  ").expect("a digest");

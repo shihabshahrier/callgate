@@ -4,6 +4,7 @@
 //! - `decide`: whether a run is a release, a dry run, or neither.
 //! - `list`: the files each registry gets, in the order it gets them.
 //! - `missing`: which of them a registry does not hold yet.
+//! - `installer`: the installer, with the version and the checksums in it.
 //! - `wait-ci`: whether the commit's own CI on `main` passed.
 //! - `prepare`: the version and the changelog of the next release, in the tree.
 //!
@@ -25,6 +26,7 @@ use toml::de::DeTable;
 use crate::package::{NPM_PLATFORMS, PUBLISHED_CRATES};
 
 mod ci;
+pub mod files;
 mod prepare;
 
 const MAIN: &str = "refs/heads/main";
@@ -51,6 +53,15 @@ pub fn run(args: &[&str]) -> Option<ExitCode> {
                 Path::new(given.get("built")?),
                 Path::new(given.get("digests")?),
                 Path::new(given.get("held")?),
+            )
+        }
+        ["installer", rest @ ..] => {
+            let given = options(rest, &["root", "version", "digests", "out"])?;
+            files::installer(
+                Path::new(given.get("root").copied().unwrap_or(".")),
+                given.get("version")?,
+                Path::new(given.get("digests")?),
+                Path::new(given.get("out")?),
             )
         }
         ["prepare", version, rest @ ..] => {
@@ -442,6 +453,10 @@ fn recorded(path: &Path) -> Result<BTreeMap<String, String>, String> {
         let (digest, name) = line
             .split_once("  ")
             .ok_or_else(|| format!("{line:?} is not a digest and a file"))?;
+        let lower = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
+        if digest.len() != 64 || !digest.bytes().all(lower) {
+            return Err(format!("{digest:?} is not the SHA-256 digest of {name}"));
+        }
         if found.insert(name.to_owned(), digest.to_owned()).is_some() {
             return Err(format!("{name} is recorded twice"));
         }

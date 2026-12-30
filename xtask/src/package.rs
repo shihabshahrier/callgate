@@ -7,6 +7,8 @@ use std::process::{Command, ExitCode};
 
 use serde_json::{Value, json};
 
+use crate::release::files::archive_name;
+
 /// The workspace version, which every package carries.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -214,12 +216,7 @@ pub fn root_manifest_problems(manifest: &Value) -> Vec<String> {
 /// package for `name` with `binary` in it, ready for `npm pack`, with the
 /// license files of the repository at `root` (ADR-020).
 pub fn npm_platform(root: &Path, name: &str, binary: &Path, out: &Path) -> ExitCode {
-    let Some(platform) = NPM_PLATFORMS.iter().find(|p| p.name == name) else {
-        let names: Vec<&str> = NPM_PLATFORMS.iter().map(|p| p.name).collect();
-        eprintln!(
-            "error: unknown platform {name:?}; one of {}",
-            names.join(", ")
-        );
+    let Some(platform) = platform_named(name) else {
         return ExitCode::from(2);
     };
     match write_platform_package(root, platform, binary, out) {
@@ -232,6 +229,95 @@ pub fn npm_platform(root: &Path, name: &str, binary: &Path, out: &Path) -> ExitC
             ExitCode::FAILURE
         }
     }
+}
+
+/// The platform called `name`; an unknown one is said on stderr.
+fn platform_named(name: &str) -> Option<&'static NpmPlatform> {
+    let platform = NPM_PLATFORMS.iter().find(|p| p.name == name);
+    if platform.is_none() {
+        let names: Vec<&str> = NPM_PLATFORMS.iter().map(|p| p.name).collect();
+        eprintln!(
+            "error: unknown platform {name:?}; one of {}",
+            names.join(", ")
+        );
+    }
+    platform
+}
+
+/// Writes a tar.gz: `argv[1]`, of the files `argv[2]` lists as `[name in the
+/// archive, mode, path]`. Nothing in it says who made it or when, so the same
+/// files make the same bytes.
+const WRITE_ARCHIVE: &str = r#"
+import gzip, json, sys, tarfile
+with open(sys.argv[1], "xb") as out:
+    with gzip.GzipFile("", "wb", 9, out, 0) as zipped:
+        with tarfile.open(fileobj=zipped, mode="w", format=tarfile.USTAR_FORMAT) as archive:
+            for name, mode, path in json.loads(sys.argv[2]):
+                with open(path, "rb") as body:
+                    member = tarfile.TarInfo(name)
+                    member.size, member.mode = body.seek(0, 2), mode
+                    body.seek(0)
+                    archive.addfile(member, body)
+"#;
+
+/// `cargo xtask package archive <platform> <binary> <out-dir>` (#538): the
+/// release archive of `platform`, `callgate-<version>-<target>.tar.gz`, with
+/// `binary`, the three beside it and the license files, under one directory.
+pub fn release_archive(root: &Path, name: &str, binary: &Path, out: &Path) -> ExitCode {
+    let Some(platform) = platform_named(name) else {
+        return ExitCode::from(2);
+    };
+    match write_release_archive(root, platform, binary, out) {
+        Ok(path) => {
+            println!("{}", path.display());
+            ExitCode::SUCCESS
+        }
+        Err(why) => {
+            eprintln!("error: {why}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn write_release_archive(
+    root: &Path,
+    platform: &NpmPlatform,
+    binary: &Path,
+    out: &Path,
+) -> Result<PathBuf, String> {
+    let file = archive_name(VERSION, platform.target);
+    let top = file.trim_end_matches(".tar.gz");
+    let mut members = Vec::new();
+    for name in BINARIES {
+        members.push(((*name).to_owned(), 0o755, binary.with_file_name(name)));
+    }
+    let mut license_files = required_license_files(root);
+    license_files.push(THIRD_PARTY_NOTICES.to_owned());
+    for name in license_files {
+        let path = root.join(&name);
+        members.push((name, 0o644, path));
+    }
+    members.sort();
+    if let Some((name, _, path)) = members.iter().find(|(.., path)| !path.is_file()) {
+        return Err(format!("{name} is not at {}", path.display()));
+    }
+    let members: Vec<Value> = members
+        .iter()
+        .map(|(name, mode, path)| json!([format!("{top}/{name}"), mode, path]))
+        .collect();
+    let failed = |error: std::io::Error| format!("cannot write {}: {error}", out.display());
+    fs::create_dir_all(out).map_err(failed)?;
+    let path = out.join(&file);
+    let written = python()
+        .args(["-I", "-c", WRITE_ARCHIVE])
+        .arg(&path)
+        .arg(Value::from(members).to_string())
+        .status()
+        .map_err(failed)?;
+    if !written.success() {
+        return Err(format!("cannot write {}", path.display()));
+    }
+    Ok(path)
 }
 
 /// Writes `platform`'s package into `out` with the license files of the
@@ -972,7 +1058,8 @@ const VERIFY_READ_LIMIT: u64 = 16 * 1024 * 1024;
 /// the bytes of each `THIRD-PARTY-NOTICES` in it and of an npm package's
 /// `package/package.json` (`files`). A symbolic link (a tar's, or a zip
 /// member whose mode says so), a hard link or a directory is skipped; a
-/// zip's symbolic links are named (`links`). A zip
+/// zip's symbolic links are named (`links`), and so is each member of a tar
+/// that is no regular file or has the name of an earlier one. A zip
 /// (a wheel) or a tar.gz (the rest); Python reads both without another
 /// dependency here.
 const READ_ARCHIVE: &str = r#"
@@ -1003,6 +1090,8 @@ if zipfile.is_zipfile(path):
 else:
     with tarfile.open(path) as archive:
         for member in archive.getmembers():
+            if not member.isreg() or member.name in sizes:
+                links.append(member.name)
             if not member.isfile():
                 continue
             sizes[member.name] = member.size
@@ -1131,7 +1220,8 @@ struct ArchiveContents {
     heads: std::collections::BTreeMap<String, Vec<u8>>,
     /// Which of [`BUILD_MARKS`] each file holds.
     marks: std::collections::BTreeMap<String, Vec<Vec<u8>>>,
-    /// The symbolic links of a zip, by name; a wheel's are looked at.
+    /// The symbolic links of a zip, and what a tar holds beside regular files
+    /// of different names; a wheel's and a release archive's are looked at.
     links: Vec<String>,
     /// `<os>/<architecture>`, of a container image only.
     platform: Option<String>,
@@ -1378,7 +1468,12 @@ fn verify_failures(root: &Path, path: &Path) -> Vec<String> {
         .filter_map(|name| name.strip_prefix(prefix))
         .filter(|name| !name.is_empty())
         .collect();
+    // A release archive (#538) says its target in its name.
+    let release = NPM_PLATFORMS
+        .iter()
+        .any(|platform| archive_name(VERSION, platform.target) == name);
     let binary = match kind {
+        _ if release => true,
         // An image is callgate's binaries and what they need.
         Artifact::Wheel | Artifact::Image => true,
         Artifact::Crate | Artifact::ReleaseArchive => false,
@@ -1429,6 +1524,32 @@ fn verify_failures(root: &Path, path: &Path) -> Vec<String> {
                     "{shown} holds {member}, which no wheel of ours does: only the four \
                      binaries, METADATA, WHEEL and RECORD, and the license files"
                 ));
+            }
+        }
+    }
+    // It holds the four binaries, the license files, and nothing else.
+    if release {
+        let top = name.trim_end_matches(".tar.gz");
+        let licenses = wanted.iter().map(String::as_str);
+        let ours: std::collections::BTreeSet<String> = BINARIES
+            .iter()
+            .copied()
+            .chain(licenses)
+            .map(|file| format!("{top}/{file}"))
+            .collect();
+        for member in &contents.links {
+            failures.push(format!(
+                "{shown} holds {member} as a link, a directory or a second file of that name"
+            ));
+        }
+        for member in contents.sizes.keys().filter(|name| !ours.contains(*name)) {
+            failures.push(format!(
+                "{shown} holds {member}, which no release archive does"
+            ));
+        }
+        for file in BINARIES {
+            if !contents.sizes.contains_key(&format!("{top}/{file}")) {
+                failures.push(format!("{shown} has no {file}"));
             }
         }
     }

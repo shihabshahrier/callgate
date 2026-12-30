@@ -109,6 +109,9 @@ commands:
                                          wait until the ci.yml run of that push to main
                                          has passed; fails when it ends otherwise, or
                                          when it has not passed in <n> seconds
+  release installer --version <version> --digests <file> --out <file>
+                                         write packaging/install.sh with the version and
+                                         the digest of each archive in it
   release list <registry> --version <version>
                                          the files crates-io, pypi or npm gets, in order
   release missing <registry> --version <version> --built <dir> --digests <SHA256SUMS>
@@ -164,6 +167,12 @@ fn main() -> ExitCode {
         ["package", "verify", artifacts @ ..] if !artifacts.is_empty() => {
             package::verify(&workspace_root(), artifacts)
         }
+        ["package", "archive", platform, binary, out] => package::release_archive(
+            &workspace_root(),
+            platform,
+            Path::new(binary),
+            Path::new(out),
+        ),
         ["package", "roots", out] => roots::run(&workspace_root(), Path::new(out)),
         ["package", "notices"] => notices::run(&workspace_root(), false),
         ["package", "notices", "--check"] => notices::run(&workspace_root(), true),
