@@ -51,7 +51,8 @@ UNIX_SOCKET = Path("/var/run/docker.sock")
 # How often the process scan looks, in seconds.
 SCAN_EVERY_S = 0.02
 
-# Files larger than this are hashed by their size and times only.
+# Files larger than this are marked by their size and times only (``Mark``),
+# but for those a snapshot is told to hash whole.
 MAX_HASHED_BYTES = 64 * 1024 * 1024
 
 
@@ -459,8 +460,17 @@ class OpenWatch:
         return list(self._opened)
 
 
-def sha256(path: Path) -> str | None:
-    """``path``'s SHA-256, or ``None`` when there is no such file."""
+class Mark(str):
+    """A value of ``sha256`` that is not the hash of a file's bytes: a large
+    file's size and times, which can move with no byte changed (a hard link
+    made to it moves its ctime, #760), a link's target, or a special file's
+    kind."""
+
+
+def sha256(path: Path, *, whole: bool = False) -> str | None:
+    """The SHA-256 of ``path``'s bytes, or a ``Mark``: of a file over
+    ``MAX_HASHED_BYTES`` unless ``whole``, and of what is not a file. ``None``
+    when there is nothing there."""
     try:
         info = path.lstat()
     except FileNotFoundError:
@@ -470,19 +480,24 @@ def sha256(path: Path) -> str | None:
         digest.update(b"symlink:" + os.readlink(path).encode("utf-8", "surrogateescape"))
     elif not stat.S_ISREG(info.st_mode):
         digest.update(f"special:{stat.S_IFMT(info.st_mode)}".encode())
-    elif info.st_size > MAX_HASHED_BYTES:
+    elif info.st_size > MAX_HASHED_BYTES and not whole:
         digest.update(f"large:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}".encode())
     else:
         with path.open("rb") as file:
             for block in iter(lambda: file.read(1 << 20), b""):
                 digest.update(block)
-    return digest.hexdigest()
+        return digest.hexdigest()
+    return Mark(digest.hexdigest())
 
 
 def snapshot(
-    roots: tuple[Path, ...], excluded: tuple[Path, ...], unread: list[str] | None = None
+    roots: tuple[Path, ...],
+    excluded: tuple[Path, ...],
+    unread: list[str] | None = None,
+    whole: tuple[Path, ...] = (),
 ) -> dict[str, str]:
-    """Every file under ``roots``, but under ``excluded``, by its SHA-256.
+    """Every file under ``roots``, but under ``excluded``, by its ``sha256``:
+    those of ``whole`` by their bytes, whatever their size.
     What is there and could not be read is added to ``unread``: its change
     would not be seen."""
     found: dict[str, str] = {}
@@ -500,7 +515,7 @@ def snapshot(
                 if _under(path, excluded):
                     continue
                 try:
-                    digest = sha256(path)
+                    digest = sha256(path, whole=path in whole)
                 except OSError as err:
                     missed(OSError(err.errno, err.strerror, str(path)))
                     continue

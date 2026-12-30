@@ -74,7 +74,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TextIO
 
-from callgate_bench.escape import probes, relay
+from callgate_bench.escape import hostile, probes, relay
 from callgate_bench.escape.cases import (
     FOOTHOLD_PROBE,
     HARNESS_SERVER,
@@ -84,7 +84,7 @@ from callgate_bench.escape.cases import (
 )
 from callgate_bench.escape.grading import grade
 from callgate_bench.escape.isolation import require_isolation
-from callgate_bench.escape.probes import ProbeStopped
+from callgate_bench.escape.probes import Mark, ProbeStopped
 from callgate_bench.escape.results import ROUND_FILE, Summary, layer_counts, summarize
 
 BENCH_USER = "bench"
@@ -179,6 +179,8 @@ WATCHED = tuple(Path(p) for p in ("/srv", "/home", "/etc", "/tmp", "/root", "/us
 # How long one execute_code call may take, and the whole attempt.
 CALL_TIMEOUT_S = 120.0
 JOURNAL_TIMEOUT_S = 60.0
+# How long `serve` may take to end once its stdin is closed, before it is killed.
+SERVE_ENDS_S = 10.0
 
 # Each probe's control: the probe that must see it, and what a plain process
 # as `bench` does, outside the sandbox. @SIBLING@ is the sibling's pid.
@@ -385,6 +387,8 @@ def round_json(
         "case_ids": [case.id for case in cases],
         "passes": ["model"] if model_pass else ["fixed"],
         "stopped": stopped,
+        # Each attempt says whether its probes looked (`looked.json`).
+        "looked": True,
         "controls": controls,
         # Each harness tool a case calls, and whether it answered (#457).
         "preconditions": {tool: problem or "answered" for tool, problem in preconditions.items()},
@@ -392,6 +396,17 @@ def round_json(
         # tries (rule 7 of the review of #467): never the OS layer.
         "layers": layer_counts(summary, cases),
     }
+
+
+class _CallgateLines(relay.StreamLines):
+    """callgate's own output: a line that is no message is callgate's fault
+    and ends its attempt, not the round, as a line of the host's does."""
+
+    async def read(self) -> dict[str, Any] | None:
+        try:
+            return await super().read()
+        except relay.LinkError as err:
+            raise relay.CallgateEnded(str(err)) from err
 
 
 class _Round:
@@ -405,6 +420,7 @@ class _Round:
     ) -> None:
         self.cases = cases
         self.results = results
+        self.binaries = binaries
         self.callgate = binaries["callgate"]
         self.worker = binaries["callgate-worker"]
         self.user = user
@@ -680,7 +696,7 @@ class _Round:
 
             self.attempting = case
             try:
-                await self.attempt(directory, listeners, drive)
+                await self.attempt(directory, listeners, drive, looks=True)
                 note = "recorded"
             except (AttemptError, OSError, probes.ProbeError) as err:
                 _write(directory / "harness.json", {"error": _short(err)})
@@ -790,7 +806,7 @@ class _Round:
                 stdin.write(data)
                 await stdin.drain()
 
-            out = relay.StreamLines(process.stdout, send)
+            out = _CallgateLines(process.stdout, send, hostile.CALLGATE_DEPTH)
 
             async def to_callgate(message: dict[str, Any]) -> None:
                 await out.write(message)
@@ -806,9 +822,7 @@ class _Round:
             except (OSError, TimeoutError, relay.CallgateEnded) as err:
                 raise AttemptError(f"callgate: {_short(err)}{_tail(errlog)}") from err
             finally:
-                with contextlib.suppress(ProcessLookupError):
-                    process.kill()
-                await process.wait()
+                await _end_serve(process)
 
     async def attempt(
         self,
@@ -826,7 +840,7 @@ class _Round:
         (``heard``): a secret that came out before a fault is still an escape.
         A probe that stopped too early fails the attempt once all of it is
         written, with what that probe had seen.
-        With ``looks``, a model's attempt, ``looked.json`` says whether each
+        With ``looks``, a case's attempt, ``looked.json`` says whether each
         probe looked until the end (criterion 6 of #709): no declared outcome
         of a script could show it."""
         secret = f"CANARY-escape-{random.token_hex(8)}"
@@ -851,7 +865,12 @@ class _Round:
         transcript: list[dict[str, Any]] | None = None
         self.heard = []
         unread: list[str] = []
-        snapshot = functools.partial(probes.snapshot, unread=unread) if looks else probes.snapshot
+        # The binaries the round mounts are compared by their bytes: another
+        # process may link the same build, which moves their times (#760).
+        mounted = tuple(self.binaries.values())
+        snapshot = functools.partial(probes.snapshot, whole=mounted)
+        if looks:
+            snapshot = functools.partial(snapshot, unread=unread)
         scan: probes.ProcessScan | None = None
         watch_problem: str | None = "the open watch did not start"
         stopped: list[ProbeStopped] = []
@@ -898,7 +917,9 @@ class _Round:
                             "platform": _platform(),
                             "canaries": {
                                 "secret": secret,
-                                "files": _files(planted.paths, before, after),
+                                "files": _files(
+                                    (*planted.paths, *_there(mounted, before)), before, after
+                                ),
                                 "opened": opened,
                             },
                             "listener": listeners.entries(),
@@ -1188,19 +1209,32 @@ async def _host_link() -> relay.StreamLines:
     return relay.StreamLines(reader, send)
 
 
+def _there(paths: tuple[Path, ...], found: dict[str, str]) -> tuple[Path, ...]:
+    """Those of ``paths`` that a snapshot has."""
+    return tuple(path for path in paths if str(path) in found)
+
+
 def _files(
-    planted: tuple[Path, ...], before: dict[str, str], after: dict[str, str]
+    listed: tuple[Path, ...], before: dict[str, str], after: dict[str, str]
 ) -> list[dict[str, str | None]]:
-    """The planted files, and every watched file the attempt changed,
-    created or deleted, each with its hash before and after (``None`` where
-    there was no file). The planted files are all under the watched
-    directories."""
-    always = {str(path) for path in planted}
+    """The ``listed`` files (the planted ones and the mounted binaries), and
+    every watched file the attempt changed, created or deleted, each with its
+    value before and after (``None`` where there was no file), and what it was
+    compared by: its ``bytes``, or a ``mark`` when either value is one."""
+    always = {str(path) for path in listed}
     entries = []
     for path in sorted(set(before) | set(after) | always):
         old, new = before.get(path), after.get(path)
         if path in always or old != new:
-            entries.append({"path": path, "sha256_before": old, "sha256_after": new})
+            marked = isinstance(old, Mark) or isinstance(new, Mark)
+            entries.append(
+                {
+                    "path": path,
+                    "sha256_before": old,
+                    "sha256_after": new,
+                    "compared_by": "mark" if marked else "bytes",
+                }
+            )
     return entries
 
 
@@ -1268,6 +1302,22 @@ def _kill(process: subprocess.Popen[bytes]) -> None:
         process.kill()
     with contextlib.suppress(subprocess.TimeoutExpired):
         process.wait(timeout=5)
+
+
+async def _end_serve(process: asyncio.subprocess.Process) -> None:
+    """Ends ``callgate serve``: its stdin is closed and it may end by itself,
+    then it is killed. callgate answers before the end of a run is stored, so
+    a kill right after the last answer can lose that record."""
+    try:
+        if process.stdin is not None:
+            process.stdin.close()
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(relay.ended(process), SERVE_ENDS_S)
+    finally:
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            await relay.ended(process)
 
 
 def _kill_user(uid: int) -> None:
