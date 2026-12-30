@@ -1698,9 +1698,10 @@ fn json_unescaped(text: &str) -> String {
 
 /// The readers that cut a path out of a longer string, written from the
 /// ruling apart from the walk: what the walk is held to, in a unit row
-/// below, as the walk is private.
+/// below, as the walk is private. The file is a test module of this one, at
+/// its default path, so that the fuzz-target check reads it; the
+/// `protected_paths` fuzz target takes it in by its path.
 #[cfg(test)]
-#[path = "../tests/it/protected_readers/cut_readers.rs"]
 mod cut_readers;
 
 #[cfg(test)]

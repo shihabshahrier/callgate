@@ -10,8 +10,8 @@
 //! twice; whenever a reader reaches a protected file, a protected
 //! directory or a process file, the gate refuses. The second oracle is the
 //! readers that cut a path out of a longer string at any place where a
-//! name cannot go on (`cut_readers.rs` beside it, which rule 5's walk is
-//! held to in a unit row of the gate crate): whenever one of them opens a
+//! name cannot go on (`crates/callgate-gate/src/protected/cut_readers.rs`,
+//! which rule 5's walk is held to in a unit row of the gate crate): whenever one of them opens a
 //! protected directory in a form the text has before it is cut (as it is,
 //! percent-decoded by `readers.rs`, with tab, CR and LF dropped, with `\`
 //! as `/`, lower-cased), the gate refuses. A string `names` refuses
@@ -37,7 +37,7 @@ const WORDS: usize = 16;
 #[path = "../../crates/callgate-gate/tests/it/protected_readers/readers.rs"]
 mod readers;
 
-#[path = "../../crates/callgate-gate/tests/it/protected_readers/cut_readers.rs"]
+#[path = "../../crates/callgate-gate/src/protected/cut_readers.rs"]
 mod cut_readers;
 
 use readers::{DIRS, FILES, HOME};
