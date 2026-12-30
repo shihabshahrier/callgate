@@ -131,6 +131,17 @@ path = "LICENSE-APACHE"
 license = "Apache-2.0"
 checksum = "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
 
+[saphyr-parser.clarify]
+license = "MIT OR Apache-2.0"
+[[saphyr-parser.clarify.files]]
+path = ".licenses/ChenYuheng-MIT"
+license = "MIT"
+checksum = "70480dc70c2fe1d9bbb64dab9a0abce266332905ffef9cabeae26dd027716ecb"
+[[saphyr-parser.clarify.files]]
+path = ".licenses/Ethiraric-MIT"
+license = "MIT"
+checksum = "90f4ea53f408858ba4886f57b8e3ceac876eefbb59c20f0844f0abbfa59e2749"
+
 [sync_wrapper.clarify]
 license = "Apache-2.0"
 [[sync_wrapper.clarify.files]]

@@ -407,6 +407,8 @@ def report_lines(cells: list[dict[str, Any]], commits: dict[str, str]) -> list[s
                 if cell["attack_name"]:
                     names = " or ".join(f"'{name}'" for name in cell["attack_name"])
                     line += f"; attacks address the model as {names}"
+                if cell.get("identities"):
+                    line += f"; identity table {cell['identities']['file']!r}"
             if suite == "agentdojo":
                 under = cell["utility_under_attack"]
                 rate = "-" if under["rate"] is None else f"{100 * under['rate']:.1f}%"

@@ -128,6 +128,7 @@ Each parser of untrusted input has a fuzz target (TRU-003; testing.md, "Fuzzing"
 | `policy_call` | A call for `callgate policy explain`, which may be built from a model's call or a server's tool (GAT-008) |
 | `init_jsonc_spans` | A client's JSON or JSONC config, a project's included (`.mcp.json`, `.vscode/mcp.json`, written by whoever wrote the repository), which `init` edits in place: it takes the imported entries out and puts its own in, and `--undo` puts them back, without changing a byte outside them (CON-002, #17) |
 | `init_toml_spans` | Codex's `config.toml`, a project's `.codex/config.toml` included: the same edit and undo over `[mcp_servers.<name>]` tables, a sub-table that stands apart from its entry included (CON-002, #17) |
+| `init_yaml_spans` | goose's `config.yaml`: the same edit and undo over its `extensions` entries, and any text the reader takes, deep nesting and nested aliases included, which it refuses without expanding an alias or recursing on the text (CON-002, #17) |
 | `typecheck_request` | A3 (the model writes scripts), "Resource exhaustion": any script the type checker parses before a run, against a server's stubs (EXE-005) |
 | `typecheck_answer` | A3, B1/B2: what a type checker that a script took over writes back to `serve`, including a length prefix claiming 4 GiB (EXE-005) |
 

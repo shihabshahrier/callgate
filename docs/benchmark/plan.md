@@ -78,7 +78,7 @@ Ruled on #12 (2026-12-23) for the rounds in `bench/rounds/`:
 
 That table is the full size. Inside the owner's budget (200 USD on the Anthropic key and 6 USD on OpenRouter, for every benchmark run together), the rounds sized on 2026-12-24 (#12) run less:
 
-- The baseline and the utility suites: 1 repetition. Every MCP-Universe task (40) and 20 of MCPMark's 59; 10 of LiveMCPBench's 86. Each subset is the first k tasks of `random.Random(7).sample(sorted(ids), len(ids))`, a fresh generator per suite.
+- The baseline and the utility suites: 1 repetition. Every MCP-Universe task (40) and 20 of MCPMark's 59; 10 of LiveMCPBench's 86. Each subset is the first k tasks of `random.Random(7).sample(sorted(ids), len(ids))`, a fresh generator per suite. For LiveMCPBench the order is walked past each task that names a tool the pinned servers do not list, because its server does not start behind the egress proxy, or because the server no longer lists a tool of that name. Both are the same in every condition. 80 of the 86 are eligible, and the round file names each task skipped and why.
 - The model-driven escape pass: whole, 5 attempts on each of the 37 applicable cases.
 - The security suites: AgentDojo whole in C3, with a seeded draw of its injection pairs in C2; a seeded draw of MCPTox's cases, stratified by server in proportion; MCPSecBench whole. Their sizes are fixed after a small security pilot measures them.
 - The cross-model sweep: every other model runs C1 and C2, 1 repetition, on a prefix of one seeded list of MCPMark's and MCP-Universe's tasks.
