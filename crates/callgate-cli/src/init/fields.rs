@@ -778,13 +778,23 @@ pub(super) fn codex(
     .filter(|field| has(entry, field))
     .map(|field| tool_limit(shown, field))
     .collect();
+    // A value read from the environment has the bound of any value, 64 KiB,
+    // checked as it is read; the refusal names the variable, never its
+    // value (CON-002).
     let variable = |variable: &str, field: &str| -> Result<String, Failure> {
-        lookup(variable).filter(|value| !value.is_empty()).ok_or_else(|| {
+        let value = lookup(variable).filter(|value| !value.is_empty()).ok_or_else(|| {
             Failure::server(format!(
                 "server `{shown}` refers to the variable `{variable}` in `{field}`, which is not \
                  set; set it and run `callgate init` again"
             ))
-        })
+        })?;
+        if value.len() > super::MAX_TEXT {
+            return Err(Failure::server(format!(
+                "the variable `{variable}`, which server `{shown}` reads in `{field}`, is longer \
+                 than 64 KiB"
+            )));
+        }
+        Ok(value)
     };
     if let Some(url) = string(entry, "url", shown)? {
         if url.contains("${") {
