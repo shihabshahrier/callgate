@@ -161,6 +161,44 @@ fn tru_004_a_push_that_leaves_the_version_does_nothing() {
     assert!(run.stderr.contains("does not change"), "{}", run.stderr);
 }
 
+/// Finding 3 of 8215708258: with no release yet there is no tag to be below,
+/// so the version before the push has to say it.
+#[test]
+fn tru_004_a_push_that_lowers_the_version_does_nothing() {
+    for (from, to) in [
+        ("0.1.0", "0.0.1"),
+        ("0.10.0", "0.9.0"),
+        ("0.2.0", "0.2.0-rc.1"),
+        ("0.2.0-rc.10", "0.2.0-rc.9"),
+    ] {
+        let repo = Repo::new(from);
+        let before = repo.git(&["rev-parse", "HEAD"]);
+        repo.commit(to);
+        let run = repo.push(&before);
+        decides(&run, false, false, to);
+        assert!(run.stderr.contains(from), "{from} in {}", run.stderr);
+        // With an older release's tag it is no release either.
+        repo.git(&["tag", "v0.0.0"]);
+        decides(&repo.push(&before), false, false, to);
+    }
+}
+
+/// A release's merge that fails is reverted, before its tag or after it.
+#[test]
+fn tru_004_the_revert_of_a_release_does_nothing() {
+    for tag in [None, Some("v0.1.0")] {
+        let repo = Repo::new("0.0.1");
+        let first = repo.git(&["rev-parse", "HEAD"]);
+        let merged = repo.commit("0.1.0");
+        decides(&repo.push(&first), true, true, "0.1.0");
+        if let Some(tag) = tag {
+            repo.git(&["tag", tag]);
+        }
+        repo.git(&["revert", "--no-edit", "HEAD"]);
+        decides(&repo.push(&merged), false, false, "0.0.1");
+    }
+}
+
 /// The versions a push raises in several commits count as one change: what
 /// `main` had before the push, not the last commit's parent.
 #[test]
