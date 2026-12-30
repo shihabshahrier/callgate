@@ -1312,4 +1312,47 @@ mod tests {
             "the new file was taken as read"
         );
     }
+
+    /// A write that begins between a poll's stamps and its read (finding 2
+    /// of 8233240177): what is read then has not stood still, so it is thrown
+    /// away, in a read that compares bytes and in the one after a settle. Here
+    /// the first half of the file is a policy of its own, less its last
+    /// `deny`: it is never in force, and the whole file is once it settled.
+    /// The mutant: the stamps of a read not held against the poll's.
+    #[test]
+    fn gat_009_a_write_after_the_polls_stamps_waits_for_the_settle() {
+        for held in ["comparing bytes", "after a settle"] {
+            let dir = tempfile::tempdir().expect("a directory");
+            let main = dir.path().join("callgate.toml");
+            let half = config("a", "allow");
+            let whole = |id: &str| format!("{half}\n[[rule]]\nid = \"{id}\"\nverdict = \"deny\"\n");
+            let (start, holder) = started(&main, &whole("no-1"));
+            let t0 = Instant::now();
+            let mut watch = watching(start, Box::new(FileSystem), &holder, t0);
+            let at = if held == "comparing bytes" {
+                t0 + SETTLE + POLL
+            } else {
+                let at = t0 + Duration::from_secs(60);
+                saved(&main, &whole("no-2"));
+                watch.poll(&holder, at);
+                at + SETTLE
+            };
+            let (path, cut) = (main.clone(), half.clone());
+            watch.stamps = WritesAtStamps::boxed(move |nth, taken| {
+                if (nth, taken) == (1, true) {
+                    std::fs::write(&path, &cut).expect("write the first half");
+                }
+            });
+            let cut = hash_of(&main, &half);
+            watch.poll(&holder, at);
+            watch.poll(&holder, at + POLL);
+            assert!(!holder.was_given(cut), "{held}: half a file in force");
+            // The writer goes on within the settle.
+            let text = whole("no-3");
+            std::fs::write(&main, &text).expect("write the whole file");
+            polled_on(&mut watch, &holder, at + POLL * 2);
+            assert!(!holder.was_given(cut), "{held}: half a file in force");
+            assert_eq!(holder.policy().hash(), hash_of(&main, &text), "{held}");
+        }
+    }
 }
