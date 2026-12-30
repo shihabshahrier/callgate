@@ -11,6 +11,7 @@
 - [Claude Desktop](docs/clients/claude-desktop.md)
 - [Codex](docs/clients/codex.md)
 - [VS Code](docs/clients/vscode.md)
+- [goose](docs/clients/goose.md)
 
 # Recipes
 
