@@ -681,6 +681,83 @@ async fn dx_003_client_page_vscode_runs_as_written() {
     runs_as_written(CLIENTS[4]).await;
 }
 
+/// #762 (criterion 4): goose's page runs as written, with a throwaway goose
+/// config and the test kit's mock, as the other client pages do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_003_client_page_goose_runs_as_written() {
+    runs_as_written("docs/clients/goose.md").await;
+}
+
+/// #762 (criteria 3, 4 and 5): every client `init --client` takes, read
+/// from `callgate init --help`, has a page `docs/clients/<client>.md`;
+/// `site/SUMMARY.md` lists it and the README's Documentation table links
+/// it; and the README's quickstart names exactly those clients, by their
+/// pages' titles, among the configs `init` reads. A client added to the
+/// flag and not to the pages and the README fails it.
+#[test]
+fn dx_003_every_client_init_takes_has_a_page_that_the_readme_and_the_summary_name() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let help = crate::support::callgate(dir.path(), &["init", "--help"]);
+    assert_eq!(help.code, Some(0), "{}", help.stderr);
+    let flag = help
+        .stdout
+        .lines()
+        .find(|line| line.trim_start().starts_with("--client <CLIENT>"))
+        .expect("init --help shows --client");
+    let values = flag
+        .split_once("[possible values: ")
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(values, _)| values)
+        .expect("--client's possible values");
+    let clients: Vec<&str> = values.split(", ").collect();
+    assert!(clients.len() >= 6, "{clients:?}");
+    let summary = read(&root().join("site/SUMMARY.md"));
+    let readme = read(&root().join("README.md"));
+    let table = readme
+        .lines()
+        .find(|line| line.starts_with("| Clients |"))
+        .expect("the README's Documentation table has a Clients row");
+    let named = readme
+        .split_once("reads your MCP clients' configs (")
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .map(|(names, _)| names)
+        .expect("the README's quickstart names the clients init reads");
+    let mut named: Vec<&str> = named
+        .split(", ")
+        .flat_map(|part| part.split(" and "))
+        .map(str::trim)
+        .collect();
+    named.sort_unstable();
+    let mut titles = Vec::new();
+    for client in &clients {
+        let page = format!("docs/clients/{client}.md");
+        let path = root().join(&page);
+        assert!(path.is_file(), "`--client {client}` has no page {page}");
+        let text = read(&path);
+        let title = text
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("# "))
+            .unwrap_or_else(|| panic!("{page} does not open with its title"))
+            .to_owned();
+        assert!(
+            summary.contains(&format!("]({page})")),
+            "SUMMARY.md does not list {page}"
+        );
+        assert!(
+            table.contains(&format!("]({page})")),
+            "the README's table does not link {page}"
+        );
+        titles.push(title);
+    }
+    titles.sort_unstable();
+    assert_eq!(
+        named, titles,
+        "the clients the README's quickstart names, and the titles of the pages of the \
+         clients `init --client` takes"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dx_003_recipe_allow_reads_ask_before_writes_runs_as_written() {
     runs_as_written(RECIPES[0]).await;
