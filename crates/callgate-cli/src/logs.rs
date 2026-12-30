@@ -385,6 +385,138 @@ mod tests {
         assert_eq!(parsed["m"], "x\u{7f}\u{85}");
     }
 
+    /// #772: characters the fail-safe rule does not show raw: a
+    /// bidirectional override, the line and paragraph separators, two
+    /// zero-width characters, a tag, and a fourth and fifth mark in a row.
+    const HIDDEN: &str = "a\u{202e}b\u{2028}c\u{2029}d\u{200b}e\u{feff}f\u{e0041}g\
+                          \u{301}\u{301}\u{301}\u{301}\u{301}h";
+
+    /// What a layer wrote, kept for a test.
+    #[derive(Clone, Default)]
+    struct Kept(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl io::Write for Kept {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().expect("kept").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Kept {
+        /// The one line written, without its line break.
+        fn line(&self) -> String {
+            let text = String::from_utf8(self.0.lock().expect("kept").clone()).expect("UTF-8");
+            let line = text.strip_suffix('\n').expect("a line");
+            assert!(!line.contains('\n'), "more than one line: {text:?}");
+            line.to_owned()
+        }
+    }
+
+    /// The text line of one event that holds `value` in its message, in a
+    /// `%` field and in a `?` field.
+    fn text_line(value: &str, color: bool) -> String {
+        let kept = Kept::default();
+        let writer = kept.clone();
+        let layer = tracing_subscriber::fmt::layer()
+            .with_writer(move || writer.clone())
+            .with_ansi(color)
+            .fmt_fields(text_fields(Redaction::default()));
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+            tracing::warn!(shown = %value, debugged = ?value, "said {value}");
+        });
+        kept.line()
+    }
+
+    /// Criteria 1 and 2 of #772: a text line follows the one rule for
+    /// untrusted text, in its message, a `%` field and a `?` field.
+    #[test]
+    fn dx_001_a_text_log_line_escapes_by_the_fail_safe_rule() {
+        let line = text_line(HIDDEN, false);
+        let raw: Vec<String> = callgate_proto::text::raw_chars(&line)
+            .filter(|(_, raw)| !raw)
+            .map(|(c, _)| format!("U+{:04X}", u32::from(c)))
+            .collect();
+        assert!(raw.is_empty(), "raw on the line: {raw:?} in {line:?}");
+        // Each is there, as its escape, in all three places.
+        for escape in ["202e", "2028", "2029", "200b", "feff", "e0041"] {
+            let escape = format!("\\u{{{escape}}}");
+            assert_eq!(line.matches(&escape).count(), 3, "{escape} in {line:?}");
+        }
+        assert_eq!(line.matches("\\u{301}\\u{301}h").count(), 3, "{line:?}");
+        // Text that draws as itself stays as written, but for what `{:?}`
+        // escapes in the `?` field.
+        let plain = "\u{995}\u{9be}\u{99c} \u{e9} \u{1f600}";
+        let line = text_line(plain, false);
+        assert!(
+            line.contains(&format!("said {plain} shown={plain} ")),
+            "{line:?}"
+        );
+    }
+
+    /// Criterion 5 of #772: the level's color is the formatter's own, and a
+    /// field's ESC is still an escape.
+    #[test]
+    fn dx_001_a_colored_text_log_line_escapes_a_fields_esc() {
+        let line = text_line("x\u{1b}[31my", true);
+        assert!(line.contains("\u{1b}[33m WARN\u{1b}[0m"), "{line:?}");
+        assert_eq!(line.matches("x\\u{1b}[31my").count(), 3, "{line:?}");
+        assert!(!line.contains("\u{1b}[31m"), "{line:?}");
+        assert!(!text_line("x", false).contains('\u{1b}'));
+    }
+
+    /// Criterion 4 of #772: a JSON line is what it was, byte for byte.
+    #[test]
+    fn dx_001_a_json_log_line_keeps_its_escapes() {
+        let kept = Kept::default();
+        let writer = kept.clone();
+        let layer = tracing_subscriber::fmt::layer()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .event_format(Json {
+                redaction: Redaction::default(),
+            });
+        let value = format!("{HIDDEN}\t\u{1b}\u{7f}");
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+            tracing::warn!(shown = %value, debugged = ?value, "said {value}");
+        });
+        let line = kept.line();
+        let marks = "\u{301}\u{301}\u{301}\\u0301\\u0301";
+        let raw = format!(
+            "a\\u202eb\\u2028c\\u2029d\\u200be\\ufefff\\udb40\\udc41g{marks}h\\t\\u001b\\u007f"
+        );
+        // `{:?}` escapes the same characters, and every mark, by itself.
+        let debugged = "a\\\\u{202e}b\\\\u{2028}c\\\\u{2029}d\\\\u{200b}e\\\\u{feff}\
+                        f\\\\u{e0041}g\\\\u{301}\\\\u{301}\\\\u{301}\\\\u{301}\\\\u{301}h\
+                        \\\\t\\\\u{1b}\\\\u{7f}";
+        // In any order: a map's depends on serde_json's features.
+        let mut left = line.clone();
+        for member in [
+            "\"level\":\"warn\"".to_owned(),
+            format!("\"target\":\"{}\"", module_path!()),
+            format!("\"message\":\"said {raw}\""),
+            format!("\"shown\":\"{raw}\""),
+            format!("\"debugged\":\"\\\"{debugged}\\\"\""),
+        ] {
+            assert_eq!(left.matches(&member).count(), 1, "{member} in {line}");
+            left = left.replace(&member, "");
+        }
+        // Nothing else but the time: `"ts":"2026-11-02T08:00:00.123Z"`.
+        let left = left.replace(',', "");
+        assert!(
+            left.starts_with("{\"ts\":\"") && left.ends_with("Z\"}"),
+            "{left}"
+        );
+        assert_eq!(
+            left.len(),
+            "{\"ts\":\"2026-11-02T08:00:00.123Z\"}".len(),
+            "{left}"
+        );
+    }
+
     #[test]
     fn dx_001_timestamps_are_rfc_3339_utc() {
         assert_eq!(timestamp(UNIX_EPOCH), "1970-01-01T00:00:00.000Z");
