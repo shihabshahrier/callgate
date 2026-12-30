@@ -39,7 +39,7 @@ callgate holds credentials for every connected service, so a compromised release
 ## Release process
 
 1. Bump versions with `cargo xtask release prepare <version>` (one version for all artifacts), then run `cargo xtask changelog --release`: it moves the `changelog.d/` fragments into `CHANGELOG.md` under that version and deletes them.
-2. Open a release pull request; CI must be green on all platforms.
+2. Open a release pull request; CI must be green on all platforms. It also removes the README quickstart's "Not released yet" line, and with it the words of step 1 that say the other channels are not published yet ("Once published", "none of them is published yet"), and `prerelease-build` runs on its head: its `quickstart` job runs the README's quickstart from the site's page on Linux and macOS, installing the wheel it built, and fails past 60 seconds (DX-003, #693).
 3. The owner merges, then dispatches the `release` workflow with the version.
 4. The workflow builds every artifact, generates SBOMs, attests provenance, and creates a **draft** release.
 5. Publishing jobs run in a `release` GitHub environment that requires the owner's approval, with "prevent self-review" on. They publish to crates.io, PyPI and npm through trusted publishing, push the signed image, and update the Homebrew tap.
