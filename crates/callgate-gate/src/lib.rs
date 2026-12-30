@@ -10,6 +10,7 @@
 pub mod approvals;
 mod budgets;
 mod canonical;
+mod in_force;
 pub mod protected;
 
 use std::collections::BTreeSet;
@@ -20,15 +21,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use callgate_policy::labels::{self, LabelUse};
-use callgate_policy::{
-    CallFacts, Caller, DenyCode, Evaluation, Policy, Preview, Unknowns, Verdict,
-};
+use callgate_policy::{CallFacts, Caller, DenyCode, Evaluation, Preview, Unknowns, Verdict};
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub use budgets::{BudgetLedger, BudgetUse, Charge, LOCAL_USER, LedgerError};
 pub use canonical::canonical_json;
+pub use in_force::InForce;
 pub use protected::ProtectedPaths;
 
 /// A SHA-256 digest, shown as 64 lowercase hex characters.
@@ -803,8 +803,6 @@ impl DecisionLog for MemoryDecisionLog {
 
 /// The single decision point for downstream calls.
 pub struct Gate {
-    policy: Policy,
-    policy_hash: PolicyHash,
     log: Arc<dyn DecisionLog>,
     ledger: Option<Arc<dyn BudgetLedger>>,
     next_id: AtomicU64,
@@ -813,8 +811,6 @@ pub struct Gate {
     instance: String,
     /// Whether an ask waits for an answer (APP-005), or is refused at once.
     approvals: bool,
-    /// The paths no call may name (#297; I4); none by default.
-    protected: Arc<ProtectedPaths>,
     /// Where a large call's protected-path check runs (#297, rule 7 in
     /// [`protected`]); on the caller's thread without one.
     offload: Option<Arc<dyn Offload>>,
@@ -834,24 +830,21 @@ pub trait Offload: Send + Sync {
 impl fmt::Debug for Gate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Gate")
-            .field("policy_hash", &self.policy_hash)
+            .field("instance", &self.instance)
             .finish_non_exhaustive()
     }
 }
 
 impl Gate {
-    /// A gate deciding with `policy` and recording to `log`.
-    pub fn new(policy: Policy, log: Arc<dyn DecisionLog>) -> Gate {
-        let policy_hash = PolicyHash(Digest32::of(policy.canonical().as_bytes()));
+    /// A gate recording to `log`. It keeps no policy: each decision is
+    /// given the [`InForce`] it is made under (GAT-009).
+    pub fn new(log: Arc<dyn DecisionLog>) -> Gate {
         Gate {
-            policy,
-            policy_hash,
             log,
             ledger: None,
             next_id: AtomicU64::new(1),
             instance: String::new(),
             approvals: false,
-            protected: Arc::new(ProtectedPaths::default()),
             offload: None,
         }
     }
@@ -892,7 +885,12 @@ impl Gate {
     /// `approval_denied`, `approval_expired` and `approval_unavailable`. As
     /// for [`check`](Self::check), the record is written before this
     /// returns, and a permit is issued only when it was.
-    pub async fn answer(&self, ticket: ApprovalTicket, answered: Answered) -> Outcome {
+    pub async fn answer(
+        &self,
+        in_force: &InForce,
+        ticket: ApprovalTicket,
+        answered: Answered,
+    ) -> Outcome {
         let asked = ticket.decision;
         let id = self.next_decision();
         let (verdict, code, allowed_by, approval_id) = match answered {
@@ -958,7 +956,7 @@ impl Gate {
         // its budgets (ruling 6 on #211). No approval lifts a budget, so one
         // spent while the call waited refuses it, `budget_exceeded`.
         if decision.verdict == Verdict::Allow {
-            self.budgets(&mut decision).await;
+            self.budgets(in_force, &mut decision).await;
             if decision.verdict != Verdict::Allow {
                 decision.allowed_by = None;
             }
@@ -980,11 +978,6 @@ impl Gate {
             }),
             Verdict::Ask | Verdict::Deny => Outcome::Denied(decision),
         }
-    }
-
-    /// The policy this gate decides with.
-    pub fn policy(&self) -> &Policy {
-        &self.policy
     }
 
     /// What the policy sees of `call` in `run`: the call's labels (the
@@ -1011,9 +1004,15 @@ impl Gate {
     /// is counted and no permit is made: a preview allows no call. A deny
     /// with [`Preview::depends`](callgate_policy::Preview::depends) false is
     /// certain.
-    pub fn preview(&self, call: &Call, run: &RunState, unknowns: &Unknowns) -> Preview {
+    pub fn preview(
+        &self,
+        in_force: &InForce,
+        call: &Call,
+        run: &RunState,
+        unknowns: &Unknowns,
+    ) -> Preview {
         let (_, facts) = Self::facts(call, run);
-        self.policy.preview(&facts, unknowns)
+        in_force.policy().preview(&facts, unknowns)
     }
 
     /// A plan site's preview (APP-001): the question [`check`](Self::check)
@@ -1025,6 +1024,7 @@ impl Gate {
     /// ([`preview`](Self::preview)). Nothing is recorded or allowed.
     pub async fn preview_call(
         &self,
+        in_force: &InForce,
         call: &Call,
         run: &RunState,
         unknowns: &Unknowns,
@@ -1040,10 +1040,10 @@ impl Gate {
             _ if !unknowns.arguments.is_empty() => Value::Null,
             other => other.clone(),
         };
-        if self.names_protected(&known).await {
+        if self.names_protected(in_force, &known).await {
             return Previewed::Protected;
         }
-        Previewed::Policy(self.preview(call, run, unknowns))
+        Previewed::Policy(self.preview(in_force, call, run, unknowns))
     }
 
     /// If [`check`](Self::check) would ask about `call` in `run` before
@@ -1059,19 +1059,24 @@ impl Gate {
     /// the call or the ask's one record says why it did not (the ruling of
     /// 13 Dec on #288). A plan's site answers the ask only if each of these
     /// rules is among the rules the site was shown with (ruling 7).
-    pub async fn asking(&self, call: &Call, run: &RunState) -> Option<Vec<String>> {
+    pub async fn asking(
+        &self,
+        in_force: &InForce,
+        call: &Call,
+        run: &RunState,
+    ) -> Option<Vec<String>> {
         if call.refused.is_some()
             || run.conversation_taint.is_none()
-            || self.names_protected(&call.args).await
+            || self.names_protected(in_force, &call.args).await
         {
             return None;
         }
         let (used, facts) = Self::facts(call, run);
-        let evaluation = self.policy.evaluate(&facts);
+        let evaluation = in_force.policy().evaluate(&facts);
         if evaluation.verdict != Verdict::Ask || evaluation.code.is_some() {
             return None;
         }
-        let asking = self.policy.asking(&evaluation.matched);
+        let asking = in_force.policy().asking(&evaluation.matched);
         // Step 4 of `check`, by the same test on the same grants.
         let rules: Vec<&str> = asking.iter().map(String::as_str).collect();
         let labels: Vec<&str> = used.iter().map(|used| used.label.as_str()).collect();
@@ -1083,13 +1088,6 @@ impl Gate {
             return None;
         }
         Some(asking)
-    }
-
-    /// The gate, refusing with `protected_path`, before its policy, every
-    /// call whose arguments name one of `paths` (#297; invariant I4).
-    pub fn protecting(mut self, paths: ProtectedPaths) -> Gate {
-        self.protected = Arc::new(paths);
-        self
     }
 
     /// The gate, checking a call whose strings and keys hold over
@@ -1104,27 +1102,22 @@ impl Gate {
     /// Whether `args` name a protected path (#297; I4). A large call is
     /// read through the [`Offload`], when there is one; if that fails, the
     /// call counts as naming one.
-    async fn names_protected(&self, args: &Value) -> bool {
-        if self.protected.is_empty() {
+    async fn names_protected(&self, in_force: &InForce, args: &Value) -> bool {
+        let protected = in_force.protected();
+        if protected.is_empty() {
             return false;
         }
         match &self.offload {
             Some(offload) if protected::text_over(args, protected::OFFLOAD_BYTES) => {
-                let paths = Arc::clone(&self.protected);
+                let paths = Arc::clone(protected);
                 let args = args.clone();
                 offload
                     .run(Box::new(move || paths.named_in(&args).is_some()))
                     .await
                     .unwrap_or(true)
             }
-            _ => self.protected.named_in(args).is_some(),
+            _ => protected.named_in(args).is_some(),
         }
-    }
-
-    /// The hash of the policy this gate decides with, as each of its
-    /// decisions records it (`callgate policy explain`, GAT-008).
-    pub fn policy_hash(&self) -> PolicyHash {
-        self.policy_hash
     }
 
     /// The gate, counting budgets in `ledger` (GAT-007). A policy with
@@ -1137,11 +1130,11 @@ impl Gate {
 
     /// Decides on `call`. The decision record is written before this returns;
     /// a permit is issued only for an allow whose record was written.
-    pub async fn check(&self, call: &Call, run: &RunState) -> Outcome {
+    pub async fn check(&self, in_force: &InForce, call: &Call, run: &RunState) -> Outcome {
         let (used, facts) = Self::facts(call, run);
         // #297 (I4): a call that names a protected path is refused before
         // the policy runs, so no rule, preset, grant or approval lifts it.
-        let refused = self.names_protected(&call.args).await;
+        let refused = self.names_protected(in_force, &call.args).await;
         // GAT-005, ruling 2 on #209: a conversation whose taint the host
         // could not read is decided by no rule. The call is denied, and
         // the denial is recorded like any other.
@@ -1171,7 +1164,7 @@ impl Gate {
                 rule: None,
             }
         } else {
-            self.policy.evaluate(&facts)
+            in_force.policy().evaluate(&facts)
         };
         let code = match (evaluation.verdict, evaluation.code) {
             _ if refused => Some("protected_path"),
@@ -1200,7 +1193,7 @@ impl Gate {
             sequence: call.sequence,
             rule: evaluation.rule,
             args_hash: args_hash(&call.args),
-            policy_hash: self.policy_hash,
+            policy_hash: in_force.hash(),
             budgets: Vec::new(),
             allowed_by: None,
             approval_id: None,
@@ -1216,7 +1209,7 @@ impl Gate {
                 .rules
                 .iter()
                 .map(String::as_str)
-                .filter(|rule| self.policy.verdict_of(rule) == Some(Verdict::Ask))
+                .filter(|rule| in_force.policy().verdict_of(rule) == Some(Verdict::Ask))
                 .collect();
             let labels: Vec<&str> = decision
                 .labels
@@ -1248,7 +1241,7 @@ impl Gate {
         // 7 on #211), is checked against its budgets; only an allowed call
         // takes from them (ruling 6). A deny takes nothing and names none.
         if matches!(decision.verdict, Verdict::Allow | Verdict::Ask) {
-            self.budgets(&mut decision).await;
+            self.budgets(in_force, &mut decision).await;
         }
         // An allow here that no grant answered needed nobody: the policy's
         // rules allowed it (`allowed_by: "rule"`, ruling 3 on #214;
@@ -1296,8 +1289,8 @@ impl Gate {
     /// Step 5 on `decision`: records every budget that applies, and turns
     /// the decision into a `budget_exceeded` deny when one is spent, or a
     /// `decision_log_unavailable` deny when the counters cannot be read.
-    async fn budgets(&self, decision: &mut Decision) {
-        let applicable = self.policy.budgets_for(&decision.tool);
+    async fn budgets(&self, in_force: &InForce, decision: &mut Decision) {
+        let applicable = in_force.policy().budgets_for(&decision.tool);
         if applicable.is_empty() {
             return;
         }

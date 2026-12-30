@@ -14,8 +14,8 @@ use crate::start::{Step, Steps};
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
-use callgate_gate::Gate;
 use callgate_gate::approvals::{KeyRing, KeyRingError};
+use callgate_gate::{Gate, InForce};
 use callgate_journal::{
     Conversations, Journal, JournalConfig, PendingTools, ResultKey, SqliteStore,
 };
@@ -37,7 +37,6 @@ use crate::redaction::{LoadedSecrets, Recording};
 use crate::script::Scripts;
 use crate::suspend::Suspensions;
 use crate::telemetry::Telemetry;
-use crate::tool_labels::ToolLabels;
 use crate::typecheck::TypeChecks;
 
 /// The secret that holds the journal MAC key: 32 random bytes, base64
@@ -899,13 +898,15 @@ pub(crate) async fn open(
     // #298: decision ids unique within the journal, across restarts and
     // every process on the store.
     let instance = crate::calls::gate_instance().map_err(ServeError)?;
-    let gate = Gate::new(loaded.policy, journal.clone())
+    let gate = Gate::new(journal.clone())
         .with_ledger(Arc::new(ledger))
         .approvals(approvals)
-        .protecting(protected)
         .offloading(Arc::new(crate::protected::BlockingThreads))
         .instance(&instance);
-    let labels = ToolLabels::new(loaded.labels, loaded.trusted_servers);
+    // GAT-009: the rules, the labels, the trusted servers and the
+    // protected paths, as the one value calls are decided under.
+    let in_force =
+        InForce::new(loaded.policy, loaded.labels, loaded.trusted_servers).protecting(protected);
     let run_ids = RunIds::new(clock.clone()).map_err(|error| {
         ServeError(format!(
             "no operating-system randomness for run ids: {error}"
@@ -932,7 +933,7 @@ pub(crate) async fn open(
     .calling_modes(loaded.calling_modes)
     // Passthrough offers no scripts, so no refusal points to one.
     .offering_scripts(loaded.expose != ExposeMode::Passthrough)
-    .labels(labels)
+    .in_force(in_force)
     .recording(recording)
     // CON-005: listings kept until they expire by `serve`'s clock, each at
     // most `[limits] listing_ttl_max`, and a server's at least its

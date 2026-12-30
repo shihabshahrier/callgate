@@ -37,7 +37,7 @@ use std::time::Duration;
 
 use callgate_catalog::plan::{Argument, Context, Kind, Plan, PlanError, Site, Tools};
 use callgate_gate::approvals::{PlanSite, PlanSummary, Source, Taint, Unnamed};
-use callgate_gate::{Call, Previewed, RunState};
+use callgate_gate::{Call, InForce, Previewed, RunState};
 use callgate_policy::labels::{LabelUse, split};
 use callgate_policy::{Caller, Unknowns, Verdict};
 use callgate_proto::errors::{ErrorCode, ModelError};
@@ -314,6 +314,10 @@ pub(crate) async fn analyze(
     reads: &PlanReads,
     wall_ms: u64,
 ) -> Result<Decided, NoPlan> {
+    // One value for the whole analysis: every site's labels and decision,
+    // and the plan's hash, are of the policy in force when it starts
+    // (GAT-009; A1 of the ruling on #697).
+    let in_force = calls.policy();
     let named = calls.script_tools_named().await;
     let (names, parameters, positions) = (named.names, named.parameters, named.positions);
     // The worker's names, `module.function`, and the tool each is.
@@ -408,8 +412,14 @@ pub(crate) async fn analyze(
         // all of them at a site with a position, a `**mapping` or a
         // repeated keyword (findings 2 and 10 of the review of #288).
         let dynamic = site.unknown_keys();
-        let (uses, unknown) =
-            calls.preview_labels(server, &tool, &arguments, &dynamic, site.opaque());
+        let (uses, unknown) = Calls::preview_labels(
+            &in_force,
+            server,
+            &tool,
+            &arguments,
+            &dynamic,
+            site.opaque(),
+        );
         let tool_hash = callgate_catalog::lock::pin(&callgate_catalog::lock::definition(&tool));
         for label in split(&uses).0 {
             if !why.iter().any(|had| had.label == label) {
@@ -457,6 +467,7 @@ pub(crate) async fn analyze(
         decided.push(
             decide(
                 calls,
+                &in_force,
                 run_id,
                 (&taint, &added, &conversation),
                 site,
@@ -471,7 +482,7 @@ pub(crate) async fn analyze(
         );
     }
     decided.sort_by_key(|d| (d.site.line, d.site.column));
-    let policy_hash = calls.policy_hash();
+    let policy_hash = in_force.hash().to_string();
     let certain = |d: &Decision| d.verdict == Verdict::Deny && !d.depends;
     if let Some(denied) = decided.iter().find(|d| certain(d)) {
         // The answer names the first; the journal, each of them (#510).
@@ -550,6 +561,7 @@ fn position_names(site: &Site, table: Option<&Vec<String>>) -> Vec<Option<String
 #[allow(clippy::too_many_arguments)]
 async fn decide(
     calls: &Calls,
+    in_force: &InForce,
     run_id: &str,
     (taint, added, conversation): (&BTreeSet<String>, &[String], &[String]),
     site: Site,
@@ -578,7 +590,7 @@ async fn decide(
         run_taint: Vec::new(),
     };
     let dynamic = site.dynamic_keys();
-    let mut previewed = calls.preview(&call, &run, &unknowns).await;
+    let mut previewed = calls.preview(in_force, &call, &run, &unknowns).await;
     // A certain deny on the simulated taint is certain only if it is one
     // without the labels the script's own calls may add: else it is
     // decided when it runs (finding 4 of the review of #288).
@@ -588,7 +600,7 @@ async fn decide(
         && !added.is_empty()
     {
         unknowns.run_taint = added.to_vec();
-        if let Previewed::Policy(known) = calls.preview(&call, &run, &unknowns).await {
+        if let Previewed::Policy(known) = calls.preview(in_force, &call, &run, &unknowns).await {
             if known.evaluation.verdict != Verdict::Deny || known.depends {
                 preview.depends = true;
             } else {
@@ -628,7 +640,7 @@ async fn decide(
                 verdict: evaluation.verdict,
                 depends: preview.depends,
                 protected: false,
-                asking: calls.asking_of(&evaluation.matched),
+                asking: Calls::asking_of(in_force, &evaluation.matched),
                 rules: evaluation.matched,
                 rule: evaluation.rule,
                 reason: evaluation.reason,

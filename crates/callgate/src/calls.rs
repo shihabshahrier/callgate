@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use callgate_catalog::{
@@ -22,7 +22,7 @@ use callgate_catalog::{
 use callgate_exec::ToolOutcome;
 use callgate_gate::approvals::{Approval, Taint};
 use callgate_gate::{
-    Answered, Call, Decision, Gate, LiveGrant, Outcome, Permit, PlanUnanswered, Previewed,
+    Answered, Call, Decision, Gate, InForce, LiveGrant, Outcome, Permit, PlanUnanswered, Previewed,
     RunState, args_hash,
 };
 use callgate_journal::{
@@ -35,7 +35,7 @@ use callgate_mcp::{
     Dispatcher, ProgressSink, error_result,
 };
 use callgate_policy::labels::LabelUse;
-use callgate_policy::{Caller, Unknowns};
+use callgate_policy::{Caller, Policy, Unknowns};
 use callgate_proto::errors::{ErrorCode, ModelError};
 use rmcp::model::{CallToolResult, Tool};
 use serde_json::{Map, Value, json};
@@ -50,7 +50,6 @@ use crate::redaction::LoadedSecrets;
 use crate::sizes::{Shaped, SizeLimits};
 use crate::suspend::{Kept, RowHold, Suspend, Suspensions};
 use crate::telemetry::{CallEnd as SpanEnd, OpenCall, Telemetry};
-use crate::tool_labels::ToolLabels;
 
 /// A direct or passthrough call is the only call of its run.
 const SEQUENCE: u64 = 1;
@@ -125,8 +124,12 @@ pub(crate) struct Calls {
     /// Whether the surface offers scripts (`execute_code`): not in
     /// passthrough. A refusal's next step depends on it.
     scripts: bool,
-    /// What gives each call its labels (GAT-003).
-    labels: ToolLabels,
+    /// The policy in force (GAT-009): the rules, the labels that give each
+    /// call its labels (GAT-003), the trusted servers and the protected
+    /// paths, as one value. The lock is held only to clone the `Arc`: each
+    /// call, and each plan's analysis, takes one value and reads all of it
+    /// from that value, and a reload puts a new one in its place.
+    policy: RwLock<Arc<InForce>>,
     /// Who an ask goes to when approvals are in use (APP-005).
     approver: Option<Arc<Approver>>,
     /// Whether scripts' outcomes are recorded, sealed (JRN-004).
@@ -399,7 +402,7 @@ impl Calls {
             excluded: BTreeMap::new(),
             modes: Arc::new(CallingModes::default()),
             scripts: true,
-            labels: ToolLabels::default(),
+            policy: RwLock::new(Arc::new(InForce::of(Policy::default()))),
             approver: None,
             recording: false,
             observations: None,
@@ -772,8 +775,16 @@ impl Calls {
     /// them (F3 of the review of #289), given under the policy in force and the tool's
     /// definition as it is pinned now (F4), and for the run, or for the
     /// run's own conversation alone (F1). A store that cannot be read gives
-    /// none, so the call asks as it would without them.
-    async fn live_grants(&self, run_id: &str, tool: &str, tool_hash: &str) -> Vec<LiveGrant> {
+    /// none, so the call asks as it would without them. "The policy in
+    /// force" is `policy_hash`, the hash of the value the call is decided
+    /// under (GAT-009).
+    async fn live_grants(
+        &self,
+        run_id: &str,
+        tool: &str,
+        tool_hash: &str,
+        policy_hash: &str,
+    ) -> Vec<LiveGrant> {
         let own = lock(&self.run_conversations)
             .get(run_id)
             .and_then(|conversation| conversation.grant_own.clone());
@@ -785,7 +796,6 @@ impl Calls {
                 return Vec::new();
             }
         };
-        let policy_hash = self.gate.policy_hash().to_string();
         // Rows copied under another key or that do not parse (N2, N3 of the
         // re-check of #289 at `ca1ab657`): said, as a forged row is.
         for id in &found.invalid {
@@ -853,6 +863,9 @@ impl Calls {
         if !self.holds(run_id, claim) {
             return;
         }
+        // The grants are made under the policy in force now, and only if
+        // the plan was asked under it (GAT-009).
+        let policy_hash = self.policy().hash().to_string();
         let row = match approver.engine().approved(approval_id, self.now_ms()).await {
             Ok(Some(row)) => row,
             Ok(None) => return,
@@ -882,6 +895,7 @@ impl Calls {
                 approval_id,
                 &tool,
                 &tool_hash,
+                &policy_hash,
                 Making::Claim(claim, held.clone()),
             )
             .await;
@@ -932,6 +946,7 @@ impl Calls {
         approval_id: &str,
         tool: &str,
         tool_hash: &str,
+        policy_hash: &str,
         making: Making,
     ) {
         let Some(approver) = &self.approver else {
@@ -960,7 +975,6 @@ impl Calls {
         let own = lock(&self.run_conversations)
             .get(run_id)
             .and_then(|conversation| conversation.grant_own.clone());
-        let policy_hash = self.gate.policy_hash().to_string();
         for item in &row.items {
             let granted = &item.detail["granted"];
             if granted.is_null() || item.tool != tool {
@@ -980,7 +994,7 @@ impl Calls {
             // (R2 of the re-check of #289): a run resumed after the policy
             // or the pin changed gets no grant no approver saw. The approval
             // still answers its one call.
-            if item.detail["policy_hash"].as_str() != Some(policy_hash.as_str())
+            if item.detail["policy_hash"].as_str() != Some(policy_hash)
                 || item.detail["tool_hash"].as_str() != Some(tool_hash)
             {
                 tracing::warn!(run_id = %run_id, "an approved request was made under another policy or tool definition; its grant is not made");
@@ -1118,7 +1132,7 @@ impl Calls {
                 created_ms: given,
                 revoked_ms: None,
                 revoker: None,
-                policy_hash: policy_hash.clone(),
+                policy_hash: policy_hash.to_owned(),
                 tool_hash: tool_hash.to_owned(),
                 mac: String::new(),
             };
@@ -2144,11 +2158,23 @@ impl Calls {
         self.excluded.get(server).map(String::as_str)
     }
 
-    /// Calls whose labels come from `labels`; without, every tool has the
-    /// pessimistic default.
-    pub(crate) fn labels(mut self, labels: ToolLabels) -> Self {
-        self.labels = labels;
+    /// Calls decided under `in_force`; without, under an empty policy, and
+    /// every tool has the pessimistic default labels.
+    pub(crate) fn in_force(self, in_force: InForce) -> Self {
+        self.put_in_force(in_force);
         self
+    }
+
+    /// The policy in force now: the value a call, or a plan's analysis,
+    /// takes once and reads all of (GAT-009; A1 of the ruling on #697).
+    pub(crate) fn policy(&self) -> Arc<InForce> {
+        Arc::clone(&self.policy.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Puts `in_force` in force for every call decided from now on. A call
+    /// that took the value before keeps it to its end.
+    pub(crate) fn put_in_force(&self, in_force: InForce) {
+        *self.policy.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(in_force);
     }
 
     /// Calls whose asks go to `approver` (APP-005); without, an ask the
@@ -2696,26 +2722,17 @@ impl Calls {
         labels
     }
 
-    /// The ids of `decision`'s matching rules whose verdict is `ask`: the
-    /// rules a grant answers (APP-004, ruling 4 on #216).
-    fn asking_rules(&self, decision: &Decision) -> Vec<String> {
-        self.asking_of(&decision.rules)
-    }
-
-    /// Those of `rules` whose verdict is `ask` in the policy in force.
-    pub(crate) fn asking_of(&self, rules: &[String]) -> Vec<String> {
+    /// Those of `rules` whose verdict is `ask` in `in_force`, the value the
+    /// rules were matched under (GAT-009): the rules a grant answers
+    /// (APP-004, ruling 4 on #216).
+    pub(crate) fn asking_of(in_force: &InForce, rules: &[String]) -> Vec<String> {
         rules
             .iter()
             .filter(|rule| {
-                self.gate.policy().verdict_of(rule) == Some(callgate_policy::Verdict::Ask)
+                in_force.policy().verdict_of(rule) == Some(callgate_policy::Verdict::Ask)
             })
             .cloned()
             .collect()
-    }
-
-    /// The hash of the policy in force.
-    pub(crate) fn policy_hash(&self) -> String {
-        self.gate.policy_hash().to_string()
     }
 
     /// Each label of run `run_id`'s taint with the call that first added
@@ -2797,30 +2814,36 @@ impl Calls {
     /// every one of them when `opaque` (a position or a `**mapping`;
     /// APP-001): as a script's call to it would have them, where a `when`
     /// on an unknown argument counts as holding, and those labels on their
-    /// own (`callgate_policy::labels::Resolved::preview_uses`).
+    /// own (`callgate_policy::labels::Resolved::preview_uses`), with the
+    /// labels of `in_force`, the value the plan is analysed under (GAT-009).
     pub(crate) fn preview_labels(
-        &self,
+        in_force: &InForce,
         server: &str,
         tool: &Tool,
         arguments: &Value,
         dynamic: &[String],
         opaque: bool,
     ) -> (Vec<LabelUse>, Vec<String>) {
-        self.labels
-            .resolve(server, tool)
-            .preview_uses(arguments, Caller::Code, dynamic, opaque)
+        crate::tool_labels::resolve_in(in_force, server, tool).preview_uses(
+            arguments,
+            Caller::Code,
+            dynamic,
+            opaque,
+        )
     }
 
-    /// The gate's preview of `call` in `run`, with `unknowns` not known
-    /// before the script runs (APP-001): its protected paths, then its
-    /// policy, as `check` decides. Nothing is recorded or allowed.
+    /// The gate's preview of `call` in `run` under `in_force`, with
+    /// `unknowns` not known before the script runs (APP-001): its protected
+    /// paths, then its policy, as `check` decides. Nothing is recorded or
+    /// allowed.
     pub(crate) async fn preview(
         &self,
+        in_force: &InForce,
         call: &Call,
         run: &RunState,
         unknowns: &Unknowns,
     ) -> Previewed {
-        self.gate.preview_call(call, run, unknowns).await
+        self.gate.preview_call(in_force, call, run, unknowns).await
     }
 
     /// One call of a run: checked against its tool's input schema,
@@ -2849,6 +2872,10 @@ impl Calls {
     /// every call this way before it finishes any (EXE-006, ruling 1 on
     /// #229). A call refused before the gate ends here.
     pub(crate) async fn begin<'a>(&self, call: Dispatch<'a>, arguments: Value) -> Started<'a> {
+        // One value for the whole call: its labels, its grants, the gate's
+        // decision and the request an ask makes are all of the policy in
+        // force when the call begins (GAT-009).
+        let in_force = self.policy();
         let Dispatch {
             run_id,
             seq,
@@ -3055,7 +3082,8 @@ impl Calls {
         // JRN-004: the plain key of the plain arguments, also for a call
         // whose arguments the journal keeps redacted.
         let key = idempotency_key(run_id, seq, &namespaced, &args_hash(&arguments));
-        let labels = self.labels.resolve(server, tool).uses(&arguments, caller);
+        let labels =
+            crate::tool_labels::resolve_in(&in_force, server, tool).uses(&arguments, caller);
         // What this call's result adds to the run's taint: its source
         // labels, as resolved for these arguments (a `when` holds or not).
         let mut sources = callgate_policy::labels::split(&labels).0;
@@ -3136,7 +3164,11 @@ impl Calls {
         // A grant covers the tool only as it is pinned now (F4 of the review
         // of #289).
         let tool_hash = callgate_catalog::lock::pin(&callgate_catalog::lock::definition(tool));
-        let state = state.grants(self.live_grants(run_id, &namespaced, &tool_hash).await);
+        let policy_hash = in_force.hash().to_string();
+        let state = state.grants(
+            self.live_grants(run_id, &namespaced, &tool_hash, &policy_hash)
+                .await,
+        );
         // APP-001: a site of the run's approved plan that binds this call
         // answers its ask, and is spent; a resumed call asked already, so
         // no plan covers it. Decided before the check, so the ask's one
@@ -3146,7 +3178,7 @@ impl Calls {
         // each rule that asks now must be among its rules (ruling 7).
         let mut planned = None;
         if let (Some(approver), None, Some(plan)) = (&self.approver, resume, self.plan_of(run_id))
-            && let Some(asking) = self.gate.asking(&call, &state).await
+            && let Some(asking) = self.gate.asking(&in_force, &call, &state).await
         {
             let engine = approver.engine();
             let called = Called {
@@ -3188,12 +3220,12 @@ impl Calls {
         if let (Some(approval_id), Some(hold)) = (resume, hold)
             && self.approver.is_some()
             && !refused_before
-            && self.gate.asking(&call, &state).await.is_none()
+            && self.gate.asking(&in_force, &call, &state).await.is_none()
         {
             self.journal_answer_once(run_id, approval_id, Some(hold), None)
                 .await;
         }
-        let outcome = self.gate.check(&call, &state).await;
+        let outcome = self.gate.check(&in_force, &call, &state).await;
         // Nobody can be asked about arguments whose request the store could
         // not keep (#588): the call is refused for them, before a request is
         // made, and a batch's other calls go on. A resumed call asked
@@ -3236,7 +3268,7 @@ impl Calls {
         let (why, asking, scopes) = match &outcome {
             Outcome::NeedsApproval(ticket) => (
                 self.run_why(run_id),
-                self.asking_rules(ticket.decision()),
+                Self::asking_of(&in_force, &ticket.decision().rules),
                 self.grant_scopes(run_id),
             ),
             _ => (Vec::new(), Vec::new(), Vec::new()),
@@ -3260,7 +3292,7 @@ impl Calls {
             asking,
             scopes,
             tool_hash,
-            policy_hash: self.gate.policy_hash().to_string(),
+            policy_hash: in_force.hash().to_string(),
             suspend,
             claim,
             floor,
@@ -3296,6 +3328,10 @@ impl Calls {
         begun: Begun<'a>,
         answered: Option<Waited>,
     ) -> Resolved<'a> {
+        // The answer is taken under the policy in force when it comes, one
+        // value for the whole of it (GAT-009).
+        let in_force = self.policy();
+        let in_force_hash = in_force.hash().to_string();
         let Begun {
             run_id,
             seq,
@@ -3431,6 +3467,7 @@ impl Calls {
                                 approval.approval_id(),
                                 &namespaced,
                                 &tool_hash,
+                                &in_force_hash,
                                 Making::Call(
                                     suspend.as_ref().and_then(|suspend| suspend.stored.held()),
                                 ),
@@ -3463,6 +3500,7 @@ impl Calls {
                                 approval.approval_id(),
                                 &namespaced,
                                 &tool_hash,
+                                &in_force_hash,
                                 Making::Call(
                                     suspend.as_ref().and_then(|suspend| suspend.stored.held()),
                                 ),
@@ -3538,7 +3576,7 @@ impl Calls {
                 // result is what the next claimer finds (N2 of the review
                 // of `7f02e192`). The lease still has the server's timeout
                 // and the grace left for its records.
-                match self.gate.answer(ticket, answered).await {
+                match self.gate.answer(&in_force, ticket, answered).await {
                     Outcome::Allowed(permit) => permit,
                     Outcome::Denied(decision) => {
                         let end = denied_end(run_id, &namespaced, name, &decision, begun, span);
@@ -7892,7 +7930,7 @@ mod tests {
                 rules: vec!["refunds".to_owned()],
                 asking: vec!["refunds".to_owned()],
                 scopes: vec!["run".to_owned()],
-                policy_hash: calls.gate.policy_hash().to_string(),
+                policy_hash: calls.policy().hash().to_string(),
                 tool_hash,
                 rule: Some("refunds".to_owned()),
                 reason: Some("Refunds need a person.".to_owned()),

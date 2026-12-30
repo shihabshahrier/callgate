@@ -31,8 +31,8 @@ use callgate_gate::approvals::{
     Approval, Binding, BoundArgs, Called, KeyLine, KeyRing, approve, sign,
 };
 use callgate_gate::{
-    Answered, BudgetLedger, BudgetUse, Call, Charge, Decision, DecisionLog, Gate, LOCAL_USER,
-    LedgerError, LiveGrant, LogError, Outcome, RunState, args_hash,
+    Answered, BudgetLedger, BudgetUse, Call, Charge, Decision, DecisionLog, Gate, InForce,
+    LOCAL_USER, LedgerError, LiveGrant, LogError, Outcome, RunState, args_hash,
 };
 use callgate_policy::labels::{self, Hints, Kind, LabelUse, Labels, Origin};
 use callgate_policy::{Caller, Verdict};
@@ -1072,9 +1072,11 @@ fn unknown_key(key: &str, known: &[&str]) -> String {
 /// Decides fixtures' calls under one config's policy, with the gate itself.
 pub struct Decider {
     gate: Gate,
-    /// The same policy with approvals in use: an `approved` fixture's ask
+    /// The same gate with approvals in use: an `approved` fixture's ask
     /// waits here for its answer, which `Gate::answer` decides.
     asking: Gate,
+    /// The policy both gates decide under, as `serve` would (GAT-009).
+    in_force: InForce,
     log: Arc<Records>,
     /// The budgets the deciding fixture states as spent.
     ledger: Arc<Spent>,
@@ -1136,17 +1138,24 @@ impl Decider {
             .collect();
         let log = Arc::new(Records::default());
         let ledger = Arc::new(Spent::default());
-        let asking = Gate::new(loaded.policy.clone(), log.clone())
+        let asking = Gate::new(log.clone())
             .with_ledger(ledger.clone())
-            .approvals(true)
-            .protecting(protected.clone());
-        let gate = Gate::new(loaded.policy, log.clone())
+            .approvals(true);
+        let gate = Gate::new(log.clone())
             .with_ledger(ledger.clone())
-            .approvals(approvals)
-            .protecting(protected);
+            .approvals(approvals);
+        // The value `serve` decides under, so the hash is the one `serve`
+        // records (GAT-009).
+        let in_force = InForce::new(
+            loaded.policy,
+            loaded.labels.clone(),
+            loaded.trusted_servers.clone(),
+        )
+        .protecting(protected);
         Decider {
             gate,
             asking,
+            in_force,
             log,
             ledger,
             turn: tokio::sync::Mutex::new(()),
@@ -1159,7 +1168,7 @@ impl Decider {
 
     /// The hash of the policy, as every decision records it.
     pub fn policy_hash(&self) -> String {
-        self.gate.policy_hash().to_string()
+        self.in_force.hash().to_string()
     }
 
     /// Decides `call`, from the file `file`. Refused when the call names a
@@ -1228,7 +1237,7 @@ impl Decider {
         }
         for grant in &call.grants {
             for placed in &grant.rules {
-                if self.gate.policy().verdict_of(&placed.name).is_none() {
+                if self.in_force.policy().verdict_of(&placed.name).is_none() {
                     return Err(refused(
                         placed,
                         format!(
@@ -1279,7 +1288,7 @@ impl Decider {
         } else {
             &self.gate
         };
-        let (id, approved) = match gate.check(&request, &run).await {
+        let (id, approved) = match gate.check(&self.in_force, &request, &run).await {
             Outcome::Allowed(permit) => (permit.decision_id().to_string(), Verdict::Allow),
             Outcome::Denied(decision) => (decision.id.to_string(), decision.verdict),
             Outcome::NeedsApproval(ticket) if call.approved => {
@@ -1288,7 +1297,10 @@ impl Decider {
                     position: None,
                     message,
                 })?;
-                let id = match gate.answer(ticket, Answered::Approved(approval)).await {
+                let id = match gate
+                    .answer(&self.in_force, ticket, Answered::Approved(approval))
+                    .await
+                {
                     Outcome::Allowed(permit) => permit.decision_id().to_string(),
                     Outcome::Denied(decision) => decision.id.to_string(),
                     Outcome::NeedsApproval(ticket) => ticket.decision().id.to_string(),
@@ -1314,7 +1326,7 @@ impl Decider {
         Ok(Decided::of(
             decision,
             call,
-            self.gate.policy_hash().to_string(),
+            self.in_force.hash().to_string(),
             approved,
             &self.budgets,
         ))
