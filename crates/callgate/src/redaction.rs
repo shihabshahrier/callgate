@@ -219,9 +219,19 @@ impl LoadedSecrets {
     /// has loaded its secrets: one `warn` event that holds the first of them
     /// in its message, in a `%` field and in a `?` field, which the log
     /// writer must redact whatever it escapes.
+    ///
+    /// With `CALLGATE_TEST_LOG=numbers` (#774), three: the first secret,
+    /// all digits, in a field recorded as an unsigned, a signed and a
+    /// floating-point number, one kind to an event, each beside a number of
+    /// its kind that holds no secret and a boolean.
     pub(crate) fn test_log_after_loading(&self) {
         #[cfg(feature = "test-hooks")]
-        if std::env::var_os("CALLGATE_TEST_LOG").is_some_and(|hook| hook == "after_secrets") {
+        let hook = std::env::var_os("CALLGATE_TEST_LOG");
+        #[cfg(feature = "test-hooks")]
+        if hook
+            .as_ref()
+            .is_some_and(|hook| hook == "after_secrets" || hook == "numbers")
+        {
             let first = {
                 let inner = self.lock();
                 inner
@@ -231,6 +241,26 @@ impl LoadedSecrets {
                     .map(|(_, value)| value.expose_secret().to_owned())
             };
             if let Some(value) = first {
+                if hook.is_some_and(|hook| hook == "numbers") {
+                    const WHAT: &str = "CALLGATE_TEST_LOG numbers:";
+                    let unsigned: u64 = value.parse().expect("an all-digit secret");
+                    let signed: i64 = format!("-{value}").parse().expect("in range");
+                    let floating: f64 = value.parse().expect("an all-digit secret");
+                    tracing::warn!(
+                        held = unsigned,
+                        other = 7_u64,
+                        flag = true,
+                        "{WHAT} unsigned"
+                    );
+                    tracing::warn!(held = signed, other = -7_i64, flag = true, "{WHAT} signed");
+                    tracing::warn!(
+                        held = floating,
+                        other = 1.5_f64,
+                        flag = true,
+                        "{WHAT} floating"
+                    );
+                    return;
+                }
                 tracing::warn!(
                     shown = %value,
                     debugged = ?value,

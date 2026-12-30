@@ -677,6 +677,75 @@ async fn crd_003_serve_logs_are_redacted() {
     }
 }
 
+/// #774, criteria 1 and 2: on a `--json` line a number field that holds an
+/// all-digit secret is the string of that secret's marker, so the line is
+/// still one JSON object; any other number, and a boolean, stays what it is.
+/// The test hook logs one event for each kind of number, so each row fails
+/// on its own kind alone.
+#[rstest::rstest]
+#[case::unsigned("unsigned", json!(7))]
+#[case::signed("signed", json!(-7))]
+#[case::floating("floating", json!(1.5))]
+#[tokio::test]
+async fn crd_003_a_json_log_lines_number_that_holds_a_secret_is_its_marker(
+    #[case] kind: &str,
+    #[case] other: Value,
+) {
+    const DIGITS: &str = "4111111111111111";
+    let setup = setup(vec![]);
+    let env = [
+        ("CALLGATE_SECRET_ECHO_TOKEN", DIGITS),
+        ("CALLGATE_TEST_LOG", "numbers"),
+    ];
+    let session = setup.serve(&["--json"], &env).await;
+    let (_, stderr) = session.stop().await;
+
+    let hook = format!("CALLGATE_TEST_LOG numbers: {kind}");
+    let lines: Vec<&str> = stderr.lines().filter(|l| l.contains(&hook)).collect();
+    let [line] = lines.as_slice() else {
+        panic!("{} lines from the test hook, not 1:\n{stderr}", lines.len());
+    };
+    assert!(!line.contains(&DIGITS[..8]), "the secret's digits: {line}");
+    let record: Value = serde_json::from_str(line)
+        .unwrap_or_else(|error| panic!("the line is not JSON ({error}): {line}"));
+    assert_eq!(record["held"], json!(REDACTED), "{line}");
+    assert_eq!(record["other"], other, "{line}");
+    assert_eq!(record["flag"], json!(true), "{line}");
+}
+
+/// #774, criteria 1 and 3: the whole line is redacted once more before it is
+/// written. Each secret here is held by the line that says `echo` started
+/// and by no one value of it: in text, the message's end and the field after
+/// it; in JSON, a field's name with its value (`server` and `echo` stand
+/// together whatever the order of the fields).
+#[rstest::rstest]
+#[case::text(&["--color", "never"], "started server=echo")]
+#[case::json(&["--json"], r#"server":"echo"#)]
+#[tokio::test]
+async fn crd_003_a_secret_only_the_whole_log_line_holds_is_redacted(
+    #[case] args: &[&str],
+    #[case] secret: &str,
+) {
+    let setup = setup(vec![]);
+    // With another secret, the line holds the text: the case is a real one.
+    let session = setup.serve(args, &[]).await;
+    session.list_tools().await;
+    let (_, plain) = session.stop().await;
+    assert!(plain.contains(secret), "no line holds {secret:?}:\n{plain}");
+
+    let env = [("CALLGATE_SECRET_ECHO_TOKEN", secret)];
+    let session = setup.serve(args, &env).await;
+    session.list_tools().await;
+    let (_, stderr) = session.stop().await;
+    assert!(!stderr.contains(secret), "{secret:?} is logged:\n{stderr}");
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.contains("the server ") && line.contains(REDACTED)),
+        "no line shows {REDACTED} where the secret stood:\n{stderr}"
+    );
+}
+
 #[tokio::test]
 async fn crd_003_downstream_stderr_is_redacted_and_bounded() {
     const FLOOD: u64 = 5000;
