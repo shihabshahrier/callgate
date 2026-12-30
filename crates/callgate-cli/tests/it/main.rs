@@ -70,6 +70,9 @@ mod pinning;
 mod plan_preview;
 mod plan_wait_denials;
 mod plan_wait_held;
+// GAT-009 (#697): hot reload of the policy. Its held calls read FIFOs.
+#[cfg(unix)]
+mod policy_reload;
 mod policy_test;
 mod position_redaction;
 mod presets;
