@@ -928,8 +928,9 @@ async fn quickstart_runs(mut machine: Machine) -> Machine {
 
 /// #733 (8213041330, point 1): the README says in words what `doctor`
 /// prints on each system, as its `doctor` mark does: after the block, the
-/// prose names Linux and macOS, and each check the mark says prints `warn`
-/// there as "`warn` for `<check>`".
+/// words that begin "On Linux" and those that begin "On macOS" each say
+/// "`warn` for `<check>`" for exactly the checks the mark names for that
+/// system (8213893075, point 4).
 #[test]
 fn dx_003_the_readme_says_what_doctor_prints_on_each_system() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md");
@@ -947,29 +948,56 @@ fn dx_003_the_readme_says_what_doctor_prints_on_each_system() {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    // And the other way: each check the words say prints `warn` is one the
-    // mark names for some system.
-    let named: Vec<String> = ["linux", "macos"]
-        .iter()
-        .flat_map(|system| doctor_warns(block, system))
+    // Each system's own words: from "On Linux" or "On macOS" to the other's
+    // (8213893075, point 4). They say `warn` for exactly the checks the
+    // mark names for that system.
+    let systems = [("linux", "On Linux"), ("macos", "On macOS")];
+    for (system, opening) in systems {
+        let at = prose
+            .find(opening)
+            .unwrap_or_else(|| panic!("the README has no words beginning {opening:?}: {prose}"));
+        let own = &prose[at..];
+        let own = systems
+            .iter()
+            .filter(|(_, other)| *other != opening)
+            .filter_map(|(_, other)| own.find(other))
+            .min()
+            .map_or(own, |end| &own[..end]);
+        let mut said: Vec<&str> = own
+            .split("`warn` for `")
+            .skip(1)
+            .map(|rest| rest.split('`').next().unwrap_or_default())
+            .collect();
+        said.sort_unstable();
+        let mut marked = doctor_warns(block, system);
+        marked.sort_unstable();
+        assert_eq!(
+            said, marked,
+            "the README's words {opening:?} say `warn` for {said:?}, and its mark for {marked:?}: {own}"
+        );
+    }
+}
+
+/// #733 (8213893075, point 2): `cargo xtask quickstart` holds `doctor` to
+/// the same six checks, in the same order, as these rows: its
+/// `DOCTOR_CHECKS` is `CHECKS`.
+#[test]
+fn dx_003_the_runner_and_the_readme_rows_hold_doctor_to_the_same_six_checks() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../xtask/src/quickstart.rs");
+    let source = std::fs::read_to_string(&path).expect("xtask/src/quickstart.rs");
+    let start = source
+        .find("const DOCTOR_CHECKS: [&str; 6] = [")
+        .expect("the runner's list of doctor's checks, DOCTOR_CHECKS");
+    let list = &source[start..];
+    let list = &list[list.find('[').expect("[") + 1..];
+    let list = &list[list.find('[').expect("[") + 1..list.find("];").expect("];")];
+    let runner: Vec<&str> = list
+        .split(',')
+        .map(|item| item.trim().trim_matches('"'))
+        .filter(|item| !item.is_empty())
         .collect();
-    for said in prose.split("`warn` for `").skip(1) {
-        let check = said.split('`').next().unwrap_or_default();
-        assert!(
-            named.iter().any(|n| n == check),
-            "the README's words say `warn` for `{check}`, and its mark does not: {prose}"
-        );
-    }
-    for (system, name) in [("linux", "Linux"), ("macos", "macOS")] {
-        assert!(
-            prose.contains(name),
-            "the README does not say what doctor prints on {name}: {prose}"
-        );
-        for check in doctor_warns(block, system) {
-            assert!(
-                prose.contains(&format!("`warn` for `{check}`")),
-                "the README's mark says `warn` for `{check}` on {name}, and its words do not: {prose}"
-            );
-        }
-    }
+    assert_eq!(
+        runner, CHECKS,
+        "the runner's DOCTOR_CHECKS and these rows' CHECKS"
+    );
 }

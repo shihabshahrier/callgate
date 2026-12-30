@@ -149,6 +149,19 @@ pub struct Doctor {
 /// The systems a `doctor` mark may name.
 const SYSTEMS: [&str; 2] = ["linux", "macos"];
 
+/// `doctor`'s six checks, in the order it prints them. The README rows
+/// hold `doctor` to the same list (`CHECKS` in
+/// `crates/callgate-cli/tests/it/readme.rs`), and a row there holds the
+/// two equal (the architect's 8213893075 on #733, point 2).
+const DOCTOR_CHECKS: [&str; 6] = [
+    "config",
+    "sandbox",
+    "servers",
+    "secrets",
+    "policy",
+    "client_wiring",
+];
+
 /// The `warn` entries of the `doctor` mark `mark`, or why it is not in the
 /// mark's form.
 fn doctor_mark(mark: &str) -> Result<Vec<(String, String)>, String> {
@@ -198,6 +211,21 @@ fn read(blocks: &[Block], secrets: &str) -> Result<(Plan, Option<Doctor>), Strin
     let mut client_at = None;
     let mut doctor: Option<(usize, Vec<(String, String)>)> = None;
     for block in blocks {
+        let marked = block
+            .mark
+            .as_deref()
+            .is_some_and(|mark| mark == "doctor" || mark.starts_with("doctor "));
+        let runs_doctor = block
+            .code
+            .lines()
+            .any(|line| line.trim_start().starts_with("callgate doctor"));
+        if runs_doctor && !marked {
+            return Err(
+                "the page runs `callgate doctor` in a block without the doctor mark, \
+                        which says what doctor prints on each system"
+                    .into(),
+            );
+        }
         match block.mark.as_deref() {
             None => kept.push(block.code.clone()),
             Some("client") => {
@@ -271,22 +299,30 @@ fn bracketed(block: &str) -> String {
     format!("echo '{DOCTOR_BEGINS}'\n{block}{end}echo '{DOCTOR_ENDS}'\n")
 }
 
-/// A line as `doctor` prints one: its status, padded, and its check.
+/// A line in `doctor`'s form: a word in its status column, at least two
+/// spaces, and a check's name. Any word counts as a status, so a status
+/// the runner does not know is held to the page, not passed over.
 fn doctor_line(line: &str) -> Option<(&str, &str)> {
-    let (status, rest) = line.split_once(' ')?;
-    if !["ok", "warn", "fail", "skip"].contains(&status) || !rest.starts_with(' ') {
+    let status = line.bytes().take_while(u8::is_ascii_lowercase).count();
+    if status == 0 {
         return None;
     }
-    let check = rest.split_whitespace().next()?;
+    let (status, rest) = line.split_at(status);
+    let gap = rest.bytes().take_while(|b| *b == b' ').count();
+    if gap < 2 {
+        return None;
+    }
+    let check = rest[gap..].split_whitespace().next()?;
     check
         .bytes()
         .all(|b| b.is_ascii_lowercase() || b == b'_')
         .then_some((status, check))
 }
 
-/// The doctor block's lines in `stdout` held to what the page says for
-/// `system`: `warn` for each check the mark names there, `ok` for every
-/// other.
+/// The doctor block's lines in `stdout` held to `doctor`'s six checks and
+/// to what the page says for `system`: one line for each of
+/// [`DOCTOR_CHECKS`], once, in its order, `warn` for each check the mark
+/// names there and `ok` for every other (8213893075, point 1).
 fn doctor_says(doctor: &Doctor, system: &str, stdout: &str) -> Result<(), String> {
     let block = stdout
         .split_once(DOCTOR_BEGINS)
@@ -296,6 +332,30 @@ fn doctor_says(doctor: &Doctor, system: &str, stdout: &str) -> Result<(), String
     let lines: Vec<(&str, &str)> = block.lines().filter_map(doctor_line).collect();
     if lines.is_empty() {
         return Err("the block the page marks `doctor` prints no line of doctor's".into());
+    }
+    if let Some((_, check)) = lines.iter().find(|(_, c)| !DOCTOR_CHECKS.contains(c)) {
+        return Err(format!(
+            "doctor printed a line for `{check}`, and `{check}` is not one of doctor's six \
+             checks ({})",
+            DOCTOR_CHECKS.join(", ")
+        ));
+    }
+    for check in DOCTOR_CHECKS {
+        match lines.iter().filter(|(_, c)| *c == check).count() {
+            0 => {
+                return Err(format!(
+                    "doctor printed no line for `{check}`, one of its six checks"
+                ));
+            }
+            1 => {}
+            _ => return Err(format!("doctor printed `{check}` twice")),
+        }
+    }
+    let names: Vec<&str> = lines.iter().map(|(_, check)| *check).collect();
+    if names != DOCTOR_CHECKS {
+        return Err(format!(
+            "doctor printed its checks as {names:?}, not in doctor's order {DOCTOR_CHECKS:?}"
+        ));
     }
     let warns: Vec<&str> = doctor
         .warn
@@ -310,11 +370,6 @@ fn doctor_says(doctor: &Doctor, system: &str, stdout: &str) -> Result<(), String
                 "doctor printed `{status}` for `{check}` on {system}, and the page says `{said}`"
             ));
         }
-    }
-    if let Some(check) = warns.iter().find(|w| !lines.iter().any(|(_, c)| c == *w)) {
-        return Err(format!(
-            "doctor printed no line for `{check}`, and the page says `warn` for it on {system}"
-        ));
     }
     Ok(())
 }
@@ -1007,6 +1062,23 @@ mod tests {
         ];
         let plan = plan(&page, "file").expect("a plan");
         assert_eq!(plan.before, ["check"]);
+    }
+
+    /// #733 (8213893075, point 3).
+    #[test]
+    fn dx_003_the_plan_refuses_a_page_that_runs_doctor_without_the_mark() {
+        for code in [
+            "callgate doctor\n",
+            "callgate check x\n  callgate doctor --json\n",
+        ] {
+            let page = [
+                block(None, "install"),
+                block(None, code),
+                block(Some("client"), "runs"),
+            ];
+            let error = plan(&page, "file").expect_err(code);
+            assert!(error.contains("without the doctor mark"), "{code}: {error}");
+        }
     }
 
     #[test]
