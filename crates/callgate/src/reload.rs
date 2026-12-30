@@ -848,4 +848,54 @@ mod tests {
             assert_eq!(holder.policy().hash(), hash_of(&main, &new_main), "{held}");
         }
     }
+
+    /// Stamps whose first reading panics.
+    struct PanicsOnce(Arc<AtomicBool>);
+
+    impl Stamps for PanicsOnce {
+        fn of_path(&self, path: &Path) -> Option<Stamp> {
+            assert!(self.0.swap(true, Ordering::SeqCst), "a poll that fails");
+            FileSystem.of_path(path)
+        }
+
+        fn of_file(&self, file: &std::fs::File) -> io::Result<Stamp> {
+            FileSystem.of_file(file)
+        }
+    }
+
+    /// A panic inside a poll (A2 of the ruling on the design note): it is
+    /// logged, and the next poll runs, so a change made after it is applied;
+    /// the thread ends when `serve` stops.
+    #[test]
+    fn gat_009_a_poll_that_panics_does_not_stop_the_next() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let main = dir.path().join("callgate.toml");
+        let (start, holder) = started(&main, &config("a", "allow"));
+        let holder = Arc::new(holder);
+        let (panicked, stopping) = (Arc::new(AtomicBool::new(false)), Arc::default());
+        let thread = spawn_with(
+            Arc::downgrade(&holder),
+            start,
+            Arc::clone(&stopping),
+            Box::new(PanicsOnce(Arc::clone(&panicked))),
+        )
+        .expect("the thread");
+        let limit = Instant::now() + Duration::from_secs(30);
+        while !panicked.load(Ordering::SeqCst) {
+            assert!(Instant::now() < limit, "no poll ran");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let text = config("b", "deny");
+        saved(&main, &text);
+        let hash = hash_of(&main, &text);
+        while holder.policy().hash() != hash {
+            assert!(
+                Instant::now() < limit,
+                "no poll ran after the one that panicked"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        stopping.store(true, Ordering::SeqCst);
+        thread.join().expect("the thread ends without a panic");
+    }
 }
