@@ -85,7 +85,7 @@ mkdir -p -m 700 "$dir"
 
 Only you can open it (`-m 700`): callgate refuses a directory of its own that others can read, and on macOS this one also holds the journal.
 
-**3. Import your servers.** `callgate init` reads your MCP clients' configs (Claude Code, Cursor, Claude Desktop, Codex and VS Code), moves each literal token into a secret store, writes the config, pins every tool it finds in `callgate.lock` beside it, and points each client at callgate, keeping a backup of every file it changes. `--dry-run` shows what it would do and changes nothing:
+**3. Import your servers.** `callgate init` reads your MCP clients' configs (Claude Code, Cursor, Claude Desktop, Codex, VS Code and goose), moves each literal token into a secret store, writes the config, pins every tool it finds in `callgate.lock` beside it, and points each client at callgate, keeping a backup of every file it changes. `--dry-run` shows what it would do and changes nothing:
 
 ```sh
 callgate init --dry-run --config "$dir/callgate.toml"
@@ -159,7 +159,7 @@ callgate runs list
 | [Benchmark plan](docs/benchmark/plan.md) | callgate-bench and the harness conformance suite |
 | [Benchmark report](docs/benchmark/report.md) | What the published rounds measured, what they do not show, and how to rebuild every table |
 | [How it works](docs/how-it-works.md) | The gate, code mode, labels and taint, approvals and the journal, for users |
-| Clients | Moving [Claude Code](docs/clients/claude-code.md), [Cursor](docs/clients/cursor.md), [Claude Desktop](docs/clients/claude-desktop.md), [Codex](docs/clients/codex.md) or [VS Code](docs/clients/vscode.md) behind callgate, and back |
+| Clients | Moving [Claude Code](docs/clients/claude-code.md), [Cursor](docs/clients/cursor.md), [Claude Desktop](docs/clients/claude-desktop.md), [Codex](docs/clients/codex.md), [VS Code](docs/clients/vscode.md) or [goose](docs/clients/goose.md) behind callgate, and back |
 | Recipes | One job each: [allow reads, ask before writes](docs/recipes/allow-reads-ask-before-writes.md), [labels and no-trifecta](docs/recipes/labels-and-no-trifecta.md), [approvals in the terminal](docs/recipes/approvals-in-the-terminal.md), [a script's plan](docs/recipes/plan-preview.md), [approvals by callback](docs/recipes/approval-callback.md), [secrets](docs/recipes/secrets.md), [moving a token](docs/recipes/move-a-token.md), [the journal](docs/recipes/journal.md), [a remote server](docs/recipes/remote-server.md), [the benchmark](docs/recipes/benchmark.md), [tool pins](docs/recipes/tool-pins.md), [testing a policy](docs/recipes/testing-a-policy.md) |
 | [CLI reference](docs/reference/cli.md) | Every command, flag, exit status and `--json` document |
 | [Config reference](docs/reference/config.md) | Every key of `callgate.toml` |
