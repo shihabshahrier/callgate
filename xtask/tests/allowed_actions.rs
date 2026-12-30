@@ -163,19 +163,19 @@ fn tru_004_an_action_that_is_not_read_or_not_listed_is_named_with_its_line() {
             "      - uses:\n          some/tool".to_owned(),
             "w.yml:5: ``",
         ),
-        (
-            format!("      - {{ uses: other/tool@{commit} }}"),
-            "w.yml has 2 `uses`, and 1",
-        ),
-        (
-            format!("      - \"uses\": other/tool@{commit}"),
-            "w.yml has 2 `uses`, and 1",
-        ),
+        (format!("      - {{ uses: other/tool@{commit} }}"), "w.yml"),
+        (format!("      - \"uses\": other/tool@{commit}"), "w.yml"),
         ("      - [".to_owned(), "w.yml is not read"),
     ] {
         let wrong = says(&step, list);
-        assert_eq!(wrong.len(), 1, "{step}: {wrong:?}");
-        assert!(wrong[0].starts_with(why), "{step}: {wrong:?}");
+        let named = wrong.iter().any(|one| one.starts_with(why));
+        assert!(named, "{step}: {wrong:?}");
+    }
+    // The pin is a whole commit: not a short one, and no branch of that length.
+    for pin in ["0123456", &"main".repeat(10)] {
+        let step = format!("      - uses: some/tool@{pin}");
+        let named = format!("w.yml:5: `some/tool@{pin}` is no action pinned by its commit");
+        assert!(says(&step, list).contains(&named), "{pin}");
     }
     // The list itself: a reason for each, and none that nothing uses.
     for (line, why) in [
@@ -188,4 +188,35 @@ fn tru_004_an_action_that_is_not_read_or_not_listed_is_named_with_its_line() {
         assert_eq!(wrong.len(), 1, "{line}: {wrong:?}");
         assert!(wrong[0].contains(why), "{line}: {wrong:?}");
     }
+}
+
+/// Finding 6 of 8218733379: a line that only looks like a step may not make up
+/// for a step that is not read. And a file of this repository is read only
+/// under `.github`.
+#[test]
+fn tru_004_a_uses_that_is_not_read_as_it_is_written_is_a_problem() {
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let list = "some/tool: it does a thing\n";
+    let first = format!("jobs:\n  a:\n    steps:\n      - uses: some/tool@{commit}\n");
+    let passes: Vec<String> = [
+        format!(
+            "      - run: |\n          uses: some/tool@{commit}\n      - {{ uses: evil/tool@main }}"
+        ),
+        "      - run: |\n          uses: ./.github/x\n      - \"uses\": evil/tool@main".to_owned(),
+        "      - run: |\n          uses: ./x\n      - \"uses\": evil/tool@main".to_owned(),
+        format!(
+            "      - run: |\n          uses: some/tool@{commit}\n      - {{ uses: [evil/tool] }}"
+        ),
+        "      - uses: ./x".to_owned(),
+        "      - uses: $/x/ours.yml".to_owned(),
+        "      - uses: ./.github/../x".to_owned(),
+    ]
+    .into_iter()
+    .filter(|step| problems(&[("w.yml".to_owned(), format!("{first}{step}\n"))], list).is_empty())
+    .collect();
+    assert!(
+        passes.is_empty(),
+        "no problem in:\n{}",
+        passes.join("\n---\n")
+    );
 }
