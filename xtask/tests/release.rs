@@ -769,7 +769,7 @@ fn tru_004_the_build_is_called_and_answers_each_files_digest() {
         .expect("a build job");
     assert_eq!(
         get(&build, &["uses"]).and_then(Yaml::as_str),
-        Some("./.github/workflows/prerelease-build.yml")
+        Some("$/.github/workflows/prerelease-build.yml")
     );
     assert!(get(&build, &["secrets"]).is_none());
     let called = workflow("prerelease-build.yml");
@@ -832,7 +832,7 @@ fn tru_004_every_action_of_the_release_is_pinned_by_commit() {
                 continue;
             };
             seen += 1;
-            if uses.starts_with("./") {
+            if uses.starts_with("$/") {
                 continue;
             }
             let (_, pin) = uses.split_once('@').expect("a pin");
