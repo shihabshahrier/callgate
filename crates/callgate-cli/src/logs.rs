@@ -373,11 +373,11 @@ mod tests {
 
     #[test]
     fn dx_001_control_characters_are_escaped() {
-        assert_eq!(escape_controls("a\tb"), "a\tb");
-        assert_eq!(escape_controls("a\r\nb"), "a\\r\\nb");
-        assert_eq!(
-            escape_controls("\u{1b}[2J\u{7f}\u{9b}"),
-            "\\u{1b}[2J\\u{7f}\\u{9b}"
+        let line = text_line("a\tb\r\nc\u{1b}[2J\u{7f}\u{9b}", false);
+        let shown = "a\\tb\\r\\nc\\u{1b}[2J\\u{7f}\\u{9b}";
+        assert!(
+            line.contains(&format!("said {shown} shown={shown} ")),
+            "{line:?}"
         );
         let json = crate::escape::json("{\"m\":\"x\u{7f}\u{85}\"}");
         assert_eq!(json, "{\"m\":\"x\\u007f\\u0085\"}");
