@@ -654,4 +654,25 @@ mod tests {
             "real numbers in structuredContent"
         );
     }
+
+    /// TRU-003 (#742; the architect's delta read 8208045308 on #746): the
+    /// round trip compares two writings of a request, and rmcp keeps a
+    /// completion request's `context.arguments` in a `HashMap`, whose order
+    /// is its own on each reading. A request with eight such entries, read
+    /// 64 times, is never refused.
+    #[test]
+    fn tru_003_a_completion_request_is_never_refused_for_its_order() {
+        let entries: Vec<String> = (1..=8).map(|n| format!(r#""k{n}":"v{n}""#)).collect();
+        let text = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"completion/complete","params":{{"ref":{{"type":"ref/prompt","name":"p"}},"argument":{{"name":"a","value":"x"}},"context":{{"arguments":{{{}}}}}}}}}"#,
+            entries.join(",")
+        );
+        for reading in 1..=64 {
+            assert_eq!(
+                parsed_refusal(&client(&text)),
+                None,
+                "reading {reading}: {text}"
+            );
+        }
+    }
 }
