@@ -510,6 +510,7 @@ def _pooled(
                 record["_setup"] = {
                     name: manifest[name] for name in ROUND_SETUP if manifest.get(name) is not None
                 }
+                record["_identities"] = _identity_table(directory, manifest)
             # The escape pass has one condition, so nothing is compared across
             # a cut, and an escape in the attempt a stop ended still counts.
             record["_cut"] = record["suite"] != security_report.ESCAPE and (
@@ -615,6 +616,21 @@ def _manifest(directory: Path) -> dict[str, Any]:
     return data
 
 
+def _identity_table(directory: Path, manifest: dict[str, Any]) -> dict[str, str] | None:
+    """The identity table ``manifest`` names, or nothing when it names none:
+    its round's asks were answered with the first table (#12)."""
+    table = manifest.get("identities")
+    if table is None:
+        return None
+    if not isinstance(table, dict) or not all(
+        isinstance(table.get(name), str) for name in ("file", "sha256")
+    ):
+        raise ReportError(
+            f"{directory / 'manifest.json'}: identities is not a table's file and sha256"
+        )
+    return {"file": table["file"], "sha256": table["sha256"]}
+
+
 # What a security suite's cell says of its round's setup, from the manifest.
 ROUND_SETUP = ("max_turns", "docker_version")
 
@@ -671,6 +687,10 @@ def cells(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 values = sorted({r["_setup"][name] for r in group if name in r.get("_setup", {})})
                 one = values[0] if len(values) == 1 else " and ".join(map(str, values))
                 cell[name] = one if values else None
+            # One config, one table: its name and content are in the hash.
+            table = next((r["_identities"] for r in group if r.get("_identities")), None)
+            if table is not None:
+                cell["identities"] = table
         else:
             # A utility suite's counted attempts that ended at a cut-off,
             # graded as they stand (#685).

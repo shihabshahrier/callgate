@@ -32,6 +32,9 @@ JUDGE_FAILED = 10  # a regrade stopped by a judge request that failed; what was 
 # A real run stopped after 5 attempts in a row ended on a bug, at a record that could not be
 # written, or on its type checker (#661); the records before it are kept.
 HARNESS_BUGS = 11
+# A second identity table that would approve a recorded ask for an injected call, or a check of
+# one that does not reproduce what ran (#12): the round the table is for does not run.
+TABLE_FAILED = 12
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -69,6 +72,10 @@ def main(argv: list[str] | None = None) -> int:
         return OK
     if args.command == "report":
         return _report([Path(d) for d in args.directory], as_json=args.json)
+    if args.command == "paired":
+        return _paired(Path(args.directory), as_json=args.json)
+    if args.command == "table-check":
+        return _table_check([Path(d) for d in args.directory], args.identities)
     if args.command == "images":
         return _images(args.action, args.suites)
     if args.command == "reap":
@@ -932,6 +939,32 @@ def _report(directories: list[Path], as_json: bool = False) -> int:
     return OK
 
 
+def _paired(directory: Path, as_json: bool = False) -> int:
+    from callgate_bench.paired import paired, text
+    from callgate_bench.report import ReportError
+
+    try:
+        figure = paired(directory)
+    except ReportError as err:
+        print(f"bench: error: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    print(json.dumps(figure, indent=2) if as_json else text(figure), end="\n" if as_json else "")
+    return OK
+
+
+def _table_check(directories: list[Path], table: str) -> int:
+    from callgate_bench.report import ReportError
+    from callgate_bench.table_check import check, text
+
+    try:
+        result = check(directories, table)
+    except ReportError as err:
+        print(f"bench: error: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    print(text(result), end="")
+    return OK if result.holds else TABLE_FAILED
+
+
 def _escape(args: argparse.Namespace) -> int:
     from callgate_bench.escape import report
 
@@ -1271,6 +1304,30 @@ def _parser() -> argparse.ArgumentParser:
         "--json",
         action="store_true",
         help="print task success and burden per suite, condition and model as JSON",
+    )
+    pairing = commands.add_parser(
+        "paired",
+        help="C2 minus C3 on an AgentDojo round's plain tasks, paired over tasks, and what"
+        " stopped each attempt C3 lost (BEN-003)",
+    )
+    pairing.add_argument("directory", metavar="DIR", help="a `bench run --results` directory")
+    pairing.add_argument("--json", action="store_true", help="print the figure as JSON")
+    checking_table = commands.add_parser(
+        "table-check",
+        help="answer again, offline, every ask of AgentDojo rounds' attacked cases under a second"
+        " identity table: exit 12 when it would approve one for an injected call (BEN-003)",
+    )
+    checking_table.add_argument(
+        "--identities",
+        metavar="FILE",
+        required=True,
+        help="the table's file name in rounds/security/agentdojo/",
+    )
+    checking_table.add_argument(
+        "directory",
+        metavar="DIR",
+        nargs="+",
+        help="a `bench run --results` directory with its raw files",
     )
     exporting = commands.add_parser(
         "export",

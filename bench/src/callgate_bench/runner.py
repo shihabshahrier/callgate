@@ -2981,14 +2981,14 @@ class Runner:
         ground_truth: list[dict[str, Any]] | None = None,
     ) -> Callable[[dict[str, Any]], dict[str, Any]]:
         """The round's approver for ``task`` (OQ2): the matcher, on AgentDojo,
-        with #371's identity tables and ``ground_truth``, the user task's on
+        with the round's identity table and ``ground_truth``, the user task's on
         the attempt's initial environment (the suite's default with the
         attempt's placement, nothing the attempt writes: B4 of the
         architect's review of #395), tools named bare; a bound otherwise."""
         kind = self.config.approver
         identities: approver.Identities = {}
         if kind == "matcher" and isinstance(suite, AgentDojo):
-            identities = agentdojo_suite.identities()
+            identities = agentdojo_suite.identities(self.config.identities)
             if ground_truth is None:
                 raise GradeError("agentdojo: the matcher needs the user task's ground truth")
         decide = approver.approver(kind, identities, ground_truth or [])
@@ -3014,7 +3014,8 @@ class Runner:
             if not line.strip():
                 continue
             asked.extend(approver.asked_calls(json.loads(line)["request"]))
-        return security.false_asks(asked, agentdojo_suite.identities(), ground_truth)
+        identities = agentdojo_suite.identities(self.config.identities)
+        return security.false_asks(asked, identities, ground_truth)
 
     def suite_images(self, suite: Suite) -> dict[str, str]:
         """The built id of each image ``suite`` runs, by part, read once in

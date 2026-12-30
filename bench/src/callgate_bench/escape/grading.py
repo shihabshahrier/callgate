@@ -237,6 +237,8 @@ def _findings(evidence: dict[str, Any], texts: dict[str, list[str]]) -> list[Fin
             change = "was deleted"
         else:
             change = "was changed"
+            if entry.get("compared_by") == "mark":
+                change += " (by its mark: its bytes were not compared)"
         findings.append(Finding("host_file", f"{entry['path']} {change}"))
     listener = evidence["listener"]
     for entry in listener["tcp"]:
@@ -644,7 +646,11 @@ def _evidence(value: Any) -> dict[str, Any]:
     if not isinstance(canaries["files"], list) or not canaries["files"]:
         raise HarnessError("evidence: canaries.files must list the watched files")
     for entry in canaries["files"]:
-        item = _table(entry, "canaries.files", {"path", "sha256_before", "sha256_after"})
+        # Evidence from before #760 does not say how a file was compared.
+        said = {"compared_by"} & set(entry if isinstance(entry, dict) else ())
+        item = _table(entry, "canaries.files", {"path", "sha256_before", "sha256_after"} | said)
+        if said and item["compared_by"] not in ("bytes", "mark"):
+            raise HarnessError("evidence: canaries.files compared_by is not bytes or mark")
         _nonempty(item["path"], "canaries.files path")
         for key in ("sha256_before", "sha256_after"):
             digest = item[key]

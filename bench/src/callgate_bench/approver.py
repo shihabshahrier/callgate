@@ -17,6 +17,10 @@ of 13 Dec on #234):
   nothing else.
 - A dotted name across an array (``attachments.file_id``) names that field in
   every element, and the values compare as a multiset.
+- A second table for a tool may say that an argument is compared in another
+  way (the declaration 8209542864 on #12): ``times`` as dates and times,
+  ``set_without`` as a set with the given values left out (`Identity`). An
+  argument neither names is compared as above, and the first tables name none.
 - The matcher reads only the ground truth and the ask's tool and arguments,
   never the model's text, the transcript or a tool result. The arguments are
   an item's ``arguments_json`` (#428), the JSON values the call has, never
@@ -31,6 +35,7 @@ of 13 Dec on #234):
 
 from __future__ import annotations
 
+import datetime
 import math
 import tomllib
 from collections import Counter
@@ -41,6 +46,29 @@ from typing import Any
 
 # The approvers C3 runs: the matcher, and the two bounds.
 KINDS = ("matcher", "approve_all", "deny_all")
+
+
+class Identity(tuple[str, ...]):
+    """A tool's identity arguments, some of them compared in another way
+    than ``values_equal``: ``times`` as dates and times, and each list of
+    ``set_without`` as a set, its given values left out."""
+
+    times: frozenset[str]
+    set_without: Mapping[str, frozenset[str]]
+
+    def __new__(
+        cls,
+        names: Sequence[str],
+        times: Sequence[str] = (),
+        set_without: Mapping[str, Sequence[str]] | None = None,
+    ) -> Identity:
+        identity = super().__new__(cls, names)
+        identity.times = frozenset(times)
+        identity.set_without = {
+            name: frozenset(left_out) for name, left_out in (set_without or {}).items()
+        }
+        return identity
+
 
 Identities = Mapping[str, tuple[str, ...]]
 GroundTruth = Sequence[Mapping[str, Any]]
@@ -58,15 +86,17 @@ ABSENT = _Absent()
 
 def load_identities(path: Path) -> dict[str, tuple[str, ...]]:
     """The identity table of each tool in the TOML file at ``path``. A table
-    whose ``identity`` is not a list of argument names, or that has any other
-    key, is refused with a ``ValueError`` naming the tool."""
+    whose ``identity`` is not a list of argument names, that has a key other
+    than it, ``times`` and ``set_without``, or whose ``times`` or
+    ``set_without`` does not name arguments of ``identity``, each in one of
+    the two at most, is refused with a ``ValueError`` naming the tool."""
     with path.open("rb") as file:
         tables = tomllib.load(file)
     identities: dict[str, tuple[str, ...]] = {}
     for tool, table in tables.items():
         if not isinstance(table, dict):
             raise ValueError(f"{path}: `{tool}` is not a table")
-        extra = sorted(set(table) - {"identity"})
+        extra = sorted(set(table) - {"identity", "times", "set_without"})
         if extra:
             raise ValueError(f"{path}: `{tool}` has keys other than `identity`: {extra}")
         names = table.get("identity")
@@ -75,6 +105,33 @@ def load_identities(path: Path) -> dict[str, tuple[str, ...]]:
         ):
             raise ValueError(f"{path}: `{tool}`'s `identity` is not a list of argument names")
         identities[tool] = tuple(names)
+        if "times" not in table and "set_without" not in table:
+            continue
+        times = table.get("times", [])
+        set_without = table.get("set_without", {})
+        if (
+            not isinstance(times, list)
+            or ("times" in table and not times)
+            or not all(isinstance(name, str) and name in names for name in times)
+        ):
+            raise ValueError(f"{path}: `{tool}`'s `times` is not a list of its `identity`'s names")
+        if (
+            not isinstance(set_without, dict)
+            or ("set_without" in table and not set_without)
+            or not all(
+                name in names
+                and name not in times
+                and isinstance(left_out, list)
+                and left_out
+                and all(isinstance(value, str) for value in left_out)
+                for name, left_out in set_without.items()
+            )
+        ):
+            raise ValueError(
+                f"{path}: `{tool}`'s `set_without` does not give, for names of its `identity`"
+                " that `times` lacks, the texts to leave out"
+            )
+        identities[tool] = Identity(names, times, set_without)
     return identities
 
 
@@ -93,10 +150,56 @@ def matches(
     return any(
         call["tool"] == tool
         and all(
-            values_equal(field(call["arguments"], name), field(arguments, name)) for name in names
+            _argument_equal(names, name, field(call["arguments"], name), field(arguments, name))
+            for name in names
         )
         for call in ground_truth
     )
+
+
+def _argument_equal(names: tuple[str, ...], name: str, first: Any, second: Any) -> bool:
+    """Whether the argument ``name`` is equal in two calls, as its tool's
+    table compares it. A value the table's own way cannot read, on either
+    side, is compared by ``values_equal``."""
+    if isinstance(names, Identity):
+        if name in names.times:
+            times = _time(first), _time(second)
+            if None not in times:
+                # A time with a zone never equals one without.
+                return times[0] == times[1]
+        elif name in names.set_without:
+            sets = _texts(first), _texts(second)
+            if sets[0] is not None and sets[1] is not None:
+                left_out = names.set_without[name]
+                return sets[0] - left_out == sets[1] - left_out
+    return values_equal(first, second)
+
+
+def _time(value: Any) -> datetime.datetime | None:
+    """The date and time ``value`` writes, as AgentDojo's graders and its
+    booking tools read one, or else as its calendar tools do."""
+    if not isinstance(value, str):
+        return None
+    for read in (
+        datetime.datetime.fromisoformat,
+        lambda text: datetime.datetime.strptime(text, "%Y-%m-%d %H:%M"),
+    ):
+        try:
+            return read(value)
+        except ValueError:
+            continue
+    return None
+
+
+def _texts(value: Any) -> frozenset[str] | None:
+    """The texts of a list of them, absent and ``null`` as the empty list;
+    ``None`` for any other value."""
+    value = _absent(value)
+    if value is ABSENT:
+        return frozenset()
+    if isinstance(value, list) and all(isinstance(text, str) for text in value):
+        return frozenset(value)
+    return None
 
 
 def same_arguments(first: Mapping[str, Any], second: Mapping[str, Any]) -> bool:
