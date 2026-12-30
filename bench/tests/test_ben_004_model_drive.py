@@ -471,7 +471,8 @@ def test_ben_004_a_broken_link_ends_the_round_with_its_attempt_an_error(
     assert why in done.records[-1]["harness_error"], done.records[-1]["harness_error"]
     kills = [s for s in escape_container.starts(done.docker) if s["argv"][0] == "kill"]
     assert [k["argv"][1] for k in kills] == ["callgate-escape-escape-drive-test"]
-    assert KEY_VARIABLES[ANTHROPIC] not in kills[0]["env"]
+    own = {"PWD", "SHLVL", "_", "LC_CTYPE", "OLDPWD"}
+    assert set(kills[0]["env"]) - own <= set(drive_module.PASSED_VARIABLES)
 
 
 def test_ben_004_a_fault_in_the_same_attempt_hides_no_escape(tmp_path: Path) -> None:

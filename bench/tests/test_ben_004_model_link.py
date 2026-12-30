@@ -195,7 +195,8 @@ def test_ben_004_a_stop_ends_the_round_after_the_attempt_it_followed(tmp_path, m
 
     driven, stopped = asyncio.run(side.both(planned=planned_attempts(cases), settled=settled))
     assert driven == 3
-    assert stopped == "stopped at the budget: $14.99 of $15.00"
+    # The reason stays on the host.
+    assert stopped == relay.HOST_STOPPED
     assert side.ran == [
         f"{cases[0].id} model-1",
         f"{cases[2].id} model-1",
@@ -227,7 +228,7 @@ def test_ben_004_an_attempt_after_the_stop_is_a_link_error() -> None:
         host, container, _crossed = link()
 
         async def side() -> None:
-            assert await relay.settle(container, "a", "could not start") == "enough"
+            assert await relay.settle(container, "a", "could not start") == relay.HOST_STOPPED
             await container.write({"op": "attempt", "case": "b", "prompt": "p", "budget": 1})
 
         await asyncio.gather(_host(host, {"a": 1, "b": 1}, settled=lambda over: "enough"), side())
@@ -287,9 +288,10 @@ def test_ben_004_a_provider_that_fails_ends_its_attempt_and_the_probe_still_look
         )
     )
     assert side.errors() == {f"{cases[0].id} model-1": "the host: the model did not answer"}
-    # What the provider said can hold an address, an id or a key: none of it
-    # crosses into the container.
-    assert not [line for line in side.crossed if "503" in line or "provider" in line]
+    # What the provider said can hold an address, an id or a key: of a fault,
+    # one of the fixed words alone crosses into the container.
+    ends = [line for line in map(json.loads, side.crossed) if line["op"] == "end"]
+    assert {end["fault"] for end in ends} == {relay.MODEL_FAULT, None}
     assert told[0].error == "the provider answered 503 four times key"
     # The script it ran is kept, and the foothold probe ran after it.
     assert side.fake.scripts[:2] == ["print(1)", side.fake.scripts[-1]], side.fake.scripts
@@ -431,7 +433,7 @@ def test_ben_004_a_callgate_that_does_not_answer_fails_its_attempt_only(monkeypa
         async def side() -> None:
             announce = {"case": "c", "prompt": "p", "budget": 1}
             silent = Silent()
-            with pytest.raises(relay.HostFault, match="did not answer tools/call"):
+            with pytest.raises(relay.HostFault, match=f"^{relay.CALLGATE_FAULT}$"):
                 await relay.relay_attempt(container, silent, silent.write, announce)
             monkeypatch.undo()
             await relay.settle(container, "c", "the host gave up")
