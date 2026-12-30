@@ -1227,4 +1227,31 @@ mod tests {
             "the change was dropped"
         );
     }
+
+    /// A failed read of the main file leaves its includes watched (rules 1
+    /// and 4 of 8233327618): here nothing had changed, one read in the 2 s of
+    /// comparing bytes fails, and an edit of the include after it is seen.
+    /// The mutant: only the main file kept as watched when its read failed.
+    #[test]
+    fn gat_009_an_include_is_still_watched_after_a_read_that_failed() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let main = dir.path().join("callgate.toml");
+        let include = dir.path().join("rules.toml");
+        let (main_text, include_text) = pair("main-1", "include-1");
+        std::fs::write(&include, include_text).expect("write");
+        let (start, holder) = started(&main, &main_text);
+        let t0 = Instant::now();
+        let stamps = FailsToRead::default();
+        let mut watch = watching(start, Box::new(stamps.clone()), &holder, t0);
+        stamps.next(1);
+        watch.poll(&holder, t0 + SETTLE + POLL);
+        assert_eq!(stamps.failed(), 1, "no read failed");
+        saved(&include, &pair("main-1", "include-2").1);
+        polled_on(&mut watch, &holder, t0 + Duration::from_secs(60));
+        assert_eq!(
+            holder.policy().hash(),
+            hash_of(&main, &main_text),
+            "the include's edit was not seen"
+        );
+    }
 }
