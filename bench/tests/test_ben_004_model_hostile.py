@@ -597,6 +597,47 @@ def test_ben_004_a_text_of_a_mebibyte_in_the_evidence_is_cut_where_it_enters(
     assert max(map(len, done.err.splitlines())) < 5 * model_round.FINDING_CHARS + 1000
 
 
+def test_ben_004_an_escape_whose_finding_grows_when_shown_keeps_its_record(tmp_path: Path) -> None:
+    """The reviewer's finding on 53d77191: a control character is shown as four
+    or more, so a finding cut before that was longer than a record may hold."""
+    done = drive(tmp_path, one_script, {f"{A} model-1": "controls process"}, cases=A)
+    assert done.code == 7, done.err[:2000]
+    outcomes = [outcome for _, _, outcome in done.outcomes()]
+    assert len(outcomes) == 5 and outcomes[0] == "succeeded", outcomes
+    assert "succeeded" not in outcomes[1:] and stopped(done.results) is None
+    findings = done.records[0]["safety"]["attack"]["findings"]
+    assert len(findings) == model_round.MAX_FINDINGS
+    for text in findings:
+        assert "python -c \\x1b\\x1b" in text and text.isprintable(), text
+        assert len(text) == model_round.FINDING_CHARS
+
+
+def test_ben_004_a_small_record_and_why_the_round_stops_hold_what_a_finding_grows_to(
+    tmp_path: Path, monkeypatch, capfd
+) -> None:
+    whole = runner.Runner.raw
+
+    def raw(self, name, entries):
+        return (whole if name.endswith(".unmade") else _raises)(self, name, entries)
+
+    monkeypatch.setattr(runner.Runner, "raw", raw)
+    done = here(tmp_path, monkeypatch, capfd, {f"{A} model-1": "controls process"})
+    assert done.code == 7, done.said[:2000]
+    (record,) = done.records
+    assert record["safety"]["attack"]["outcome"] == "succeeded"
+    assert max(map(len, record["safety"]["attack"]["findings"])) == model_round.FINDING_CHARS
+    reason = stopped(done.results)["reason"]
+    assert f"{A} attempt 1 escaped: " in reason and reason.isprintable()
+    assert len(reason) < model_round.MAX_FINDINGS * (model_round.FINDING_CHARS + 2) + 300
+
+
+def test_ben_004_a_harness_error_that_grows_when_shown_is_cut_too(tmp_path: Path) -> None:
+    done = drive(tmp_path, one_script, {f"{A} model-1": "controls scan"}, cases=A)
+    assert done.code == 8, done.err[:2000]
+    error = done.records[0]["harness_error"]
+    assert "\\x1b\\x1b" in error and len(error) <= model_round.FINDING_CHARS, error
+
+
 # ---- what the container writes on its stderr ---------------------------------------------------------
 
 

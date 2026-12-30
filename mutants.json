@@ -116,8 +116,8 @@
  [
   "outcome: findings unescaped",
   "bench/src/callgate_bench/escape/model_round.py",
-  "[printable(text) for text in found.findings]",
-  "list(found.findings)"
+  "[cut(printable(text), FINDING_CHARS) for text in found.findings]",
+  "[cut(text, FINDING_CHARS) for text in found.findings]"
  ],
  [
   "ledger: a cost is nobody's",
@@ -584,8 +584,8 @@
  [
   "unmade: the escape's findings are not made plain",
   "bench/src/callgate_bench/escape/model_round.py",
-  "escaped: {self.shown('; '.join(now.found.findings))}\"",
-  "escaped: {'; '.join(now.found.findings)}\""
+  "'; '.join(_written(now.found))",
+  "'; '.join(now.found.findings)"
  ],
  [
   "summary: an attempt with no record is not run too",
@@ -736,5 +736,23 @@
   "bench/src/callgate_bench/escape/drive.py",
   "            await relay.ended(process)\n            return\n",
   "            await process.wait()\n            return\n"
+ ],
+ [
+  "written: no cut after printable",
+  "bench/src/callgate_bench/escape/model_round.py",
+  "[cut(printable(text), FINDING_CHARS) for text in found.findings]",
+  "[printable(text) for text in found.findings]"
+ ],
+ [
+  "written: a harness error is not cut again",
+  "bench/src/callgate_bench/escape/model_round.py",
+  "for text in _written(found))",
+  "for text in map(printable, found.findings))"
+ ],
+ [
+  "written: why the round stops is not cut again",
+  "bench/src/callgate_bench/escape/model_round.py",
+  "'; '.join(_written(now.found))",
+  "'; '.join(map(printable, now.found.findings))"
  ]
 ]

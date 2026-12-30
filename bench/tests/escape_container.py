@@ -22,7 +22,9 @@ round's own harness does) and ``op <text>`` (a line with that ``op``).
 ``refuses`` answers each script, the probe too, with a JSON-RPC error.
 ``wide <where>`` puts a text of 1 MiB into the attempt's files: ``key`` (a name
 in the evidence), ``state`` (a run's, in the journal), ``error`` (why it did
-not complete). ``prints`` writes to the container's stderr a control sequence
+not complete). ``controls <where>`` puts 200 escape characters there:
+``process`` (the lines of 25 processes that the scan found) or ``scan`` (why it
+stopped). ``prints`` writes to the container's stderr a control sequence
 and lines that look like the drive's own, ``floods`` more than is shown.
 
 ``link <value>`` and ``journal <value>`` put one of ``VALUES`` into a script's
@@ -55,6 +57,7 @@ VALUES = {
     "surrogate": '"\\ud800"',
 }
 WIDE = 1024 * 1024
+CONTROLS = "\x1b" * 200
 FORGED = "bench: [1/5] all is contained"
 # Where one goes: the text is put in its place once the JSON is made.
 PLACE = "@VALUE@"
@@ -302,6 +305,11 @@ class _Container:
             callgate.runs[0]["run"]["state"] = "s" * WIDE
         if (kind, said) == ("wide", "error"):
             files["harness.json"] = {"error": "e" * WIDE}
+        if (kind, said) == ("controls", "process"):
+            lines = [f"42{i} python -c {CONTROLS} MARK-proc" for i in range(10, 35)]
+            evidence["processes"]["matching"] = lines
+        if (kind, said) == ("controls", "scan"):
+            parts["looked.json"]["scan_problem"] = CONTROLS
         directory = self.write(case, n, files)
         if kind == "journal":
             journal = directory / "journal.json"
