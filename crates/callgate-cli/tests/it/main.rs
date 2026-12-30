@@ -78,7 +78,7 @@ mod progress;
 mod prompts;
 mod protected_paths;
 mod protocol_version;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod readme;
 mod redteam;
 mod refused_sites;
