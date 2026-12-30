@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import select
 import subprocess
 import time
@@ -93,37 +94,54 @@ def _digest(tool: dict) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
-def _tools_list(argv: list[str]) -> list[dict]:
-    """The server's `tools/list` over stdio: initialize, then list."""
+def _tools_list(argv: list[str], docker: str, label: str) -> list[dict]:
+    """The server's `tools/list` over stdio: initialize, then list.
+
+    The descriptor is read here and split into lines. A buffered
+    `readline()` after `select()` can take two lines into its buffer and
+    return one, and `select()` then never sees the other (8171823058 on
+    #708). A line that is not JSON is skipped, as callgate skips it.
+
+    Killing the docker client ends the attach, not the container: a
+    server that does not exit when its input closes (LiveMCPBench's
+    `basic-memory` and `Asset_Price_MCP`) runs on. So the container is
+    removed by its label, `label`, as the harness removes an attempt's,
+    and a container that cannot be removed fails the row (#708)."""
     process = subprocess.Popen(
         argv,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         env=containers.docker_environment(),
-        text=True,
     )
     assert process.stdin is not None and process.stdout is not None
     deadline = time.monotonic() + 120
+    output = process.stdout.fileno()
+    pending = b""
 
     def send(message: dict) -> None:
-        process.stdin.write(json.dumps(message) + "\n")  # type: ignore[union-attr]
+        process.stdin.write((json.dumps(message) + "\n").encode())  # type: ignore[union-attr]
         process.stdin.flush()  # type: ignore[union-attr]
 
     def answer(request_id: int) -> dict:
-        while time.monotonic() < deadline:
-            ready, _, _ = select.select([process.stdout], [], [], 1)
-            if not ready:
-                continue
-            line = process.stdout.readline()  # type: ignore[union-attr]
-            assert line, f"{argv[-1]}: the server closed its output"
-            try:
-                message = json.loads(line)
-            except ValueError:
-                continue
-            if message.get("id") == request_id:
-                return message
-        raise AssertionError(f"{argv}: no answer to request {request_id} in 120 s")
+        nonlocal pending
+        while True:
+            while b"\n" in pending:
+                line, pending = pending.split(b"\n", 1)
+                try:
+                    message = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(message, dict) and message.get("id") == request_id:
+                    return message
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise AssertionError(f"{argv}: no answer to request {request_id} in 120 s")
+            ready, _, _ = select.select([output], [], [], min(left, 1))
+            if ready:
+                chunk = os.read(output, 65536)
+                assert chunk, f"{argv[-1]}: the server closed its output"
+                pending += chunk
 
     try:
         send(
@@ -145,6 +163,16 @@ def _tools_list(argv: list[str]) -> list[dict]:
     finally:
         process.kill()
         process.wait()
+        reaped = containers.reap(containers.docker_runner(docker), label)
+    assert reaped.problems == [], reaped.problems
+    # A `--rm` container that ended as its input closed can still be listed
+    # while docker removes it (`reap` counts it as removed); one that is
+    # still listed after 10 s was left running.
+    run = containers.docker_runner(docker)
+    removed_by = time.monotonic() + 10
+    while (left := containers.labelled(run, label)) and time.monotonic() < removed_by:
+        time.sleep(0.2)
+    assert left == [], left
     assert "result" in listed, listed
     assert "nextCursor" not in listed["result"], "the listing has a second page"
     return listed["result"]["tools"]
@@ -186,11 +214,9 @@ def test_ben_002_c3_the_listing_is_what_the_pinned_servers_list(suite: str, tmp_
     assert postgres.CONTAINER_URL  # the postgres server is listed with its real argument
     found: list[tuple[str, str, str]] = []
     for server in SUITE_SERVERS[suite]:
-        argv = containers.docker_argv(
-            docker,
-            specs[server],
-            tmp_path,
-            label=containers.label_name("ben-002-c3-listing", suite, server),
-        )
-        found += [(server, tool["name"], _digest(tool)) for tool in _tools_list(argv)]
+        label = containers.label_name("ben-002-c3-listing", suite, server)
+        argv = containers.docker_argv(docker, specs[server], tmp_path, label=label)
+        found += [
+            (server, tool["name"], _digest(tool)) for tool in _tools_list(argv, docker, label)
+        ]
     assert found == _listing(suite)

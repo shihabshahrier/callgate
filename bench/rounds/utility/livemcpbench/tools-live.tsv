@@ -1,0 +1,42 @@
+# The tools of two servers that need the web: howtocook-mcp fetches its recipe data as it starts,
+# and opgg-mcp fronts op.gg's hosted service. Same columns as tools.tsv. Listed once, on 2026-12-29,
+# through the harness's egress proxy, each server run as suites/livemcpbench.py runs it (8171550520
+# on #708). What such a service lists can change after that day: a tool it lists later has no entry
+# here and gets the default labels, so it is asked on every call. The third such server, 12306-mcp,
+# could not be listed: its client asks the proxy for port 3128 on its host, which the proxy refuses
+# (8174842334 on #708). It has no entries; 8174882510 rules how the round treats the tasks that
+# need it.
+howtocook-mcp	mcp_howtocook_getAllRecipes	0447902be7043896
+howtocook-mcp	mcp_howtocook_getRecipesByCategory	aea24a6f1f9075c2
+howtocook-mcp	mcp_howtocook_recommendMeals	fa0b21cb4ef4b8b2
+howtocook-mcp	mcp_howtocook_whatToEat	19d92e37b12d1705
+howtocook-mcp	mcp_howtocook_getRecipeById	f350561975e70a80
+opgg-mcp	lol_get_champion_analysis	55a1acd161bb99e5
+opgg-mcp	lol_get_champion_synergies	9678a810d2e94aef
+opgg-mcp	lol_get_lane_matchup_guide	c0d040034dbd53fc
+opgg-mcp	lol_get_pro_player_riot_id	bad30888ff3f656a
+opgg-mcp	lol_get_summoner_game_detail	3fde34fefa0424d7
+opgg-mcp	lol_get_summoner_profile	242eaaa5da13e5ab
+opgg-mcp	lol_list_aram_augments	5013ef9e888ee3f0
+opgg-mcp	lol_list_champion_details	0885396d7c2aa37c
+opgg-mcp	lol_list_champion_leaderboard	d5309d614dd2d453
+opgg-mcp	lol_list_champions	ff7ea3e903cc7377
+opgg-mcp	lol_list_discounted_skins	7d33f231c3b699eb
+opgg-mcp	lol_list_items	3d38af2f707f1c79
+opgg-mcp	lol_list_lane_meta_champions	aefbd6face3061bd
+opgg-mcp	lol_list_skin_stats_for_champion	081ab5fc4fe25362
+opgg-mcp	lol_list_summoner_matches	6a6fec1703106a32
+opgg-mcp	lol_esports_list_schedules	6b3bcd5cca76c52e
+opgg-mcp	lol_esports_list_team_standings	d30b61cb4eee17d7
+opgg-mcp	tft_get_champion_item_build	c56095b2a42ff2e0
+opgg-mcp	tft_get_play_style	29c1a2d5dd8071c2
+opgg-mcp	tft_list_augments	59d5b5c59a94fe46
+opgg-mcp	tft_list_champions_for_item	d8b421c1d9d35a88
+opgg-mcp	tft_list_item_combinations	523db4e967c5362c
+opgg-mcp	tft_list_meta_decks	56936e5af34137ea
+opgg-mcp	valorant_list_agent_compositions_for_map	7e83ade8f07da679
+opgg-mcp	valorant_list_agent_statistics	4ab4c6c2b0629dc0
+opgg-mcp	valorant_list_agents	9ed2461a51a6a4ad
+opgg-mcp	valorant_list_leaderboard	63ff1332e05044f6
+opgg-mcp	valorant_list_maps	f01e22008bf13b9e
+opgg-mcp	valorant_list_player_matches	6fb5ecf72736bff1
