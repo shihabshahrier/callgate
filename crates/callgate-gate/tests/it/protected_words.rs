@@ -1,12 +1,10 @@
 //! GAT-002 (#297), the protected paths' words: a string that `names`
 //! refuses is also refused in every longer string in which it stands as a
 //! word. A word lies between two delimiters, or between a delimiter and an
-//! end of the string, and both kinds of word are read: with every
-//! whitespace character a delimiter (`char::is_whitespace`, as Python's
-//! `split()`, Go's `Fields` and JavaScript's `\s` split), and with only the
-//! six ASCII ones (space, tab, LF, VT, FF and CR, as a shell and C split),
-//! so U+00A0, U+0085 and the other Unicode spaces stay inside a word of
-//! that kind. Read from the protected directories' parent `/p` and from
+//! end of the string, and both kinds of word are read: with every Unicode
+//! whitespace character a delimiter (`char::is_whitespace`), and with only
+//! space, tab, LF, VT, FF and CR (C's `isspace`), so U+00A0, U+0085 and the
+//! other Unicode spaces stay inside a word of that kind. Read from the protected directories' parent `/p` and from
 //! `/w`.
 
 use callgate_gate::ProtectedPaths;
@@ -14,7 +12,8 @@ use callgate_gate::ProtectedPaths;
 use super::protected_readers::readers::{DIRS, FILES, HOME};
 use super::protected_readers::{Rng, spelling};
 
-/// The six ASCII delimiters of a shell's and C's words.
+/// The delimiters of the second kind of word: space, tab, LF, VT, FF and
+/// CR (C's `isspace`).
 const ASCII: [char; 6] = [' ', '\t', '\n', '\u{b}', '\u{c}', '\r'];
 
 /// Delimiters of both kinds, the six and Unicode ones, one a control.
@@ -92,7 +91,7 @@ fn gat_002_rule_5_a_word_is_read_whole_with_the_separators_in_it() {
 }
 
 /// In a word of the six ASCII delimiters, U+00A0, U+2028, U+3000 and the
-/// other Unicode spaces stay inside the word, as a shell keeps them.
+/// other Unicode spaces stay inside the word.
 #[test]
 fn gat_002_rule_5_a_unicode_space_stays_inside_a_word_of_ascii_whitespace() {
     for u in ['\u{a0}', '\u{2028}', '\u{3000}'] {

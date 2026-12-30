@@ -72,19 +72,22 @@
 //!    as a string of its own, by every rule. A word is what lies between
 //!    two delimiters, or a delimiter and an end, in the string as it is
 //!    given, before any reading decodes it. Both kinds are read: with
-//!    every whitespace character a delimiter (Python's `split()`, Go's
-//!    `Fields`), and with only space, tab, LF, VT, FF and CR (a shell's and
-//!    C's), so U+00A0, U+0085 and the other Unicode spaces stay inside a
-//!    word of that kind. So in `rm -r /p/a=b/../state`, with a space or a
+//!    every Unicode whitespace character a delimiter
+//!    (`char::is_whitespace`), and with only space, tab, LF, VT, FF and CR
+//!    (C's `isspace`), so U+00A0, U+0085 and the other Unicode spaces stay
+//!    inside a word of that kind. So in `rm -r /p/a=b/../state`, with a space or a
 //!    tab between its words, the path is read whole.
 //!
 //!    A new file with a name that is not protected, written into a
 //!    protected directory by a spelling no modelled reader reads, is a
 //!    documented residual (callgate never reads it), as are relocations at
-//!    run time (#313). Rule 5 models word splitting, not a shell: in a
-//!    command line it does not read a path behind a delimiter other than
-//!    whitespace that also stands inside the path, nor a shell's escapes,
-//!    joined quotes, globs or expansions.
+//!    run time (#313). Rule 5 reads the words these two splittings give; a
+//!    word that only another splitting gives is not read as a word
+//!    (Python's `split()`, JavaScript's `\s` and a shell each split at a
+//!    slightly different set). Rule 5 models word splitting, not a shell:
+//!    in a command line it does not read a path behind a delimiter other
+//!    than whitespace that also stands inside the path, nor a shell's
+//!    escapes, joined quotes, globs or expansions.
 //!
 //! 6. **NUL, `?` and `#`:** each reading is also read up to its first NUL,
 //!    as a C reader reads it, and, for rule 5, up to its first `?` or `#`,
@@ -118,8 +121,8 @@ const DIR_SEPARATORS: &[char] = &[
 /// component may hold.
 const QUOTES: &[char] = &['"', '\'', '`', '{', '}', '[', ']', '(', ')', '<', '>'];
 
-/// The delimiters of a shell's and C's words (rule 5): space, tab, LF, VT,
-/// FF and CR.
+/// The delimiters of the second kind of word (rule 5): space, tab, LF, VT,
+/// FF and CR (C's `isspace`).
 const ASCII_WHITESPACE: [char; 6] = [' ', '\t', '\n', '\u{b}', '\u{c}', '\r'];
 
 /// Rounds of each decoder (rule 1).
@@ -610,10 +613,10 @@ pub fn text_over(args: &Value, limit: usize) -> bool {
 /// The words of `text` (rule 5), each distinct one once and none the whole
 /// of `text`: what lies between two delimiters, or between a delimiter and
 /// an end, in `text` as it is given, before any reading decodes it. Both
-/// kinds of word: with every whitespace character a delimiter (Python's
-/// `split()`, Go's `Fields`, JavaScript's `\s`), and with only the six
-/// [`ASCII_WHITESPACE`] (a shell's and C's), so U+00A0, U+0085 and the
-/// other Unicode spaces stay inside a word of the second kind. Without
+/// kinds of word: with every Unicode whitespace character a delimiter
+/// (`char::is_whitespace`), and with only the six [`ASCII_WHITESPACE`]
+/// (C's `isspace`), so U+00A0, U+0085 and the other Unicode spaces stay
+/// inside a word of the second kind. Without
 /// whitespace, `text` is its only word; without whitespace outside the
 /// six, the second kind gives the words of the first.
 fn words(text: &str) -> impl Iterator<Item = &str> {

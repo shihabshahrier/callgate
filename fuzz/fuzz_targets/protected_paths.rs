@@ -21,7 +21,8 @@ use libfuzzer_sys::fuzz_target;
 
 const CWD: &str = "/p";
 
-/// The delimiters of a shell's and C's words: space, tab, LF, VT, FF, CR.
+/// The delimiters of the second kind of word: space, tab, LF, VT, FF and CR
+/// (C's `isspace`).
 const ASCII_WHITESPACE: [char; 6] = [' ', '\t', '\n', '\u{b}', '\u{c}', '\r'];
 
 /// How many words of each kind are checked.
