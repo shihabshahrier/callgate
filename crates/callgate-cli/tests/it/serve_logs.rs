@@ -677,6 +677,29 @@ async fn crd_003_serve_logs_are_redacted() {
     }
 }
 
+/// The `--json` line of the test hook's event `kind` (`CALLGATE_TEST_LOG`)
+/// with the all-digit `secret` loaded, as JSON. The secret's significant
+/// digits are nowhere on it.
+async fn numbers_record(kind: &str, secret: &str) -> Value {
+    let setup = setup(vec![]);
+    let env = [
+        ("CALLGATE_SECRET_ECHO_TOKEN", secret),
+        ("CALLGATE_TEST_LOG", "numbers"),
+    ];
+    let session = setup.serve(&["--json"], &env).await;
+    let (_, stderr) = session.stop().await;
+
+    let hook = format!("CALLGATE_TEST_LOG numbers: {kind}");
+    let lines: Vec<&str> = stderr.lines().filter(|l| l.contains(&hook)).collect();
+    let [line] = lines.as_slice() else {
+        panic!("{} lines from the test hook, not 1:\n{stderr}", lines.len());
+    };
+    let digits = secret.trim_start_matches('0');
+    assert!(!line.contains(&digits[..8]), "the secret's digits: {line}");
+    serde_json::from_str(line)
+        .unwrap_or_else(|error| panic!("the line is not JSON ({error}): {line}"))
+}
+
 /// #774, criteria 1 and 2: on a `--json` line a number field that holds an
 /// all-digit secret is the string of that secret's marker, so the line is
 /// still one JSON object; any other number, and a boolean, stays what it is.
@@ -694,26 +717,31 @@ async fn crd_003_a_json_log_lines_number_that_holds_a_secret_is_its_marker(
     #[case] secret: &str,
     #[case] other: Value,
 ) {
-    let setup = setup(vec![]);
-    let env = [
-        ("CALLGATE_SECRET_ECHO_TOKEN", secret),
-        ("CALLGATE_TEST_LOG", "numbers"),
-    ];
-    let session = setup.serve(&["--json"], &env).await;
-    let (_, stderr) = session.stop().await;
+    let record = numbers_record(kind, secret).await;
+    assert_eq!(record["held"], json!(REDACTED), "{record}");
+    assert_eq!(record["other"], other, "{record}");
+    assert_eq!(record["flag"], json!(true), "{record}");
+}
 
-    let hook = format!("CALLGATE_TEST_LOG numbers: {kind}");
-    let lines: Vec<&str> = stderr.lines().filter(|l| l.contains(&hook)).collect();
-    let [line] = lines.as_slice() else {
-        panic!("{} lines from the test hook, not 1:\n{stderr}", lines.len());
-    };
-    let digits = secret.trim_start_matches('0');
-    assert!(!line.contains(&digits[..8]), "the secret's digits: {line}");
-    let record: Value = serde_json::from_str(line)
-        .unwrap_or_else(|error| panic!("the line is not JSON ({error}): {line}"));
-    assert_eq!(record["held"], json!(REDACTED), "{line}");
-    assert_eq!(record["other"], other, "{line}");
-    assert_eq!(record["flag"], json!(true), "{line}");
+/// #774, criterion 7: every value of a `--json` line goes by the one rule,
+/// not only a number field: a number in an array or an object that a field
+/// prints, and a field that is wholly a number, given as a string or with
+/// `%`. The secret has leading zeros, so the rule for text does not find it.
+#[rstest::rstest]
+#[case::array("array", json!([REDACTED]), json!([7]))]
+#[case::object("object", json!({"n": REDACTED}), json!({"n": 7}))]
+#[case::string("string", json!(REDACTED), json!("7"))]
+#[case::shown("shown", json!(REDACTED), json!("7"))]
+#[tokio::test]
+async fn crd_003_every_value_of_a_json_log_line_goes_by_the_one_rule(
+    #[case] kind: &str,
+    #[case] held: Value,
+    #[case] other: Value,
+) {
+    let record = numbers_record(kind, "0004111111111111").await;
+    assert_eq!(record["held"], held, "{record}");
+    assert_eq!(record["other"], other, "{record}");
+    assert_eq!(record["flag"], json!(true), "{record}");
 }
 
 /// #774, criteria 1 and 3: the whole line is redacted once more before it is

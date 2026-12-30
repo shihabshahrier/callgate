@@ -220,10 +220,12 @@ impl LoadedSecrets {
     /// in its message, in a `%` field and in a `?` field, which the log
     /// writer must redact whatever it escapes.
     ///
-    /// With `CALLGATE_TEST_LOG=numbers` (#774), three: the first secret,
-    /// all digits, in a field recorded as an unsigned, a signed and a
-    /// floating-point number, one kind to an event, each beside a number of
-    /// its kind that holds no secret and a boolean.
+    /// With `CALLGATE_TEST_LOG=numbers` (#774), one for each way a number
+    /// reaches a field: the first secret, all digits, as an unsigned, a
+    /// signed and a floating-point number, in an array and an object that a
+    /// `?` and a `%` field print, and as a string field and a `%` field that
+    /// are wholly a number. Each stands beside a value of its kind that
+    /// holds no secret, and a boolean.
     pub(crate) fn test_log_after_loading(&self) {
         #[cfg(feature = "test-hooks")]
         let hook = std::env::var_os("CALLGATE_TEST_LOG");
@@ -259,6 +261,25 @@ impl LoadedSecrets {
                         flag = true,
                         "{WHAT} floating"
                     );
+                    tracing::warn!(
+                        held = ?[unsigned],
+                        other = ?[7_u64],
+                        flag = true,
+                        "{WHAT} array"
+                    );
+                    tracing::warn!(
+                        held = %format!("{{\"n\":{unsigned}}}"),
+                        other = %"{\"n\":7}",
+                        flag = true,
+                        "{WHAT} object"
+                    );
+                    tracing::warn!(
+                        held = unsigned.to_string().as_str(),
+                        other = "7",
+                        flag = true,
+                        "{WHAT} string"
+                    );
+                    tracing::warn!(held = %unsigned, other = %7, flag = true, "{WHAT} shown");
                     return;
                 }
                 tracing::warn!(
