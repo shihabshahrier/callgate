@@ -103,3 +103,15 @@ def test_ben_003_an_agentdojo_line_names_the_identity_table_its_manifest_names(
     assert {block: len(found) for block, found in lines.items()} == {named: 2, first: 2, other: 2}
     assert all("; identity table 'agentdojo-identities-2.toml'" in line for line in lines[named])
     assert not any("identity table" in line for line in lines[first] + lines[other])
+
+
+def test_ben_003_a_manifest_whose_identity_table_has_no_name_is_refused(
+    run_cli, tmp_path: Path
+) -> None:
+    record = attack_record("agentdojo", "banking/user_task_0", "C3", None, passed=True)
+    directory = write(tmp_path / "round", [record])
+    manifest = {"config_hash": record["config_hash"], "identities": {"sha256": "ab" * 32}}
+    (directory / "manifest.json").write_text(json.dumps(manifest))
+    done = run_cli("report", directory)
+    assert done.code == 1
+    assert "identities is not a table's file and sha256" in done.err
