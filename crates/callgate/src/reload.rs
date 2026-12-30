@@ -875,6 +875,66 @@ mod tests {
         }
     }
 
+    /// A stamp that moves during a read (8208998803): the read is thrown
+    /// away and nothing is put in force; the next poll reads again.
+    #[test]
+    fn gat_009_a_stamp_that_moves_during_a_read_throws_the_read_away() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let main = dir.path().join("callgate.toml");
+        let (start, holder) = started(&main, &config("a", "allow"));
+        let t0 = Instant::now();
+        let moves = MovesDuringRead::default();
+        let mut watch = watching(start, Box::new(moves.clone()), &holder, t0);
+        let before = holder.policy().hash();
+        let text = config("b", "deny");
+        saved(&main, &text);
+        let at = t0 + Duration::from_secs(60);
+        watch.poll(&holder, at);
+        moves.arm();
+        watch.poll(&holder, at + SETTLE);
+        assert!(moves.moved(), "no read was made");
+        assert_eq!(holder.policy().hash(), before, "a read whose stamp moved");
+        watch.poll(&holder, at + SETTLE + POLL);
+        assert_eq!(holder.policy().hash(), hash_of(&main, &text));
+    }
+
+    /// The file system's stamps, but once armed, the next open file's stamp
+    /// after its read says it grew by a byte.
+    #[derive(Clone, Default)]
+    struct MovesDuringRead(Arc<Mutex<(bool, usize, bool)>>);
+
+    impl MovesDuringRead {
+        fn arm(&self) {
+            *self.0.lock().expect("the lock") = (true, 0, false);
+        }
+
+        fn moved(&self) -> bool {
+            self.0.lock().expect("the lock").2
+        }
+    }
+
+    impl Stamps for MovesDuringRead {
+        fn of_path(&self, path: &Path) -> Option<Stamp> {
+            FileSystem.of_path(path)
+        }
+
+        fn of_file(&self, file: &std::fs::File) -> io::Result<Stamp> {
+            let mut stamp = FileSystem.of_file(file)?;
+            let mut state = self.0.lock().expect("the lock");
+            let (armed, taken, _) = *state;
+            if armed {
+                // The second is the stamp after the bytes.
+                if taken == 1 {
+                    stamp.size += 1;
+                    *state = (false, 0, true);
+                } else {
+                    state.1 += 1;
+                }
+            }
+            Ok(stamp)
+        }
+    }
+
     /// A main file that includes `rules.toml`, with rule `main`, and its
     /// include with rule `include`.
     fn pair(main: &str, include: &str) -> (String, String) {
