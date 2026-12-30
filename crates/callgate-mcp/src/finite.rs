@@ -30,11 +30,14 @@
 //!    such answers wrongly before (07a8992b).
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::fmt;
 use std::mem::{Discriminant, discriminant};
 
 use rmcp::model::JsonRpcMessage;
 use serde_json::Value;
+
+use callgate_proto::private_key::{NUMBER_KEY, private_name};
 
 use crate::keys::Refusal;
 use serde::Serialize;
@@ -165,107 +168,128 @@ const NO_MADE_KEY: &str = "has no object with that key in its first writing whos
                            number of its text, as serde_json reads it";
 const SCAN_ONLY: &str = "can be refused only by callgate's scan, not after the parse";
 
-/// For tests and the message fuzz targets only (#756): whether `message`, as
-/// rmcp parsed it from `text`, holds what `refusal` says, so that a refusal
-/// is never a check that did not look. `Err` says what the message lacks,
-/// as a phrase that follows "the message".
+/// For tests and the message fuzz targets only (#756): whether the message
+/// rmcp parses from `text` holds what `refusal` says, as `refuses` (the
+/// targets pass [`parsed_refusal`]) gives it, so that a refusal is never a
+/// check that did not look. `Err` says what is missing, as a phrase that
+/// follows "the message".
 ///
-/// - [`Refusal::NotFinite`]: the message's first writing has a `null` where
-///   the text had a number that a 32-bit float cannot hold. A float found by
-///   either step is such a `null`: serde_json writes a float that is not
-///   finite as `null`, in rmcp's own types and in the JSON value it writes a
-///   request's params through.
-/// - [`Refusal::PrivateKey`]: the first writing has an object with that key,
-///   as `private_name` names it, where the text had a number.
+/// The cause is shown without comparing places, since rmcp writes some
+/// fields at another place than the text had them (a struct read from a
+/// list, `oneOf` written as `anyOf`; 8216934366 on #767):
 ///
-/// Places are compared by the object keys and list indexes that lead to
-/// them. The text is read as a `serde_json::Value`, which is
-/// faithful here because callgate's scan refused every private key in it
-/// before rmcp read it (#588).
+/// - [`Refusal::NotFinite`], from either step: by taking the cause away. The
+///   text has a number a 32-bit float cannot hold; with each such number
+///   made `1.5` (a float stays a float) and no other byte changed, the text
+///   parses again, as the same kind of message, and `refuses` no longer
+///   refuses it as `NotFinite`.
+/// - [`Refusal::PrivateKey`]: the name is serde_json's number key, the only
+///   one the parse makes, and the first writing has an object with that key
+///   whose value is a string that is a number of the text, as
+///   `serde_json::Value` reads the text: both come from the same parser,
+///   which writes `1e39` as `1e+39` (8216993053 on #767).
+///
+/// The message must also be refused as `refusal` by `refuses`. A refusal
+/// only callgate's scan gives is never held.
 #[doc(hidden)]
 pub fn refusal_holds<T: ParsedMessage>(
     text: &[u8],
     refusal: &Refusal,
     refuses: impl Fn(&T) -> Option<Refusal>,
 ) -> Result<(), &'static str> {
-    let _ = &refuses;
-    let Ok(message) = serde_json::from_slice::<T>(text) else {
-        return Err(NOT_PARSED);
-    };
-    let message = &message;
-    let Ok(read) = serde_json::from_slice::<Value>(text) else {
-        return Err("has a text that does not read as JSON");
-    };
-    let Ok(written) = serde_json::to_value(message) else {
-        return Err("does not write");
-    };
-    let mut numbers = Vec::new();
-    places(&read, &mut Vec::new(), &mut |at, value| {
-        if let Value::Number(number) = value {
-            numbers.push((at.to_vec(), wider_than_f32(&number.to_string())));
-        }
-    });
-    let mut held = false;
+    let message = serde_json::from_slice::<T>(text).map_err(|_| NOT_PARSED)?;
+    if refuses(&message).as_ref() != Some(refusal) {
+        return Err(NOT_REFUSED_SO);
+    }
     match refusal {
         Refusal::NotFinite => {
-            places(&written, &mut Vec::new(), &mut |at, value| {
-                held |= value.is_null() && numbers.iter().any(|(place, wide)| *wide && place == at);
-            });
-            held.then_some(()).ok_or(
-                "has no null in its first writing where its text had a number a 32-bit float \
-                 cannot hold",
-            )
+            let (fitting, made) = with_fitting_numbers(text);
+            if made == 0 {
+                return Err(NO_WIDE_NUMBER);
+            }
+            let fitting = serde_json::from_slice::<T>(&fitting).map_err(|_| CHANGED_NOT_PARSED)?;
+            if fitting.kind() != message.kind() {
+                return Err(CHANGED_KIND);
+            }
+            if refuses(&fitting) == Some(Refusal::NotFinite) {
+                return Err(STILL_REFUSED);
+            }
+            Ok(())
         }
         Refusal::PrivateKey(name) => {
-            places(&written, &mut Vec::new(), &mut |at, value| {
-                held |= value.as_object().is_some_and(|object| {
-                    object
-                        .keys()
-                        .any(|key| callgate_proto::private_key::private_name(key) == Some(*name))
-                }) && numbers.iter().any(|(place, _)| place == at);
+            if *name != NUMBER_KEY {
+                return Err(OTHER_PRIVATE_KEY);
+            }
+            let read = serde_json::from_slice::<Value>(text).map_err(|_| NOT_PARSED)?;
+            let written = serde_json::to_value(&message).map_err(|_| NOT_WRITTEN)?;
+            let mut numbers = BTreeSet::new();
+            each_value(&read, &mut |value| {
+                if let Value::Number(number) = value {
+                    numbers.insert(number.to_string());
+                }
             });
-            held.then_some(()).ok_or(
-                "has no object with that key in its first writing where its text had a number",
-            )
+            let mut held = false;
+            each_value(&written, &mut |value| {
+                held |= value.as_object().is_some_and(|object| {
+                    object.iter().any(|(key, value)| {
+                        private_name(key) == Some(*name)
+                            && value
+                                .as_str()
+                                .is_some_and(|number| numbers.contains(number))
+                    })
+                });
+            });
+            held.then_some(()).ok_or(NO_MADE_KEY)
         }
-        Refusal::RepeatedKey { .. } | Refusal::TooDeep => {
-            Err("can be refused only by callgate's scan, not after the parse")
-        }
+        Refusal::RepeatedKey { .. } | Refusal::TooDeep => Err(SCAN_ONLY),
     }
 }
 
-/// One step to a value inside another: an object's key, or a list's index.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Part<'v> {
-    Key(&'v str),
-    Item(usize),
-}
-
-/// Calls `found` with each place in `value` and what is there, by the object
-/// keys and list indexes that lead to it.
-fn places<'v>(
-    value: &'v Value,
-    at: &mut Vec<Part<'v>>,
-    found: &mut dyn FnMut(&[Part<'v>], &'v Value),
-) {
-    found(at, value);
+/// Calls `found` with `value` and each value inside it.
+fn each_value(value: &Value, found: &mut dyn FnMut(&Value)) {
+    found(value);
     match value {
-        Value::Object(object) => {
-            for (key, item) in object {
-                at.push(Part::Key(key));
-                places(item, at, found);
-                at.pop();
-            }
-        }
-        Value::Array(items) => {
-            for (index, item) in items.iter().enumerate() {
-                at.push(Part::Item(index));
-                places(item, at, found);
-                at.pop();
-            }
-        }
+        Value::Object(object) => object.values().for_each(|item| each_value(item, found)),
+        Value::Array(items) => items.iter().for_each(|item| each_value(item, found)),
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
     }
+}
+
+/// `text`, a JSON text, with each number a 32-bit float cannot hold made
+/// `1.5` and no other byte changed, and how many were made so. A number is
+/// what starts with `-` or a digit outside a string, up to the first byte
+/// that cannot be in one.
+fn with_fitting_numbers(text: &[u8]) -> (Vec<u8>, usize) {
+    let mut fitting = Vec::with_capacity(text.len());
+    let mut made = 0;
+    let mut at = 0;
+    let mut in_string = false;
+    while let Some(&byte) = text.get(at) {
+        if in_string {
+            let end = if byte == b'\\' { at + 2 } else { at + 1 };
+            in_string = byte != b'"';
+            fitting.extend_from_slice(text.get(at..end).unwrap_or(&text[at..]));
+            at = end;
+        } else if byte == b'-' || byte.is_ascii_digit() {
+            let end = text[at..]
+                .iter()
+                .position(|byte| !matches!(byte, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'))
+                .map_or(text.len(), |length| at + length);
+            let number = &text[at..end];
+            if std::str::from_utf8(number).is_ok_and(wider_than_f32) {
+                fitting.extend_from_slice(b"1.5");
+                made += 1;
+            } else {
+                fitting.extend_from_slice(number);
+            }
+            at = end;
+        } else {
+            in_string = byte == b'"';
+            fitting.push(byte);
+            at += 1;
+        }
+    }
+    (fitting, made)
 }
 
 /// Whether a 32-bit float cannot hold `number`: rmcp narrows the 64-bit
@@ -1163,10 +1187,13 @@ mod tests {
         }
     }
 
+    /// A stand-in for the function that refuses, given the message's writing.
+    type Refuses = Box<dyn Fn(&Value) -> Option<Refusal>>;
+
     /// Stand-ins for the function that refuses, as 8216934366 on #767 names
     /// them: every message as `NotFinite`; `NotFinite` when the writing has
     /// a `null`; `PrivateKey` whatever the message holds.
-    fn stand_ins() -> [(&'static str, Box<dyn Fn(&Value) -> Option<Refusal>>); 3] {
+    fn stand_ins() -> [(&'static str, Refuses); 3] {
         fn has_null(value: &Value) -> bool {
             match value {
                 Value::Null => true,

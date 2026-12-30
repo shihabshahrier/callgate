@@ -24,9 +24,9 @@
 //! (`made_key_*` seeds). And what the target writes must pass callgate's
 //! own scan: what callgate writes, callgate would read.
 //!
-//! A refused message must hold what its refusal says (#756): a `null` in
-//! the first writing where the text had a number a 32-bit float cannot
-//! hold, or an object with the made key where the text had a number
+//! A refused message must hold what its refusal says (#756): with each
+//! number a 32-bit float cannot hold made `1.5`, the text is no longer
+//! refused as not finite; a made key's value is a number of the text
 //! (`callgate_mcp::refusal_holds`). Otherwise the refusal would hide what
 //! this target looks for, a message rmcp reads differently the second time,
 //! so the target fails with a message of its own.
@@ -49,7 +49,11 @@ fuzz_target!(|data: &[u8]| {
     // that the parse made. The message must hold what the refusal says, or
     // the refusal hides the instability this target looks for (#756).
     if let Some((refusal, step)) = callgate_mcp::parsed_refusal_step(&message) {
-        if let Err(missing) = callgate_mcp::refusal_holds(data, &message, &refusal) {
+        if let Err(missing) = callgate_mcp::refusal_holds::<ClientJsonRpcMessage>(
+            data,
+            &refusal,
+            callgate_mcp::parsed_refusal,
+        ) {
             panic!(
                 "parsed_refusal's {step:?} step refused a message as {}, but the message {missing}",
                 refusal.named(None)
