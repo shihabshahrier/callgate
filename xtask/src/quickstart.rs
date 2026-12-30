@@ -429,9 +429,12 @@ fn pipx_needs(wheels: &Path) -> Result<(), String> {
 
 /// On macOS the keychain follows `HOME`: the temporary home gets one of its
 /// own before the blocks run, with an empty password, unlocked, as that
-/// home's default, and gone with the home. Nothing of the account's own
-/// keychain is read, written or made the default: every `security` here
-/// runs with `HOME` the temporary home. Not timed.
+/// home's default, and gone with the home. The calls that set it up run
+/// with `HOME` the temporary home. The account's own default keychain and
+/// search list are read before and after, with the environment the xtask
+/// was started with: if they changed, they are put back and the run stops,
+/// so nothing of the account's keychain settings is left changed. Not
+/// timed.
 fn temporary_keychain(home: &Path) -> Result<(), String> {
     let keychain = home.join("Library/Keychains/quickstart.keychain-db");
     // The user's keychain preferences (the default, the search list) are
@@ -444,12 +447,88 @@ fn temporary_keychain(home: &Path) -> Result<(), String> {
         fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     let path = keychain.display().to_string();
+    // The account's own keychain settings, read as the xtask was started
+    // (the person's own home on a Mac of theirs), before and after: the
+    // calls below are made with the temporary home, and that they leave
+    // the account's settings alone is checked, not assumed (the
+    // architect's 8208281087 on #733).
+    let before = account_keychains()?;
+    let changed = set_up(home, &keychain, &path);
+    let after = account_keychains()?;
+    if after != before {
+        let (default, list) = &before;
+        let mut restore = vec![
+            "list-keychains".to_owned(),
+            "-d".into(),
+            "user".into(),
+            "-s".into(),
+        ];
+        restore.extend(quoted_paths(list));
+        let _ = Command::new("security")
+            .args(&restore)
+            .stdin(Stdio::null())
+            .output();
+        if let Some(default) = quoted_paths(default).first() {
+            let _ = Command::new("security")
+                .args(["default-keychain", "-d", "user", "-s", default])
+                .stdin(Stdio::null())
+                .output();
+        }
+        return Err(format!(
+            "the rig changed the account's own keychain settings, and has put them back: \
+             before {before:?}, after {after:?}"
+        ));
+    }
+    let (default, list) = changed?;
+    println!(
+        "quickstart: the temporary home has a keychain of its own, {} (not timed): \
+         its default is {default}, its search list {list}; the account's own default and \
+         search list before {before:?} and after {after:?}",
+        keychain.display()
+    );
+    Ok(())
+}
+
+/// The account's own `security default-keychain -d user` and
+/// `security list-keychains -d user`, with the environment the xtask was
+/// started with.
+fn account_keychains() -> Result<(String, String), String> {
+    let read = |args: &[&str]| -> Result<String, String> {
+        let output = Command::new("security")
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("security {}: {e}", args[0]))?;
+        Ok(format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout).trim(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    };
+    Ok((
+        read(&["default-keychain", "-d", "user"])?,
+        read(&["list-keychains", "-d", "user"])?,
+    ))
+}
+
+/// The paths `security` prints, each in double quotes.
+fn quoted_paths(text: &str) -> Vec<String> {
+    text.split('"')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The five calls that give the temporary home its keychain, and what the
+/// home's own `security` then reads back: its default and its search list.
+fn set_up(home: &Path, keychain: &Path, path: &str) -> Result<(String, String), String> {
     for args in [
-        vec!["create-keychain", "-p", "", &path],
-        vec!["unlock-keychain", "-p", "", &path],
-        vec!["set-keychain-settings", &path],
-        vec!["list-keychains", "-d", "user", "-s", &path],
-        vec!["default-keychain", "-d", "user", "-s", &path],
+        vec!["create-keychain", "-p", "", path],
+        vec!["unlock-keychain", "-p", "", path],
+        vec!["set-keychain-settings", path],
+        vec!["list-keychains", "-d", "user", "-s", path],
+        vec!["default-keychain", "-d", "user", "-s", path],
     ] {
         let output = security(home, &args)?;
         if !output.status.success() {
@@ -473,22 +552,17 @@ fn temporary_keychain(home: &Path) -> Result<(), String> {
     };
     let default = shown(&["default-keychain", "-d", "user"])?;
     let list = shown(&["list-keychains", "-d", "user"])?;
-    let real = fs::canonicalize(&keychain)
+    let real = fs::canonicalize(keychain)
         .map(|real| real.display().to_string())
-        .unwrap_or_else(|_| path.clone());
-    if !default.contains(&path) && !default.contains(&real) {
+        .unwrap_or_else(|_| path.to_owned());
+    if !default.contains(path) && !default.contains(&real) {
         return Err(format!(
             "the temporary home's default keychain is not the one made for it ({path}): \
              `security default-keychain -d user` says {default:?}, and \
              `security list-keychains -d user` says {list:?}"
         ));
     }
-    println!(
-        "quickstart: the temporary home has a keychain of its own, {} (not timed): \
-         its default is {default}, its search list {list}",
-        keychain.display()
-    );
-    Ok(())
+    Ok((default, list))
 }
 
 /// `security <args>` with `HOME` the temporary home, so nothing of the
