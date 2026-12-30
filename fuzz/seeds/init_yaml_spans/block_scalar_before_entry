@@ -1,0 +1,12 @@
+_x: 1
+extensions:
+  a:
+    cmd: |
+      mult!t i
+      l    args: [
+      p,
+      q   k: v
+# ta]
+  b:
+    k: v
+# tail

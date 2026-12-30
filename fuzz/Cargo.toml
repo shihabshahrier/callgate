@@ -295,3 +295,10 @@ path = "fuzz_targets/init_toml_spans.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "init_yaml_spans"
+path = "fuzz_targets/init_yaml_spans.rs"
+test = false
+doc = false
+bench = false

@@ -63,6 +63,7 @@ jobs:
           - typecheck_answer
           - init_jsonc_spans
           - init_toml_spans
+          - init_yaml_spans
     runs-on: ubuntu-24.04
     # The build's measured worst plus the fuzzing plus a margin (H11 of the
     # Phase 2 gate, 8179914587 on #206). Run 52454901224 at a32a7f2c: up to

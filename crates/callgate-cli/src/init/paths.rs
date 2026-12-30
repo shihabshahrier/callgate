@@ -51,6 +51,81 @@ pub(super) fn config_dir(os: Os, home: &Path, var: &dyn Fn(&str) -> Option<OsStr
     }
 }
 
+/// goose's config directory (#17, ruling 3 of 8113532998): an absolute
+/// `GOOSE_PATH_ROOT` gives `$GOOSE_PATH_ROOT/config`, as goose's
+/// `validated_path_root` takes it (an empty or relative one is ignored);
+/// otherwise etcetera's `choose_app_strategy`, which goose uses: on Windows
+/// `%APPDATA%\Block\goose\config`, else under the roaming profile; on every
+/// other system the XDG rules, `$XDG_CONFIG_HOME/goose` when it is an
+/// absolute path, else `~/.config/goose`, macOS included. A function of
+/// `os`, `home` and `var` alone, so each branch has a test on every
+/// platform.
+pub(super) fn goose_dir(os: Os, home: &Path, var: &dyn Fn(&str) -> Option<OsString>) -> PathBuf {
+    let set = |name: &str| {
+        var(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    if let Some(root) = set("GOOSE_PATH_ROOT").filter(|root| is_absolute(os, root)) {
+        return root.join("config");
+    }
+    match os {
+        Os::Windows => set("APPDATA")
+            .unwrap_or_else(|| home.join("AppData").join("Roaming"))
+            .join("Block")
+            .join("goose")
+            .join("config"),
+        Os::Linux | Os::Mac => set("XDG_CONFIG_HOME")
+            .filter(|dir| is_absolute(os, dir))
+            .unwrap_or_else(|| home.join(".config"))
+            .join("goose"),
+    }
+}
+
+/// Whether `path` is absolute on `os`: on Windows a drive or a UNC path,
+/// as `Path::is_absolute` says there; elsewhere a leading `/`. So the
+/// Windows branch has a test on every platform.
+fn is_absolute(os: Os, path: &Path) -> bool {
+    match os {
+        Os::Windows => {
+            let text = path.to_string_lossy();
+            let bytes = text.as_bytes();
+            text.starts_with(r"\\")
+                || text.starts_with("//")
+                || (bytes.len() >= 3
+                    && bytes[0].is_ascii_alphabetic()
+                    && bytes[1] == b':'
+                    && matches!(bytes[2], b'\\' | b'/'))
+        }
+        Os::Linux | Os::Mac => path.to_string_lossy().starts_with('/'),
+    }
+}
+
+/// goose's system file, the first of its layers (ruling 4 of 8113532998):
+/// `/etc/goose/config.yaml` on every Unix-like system,
+/// `%PROGRAMDATA%\goose\config.yaml` on Windows (none when `PROGRAMDATA`
+/// is unset), as goose's `system_config_path` gives it.
+pub(super) fn goose_system_file(os: Os, var: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    match os {
+        Os::Windows => var("PROGRAMDATA")
+            .filter(|value| !value.is_empty())
+            .map(|dir| PathBuf::from(dir).join("goose").join("config.yaml")),
+        Os::Linux | Os::Mac => Some(PathBuf::from("/etc/goose/config.yaml")),
+    }
+}
+
+/// The files of `GOOSE_ADDITIONAL_CONFIG_FILES`, split as a path list,
+/// which goose lays between its system file and the user file.
+pub(super) fn goose_additional_files(var: &dyn Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
+    var("GOOSE_ADDITIONAL_CONFIG_FILES")
+        .map(|list| {
+            std::env::split_paths(&list)
+                .filter(|path| !path.as_os_str().is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// The directories the client files are found from.
 pub(super) struct Dirs {
     pub(super) home: PathBuf,
@@ -61,6 +136,8 @@ pub(super) struct Dirs {
     pub(super) codex: PathBuf,
     /// `$COPILOT_HOME`, else `~/.copilot`.
     pub(super) copilot: PathBuf,
+    /// goose's config directory ([`goose_dir`]).
+    pub(super) goose: PathBuf,
 }
 
 impl Dirs {
@@ -87,6 +164,7 @@ impl Dirs {
             config: config_dir(os, home, var),
             codex: set("CODEX_HOME").unwrap_or_else(|| home.join(".codex")),
             copilot: set("COPILOT_HOME").unwrap_or_else(|| home.join(".copilot")),
+            goose: goose_dir(os, home, var),
         }
     }
 }
@@ -99,6 +177,8 @@ pub(super) enum Format {
     /// reads its own files.
     Jsonc,
     Toml,
+    /// goose's YAML, read by `callgate::client_files::yaml`.
+    Yaml,
 }
 
 /// The rules a file's entries are read by: their variables and fields.
@@ -115,6 +195,8 @@ pub(super) enum Dialect {
     Copilot,
     /// Codex's `[mcp_servers.<name>]` tables.
     Codex,
+    /// goose's `extensions` entries.
+    Goose,
 }
 
 /// A program that reads a client file: one of `init`'s clients, or GitHub
@@ -295,6 +377,13 @@ pub(super) fn sources(client: Client, dirs: &Dirs) -> Vec<Source> {
             ),
             mcp_json(),
         ],
+        Client::Goose => vec![Source::new(
+            dirs.goose.join("config.yaml"),
+            Format::Yaml,
+            Dialect::Goose,
+            servers(callgate::client_files::yaml::YAML_SERVERS, "user"),
+            &alone,
+        )],
     }
 }
 
@@ -380,6 +469,84 @@ mod tests {
             home.join(".config"),
             "a relative XDG_CONFIG_HOME is ignored, as the XDG rule says"
         );
+    }
+
+    /// goose's directory, each branch on every platform (8113532998, ruling
+    /// 3): `GOOSE_PATH_ROOT` when absolute, then the XDG rules on every
+    /// system but Windows, macOS included, and `%APPDATA%` on Windows.
+    #[test]
+    fn con_002_gooses_directory_on_each_platform() {
+        let home = Path::new("/home/u");
+        let xdg = [("XDG_CONFIG_HOME", "/xdg"), ("APPDATA", "C:\\Roaming")];
+        for os in [Os::Linux, Os::Mac] {
+            assert_eq!(
+                goose_dir(os, home, &vars(&xdg)),
+                PathBuf::from("/xdg/goose")
+            );
+            assert_eq!(
+                goose_dir(os, home, &vars(&[])),
+                home.join(".config").join("goose")
+            );
+            assert_eq!(
+                goose_dir(os, home, &vars(&[("XDG_CONFIG_HOME", "rel")])),
+                home.join(".config").join("goose"),
+                "a relative XDG_CONFIG_HOME is ignored"
+            );
+            assert_eq!(
+                goose_dir(os, home, &vars(&[("GOOSE_PATH_ROOT", "/root"), xdg[0]])),
+                PathBuf::from("/root/config")
+            );
+            for root in ["", "goose-root"] {
+                assert_eq!(
+                    goose_dir(os, home, &vars(&[("GOOSE_PATH_ROOT", root)])),
+                    home.join(".config").join("goose"),
+                    "GOOSE_PATH_ROOT {root:?} is ignored"
+                );
+            }
+            assert_eq!(
+                goose_system_file(os, &vars(&[])),
+                Some(PathBuf::from("/etc/goose/config.yaml"))
+            );
+        }
+        assert_eq!(
+            goose_dir(Os::Windows, home, &vars(&xdg)),
+            PathBuf::from("C:\\Roaming")
+                .join("Block")
+                .join("goose")
+                .join("config")
+        );
+        assert_eq!(
+            goose_dir(Os::Windows, home, &vars(&[])),
+            home.join("AppData")
+                .join("Roaming")
+                .join("Block")
+                .join("goose")
+                .join("config")
+        );
+        assert_eq!(
+            goose_dir(Os::Windows, home, &vars(&[("GOOSE_PATH_ROOT", "D:\\g")])),
+            PathBuf::from("D:\\g").join("config")
+        );
+        assert_eq!(
+            goose_dir(Os::Windows, home, &vars(&[("GOOSE_PATH_ROOT", "/g")])),
+            home.join("AppData")
+                .join("Roaming")
+                .join("Block")
+                .join("goose")
+                .join("config"),
+            "a path without a drive is not absolute on Windows"
+        );
+        assert_eq!(goose_system_file(Os::Windows, &vars(&[])), None);
+        assert_eq!(
+            goose_system_file(Os::Windows, &vars(&[("PROGRAMDATA", "C:\\PD")])),
+            Some(PathBuf::from("C:\\PD").join("goose").join("config.yaml"))
+        );
+        let dirs = Dirs::with(Os::Linux, home, Path::new("/p"), &vars(&xdg));
+        let files: Vec<PathBuf> = sources(Client::Goose, &dirs)
+            .into_iter()
+            .map(|source| source.path)
+            .collect();
+        assert_eq!(files, [PathBuf::from("/xdg/goose/config.yaml")]);
     }
 
     #[test]
