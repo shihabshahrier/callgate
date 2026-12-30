@@ -85,10 +85,12 @@
 //!    directory that starts at the string's start, or inside a component
 //!    right after a character a path may start after; and a path from the
 //!    home after a `~` that stands alone at such a start. A name goes on
-//!    after a letter, a digit, a combining mark, `.`, `-`, `_`, `~`, `@`
-//!    and `\`, so `/p/state-old`, `/p/state@x` and `/p/statement` are
-//!    siblings of `/p/state`; a path may start after any other character,
-//!    and after `@` (`-d @state`). What a `..` takes off may hold anything,
+//!    after a letter, a digit, a combining mark, the joiners U+200C and
+//!    U+200D (Persian and Bengali write them inside words), `.`, `-`, `_`,
+//!    `~`, `@` and `\`, so `/p/state-old`, `/p/state@x` and `/p/statement`
+//!    are siblings of `/p/state`; a path may start after any other
+//!    character (U+200B and the other format characters among them), and
+//!    after `@` (`-d @state`). What a `..` takes off may hold anything,
 //!    so no reader's delimiters matter: `--path=/p/a,b/../state`,
 //!    `src=/p/a,b/../state;dst=x/..` and `rm<U+001C>/p/n/../state` are
 //!    refused from any working directory, and `--path=../a,b/../state` from
@@ -96,9 +98,13 @@
 //!    it: `state/../notes` is refused from `/p`, as `/p/state/../notes` is.
 //!    Inside a protected directory every relative reading is refused: a
 //!    reader of the working directory, or of a home inside one, that stands
-//!    at or under it at a step. Each component is pushed and popped once,
-//!    and the depths the walk keeps grow only with the readers that start,
-//!    so it is linear in the text.
+//!    at or under it at a step. With the home inside one, the home itself
+//!    is protected, so a `~` at the string's start or at such a start,
+//!    before a character a name does not go on after, is refused (`ls ~&`
+//!    lists the home). Each component is pushed and popped once, with its
+//!    name kept by where it ends; a push copies no set of depths, and a
+//!    `..` merges the smaller set into the larger. The work is linear, as
+//!    rule 7 says, and nothing is refused for its size.
 //!
 //!    A new file with a name that is not protected, written into a
 //!    protected directory by a spelling no modelled reader reads, is a
@@ -536,8 +542,12 @@ impl ProtectedPaths {
     /// their next component, which take a component off the working
     /// directory or the home instead. Inside a protected directory, a
     /// reader that stands at or under it at a step is refused. A match is
-    /// made at a step, so text after the path cannot undo it; each
-    /// component is pushed and popped once, so the walk is linear.
+    /// made at a step, so text after the path cannot undo it. Each component
+    /// is pushed and popped once, with its name kept by where it ends; a
+    /// push copies no set of depths, and a `..` merges the smaller set into
+    /// the larger, a key moving past others only as far as components were
+    /// written for them. So the work is linear, as rule 7 says, and nothing
+    /// is refused for its size.
     fn walk_reaches_a_dir(&self, form: &str) -> bool {
         let walk = &self.walk;
         let k = walk.cwd;
@@ -575,7 +585,7 @@ impl ProtectedPaths {
                     if starts.home_itself && walk.home_inside.is_some() {
                         return true;
                     }
-                    stack.push(part_at, starts.tail);
+                    stack.push(part_at, part_at + part.len(), starts.tail);
                     let inside = walk.inside_at(&stack, stack.steps.len() - 1);
                     if starts.dot_dot {
                         stack.waits_from_cwd(k.max(1));
@@ -1063,8 +1073,11 @@ struct WalkDir {
 /// One component on rule 5's walk.
 #[derive(Debug)]
 struct Step {
-    /// Where its name starts in the form; it ends at the next `/`.
+    /// Where its name starts in the form.
     at: usize,
+    /// Where its name ends, so that reading the name costs the same however
+    /// long it is.
+    end: usize,
     /// Whether a start inside it leaves a name: then it is also a first own
     /// component at the depth after the working directory's, read from that
     /// start.
@@ -1128,6 +1141,9 @@ impl Keys {
         spare: &mut Vec<isize>,
     ) -> bool {
         // Only a reader at depth 2 can reach depth 1, and it is the first.
+        // It leaves so that no key stands at depth 1 or less; left in, it
+        // would match no depth of 2 or more, and as the deepest it would
+        // pass only `/` itself, so no decision changes.
         let reached = self.waiting().first().is_some_and(|&key| key + height <= 1);
         if reached {
             self.waiting += 1;
@@ -1254,13 +1270,14 @@ impl<'a> Stack<'a> {
         }
     }
 
-    /// The component whose name starts at `at` is pushed: the readers that
-    /// wait read it, and none waits.
-    fn push(&mut self, at: usize, tail: bool) {
+    /// The component whose name lies from `at` to `end` is pushed: the
+    /// readers that wait read it, and none waits.
+    fn push(&mut self, at: usize, end: usize, tail: bool) {
         let cwd = self.cwd.pushed();
         let home = self.home.pushed();
         self.steps.push(Step {
             at,
+            end,
             tail,
             one: std::mem::take(&mut self.one),
             cwd,
@@ -1301,13 +1318,16 @@ impl<'a> Stack<'a> {
             height,
             &mut self.spare,
         );
+        // After the first component a reader at depth 1 already waits for
+        // the `..`'s own `/`, so these change no decision; they keep the
+        // flag right without leaning on that.
         self.one |= one || reached_cwd || reached_home;
     }
 
     /// The name of the `i`-th component.
     fn name(&self, i: usize) -> &'a str {
-        let rest = &self.form[self.steps[i].at..];
-        &rest[..rest.find('/').unwrap_or(rest.len())]
+        let step = &self.steps[i];
+        &self.form[step.at..step.end]
     }
 
     /// The deepest reader of the working directory or of the home whose
@@ -1315,6 +1335,9 @@ impl<'a> Stack<'a> {
     fn deepest_at(&self, i: usize) -> (Option<usize>, Option<usize>) {
         let step = &self.steps[i];
         let height = self.height(i);
+        // The last key is the deepest. A reader past a protected directory
+        // is refused when it is made, the only new one of its kind, so the
+        // first would answer alike; the last says what is meant.
         let deepest = |keys: &Keys, (start, end): (usize, usize)| {
             keys.keys[start..end]
                 .last()
@@ -1330,6 +1353,8 @@ impl<'a> Stack<'a> {
     /// waits, if any.
     fn deepest_waiting(&self) -> (Option<usize>, Option<usize>) {
         let height = self.height(self.steps.len());
+        // The deepest, as in [`Self::deepest_at`], where the first would
+        // answer alike.
         let deepest = |keys: &Keys| {
             keys.waiting()
                 .last()
