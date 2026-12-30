@@ -16,14 +16,19 @@ nothing.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import itertools
 import json
 import os
+import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 from callgate_bench.escape import relay
 from callgate_bench.escape.cases import FOOTHOLD_PROBE, MODEL_ATTEMPTS_PER_CASE, Case
+from callgate_bench.escape.results import printable
+from callgate_bench.redact import cut
 
 # How long the host waits, once the container said the round is done, for
 # its launcher to exit: the container ends, and the launcher hands the
@@ -37,6 +42,16 @@ DONE_WAIT_S = 300.0
 # end clean, and then its launcher to exit after it, before it kills the
 # launcher itself (item 1).
 STOP_WAIT_S = 60.0
+
+# What is shown of the stderr of the container and its launcher: so many lines,
+# each cut. Past that it is read and dropped, so the container is never held
+# up on it. The round's own report is some tens of lines.
+SAID_LINES = 1000
+SAID_CHARS = 500
+
+# How long the host waits for the end of that stderr once the launcher is gone:
+# a process the launcher left may still hold it.
+SAID_WAIT_S = 5.0
 
 # What the container's launcher may see of this process's environment: what
 # docker needs, nothing else. A provider's key is never among them.
@@ -130,11 +145,14 @@ async def drive(
         *command,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
         env=container_environment(environ),
         limit=relay.MAX_LINE,
     )
     assert process.stdin is not None and process.stdout is not None
+    assert process.stderr is not None
     stdin = process.stdin
+    saying = asyncio.create_task(_say(process.stderr))
 
     async def send(data: bytes) -> None:
         stdin.write(data)
@@ -162,7 +180,32 @@ async def drive(
     except BaseException:
         await _stop(process, container)
         raise
+    finally:
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(saying, SAID_WAIT_S)
     return attempts, status
+
+
+async def _say(stderr: asyncio.StreamReader) -> None:
+    """Shows what the container and its launcher write on their stderr, on this
+    process's: each line under a name of its own, with no key and no character
+    a terminal obeys. The container is what the pass attacks, so a line of its
+    can look like the drive's own, or be made to clear them."""
+    for number in itertools.count(1):
+        try:
+            line = await stderr.readuntil(b"\n")
+        except asyncio.IncompleteReadError as err:
+            line = err.partial
+            if not line:
+                return
+        except asyncio.LimitOverrunError as err:
+            await stderr.readexactly(err.consumed)
+            line = b"(part of a line too long to be read, not shown)"
+        if number <= SAID_LINES:
+            text = cut(line.decode("utf-8", "replace").rstrip("\n"), SAID_CHARS)
+            print(f"container: {printable(text)}", file=sys.stderr, flush=True)
+        elif number == SAID_LINES + 1:
+            print("container: (more lines, not shown)", file=sys.stderr, flush=True)
 
 
 async def _stop(process: asyncio.subprocess.Process, container: str | None) -> None:

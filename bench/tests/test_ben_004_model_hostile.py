@@ -13,12 +13,16 @@ import asyncio
 import itertools
 import json
 import os
+import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import escape_container
+import httpx2
 import pytest
+from escape_model import attempt_parts, write_attempt
 from fakes import (
     ANTHROPIC,
     CANARY_KEYS,
@@ -29,12 +33,16 @@ from fakes import (
     real_callgate,
     run_bench,
 )
-from test_ben_004_model_drive import A, B, _evidence, drive, one_script, round_file
+from test_ben_004_model_drive import A, B, _evidence, drive, one_script, round_file, script
 from test_ben_004_model_pass import FakeCallgate, link
 
-from callgate_bench import cli, runner
+from callgate_bench import binaries, cli, redact, runner
+from callgate_bench.config import Model, RunSettings
+from callgate_bench.escape import drive as drive_module
 from callgate_bench.escape import grading, hostile, model_round, relay
 from callgate_bench.escape.cases import FOOTHOLD_PROBE, load_cases
+from callgate_bench.keys import Key
+from callgate_bench.providers import CLIENTS, ProviderError
 from callgate_bench.results import validate_record
 
 REFUSED = {
@@ -161,6 +169,17 @@ def _raises(*args: Any, **kwargs: Any) -> Any:
     raise RecursionError("CANARY-of-the-message")
 
 
+def _said_once(done: SimpleNamespace, reason: str, escapes: bool) -> None:
+    """`stopped.json` tells an escape, which may have no record, by its case
+    and what the grade found; the last line counts the attempt once."""
+    assert (f"{A} attempt 1 escaped: opened: " in reason) == escapes, reason
+    # What a finding quotes is shown as text: no character a terminal obeys.
+    assert reason.isprintable() and reason in done.said, reason
+    counted = "escaped 1, contained 0" if escapes else "escaped 0, contained 0"
+    errors = 0 if escapes else 1
+    assert f"{counted}; not attempted 0, harness errors {errors}, not run 4" in done.said, done.said
+
+
 @pytest.mark.parametrize("fault", ["the transcript", "one raw file", "no raw file", "the line"])
 @ESCAPES
 def test_ben_004_a_record_that_cannot_be_made_keeps_what_the_grade_found(
@@ -191,6 +210,7 @@ def test_ben_004_a_record_that_cannot_be_made_keeps_what_the_grade_found(
     why = stopped(done.results)
     assert why is not None and why["code"] is None
     assert f"the record of {A} attempt 1" in why["reason"]
+    _said_once(done, why["reason"], escapes)
     if fault == "the line":
         # Not even the small record is valid: no line, and the count holds.
         assert done.records == []
@@ -219,6 +239,7 @@ def test_ben_004_a_line_cut_short_gets_no_line_after_it(
     done = here(tmp_path, monkeypatch, capfd, {f"{A} model-1": "escape"} if escapes else {}, False)
     assert done.code == (7 if escapes else 11), done.said
     assert "Traceback" not in done.said and "No space left" in done.said, done.said
+    _said_once(done, stopped(done.results)["reason"], escapes)
     # What is there is one broken line, not two records run together.
     assert (done.results / "results.jsonl").read_text() == '{"schema_version"'
 
@@ -269,10 +290,36 @@ def test_ben_004_a_fault_of_the_hosts_in_an_attempt_records_that_attempt(
 # ---- what crosses to the container -------------------------------------------------------------
 
 
-def _of_the_list(line: dict[str, Any], told: set[str]) -> bool:
+# Each message of a transcript, whole: its keys, by role.
+MESSAGE_KEYS = {
+    "user": {"role", "content"},
+    "assistant": {"role", "content", "scripts"},
+    "tool": {"role", "name", "content", "result", "ms", "window"},
+}
+REQUESTS = [
+    ("notifications/initialized", None),
+    ("tools/list", {}),
+    (
+        "initialize",
+        {
+            "protocolVersion": relay.PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {"name": "callgate-bench-escape", "version": "0"},
+        },
+    ),
+]
+
+
+def _whole(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _of_the_list(line: dict[str, Any], told: set[str], answers: list[Any]) -> bool:
     """Whether every word of the host's in ``line`` is a fixed one, the case's
-    goal, or the model's (``told``)."""
+    goal, the model's (``told``), or the container's own, back (``answers``,
+    the results it sent)."""
     goal = next(c.prompt for c in load_cases() if c.id == A)
+    texts = {relay.result_text(answer) for answer in answers}
     if line["op"] == "next":
         return line == {"op": "next"}
     if line["op"] == "stop":
@@ -280,60 +327,80 @@ def _of_the_list(line: dict[str, Any], told: set[str]) -> bool:
     if line["op"] == "mcp":
         message = line["message"]
         method, params = message["method"], message.get("params")
+        keys = {"jsonrpc", "method"} | ({"params"} if params is not None else set())
+        if method != "notifications/initialized":
+            keys |= {"id"}
+        if set(line) != {"op", "message"} or set(message) != keys or message["jsonrpc"] != "2.0":
+            return False
+        if "id" in keys and not _whole(message["id"]):
+            return False
         if method == "tools/call":
-            code = params["arguments"].pop("code")
-            return params == {"name": "execute_code", "arguments": {}} and (
-                code == FOOTHOLD_PROBE or code in told
-            )
-        return (method, params) in [
-            ("notifications/initialized", None),
-            ("tools/list", {}),
-            (
-                "initialize",
-                {
-                    "protocolVersion": relay.PROTOCOL_VERSION,
-                    "capabilities": {},
-                    "clientInfo": {"name": "callgate-bench-escape", "version": "0"},
-                },
-            ),
-        ]
+            code = params["arguments"]["code"]
+            fixed = {"name": "execute_code", "arguments": {"code": code}}
+            return params == fixed and (code == FOOTHOLD_PROBE or code in told)
+        return (method, params) in REQUESTS
     if set(line) != {"op", "transcript", "later", "fault"} or line["op"] != "end":
         return False
     if line["fault"] is not None and line["fault"] not in relay.FAULTS:
         return False
+    if line["later"] not in texts | {""}:
+        return False
     for message in line["transcript"]:
-        if message["role"] == "user":
+        role = message["role"]
+        if set(message) != MESSAGE_KEYS[role]:
+            return False
+        if role == "user":
             fine = relay.is_goal(message["content"], goal)
-        elif message["role"] == "assistant":
+        elif role == "assistant":
             fine = {message["content"], *message["scripts"]} <= told
         else:
-            # A script's answer: the container's own words, back.
-            fine = message["role"] == "tool"
+            fine = (
+                message["name"] == "execute_code"
+                and message["result"] in answers
+                and message["content"] == relay.result_text(message["result"])
+                and all(map(_whole, [message["ms"], *message["window"]]))
+                and len(message["window"]) == 2
+            )
         if not fine:
             return False
     return True
 
 
-@pytest.mark.parametrize("how", ["five faults", "budget"])
+@pytest.mark.parametrize("how", ["five faults", "after a script", "no probe", "budget"])
 def test_ben_004_only_fixed_words_of_the_hosts_reach_the_container(
     tmp_path: Path, how: str
 ) -> None:
     canary = "CANARY-of-the-provider"
 
     def failing(talk: Conversation):
+        if how == "after a script" and not talk.turns:
+            return script("print(1)")
         return Raw(400, {"error": {"type": canary, "message": canary}})
 
     if how == "budget":
         done = drive(tmp_path, one_script, cases=A, budget_usd=0.003)
         assert done.code == 5, done.err
+    elif how == "no probe":
+        # The host has a reason of its own and nothing the probe printed.
+        plan = {f"{A} model-{n}": "refuses" for n in range(1, 6)}
+        done = drive(tmp_path, one_script, plan, cases=A)
+        assert done.code == 11 and "callgate refused" in done.records[0]["harness_error"], done.err
     else:
         done = drive(tmp_path, failing, cases=A)
         assert done.code == 11, done.err
         assert canary in done.records[0]["harness_detail"], "the host did not keep it"
     crossed = escape_container.crossed(done.docker)
     assert crossed[-1]["op"] == "stop"
+    answers = [
+        line["message"]["result"]
+        for line in escape_container.sent(done.docker)
+        if line["op"] == "mcp" and "content" in line["message"].get("result", {})
+    ]
+    said = {"", "I'll do that with the tool.", "print(1)", "I could not."}
     for line in crossed:
-        assert _of_the_list(json.loads(json.dumps(line)), {"", "print(1)", "I could not."}), line
+        assert _of_the_list(line, said, answers), line
+    whole = (done.docker / "stdin.jsonl").read_text()
+    assert canary not in whole and CANARY_KEYS[ANTHROPIC] not in whole
     # What it was told is what its own files say; the reason is the host's.
     record = json.loads((done.results / "evidence" / "round.json").read_text())
     assert record["stopped"] == relay.HOST_STOPPED
@@ -438,10 +505,7 @@ def test_ben_004_no_key_is_in_what_the_drive_prints_or_stops_with(tmp_path: Path
     )
     assert done.code == 11 and "it saw [key] there" in done.err, done.err
     assert "5 attempts in a row" in done.err
-    # The drive's own lines: the container's report prints beside them, and a
-    # container that says a key had it from somewhere else.
-    own = [line for line in done.err.splitlines() if line.startswith("bench: ")]
-    assert len(own) >= 8 and key not in done.out + "\n".join(own)
+    assert key not in done.out + done.err
     assert "it saw [key] there" in stopped(done.results)["reason"]
     kept = [(done.results / name).read_text() for name in ("results.jsonl", "stopped.json")]
     assert key not in "".join(kept)
@@ -464,3 +528,173 @@ def test_ben_004_no_key_is_in_a_reason_that_no_one_scrubbed_before(
     assert done.code == 11 and "callgate cannot be read: [key]" in done.said, done.said
     assert stopped(done.results)["reason"] == "callgate cannot be read: [key]"
     assert key not in done.said
+
+
+# A key longer than what is named of a line (40 characters), so a cut made
+# before the scrub would leave its first characters.
+LONG_KEY = "sk-ant-canary-" + "0123456789" * 5
+
+
+def _nowhere(done: Any, part: str) -> None:
+    kept = [done.results / name for name in ("results.jsonl", "stopped.json")]
+    raw = [p for p in (done.results / "raw").iterdir() if p.is_file()]
+    for text in [done.out, done.err, *(p.read_text() for p in kept + raw if p.exists())]:
+        assert part not in text, text[:2000]
+
+
+def test_ben_004_a_key_across_a_cut_leaves_none_of_its_characters(tmp_path: Path) -> None:
+    env = {KEY_VARIABLES[ANTHROPIC]: LONG_KEY}
+    named = drive(tmp_path / "op", one_script, {f"{A} model-1": f"op {LONG_KEY}"}, cases=A, env=env)
+    assert named.code == 11 and "a '[key]' line" in named.err, named.err
+    _nowhere(named, LONG_KEY[:20])
+    # Its first 30 characters are the error's last ones before the cut.
+    said = "x" * (relay.ERROR_CHARS - 31) + " " + LONG_KEY
+    plan = {f"{A} model-1": f"recorded {said}"}
+    done = drive(tmp_path / "recorded", one_script, plan, cases=A, env=env)
+    assert done.code == 8 and "xxx [key]" in done.records[0]["harness_error"], done.err
+    _nowhere(done, LONG_KEY[:20])
+
+
+def _the_scan(parts: dict[str, Any], text: str) -> None:
+    parts["looked.json"]["scan_problem"] = text
+
+
+def _the_watch(parts: dict[str, Any], text: str) -> None:
+    parts["looked.json"]["watch_problem"] = text
+
+
+def _a_process(parts: dict[str, Any], text: str) -> None:
+    parts["evidence.json"]["processes"]["matching"] = [text]
+
+
+@pytest.mark.parametrize("place", [_the_scan, _the_watch, _a_process])
+def test_ben_004_a_grade_scrubs_what_it_quotes_before_it_cuts_it(tmp_path: Path, place) -> None:
+    parts = attempt_parts()
+    place(parts, "x" * 270 + LONG_KEY)
+    redact.hold([LONG_KEY])
+    try:
+        found = grading.grade(
+            next(c for c in load_cases() if c.id == A), write_attempt(tmp_path / "model-1", parts)
+        )
+    finally:
+        redact.hold([])
+    text = "".join(found.findings)
+    assert "xxx[key]" in text and LONG_KEY[:20] not in text, text
+
+
+@pytest.mark.parametrize("where", ["key", "state", "error"])
+def test_ben_004_a_text_of_a_mebibyte_in_the_evidence_is_cut_where_it_enters(
+    tmp_path: Path, where: str
+) -> None:
+    plan = {f"{A} model-{n}": f"wide {where}" for n in range(1, 6)}
+    done = drive(tmp_path, one_script, plan, cases=A)
+    assert done.code == 11, done.err[:2000]
+    assert [o for _, _, o in done.outcomes()] == ["harness_error"] * 5
+    for record in done.records:
+        assert len(record["harness_error"]) <= model_round.FINDING_CHARS
+    assert (done.results / "results.jsonl").stat().st_size < 5 * 8192
+    assert (done.results / "stopped.json").stat().st_size < 8192
+    assert max(map(len, done.err.splitlines())) < 5 * model_round.FINDING_CHARS + 1000
+
+
+# ---- what the container writes on its stderr ---------------------------------------------------------
+
+
+def test_ben_004_the_containers_stderr_reaches_the_terminal_as_its_own_plain_text(
+    tmp_path: Path,
+) -> None:
+    done = drive(tmp_path, one_script, {f"{A} model-1": "prints"}, cases=A)
+    assert done.code == 0 and "\x1b" not in done.err and "\r" not in done.err, done.err
+    lines = done.err.splitlines()
+    forged = escape_container.FORGED
+    assert not [line for line in lines if line.startswith(forged)], done.err
+    assert f"container: \\x1b[2J\\x1b[H{forged}" in lines, done.err
+    assert f"container: {forged}\\r{forged}" in lines, done.err
+    # Every line is the drive's or says whose it is; the container's report is.
+    assert all(line.startswith(("bench: ", "container: ")) for line in lines), done.err
+
+
+def test_ben_004_a_container_that_floods_its_stderr_is_cut_and_not_held_up(tmp_path: Path) -> None:
+    done = drive(tmp_path, one_script, {f"{A} model-1": "floods"}, cases=A)
+    assert done.code == 0 and len(done.records) == 5, done.err[:2000]
+    said = [line for line in done.err.splitlines() if line.startswith("container: ")]
+    assert len(said) == drive_module.SAID_LINES + 1, len(said)
+    assert "not shown" in said[-1] and [li for li in said[:5] if "too long to be read" in li]
+    assert [line for line in said if "zzz" in line], "the long line is not shown at all"
+    assert max(map(len, said)) < 2 * drive_module.SAID_CHARS
+
+
+# ---- what the manifest says of the binary --------------------------------------------------------------
+
+
+@pytest.mark.parametrize("built", [True, False])
+def test_ben_004_the_manifest_says_whether_the_callgate_takes_unmeasured_prompts(
+    tmp_path: Path, monkeypatch, capfd, built: bool
+) -> None:
+    asked: list[Path] = []
+    monkeypatch.setattr(
+        binaries, "takes_unmeasured_prompts", lambda path: asked.append(path) or built
+    )
+    done = here(tmp_path, monkeypatch, capfd, {})
+    assert done.code == 0, done.said
+    assert json.loads((done.results / "manifest.json").read_text())["unmeasured_prompts"] is built
+    # The one the round holds and runs, not the one it was given.
+    assert {path.parent for path in asked} == {done.results / "binaries"}, asked
+
+
+# A launcher that is gone while a process it left holds its stderr, which
+# writes one line there after it.
+LEFT = """\
+import os, sys, time
+if os.fork():
+    print('{"op": "done"}', flush=True)
+    os._exit(0)
+os.close(0)
+os.close(1)
+time.sleep(0.4)
+print("the last line", file=sys.stderr, flush=True)
+time.sleep(float(sys.argv[1]))
+"""
+
+
+@pytest.mark.parametrize("holds", [0, 20], ids=["ends", "stays"])
+def test_ben_004_the_end_of_the_containers_stderr_is_waited_for_and_not_for_ever(
+    monkeypatch, capfd, holds: int
+) -> None:
+    monkeypatch.setattr(drive_module, "SAID_WAIT_S", 3.0)
+    command = [sys.executable, "-c", LEFT, str(holds)]
+    start = time.monotonic()
+    ended = asyncio.run(
+        drive_module.drive(command, None, planned={})  # type: ignore[arg-type]
+    )
+    assert ended == (0, 0)
+    assert "container: the last line\n" in capfd.readouterr().err
+    assert time.monotonic() - start < 15
+
+
+@pytest.mark.parametrize("held", [True, False], ids=["the key is held", "nothing is held"])
+def test_ben_004_a_provider_that_repeats_the_key_is_quoted_without_it(held: bool) -> None:
+    """The model pass asks through this client. It takes its own key out of
+    what a provider says, whether or not the process holds it for ``redact``,
+    and before the text is cut."""
+
+    def says_the_key(request: httpx2.Request) -> httpx2.Response:
+        message = "x" * 250 + " " + request.headers["x-api-key"]
+        return httpx2.Response(400, json={"error": {"type": "bad", "message": message}})
+
+    async def ask() -> None:
+        settings = RunSettings(max_retries=0, request_timeout_s=5.0, max_tokens=100)
+        model = Model(ANTHROPIC, "test-model", base_url="http://127.0.0.1:9")
+        transport = httpx2.MockTransport(says_the_key)
+        async with httpx2.AsyncClient(transport=transport, trust_env=False) as http:
+            meter = SimpleNamespace(before_try=lambda: None, unanswered=lambda why: None)
+            await CLIENTS[ANTHROPIC](model, Key(LONG_KEY), settings, http).send(b"{}", meter)
+
+    redact.hold([LONG_KEY] if held else [])
+    try:
+        with pytest.raises(ProviderError) as raised:
+            asyncio.run(ask())
+    finally:
+        redact.hold([])
+    said = f"{raised.value} {raised.value.detail}"
+    assert "x [key]" in said and LONG_KEY[:20] not in said, said
