@@ -112,21 +112,10 @@ pub fn install(settings: &Settings, redaction: Redaction) -> Option<String> {
             .with_filter(ceiling)
             .boxed()
     } else {
-        // Each field's text, redacted, then escaped; the message without
-        // its name.
-        let fields = tracing_subscriber::fmt::format::debug_fn(move |writer, field, value| {
-            let text = escape_controls(&fields_redaction.redact(&format!("{value:?}")));
-            if field.name() == "message" {
-                write!(writer, "{text}")
-            } else {
-                write!(writer, "{field}={text}")
-            }
-        })
-        .delimited(" ");
         tracing_subscriber::fmt::layer()
             .with_writer(writer)
             .with_ansi(settings.color)
-            .fmt_fields(fields)
+            .fmt_fields(text_fields(fields_redaction))
             .with_filter(filter)
             .with_filter(ceiling)
             .boxed()
@@ -134,6 +123,20 @@ pub fn install(settings: &Settings, redaction: Redaction) -> Option<String> {
     // Only `serve` installs one, once; a second install would fail quietly.
     let _ = tracing_subscriber::registry().with(layer).try_init();
     warning
+}
+
+/// How a text line writes an event's message and fields: each one's text
+/// redacted, then escaped; the message without its name.
+fn text_fields(redaction: Redaction) -> impl for<'w> FormatFields<'w> + 'static {
+    tracing_subscriber::fmt::format::debug_fn(move |writer, field, value| {
+        let text = escape_controls(&redaction.redact(&format!("{value:?}")));
+        if field.name() == "message" {
+            write!(writer, "{text}")
+        } else {
+            write!(writer, "{field}={text}")
+        }
+    })
+    .delimited(" ")
 }
 
 /// Makes a [`Line`] per event.
