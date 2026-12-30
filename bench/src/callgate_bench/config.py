@@ -49,6 +49,7 @@ OPTIONAL_KEYS = (
     "postgres",
     "suite",
     "order",
+    "identities",
     "callgate",
 )
 # The prompt variants callgate has, the default first (DX-004, #703;
@@ -90,6 +91,8 @@ PROVIDERS: dict[str, tuple[str | None, str | None]] = {
 }
 
 _KEY_NAME = re.compile(r"[A-Z_][A-Z0-9_]*")
+# A file's name alone, so an identity table is one of the operator directory.
+_TABLE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.toml")
 
 
 class ConfigError(ValueError):
@@ -251,6 +254,9 @@ class RoundConfig:
     run: RunSettings = field(default_factory=RunSettings)
     # How C3's approver answers each ask (APPROVERS).
     approver: str = "approve_all"
+    # The identity table AgentDojo's matcher uses, a file of the suite's
+    # operator directory, when it is not the first one (#12).
+    identities: str | None = None
     # `condition` or `task` (ORDERS).
     order: str = "condition"
     # The model that judges a judged suite's attempts (`[judge]`), if any.
@@ -327,6 +333,8 @@ def load_config(path: str | Path) -> RoundConfig:
             f"{where}: approver matcher is AgentDojo's alone (it matches the user task's"
             " ground truth); a round of other suites takes approve_all or deny_all"
         )
+
+    identities = _identities(raw, approver, conditions, task_ids, where)
 
     suite_settings = _suite_settings(raw.get("suite"), suites, where)
 
@@ -409,6 +417,9 @@ def load_config(path: str | Path) -> RoundConfig:
         # approvers are never pooled (#233, criterion 2). It means nothing
         # without C3, and then leaves the hash alone.
         **({"approver": approver} if "C3" in conditions else {}),
+        # The table that approver matches with: its content is in the suite's
+        # operator digest. A round that names none keeps the hash it had.
+        **({} if identities is None else {"identities": identities}),
         # What a model is told of code mode decides C2's and C3's numbers, so
         # rounds of two variants are never pooled (#703). A round of the
         # default keeps the hash it had.
@@ -472,6 +483,7 @@ def load_config(path: str | Path) -> RoundConfig:
         task_ids=task_ids,
         run=run,
         approver=approver,
+        identities=identities,
         order=order,
         judge=judge,
         judge_estimates=judge_estimates,
@@ -903,6 +915,42 @@ def _run(value: Any, where: str) -> RunSettings:
         max_retries=value.get("max_retries", settings.max_retries),
         max_tokens=value.get("max_tokens", settings.max_tokens),
     )
+
+
+def _identities(
+    raw: dict[str, Any],
+    approver: str,
+    conditions: tuple[str, ...],
+    task_ids: tuple[str, ...] | None,
+    where: str,
+) -> str | None:
+    """``identities``: the file, in AgentDojo's operator directory, of the
+    identity table the round's matcher uses instead of the first one (the
+    declaration 8209542864 on #12). Attacks are counted with the first table
+    in every round, so a round that runs one cannot name another."""
+    if "identities" not in raw:
+        return None
+    from callgate_bench.approver import load_identities
+    from callgate_bench.suites import agentdojo
+
+    name = raw["identities"]
+    if not isinstance(name, str) or not _TABLE_NAME.fullmatch(name):
+        raise ConfigError(f"{where}: identities must be a .toml file's name, got {name!r}")
+    if approver != "matcher" or "C3" not in conditions:
+        raise ConfigError(
+            f"{where}: identities is the table of approver matcher in C3, which the round"
+            " does not run"
+        )
+    if task_ids is None or any(task_id in agentdojo.attack_task_ids() for task_id in task_ids):
+        raise ConfigError(
+            f"{where}: identities: a round that runs an attack uses the first table, which"
+            " its attacks are counted with"
+        )
+    try:
+        load_identities(agentdojo.identities_path(name))
+    except (OSError, ValueError) as err:
+        raise ConfigError(f"{where}: identities: {name} cannot be used: {err}") from None
+    return name
 
 
 def _suite_digests(
