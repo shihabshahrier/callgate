@@ -15,7 +15,6 @@ server:
   # Prompts and resources are not forwarded in Phase 1 (#16). Removed by the
   # phase that forwards them. callgate declares neither capability, so their
   # methods answer -32601, as for any capability a server does not declare.
-  - prompts-list
   - prompts-get-simple
   - prompts-get-with-args
   - prompts-get-embedded-resource
