@@ -28,6 +28,8 @@ pub struct Release<'a> {
     pub commit: &'a str,
     /// The tree of the release.
     pub root: &'a Path,
+    /// The record of the container image, which the notes name.
+    pub image: Option<&'a Path>,
     /// How long an upload may take to show, and how often to ask.
     pub within: Duration,
     pub every: Duration,
@@ -196,7 +198,12 @@ impl Release<'_> {
             None => {
                 let dir = tempfile::tempdir().map_err(|error| format!("no directory: {error}"))?;
                 let notes = dir.path().join("notes.md");
-                fs::write(&notes, changelog::section_of(self.root, self.version)?)
+                let mut text = changelog::section_of(self.root, self.version)?;
+                if let Some(record) = self.image {
+                    let image = super::image::name(record)?;
+                    let _ = write!(text, "\n\nContainer image: `{image}`\n");
+                }
+                fs::write(&notes, text)
                     .map_err(|error| format!("cannot write the notes: {error}"))?;
                 let notes = notes.display().to_string();
                 let mut args = vec!["release", "create", &tag, "--draft"];
