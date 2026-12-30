@@ -66,18 +66,7 @@ where
     Resp: Serialize + DeserializeOwned,
     Noti: Serialize + DeserializeOwned,
 {
-    let params = Cell::new(false);
-    match message.serialize(Walk(&params)) {
-        Err(Stop::NotFinite) => return Some(Refusal::NotFinite),
-        Err(Stop::PrivateKey(name)) => return Some(Refusal::PrivateKey(name)),
-        Ok(()) | Err(Stop::Other) => {}
-    }
-    let changed = match message {
-        JsonRpcMessage::Request(_) | JsonRpcMessage::Notification(_) => changes(message),
-        JsonRpcMessage::Response(_) if params.get() => changes(message),
-        JsonRpcMessage::Response(_) | JsonRpcMessage::Error(_) => false,
-    };
-    changed.then_some(Refusal::NotFinite)
+    parsed_refusal_step(message).map(|(refusal, _)| refusal)
 }
 
 /// Which step of [`parsed_refusal`] refused a message: for tests and the
@@ -104,21 +93,119 @@ where
     Resp: Serialize + DeserializeOwned,
     Noti: Serialize + DeserializeOwned,
 {
-    let _ = message;
-    todo!("#756")
+    let params = Cell::new(false);
+    match message.serialize(Walk(&params)) {
+        Err(Stop::NotFinite) => return Some((Refusal::NotFinite, RefusalStep::Walk)),
+        Err(Stop::PrivateKey(name)) => {
+            return Some((Refusal::PrivateKey(name), RefusalStep::Walk));
+        }
+        Ok(()) | Err(Stop::Other) => {}
+    }
+    let changed = match message {
+        JsonRpcMessage::Request(_) | JsonRpcMessage::Notification(_) => changes(message),
+        JsonRpcMessage::Response(_) if params.get() => changes(message),
+        JsonRpcMessage::Response(_) | JsonRpcMessage::Error(_) => false,
+    };
+    changed.then_some((Refusal::NotFinite, RefusalStep::RoundTrip))
 }
 
 /// For tests and the message fuzz targets only (#756): whether `message`, as
-/// rmcp parsed it from `text`, holds what `refusal` says. `Err` names what is
-/// missing.
+/// rmcp parsed it from `text`, holds what `refusal` says, so that a refusal
+/// is never a check that did not look. `Err` says what the message lacks,
+/// as a phrase that follows "the message".
+///
+/// - [`Refusal::NotFinite`]: the message's first writing has a `null` where
+///   the text had a number that a 32-bit float cannot hold. A float found by
+///   either step is such a `null`: serde_json writes a float that is not
+///   finite as `null`, in rmcp's own types and in the JSON value it writes a
+///   request's params through.
+/// - [`Refusal::PrivateKey`]: the first writing has an object with that key,
+///   as `private_name` names it, where the text had a number.
+///
+/// Places are compared by the object keys that lead to them, and a list's
+/// items share the list's place: rmcp writes a lone content block it read
+/// as a list of one. The text is read as a `serde_json::Value`, which is
+/// faithful here because callgate's scan refused every private key in it
+/// before rmcp read it (#588).
 #[doc(hidden)]
 pub fn refusal_holds<T: Serialize>(
     text: &[u8],
     message: &T,
     refusal: &Refusal,
 ) -> Result<(), &'static str> {
-    let _ = (text, message, refusal, Value::Null);
-    todo!("#756")
+    let Ok(read) = serde_json::from_slice::<Value>(text) else {
+        return Err("has a text that does not read as JSON");
+    };
+    let Ok(written) = serde_json::to_value(message) else {
+        return Err("does not write");
+    };
+    let mut numbers = Vec::new();
+    places(&read, &mut Vec::new(), &mut |at, value| {
+        if let Value::Number(number) = value {
+            numbers.push((at.to_vec(), wider_than_f32(number)));
+        }
+    });
+    let mut held = false;
+    match refusal {
+        Refusal::NotFinite => {
+            places(&written, &mut Vec::new(), &mut |at, value| {
+                held |= value.is_null() && numbers.iter().any(|(place, wide)| *wide && place == at);
+            });
+            held.then_some(()).ok_or(
+                "has no null in its first writing where its text had a number a 32-bit float \
+                 cannot hold",
+            )
+        }
+        Refusal::PrivateKey(name) => {
+            places(&written, &mut Vec::new(), &mut |at, value| {
+                held |= value.as_object().is_some_and(|object| {
+                    object
+                        .keys()
+                        .any(|key| callgate_proto::private_key::private_name(key) == Some(*name))
+                }) && numbers.iter().any(|(place, _)| place == at);
+            });
+            held.then_some(()).ok_or(
+                "has no object with that key in its first writing where its text had a number",
+            )
+        }
+        Refusal::RepeatedKey { .. } | Refusal::TooDeep => {
+            Err("can be refused only by callgate's scan, not after the parse")
+        }
+    }
+}
+
+/// Calls `found` with each place in `value` and what is there, by the object
+/// keys that lead to it; a list's items share the list's place.
+fn places<'v>(
+    value: &'v Value,
+    at: &mut Vec<&'v str>,
+    found: &mut dyn FnMut(&[&'v str], &'v Value),
+) {
+    found(at, value);
+    match value {
+        Value::Object(object) => {
+            for (key, item) in object {
+                at.push(key);
+                places(item, at, found);
+                at.pop();
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                places(item, at, found);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+    }
+}
+
+/// Whether a 32-bit float cannot hold `number`: rmcp narrows the 64-bit
+/// float it reads, so a number past `f32::MAX` reads as infinity. One past
+/// what a 64-bit float holds cannot be held either.
+fn wider_than_f32(number: &serde_json::Number) -> bool {
+    number
+        .as_f64()
+        .is_none_or(|wide| (wide as f32).is_infinite())
 }
 
 /// Whether `message`, written, read back and written again, is written
