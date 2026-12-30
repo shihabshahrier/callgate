@@ -91,14 +91,60 @@ def _order(ids, seed: int = 7) -> list:
 def test_ben_002_the_sized_rounds_run_the_seeds_draw() -> None:
     """The sizes table on #12: ben-002-utility runs every MCP-Universe task
     and the first 20 of MCPMark's in the seeded order, phase0-baseline the
-    same; ben-002-livemcpbench the first 10 of its suite's."""
+    same. ben-002-livemcpbench has its own rule, in the rows below."""
     utility = load_config(ROUNDS / "ben-002-utility.toml")
     drawn = sorted(suite_task_ids("mcp-universe")) + _order(suite_task_ids("mcpmark"))[:20]
     assert list(utility.task_ids or ()) == drawn
     assert utility.repetitions == 1
-    live = load_config(ROUNDS / "ben-002-livemcpbench.toml")
-    assert list(live.task_ids or ()) == _order(suite_task_ids("livemcpbench"))[:10]
+
+
+def test_ben_002_a_task_whose_tool_is_not_listed_is_skipped_and_named() -> None:
+    """The eligibility rule (8208192697 on #12): the order is walked from its
+    start, and a task that names a tool the image does not list is left out."""
+    from callgate_bench.suites.livemcpbench import first_eligible
+
+    tools = {"a": ["x"], "b": ["x", "gone", "lost"], "c": [], "d": ["y"], "e": ["gone"]}
+    order = ["d", "b", "a", "c", "e"]
+    listed = {"x", "y"}
+    assert first_eligible(order, tools, listed, 3) == (["d", "a", "c"], {"b": ["gone", "lost"]})
+    # A task after the last one taken is not looked at, so it is not named.
+    assert first_eligible(order, tools, listed, 1) == (["d"], {})
+    with pytest.raises(ValueError, match="3 of the 5 tasks are eligible, not 4"):
+        first_eligible(order, tools, listed, 4)
+
+
+def test_ben_002_the_livemcpbench_round_runs_the_first_ten_eligible_tasks() -> None:
+    from callgate_bench.suites.livemcpbench import LiveMcpBench, first_eligible, listed_tools
+
+    path = ROUNDS / "ben-002-livemcpbench.toml"
+    live = load_config(path)
+    tools = {task.id: task.meta["tools"] for task in LiveMcpBench().load_tasks()}
+    order = _order(suite_task_ids("livemcpbench"))
+    taken, skipped = first_eligible(order, tools, listed_tools(), 10)
+    assert list(live.task_ids or ()) == taken
     assert live.repetitions == 1
+    # It names each task it skips, with every tool that is not there.
+    assert list(skipped) == ["0dafdf66-af3a-4110-ab79-d9c037f7bc62"]
+    comments = [li for li in path.read_text(encoding="utf-8").splitlines() if li.startswith("#")]
+    said = " ".join(line.removeprefix("#").strip() for line in comments)
+    for task, missing in skipped.items():
+        assert task in said and all(f"`{tool}`" in said for tool in missing), (task, missing)
+    # The method text gives the eligible tasks of the whole order.
+    listed = listed_tools()
+    eligible = [task for task in order if all(tool in listed for tool in tools[task])]
+    plan = (ROUNDS.parents[1] / "docs/benchmark/plan.md").read_text(encoding="utf-8")
+    assert f"{len(eligible)} of the {len(order)} are eligible" in plan
+
+
+def test_ben_002_the_listed_tools_are_both_listings() -> None:
+    from callgate_bench.suites.livemcpbench import listed_tools
+
+    listed = listed_tools()
+    # One of `tools.tsv`, one of `tools-live.tsv`, and one of the server that
+    # could not be listed.
+    assert {"deepwiki_fetch", "mcp_howtocook_whatToEat"} <= listed
+    assert "get-tickets" not in listed
+    assert not [name for name in listed if "#" in name or not name.strip()]
 
 
 def test_ben_002_every_sweep_round_runs_a_prefix_of_one_seeded_list() -> None:
