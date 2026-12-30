@@ -918,7 +918,9 @@ fn read_clients(options: &Options, home: &Path, project: &Path) -> Result<Client
                         };
                         fields::copilot(original, &name, entry, secrets, &variables)?
                     }
-                    Dialect::Codex => fields::codex(original, &name, entry, secrets, &lookup)?,
+                    Dialect::Codex => {
+                        fields::codex(original, &name, entry, secrets, &lookup, &expansion)?
+                    }
                     Dialect::Goose => fields::goose(original, &name, entry, secrets, &mut filled)?,
                 };
                 clients.warnings.extend(read.warnings);

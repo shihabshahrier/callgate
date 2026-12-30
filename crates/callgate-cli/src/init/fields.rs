@@ -105,11 +105,6 @@ pub(super) trait Variables {
         expansion: &Expansion<'_>,
     ) -> Result<Text, Failure>;
 
-    /// `text` expanded on its own, as one field of a file of its own.
-    fn expand(&self, text: &str, server: &str, what: &str, whole: bool) -> Result<Text, Failure> {
-        self.expand_in(text, server, what, whole, &Expansion::new(None))
-    }
-
     /// Whether `url` refers to a variable, which `callgate.toml` cannot
     /// keep in a URL.
     fn in_url(&self, url: &str) -> bool {
@@ -144,25 +139,23 @@ pub(super) struct InFile<'a> {
     pub(super) expansion: &'a Expansion<'a>,
 }
 
-impl Variables for InFile<'_> {
-    fn expand_in(
+impl InFile<'_> {
+    /// `text`, the `what` of server `server`, expanded, counted against
+    /// the file's [`Expansion`]: the only way a field of a file is expanded
+    /// (the architect's 6562002589), so none goes around the file's count.
+    pub(super) fn expand(
         &self,
         text: &str,
         server: &str,
         what: &str,
         whole: bool,
-        _expansion: &Expansion<'_>,
     ) -> Result<Text, Failure> {
         self.variables
             .expand_in(text, server, what, whole, self.expansion)
     }
 
-    fn expand(&self, text: &str, server: &str, what: &str, whole: bool) -> Result<Text, Failure> {
-        self.variables
-            .expand_in(text, server, what, whole, self.expansion)
-    }
-
-    fn in_url(&self, url: &str) -> bool {
+    /// Whether `url` refers to a variable, by the client's rule.
+    pub(super) fn in_url(&self, url: &str) -> bool {
         self.variables.in_url(url)
     }
 }
@@ -322,7 +315,7 @@ pub(super) fn transport_with(
     name: &str,
     entry: &Value,
     secrets: &mut Names,
-    variables: &dyn Variables,
+    variables: &InFile<'_>,
     types: Types,
 ) -> Result<Transport, Failure> {
     let shown = original;
@@ -611,7 +604,7 @@ pub(super) fn vscode(
     name: &str,
     entry: &Value,
     secrets: &mut Names,
-    variables: &dyn Variables,
+    variables: &InFile<'_>,
 ) -> Result<Read, Failure> {
     let shown = original;
     if let Some(map) = entry.as_object() {
@@ -677,7 +670,7 @@ pub(super) fn copilot(
     name: &str,
     entry: &Value,
     secrets: &mut Names,
-    variables: &dyn Variables,
+    variables: &InFile<'_>,
 ) -> Result<Read, Failure> {
     let shown = original;
     let mut warnings = Vec::new();
@@ -739,6 +732,7 @@ pub(super) fn codex(
     entry: &Value,
     secrets: &mut Names,
     lookup: Lookup<'_>,
+    expansion: &Expansion<'_>,
 ) -> Result<Read, Failure> {
     let shown = original;
     let Some(entry) = entry.as_object() else {
@@ -867,7 +861,10 @@ pub(super) fn codex(
         name,
         &literal,
         secrets,
-        &Literal,
+        &InFile {
+            variables: &Literal,
+            expansion,
+        },
         Types { local: false },
     )?
     else {
