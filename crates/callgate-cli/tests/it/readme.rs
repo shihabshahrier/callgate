@@ -65,10 +65,54 @@ const CHECKS: [&str; 6] = [
     "client_wiring",
 ];
 
-/// One fenced block of the quickstart.
+/// One fenced block of the quickstart, with the `<!-- quickstart: … -->`
+/// mark on the line before it, if it has one.
 struct Block {
     lang: String,
     lines: Vec<String>,
+    mark: Option<String>,
+}
+
+/// The system a row runs on, as the README's `doctor` mark names it.
+fn this_system() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    }
+}
+
+/// The checks the `doctor` mark of `block` says print `warn` on `system`;
+/// every other check prints `ok` (the architect's 8213041330 on #733: one
+/// statement, which `cargo xtask quickstart` reads too). A block with no
+/// `doctor` mark, or one that is not in the mark's form, fails the row.
+fn doctor_warns(block: &Block, system: &str) -> Vec<String> {
+    let mark = block
+        .mark
+        .as_deref()
+        .filter(|mark| *mark == "doctor" || mark.starts_with("doctor "))
+        .unwrap_or_else(|| {
+            fail(
+                "callgate doctor",
+                "its block has no `doctor` mark saying what it prints",
+                "",
+            )
+        });
+    let mut warns = Vec::new();
+    for part in mark.split_whitespace().skip(1) {
+        let (named, checks) = part
+            .split_once('=')
+            .unwrap_or_else(|| fail("callgate doctor", "a `doctor` mark not in its form", mark));
+        for check in checks.split(',') {
+            let check = check.strip_prefix("warn:").unwrap_or_else(|| {
+                fail("callgate doctor", "a `doctor` mark not in its form", mark)
+            });
+            if named == system {
+                warns.push(check.to_owned());
+            }
+        }
+    }
+    warns
 }
 
 /// The fenced blocks of README.md's `## Quickstart` section, in order.
@@ -83,9 +127,15 @@ fn quickstart() -> Vec<Block> {
         .find("\n## ")
         .map_or(section.len(), |at| at + 1);
     let mut blocks = Vec::new();
+    let mut mark = None;
     let mut lines = section[..end].lines();
     while let Some(line) = lines.next() {
         let Some(lang) = line.trim().strip_prefix("```") else {
+            mark = line
+                .trim()
+                .strip_prefix("<!-- quickstart:")
+                .and_then(|rest| rest.strip_suffix("-->"))
+                .map(|rest| rest.trim().to_owned());
             continue;
         };
         let mut body = Vec::new();
@@ -98,6 +148,7 @@ fn quickstart() -> Vec<Block> {
         blocks.push(Block {
             lang: lang.trim().to_owned(),
             lines: body,
+            mark: mark.take(),
         });
     }
     blocks
@@ -639,14 +690,36 @@ async fn quickstart_runs(mut machine: Machine) -> Machine {
                 continue;
             }
             if line.starts_with("callgate doctor") {
+                // What the README's `doctor` mark says this system prints:
+                // `warn` for the checks it names, `ok` for the others.
+                let warns = doctor_warns(block, this_system());
+                let said = |check: &str| {
+                    if warns.iter().any(|w| w == check) {
+                        "warn"
+                    } else {
+                        "ok"
+                    }
+                };
                 let stdout = machine.step(line, 0);
                 let lines: Vec<&str> = stdout.lines().filter(|l| !l.starts_with(' ')).collect();
                 let names: Vec<&str> = lines
                     .iter()
                     .filter_map(|l| l.split_whitespace().nth(1))
                     .collect();
-                if names != CHECKS || !lines.iter().all(|l| l.starts_with("ok ")) {
-                    fail(line, "not six `ok` lines, one per check", &stdout);
+                let statuses: Vec<&str> = lines
+                    .iter()
+                    .filter_map(|l| l.split_whitespace().next())
+                    .collect();
+                let wanted: Vec<&str> = CHECKS.iter().map(|check| said(check)).collect();
+                if names != CHECKS || statuses != wanted {
+                    fail(
+                        line,
+                        &format!(
+                            "not the six lines the README's `doctor` mark says {}: {wanted:?}",
+                            this_system()
+                        ),
+                        &stdout,
+                    );
                 }
                 if !stdout.contains(&format!("{shown}: 1 server, 0 rules")) {
                     fail(
@@ -661,7 +734,7 @@ async fn quickstart_runs(mut machine: Machine) -> Machine {
                 if keys(&report) != ["checks"]
                     || named != CHECKS
                     || !checks.iter().all(|c| {
-                        c["status"] == "ok"
+                        c["status"] == said(c["name"].as_str().unwrap_or_default())
                             && keys(c).iter().all(|k| {
                                 ["details", "fix", "message", "name", "status"].contains(k)
                             })
@@ -851,4 +924,52 @@ async fn quickstart_runs(mut machine: Machine) -> Machine {
     assert!(journal.exists(), "no journal at {}", journal.display());
     assert!(leaks.is_empty(), "the token is in:\n{}", leaks.join("\n"));
     machine
+}
+
+/// #733 (8213041330, point 1): the README says in words what `doctor`
+/// prints on each system, as its `doctor` mark does: after the block, the
+/// prose names Linux and macOS, and each check the mark says prints `warn`
+/// there as "`warn` for `<check>`".
+#[test]
+fn dx_003_the_readme_says_what_doctor_prints_on_each_system() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md");
+    let readme = std::fs::read_to_string(&path).expect("README.md");
+    let blocks = quickstart();
+    let block = blocks
+        .iter()
+        .find(|b| b.lines.iter().any(|l| l.trim() == "callgate doctor"))
+        .expect("a block runs `callgate doctor`");
+    let doctor = block.lines.join("\n");
+    let after = &readme[readme.find(&doctor).expect("the block") + doctor.len()..];
+    let prose = after
+        .split_once("\n**")
+        .map_or(after, |(prose, _)| prose)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    // And the other way: each check the words say prints `warn` is one the
+    // mark names for some system.
+    let named: Vec<String> = ["linux", "macos"]
+        .iter()
+        .flat_map(|system| doctor_warns(block, system))
+        .collect();
+    for said in prose.split("`warn` for `").skip(1) {
+        let check = said.split('`').next().unwrap_or_default();
+        assert!(
+            named.iter().any(|n| n == check),
+            "the README's words say `warn` for `{check}`, and its mark does not: {prose}"
+        );
+    }
+    for (system, name) in [("linux", "Linux"), ("macos", "macOS")] {
+        assert!(
+            prose.contains(name),
+            "the README does not say what doctor prints on {name}: {prose}"
+        );
+        for check in doctor_warns(block, system) {
+            assert!(
+                prose.contains(&format!("`warn` for `{check}`")),
+                "the README's mark says `warn` for `{check}` on {name}, and its words do not: {prose}"
+            );
+        }
+    }
 }

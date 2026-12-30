@@ -133,15 +133,86 @@ pub struct Plan {
     pub after: Vec<String>,
 }
 
+/// What the page says `doctor` prints, from the `doctor` mark on the block
+/// that runs it: `<!-- quickstart: doctor macos=warn:sandbox -->` says that
+/// on macOS `sandbox` prints `warn`, and that every other check, and every
+/// check on a system the mark does not name, prints `ok` (the architect's
+/// 8213041330 on #733: one statement, which the README's rows read too).
+#[derive(Debug, PartialEq)]
+pub struct Doctor {
+    /// The marked block's place in `Plan::before`.
+    pub at: usize,
+    /// Each system the mark names, with a check that prints `warn` there.
+    pub warn: Vec<(String, String)>,
+}
+
+/// The systems a `doctor` mark may name.
+const SYSTEMS: [&str; 2] = ["linux", "macos"];
+
+/// The `warn` entries of the `doctor` mark `mark`, or why it is not in the
+/// mark's form.
+fn doctor_mark(mark: &str) -> Result<Vec<(String, String)>, String> {
+    let wrong = |why: &str| format!("the doctor mark {mark:?} is not in its form: {why}");
+    let mut warn: Vec<(String, String)> = Vec::new();
+    let mut named = Vec::new();
+    for part in mark.split_whitespace().skip(1) {
+        let (system, checks) = part
+            .split_once('=')
+            .ok_or_else(|| wrong("each part is <system>=warn:<check>,..."))?;
+        if !SYSTEMS.contains(&system) {
+            return Err(wrong(&format!("{system:?} is not linux or macos")));
+        }
+        if named.contains(&system) {
+            return Err(wrong(&format!("it names {system} twice")));
+        }
+        named.push(system);
+        for entry in checks.split(',') {
+            let check = entry
+                .strip_prefix("warn:")
+                .ok_or_else(|| wrong(&format!("{entry:?} is not warn:<check>")))?;
+            if check.is_empty() || !check.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+                return Err(wrong(&format!(
+                    "{check:?} is not the name of one of doctor's checks"
+                )));
+            }
+            let pair = (system.to_owned(), check.to_owned());
+            if warn.contains(&pair) {
+                return Err(wrong(&format!("it names {check} twice for {system}")));
+            }
+            warn.push(pair);
+        }
+    }
+    Ok(warn)
+}
+
+/// [`read`]'s plan alone, as the rows read it.
+#[cfg(test)]
 pub fn plan(blocks: &[Block], secrets: &str) -> Result<Plan, String> {
+    read(blocks, secrets).map(|(plan, _)| plan)
+}
+
+/// The plan of `blocks` for the store `secrets`, and what its `doctor`
+/// mark says, if it has one.
+fn read(blocks: &[Block], secrets: &str) -> Result<(Plan, Option<Doctor>), String> {
     let mut kept = Vec::new();
     let mut client_at = None;
+    let mut doctor: Option<(usize, Vec<(String, String)>)> = None;
     for block in blocks {
         match block.mark.as_deref() {
             None => kept.push(block.code.clone()),
             Some("client") => {
                 if client_at.replace(kept.len()).is_some() {
                     return Err("the page marks the client's call twice".into());
+                }
+                kept.push(block.code.clone());
+            }
+            Some(mark) if mark == "doctor" || mark.starts_with("doctor ") => {
+                let warn = doctor_mark(mark)?;
+                if doctor.replace((kept.len(), warn)).is_some() {
+                    return Err("the page has the doctor mark twice".into());
+                }
+                if client_at.is_some() {
+                    return Err("the page has the doctor mark after the client's call".into());
                 }
                 kept.push(block.code.clone());
             }
@@ -156,6 +227,11 @@ pub fn plan(blocks: &[Block], secrets: &str) -> Result<Plan, String> {
     if client_at == 0 || kept.is_empty() {
         return Err("the page has no install block before the client's call".into());
     }
+    let doctor = match doctor {
+        Some((0, _)) => return Err("the page has the doctor mark on its install block".into()),
+        Some((at, warn)) => Some(Doctor { at: at - 1, warn }),
+        None => None,
+    };
     let mut kept = kept.into_iter();
     let install = kept.next().unwrap_or_default();
     let before: Vec<String> = kept.by_ref().take(client_at - 1).collect();
@@ -163,11 +239,84 @@ pub fn plan(blocks: &[Block], secrets: &str) -> Result<Plan, String> {
     if after.is_empty() {
         return Err("the page has no block after the client's call to show the run".into());
     }
-    Ok(Plan {
-        install,
-        before,
-        after,
-    })
+    Ok((
+        Plan {
+            install,
+            before,
+            after,
+        },
+        doctor,
+    ))
+}
+
+/// The system the runner runs on, as a `doctor` mark names it.
+fn system() -> Result<&'static str, String> {
+    if cfg!(target_os = "macos") {
+        Ok("macos")
+    } else if cfg!(target_os = "linux") {
+        Ok("linux")
+    } else {
+        Err("the quickstart runs on Linux and macOS".into())
+    }
+}
+
+/// The lines the runner prints around the doctor block's output, so that
+/// its output can be read from the blocks', which run in one shell.
+const DOCTOR_BEGINS: &str = "quickstart: the doctor block begins";
+const DOCTOR_ENDS: &str = "quickstart: the doctor block ends";
+
+/// `block` with [`DOCTOR_BEGINS`] and [`DOCTOR_ENDS`] printed around it.
+fn bracketed(block: &str) -> String {
+    let end = if block.ends_with('\n') { "" } else { "\n" };
+    format!("echo '{DOCTOR_BEGINS}'\n{block}{end}echo '{DOCTOR_ENDS}'\n")
+}
+
+/// A line as `doctor` prints one: its status, padded, and its check.
+fn doctor_line(line: &str) -> Option<(&str, &str)> {
+    let (status, rest) = line.split_once(' ')?;
+    if !["ok", "warn", "fail", "skip"].contains(&status) || !rest.starts_with(' ') {
+        return None;
+    }
+    let check = rest.split_whitespace().next()?;
+    check
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b == b'_')
+        .then_some((status, check))
+}
+
+/// The doctor block's lines in `stdout` held to what the page says for
+/// `system`: `warn` for each check the mark names there, `ok` for every
+/// other.
+fn doctor_says(doctor: &Doctor, system: &str, stdout: &str) -> Result<(), String> {
+    let block = stdout
+        .split_once(DOCTOR_BEGINS)
+        .and_then(|(_, rest)| rest.split_once(DOCTOR_ENDS))
+        .map(|(block, _)| block)
+        .ok_or("the doctor block's output was not found")?;
+    let lines: Vec<(&str, &str)> = block.lines().filter_map(doctor_line).collect();
+    if lines.is_empty() {
+        return Err("the block the page marks `doctor` prints no line of doctor's".into());
+    }
+    let warns: Vec<&str> = doctor
+        .warn
+        .iter()
+        .filter(|(named, _)| named == system)
+        .map(|(_, check)| check.as_str())
+        .collect();
+    for (status, check) in &lines {
+        let said = if warns.contains(check) { "warn" } else { "ok" };
+        if *status != said {
+            return Err(format!(
+                "doctor printed `{status}` for `{check}` on {system}, and the page says `{said}`"
+            ));
+        }
+    }
+    if let Some(check) = warns.iter().find(|w| !lines.iter().any(|(_, c)| c == *w)) {
+        return Err(format!(
+            "doctor printed no line for `{check}`, and the page says `warn` for it on {system}"
+        ));
+    }
+    Ok(())
 }
 
 /// `blocks` as one script for `bash -eE`, which names the block that fails.
@@ -758,7 +907,11 @@ fn quickstart(
     limit: Duration,
 ) -> Result<(), String> {
     let html = fs::read_to_string(page).map_err(|e| format!("{}: {e}", page.display()))?;
-    let plan = plan(&blocks(&html), secrets)?;
+    let (plan, doctor) = read(&blocks(&html), secrets)?;
+    let mut before = plan.before.clone();
+    if let Some(doctor) = &doctor {
+        before[doctor.at] = bracketed(&before[doctor.at]);
+    }
     let home = std::env::temp_dir().join(format!(
         "callgate-quickstart-{}-{}",
         std::process::id(),
@@ -781,7 +934,12 @@ fn quickstart(
         run.bash(std::slice::from_ref(&plan.install), 1)?;
         let install = began.elapsed();
         println!("quickstart: the install block took {}", seconds(install));
-        run.bash(&plan.before, 2)?;
+        let printed = run.bash(&before, 2)?;
+        if let Some(doctor) = &doctor {
+            let system = system()?;
+            doctor_says(doctor, system, &printed)?;
+            println!("quickstart: doctor printed what the page says on {system}");
+        }
         client_call(&home)?;
         let answered = began.elapsed();
         println!(
@@ -836,6 +994,55 @@ mod tests {
                 block(Some("client"), "callgate runs list\n"),
             ]
         );
+    }
+
+    /// #733 (8213041330): the block the `doctor` mark names is kept, in
+    /// its place.
+    #[test]
+    fn dx_003_the_plan_keeps_the_block_the_doctor_mark_names() {
+        let page = [
+            block(None, "install"),
+            block(Some("doctor macos=warn:sandbox"), "check"),
+            block(Some("client"), "runs"),
+        ];
+        let plan = plan(&page, "file").expect("a plan");
+        assert_eq!(plan.before, ["check"]);
+    }
+
+    #[test]
+    fn dx_003_the_plan_refuses_a_doctor_mark_it_cannot_read() {
+        for mark in [
+            "doctor windows=warn:sandbox",
+            "doctor macos=fail:sandbox",
+            "doctor macos=warn:",
+            "doctor macos=warn:Sandbox",
+            "doctor macos=sandbox",
+            "doctor macos=warn:sandbox macos=warn:policy",
+            "doctor macos=warn:sandbox,warn:sandbox",
+        ] {
+            let page = [
+                block(None, "install"),
+                block(Some(mark), "check"),
+                block(Some("client"), "runs"),
+            ];
+            let error = plan(&page, "file").expect_err(mark);
+            assert!(error.contains("the doctor mark"), "{mark}: {error}");
+        }
+        let twice = [
+            block(None, "install"),
+            block(Some("doctor"), "check"),
+            block(Some("doctor"), "check again"),
+            block(Some("client"), "runs"),
+        ];
+        let error = plan(&twice, "file").expect_err("twice");
+        assert!(error.contains("the doctor mark twice"), "{error}");
+        let late = [
+            block(None, "install"),
+            block(Some("client"), "runs"),
+            block(Some("doctor"), "check"),
+        ];
+        let error = plan(&late, "file").expect_err("after the call");
+        assert!(error.contains("the doctor mark after"), "{error}");
     }
 
     #[test]
