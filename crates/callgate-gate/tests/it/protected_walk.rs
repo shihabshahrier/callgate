@@ -98,7 +98,9 @@ fn gat_002_rule_5_a_path_behind_a_separator_is_read_whole() {
 /// NUL or U+180E, or with VT, FF, CR, LF, a tab or U+2028 inside a folder
 /// name that a later `..` takes off, is read: the delimiters of no reader
 /// matter. Relative paths after them are read in the form that keeps
-/// control characters.
+/// control characters. A component that begins like a protected
+/// directory's last component and holds it again after a start is read
+/// from that start (`x/state&state` from `/p`).
 #[test]
 fn gat_002_rule_5_a_path_after_any_delimiter_is_read() {
     let mut named = Vec::new();
@@ -139,6 +141,12 @@ fn gat_002_rule_5_a_path_after_any_delimiter_is_read() {
         "/p",
         &relative,
         &texts(&["rm\u{1c}notes", "rm\u{feff}notes/x"]),
+    );
+    judged(
+        &from("/p"),
+        "/p",
+        &texts(&["x/state&state", "x/state+state"]),
+        &texts(&["x/state&notes", "x/state&stately"]),
     );
 }
 
