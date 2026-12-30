@@ -1541,31 +1541,44 @@ mod tests {
     }
 
     /// A file deleted right after a poll's stamp of it, and written again
-    /// once that poll's read has failed (rule 1 of 8233327618): the new file
-    /// was never read, so it is a change like any other. The mutant: the
-    /// path's stamp after the failed read kept as the stamp of what was read.
+    /// once that poll's read has failed (rule 1 of 8233327618), in a read
+    /// that compares bytes and in the one after a settle: the new file was
+    /// never read, so it is a change like any other. The mutant: the path's
+    /// stamp after the failed read kept as the stamp of what was read. In the
+    /// 2 s of comparing bytes a later poll can still find the file by its
+    /// bytes; after a settle none does (8236652039).
     #[test]
     fn gat_009_a_file_written_again_after_its_read_failed_is_read() {
-        let dir = tempfile::tempdir().expect("a directory");
-        let main = dir.path().join("callgate.toml");
-        let (start, holder) = started(&main, &config("a", "allow"));
-        let t0 = Instant::now();
-        let mut watch = watching(start, Box::new(FileSystem), &holder, t0);
-        let text = config("b", "deny");
-        let (path, new) = (main.clone(), text.clone());
-        watch.stamps = WritesAtStamps::boxed(move |nth, taken| match (nth, taken) {
-            (1, true) => std::fs::remove_file(&path).expect("delete"),
-            (2, false) => std::fs::write(&path, &new).expect("write again"),
-            _ => {}
-        });
-        // In the 2 s of comparing bytes, so this poll reads.
-        watch.poll(&holder, t0 + SETTLE + POLL);
-        polled_on(&mut watch, &holder, t0 + SETTLE + POLL * 2);
-        assert_eq!(
-            holder.policy().hash(),
-            hash_of(&main, &text),
-            "the new file was taken as read"
-        );
+        for held in ["comparing bytes", "after a settle"] {
+            let dir = tempfile::tempdir().expect("a directory");
+            let main = dir.path().join("callgate.toml");
+            let (start, holder) = started(&main, &config("a", "allow"));
+            let t0 = Instant::now();
+            let mut watch = watching(start, Box::new(FileSystem), &holder, t0);
+            let at = if held == "comparing bytes" {
+                t0 + SETTLE + POLL
+            } else {
+                let at = t0 + Duration::from_secs(60);
+                saved(&main, &config("c", "deny"));
+                watch.poll(&holder, at);
+                at + SETTLE
+            };
+            let text = config("b", "deny");
+            let (path, new) = (main.clone(), text.clone());
+            watch.stamps = WritesAtStamps::boxed(move |nth, taken| match (nth, taken) {
+                (1, true) => std::fs::remove_file(&path).expect("delete"),
+                (2, false) => std::fs::write(&path, &new).expect("write again"),
+                _ => {}
+            });
+            // This poll reads, and finds no file.
+            watch.poll(&holder, at);
+            polled_on(&mut watch, &holder, at + POLL);
+            assert_eq!(
+                holder.policy().hash(),
+                hash_of(&main, &text),
+                "{held}: the new file was taken as read"
+            );
+        }
     }
 
     /// A write that begins between a poll's stamps and its read (finding 2
