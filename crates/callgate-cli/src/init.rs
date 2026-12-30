@@ -1168,6 +1168,8 @@ fn bearer_token(value: &str) -> Option<String> {
 #[derive(Default)]
 struct Names {
     used: BTreeSet<String>,
+    /// The candidates tried, for the rows that count them.
+    tries: u64,
     /// The client file whose values are being held as secrets, and their
     /// bytes so far (CON-002): `None` outside a file.
     held: Option<(PathBuf, u64)>,
@@ -1178,6 +1180,7 @@ impl Names {
     fn claim(&mut self, base: &str) -> String {
         let mut n = 1;
         loop {
+            self.tries += 1;
             let candidate = if n == 1 {
                 base.to_owned()
             } else {
