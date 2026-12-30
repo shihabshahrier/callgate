@@ -117,12 +117,13 @@ commands:
                                          cargo-cyclonedx, cut to what cargo tree resolves
   release digests <file>…                the SHA-256 digest and the name of each file
   release collect --version <version> --from <dir> --digests <file> --out <dir>
-                                         take the files the build's jobs uploaded, each
+                                         take the files the other jobs uploaded, each
                                          with the digest its job recorded, into a
                                          directory for each registry
-  release sums --version <version> --files <dir>
+  release sums --version <version> --files <dir> --digests <file>
                                          the SHA256SUMS of those directories; fails when
-                                         a file is missing or on no list
+                                         a file is missing, on no list, or not the one
+                                         its job recorded
   release publish crates-io|npm|github <options>
   release stage pypi <options> --out <dir>
   release confirm <registry> <options>
