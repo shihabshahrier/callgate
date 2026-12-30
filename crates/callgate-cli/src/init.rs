@@ -3135,7 +3135,10 @@ mod tests {
     /// what it prints (`escape::line`, `escape::json`). No other file of
     /// `init` writes to stdout or stderr, so text from a client file cannot
     /// reach the terminal by another way. A line that names a way to print
-    /// fails this row whatever it prints.
+    /// fails this row whatever it prints. Its edge is an allow list: `init`'s
+    /// code may name, of the CLI outside `init`, only `crate::escape`,
+    /// `crate::runtime`, and `Output`, `block_on` and `codes` in its `use`;
+    /// any other fails it, until someone has decided that it does not print.
     #[test]
     fn con_002_init_prints_only_through_its_printer() {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -3145,6 +3148,9 @@ mod tests {
         for entry in std::fs::read_dir(src.join("init")).expect("src/init") {
             files.push(entry.expect("an entry").path());
         }
+        // What `init`'s code may name of the CLI outside `init`.
+        const PATHS: [&str; 2] = ["crate::escape::", "crate::runtime::"];
+        const USED: [&str; 3] = ["Output", "block_on", "codes"];
         let ways = [
             "outln!",
             "errln!",
@@ -3163,14 +3169,37 @@ mod tests {
             // user's terminal, and name the ways to print themselves.
             let code_end = text.find("#[cfg(test)]\nmod tests {").unwrap_or(text.len());
             for (number, line) in text[..code_end].lines().enumerate() {
-                let code = line.split("//").next().unwrap_or_default();
+                // The code before a comment; a line with a `"` before its
+                // first `//` (`"https://…"`) is read whole.
+                let code = match line.find("//") {
+                    Some(at) if !line[..at].contains('"') => &line[..at],
+                    _ => line,
+                };
+                let at = format!("{}:{}: {}", file.display(), number + 1, line.trim());
                 if ways.iter().any(|way| code.contains(way)) {
-                    found.push(format!(
-                        "{}:{}: {}",
-                        file.display(),
-                        number + 1,
-                        line.trim()
-                    ));
+                    found.push(at.clone());
+                }
+                for (start, _) in code.match_indices("crate::") {
+                    let rest = &code[start..];
+                    let allowed = if let Some(names) = rest.strip_prefix("crate::{") {
+                        names
+                            .split('}')
+                            .next()
+                            .unwrap_or_default()
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|name| !name.is_empty())
+                            .all(|name| USED.contains(&name))
+                    } else {
+                        PATHS.iter().any(|path| rest.starts_with(path))
+                    };
+                    if !allowed {
+                        found.push(format!(
+                            "{at}\n  names more of the CLI outside init than this row allows: \
+                             decide first whether it prints, and add it to the row's list only \
+                             if it does not"
+                        ));
+                    }
                 }
             }
         }
