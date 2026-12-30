@@ -35,6 +35,9 @@ pub use dispatcher::{
 };
 pub use error::DispatchError;
 pub use finite::parsed_refusal;
+// TRU-003's message fuzz targets check that a refusal holds what it says (#756).
+#[doc(hidden)]
+pub use finite::{RefusalStep, parsed_refusal_step, refusal_holds};
 pub use front::{
     CONVERSATION_HEADER, CONVERSATION_META_KEY, CallContext, ClientAsk, Conversation,
     ConversationSource, FrontEnd, FrontEndError, HTTP_PATH, HttpFrontEnd, InputSender,
