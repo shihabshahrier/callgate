@@ -48,7 +48,7 @@ def _attempt(tmp_path, monkeypatch, files, does, *, looks: bool) -> tuple[Any, d
     watched = files["callgate"].parent
 
     class Real(_Probes):
-        ProbeError, ProbeStopped, Mark = probes.ProbeError, probes.ProbeStopped, probes.Mark
+        ProbeError, ProbeStopped = probes.ProbeError, probes.ProbeStopped
         snapshot = staticmethod(probes.snapshot)
 
         def __init__(self) -> None:
@@ -75,7 +75,6 @@ def _attempt(tmp_path, monkeypatch, files, does, *, looks: bool) -> tuple[Any, d
 
     real.ProcessScan = looking  # type: ignore[method-assign]
     monkeypatch.setattr(runner_module, "probes", real)
-    monkeypatch.setattr(runner_module, "snapshot", probes.snapshot)
     monkeypatch.setattr(runner_module, "WATCHED", (watched,))
     monkeypatch.setattr(round_, "journal", journal)
     directory = round_.results / CASE.id / ("model-1" if looks else "fixed-1")
