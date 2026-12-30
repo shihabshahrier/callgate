@@ -8,8 +8,12 @@
 //! a writer caught between two writes is not read; then the whole set is
 //! read in one pass, each file's stamp taken on the open file before and
 //! after its bytes and on its path after them, and a stamp that moved
-//! throws the read away for the next poll. Bytes that did not change are
-//! not checked again.
+//! throws the read away for the next poll, as does any file's stamp that
+//! moved before the pass ended. A file system whose times are
+//! coarse (FAT keeps 2 s, HFS+ 1 s) can hide a second write of the same
+//! size in the same tick: so for 2 s after a read that a change prompted,
+//! or that found new bytes, the files are read at each poll and compared
+//! by content. Bytes that did not change are not checked again.
 //!
 //! What reloads is `[policy]`, `[[rule]]`, `[[label]]`, `[label_kinds]`
 //! and `include`'s list. A read that `check` refuses changes nothing and is
@@ -24,7 +28,10 @@
 //! its links lead at that read (8208998803), before a value read from it is
 //! put in force; they never shrink while `serve` runs.
 //!
-//! The thread ends when `serve` stops.
+//! An error or a panic inside one poll is logged at `error`, and the next
+//! poll runs: a reload that stops without a word would leave an operator's
+//! tightened policy unapplied (A2 of the ruling on #697). The thread ends
+//! when `serve` stops.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read as _};
@@ -45,6 +52,9 @@ use crate::protected::Protected;
 const POLL: Duration = Duration::from_millis(100);
 /// How long every stamp must stand still before a change is read.
 const SETTLE: Duration = Duration::from_millis(300);
+/// How long after a read the files are compared by content at each poll:
+/// the coarsest file-system time (FAT's) a second write can hide in.
+const RACY: Duration = Duration::from_secs(2);
 /// The top-level keys a reload applies; every other key needs a restart.
 const RELOADS: [&str; 5] = ["include", "label", "label_kinds", "policy", "rule"];
 
@@ -238,6 +248,9 @@ struct Watch {
     last_read: Option<Vec<(PathBuf, Vec<u8>)>>,
     /// Stamps that differ from `files`, and since when they stand.
     pending: Option<(Vec<Option<Stamp>>, Instant)>,
+    /// Until when the files are read at each poll and compared by content,
+    /// for a second write their stamps cannot show.
+    racy_until: Option<Instant>,
     /// Every file an `include` has named since `serve` started.
     named: BTreeSet<PathBuf>,
     /// Everywhere a file the policy was read from has led since `serve`
@@ -270,6 +283,7 @@ impl Watch {
             started_sections,
             files,
             pending: None,
+            racy_until: None,
             named,
             read_from: start.read_from.clone(),
             generation: 0,
@@ -280,7 +294,8 @@ impl Watch {
     }
 
     /// One poll at `now`: the stamps, and a read when they have stood
-    /// still for [`SETTLE`] after a change.
+    /// still for [`SETTLE`] after a change, or while a second write may
+    /// hide.
     fn poll(&mut self, target: &dyn Target, now: Instant) {
         let stamps: Vec<Option<Stamp>> = self
             .files
@@ -290,11 +305,14 @@ impl Watch {
         let read: Vec<Option<Stamp>> = self.files.iter().map(|(_, stamp)| *stamp).collect();
         if stamps == read {
             self.pending = None;
+            if self.racy_until.is_some_and(|until| now < until) {
+                self.read(target, now, false);
+            }
             return;
         }
         match &self.pending {
             Some((pending, since)) if *pending == stamps && now >= *since + SETTLE => {
-                self.read(target);
+                self.read(target, now, true);
             }
             Some((pending, _)) if *pending == stamps => {}
             _ => self.pending = Some((stamps, now)),
@@ -302,8 +320,9 @@ impl Watch {
     }
 
     /// Reads the main file and every file it includes, and puts what they
-    /// say in force if `check` accepts it and it changed.
-    fn read(&mut self, target: &dyn Target) {
+    /// say in force if `check` accepts it and it changed. `prompted`: the
+    /// stamps changed since the last read.
+    fn read(&mut self, target: &dyn Target, now: Instant, prompted: bool) {
         let main = self.start.main.clone();
         let stamps = self.stamps.as_ref();
         let Whole {
@@ -324,6 +343,7 @@ impl Watch {
                 }
                 self.files = vec![(main.clone(), stamps.of_path(&main))];
                 self.pending = None;
+                self.racy_until = None;
                 return;
             }
         };
@@ -367,6 +387,9 @@ impl Watch {
                 .collect();
             self.files = files;
             self.pending = None;
+            if prompted {
+                self.racy_until = Some(now + RACY);
+            }
             self.protect(target, led, Vec::new());
             return;
         }
@@ -396,6 +419,14 @@ impl Watch {
                 }
             }
         });
+        // The set was read together only if no file's stamp moved before
+        // the pass ended: a writer that changed the main file and then an
+        // included one while the pass read them leaves a pair that was
+        // never on disk at once.
+        moved = moved
+            || files
+                .iter()
+                .any(|(path, stamp)| stamps.of_path(path) != *stamp);
         // A file an `include` names is protected from the first read that
         // names it, whether or not the read is accepted; so is each file a
         // whole pass was read from, as its links led (8208998803), before
@@ -408,6 +439,7 @@ impl Watch {
         self.protect(target, led, named);
         self.files = files;
         self.pending = None;
+        self.racy_until = Some(now + RACY);
         self.last_read = Some(sources.clone());
         match loaded {
             Err(diagnostics) => {
@@ -606,12 +638,46 @@ fn spawn_with<T: Target + Send + Sync + 'static>(
                 let Some(target) = target.upgrade() else {
                     break;
                 };
-                watch.poll(target.as_ref(), began);
+                let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    panic_if_asked();
+                    watch.poll(target.as_ref(), began);
+                }));
                 drop(target);
+                if let Err(panic) = polled {
+                    let what = panic
+                        .downcast_ref::<&str>()
+                        .map(|text| (*text).to_owned())
+                        .or_else(|| panic.downcast_ref::<String>().cloned())
+                        .unwrap_or_default();
+                    tracing::error!(
+                        panic = %what,
+                        "a poll of the policy files failed; the next poll runs"
+                    );
+                }
                 std::thread::sleep(POLL.saturating_sub(began.elapsed()));
             }
         })
 }
+
+/// The test stage `reload_panic` (test-hooks builds only), for the row of
+/// a panic inside a poll (8208998803): with
+/// `CALLGATE_TEST_STORE=hold:<stages>:<dir>` naming it, the first poll that
+/// finds `<dir>/reload_panic-go` removes it, writes
+/// `<dir>/reload_panic-held` and panics, as a fault inside a poll would.
+#[cfg(feature = "test-hooks")]
+fn panic_if_asked() {
+    let Some(dir) = crate::approvals::terminal::asked_to_hold("reload_panic") else {
+        return;
+    };
+    if std::fs::remove_file(dir.join("reload_panic-go")).is_ok() {
+        let _ = std::fs::write(dir.join("reload_panic-held"), b"");
+        panic!("the test stage reload_panic");
+    }
+}
+
+#[cfg(not(feature = "test-hooks"))]
+fn panic_if_asked() {}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Mutex, RwLock};
