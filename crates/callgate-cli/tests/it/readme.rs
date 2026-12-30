@@ -1001,3 +1001,18 @@ fn dx_003_the_runner_and_the_readme_rows_hold_doctor_to_the_same_six_checks() {
         "the runner's DOCTOR_CHECKS and these rows' CHECKS"
     );
 }
+
+/// #733 (8214176345, point 1): a `doctor` mark that names a check `doctor`
+/// does not have fails the README rows, on every system.
+#[test]
+fn dx_003_a_readme_doctor_mark_naming_a_check_doctor_does_not_have_fails() {
+    for system in ["linux", "macos"] {
+        let block = Block {
+            lang: "sh".to_owned(),
+            lines: vec!["callgate doctor".to_owned()],
+            mark: Some("doctor macos=warn:sandbx".to_owned()),
+        };
+        let read = std::panic::catch_unwind(|| doctor_warns(&block, system));
+        assert!(read.is_err(), "the mark's `sandbx` was taken on {system}");
+    }
+}

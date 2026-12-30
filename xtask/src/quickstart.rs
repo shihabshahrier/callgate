@@ -1064,6 +1064,43 @@ mod tests {
         assert_eq!(plan.before, ["check"]);
     }
 
+    /// #733 (8214176345, point 1): a check the mark names is one of
+    /// doctor's six, on every system, before any block runs.
+    #[test]
+    fn dx_003_the_plan_refuses_a_doctor_mark_naming_a_check_doctor_does_not_have() {
+        for mark in ["doctor macos=warn:sandbx", "doctor linux=warn:sandbx"] {
+            let page = [
+                block(None, "install"),
+                block(Some(mark), "check"),
+                block(Some("client"), "runs"),
+            ];
+            let error = plan(&page, "file").expect_err(mark);
+            assert!(
+                error.contains("not one of doctor's six checks"),
+                "{mark}: {error}"
+            );
+        }
+    }
+
+    /// #733 (8214176345, point 2): an unmarked block with the word doctor
+    /// anywhere in its text is refused, however `callgate` is started.
+    #[test]
+    fn dx_003_the_plan_refuses_an_unmarked_block_that_names_doctor_anywhere() {
+        for code in [
+            "x && callgate doctor\n",
+            "npx callgate doctor\n",
+            "uvx --from callgate-mcp callgate doctor\n",
+        ] {
+            let page = [
+                block(None, "install"),
+                block(None, code),
+                block(Some("client"), "runs"),
+            ];
+            let error = plan(&page, "file").expect_err(code);
+            assert!(error.contains("without the doctor mark"), "{code}: {error}");
+        }
+    }
+
     /// #733 (8213893075, point 3).
     #[test]
     fn dx_003_the_plan_refuses_a_page_that_runs_doctor_without_the_mark() {
