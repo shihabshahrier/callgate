@@ -119,7 +119,11 @@ impl Numeric {
 /// total length, where the crate's DFA, which it picks for small sets,
 /// takes time in about the square of a repetitive value's length. One too
 /// large for a contiguous NFA's state ids is built as a non-contiguous NFA,
-/// also linear. The kind changes how matches are found, never which.
+/// also linear: aho-corasick 1.1's docs (`nfa::contiguous`) give a contiguous
+/// NFA a smaller limit on its states than a non-contiguous one (ids up to
+/// `i32::MAX - 1`), and say not to expect it under about a million patterns,
+/// far past what callgate holds; no row reaches it. The kind changes how
+/// matches are found, never which.
 fn automaton(texts: &[String]) -> AhoCorasick {
     let build = |kind| {
         AhoCorasick::builder()
