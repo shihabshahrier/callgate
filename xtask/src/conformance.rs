@@ -20,6 +20,14 @@ const REVISIONS: [&str; 2] = ["2025-11-25", "2026-07-28"];
 /// A scenario's time limit, in milliseconds.
 const SCENARIO_TIMEOUT_MS: &str = "30000";
 
+/// The Node.js major the suite needs: the highest `engines.node` floor of
+/// the packages `tests/mcp-conformance/package-lock.json`'s root entry
+/// depends on (the everything server 2.1.0 asks for `>=24`). The xtask
+/// refuses an older Node before it installs anything, and `ci.yml`'s build
+/// job installs this major; a row ties each of the two to the other and to
+/// the lock (ruling 8207453084 on #748).
+const NODE_MAJOR: u32 = 24;
+
 pub(crate) fn run(root: &Path) -> ExitCode {
     match run_suite(root) {
         Ok(true) => {
@@ -36,12 +44,8 @@ pub(crate) fn run(root: &Path) -> ExitCode {
 
 fn run_suite(root: &Path) -> Result<bool, String> {
     let suite = root.join("tests/mcp-conformance");
-    step(
-        Command::new("npm")
-            .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
-            .current_dir(&suite),
-        "npm ci in tests/mcp-conformance",
-    )?;
+    let node = which("node")?;
+    install(&suite, &node, &mut Command::new("npm"))?;
     let built = build_binaries(Path::new(env!("CARGO")), root)?;
 
     let work = root.join("target/mcp-conformance");
@@ -49,7 +53,6 @@ fn run_suite(root: &Path) -> Result<bool, String> {
     std::fs::create_dir_all(&config_dir).map_err(|e| format!("{}: {e}", config_dir.display()))?;
     let everything =
         suite.join("node_modules/@modelcontextprotocol/server-everything/dist/index.js");
-    let node = which("node")?;
     std::fs::write(
         config_dir.join("callgate.toml"),
         config(&node, &everything, &config_dir.join("journal.db")),
@@ -83,6 +86,46 @@ fn run_suite(root: &Path) -> Result<bool, String> {
     }
     serve.stop();
     Ok(passed)
+}
+
+/// Installs the suite in `suite` with `npm` (`npm ci`, no install
+/// scripts), once `node` is at least [`NODE_MAJOR`]: a suite whose own
+/// packages say they do not support the Node it runs on has not looked, and
+/// `npm ci` only warns. An older Node, or one whose version does not read,
+/// stops here with one line, before anything is installed or started.
+fn install(suite: &Path, node: &Path, npm: &mut Command) -> Result<(), String> {
+    let output = Command::new(node)
+        .arg("--version")
+        .output()
+        .map_err(|e| format!("{} --version: {e}", node.display()))?;
+    node_new_enough(&String::from_utf8_lossy(&output.stdout))?;
+    step(
+        npm.args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+            .current_dir(suite),
+        "npm ci in tests/mcp-conformance",
+    )
+}
+
+/// Whether `version`, what `node --version` prints (`v24.1.0`), has a major
+/// of at least [`NODE_MAJOR`]; else the line that says what was found and
+/// what is needed.
+fn node_new_enough(version: &str) -> Result<(), String> {
+    let found = version.trim();
+    let major = found
+        .strip_prefix('v')
+        .and_then(|rest| rest.split('.').next())
+        .and_then(|major| major.parse::<u32>().ok());
+    match major {
+        Some(major) if major >= NODE_MAJOR => Ok(()),
+        Some(_) => Err(format!(
+            "Node.js {found} is older than the {NODE_MAJOR} the suite's packages need \
+             (tests/mcp-conformance/package-lock.json); install Node.js {NODE_MAJOR} or later"
+        )),
+        None => Err(format!(
+            "`node --version` printed {found:?}, not a version; Node.js {NODE_MAJOR} or later \
+             is needed"
+        )),
+    }
 }
 
 /// Pins every tool the everything server lists, as an operator would at
@@ -283,7 +326,9 @@ fn which(program: &str) -> Result<PathBuf, String> {
         .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
         .map(|dir| dir.join(program))
         .find(|candidate| candidate.is_file())
-        .ok_or_else(|| format!("{program} is not on PATH (Node.js 20 or later is needed)"))
+        .ok_or_else(|| {
+            format!("{program} is not on PATH (Node.js {NODE_MAJOR} or later is needed)")
+        })
 }
 
 #[cfg(all(test, unix))]
@@ -579,6 +624,210 @@ mod tests {
                 ("CALLGATE_TYPECHECK".to_owned(), checker),
                 ("HOME".to_owned(), home),
             ]
+        );
+    }
+
+    /// A Node stand-in that prints `version` for `--version`, and an npm
+    /// stand-in that leaves `npm-ran` in `dir` when it runs.
+    fn node_and_npm(dir: &Path, version: &str) -> (PathBuf, PathBuf) {
+        let node = dir.join("bin/node");
+        executable(&node, &format!("#!/bin/sh\necho '{version}'\n"));
+        let npm = dir.join("bin/npm");
+        let ran = dir.join("npm-ran");
+        executable(&npm, &format!("#!/bin/sh\ntouch '{}'\n", ran.display()));
+        (node, npm)
+    }
+
+    #[test]
+    fn exp_001_an_older_node_stops_the_suite_before_npm_ci_installs_anything() {
+        let tmp = tempfile::tempdir().expect("dir");
+        let (node, npm) = node_and_npm(tmp.path(), "v22.23.3");
+        let error = install(tmp.path(), &node, &mut Command::new(&npm)).expect_err("too old");
+        assert_eq!(
+            error,
+            "Node.js v22.23.3 is older than the 24 the suite's packages need \
+             (tests/mcp-conformance/package-lock.json); install Node.js 24 or later"
+        );
+        assert!(
+            !tmp.path().join("npm-ran").exists(),
+            "npm ci ran on an older Node"
+        );
+    }
+
+    #[test]
+    fn exp_001_the_node_the_suite_needs_goes_on_to_npm_ci() {
+        let tmp = tempfile::tempdir().expect("dir");
+        let (node, npm) = node_and_npm(tmp.path(), "v24.0.0");
+        install(tmp.path(), &node, &mut Command::new(&npm)).expect("new enough");
+        assert!(tmp.path().join("npm-ran").exists(), "npm ci did not run");
+    }
+
+    #[test]
+    fn exp_001_a_node_version_is_its_major_against_the_floor() {
+        for version in ["v24.0.0", "v24.11.1\n", "v25.2.0"] {
+            assert_eq!(node_new_enough(version), Ok(()), "{version:?}");
+        }
+        for version in ["v23.11.0", "v20.19.5", "v9.0.0"] {
+            assert!(
+                node_new_enough(version)
+                    .expect_err(version)
+                    .contains("is older than the 24"),
+                "{version:?}"
+            );
+        }
+        for version in ["", "24.1.0", "vx.1.0", "node"] {
+            assert!(
+                node_new_enough(version)
+                    .expect_err(version)
+                    .contains("not a version"),
+                "{version:?}"
+            );
+        }
+    }
+
+    /// The major an `engines.node` of a form this reads asks for at least:
+    /// `>=N`, `>=N.0` or `>=N.0.0`. Any other form is an error, so a lock
+    /// whose packages start to ask for something else is read again by a
+    /// person, not skipped.
+    fn engines_floor(range: &str) -> Result<u32, String> {
+        let floor = range
+            .strip_prefix(">=")
+            .map(|rest| rest.trim_end_matches(".0.0").trim_end_matches(".0"))
+            .filter(|major| !major.is_empty() && major.bytes().all(|b| b.is_ascii_digit()));
+        floor
+            .and_then(|major| major.parse().ok())
+            .ok_or_else(|| format!("an engines.node of a form this row does not read: {range:?}"))
+    }
+
+    /// Each package `lock`'s root entry depends on, with the major its
+    /// `engines.node` asks for (`None` when it states none).
+    fn root_floors(lock: &serde_json::Value) -> Result<Vec<(String, Option<u32>)>, String> {
+        let packages = &lock["packages"];
+        let root = &packages[""];
+        let mut floors = Vec::new();
+        for kind in ["dependencies", "devDependencies", "optionalDependencies"] {
+            let Some(names) = root[kind].as_object() else {
+                continue;
+            };
+            for name in names.keys() {
+                let entry = &packages[format!("node_modules/{name}")];
+                if !entry.is_object() {
+                    return Err(format!("the lock has no entry for {name}"));
+                }
+                let floor = match &entry["engines"]["node"] {
+                    serde_json::Value::Null => None,
+                    serde_json::Value::String(range) => Some(engines_floor(range)?),
+                    other => return Err(format!("{name}'s engines.node is {other}")),
+                };
+                floors.push((name.clone(), floor));
+            }
+        }
+        Ok(floors)
+    }
+
+    /// Whether `floors` ask for no more than [`NODE_MAJOR`], and one asks
+    /// for exactly it.
+    fn floors_fit(floors: &[(String, Option<u32>)]) -> Result<(), String> {
+        if let Some((name, floor)) = floors
+            .iter()
+            .find(|(_, floor)| floor.is_some_and(|floor| floor > NODE_MAJOR))
+        {
+            return Err(format!(
+                "{name} asks for Node {floor:?}, more than {NODE_MAJOR}"
+            ));
+        }
+        if !floors.iter().any(|(_, floor)| *floor == Some(NODE_MAJOR)) {
+            return Err(format!("no package asks for Node {NODE_MAJOR}: {floors:?}"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exp_001_the_node_floor_is_the_highest_the_locks_root_packages_ask_for() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/mcp-conformance/package-lock.json");
+        let lock: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).expect("read the lock"))
+                .expect("the lock is JSON");
+        let floors = root_floors(&lock).expect("every root package's engines.node reads");
+        assert!(
+            !floors.is_empty(),
+            "the lock's root entry depends on nothing"
+        );
+        assert_eq!(floors_fit(&floors), Ok(()));
+    }
+
+    #[test]
+    fn exp_001_a_root_package_asking_for_more_or_in_another_form_fails_the_tie() {
+        let lock = |range: &str| {
+            serde_json::json!({"packages": {
+                "": {"devDependencies": {"a": "1.0.0", "b": "1.0.0"}},
+                "node_modules/a": {"engines": {"node": ">=24"}},
+                "node_modules/b": {"engines": {"node": range}},
+            }})
+        };
+        let more = root_floors(&lock(">=26")).expect("reads");
+        assert!(
+            floors_fit(&more)
+                .expect_err("asks for more")
+                .contains("b asks for Node Some(26)")
+        );
+        for range in ["^24", ">=24.1", ">= 24", ">=22 || >=24", "*"] {
+            assert!(root_floors(&lock(range)).is_err(), "{range:?} was read");
+        }
+        assert_eq!(engines_floor(">=24.0.0"), Ok(24));
+        let fewer = root_floors(&lock(">=20")).expect("reads");
+        assert_eq!(floors_fit(&fewer), Ok(()));
+    }
+
+    /// The lines of `ci.yml`'s `build` job.
+    fn build_job(ci: &str) -> Vec<&str> {
+        let mut lines = ci.lines().skip_while(|line| *line != "  build:");
+        let mut job = vec![lines.next().expect("ci.yml has a build job")];
+        job.extend(lines.take_while(|line| {
+            line.is_empty() || line.starts_with("   ") || line.trim_start().starts_with('#')
+        }));
+        job
+    }
+
+    #[test]
+    fn exp_001_the_build_job_installs_the_node_the_suite_needs_before_the_suite() {
+        let ci = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/ci.yml"),
+        )
+        .expect("read ci.yml");
+        let job = build_job(&ci);
+        let setup = job
+            .iter()
+            .position(|line| line.trim_start().starts_with("- uses: actions/setup-node@"))
+            .expect("the build job sets up Node");
+        let pinned = job[setup].trim_start()["- uses: actions/setup-node@".len()..]
+            .split(' ')
+            .next()
+            .expect("a revision");
+        assert!(
+            pinned.len() == 40 && pinned.bytes().all(|b| b.is_ascii_hexdigit()),
+            "setup-node is pinned by a full commit SHA: {pinned}"
+        );
+        let suite = job
+            .iter()
+            .position(|line| line.trim() == "run: cargo xtask mcp-conformance")
+            .expect("the build job runs the suite");
+        assert!(setup < suite, "Node is set up after the suite runs");
+        // The step's own lines: up to the next step.
+        let step: Vec<&str> = job[setup + 1..]
+            .iter()
+            .take_while(|line| !line.trim_start().starts_with("- "))
+            .map(|line| line.trim())
+            .collect();
+        assert!(
+            step.contains(&format!("node-version: {NODE_MAJOR}").as_str()),
+            "{step:?}"
+        );
+        assert!(step.contains(&"package-manager-cache: false"), "{step:?}");
+        assert!(
+            !step.iter().any(|line| line.starts_with("cache:")),
+            "{step:?}"
         );
     }
 }

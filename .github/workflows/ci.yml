@@ -120,6 +120,15 @@ jobs:
       # same paths, and the harness tests run the build that ships.
       - name: Pack the binaries the harness tests start
         run: tar -cf callgate-binaries.tar -C target/debug callgate callgate-worker callgate-schema-worker callgate-typecheck
+      # The Node the conformance suite's packages ask for (`engines.node` in
+      # its lock), which the runner image need not have: `NODE_MAJOR` in
+      # xtask/src/conformance.rs, which refuses an older one, and a row ties
+      # this `node-version` to it (#738, ruling 8207453084). No cache input
+      # and the package-manager cache off, so nothing is restored into the job.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
       # The official MCP conformance suite against `callgate serve`, on both
       # protocol revisions, before the archive's build turns the test hooks on
       # (#738). Its own build of callgate asks for a subset of the binaries
