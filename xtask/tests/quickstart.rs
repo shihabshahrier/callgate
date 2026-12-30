@@ -642,3 +642,17 @@ fn dx_003_the_quickstart_fails_when_the_doctor_block_prints_no_doctor_line() {
     let run = quickstart(dir.path(), &html, &["--secrets", "file"]);
     fails(&run, "prints no line of doctor's");
 }
+
+#[test]
+fn dx_003_the_quickstart_fails_when_a_check_the_page_says_warns_prints_no_line() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let (this, _) = systems();
+    let printed: String = doctor_prints("ok")
+        .lines()
+        .filter(|line| !line.contains("sandbox"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let html = doctor_page(dir.path(), &format!("doctor {this}=warn:sandbox"), &printed);
+    let run = quickstart(dir.path(), &html, &["--secrets", "file"]);
+    fails(&run, "doctor printed no line for `sandbox`");
+}
