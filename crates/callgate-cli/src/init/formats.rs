@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::Path;
 
+use callgate::client_files::yaml::{self, MAX_DEPTH, YAML_SERVERS, YamlFile, YamlShape};
 use callgate::client_files::{self, JsonSection, TOML_SERVERS, TomlEntry, TomlShape};
 use serde_json::{Map, Value};
 use toml::de::{DeTable, DeValue};
@@ -33,6 +34,8 @@ pub(super) struct Loaded {
     pub(super) json: Value,
     /// TOML only: where its server entries are.
     pub(super) entries: Vec<TomlEntry>,
+    /// goose's YAML only: its entries, and the hash of the rest.
+    pub(super) yaml: Option<YamlFile>,
 }
 
 /// `bytes`, the file at `path`, read as `format`. A file that is not
@@ -55,6 +58,7 @@ pub(super) fn load(path: &Path, format: Format, bytes: &[u8]) -> Result<Loaded, 
                 text,
                 json,
                 entries: Vec::new(),
+                yaml: None,
             })
         }
         Format::Jsonc => {
@@ -70,6 +74,7 @@ pub(super) fn load(path: &Path, format: Format, bytes: &[u8]) -> Result<Loaded, 
                 blanked,
                 json,
                 entries: Vec::new(),
+                yaml: None,
             })
         }
         Format::Toml => {
@@ -104,8 +109,102 @@ pub(super) fn load(path: &Path, format: Format, bytes: &[u8]) -> Result<Loaded, 
                 text,
                 json,
                 entries,
+                yaml: None,
             })
         }
+        Format::Yaml => {
+            refuse_byte_order_mark(path, bytes, "YAML")?;
+            let text = utf8()?;
+            let file = yaml::yaml_file(&text)
+                .map_err(|shape| Failure::client_file(yaml_shape(path, &shape)))?;
+            // The servers, as JSON, for reading them by the shared rules.
+            let servers: Map<String, Value> = file
+                .entries
+                .iter()
+                .map(|entry| (entry.name.clone(), entry.value.clone()))
+                .collect();
+            let json = serde_json::json!({ YAML_SERVERS: servers });
+            Ok(Loaded {
+                blanked: text.clone(),
+                text,
+                json,
+                entries: Vec::new(),
+                yaml: Some(file),
+            })
+        }
+    }
+}
+
+/// Why goose's file at `path` cannot be read, or edited by its spans, in
+/// words that name a line or a server, never a value.
+pub(super) fn yaml_shape(path: &Path, shape: &YamlShape) -> String {
+    let shown = path.display();
+    match shape {
+        YamlShape::NotYaml { line, column } => {
+            format!("{shown} is not valid YAML (line {line}, column {column})")
+        }
+        YamlShape::Documents => format!(
+            "{shown} holds more than one YAML document (`---`); goose reads one, and callgate \
+             init does not edit such a file"
+        ),
+        YamlShape::RootNotMapping => {
+            format!("{shown} is not a YAML mapping of settings at its top level")
+        }
+        YamlShape::ServersNotMapping => format!(
+            "{shown}: `{YAML_SERVERS}` is not a mapping of servers, so callgate init cannot read \
+             its servers; fix it or remove it"
+        ),
+        YamlShape::FlowServers => format!(
+            "{shown} writes `{YAML_SERVERS}` in flow style (`{{…}}`); callgate init edits \
+             servers only written as a block mapping, one entry under each id, so write them so \
+             and run it again"
+        ),
+        YamlShape::Anchor => format!(
+            "{shown} puts a YAML anchor (`&`) on or inside `{YAML_SERVERS}`, which callgate init \
+             does not edit; remove it and run it again"
+        ),
+        YamlShape::Alias { line } => format!(
+            "{shown} uses a YAML alias (`*`, line {line}), and callgate init does not edit a file \
+             that uses YAML aliases; its servers can be moved into callgate.toml by hand"
+        ),
+        YamlShape::Tag => format!(
+            "{shown} puts a YAML tag (`!`) on or inside `{YAML_SERVERS}`, which callgate init \
+             does not edit; remove it and run it again"
+        ),
+        YamlShape::NotBlockEntry(name) => format!(
+            "{shown}: server `{name}` is not written as a block mapping (one field on each \
+             line); callgate init edits only those, so write it so and run it again"
+        ),
+        YamlShape::ComplexKey => format!(
+            "{shown} has a key that is a list or a mapping, which callgate init does not read"
+        ),
+        YamlShape::KeyNotText => format!(
+            "{shown} has a key under `{YAML_SERVERS}` that is not text (null, a boolean or a \
+             number), which goose does not read as a server's or a field's name; quote it or \
+             remove it"
+        ),
+        YamlShape::RepeatedKey { line } => format!(
+            "{shown} gives a key twice in one mapping (line {line}); a YAML reader may keep \
+             either one, so callgate init does not read the file"
+        ),
+        YamlShape::TooDeep => format!(
+            "{shown} nests lists and mappings deeper than {MAX_DEPTH} levels, which callgate \
+             init does not read"
+        ),
+        YamlShape::Lines(name) => format!(
+            "{shown}: the lines of server `{name}` cannot be told apart from what is around it \
+             (each entry's key starts its line, all at one indentation; each line of an entry \
+             is indented deeper than its key; and each line ends with a line feed or CR LF, \
+             never a carriage return alone, which YAML reads as a line break), so callgate init \
+             left the file as it is; fix the indentation or the line endings and run it again"
+        ),
+        YamlShape::LineBreak { line, mark } => format!(
+            "{shown} holds U+{:04X} on line {line}, which goose's YAML reader takes as a line \
+             break and callgate init's does not, so the two would not agree where a line, a \
+             comment or a server ends; callgate init left the file as it is; replace it with a \
+             line feed or a space and run it again",
+            u32::from(*mark)
+        ),
     }
 }
 
@@ -261,9 +360,31 @@ fn canonical_root(root: &DeTable<'_>, drop: &BTreeSet<String>, add: &[(String, S
 }
 
 /// The hash of the servers object at `keys` of `loaded`, by its values, or
-/// `None` when it is not there.
-pub(super) fn section_hash_of(loaded: &Loaded, format: Format, keys: &[String]) -> Option<String> {
+/// `None` when it is not there. For goose's YAML, only the entries named in
+/// `removed` and callgate's own, by their exact lines in file order: a kept
+/// entry is outside the servers, and may change (8113532998, ruling 2).
+pub(super) fn section_hash_of(
+    loaded: &Loaded,
+    format: Format,
+    keys: &[String],
+    removed: &BTreeSet<String>,
+) -> Option<String> {
     match format {
+        Format::Yaml => {
+            let file = loaded.yaml.as_ref()?;
+            let mut text = String::new();
+            for entry in &file.entries {
+                if entry.name == ENTRY || removed.contains(&entry.name) {
+                    let _ = writeln!(
+                        text,
+                        "{}:{}",
+                        Value::String(entry.name.clone()),
+                        Value::String(loaded.text.get(entry.span.clone())?.to_owned())
+                    );
+                }
+            }
+            Some(hex_sha256(&text))
+        }
         Format::Json | Format::Jsonc => value_at(&loaded.json, keys).map(section_hash),
         Format::Toml => {
             let root = DeTable::parse(&loaded.text).ok()?;
@@ -327,8 +448,53 @@ fn load_values(path: &Path, format: Format, bytes: &[u8]) -> Result<Value, Failu
             })?;
             Ok(table_json(root.get_ref()))
         }
+        Format::Yaml => {
+            let text = std::str::from_utf8(bytes)
+                .map_err(|_| Failure::client_file(format!("{} is not UTF-8", path.display())))?;
+            let names = yaml::yaml_servers(text)
+                .map_err(|shape| Failure::client_file(yaml_shape(path, &shape)))?;
+            let servers: Map<String, Value> =
+                names.into_iter().map(|name| (name, Value::Null)).collect();
+            Ok(serde_json::json!({ YAML_SERVERS: servers }))
+        }
         _ => load(path, format, bytes).map(|loaded| loaded.json),
     }
+}
+
+/// The ids of the extensions in one of goose's other layers at `path`
+/// (8113532998, ruling 4), written in any shape: `Ok(None)` when the file
+/// does not exist, and the reason, as the warning's words, when it cannot
+/// be read or is past the bounds.
+pub(super) fn goose_layer_ids(path: &Path) -> Result<Option<Vec<String>>, String> {
+    let bytes = match super::read_bytes(path) {
+        Ok(None) => return Ok(None),
+        Ok(Some(bytes)) => bytes,
+        Err(failure) => return Err(failure.message),
+    };
+    let shown = path.display();
+    if bytes.starts_with("\u{feff}".as_bytes()) {
+        return Err(format!(
+            "{shown} starts with a byte order mark, which callgate init does not read"
+        ));
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| format!("{shown} is not UTF-8"))?;
+    let names = yaml::yaml_servers(text).map_err(|shape| match shape {
+        // A layer is not edited, so its reason names the character and its
+        // line, without a fix to run again (8174381135, point 1).
+        YamlShape::LineBreak { line, mark } => format!(
+            "{shown} holds U+{:04X} on line {line}, which goose's YAML reader takes as a line \
+             break and callgate init's does not, so the two would not agree on its servers",
+            u32::from(mark)
+        ),
+        shape => yaml_shape(path, &shape),
+    })?;
+    if names.len() > super::MAX_SERVERS {
+        return Err(format!(
+            "{shown} holds more than {} servers, past what callgate init reads",
+            super::MAX_SERVERS
+        ));
+    }
+    Ok(Some(names))
 }
 
 /// The callgate entry as TOML: `[mcp_servers.callgate]` with its command
@@ -416,6 +582,76 @@ pub(super) fn rewired(
             check_toml(path, &spliced.text, &expected)?;
             Ok(spliced.text)
         }
+        Format::Yaml => {
+            let file = loaded.yaml.as_ref().ok_or_else(|| not_exact(path))?;
+            let removed: BTreeSet<String> = cuts
+                .iter()
+                .flat_map(|cut| cut.removed.iter().cloned())
+                .collect();
+            let text = yaml_entry_text(&loaded.text, file, &removed, entry);
+            let spliced =
+                client_files::yaml::splice_yaml(&loaded.text, &file.entries, &removed, &text)
+                    .ok_or_else(|| not_exact(path))?;
+            let mut expected: Vec<(String, Value)> = file
+                .entries
+                .iter()
+                .filter(|kept| !removed.contains(&kept.name))
+                .map(|kept| (kept.name.clone(), kept.value.clone()))
+                .collect();
+            expected.push((ENTRY.to_owned(), entry.clone()));
+            check_yaml(path, &spliced.text, &file.outside, expected)?;
+            Ok(spliced.text)
+        }
+    }
+}
+
+/// The text of the entry `entry` (`name`, `cmd` and `args`) in goose's file
+/// `text`, at its entries' indentation, its fields as deep under it as the
+/// first removed entry's.
+fn yaml_entry_text(
+    text: &str,
+    file: &YamlFile,
+    removed: &BTreeSet<String>,
+    entry: &Value,
+) -> String {
+    let cmd = entry["cmd"].as_str().unwrap_or_default();
+    let args: Vec<String> = entry["args"]
+        .as_array()
+        .map(|args| {
+            args.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let step = yaml::yaml_step(text, file, removed);
+    yaml::yaml_entry(file.indent, step, ENTRY, cmd, &args)
+}
+
+/// `text`, edited goose's file at `path`, reads as meant: the same outside
+/// `extensions` (by `outside`'s hash), and exactly `expected` under it, by
+/// id and value.
+fn check_yaml(
+    path: &Path,
+    text: &str,
+    outside: &[u8],
+    expected: Vec<(String, Value)>,
+) -> Result<(), Failure> {
+    let reread = load(path, Format::Yaml, text.as_bytes()).map_err(|_| not_exact(path))?;
+    let file = reread.yaml.as_ref().ok_or_else(|| not_exact(path))?;
+    let found: std::collections::BTreeMap<&str, &Value> = file
+        .entries
+        .iter()
+        .map(|entry| (entry.name.as_str(), &entry.value))
+        .collect();
+    let expected: std::collections::BTreeMap<&str, &Value> = expected
+        .iter()
+        .map(|(name, value)| (name.as_str(), value))
+        .collect();
+    if file.outside == outside && found.len() == file.entries.len() && found == expected {
+        Ok(())
+    } else {
+        Err(not_exact(path))
     }
 }
 
@@ -496,6 +732,40 @@ pub(super) fn restored(
             let drop: BTreeSet<String> = [ENTRY.to_owned()].into();
             let expected = canonical_root(now.get_ref(), &drop, &added);
             check_toml(path, &text, &expected)?;
+            Ok(Some(text))
+        }
+        Format::Yaml => {
+            let (Some(now), Some(before)) = (current.yaml.as_ref(), backup.yaml.as_ref()) else {
+                return Err(not_exact(path));
+            };
+            let removed: BTreeSet<String> = cuts
+                .iter()
+                .flat_map(|cut| cut.removed.iter().cloned())
+                .collect();
+            let Some(text) = client_files::yaml::unsplice_yaml(
+                &current.text,
+                &now.entries,
+                &backup.text,
+                &before.entries,
+                &removed,
+                ENTRY,
+            ) else {
+                return Ok(None);
+            };
+            let mut expected: Vec<(String, Value)> = now
+                .entries
+                .iter()
+                .filter(|kept| kept.name != ENTRY)
+                .map(|kept| (kept.name.clone(), kept.value.clone()))
+                .collect();
+            expected.extend(
+                before
+                    .entries
+                    .iter()
+                    .filter(|original| removed.contains(&original.name))
+                    .map(|original| (original.name.clone(), original.value.clone())),
+            );
+            check_yaml(path, &text, &now.outside, expected)?;
             Ok(Some(text))
         }
     }
