@@ -21,7 +21,7 @@ do_install_callgate() {
 
     version='@VERSION@'
     binaries='callgate-worker callgate-schema-worker callgate-typecheck callgate'
-    tmp='' stage='' moved='' finished=''
+    tmp='' stage='' moved='' finished='' keep=''
 
     say() { printf '%s\n' "$*"; }
     fail() {
@@ -29,7 +29,8 @@ do_install_callgate() {
         exit 1
     }
 
-    # At every exit. A run that did not finish puts each binary back.
+    # At every exit. A run that did not finish puts each binary back. One that
+    # cannot be is named, with where it is, and does not stop the next.
     clean_up() {
         trap '' HUP INT TERM
         if [ -z "$finished" ]; then
@@ -37,15 +38,15 @@ do_install_callgate() {
                 if [ -e "$stage/old/$name" ] || [ -L "$stage/old/$name" ]; then
                     if ! mv -f "$stage/old/$name" "$dir/$name"; then
                         say "the $name that was there is in $stage/old" >&2
-                        stage=''
+                        keep=yes
                     fi
-                else
-                    rm -f "${dir:?}/${name:?}"
+                elif ! rm -f "${dir:?}/${name:?}"; then
+                    say "$dir/$name is new, and could not be removed" >&2
                 fi
             done
         fi
         if [ -n "$tmp" ]; then rm -rf "${tmp:?}"; fi
-        if [ -n "$stage" ]; then rm -rf "${stage:?}"; fi
+        if [ -n "$stage" ] && [ -z "$keep" ]; then rm -rf "${stage:?}"; fi
     }
 
     [ "$#" -eq 0 ] || fail 'it takes no arguments; CALLGATE_INSTALL_DIR names the directory'
