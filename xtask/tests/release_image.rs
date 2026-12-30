@@ -38,6 +38,10 @@ listed = [image("arm64" if fault == "another platform" else arch)]
 if fault == "two images": listed.append(image("riscv64"))
 if fault == "changed blob":
     key = next(k for k, b in blobs.items() if b" layer 1 " in b); blobs[key] += b"!"
+# Still JSON that says the same: only the digest tells.
+for what, mark in (("changed config", b'"rootfs"'), ("changed manifest", b'"layers": [')):
+    if fault == what:
+        key = next(k for k, b in blobs.items() if mark in b); blobs[key] += b" "
 if fault == "no blob": del blobs[next(k for k, b in blobs.items() if b" layer 1 " in b)]
 with tarfile.open(path, "w") as archive:
     def add(name, body):
@@ -379,6 +383,8 @@ fn tru_004_no_index_is_made_of_images_that_are_not_the_builds() {
         "another platform",
         "two images",
         "changed blob",
+        "changed config",
+        "changed manifest",
         "no blob",
     ] {
         let world = World::new();
