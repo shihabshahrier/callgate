@@ -1079,6 +1079,35 @@ mod tests {
         }
     }
 
+    /// Where a link led stays protected (8208998803): after the main file's
+    /// link is swapped from `one.toml` to `two.toml`, both are protected.
+    #[cfg(unix)]
+    #[test]
+    fn gat_009_each_file_a_link_led_to_stays_protected() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let dir_path = std::fs::canonicalize(dir.path()).expect("the directory");
+        let (one, two) = (dir_path.join("one.toml"), dir_path.join("two.toml"));
+        std::fs::write(&one, config("a", "allow")).expect("write");
+        std::fs::write(&two, config("b", "deny")).expect("write");
+        let main = dir_path.join("callgate.toml");
+        std::os::unix::fs::symlink(&one, &main).expect("link");
+        let (start, holder) = loaded(&main);
+        let t0 = Instant::now();
+        let mut watch = watching(start, Box::new(FileSystem), &holder, t0);
+        let swap = dir_path.join("swap");
+        std::os::unix::fs::symlink(&two, &swap).expect("link");
+        std::fs::rename(&swap, &main).expect("swap the link");
+        let at = t0 + Duration::from_secs(60);
+        watch.poll(&holder, at);
+        watch.poll(&holder, at + SETTLE);
+        let in_force = holder.policy();
+        assert_eq!(in_force.hash(), hash_of(&main, &config("b", "deny")));
+        for file in [&one, &two] {
+            let file = file.to_string_lossy();
+            assert!(in_force.protected().names(&file), "{file} is not protected");
+        }
+    }
+
     /// Stamps whose first reading panics.
     struct PanicsOnce(Arc<AtomicBool>);
 
