@@ -2476,9 +2476,10 @@ mod tests {
 
     /// Rule 6: the work is at most 16 times the input, so the round-3
     /// review's worst shapes (a JSON-in-JSON string of `%25` chains took
-    /// 224 s at 16 MiB) and a long name under the walk's repeated steps are
-    /// judged within nextest's slow-test limit, the gate's only clock here,
-    /// and nothing is refused for its size.
+    /// 224 s at 16 MiB), a long name under the walk's repeated steps and
+    /// the shapes that work the walk's storage hardest are judged within
+    /// nextest's slow-test limit, the gate's only clock here, and nothing is
+    /// refused for its size.
     #[test]
     fn gat_002_rule_6_the_worst_shapes_stay_linear() {
         let paths = paths();
@@ -2518,6 +2519,100 @@ mod tests {
             let step = format!("{last}/../");
             text.push_str(&step.repeat((size - text.len()) / step.len()));
             assert!(!walked.names(&text), "{} bytes, {dir}", text.len());
+        }
+        // The walk's own storage (6564639139, after the reviewer's
+        // 6564553289). A set holds each depth once, and a reader that waits
+        // stands no deeper than its base plus one, so a set is only as large
+        // as the working directory or the home is deep: both are 250,000
+        // components here, more than any shape takes a reader up. Each start
+        // follows `&`, none of rule 5's separators, so the text is one token
+        // and the time is the walk's. Each shape ends twice: in `state`,
+        // which a reader that waited through the shape resolves to the
+        // protected directory placed there, so the text is refused for what
+        // the storage kept; and in `state-old`, a sibling, so the text is
+        // free and still holds a protected directory's last component,
+        // without which the walk would not run at all.
+        let depth = 250_000;
+        let cwd = "/w".repeat(depth);
+        let home = "/h".repeat(depth);
+        // `state` in `base` (the working directory or the home) with `up`
+        // of its components taken off.
+        let up = |base: &str, up: usize| {
+            assert!(up < depth, "a reader goes past the root");
+            format!("{}/state", &base[..2 * (depth - up)])
+        };
+        let half = size / 2;
+        let end = size - "state-old".len();
+        let mut shapes = Vec::new();
+        // 1. A start that leaves `.` in each of `n` components, then `..` to
+        // the size: the reader that starts in the first reads the other
+        // `n - 1` and is taken the rest of the way up the working directory.
+        let n = half / 4;
+        let m = (end - 4 * n) / 3;
+        shapes.push((
+            "1, `.` starts then `..`",
+            "x&./".repeat(n) + &"../".repeat(m),
+            up(&cwd, m - (n - 1)),
+        ));
+        // 2. The same with a start that leaves a name. The reader that
+        // starts in the second component reads its own name and the other
+        // `n - 2`, so it is taken as far up; the one in the first ends where
+        // the string read whole does, which is not the walk's alone.
+        shapes.push((
+            "2, name starts then `..`",
+            "x&y/".repeat(n) + &"../".repeat(m),
+            up(&cwd, m - (n - 1)),
+        ));
+        // 3. A tower of `t`, half of it taken off, then `x/../` to the size:
+        // the readers of the half taken off wait, as many as the working
+        // directory's depth lets them, and the whole waiting set is handed
+        // over at each push and taken back at each `..`. The reader that
+        // starts in the tower's last component waited through all of it.
+        let t = size / 4 / 4;
+        let mut body = "x&./".repeat(t) + &"../".repeat(t / 2);
+        body.push_str(&"x/../".repeat((end - body.len()) / 5));
+        shapes.push(("3, half a tower then `x/..`", body, up(&cwd, t / 2)));
+        // 4. A sawtooth: `i` such components then `..` `i` times, `i`
+        // growing, then `x/../` to the size. The reader that starts in the
+        // first component waits at the working directory's parent through
+        // every tooth.
+        let mut body = String::new();
+        let mut i = 1;
+        while body.len() + 7 * i <= end {
+            body.push_str(&"x&./".repeat(i));
+            body.push_str(&"../".repeat(i));
+            i += 1;
+        }
+        body.push_str(&"x/../".repeat((end - body.len()) / 5));
+        shapes.push(("4, sawtooth", body, up(&cwd, 1)));
+        // 5. `..` far past the root, then `.` starts: no reader outlives the
+        // `..`, which take the walk's height below zero, so the reader that
+        // starts in the first start, which waited through every one after
+        // it, reads the rest from the working directory.
+        let a = half / 3;
+        let b = (end - 3 * a) / 4;
+        shapes.push((
+            "5, `..` past the root then `.` starts",
+            "../".repeat(a) + &"x&./".repeat(b),
+            format!("{cwd}{}/state", "/x&.".repeat(b - 1)),
+        ));
+        // 6. Starts that leave `~`, `.`, `..` and a name in turn, then `..`
+        // to the size: the home's reader that starts in the first component
+        // is taken up the home.
+        let u = half / 17;
+        let m = (end - 17 * u) / 3;
+        shapes.push((
+            "6, `~`, `.`, `..` and name starts then `..`",
+            "x&~/x&./x&../x&y/".repeat(u) + &"../".repeat(m),
+            up(&home, m - (4 * u - 1)),
+        ));
+        for (shape, body, dir) in shapes {
+            let walked = ProtectedPaths::new([], [dir], cwd.clone(), Some(home.clone()));
+            assert!(walked.names(&format!("{body}state")), "shape {shape}: free");
+            assert!(
+                !walked.names(&format!("{body}state-old")),
+                "shape {shape}: refused"
+            );
         }
     }
 
