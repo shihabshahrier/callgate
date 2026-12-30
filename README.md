@@ -58,66 +58,92 @@ The client talks to callgate as one MCP server. A script the model writes runs i
 
 Until v0.1, the config format, the journal's storage and the CLI can change without notice. The [roadmap](docs/roadmap.md) has each phase's features and the conditions it must pass.
 
+<!-- ANCHOR: quickstart -->
 ## Quickstart
 
-Pre-alpha: build it from source, on Linux or macOS. Windows is next, right after v0.1 ([#617](https://github.com/shihabshahrier/callgate/issues/617)); until then `pip` finds no matching wheel there, and the npm launcher ends with one line that says Windows is not supported yet. You need [Rust](https://rustup.rs); the toolchain the repository names is installed on the first build.
+> **Not released yet.** Until v0.1, none of the packages below is published: build callgate from a clone instead, with `cargo install --locked --path crates/callgate-cli` and `cargo install --locked --path crates/callgate-schema`.
+
+callgate runs on Linux and macOS. Windows comes after v0.1 ([#617](https://github.com/shihabshahrier/callgate/issues/617)). Each step below is one block of commands, the same on both systems; a test runs them in this order on a clean Linux and a clean macOS machine, and they take under a minute.
+
+**1. Install it,** from PyPI with [pipx](https://pipx.pypa.io):
 
 ```sh
-git clone https://github.com/shihabshahrier/callgate && cd callgate
-cargo install --locked --path crates/callgate-cli
-cargo install --locked --path crates/callgate-schema
+pipx install callgate-mcp
 ```
 
-This installs `callgate`, `callgate-worker`, `callgate-schema-worker` and `callgate-typecheck` side by side: `serve` runs scripts in `callgate-worker`, compiles and checks every tool schema in `callgate-schema-worker` (ADR-019), and type-checks each script with `callgate-typecheck` before it runs (EXE-005), each found next to it. `serve` does not start without the schema worker, nor with one of another version; without the type checker it runs scripts unchecked.
+This installs `callgate`, `callgate-worker`, `callgate-schema-worker` and `callgate-typecheck` side by side, with `callgate` on your `PATH`: `callgate-worker` runs scripts, `callgate-schema-worker` compiles tool schemas, and `callgate-typecheck` checks a script before it runs. If your shell then says `callgate: command not found`, run `pipx ensurepath` and open a new shell. Once published, `cargo install --locked callgate-cli callgate-schema` installs the same four from crates.io, and so do the npm package, the Homebrew formula and the shell installer; none of them is published yet.
 
-**1. Import your servers.** `callgate init` reads Claude Code's and Cursor's MCP configs, moves each literal token into your secret store, writes a config, and points each client at callgate, keeping a backup of every file it changes. Write the config to your user config directory (`~/.config/callgate/` on Linux, `~/Library/Application Support/callgate/` on macOS). `init` creates the directory if it is missing. The client entry it writes names the config by its path, so the client finds it from every project it opens, and `check` and `doctor` find it there without `--config`. The commands below use the Linux directory; on macOS, write `"$HOME/Library/Application Support/callgate"` (quoted, for the space) where they say `~/.config/callgate`:
+**2. Choose where the config lives:** your user config directory, so that `check`, `doctor` and every client find it from any directory.
 
 ```sh
-callgate init --dry-run --config ~/.config/callgate/callgate.toml   # what it would do
-callgate init --config ~/.config/callgate/callgate.toml
+case "$(uname)" in
+  Darwin) dir="$HOME/Library/Application Support/callgate" ;;
+  *) dir="$HOME/.config/callgate" ;;
+esac
+mkdir -p -m 700 "$dir"
 ```
 
-The tokens go to the OS keychain (on Linux, the Secret Service). Where there is none, use `--secrets file`. `init` then lists the lines to add to `secrets.toml` in the same directory (`~/.config/callgate/secrets.toml` on Linux, `~/Library/Application Support/callgate/secrets.toml` on macOS; mode 600), callgate's own keys among them, and stops; add them and run it again. Those keys are the journal's, and, since the config `init` writes sends approval requests to your client and terminal, the approval, resume and result keys. Each is 32 random bytes; this adds them:
+Only you can open it (`-m 700`): callgate refuses a directory of its own that others can read, and on macOS this one also holds the journal.
+
+**3. Import your servers.** `callgate init` reads your MCP clients' configs (Claude Code, Cursor, Claude Desktop, Codex and VS Code), moves each literal token into a secret store, writes the config, pins every tool it finds in `callgate.lock` beside it, and points each client at callgate, keeping a backup of every file it changes. `--dry-run` shows what it would do and changes nothing:
 
 ```sh
-printf '"callgate.journal-mac" = "%s"\n' "$(head -c 32 /dev/urandom | base64)" >> ~/.config/callgate/secrets.toml
-printf '"callgate.approval-key" = "%s"\n' "$(head -c 32 /dev/urandom | base64)" >> ~/.config/callgate/secrets.toml
-printf '"callgate.resume-key" = "%s"\n' "$(head -c 32 /dev/urandom | base64)" >> ~/.config/callgate/secrets.toml
-printf '"callgate.result-key" = "%s"\n' "$(head -c 32 /dev/urandom | base64)" >> ~/.config/callgate/secrets.toml
-chmod 600 ~/.config/callgate/secrets.toml
-callgate init --secrets file --config ~/.config/callgate/callgate.toml
+callgate init --dry-run --config "$dir/callgate.toml"
 ```
 
-`callgate init --undo` puts the clients' servers back.
+Where your system has a keychain (macOS) or a Secret Service (most Linux desktops), it keeps the tokens there:
 
-**2. Check it.** `callgate check` validates the file; `callgate doctor` also starts the servers, the sandbox and the secret store:
-
+<!-- quickstart: secrets=keychain -->
 ```sh
-callgate check ~/.config/callgate/callgate.toml
+callgate init --config "$dir/callgate.toml"
+```
+
+Where it has neither, as on a server, in a container or on a CI runner, keep them in a file only you can read: `secrets.toml`, beside the config. callgate needs four keys of its own there, each 32 random bytes. This adds them and imports:
+
+<!-- quickstart: secrets=file -->
+```sh
+for key in journal-mac approval-key resume-key result-key; do
+  printf '"callgate.%s" = "%s"\n' "$key" "$(head -c 32 /dev/urandom | base64)" >> "$dir/secrets.toml"
+done
+chmod 600 "$dir/secrets.toml"
+callgate init --secrets file --config "$dir/callgate.toml"
+```
+
+If a server in your clients' configs holds a token, `init --secrets file` lists the line to add for it and stops; add it to `secrets.toml` and run the same command again. `callgate init --undo` puts the clients' servers back.
+
+**4. Check it.** `check` validates the file; `doctor` also starts the servers, the sandbox and the secret store:
+
+<!-- quickstart: doctor macos=warn:sandbox -->
+```sh
+callgate check "$dir/callgate.toml"
 callgate doctor
 ```
 
-**3. Allow what agents may do.** A new config has no rules, so the gate denies every tool call. Add rules to it ([gate.md](docs/architecture/gate.md#policy-file); every key is in [config.md](docs/reference/config.md)), for example to let agents read issues:
+On Linux, `doctor` prints `ok` for each of its six checks. On macOS it prints `warn` for `sandbox`, because the macOS sandbox cannot stop a script that escapes the interpreter from reading the arguments and environment of your other processes; the other five are `ok`.
 
-```toml
+**5. Allow what agents may do.** A new config has no rules, so the gate denies every tool call. Add a rule (every key is in [config.md](docs/reference/config.md)), here one that lets agents read issues:
+
+```sh
+cat >> "$dir/callgate.toml" <<'EOF'
+
 [[rule]]
 id = "read-issues"
 tools = ["github.list_issues", "github.get_issue"]
 verdict = "allow"
+EOF
 ```
 
-`callgate tools list` shows the tools by `server.tool` name, with the labels the gate sees.
+`callgate tools list` shows the tools by `server.tool` name, with the labels the gate sees. A tool that changes later, or a server you add, is quarantined until you review it (`callgate tools diff`) and accept it (`callgate tools accept`); keep `callgate.lock` in version control with the config.
 
-`init` also pins every tool it found in `callgate.lock`, beside the config. A tool that changes later, or the tools of a server you add, are quarantined: hidden from agents and refused, until you list them (`callgate tools list`), review the change (`callgate tools diff`) and accept it (`callgate tools accept <tool>`, or `--all`). Keep the lock in version control with the config.
+**6. Use it.** Restart your client. It now sees callgate's tools (`search_tools`, `get_tool`, `call_tool`, `execute_code` and `resume_run`). Every call, direct or from a script, passes the gate and is journaled. After the first call:
 
-**4. Use it.** Restart the client. It now sees callgate's four tools (`search_tools`, `get_tool`, `call_tool`, `execute_code`), and `resume_run`, which continues a script that waited for your approval. Every call, direct or from a script, passes the gate and is journaled:
-
+<!-- quickstart: client -->
 ```sh
 callgate runs list
-callgate runs show <ID>
 ```
 
-The CLI is in [cli.md](docs/reference/cli.md), and what each error means is in [errors.md](docs/reference/errors.md).
+`callgate runs show <ID>` shows one run, call by call. The CLI is in [cli.md](docs/reference/cli.md), and what each error means is in [errors.md](docs/reference/errors.md).
+<!-- ANCHOR_END: quickstart -->
 
 ## Documentation
 
