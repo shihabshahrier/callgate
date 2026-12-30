@@ -41,8 +41,9 @@ if [ -f "fuzz/flags/$target" ]; then
     read -ra flags < "fuzz/flags/$target"
 fi
 status=0
+# `${flags[@]+...}`: an empty array is unset to bash 3.2's `set -u` (macOS).
 cargo +"$NIGHTLY" fuzz run "$target" "fuzz/corpus/$target" "fuzz/seeds/$target" -- \
-    -max_total_time="$seconds" -rss_limit_mb=2048 "${flags[@]}" > "$out" 2>&1 || status=$?
+    -max_total_time="$seconds" -rss_limit_mb=2048 ${flags[@]+"${flags[@]}"} > "$out" 2>&1 || status=$?
 
 result=ok
 if [ "$status" -ne 0 ]; then
