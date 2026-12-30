@@ -1,0 +1,614 @@
+//! `serve` reads its policy again when its files change (GAT-009; gate.md,
+//! "Reload"; the design note and rulings on #697).
+//!
+//! A plain thread, not a task, so a busy runtime does not delay it, polls
+//! the main config file and every file it includes every 100 ms: each
+//! file's device, inode, size, modification and change times, following
+//! links. A change is read once every stamp has stood still for 300 ms, so
+//! a writer caught between two writes is not read; then the whole set is
+//! read in one pass, each file's stamp taken on the open file before and
+//! after its bytes and on its path after them, and a stamp that moved
+//! throws the read away for the next poll. Bytes that did not change are
+//! not checked again.
+//!
+//! What reloads is `[policy]`, `[[rule]]`, `[[label]]`, `[label_kinds]`
+//! and `include`'s list. A read that `check` refuses changes nothing and is
+//! logged at `error`, once per change. A change to any other top-level
+//! section is not applied: it is logged at `warn`, once per change, naming
+//! the sections, and `serve` goes on with what it started with; the
+//! budgets and the trusted servers stay as `serve` started. A read that
+//! passes puts a new [`InForce`] in force for every call decided from then
+//! on, logged at `info` with both hashes and its generation. The protected
+//! paths grow with every file an `include` names, from the first read that
+//! names it, refused or not, and with every file a read was made from, as
+//! its links lead at that read (8208998803), before a value read from it is
+//! put in force; they never shrink while `serve` runs.
+//!
+//! The thread ends when `serve` stops.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Read as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant, SystemTime};
+
+use callgate_gate::InForce;
+use callgate_policy::budgets::Budget;
+use toml::de::{DeTable, DeValue};
+
+use crate::calls::Calls;
+use crate::config::{self, Diagnostic, Loaded};
+use crate::protected::Protected;
+
+/// How often the files' stamps are read.
+const POLL: Duration = Duration::from_millis(100);
+/// How long every stamp must stand still before a change is read.
+const SETTLE: Duration = Duration::from_millis(300);
+/// The top-level keys a reload applies; every other key needs a restart.
+const RELOADS: [&str; 5] = ["include", "label", "label_kinds", "policy", "rule"];
+
+/// What a file's metadata says about its content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: Option<SystemTime>,
+    changed: (i64, i64),
+}
+
+impl Stamp {
+    fn of(metadata: &std::fs::Metadata) -> Stamp {
+        #[cfg(unix)]
+        let (device, inode, changed) = {
+            use std::os::unix::fs::MetadataExt as _;
+            (
+                metadata.dev(),
+                metadata.ino(),
+                (metadata.ctime(), metadata.ctime_nsec()),
+            )
+        };
+        #[cfg(not(unix))]
+        let (device, inode, changed) = (0, 0, (0, 0));
+        Stamp {
+            device,
+            inode,
+            size: metadata.len(),
+            modified: metadata.modified().ok(),
+            changed,
+        }
+    }
+}
+
+/// Where stamps come from: the file system, or a test's own.
+trait Stamps: Send {
+    /// The stamp of the file at `path`, following links: `None` when there
+    /// is none, or its metadata cannot be read.
+    fn of_path(&self, path: &Path) -> Option<Stamp>;
+    /// The stamp of an open file.
+    fn of_file(&self, file: &std::fs::File) -> io::Result<Stamp>;
+}
+
+/// The file system's stamps.
+struct FileSystem;
+
+impl Stamps for FileSystem {
+    fn of_path(&self, path: &Path) -> Option<Stamp> {
+        std::fs::metadata(path)
+            .ok()
+            .map(|metadata| Stamp::of(&metadata))
+    }
+
+    fn of_file(&self, file: &std::fs::File) -> io::Result<Stamp> {
+        file.metadata().map(|metadata| Stamp::of(&metadata))
+    }
+}
+
+/// Where a reload puts the policy it reads: `serve`'s calls.
+pub(crate) trait Target {
+    /// The policy in force.
+    fn policy(&self) -> Arc<InForce>;
+    /// Puts `in_force` in force for every call decided from now on.
+    fn put_in_force(&self, in_force: InForce);
+}
+
+impl Target for Calls {
+    fn policy(&self) -> Arc<InForce> {
+        Calls::policy(self)
+    }
+
+    fn put_in_force(&self, in_force: InForce) {
+        Calls::put_in_force(self, in_force);
+    }
+}
+
+/// Why a file could not be read whole.
+enum Unread {
+    /// Its stamp moved while it was read: the next poll tries again.
+    Moved,
+    /// It could not be read: `check`'s case, logged.
+    Failed(io::Error),
+}
+
+/// A file read whole ([`read_checked`]).
+struct Whole {
+    bytes: Vec<u8>,
+    stamp: Stamp,
+    /// Where its path led at the read, every link on the way followed.
+    canonical: PathBuf,
+}
+
+/// The bytes of the file at `path`, read as the config is (a regular file,
+/// at most [`config::MAX_CONFIG_BYTES`] + 1 bytes), with its stamp: the
+/// open file's before and after the read, and the path's after it, all the
+/// same; and where the path led, the same before and after.
+fn read_checked(stamps: &dyn Stamps, path: &Path) -> Result<Whole, Unread> {
+    // Refused before it is opened, as `config::read_config` does: opening a
+    // named pipe that nobody writes to blocks forever.
+    if !std::fs::metadata(path).map_err(Unread::Failed)?.is_file() {
+        return Err(Unread::Failed(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file (a directory, pipe or device)",
+        )));
+    }
+    let led = std::fs::canonicalize(path).map_err(Unread::Failed)?;
+    let mut file = std::fs::File::open(path).map_err(Unread::Failed)?;
+    if !file.metadata().map_err(Unread::Failed)?.is_file() {
+        return Err(Unread::Moved);
+    }
+    let before = stamps.of_file(&file).map_err(Unread::Failed)?;
+    let limit = u64::try_from(config::MAX_CONFIG_BYTES)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(Unread::Failed)?;
+    let after = stamps.of_file(&file).map_err(Unread::Failed)?;
+    if std::fs::canonicalize(path).ok().as_ref() != Some(&led) {
+        return Err(Unread::Moved);
+    }
+    match stamps.of_path(path) {
+        Some(named) if before == after && after == named => Ok(Whole {
+            bytes,
+            stamp: after,
+            canonical: led,
+        }),
+        _ => Err(Unread::Moved),
+    }
+}
+
+/// What `serve` started with that a reload keeps.
+pub(crate) struct Start {
+    main: PathBuf,
+    sources: Vec<(PathBuf, Vec<u8>)>,
+    budgets: Vec<Budget>,
+    trusted: BTreeSet<String>,
+    /// `[approvals] channels` named no channel: an ask is refused at once.
+    no_channel: bool,
+    protected: Protected,
+    /// Where the files `serve` read its policy from led then (8208998803).
+    read_from: BTreeSet<PathBuf>,
+    cwd: PathBuf,
+    home: Option<PathBuf>,
+}
+
+impl Start {
+    /// What `loaded`, the config `serve` started with, keeps across reloads,
+    /// with `protected`, the paths it protects from `cwd` and `home`.
+    pub(crate) fn of(
+        loaded: &Loaded,
+        protected: Protected,
+        cwd: PathBuf,
+        home: Option<PathBuf>,
+    ) -> Start {
+        let read_from = loaded
+            .sources
+            .iter()
+            .map(|(path, _)| crate::protected::canonical(&cwd.join(path)))
+            .collect();
+        Start {
+            main: loaded.path.clone(),
+            sources: loaded.sources.clone(),
+            budgets: loaded.policy.budgets().to_vec(),
+            trusted: loaded.trusted_servers.clone(),
+            no_channel: loaded.approvals.channels.is_empty(),
+            protected,
+            read_from,
+            cwd,
+            home,
+        }
+    }
+}
+
+/// The poll's state between polls.
+struct Watch {
+    start: Start,
+    stamps: Box<dyn Stamps>,
+    /// The sections that need a restart, as `serve` started with them.
+    started_sections: BTreeMap<String, Vec<String>>,
+    /// The files watched now, with their stamps at the last read (`None`
+    /// for a file that was not there, or not read).
+    files: Vec<(PathBuf, Option<Stamp>)>,
+    /// The bytes of the last read, whatever came of it: the main file's,
+    /// then each included file's that was read. `None` when the main file
+    /// could not be read.
+    last_read: Option<Vec<(PathBuf, Vec<u8>)>>,
+    /// Stamps that differ from `files`, and since when they stand.
+    pending: Option<(Vec<Option<Stamp>>, Instant)>,
+    /// Every file an `include` has named since `serve` started.
+    named: BTreeSet<PathBuf>,
+    /// Everywhere a file the policy was read from has led since `serve`
+    /// started, every link followed (8208998803).
+    read_from: BTreeSet<PathBuf>,
+    generation: u64,
+    /// The sections last named as needing a restart, so each change is
+    /// logged once.
+    restart_logged: BTreeSet<String>,
+}
+
+impl Watch {
+    fn new(start: Start, stamps: Box<dyn Stamps>) -> Watch {
+        let started_sections = restart_sections(&start.sources);
+        let named = start
+            .sources
+            .iter()
+            .skip(1)
+            .map(|(path, _)| path.clone())
+            .collect();
+        // The stamps at `serve`'s own read are not known: the first poll
+        // sees every file as changed, and reads them once they settle.
+        let files = start
+            .sources
+            .iter()
+            .map(|(path, _)| (path.clone(), None))
+            .collect();
+        Watch {
+            last_read: Some(start.sources.clone()),
+            started_sections,
+            files,
+            pending: None,
+            named,
+            read_from: start.read_from.clone(),
+            generation: 0,
+            restart_logged: BTreeSet::new(),
+            start,
+            stamps,
+        }
+    }
+
+    /// One poll at `now`: the stamps, and a read when they have stood
+    /// still for [`SETTLE`] after a change.
+    fn poll(&mut self, target: &dyn Target, now: Instant) {
+        let stamps: Vec<Option<Stamp>> = self
+            .files
+            .iter()
+            .map(|(path, _)| self.stamps.of_path(path))
+            .collect();
+        let read: Vec<Option<Stamp>> = self.files.iter().map(|(_, stamp)| *stamp).collect();
+        if stamps == read {
+            self.pending = None;
+            return;
+        }
+        match &self.pending {
+            Some((pending, since)) if *pending == stamps && now >= *since + SETTLE => {
+                self.read(target);
+            }
+            Some((pending, _)) if *pending == stamps => {}
+            _ => self.pending = Some((stamps, now)),
+        }
+    }
+
+    /// Reads the main file and every file it includes, and puts what they
+    /// say in force if `check` accepts it and it changed.
+    fn read(&mut self, target: &dyn Target) {
+        let main = self.start.main.clone();
+        let stamps = self.stamps.as_ref();
+        let Whole {
+            bytes,
+            stamp: main_stamp,
+            canonical: main_led,
+        } = match read_checked(stamps, &main) {
+            Ok(read) => read,
+            Err(Unread::Moved) => return,
+            Err(Unread::Failed(error)) => {
+                if self.last_read.is_some() {
+                    tracing::error!(
+                        file = %main.display(),
+                        error = %error,
+                        "the policy files cannot be read; the policy in force stays in force"
+                    );
+                    self.last_read = None;
+                }
+                self.files = vec![(main.clone(), stamps.of_path(&main))];
+                self.pending = None;
+                return;
+            }
+        };
+        // The files the main file included at the last read, read now with
+        // it: one pass, so the set is read together.
+        let mut known: BTreeMap<PathBuf, Whole> = BTreeMap::new();
+        for (path, _) in self.files.iter().skip(1) {
+            match read_checked(stamps, path) {
+                Ok(read) => {
+                    known.insert(path.clone(), read);
+                }
+                Err(Unread::Moved) => return,
+                Err(Unread::Failed(_)) => {}
+            }
+        }
+        let unchanged = self.last_read.as_ref().is_some_and(|last| {
+            last.len() == 1 + known.len()
+                && last.first().is_some_and(|(_, before)| *before == bytes)
+                && last
+                    .iter()
+                    .skip(1)
+                    .all(|(path, before)| known.get(path).is_some_and(|now| now.bytes == *before))
+        });
+        if unchanged {
+            // The same bytes, maybe from another file a link now leads to:
+            // protected all the same.
+            let led: Vec<PathBuf> = std::iter::once(main_led)
+                .chain(known.values().map(|read| read.canonical.clone()))
+                .collect();
+            let files = self
+                .files
+                .iter()
+                .enumerate()
+                .map(|(at, (path, _))| {
+                    let now = match at {
+                        0 => Some(main_stamp),
+                        _ => known.get(path).map(|read| read.stamp),
+                    };
+                    (path.clone(), now.or_else(|| stamps.of_path(path)))
+                })
+                .collect();
+            self.files = files;
+            self.pending = None;
+            self.protect(target, led, Vec::new());
+            return;
+        }
+        let mut sources = vec![(main.clone(), bytes.clone())];
+        let mut files = vec![(main.clone(), Some(main_stamp))];
+        let mut led = vec![main_led];
+        let mut moved = false;
+        let loaded = config::load_with(&main, &bytes, &mut |path| {
+            let read = match known.remove(path) {
+                Some(read) => Ok(read),
+                None => read_checked(stamps, path),
+            };
+            match read {
+                Ok(read) => {
+                    sources.push((path.to_path_buf(), read.bytes.clone()));
+                    files.push((path.to_path_buf(), Some(read.stamp)));
+                    led.push(read.canonical);
+                    Ok(read.bytes)
+                }
+                Err(Unread::Moved) => {
+                    moved = true;
+                    Err(io::Error::other("it changed while it was read"))
+                }
+                Err(Unread::Failed(error)) => {
+                    files.push((path.to_path_buf(), stamps.of_path(path)));
+                    Err(error)
+                }
+            }
+        });
+        // A file an `include` names is protected from the first read that
+        // names it, whether or not the read is accepted; so is each file a
+        // whole pass was read from, as its links led (8208998803), before
+        // what it says is put in force.
+        let named: Vec<PathBuf> = files.iter().skip(1).map(|(path, _)| path.clone()).collect();
+        if moved {
+            self.protect(target, Vec::new(), named);
+            return;
+        }
+        self.protect(target, led, named);
+        self.files = files;
+        self.pending = None;
+        self.last_read = Some(sources.clone());
+        match loaded {
+            Err(diagnostics) => {
+                for diagnostic in &diagnostics {
+                    tracing::error!(
+                        problem = %describe(&main, diagnostic),
+                        "the policy files do not pass `callgate check`; the policy in force \
+                         stays in force"
+                    );
+                }
+            }
+            Ok(loaded) => self.apply(target, loaded, &sources),
+        }
+    }
+
+    /// Puts `loaded`'s policy in force, read from `sources`, unless it is
+    /// the one in force; says which other sections changed.
+    fn apply(&mut self, target: &dyn Target, loaded: Loaded, sources: &[(PathBuf, Vec<u8>)]) {
+        let changed: BTreeSet<String> = {
+            let now = restart_sections(sources);
+            let keys: BTreeSet<&String> = now.keys().chain(self.started_sections.keys()).collect();
+            keys.into_iter()
+                .filter(|key| now.get(*key) != self.started_sections.get(*key))
+                .cloned()
+                .collect()
+        };
+        if changed != self.restart_logged {
+            if !changed.is_empty() {
+                let sections: Vec<&str> = changed.iter().map(String::as_str).collect();
+                tracing::warn!(
+                    sections = %sections.join(", "),
+                    "these sections changed and need a restart of `serve`; it goes on with \
+                     what it started with"
+                );
+            }
+            self.restart_logged = changed;
+        }
+        let policy = match loaded.policy.with_budgets(self.start.budgets.clone()) {
+            Ok(policy) => policy,
+            Err(error) => {
+                tracing::error!(
+                    error = %error.message,
+                    "the reloaded policy cannot keep the budgets `serve` started with; the \
+                     policy in force stays in force"
+                );
+                return;
+            }
+        };
+        let in_force = InForce::new(policy, loaded.labels, self.start.trusted.clone())
+            .protecting(self.protected());
+        let before = target.policy();
+        if in_force.hash() == before.hash() {
+            return;
+        }
+        self.generation += 1;
+        let in_force = in_force.numbered(self.generation);
+        let new_hash = in_force.hash().to_owned();
+        let asks = in_force.policy().can_ask();
+        target.put_in_force(in_force);
+        tracing::info!(
+            generation = self.generation,
+            old_policy_hash = %before.hash(),
+            policy_hash = %new_hash,
+            "policy reloaded"
+        );
+        // Section 8 of the design note: `check`'s warning, for the policy
+        // now in force and the channels `serve` started with.
+        if asks && self.start.no_channel {
+            tracing::warn!(
+                policy_hash = %new_hash,
+                "the policy in force asks for approval, and `serve` started with no channel \
+                 in [approvals]: every ask is refused at once with `approval_unavailable`; \
+                 list a channel and restart `serve`"
+            );
+        }
+    }
+
+    /// Protects from now on `led`, where the files a read was made from
+    /// led, and `named`, the files its `include` named; puts the policy in
+    /// force again with them when that grew the set.
+    fn protect(&mut self, target: &dyn Target, led: Vec<PathBuf>, named: Vec<PathBuf>) {
+        let mut grew = false;
+        for path in led {
+            grew |= self.read_from.insert(path);
+        }
+        for path in named {
+            grew |= self.named.insert(path);
+        }
+        if grew {
+            let current = target.policy();
+            target.put_in_force(current.as_ref().clone().protecting(self.protected()));
+        }
+    }
+
+    /// The paths `serve` started protecting, every file an `include` has
+    /// named since, and everywhere a file the policy was read from has led.
+    fn protected(&self) -> callgate_gate::ProtectedPaths {
+        let mut protected = self.start.protected.clone();
+        for path in self.named.iter().chain(&self.read_from) {
+            if !protected.files.contains(path) {
+                protected.files.push(path.clone());
+            }
+        }
+        protected.gate_paths(&self.start.cwd, self.start.home.clone())
+    }
+}
+
+/// `diagnostic`, a problem of the config at `main`, as `check` names it:
+/// the file, the line and column, and the message.
+fn describe(main: &Path, diagnostic: &Diagnostic) -> String {
+    let file = diagnostic.file.as_deref().unwrap_or(main).display();
+    match diagnostic.position {
+        Some(at) => format!("{file}:{}:{}: {}", at.line, at.column, diagnostic.message),
+        None => format!("{file}: {}", diagnostic.message),
+    }
+}
+
+/// The top-level sections of `sources` that a reload does not apply, each
+/// as canonical text per file that has it: comments, white space and the
+/// order of keys do not count.
+fn restart_sections(sources: &[(PathBuf, Vec<u8>)]) -> BTreeMap<String, Vec<String>> {
+    let mut sections: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (_, bytes) in sources {
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            continue;
+        };
+        let Ok(root) = DeTable::parse(text) else {
+            continue;
+        };
+        for (key, value) in root.get_ref() {
+            if RELOADS.contains(&key.get_ref().as_ref()) {
+                continue;
+            }
+            sections
+                .entry(key.get_ref().to_string())
+                .or_default()
+                .push(canonical(value.get_ref()));
+        }
+    }
+    sections
+}
+
+/// `value` as text that two spellings of the same value share.
+fn canonical(value: &DeValue<'_>) -> String {
+    match value {
+        DeValue::String(text) => format!("{text:?}"),
+        DeValue::Integer(integer) => integer.to_string(),
+        DeValue::Float(float) => float.to_string(),
+        DeValue::Boolean(boolean) => boolean.to_string(),
+        DeValue::Datetime(datetime) => datetime.to_string(),
+        DeValue::Array(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(|item| canonical(item.get_ref()))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        DeValue::Table(table) => {
+            let entries: BTreeMap<String, String> = table
+                .iter()
+                .map(|(key, value)| (format!("{:?}", key.get_ref()), canonical(value.get_ref())))
+                .collect();
+            let entries: Vec<String> = entries
+                .into_iter()
+                .map(|(key, value)| format!("{key}={value}"))
+                .collect();
+            format!("{{{}}}", entries.join(","))
+        }
+    }
+}
+
+/// Starts the poll for `target`, `serve`'s calls, from what `serve`
+/// started with, until `stopping` is set or `target` is gone.
+pub(crate) fn spawn<T: Target + Send + Sync + 'static>(
+    target: Weak<T>,
+    start: Start,
+    stopping: Arc<AtomicBool>,
+) -> io::Result<std::thread::JoinHandle<()>> {
+    spawn_with(target, start, stopping, Box::new(FileSystem))
+}
+
+/// [`spawn`], with the stamps read from `stamps`.
+fn spawn_with<T: Target + Send + Sync + 'static>(
+    target: Weak<T>,
+    start: Start,
+    stopping: Arc<AtomicBool>,
+    stamps: Box<dyn Stamps>,
+) -> io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("callgate-reload".to_owned())
+        .spawn(move || {
+            let mut watch = Watch::new(start, stamps);
+            while !stopping.load(Ordering::SeqCst) {
+                let began = Instant::now();
+                let Some(target) = target.upgrade() else {
+                    break;
+                };
+                watch.poll(target.as_ref(), began);
+                drop(target);
+                std::thread::sleep(POLL.saturating_sub(began.elapsed()));
+            }
+        })
+}

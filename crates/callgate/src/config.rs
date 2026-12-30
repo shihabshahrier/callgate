@@ -932,6 +932,10 @@ pub struct Loaded {
     pub included: Vec<PathBuf>,
     /// The main config file, as it was given.
     pub path: PathBuf,
+    /// The bytes it was loaded from: the main file's, then each included
+    /// file's that was read, in the order they were read. `serve` watches
+    /// them for a change of policy (GAT-009).
+    pub sources: Vec<(PathBuf, Vec<u8>)>,
     /// What `check` would warn about.
     pub warnings: Vec<Diagnostic>,
 }
@@ -1332,7 +1336,15 @@ pub fn load_with(
     bytes: &[u8],
     read: &mut dyn FnMut(&Path) -> io::Result<Vec<u8>>,
 ) -> Result<Loaded, Vec<Diagnostic>> {
-    let (summary, policy, labels) = analyze(main, bytes, read)?;
+    let mut sources = vec![(main.to_path_buf(), bytes.to_vec())];
+    let mut recording = |path: &Path| {
+        let read = read(path);
+        if let Ok(bytes) = &read {
+            sources.push((path.to_path_buf(), bytes.clone()));
+        }
+        read
+    };
+    let (summary, policy, labels) = analyze(main, bytes, &mut recording)?;
     // `analyze` accepted the file, so every value below has its checked type.
     let source = decode(bytes).map_err(|d| vec![d])?;
     let root = DeTable::parse(source).map_err(|err| vec![syntax_error(source, &err)])?;
@@ -1615,6 +1627,7 @@ pub fn load_with(
         warnings: summary.warnings,
         included: summary.included,
         path: main.to_path_buf(),
+        sources,
     })
 }
 

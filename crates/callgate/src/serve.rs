@@ -283,6 +283,9 @@ pub(crate) struct Parts {
     pub(crate) plan_reads: Option<Arc<crate::plan::PlanReads>>,
     /// Set when `serve` begins its own shutdown (#350).
     pub(crate) stopping: Arc<std::sync::atomic::AtomicBool>,
+    /// The thread that polls the policy files (GAT-009), which ends once
+    /// `stopping` is set; the stop waits for it.
+    pub(crate) reload: Option<std::thread::JoinHandle<()>>,
 }
 
 /// Why `callgate serve` could not start, or did not stop cleanly. The
@@ -516,6 +519,16 @@ impl Service {
         if let Some(sweeper) = parts.sweeper.take() {
             sweeper.stop().await;
         }
+        // `begin_stop` set `stopping`: the poll of the policy files ends
+        // within one poll and a read (GAT-009), and puts no policy in force
+        // after this.
+        if let Some(reload) = parts.reload.take()
+            && tokio::task::spawn_blocking(move || reload.join())
+                .await
+                .is_err()
+        {
+            tracing::error!("the policy reload thread did not end cleanly");
+        }
         if let Some(listener) = &parts.listener {
             listener.abort();
         }
@@ -630,8 +643,10 @@ pub(crate) async fn open(
     // #297 (I4): the paths no call may name, from where `serve` runs.
     let cwd = std::env::current_dir().unwrap_or_default();
     let home = crate::config::home();
-    let protected =
-        crate::protected::Protected::of(&loaded, &cwd, home.as_deref()).gate_paths(&cwd, home);
+    let protected_start = crate::protected::Protected::of(&loaded, &cwd, home.as_deref());
+    let protected = protected_start.gate_paths(&cwd, home.clone());
+    // GAT-009: what a reload of the policy keeps from this start.
+    let reload_start = crate::reload::Start::of(&loaded, protected_start, cwd, home);
     // One time source for everything `serve` dates (#266): run ids, the
     // journal, the worker's clock, approvals and spans.
     let clock = crate::clock::from_env();
@@ -960,8 +975,12 @@ pub(crate) async fn open(
     // Every mode's: a one-call run is a run task too (criterion 8 of #390),
     // passthrough's included.
     let run_tasks = Some(calls.run_tasks());
+    let calls = Arc::new(calls);
+    // GAT-009: the policy files are polled from now on, until the stop.
+    let reload = crate::reload::spawn(Arc::downgrade(&calls), reload_start, stopping.clone())
+        .map_err(|error| ServeError(format!("the policy reload thread cannot start: {error}")))?;
     Ok((
-        Arc::new(calls),
+        calls,
         Parts {
             dispatcher,
             journal,
@@ -974,6 +993,7 @@ pub(crate) async fn open(
             run_tasks,
             plan_reads: None,
             stopping,
+            reload: Some(reload),
         },
     ))
 }
