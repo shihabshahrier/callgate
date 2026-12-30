@@ -9,6 +9,7 @@
 //! - `summary`: what is published and what is not.
 //! - `installer`: the installer, with the version and the checksums in it.
 //! - `sboms`: an SBOM for each binary and target.
+//! - `image`: the container image, from its index to `latest`.
 //! - `wait-ci`: whether the commit's own CI on `main` passed.
 //! - `prepare`: the version and the changelog of the next release, in the tree.
 //!
@@ -31,6 +32,7 @@ use crate::package::{NPM_PLATFORMS, PUBLISHED_CRATES};
 
 mod ci;
 pub mod files;
+mod image;
 mod prepare;
 mod publish;
 mod registries;
@@ -107,6 +109,42 @@ pub fn run(args: &[&str]) -> Option<ExitCode> {
             let given = options(rest, &["root", "version", "out"])?;
             let root = Path::new(given.get("root").copied().unwrap_or("."));
             sbom::run(root, given.get("version")?, Path::new(given.get("out")?))
+        }
+        ["image", "make", rest @ ..] => {
+            let given = options(rest, &["version", "built", "digests", "out"])?;
+            image::make(
+                given.get("version")?,
+                Path::new(given.get("built")?),
+                Path::new(given.get("digests")?),
+                Path::new(given.get("out")?),
+            )
+        }
+        [
+            "image",
+            verb @ ("publish" | "finish" | "dry-run"),
+            rest @ ..,
+        ] => {
+            let mut known = vec!["version", "layout", "digests"];
+            if *verb != "dry-run" {
+                known.extend(["seconds", "every"]);
+            }
+            let given = options(rest, &known)?;
+            let seconds = |name: &str| match given.get(name) {
+                None if *verb == "dry-run" => Some(Duration::ZERO),
+                text => text?.parse().ok().map(Duration::from_secs),
+            };
+            let image = image::Image {
+                version: given.get("version")?,
+                layout: Path::new(given.get("layout")?),
+                digests: Path::new(given.get("digests")?),
+                within: seconds("seconds")?,
+                every: seconds("every")?,
+            };
+            match *verb {
+                "publish" => image.publish(),
+                "finish" => image.finish(),
+                _ => image.dry_run(),
+            }
         }
         ["prepare", version, rest @ ..] => {
             let given = options(rest, &["root", "date"])?;
