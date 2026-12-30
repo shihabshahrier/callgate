@@ -192,3 +192,41 @@ fn gat_002_rule_5_a_refused_spelling_is_refused_where_it_stands_as_a_word() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// Texts that a shortcut taken too often would let through: a word after
+/// many others, one as long as or the start of a word before it, U+0085
+/// inside a word, and a reading that only one of tab, LF and CR, a
+/// doubled `/`, a `/./`, U+FEFF or a full-width stop makes.
+#[test]
+fn gat_002_rule_5_no_shortcut_leaves_a_reading_out() {
+    let fill = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen \
+                fifteen sixteen seventeen eighteen";
+    judged(
+        "/w",
+        &[
+            format!("{fill} /p/a=b/../state"),
+            "cp /p/a=b/../notes /p/a=b/../state".to_owned(),
+            "cp /p/a=b/../statex /p/a=b/../state".to_owned(),
+            "rm\t-r\t/p/a\u{85}b/../state".to_owned(),
+            "/p/st\u{feff}ate/x".to_owned(),
+            "/p/a/\u{ff0e}\u{ff0e}/state/x".to_owned(),
+            "/x/dev//fd/1".to_owned(),
+            "/x/dev/./fd/1".to_owned(),
+        ],
+        &[
+            format!("{fill} /p/a=b/../notes"),
+            "rm\t-r\t/p/a\u{85}b/../notes".to_owned(),
+            "/p/no\u{feff}tes/x".to_owned(),
+            "/p/a/\u{ff0e}\u{ff0e}/notes/x".to_owned(),
+            "/x/dev//shm/1".to_owned(),
+            "/x/dev/./shm/1".to_owned(),
+        ],
+    );
+    for d in ['\t', '\n', '\r'] {
+        judged(
+            "/p",
+            &[format!("\u{1}/../sta{d}te")],
+            &[format!("\u{1}/../no{d}tes")],
+        );
+    }
+}
