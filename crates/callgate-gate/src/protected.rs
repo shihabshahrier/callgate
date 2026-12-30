@@ -343,9 +343,10 @@ impl ProtectedPaths {
         if !mentions(text) && !self.work_dirs.iter().any(|dir| mentions(dir)) {
             return false;
         }
-        // Cut as rule 5 cuts, but not at `:`, so a URL keeps its scheme;
-        // and at quotes and brackets only, as a reader that strips them
-        // cuts, keeping `=` or `,` inside a path (`'/dev/=/../fd`).
+        // Cut at every whitespace character and at rule 5's separators, but
+        // not at `:`, so a URL keeps its scheme; and at quotes and brackets
+        // only, as a reader that strips them cuts, keeping `=` or `,` inside
+        // a path (`'/dev/=/../fd`).
         let separator = |c: char| c != ':' && DIR_SEPARATORS.contains(&c);
         let mut distinct = BTreeSet::new();
         let tokens = text

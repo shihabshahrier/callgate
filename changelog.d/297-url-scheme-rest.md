@@ -6,5 +6,6 @@
   and brackets alone, and as a URL whose path is absolute, also inside a quoted, JSON or
   shell string. ` file:p/state/x`, `file:p/state `, `{"u":"file:p/state/x"}` and
   `"/p/a=b/../state"` are refused. A string that is refused is also refused where it stands
-  as a word of a longer string, split at any whitespace or at ASCII whitespace alone, so a
-  command line with a tab between its words or on several lines is read word by word (#297).
+  as a word of a longer string, split at every Unicode whitespace character, or at space,
+  tab, LF, VT, FF and CR alone, so a command line with a tab between its words or on several
+  lines is read word by word (#297).
