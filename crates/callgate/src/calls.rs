@@ -2181,8 +2181,12 @@ impl Calls {
     /// The policy in force now: the value a call, or a plan's analysis,
     /// takes once and reads all of (GAT-009; A1 of the ruling on #697).
     pub(crate) fn policy(&self) -> Arc<InForce> {
+        // Taken in a statement of its own, so its guard is gone before the
+        // block locks it again.
         #[cfg(test)]
-        if let Some(next) = lock(&self.swap_on_read).take() {
+        let swap = lock(&self.swap_on_read).take();
+        #[cfg(test)]
+        if let Some(next) = swap {
             let mut held = self.policy.write().unwrap_or_else(PoisonError::into_inner);
             let read = std::mem::replace(&mut *held, next);
             *lock(&self.swap_on_read) = Some(Arc::clone(&read));
