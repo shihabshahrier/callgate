@@ -113,10 +113,13 @@ If a server in your clients' configs holds a token, `init --secrets file` lists 
 
 **4. Check it.** `check` validates the file; `doctor` also starts the servers, the sandbox and the secret store:
 
+<!-- quickstart: doctor macos=warn:sandbox -->
 ```sh
 callgate check "$dir/callgate.toml"
 callgate doctor
 ```
+
+On Linux, `doctor` prints `ok` for each of its six checks. On macOS it prints `warn` for `sandbox`, because the macOS sandbox cannot stop a script that escapes the interpreter from reading the arguments and environment of your other processes; the other five are `ok`.
 
 **5. Allow what agents may do.** A new config has no rules, so the gate denies every tool call. Add a rule (every key is in [config.md](docs/reference/config.md)), here one that lets agents read issues:
 
