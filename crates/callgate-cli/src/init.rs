@@ -3132,15 +3132,33 @@ mod tests {
     use super::*;
 
     /// CON-002: `init` prints only through `init/printed.rs`, which escapes
-    /// what it prints (`escape::line`, `escape::json`). No other file of
-    /// `init` writes to stdout or stderr, so text from a client file cannot
-    /// reach the terminal by another way. A line that names a way to print
-    /// fails this row whatever it prints. Its edge is an allow list: `init`'s
-    /// code may name, of the CLI outside `init`, only `crate::escape`,
-    /// `crate::runtime`, and `Output`, `block_on` and `codes` in its `use`;
-    /// any other fails it, until someone has decided that it does not print.
+    /// what it prints (`escape::line`, `escape::json`). The row is a rule on
+    /// what the rest of `init`'s code may name, so a new way to print fails
+    /// it until someone has decided that it does not print (the architect's
+    /// 6561248829, point 3, and 6561566842, finding 1):
+    /// - every macro it uses is on `MACROS`;
+    /// - every `crate::` path, and every name in `use crate::{…}`, is on
+    ///   `ITEMS`;
+    /// - the words `stdout` and `stderr` do not stand in it at all;
+    /// - `io::Write` is named in `init.rs` alone, and `write!` and
+    ///   `writeln!` write into a plain local name.
+    ///
+    /// A line with a `"` before its first `//` is read whole; the rows, after
+    /// `mod tests`, are not read.
     #[test]
     fn con_002_init_prints_only_through_its_printer() {
+        const MACROS: [&str; 9] = [
+            "format",
+            "json",
+            "write",
+            "vec",
+            "format_args",
+            "writeln",
+            "matches",
+            "cfg",
+            "unreachable",
+        ];
+        const ITEMS: [&str; 5] = ["escape", "runtime", "Output", "block_on", "codes"];
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let printer = src.join("init/printed.rs");
         assert!(printer.is_file(), "init has no printer, init/printed.rs");
@@ -3148,57 +3166,91 @@ mod tests {
         for entry in std::fs::read_dir(src.join("init")).expect("src/init") {
             files.push(entry.expect("an entry").path());
         }
-        // What `init`'s code may name of the CLI outside `init`.
-        const PATHS: [&str; 2] = ["crate::escape::", "crate::runtime::"];
-        const USED: [&str; 3] = ["Output", "block_on", "codes"];
-        let ways = [
-            "outln!",
-            "errln!",
-            "println!",
-            "eprintln!",
-            "print!(",
-            "eprint!(",
-            "stdout()",
-            "stderr()",
-            "dbg!(",
-        ];
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
         let mut found = Vec::new();
         for file in files.iter().filter(|file| **file != printer) {
             let text = std::fs::read_to_string(file).expect("a source file");
-            // init's own code: its rows print to the test's output, not to a
-            // user's terminal, and name the ways to print themselves.
             let code_end = text.find("#[cfg(test)]\nmod tests {").unwrap_or(text.len());
-            for (number, line) in text[..code_end].lines().enumerate() {
-                // The code before a comment; a line with a `"` before its
-                // first `//` (`"https://…"`) is read whole.
-                let code = match line.find("//") {
+            let main = file.ends_with("init.rs");
+            // The code of each line, before a comment.
+            let lines: Vec<&str> = text[..code_end]
+                .lines()
+                .map(|line| match line.find("//") {
                     Some(at) if !line[..at].contains('"') => &line[..at],
                     _ => line,
-                };
-                let at = format!("{}:{}: {}", file.display(), number + 1, line.trim());
-                if ways.iter().any(|way| code.contains(way)) {
-                    found.push(at.clone());
+                })
+                .collect();
+            for (number, code) in lines.iter().enumerate() {
+                let at = format!("{}:{}: {}", file.display(), number + 1, code.trim());
+                let mut fail = |why: String| found.push(format!("{at}\n  {why}"));
+                // Macros: a name, `!`, then `(`, `[` or `{`.
+                for (bang, _) in code.match_indices('!') {
+                    let after = code[bang + 1..].trim_start();
+                    if !after.starts_with(['(', '[', '{']) {
+                        continue;
+                    }
+                    let before = &code[..bang];
+                    let name = &before[before.rfind(|c: char| !word(c)).map_or(0, |i| i + 1)..];
+                    if !name.is_empty() && !MACROS.contains(&name) {
+                        fail(format!(
+                            "uses `{name}!`, which this row does not allow: decide first whether \
+                             it prints, and add it to MACROS only if it does not"
+                        ));
+                    }
                 }
+                // The CLI's own items.
                 for (start, _) in code.match_indices("crate::") {
-                    let rest = &code[start..];
-                    let allowed = if let Some(names) = rest.strip_prefix("crate::{") {
-                        names
+                    let rest = &code[start + "crate::".len()..];
+                    let names: Vec<&str> = match rest.strip_prefix('{') {
+                        Some(list) => list
                             .split('}')
                             .next()
                             .unwrap_or_default()
                             .split(',')
                             .map(str::trim)
                             .filter(|name| !name.is_empty())
-                            .all(|name| USED.contains(&name))
-                    } else {
-                        PATHS.iter().any(|path| rest.starts_with(path))
+                            .collect(),
+                        None => vec![rest.split(|c: char| !word(c)).next().unwrap_or_default()],
                     };
-                    if !allowed {
-                        found.push(format!(
-                            "{at}\n  names more of the CLI outside init than this row allows: \
-                             decide first whether it prints, and add it to the row's list only \
-                             if it does not"
+                    for name in names.into_iter().filter(|name| !ITEMS.contains(name)) {
+                        fail(format!(
+                            "names `crate::{name}`, which this row does not allow: decide first \
+                             whether it prints, and add it to ITEMS only if it does not"
                         ));
+                    }
+                }
+                // `stdout` and `stderr`, as words.
+                for name in ["stdout", "stderr"] {
+                    for (start, _) in code.match_indices(name) {
+                        let before = code[..start].chars().next_back();
+                        let after = code[start + name.len()..].chars().next();
+                        if !before.is_some_and(word) && !after.is_some_and(word) {
+                            fail(format!("names `{name}`"));
+                        }
+                    }
+                }
+                if !main && code.contains("io::Write") {
+                    fail("names `io::Write` outside init.rs".to_owned());
+                }
+                // `write!` and `writeln!` into a plain local name; the name may
+                // stand on the next line.
+                for call in ["write!(", "writeln!("] {
+                    for (start, _) in code.match_indices(call) {
+                        let mut rest = code[start + call.len()..].trim();
+                        if rest.is_empty() {
+                            rest = lines.get(number + 1).map_or("", |next| next.trim());
+                        }
+                        let target = rest.split(',').next().unwrap_or_default().trim();
+                        let plain = target
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+                            && target.chars().all(word);
+                        if !plain {
+                            fail(format!(
+                                "`{call}` writes into `{target}`, not a plain local name"
+                            ));
+                        }
                     }
                 }
             }
