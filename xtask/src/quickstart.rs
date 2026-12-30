@@ -515,7 +515,9 @@ impl std::fmt::Display for Account {
 /// architect's 8208426042 on #733, point 1). "No default keychain" is a
 /// state of its own, told by the exit status and the text together.
 fn account_keychains(program: &Path) -> Result<Account, String> {
-    let read = |args: &[&str]| -> Result<(bool, String), String> {
+    // Each reading is taken only in a known form (the architect's
+    // 8209997708 on #733): stdout and stderr apart, every line read.
+    let read = |args: &[&str]| -> Result<(bool, String, String), String> {
         let output = Command::new(program)
             .args(args)
             .stdin(Stdio::null())
@@ -523,35 +525,47 @@ fn account_keychains(program: &Path) -> Result<Account, String> {
             .map_err(|e| format!("security {}: {e}", args[0]))?;
         Ok((
             output.status.success(),
-            format!(
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout).trim(),
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
         ))
     };
-    let (ok, text) = read(&["default-keychain", "-d", "user"])?;
-    let default = if ok {
-        quoted_paths(&text).into_iter().next()
-    } else if text.contains("could not be found") {
-        None
-    } else {
-        return Err(format!(
-            "`security default-keychain -d user` failed, so the account's keychain settings \
-             cannot be read: {text:?}"
-        ));
+    let unread = |command: &str, out: &str, err: &str| {
+        format!(
+            "`security {command}` gave no reading in a form the rig knows, so the account's \
+             keychain settings are left as they are: stdout {:?}, stderr {:?}",
+            out.trim(),
+            err.trim()
+        )
     };
-    let (ok, text) = read(&["list-keychains", "-d", "user"])?;
+    // The default: exit 0 with exactly one quoted path, or the
+    // could-not-be-found failure, which is no default.
+    let (ok, out, err) = read(&["default-keychain", "-d", "user"])?;
+    let lines: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
+    let default = match (ok, lines.as_slice()) {
+        (true, [line]) => {
+            Some(quoted_path(line).ok_or_else(|| unread("default-keychain -d user", &out, &err))?)
+        }
+        (false, _) if format!("{out}{err}").contains("could not be found") => None,
+        _ => return Err(unread("default-keychain -d user", &out, &err)),
+    };
+    // The search list: exit 0, and every non-empty line one quoted path.
+    let (ok, out, err) = read(&["list-keychains", "-d", "user"])?;
     if !ok {
-        return Err(format!(
-            "`security list-keychains -d user` failed, so the account's keychain settings \
-             cannot be read: {text:?}"
-        ));
+        return Err(unread("list-keychains -d user", &out, &err));
     }
-    Ok(Account {
-        default,
-        list: quoted_paths(&text),
-    })
+    let list = out
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(quoted_path)
+        .collect::<Option<Vec<String>>>()
+        .ok_or_else(|| unread("list-keychains -d user", &out, &err))?;
+    Ok(Account { default, list })
+}
+
+/// `line`, trimmed, when it is one path in double quotes and nothing else.
+fn quoted_path(line: &str) -> Option<String> {
+    let inner = line.trim().strip_prefix('"')?.strip_suffix('"')?;
+    (!inner.is_empty() && !inner.contains('"')).then(|| inner.to_owned())
 }
 
 /// Puts back the account's settings as `before` read them, and says what
@@ -587,15 +601,6 @@ fn restore_keychains(program: &Path, before: &Account) -> String {
         None => done.push("the default was none before, and none cannot be set back".to_owned()),
     }
     done.join("; ")
-}
-
-/// The paths `security` prints, each in double quotes.
-fn quoted_paths(text: &str) -> Vec<String> {
-    text.split('"')
-        .skip(1)
-        .step_by(2)
-        .map(str::to_owned)
-        .collect()
 }
 
 /// The five calls that give the temporary home its keychain, and what the
@@ -871,7 +876,11 @@ mod tests {
     /// the temporary home is the home's; any other, the account's. Files in
     /// `dir` change it: `fail-list-read` (reading the account's search list
     /// fails), `leak` (setting the home's default or search list sets the
-    /// account's too) and `fail-restore` (setting the account's fails).
+    /// account's too), `fail-restore` (setting the account's fails), and,
+    /// for a reading in no known form (8209997708 on #733), `odd-default`
+    /// (the default is read as a line that is no quoted path),
+    /// `two-defaults` (two quoted paths) and `odd-list` (a line of the
+    /// search list that is no quoted path).
     #[cfg(unix)]
     fn stand_in(dir: &Path, home: &Path) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt as _;
@@ -888,6 +897,8 @@ case "$1" in
       if [ "$who" = home ] && [ -f "$d/leak" ]; then printf '%s' "$5" > "$d/account-default"; fi
       exit 0
     fi
+    if [ -f "$d/odd-default" ]; then echo "keychain: login"; exit 0; fi
+    if [ -f "$d/two-defaults" ]; then printf '    "%s"\n    "%s"\n' /a /b; exit 0; fi
     if [ -s "$d/$who-default" ]; then printf '    "%s"\n' "$(cat "$d/$who-default")"; exit 0; fi
     echo "security: SecKeychainCopyDefault: A default keychain could not be found." >&2
     exit 50 ;;
@@ -902,6 +913,7 @@ case "$1" in
     fi
     if [ "$who" = account ] && [ -f "$d/fail-list-read" ]; then echo "security: cannot read the list" >&2; exit 1; fi
     if [ -f "$d/$who-list" ]; then while IFS= read -r k; do printf '    "%s"\n' "$k"; done < "$d/$who-list"; fi
+    if [ -f "$d/odd-list" ]; then echo "    not a quoted path"; fi
     exit 0 ;;
 esac
 exit 0
@@ -1006,5 +1018,40 @@ exit 0
             "an empty search list was written: {made:?}"
         );
         assert!(error.contains("none"), "the first default, none: {error}");
+    }
+
+    /// The 8209997708 point on #733: a reading is taken only in a known
+    /// form. The default: exit 0 with exactly one quoted path, or the
+    /// could-not-be-found failure. The search list: exit 0, and every
+    /// non-empty line one quoted path. Anything else stops the rig before
+    /// any setting changes.
+    #[cfg(unix)]
+    fn stops_before_any_change(mode: &str, command: &str) {
+        let (dir, home, program) = rig(LOGIN, &[LOGIN], &[mode]);
+        let error = temporary_keychain(&home, &program).expect_err("the rig stops");
+        let made = calls(dir.path());
+        assert!(
+            !made.iter().any(|c| c.contains(" -s")),
+            "{mode}: a setting was changed: {made:?}"
+        );
+        assert!(error.contains(command), "{mode}: {error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dx_003_the_keychain_rig_stops_on_a_default_in_no_known_form() {
+        stops_before_any_change("odd-default", "default-keychain");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dx_003_the_keychain_rig_stops_on_two_defaults() {
+        stops_before_any_change("two-defaults", "default-keychain");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dx_003_the_keychain_rig_stops_on_a_search_list_line_in_no_known_form() {
+        stops_before_any_change("odd-list", "list-keychains");
     }
 }
