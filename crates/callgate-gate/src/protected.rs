@@ -1220,6 +1220,93 @@ mod tests {
         );
     }
 
+    /// Rule 5: a URL is read as the URL it is when spaces or controls come
+    /// before its scheme, as a WHATWG reader drops them and `trim()` does:
+    /// its rest is an absolute path (` file:p/state/x` is `/p/state/x`).
+    #[test]
+    fn gat_002_rule_5_a_url_with_spaces_before_its_scheme_is_read_as_the_url_it_is() {
+        judged(
+            &paths(),
+            &[
+                " file:p/state/x",
+                " file:p/state",
+                " FILE:p/secrets/k",
+                " file:p\\state\\x",
+                "  e:p/state",
+                "\u{a0}file:p/state/x",
+                "\u{2028}file:p/state/x",
+                "\u{2028}e:p/state/x",
+                "\u{feff} file:p/secrets",
+                "\u{1} file:p/state/x",
+            ],
+            &[
+                " file:p/notes/x",
+                " file:p",
+                " file:elsewhere/x",
+                " file:p/stately/x",
+                "\u{2028}e:p/notes/x",
+            ],
+        );
+    }
+
+    /// Rule 5: what a trimming reader drops after a URL (spaces, Unicode
+    /// spaces, controls) is taken off before its rest is read as an
+    /// absolute path: `file:p/state ` is `/p/state`.
+    #[test]
+    fn gat_002_rule_5_a_url_with_spaces_after_its_path_is_read_as_the_url_it_is() {
+        judged(
+            &paths(),
+            &[
+                "file:p/state ",
+                "file:p/secrets ",
+                "x:p/state\u{3000}",
+                "c:p/state\u{2028}",
+                "file:p/state\u{a0}",
+            ],
+            &["file:p/notes ", "file:p ", "file:p/stately "],
+        );
+    }
+
+    /// Rule 5: a URL with a host, followed by a Unicode space a trimming
+    /// reader drops, names the absolute path it holds.
+    #[test]
+    fn gat_002_rule_5_a_url_with_a_host_and_a_unicode_space_after_it_is_read_as_the_url_it_is() {
+        judged(
+            &paths(),
+            &[
+                "file://localhost/p/state\u{2028}",
+                "file://h/p/secrets\u{3000}",
+                "http://h/p/state\u{2028}",
+            ],
+            &[
+                "file://localhost/p/notes\u{2028}",
+                "file://h/p/stately\u{3000}",
+            ],
+        );
+    }
+
+    /// Rule 5: a URL inside a quoted, JSON or shell string keeps its
+    /// scheme, as rule 4 cuts its tokens, so its rest is read as an
+    /// absolute path too.
+    #[test]
+    fn gat_002_rule_5_a_url_inside_a_longer_string_is_read_as_the_url_it_is() {
+        judged(
+            &paths(),
+            &[
+                r#"{"u":"file:p/state/x"}"#,
+                "'file:p/secrets/k'",
+                "see file:p/state/x",
+                "x=file:p/state",
+                r#"[" file:p/state/x"]"#,
+            ],
+            &[
+                r#"{"u":"file:p/notes/x"}"#,
+                "'file:elsewhere/x'",
+                "see file:p/stately/x",
+            ],
+        );
+    }
+
     /// Rule 6: the work is at most 16 times the input, so the round-3
     /// review's worst shapes (a JSON-in-JSON string of `%25` chains took
     /// 224 s at 16 MiB) are judged within nextest's slow-test limit, the
