@@ -1449,6 +1449,54 @@ mod tests {
         None
     }
 
+    /// A lookup whose `LONG` and `COPILOT_MCP_LONG` are 1 KiB, counting the
+    /// bytes it hands out.
+    fn counting(built: &std::cell::Cell<usize>) -> impl Fn(&str) -> Option<String> + '_ {
+        move |name: &str| {
+            (name == "LONG" || name == "COPILOT_MCP_LONG").then(|| {
+                built.set(built.get() + 1024);
+                "v".repeat(1024)
+            })
+        }
+    }
+
+    /// CON-002: VS Code's `${env:VAR}` and the Copilot file's references
+    /// are expanded within the field's bound, checked while the text is
+    /// built: thousands of references to a long variable stop at 64 KiB,
+    /// having taken no more than the bound and one value.
+    #[test]
+    fn con_002_vscode_and_copilot_variables_stop_at_the_fields_bound_while_they_expand() {
+        let built = std::cell::Cell::new(0usize);
+        let lookup = counting(&built);
+        let vars = Vscode {
+            workspace: None,
+            home: PathBuf::from("/h"),
+            lookup: &lookup,
+        };
+        let Err(failure) = vars.expand(&"${env:LONG}".repeat(5000), "s", "args", false) else {
+            panic!("VS Code: past the bound, and not refused");
+        };
+        assert!(
+            built.get() <= super::super::MAX_TEXT + 1024,
+            "VS Code built {}",
+            built.get()
+        );
+        assert!(failure.message.contains("`args`"), "{}", failure.message);
+        for text in ["${LONG}".repeat(5000), "$COPILOT_MCP_LONG ".repeat(5000)] {
+            built.set(0);
+            let vars = Copilot(&lookup);
+            let Err(failure) = vars.expand(&text, "s", "args", false) else {
+                panic!("Copilot: past the bound, and not refused");
+            };
+            assert!(
+                built.get() <= super::super::MAX_TEXT + 1024,
+                "Copilot built {}",
+                built.get()
+            );
+            assert!(failure.message.contains("`args`"), "{}", failure.message);
+        }
+    }
+
     #[test]
     fn con_002_vscode_variables_expand_or_stop_the_import() {
         let lookup = |name: &str| (name == "REGION").then(|| "bd".to_owned());

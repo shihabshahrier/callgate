@@ -3170,6 +3170,42 @@ mod tests {
         assert!(SecretName::parse(&long).is_ok(), "{long}");
     }
 
+    /// CON-002: `${VAR}` references are expanded within the field's bound,
+    /// checked while the text is built: a field of thousands of references
+    /// to a long variable stops at 64 KiB, having taken from the
+    /// environment no more than the bound and one value, and the refusal
+    /// names the field and not the value.
+    #[test]
+    fn con_002_variables_stop_at_the_fields_bound_while_they_expand() {
+        let value = "v".repeat(1024);
+        let built = std::cell::Cell::new(0usize);
+        let lookup = |name: &str| {
+            (name == "LONG").then(|| {
+                built.set(built.get() + value.len());
+                value.clone()
+            })
+        };
+        let text = "${LONG}".repeat(5000);
+        let Err(failure) = expand_with(&text, "s", "args", &lookup) else {
+            panic!("past the bound, and not refused");
+        };
+        assert!(
+            built.get() <= MAX_TEXT + value.len(),
+            "{} bytes built before the refusal",
+            built.get()
+        );
+        assert!(
+            failure.message.contains("`args`") && failure.message.contains("64 KiB"),
+            "{}",
+            failure.message
+        );
+        assert!(
+            !failure.message.contains(&value[..64]),
+            "{}",
+            failure.message
+        );
+    }
+
     #[test]
     fn con_002_variables_expand_with_defaults_and_an_unset_one_stops() {
         let lookup = |name: &str| (name == "SET").then(|| "value".to_owned());

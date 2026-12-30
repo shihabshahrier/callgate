@@ -8556,3 +8556,83 @@ fn con_002_init_json_prints_no_control_character_a_client_file_holds() {
         );
     }
 }
+
+// --- the text variables expand to ------------------------------------------------
+
+/// A value of `LONG`: long enough that a field of references to it passes
+/// the field's bound, and never in a message.
+fn long_value(length: usize) -> String {
+    "L0ngValue".repeat(length / 9 + 1)[..length].to_owned()
+}
+
+/// CON-002: a field whose references expand past 64 KiB is refused, naming
+/// the file and the field and not the value, for Claude Code's `${VAR}` and
+/// VS Code's `${env:VAR}`.
+#[test]
+fn con_002_a_field_whose_variables_expand_past_its_bound_is_refused() {
+    let value = long_value(1024);
+    for (client, write) in [("claude-code", "claude"), ("vscode", "vscode")] {
+        let machine = Machine::new();
+        let (path, reference) = if write == "claude" {
+            (machine.claude_project(), "${LONG}")
+        } else {
+            (machine.vscode_workspace(), "${env:LONG}")
+        };
+        let server = json!({"type": "stdio", "command": "true", "args": [reference.repeat(5000)]});
+        let key = if write == "claude" {
+            "mcpServers"
+        } else {
+            "servers"
+        };
+        write_json(&path, &json!({key: {"s": server}}));
+        let result = machine.init_with_env(
+            &[("LONG", &value)],
+            &["--client", client, "--secrets", "env", "--dry-run"],
+        );
+        assert_eq!(result.code, Some(1), "--client {client}: {}", result.stderr);
+        let file = path
+            .file_name()
+            .expect("a name")
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            result.stderr.contains("`args`")
+                && result.stderr.contains("64 KiB")
+                && result.stderr.contains(&file),
+            "--client {client}: {}",
+            result.stderr
+        );
+        assert!(
+            !result.stderr.contains(&value[..64]),
+            "--client {client}: the value is shown"
+        );
+    }
+}
+
+/// CON-002: the text one client file's variables expand to is bounded as a
+/// whole, at a client file's own bound, 64 MiB: a file of many fields, each
+/// within its own bound, is refused once their expanded text passes it,
+/// naming the file and not the value.
+#[test]
+fn con_002_a_files_variables_expand_within_a_client_files_bound() {
+    let value = long_value(7000);
+    let machine = Machine::new();
+    // Five servers of 220 arguments, each argument 9 references: 63,000
+    // bytes each once expanded, within a field's bound; 69.3 MB in all.
+    let args: Vec<Value> = (0..220).map(|_| json!("${LONG}".repeat(9))).collect();
+    let servers: serde_json::Map<String, Value> = (0..5)
+        .map(|n| (format!("s{n}"), json!({"command": "true", "args": args})))
+        .collect();
+    write_json(&machine.claude_project(), &json!({"mcpServers": servers}));
+    let result = machine.init_with_env(
+        &[("LONG", &value)],
+        &["--client", "claude-code", "--secrets", "env", "--dry-run"],
+    );
+    assert_eq!(result.code, Some(1), "{}", result.stderr);
+    assert!(
+        result.stderr.contains("64 MiB") && result.stderr.contains(".mcp.json"),
+        "{}",
+        result.stderr
+    );
+    assert!(!result.stderr.contains(&value[..64]), "the value is shown");
+}
