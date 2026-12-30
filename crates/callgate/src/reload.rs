@@ -1403,4 +1403,73 @@ mod tests {
             "the change was dropped"
         );
     }
+
+    /// The lines logged on this thread, as text.
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().expect("the lock").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Lines {
+        /// Keeps what this thread logs until the guard drops.
+        fn kept() -> (Lines, tracing::subscriber::DefaultGuard) {
+            let lines = Lines::default();
+            let writer = lines.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .finish();
+            (lines, tracing::subscriber::set_default(subscriber))
+        }
+
+        /// The lines at `level` that hold `what`.
+        fn at(&self, level: &str, what: &str) -> Vec<String> {
+            let text = String::from_utf8(self.0.lock().expect("the lock").clone()).expect("UTF-8");
+            text.lines()
+                .filter(|line| line.contains(&format!(" {level} ")) && line.contains(what))
+                .map(str::to_owned)
+                .collect()
+        }
+    }
+
+    /// Criterion 1, once per change (finding 4 of 8233240177): a section
+    /// that needs a restart, edited twice to different values, is named
+    /// twice; a change of a rule alone does not name it again, nor does any
+    /// poll. The mutant: the names of the changed sections compared, and not
+    /// what they say.
+    #[test]
+    fn gat_009_each_change_of_a_section_that_needs_a_restart_is_named() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let main = dir.path().join("callgate.toml");
+        let limited = |id: &str, calls: u32| {
+            format!(
+                "{}\n[limits]\ncalls_per_run = {calls}\n",
+                config(id, "allow")
+            )
+        };
+        let (start, holder) = started(&main, &limited("a", 10));
+        let (lines, _kept) = Lines::kept();
+        let t0 = Instant::now();
+        let mut watch = watching(start, Box::new(FileSystem), &holder, t0);
+        for (n, (id, calls, named)) in [("a", 20, 1), ("a", 30, 2), ("b", 30, 2)]
+            .into_iter()
+            .enumerate()
+        {
+            saved(&main, &limited(id, calls));
+            let at = t0 + Duration::from_secs(60) * (u32::try_from(n).expect("a few") + 1);
+            polled_on(&mut watch, &holder, at);
+            let warned = lines.at("WARN", "limits");
+            assert_eq!(warned.len(), named, "rule {id}, {calls} calls: {warned:#?}");
+        }
+        assert_eq!(holder.policy().hash(), hash_of(&main, &limited("b", 30)));
+    }
 }
