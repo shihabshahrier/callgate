@@ -17,7 +17,7 @@ mod formats;
 mod paths;
 mod printed;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write as _};
@@ -1168,6 +1168,12 @@ fn bearer_token(value: &str) -> Option<String> {
 #[derive(Default)]
 struct Names {
     used: BTreeSet<String>,
+    /// For a stem and a number of digits, the number the next try with
+    /// them takes: a try is the stem a suffix of so many digits cuts a base
+    /// to, and the suffix, so bases that share a stem share their numbers,
+    /// and a claim takes a few tries however many names share either
+    /// (CON-002).
+    next: BTreeMap<(String, usize), usize>,
     /// The candidates tried, for the rows that count them.
     tries: u64,
     /// The client file whose values are being held as secrets, and their
@@ -1176,23 +1182,37 @@ struct Names {
 }
 
 impl Names {
-    /// `base`, or `base-2`, `base-3` and so on, whichever is free.
+    /// `base`, or `base-2`, `base-3` and so on, whichever is free, each
+    /// stem cut so the name is at most [`MAX_NAME`]. A base not in use is
+    /// taken in one try; past it, the tries go on from the number kept for
+    /// the cut stem and the suffix's number of digits.
     fn claim(&mut self, base: &str) -> String {
-        let mut n = 1;
+        self.tries += 1;
+        if self.used.insert(base.to_lowercase()) {
+            return base.to_owned();
+        }
+        let mut digits = 1;
         loop {
-            self.tries += 1;
-            let candidate = if n == 1 {
-                base.to_owned()
+            let mut stem = base.to_owned();
+            stem.truncate(MAX_NAME - 1 - digits);
+            let key = (stem.to_lowercase(), digits);
+            let first = if digits == 1 {
+                2
             } else {
-                let suffix = format!("-{n}");
-                let mut stem = base.to_owned();
-                stem.truncate(MAX_NAME - suffix.len());
-                format!("{stem}{suffix}")
+                10usize.pow(digits as u32 - 1)
             };
-            if self.used.insert(candidate.to_lowercase()) {
-                return candidate;
+            let mut n = self.next.get(&key).copied().unwrap_or(first);
+            while n < 10usize.pow(digits as u32) {
+                self.tries += 1;
+                let candidate = format!("{stem}-{n}");
+                n += 1;
+                if self.used.insert(candidate.to_lowercase()) {
+                    self.next.insert(key, n);
+                    return candidate;
+                }
             }
-            n += 1;
+            self.next.insert(key, n);
+            digits += 1;
         }
     }
 
