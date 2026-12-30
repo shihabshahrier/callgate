@@ -1,0 +1,209 @@
+{
+  "instructions": null,
+  "tools": [
+    {
+      "name": "search_tools",
+      "description": "Find tools by what they do, across every connected server. Returns the best matches, each as `server.tool` with its Python signature by default. Use it first when you do not know a tool's exact name; then call the tool with `call_tool` or from a script with `execute_code`.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "detail": {
+            "default": "signature",
+            "description": "`name`: `server.tool` only. `signature`: one line of Python per tool. `full`: each tool's whole stub with its types.",
+            "enum": [
+              "name",
+              "signature",
+              "full"
+            ],
+            "type": "string"
+          },
+          "limit": {
+            "default": 10,
+            "description": "The most tools to return; at most 50 are.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "description": "What the tool should do, in a few words, such as `list open issues`.",
+            "maxLength": 500,
+            "type": "string"
+          },
+          "servers": {
+            "description": "Search only these servers' tools.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "get_tool",
+      "description": "Get one tool's Python stub: its parameters and their types, its return type and its description. Use it before calling a tool whose signature you have not seen.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "language": {
+            "default": "python",
+            "description": "The stub's language.",
+            "enum": [
+              "python"
+            ],
+            "type": "string"
+          },
+          "name": {
+            "description": "The tool, as `server.tool`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "call_tool",
+      "description": "Call one tool and get its result. Use it for a single call. For loops, filtering, joining results or more than two calls, write a script with `execute_code` instead: only what it prints comes back. Every call is checked against the user's policy, and a refused call says why.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "description": "The tool's arguments, as its stub names them.",
+            "type": "object"
+          },
+          "tool": {
+            "description": "The tool, as `server.tool`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tool"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "execute_code",
+      "description": "Run a Python script that calls tools as functions, `server.tool(name=value)` (each server is a module; see `get_tool`), and prints what you need. Use it for loops, filtering, joining results or more than two calls: large results stay in the script, and only what it prints comes back, with the run id and each call's status. Every call in the script is checked against the user's policy. Independent calls can run at once: `a, b = await asyncio.gather(svc.x(), svc.y())`, at most 64 together, each call written inside `gather(...)`; a refused call raises at the `await` and the others' results are lost (no `return_exceptions`). The clock is frozen at the run's start.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "description": "The Python script.",
+            "type": "string"
+          },
+          "language": {
+            "default": "python",
+            "description": "The script's language.",
+            "enum": [
+              "python"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "calls": {
+            "description": "Each tool call the script made, in order.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "error_code": {
+                  "type": "string"
+                },
+                "seq": {
+                  "type": "integer"
+                },
+                "status": {
+                  "type": "string"
+                },
+                "tool": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "seq",
+                "tool",
+                "status"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "output": {
+            "description": "What the script printed, and its final value.",
+            "type": "string"
+          },
+          "run_id": {
+            "description": "The run, for `resume_run` and the journal.",
+            "type": "string"
+          },
+          "truncated": {
+            "description": "`false`, or, when the output was cut at its limit, the handle `callgate.read_output` reads the whole output with (`null` if it could not be kept), its size and the size shown, in bytes.",
+            "oneOf": [
+              {
+                "const": false
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "handle": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "returned_bytes": {
+                    "type": "integer"
+                  },
+                  "total_bytes": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "handle",
+                  "total_bytes",
+                  "returned_bytes"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "required": [
+          "output",
+          "run_id",
+          "calls",
+          "truncated"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "resume_run",
+      "description": "Continue a script that `execute_code` reported as waiting for a person's approval (`approval_pending`). Call it with that answer's `run_id` once the user says the request is answered. If it is still waiting, you get `approval_pending` again and nothing is sent; this tool never approves anything. Once it is answered, the script runs on, and you get what `execute_code` gives for a finished script; calls it made before are not made again. Without a `run_id`, it lists this conversation's runs that wait for approval or have a kept answer.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "run_id": {
+            "description": "The run, as `execute_code`'s answer named it. Leave it out to list this conversation's runs.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    }
+  ]
+}

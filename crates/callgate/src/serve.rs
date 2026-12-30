@@ -342,7 +342,22 @@ impl Service {
     /// [`start`](Self::start), recording every secret value it loads in
     /// `redaction`, so what logs can redact them too (#103).
     pub async fn start_with(loaded: Loaded, redaction: Redaction) -> Result<Service, ServeError> {
+        Self::start_taking(loaded, redaction, crate::prompts::TAKES_UNMEASURED).await
+    }
+
+    /// [`start_with`](Self::start_with), `unmeasured` being whether this
+    /// build takes a prompt variant that is not measured (#703). The config's
+    /// check asked already; a caller may have set the field since.
+    async fn start_taking(
+        loaded: Loaded,
+        redaction: Redaction,
+        unmeasured: bool,
+    ) -> Result<Service, ServeError> {
         let expose = loaded.expose;
+        let prompt = loaded.prompt;
+        prompt
+            .taken(unmeasured)
+            .map_err(|(message, hint)| ServeError::new(format!("{message}; {hint}")))?;
         // Every default applied once, as `config::effective` shows it (#197).
         let resolved = crate::config::resolve(&loaded);
         let limits = resolved.script;
@@ -419,11 +434,11 @@ impl Service {
                     // outputs, for a script to read (DAT-002).
                     let outputs = scripts.outputs().clone();
                     Arc::new(Hybrid::new(
-                        CodeMode::new(calls.clone(), scripts),
+                        CodeMode::new(calls.clone(), scripts, prompt),
                         Passthrough::hybrid(calls, outputs),
                     ))
                 } else {
-                    Arc::new(CodeMode::new(calls, scripts))
+                    Arc::new(CodeMode::new(calls, scripts, prompt))
                 }
             }
         };
@@ -1614,6 +1629,47 @@ mod tests {
             "{problem}"
         );
         assert!(!problem.contains(&short), "{problem}");
+    }
+
+    /// DX-004 (#703, ruling 4): the refusal of a variant that is not
+    /// measured stands where the variant is used too, so a caller of the
+    /// library that sets the field after `load` is refused, in any mode, and
+    /// nothing is opened.
+    #[tokio::test]
+    async fn dx_004_start_refuses_an_unmeasured_variant_set_after_the_load() {
+        use crate::prompts::{Prompt, TAKES_UNMEASURED};
+        let dir = tempfile::tempdir().expect("dir");
+        let journal = dir.path().join("journal.db");
+        for mode in ["code", "passthrough"] {
+            let load = || {
+                let text = format!(
+                    "version = 1\n\n[expose]\nmode = {mode:?}\n\n[journal]\nstore = {:?}\n",
+                    format!("sqlite:{}", journal.display())
+                );
+                let mut loaded =
+                    crate::config::load(&dir.path().join("callgate.toml"), text.as_bytes())
+                        .expect("a valid config");
+                loaded.prompt = Prompt::Compact;
+                loaded
+            };
+            let refused = Service::start_taking(load(), Redaction::default(), false)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{mode}: it started"));
+            assert!(
+                refused.to_string().contains("prompt `compact`")
+                    && refused.to_string().contains("not measured"),
+                "{refused}"
+            );
+            assert!(!journal.exists(), "{mode}: the journal was opened");
+            // `start` asks of this build.
+            let refused = match Service::start(load()).await {
+                Err(error) => error.to_string().contains("not measured"),
+                Ok(_) => false,
+            };
+            assert_eq!(refused, !TAKES_UNMEASURED, "{mode}");
+            let _ = std::fs::remove_file(&journal);
+        }
     }
 
     /// A writable store in memory.
