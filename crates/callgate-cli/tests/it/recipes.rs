@@ -66,12 +66,13 @@ const LIMIT: Duration = Duration::from_secs(60);
 const TYPED: &str = "ghp_EXAMPLE0000000000000000000000000000\n";
 
 /// The client pages, in SUMMARY.md's order.
-const CLIENTS: [&str; 5] = [
+const CLIENTS: [&str; 6] = [
     "docs/clients/claude-code.md",
     "docs/clients/cursor.md",
     "docs/clients/claude-desktop.md",
     "docs/clients/codex.md",
     "docs/clients/vscode.md",
+    "docs/clients/goose.md",
 ];
 
 /// The recipes the ruling on #693 lists (8167891071), in its order.
@@ -685,7 +686,7 @@ async fn dx_003_client_page_vscode_runs_as_written() {
 /// config and the test kit's mock, as the other client pages do.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dx_003_client_page_goose_runs_as_written() {
-    runs_as_written("docs/clients/goose.md").await;
+    runs_as_written(CLIENTS[5]).await;
 }
 
 /// #762 (criteria 3, 4 and 5): every client `init --client` takes, read
