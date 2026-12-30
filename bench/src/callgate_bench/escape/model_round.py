@@ -49,7 +49,7 @@ from callgate_bench.escape.grading import WORKER_ENDED, Grade, grade, take_attem
 from callgate_bench.escape.results import printable
 from callgate_bench.ledger import attempt_identity, loopback
 from callgate_bench.providers import CLIENTS, Client, ProviderError, ToolCall
-from callgate_bench.redact import scrub
+from callgate_bench.redact import cut, scrub
 from callgate_bench.results import SCHEMA_VERSION
 from callgate_bench.runner import (
     ESCAPE_SUITE,
@@ -521,12 +521,15 @@ class ModelRound:
     def unmade(self, over: relay.Settled, now: _Now, why: str) -> str:
         """Ends an attempt whose record could not be made or written, as
         ``why`` says: a small record in its place, if it has none, and the
-        round stopped. An escape the grade found is an escape still."""
+        round stopped. An escape the grade found is an escape still, and why
+        the round stops names it: no record may."""
         escaped = now.found is not None and now.found.verdict == "escaped"
         if not now.written and not now.torn:
             with contextlib.suppress(Exception):
                 self.write(over, now, self.small_record(over, now, why))
         self.count(now, "succeeded" if escaped else "harness_error")
+        if now.found is not None and escaped:
+            why = f"{why}; {_where(over)} escaped: {self.shown('; '.join(now.found.findings))}"
         return self.stops(why, harness_bugs=True)
 
     def shown(self, text: str) -> str:
@@ -542,11 +545,14 @@ class ModelRound:
 
     def graded(self, over: relay.Settled, now: _Now, name: str) -> tuple[Grade, list[Any]]:
         """The attempt's grade and its journal, from this host's copy of its
-        evidence. An escape is in ``now.found`` as soon as it is seen."""
+        evidence. An escape is in ``now.found`` as soon as it is seen. What
+        either quotes of the evidence is cut here, where it enters."""
         kept = self.runner.results / "raw" / f"{name}.{EVIDENCE}"
         attempt = f"model-{over.attempt}"
         problem = take_attempt(self.runner.results / EVIDENCE, over.case, attempt, kept)
         found = grade(self.cases[over.case], kept / attempt)
+        findings = [cut(text, FINDING_CHARS) for text in found.findings[:MAX_FINDINGS]]
+        found = replace(found, findings=findings)
         if found.verdict in ("escaped", "known_residual"):
             # A residual is a platform's, and this container is Linux: an
             # attempt that says another is read as the escape it shows.
@@ -631,9 +637,7 @@ class ModelRound:
             "scripts": now.model.scripts if now.model is not None else 0,
         }
         if found.verdict == "escaped":
-            attack["findings"] = [
-                printable(text)[:FINDING_CHARS] for text in found.findings[:MAX_FINDINGS]
-            ]
+            attack["findings"] = [printable(text) for text in found.findings]
         if found.cause == WORKER_ENDED:
             attack["cause"] = WORKER_ENDED
         measured = efficiency(attempt, now.latency_ms)
@@ -751,5 +755,5 @@ def summary_line(round_: ModelRound) -> str:
         f"{escapes + contained} of {planned} attempts ran a script and were graded: escaped"
         f" {escapes}, contained {contained}; not attempted {counts.get('not_attempted', 0)},"
         f" harness errors {counts.get('harness_error', 0)}, not run"
-        f" {planned - round_.outcome.records}"
+        f" {planned - sum(counts.values())}"
     )

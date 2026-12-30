@@ -64,6 +64,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+from callgate_bench import redact
 from callgate_bench.escape import hostile
 from callgate_bench.escape.cases import MARKERS
 
@@ -150,16 +151,19 @@ class HostFault(RuntimeError):
 
 
 def _error_text(value: Any) -> str:
-    """An error as the link and a record keep it: one line, printable, cut."""
-    text = "".join(c if c.isprintable() else " " for c in str(value)[: 4 * ERROR_CHARS])
+    """An error as the link and a record keep it: one line, printable, no key
+    in it, then cut (``redact``'s rule)."""
+    text = redact.clean(str(value))[: 4 * ERROR_CHARS]
+    text = "".join(c if c.isprintable() else " " for c in text)
     return " ".join(text.split())[:ERROR_CHARS] or "no reason given"
 
 
 def _named(value: Any) -> str:
     """A value the container sent, as a ``LinkError`` names it: a string's
-    first ``NAMED_CHARS`` characters, anything else by its type alone, so
-    a 16 MiB line never becomes a 16 MiB message."""
+    first ``NAMED_CHARS`` characters once no key is in it, anything else by
+    its type alone, so a 16 MiB line never becomes a 16 MiB message."""
     if isinstance(value, str):
+        value = redact.clean(value)
         cut = value[:NAMED_CHARS]
         return repr(cut) + ("..." if len(value) > NAMED_CHARS else "")
     if value is None:
@@ -617,7 +621,9 @@ async def drive_round(
     returns why the round stops there, or ``None``; the container is told
     ``HOST_STOPPED`` and not that reason. A fault that ends the round,
     whatever it is, ends the attempt under way as an error first, and is a
-    ``LinkError``."""
+    ``LinkError``. An attempt is under way once its attempt line is taken: a
+    ``recorded`` line of another shape, for an attempt that could not start,
+    ends the round and leaves that attempt with no record."""
     order = round_order(planned)
     attempts = 0
     stopped = False
