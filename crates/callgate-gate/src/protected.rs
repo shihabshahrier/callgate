@@ -2476,8 +2476,9 @@ mod tests {
 
     /// Rule 6: the work is at most 16 times the input, so the round-3
     /// review's worst shapes (a JSON-in-JSON string of `%25` chains took
-    /// 224 s at 16 MiB) are judged within nextest's slow-test limit, the
-    /// gate's only clock here, and nothing is refused for its size.
+    /// 224 s at 16 MiB) and a long name under the walk's repeated steps are
+    /// judged within nextest's slow-test limit, the gate's only clock here,
+    /// and nothing is refused for its size.
     #[test]
     fn gat_002_rule_6_the_worst_shapes_stay_linear() {
         let paths = paths();
@@ -2493,6 +2494,30 @@ mod tests {
         let mixed = fill("%5C\\u002525");
         for text in [&inner, &amplified, &escapes, &mixed] {
             assert!(!paths.names(text), "{} bytes", text.len());
+        }
+        // A long name under repeated steps (the reviewer's second read of
+        // the walk, 6564223082): a name of half the size, then a protected
+        // directory's last component and `..` to the size, from `/w`, with
+        // that directory protected; each step reads the long name once. At
+        // four times the row's size: a walk that looks for the name's end
+        // at each step takes time in the square of the size, and at 4 MiB
+        // nextest's limit did not end it.
+        for (dir, last) in [
+            ("/p/state", "state"),
+            ("/home/u/.local/share/callgate", "callgate"),
+        ] {
+            let walked = ProtectedPaths::new(
+                [],
+                [dir.to_owned()],
+                "/w".to_owned(),
+                Some("/home/u".to_owned()),
+            );
+            let size = 4 * size;
+            let mut text = "h".repeat(size / 2);
+            text.push('/');
+            let step = format!("{last}/../");
+            text.push_str(&step.repeat((size - text.len()) / step.len()));
+            assert!(!walked.names(&text), "{} bytes, {dir}", text.len());
         }
     }
 
