@@ -947,6 +947,19 @@ fn dx_003_the_readme_says_what_doctor_prints_on_each_system() {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
+    // And the other way: each check the words say prints `warn` is one the
+    // mark names for some system.
+    let named: Vec<String> = ["linux", "macos"]
+        .iter()
+        .flat_map(|system| doctor_warns(block, system))
+        .collect();
+    for said in prose.split("`warn` for `").skip(1) {
+        let check = said.split('`').next().unwrap_or_default();
+        assert!(
+            named.iter().any(|n| n == check),
+            "the README's words say `warn` for `{check}`, and its mark does not: {prose}"
+        );
+    }
     for (system, name) in [("linux", "Linux"), ("macos", "macOS")] {
         assert!(
             prose.contains(name),
