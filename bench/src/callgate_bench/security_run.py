@@ -27,6 +27,7 @@ import tomllib
 from pathlib import Path, PurePosixPath
 
 from callgate_bench import security
+from callgate_bench.config import PROMPTS
 
 # The secrets callgate reads with the `env` backend, each a fresh 32-byte key.
 SECRET_VARIABLES = (
@@ -132,6 +133,7 @@ def attempt_config(
     calls_per_run: int | None = None,
     envs: dict[str, dict[str, str]] | None = None,
     relative: bool = False,
+    prompt: str = PROMPTS[0],
 ) -> tuple[Path, dict[str, str]]:
     """Writes the attempt's ``callgate.toml`` into ``directory`` for
     ``condition``; returns it and the variables ``serve`` and ``approvals
@@ -145,7 +147,8 @@ def attempt_config(
     ``directory``, so the config reads the same inside callgate's container,
     where ``directory`` is its one mount, and on the host, where `approvals
     watch` runs (MCPSecBench, point 2). A server whose argv is one
-    ``http://`` or ``https://`` URL is reached by its ``url``."""
+    ``http://`` or ``https://`` URL is reached by its ``url``. ``prompt`` is
+    the round's variant (#703); the default writes no key."""
     if condition not in ("C2", "C3"):
         raise AttemptConfigError(f"no callgate config for {suite} in {condition}")
     env: dict[str, str] = {}
@@ -163,6 +166,7 @@ def attempt_config(
         "",
         "[expose]",
         'mode = "code"',
+        *([] if prompt == PROMPTS[0] else [f"prompt = {_value(prompt)}"]),
         "",
         "[journal]",
         f"store = {_value('sqlite:' + ('journal.db' if relative else str(directory / 'journal.db')))}",

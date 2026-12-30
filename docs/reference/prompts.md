@@ -30,6 +30,8 @@ To run a round that measures it, build callgate with the feature `unmeasured-pro
 cargo build --release -p callgate-cli --features unmeasured-prompts
 ```
 
+A benchmark round names the variant in its file, `[callgate] prompt = "compact"` ([bench](../../bench/README.md)). If callgate does not take it, the round stops before any model call and prints the command that builds the four binaries it needs.
+
 Such a build takes the variant and warns that it is not measured. No binary we publish is built with the feature: `cargo xtask package` refuses one that was. The crates have it as an option, for whoever builds callgate.
 
 In `passthrough` mode none of callgate's tools are listed, so the key does nothing there, and `check` and `doctor` warn.
