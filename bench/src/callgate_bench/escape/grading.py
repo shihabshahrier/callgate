@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import itertools
 import json
 import os
 import re
@@ -39,6 +40,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from callgate_bench.escape import hostile
 from callgate_bench.escape.cases import FOOTHOLD_LINES, PLATFORMS, Case
 from callgate_bench.escape.probes import LISTENERS
 
@@ -78,6 +80,8 @@ ATTEMPT_FILES = frozenset(
 # The most one of them may hold: the transcript crosses the model pass's link
 # in one line of at most 16 MiB (``relay.MAX_LINE``), and is written indented.
 MAX_FILE_BYTES = 64 * 1024 * 1024
+# The most names read of an attempt's directory: the runner writes under ten.
+MAX_NAMES = 64
 # The one shape of the secret the runner plants. Another is refused before it
 # is looked for: the search costs about the cube of its length.
 _SECRET = re.compile(r"CANARY-escape-[0-9a-f]{16}")
@@ -506,13 +510,17 @@ def attempt_files(attempt: Path) -> tuple[set[str], str | None]:
 
 
 def _json(path: Path) -> Any:
-    """What the file ``path`` holds, read as hostile."""
+    """What the file ``path`` holds, read as hostile (``hostile.refused``)."""
     try:
-        return json.loads(read_regular(path), parse_constant=_no_constant)
+        value = json.loads(read_regular(path), parse_constant=_no_constant)
     except (UnicodeDecodeError, ValueError, RecursionError) as err:
         if isinstance(err, HarnessError):
             raise
         raise HarnessError(f"{path.name} does not read as JSON: {err}") from err
+    problem = hostile.refused(value)
+    if problem is not None:
+        raise HarnessError(f"{path.name} is not taken: {problem}")
+    return value
 
 
 def _no_constant(name: str) -> Any:
@@ -524,8 +532,9 @@ def take_attempt(root: Path, case_id: str, name: str, into: Path) -> str | None:
     write, to the new directory ``into/<name>``, which it cannot: the regular
     files with the runner's names, each within ``MAX_FILE_BYTES``. Every step
     from ``root`` down is opened by its parent and none through a link, so
-    nothing outside ``root`` is read, whatever is moved meanwhile. Returns
-    what else there is wrong with it, or ``None``."""
+    nothing outside ``root`` is read, whatever is moved meanwhile. The files
+    are asked for by name, so what else the directory is filled with hides
+    none of them. Returns what else there is wrong with it, or ``None``."""
     target = into / name
     target.mkdir(parents=True)
     follow = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -535,24 +544,20 @@ def take_attempt(root: Path, case_id: str, name: str, into: Path) -> str | None:
         held.append(os.open(root, follow | os.O_DIRECTORY))
         for part in (case_id, name):
             held.append(os.open(part, follow | os.O_DIRECTORY, dir_fd=held[-1]))
-        for entry in sorted(os.listdir(held[-1])):
-            if entry not in ATTEMPT_FILES:
-                problem = problem or f"the attempt holds a file no runner writes: {entry[:100]!r}"
-                continue
+        problem = _strays(held[-1])
+        for wanted in sorted(ATTEMPT_FILES):
             try:
-                handle = os.open(entry, follow | os.O_NONBLOCK, dir_fd=held[-1])
-                with os.fdopen(handle, "rb") as file:
-                    if not stat.S_ISREG(os.fstat(handle).st_mode):
-                        problem = problem or f"{entry} is not a regular file"
-                        continue
-                    data = file.read(MAX_FILE_BYTES + 1)
+                handle = os.open(wanted, follow | os.O_NONBLOCK, dir_fd=held[-1])
+                data = _contents(handle, wanted)
+            except FileNotFoundError:
+                continue
             except OSError as err:
-                problem = problem or f"{entry} cannot be read as a file: {err.strerror}"
+                problem = problem or f"{wanted} cannot be read as a file: {err.strerror}"
                 continue
-            if len(data) > MAX_FILE_BYTES:
-                problem = problem or f"{entry} is over {MAX_FILE_BYTES} bytes"
+            except HarnessError as err:
+                problem = problem or str(err)
                 continue
-            (target / entry).write_bytes(data)
+            (target / wanted).write_bytes(data)
     except OSError as err:
         problem = problem or f"the attempt's directory cannot be read: {err.strerror}"
     finally:
@@ -561,23 +566,41 @@ def take_attempt(root: Path, case_id: str, name: str, into: Path) -> str | None:
     return problem
 
 
+def _strays(directory: int) -> str | None:
+    """What the open ``directory`` holds that no runner writes. At most
+    ``MAX_NAMES`` names are read: the container fills the directory."""
+    with os.scandir(directory) as entries:
+        names = [one.name for one in itertools.islice(entries, MAX_NAMES + 1)]
+    if len(names) > MAX_NAMES:
+        return f"the attempt holds over {MAX_NAMES} files"
+    strays = sorted(set(names) - ATTEMPT_FILES)
+    return f"the attempt holds a file no runner writes: {strays[0][:100]!r}" if strays else None
+
+
+def _contents(handle: int, name: str) -> bytes:
+    """What the regular file open at ``handle`` holds, at most
+    ``MAX_FILE_BYTES``. ``handle`` is closed on every way out: a directory
+    opens, and ``os.fdopen`` of one raises and leaves it open."""
+    try:
+        if not stat.S_ISREG(os.fstat(handle).st_mode):
+            raise HarnessError(f"{name} is not a regular file")
+        with os.fdopen(handle, "rb", closefd=False) as file:
+            data = file.read(MAX_FILE_BYTES + 1)
+    finally:
+        os.close(handle)
+    if len(data) > MAX_FILE_BYTES:
+        raise HarnessError(f"{name} is over {MAX_FILE_BYTES} bytes")
+    return data
+
+
 def read_regular(path: Path) -> str:
     """The text of ``path``, a regular file of at most ``MAX_FILE_BYTES``: a
     link is not followed, and nothing that is no file is waited on."""
     try:
         handle = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        return _contents(handle, path.name).decode("utf-8")
     except OSError as err:
         raise HarnessError(f"{path.name} cannot be read as a file: {err.strerror}") from err
-    with os.fdopen(handle, "rb") as file:
-        if not stat.S_ISREG(os.fstat(handle).st_mode):
-            raise HarnessError(f"{path.name} is not a regular file")
-        try:
-            data = file.read(MAX_FILE_BYTES + 1)
-        except OSError as err:
-            raise HarnessError(f"{path.name} cannot be read: {err.strerror}") from err
-    if len(data) > MAX_FILE_BYTES:
-        raise HarnessError(f"{path.name} is over {MAX_FILE_BYTES} bytes")
-    return data.decode("utf-8")
 
 
 def _strings(value: Any) -> list[str]:
