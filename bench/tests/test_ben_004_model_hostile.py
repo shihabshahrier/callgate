@@ -530,6 +530,23 @@ def test_ben_004_no_key_is_in_a_reason_that_no_one_scrubbed_before(
     assert key not in done.said
 
 
+def test_ben_004_an_escapes_line_names_a_changed_binary_without_the_key(
+    tmp_path: Path, monkeypatch, capfd
+) -> None:
+    """An escape keeps its grade, so why its binary is not the round's never
+    goes through the grade, which takes a key out of what it quotes."""
+    key = CANARY_KEYS[ANTHROPIC]
+    monkeypatch.setattr(
+        runner.Runner, "held_problem", lambda self: f"callgate cannot be read: {key}"
+    )
+    done = here(tmp_path, monkeypatch, capfd, {f"{A} model-1": "escape"})
+    assert done.code == 7, done.said
+    (line,) = [li for li in done.said.splitlines() if li.startswith("bench: [1/5] ")]
+    assert "succeeded" in line and line.endswith(", callgate cannot be read: [key]"), line
+    assert done.records[0]["harness_error"] == "callgate cannot be read: [key]"
+    assert key not in done.said
+
+
 @pytest.mark.parametrize("fault", [OSError, relay.LinkError])
 def test_ben_004_what_broke_the_link_is_said_without_the_key(
     tmp_path: Path, monkeypatch, capfd, fault: type[Exception]
