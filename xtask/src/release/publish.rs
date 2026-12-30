@@ -165,13 +165,11 @@ impl Release<'_> {
         let on = ["--repo", self.repository];
         let gh = |args: &[&str]| run_in(self.root, "gh", &[args, &on[..]].concat()).map(said);
         let mut release = registries::github(self.version, self.repository)?;
-        // Half an upload in our own draft is none, and is made again. On any
-        // other release it is a file that is not ours, and stops this one.
+        // Half an upload is a file that is lacking. Below, a release that is
+        // out or is another commit's stops here; in our own draft it is taken
+        // out and made again.
         let mut half = Vec::new();
-        if let Some(release) = &mut release
-            && release.draft
-            && release.commit == self.commit
-        {
+        if let Some(release) = &mut release {
             let ours = self.registry.files(self.version)?;
             half.append(&mut release.half);
             half.retain(|name| ours.contains(name));

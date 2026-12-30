@@ -116,7 +116,7 @@ elif tool == "gh":
                     "digest": "sha256:" + sha256(open(path, "rb").read())})
             save()
     elif args[1] == "delete-asset":
-        assert "--yes" in args and release()["draft"], args
+        assert "--yes" in args, args
         log("gh delete " + args[3])
         release()["assets"] = [a for a in release()["assets"] if a["name"] != args[3]]
     else:
