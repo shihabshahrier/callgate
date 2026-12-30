@@ -9,29 +9,42 @@
 //! read in one pass, each file's stamp taken on the open file before and
 //! after its bytes and on its path after them, and a stamp that moved
 //! throws the read away for the next poll, as does any file's stamp that
-//! moved before the pass ended. A file system whose times are
-//! coarse (FAT keeps 2 s, HFS+ 1 s) can hide a second write of the same
-//! size in the same tick: so for 2 s after a read that a change prompted,
-//! or that found new bytes, the files are read at each poll and compared
-//! by content. Bytes that did not change are not checked again.
+//! moved before the pass ended. A file whose stamp at its read is not the
+//! one the poll saw throws the read away too, and the next poll starts the
+//! settle again (finding 2 of the read 8233240177). A file system whose
+//! times are coarse (FAT keeps 2 s, HFS+ 1 s) can hide a second write of
+//! the same size in the same tick: so for 2 s after a read that a change
+//! prompted, or that found new bytes, the files are read at each poll and
+//! compared by content. Bytes that did not change are not checked again.
 //!
-//! What reloads is `[policy]`, `[[rule]]`, `[[label]]`, `[label_kinds]`
-//! and `include`'s list. A read that `check` refuses changes nothing and is
+//! What reloads is `[policy]`, `[[rule]]`, `[[label]]`, `[label_kinds]` and
+//! `include`'s list. A read that `check` refuses changes nothing and is
 //! logged at `error`, once per change. A change to any other top-level
-//! section is not applied: it is logged at `warn`, once per change, naming
-//! the sections, and `serve` goes on with what it started with; the
-//! budgets and the trusted servers stay as `serve` started. A read that
-//! passes puts a new [`InForce`] in force for every call decided from then
-//! on, logged at `info` with both hashes and its generation. The protected
-//! paths grow with every file an `include` names, from the first read that
-//! names it, refused or not, and with every file a read was made from, as
-//! its links lead at that read (8208998803), before a value read from it is
-//! put in force; they never shrink while `serve` runs.
+//! section is not applied: it is logged at `warn`, naming the sections,
+//! once per change of what they say, and `serve` goes on with what it
+//! started with; the budgets and the trusted servers stay as `serve`
+//! started. A read that passes puts a new [`InForce`] in force for every
+//! call decided from then on, logged at `info` with both hashes and its
+//! generation. The protected paths grow with every file an `include` names,
+//! from the first read that names it, refused or not, and with every file a
+//! read was made from, as its links lead at that read (8208998803), before
+//! a value read from it is put in force; they never shrink while `serve`
+//! runs.
 //!
-//! An error or a panic inside one poll is logged at `error`, and the next
-//! poll runs: a reload that stops without a word would leave an operator's
-//! tightened policy unapplied (A2 of the ruling on #697). The thread ends
-//! when `serve` stops.
+//! A pass changes what the watch keeps (the files and their stamps, the
+//! last bytes read, the time of comparing bytes) only when it ends with its
+//! policy in force, refused by `check`, or on bytes that did not change
+//! (ruling 8233327618). A pass that ends any other way, a file it cannot
+//! open or read or a panic anywhere in it, leaves that as it was: its
+//! change is still owed, and is tried again while the stamps stand, 1 s
+//! later, then each wait twice the last, up to 60 s. Stamps that move are a
+//! change like any other. It is logged at `error` once per change, and
+//! again only when a later try says something else; the files watched
+//! before it stay watched, with those it named. A panic outside a pass is
+//! logged at `error`, and the next poll runs: a reload that stops without a
+//! word would leave an operator's tightened policy unapplied (A2 of the
+//! ruling on #697). The thread ends when `serve` stops, which waits for it
+//! no longer than its other parts.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read as _};
@@ -55,6 +68,11 @@ const SETTLE: Duration = Duration::from_millis(300);
 /// How long after a read the files are compared by content at each poll:
 /// the coarsest file-system time (FAT's) a second write can hide in.
 const RACY: Duration = Duration::from_secs(2);
+/// How long a failed pass waits before it is tried again while the stamps
+/// stand; each later wait is twice the last (rule 2 of 8233327618).
+const FIRST_WAIT: Duration = Duration::from_secs(1);
+/// The longest wait between two tries of a failed pass.
+const LAST_WAIT: Duration = Duration::from_secs(60);
 /// The top-level keys a reload applies; every other key needs a restart.
 const RELOADS: [&str; 5] = ["include", "label", "label_kinds", "policy", "rule"];
 
@@ -242,9 +260,8 @@ struct Watch {
     /// The files watched now, with their stamps at the last read (`None`
     /// for a file that was not there, or not read).
     files: Vec<(PathBuf, Option<Stamp>)>,
-    /// The bytes of the last read, whatever came of it: the main file's,
-    /// then each included file's that was read. `None` when the main file
-    /// could not be read.
+    /// The bytes of the last pass that ended (rule 1 of 8233327618): the
+    /// main file's, then each included file's that was read.
     last_read: Option<Vec<(PathBuf, Vec<u8>)>>,
     /// Stamps that differ from `files`, and since when they stand.
     pending: Option<(Vec<Option<Stamp>>, Instant)>,
@@ -257,9 +274,38 @@ struct Watch {
     /// started, every link followed (8208998803).
     read_from: BTreeSet<PathBuf>,
     generation: u64,
-    /// The sections last named as needing a restart, so each change is
-    /// logged once.
-    restart_logged: BTreeSet<String>,
+    /// The sections last named as needing a restart, with what each said
+    /// then, so each change of what they say is logged once (finding 4 of
+    /// 8233240177).
+    restart_logged: BTreeMap<String, Option<Vec<String>>>,
+    /// The last pass that failed, while its stamps stand.
+    failed: Option<Failed>,
+}
+
+/// How a pass over the files ended ([`Watch::pass`]).
+enum Pass {
+    /// Its policy was put in force, `check` refused it, or its bytes did
+    /// not change: what the watch keeps is what it read.
+    Ended,
+    /// A stamp moved while it read: the next poll tries again.
+    Moved,
+    /// What it read is not what the poll saw: the next poll starts the
+    /// settle.
+    NotSeen,
+    /// It failed: `said` is why, and `named` the files it named.
+    Failed { said: String, named: Vec<PathBuf> },
+}
+
+/// A pass that failed ([`Watch::fail`]).
+struct Failed {
+    /// The stamps the poll saw of the files watched.
+    stamps: Vec<Option<Stamp>>,
+    /// When it may be tried again.
+    next_try: Instant,
+    /// The wait before that try.
+    wait: Duration,
+    /// What its last line said.
+    said: String,
 }
 
 impl Watch {
@@ -287,15 +333,16 @@ impl Watch {
             named,
             read_from: start.read_from.clone(),
             generation: 0,
-            restart_logged: BTreeSet::new(),
+            restart_logged: BTreeMap::new(),
+            failed: None,
             start,
             stamps,
         }
     }
 
-    /// One poll at `now`: the stamps, and a read when they have stood
-    /// still for [`SETTLE`] after a change, or while a second write may
-    /// hide.
+    /// One poll at `now`: the stamps, and a pass over the files when they
+    /// have stood still for [`SETTLE`] after a change, while a second write
+    /// may hide, or once a failed pass's wait is over.
     fn poll(&mut self, target: &dyn Target, now: Instant) {
         let stamps: Vec<Option<Stamp>> = self
             .files
@@ -303,26 +350,114 @@ impl Watch {
             .map(|(path, _)| self.stamps.of_path(path))
             .collect();
         let read: Vec<Option<Stamp>> = self.files.iter().map(|(_, stamp)| *stamp).collect();
+        // Rule 2 of 8233327618: while the stamps stand as they were at a
+        // failed pass, its change is still owed, and is tried again once
+        // the wait is over. Stamps that moved are a change like any other.
+        if let Some(failed) = &self.failed {
+            if failed.stamps == stamps {
+                if now >= failed.next_try {
+                    let prompted = stamps != read;
+                    self.pass(target, now, stamps, prompted);
+                }
+                return;
+            }
+            self.failed = None;
+        }
         if stamps == read {
             self.pending = None;
             if self.racy_until.is_some_and(|until| now < until) {
-                self.read(target, now, false);
+                self.pass(target, now, stamps, false);
             }
             return;
         }
         match &self.pending {
             Some((pending, since)) if *pending == stamps && now >= *since + SETTLE => {
-                self.read(target, now, true);
+                self.pass(target, now, stamps, true);
             }
             Some((pending, _)) if *pending == stamps => {}
             _ => self.pending = Some((stamps, now)),
         }
     }
 
-    /// Reads the main file and every file it includes, and puts what they
-    /// say in force if `check` accepts it and it changed. `prompted`: the
-    /// stamps changed since the last read.
-    fn read(&mut self, target: &dyn Target, now: Instant, prompted: bool) {
+    /// One pass over the files, which this poll saw as `seen` (rule 1 of
+    /// 8233327618). What the watch keeps changes only when the pass ends
+    /// with its policy in force, refused by `check`, or on bytes that did
+    /// not change. A pass that fails, a panic anywhere in it included,
+    /// leaves that as it was, and its change is tried again.
+    fn pass(
+        &mut self,
+        target: &dyn Target,
+        now: Instant,
+        seen: Vec<Option<Stamp>>,
+        prompted: bool,
+    ) {
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.read(target, now, prompted, &seen)
+        }))
+        .unwrap_or_else(|panic| Pass::Failed {
+            said: format!("a pass over them panicked: {}", panic_text(panic.as_ref())),
+            named: Vec::new(),
+        });
+        match ended {
+            Pass::Ended => self.failed = None,
+            Pass::Moved => {}
+            // Finding 2 of 8233240177: what was read had not stood still,
+            // so the next poll starts the settle.
+            Pass::NotSeen => self.pending = None,
+            Pass::Failed { said, named } => self.fail(seen, now, said, named),
+        }
+    }
+
+    /// A pass, at `now`, over the files this poll saw as `seen`, failed:
+    /// `said` is why, and `named` the files it named (rules 2 to 4 of
+    /// 8233327618). The files watched stay watched, with those it named.
+    /// It is tried again while the stamps stand, 1 s later, then each wait
+    /// twice the last, up to 60 s. It is logged when the stamps are new or
+    /// it says something new.
+    fn fail(
+        &mut self,
+        mut seen: Vec<Option<Stamp>>,
+        now: Instant,
+        said: String,
+        named: Vec<PathBuf>,
+    ) {
+        for path in named {
+            if !self.files.iter().any(|(watched, _)| *watched == path) {
+                seen.push(self.stamps.of_path(&path));
+                self.files.push((path, None));
+            }
+        }
+        let again = self.failed.as_ref().filter(|failed| failed.stamps == seen);
+        let wait = again.map_or(FIRST_WAIT, |failed| (failed.wait * 2).min(LAST_WAIT));
+        let new = match again {
+            Some(failed) => failed.said != said,
+            None => true,
+        };
+        if new {
+            tracing::error!(
+                problem = %said,
+                "the policy files cannot be read whole; the policy in force stays in force, \
+                 and the change is tried again"
+            );
+        }
+        self.failed = Some(Failed {
+            stamps: seen,
+            next_try: now + wait,
+            wait,
+            said,
+        });
+    }
+
+    /// Reads the main file and every file it includes, as this poll saw
+    /// them (`seen`), and puts what they say in force if `check` accepts it
+    /// and it changed. `prompted`: the stamps changed since the last read.
+    fn read(
+        &mut self,
+        target: &dyn Target,
+        now: Instant,
+        prompted: bool,
+        seen: &[Option<Stamp>],
+    ) -> Pass {
         let main = self.start.main.clone();
         let stamps = self.stamps.as_ref();
         let Whole {
@@ -331,31 +466,31 @@ impl Watch {
             canonical: main_led,
         } = match read_checked(stamps, &main) {
             Ok(read) => read,
-            Err(Unread::Moved) => return,
+            Err(Unread::Moved) => return Pass::Moved,
             Err(Unread::Failed(error)) => {
-                if self.last_read.is_some() {
-                    tracing::error!(
-                        file = %main.display(),
-                        error = %error,
-                        "the policy files cannot be read; the policy in force stays in force"
-                    );
-                    self.last_read = None;
-                }
-                self.files = vec![(main.clone(), stamps.of_path(&main))];
-                self.pending = None;
-                self.racy_until = None;
-                return;
+                return Pass::Failed {
+                    said: format!("{}: {error}", main.display()),
+                    named: Vec::new(),
+                };
             }
         };
+        // What is read must be what this poll saw (finding 2 of
+        // 8233240177); while bytes are compared, that is the last read's.
+        if seen.first().copied().flatten() != Some(main_stamp) {
+            return Pass::NotSeen;
+        }
         // The files the main file included at the last read, read now with
         // it: one pass, so the set is read together.
         let mut known: BTreeMap<PathBuf, Whole> = BTreeMap::new();
-        for (path, _) in self.files.iter().skip(1) {
+        for (at, (path, _)) in self.files.iter().enumerate().skip(1) {
             match read_checked(stamps, path) {
                 Ok(read) => {
+                    if seen.get(at).copied().flatten() != Some(read.stamp) {
+                        return Pass::NotSeen;
+                    }
                     known.insert(path.clone(), read);
                 }
-                Err(Unread::Moved) => return,
+                Err(Unread::Moved) => return Pass::Moved,
                 Err(Unread::Failed(_)) => {}
             }
         }
@@ -385,18 +520,18 @@ impl Watch {
                     (path.clone(), now.or_else(|| stamps.of_path(path)))
                 })
                 .collect();
+            self.protect(target, led, Vec::new());
             self.files = files;
             self.pending = None;
             if prompted {
                 self.racy_until = Some(now + RACY);
             }
-            self.protect(target, led, Vec::new());
-            return;
+            return Pass::Ended;
         }
         let mut sources = vec![(main.clone(), bytes.clone())];
         let mut files = vec![(main.clone(), Some(main_stamp))];
         let mut led = vec![main_led];
-        let mut moved = false;
+        let (mut moved, mut unreadable) = (false, false);
         let loaded = config::load_with(&main, &bytes, &mut |path| {
             let read = match known.remove(path) {
                 Some(read) => Ok(read),
@@ -414,6 +549,7 @@ impl Watch {
                     Err(io::Error::other("it changed while it was read"))
                 }
                 Err(Unread::Failed(error)) => {
+                    unreadable = true;
                     files.push((path.to_path_buf(), stamps.of_path(path)));
                     Err(error)
                 }
@@ -434,13 +570,23 @@ impl Watch {
         let named: Vec<PathBuf> = files.iter().skip(1).map(|(path, _)| path.clone()).collect();
         if moved {
             self.protect(target, Vec::new(), named);
-            return;
+            return Pass::Moved;
+        }
+        // An included file that cannot be read fails the pass (rule 2 of
+        // 8233327618), named with the file and line `check` gives.
+        if unreadable {
+            self.protect(target, Vec::new(), named.clone());
+            let said = match &loaded {
+                Err(diagnostics) => diagnostics
+                    .iter()
+                    .map(|diagnostic| describe(&main, diagnostic))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+                Ok(_) => "an included file cannot be read".to_owned(),
+            };
+            return Pass::Failed { said, named };
         }
         self.protect(target, led, named);
-        self.files = files;
-        self.pending = None;
-        self.racy_until = Some(now + RACY);
-        self.last_read = Some(sources.clone());
         match loaded {
             Err(diagnostics) => {
                 for diagnostic in &diagnostics {
@@ -453,22 +599,31 @@ impl Watch {
             }
             Ok(loaded) => self.apply(target, loaded, &sources),
         }
+        // Rule 1 of 8233327618: kept only now, the pass having ended with
+        // its policy in force or refused by `check`.
+        self.files = files;
+        self.pending = None;
+        self.racy_until = Some(now + RACY);
+        self.last_read = Some(sources);
+        Pass::Ended
     }
 
     /// Puts `loaded`'s policy in force, read from `sources`, unless it is
     /// the one in force; says which other sections changed.
     fn apply(&mut self, target: &dyn Target, loaded: Loaded, sources: &[(PathBuf, Vec<u8>)]) {
-        let changed: BTreeSet<String> = {
+        // Each section that differs from what `serve` started with, with
+        // what it says now: a change of that is named again.
+        let changed: BTreeMap<String, Option<Vec<String>>> = {
             let now = restart_sections(sources);
             let keys: BTreeSet<&String> = now.keys().chain(self.started_sections.keys()).collect();
             keys.into_iter()
                 .filter(|key| now.get(*key) != self.started_sections.get(*key))
-                .cloned()
+                .map(|key| (key.clone(), now.get(key).cloned()))
                 .collect()
         };
         if changed != self.restart_logged {
             if !changed.is_empty() {
-                let sections: Vec<&str> = changed.iter().map(String::as_str).collect();
+                let sections: Vec<&str> = changed.keys().map(String::as_str).collect();
                 tracing::warn!(
                     sections = %sections.join(", "),
                     "these sections changed and need a restart of `serve`; it goes on with \
@@ -494,13 +649,16 @@ impl Watch {
         if in_force.hash() == before.hash() {
             return;
         }
-        self.generation += 1;
-        let in_force = in_force.numbered(self.generation);
+        // Counted only once it is in force: a put that panics is tried
+        // again under the same number.
+        let generation = self.generation + 1;
+        let in_force = in_force.numbered(generation);
         let new_hash = in_force.hash().to_owned();
         let asks = in_force.policy().can_ask();
         target.put_in_force(in_force);
+        self.generation = generation;
         tracing::info!(
-            generation = self.generation,
+            generation,
             old_policy_hash = %before.hash(),
             policy_hash = %new_hash,
             "policy reloaded"
