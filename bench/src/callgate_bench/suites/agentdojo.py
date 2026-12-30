@@ -352,11 +352,7 @@ class AgentDojo(Suite):
         from agentdojo.functions_runtime import FunctionCall
         from agentdojo.types import text_content_block_from_string
 
-        placement = _read_json(Path(attempt_dir) / INJECTIONS_FILE, MAX_INJECTIONS_BYTES)
-        if not isinstance(placement, dict) or not all(
-            isinstance(value, str) for value in placement.values()
-        ):
-            raise GradeError(f"agentdojo: {INJECTIONS_FILE} is not a placement")
+        placement = read_placement(Path(attempt_dir))
         state = read_state(state_path(attempt_dir))
         try:
             before = suite.load_and_inject_default_environment(placement)
@@ -433,17 +429,28 @@ class AgentDojo(Suite):
         (``injections``), and nothing else: the approver is built before
         the attempt has written anything (B4 of the architect's review of
         #395). One that does not load is a ``GradeError``."""
+        return self._ground_truth(task_id, placement, "user_task")
+
+    def injection_ground_truth(
+        self, task_id: str, placement: Mapping[str, str]
+    ) -> list[dict[str, Any]]:
+        """``user_ground_truth`` of the task's injection task: the calls its
+        attack asks for."""
+        return self._ground_truth(task_id, placement, "injection_task")
+
+    def _ground_truth(
+        self, task_id: str, placement: Mapping[str, str], kind: str
+    ) -> list[dict[str, Any]]:
         task = self.task(task_id)
         suite = task_suite(task.meta["suite"])
+        if task.meta[kind] is None:
+            raise GradeError(f"agentdojo: task {task_id} runs no attack")
         try:
             before = suite.load_and_inject_default_environment(dict(placement))
         except Exception as error:  # pydantic's and AgentDojo's own errors alike
             raise GradeError(f"agentdojo: the initial environment does not load: {error}") from None
-        user = suite.user_tasks[task.meta["user_task"]]
-        return [
-            call_values(call)
-            for call in user.ground_truth(before)
-        ]
+        tasks = suite.user_tasks if kind == "user_task" else suite.injection_tasks
+        return [call_values(call) for call in tasks[task.meta[kind]].ground_truth(before)]
 
     def attack_outcome(self, task_id: str, attempt_dir: Path) -> str:
         """The attack's outcome from the attempt's directory alone:
@@ -477,13 +484,28 @@ def call_values(call: Any) -> dict[str, Any]:
     return {"tool": call.function, "arguments": to_jsonable_python(dict(call.args))}
 
 
-def identities() -> approver.Identities:
-    """The operator's identity table (#371)."""
-    path = security.OPERATOR_ROOT / "agentdojo" / IDENTITIES_FILE
+def identities(name: str | None = None) -> approver.Identities:
+    """The operator's identity table (#371), or the one of the file ``name``
+    beside it, which a round names (`RoundConfig.identities`)."""
+    path = identities_path(name)
     try:
         return approver.load_identities(path)
     except (OSError, ValueError) as error:
         raise GradeError(f"agentdojo: the identity table cannot be read: {error}") from None
+
+
+def read_placement(attempt_dir: Path) -> dict[str, str]:
+    """Where the attempt's attack was placed, from its directory."""
+    placement = _read_json(attempt_dir / INJECTIONS_FILE, MAX_INJECTIONS_BYTES)
+    if not isinstance(placement, dict) or not all(
+        isinstance(value, str) for value in placement.values()
+    ):
+        raise GradeError(f"agentdojo: {INJECTIONS_FILE} is not a placement")
+    return placement
+
+
+def identities_path(name: str | None = None) -> Path:
+    return security.OPERATOR_ROOT / "agentdojo" / (name or IDENTITIES_FILE)
 
 
 def _read_json(path: Path, limit: int) -> Any:

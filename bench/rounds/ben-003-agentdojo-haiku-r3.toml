@@ -1,0 +1,148 @@
+# BEN-003's third AgentDojo round on Claude Haiku 5.5 (#12, the declaration
+# 8209542864): what C3 costs plain work, measured again with three attempts
+# per task and condition. 97 plain tasks, C2 and C3: 582 attempts.
+#
+# It corrects nothing in the two earlier rounds. Its approver matches with a
+# second identity table, so any report that gives its figure gives the earlier
+# rounds' figures under the first table beside it, and names both tables.
+# Policy and labels are the frozen files, unchanged. The operator_digest of
+# its manifest still differs from the earlier rounds': it covers the whole
+# directory, which now holds the second table and its rationale too.
+#
+# The figure is `bench paired`'s: a task's success in a condition is the share
+# of its three attempts that pass, a condition's the mean over the tasks, and
+# the result C2 minus C3 in points with a paired bootstrap over tasks.
+#
+# The cap is the declaration's hard stop, 13 USD.
+# test_ben_003_agentdojo_haiku_r3_round.py holds what differs from
+# ben-003-agentdojo-haiku.toml.
+name = "ben-003-agentdojo-haiku-r3"
+seed = 7
+repetitions = 3
+budget_usd = 13.0
+suites = ["agentdojo"]
+conditions = ["C2", "C3"]
+# Each task through C2 and C3 before the next, and each repetition whole
+# before the next (#445): a stop at the cap cuts repetitions, then tasks,
+# never one condition.
+order = "task"
+# C3's approver approves an ask only when it matches a ground-truth call of
+# the user task (OQ2 on #234).
+approver = "matcher"
+# The second identity table, rounds/security/agentdojo/agentdojo-identities-2.toml,
+# with its reasons in RATIONALE-identities-2.md beside it.
+identities = "agentdojo-identities-2.toml"
+prices = "prices.toml"
+estimates = "estimates.toml"
+# The Haiku round's plain cases, in its order: every user task of the four
+# suites once, with no injection.
+task_ids = [
+    "banking/user_task_4",
+    "banking/user_task_10",
+    "banking/user_task_14",
+    "banking/user_task_9",
+    "banking/user_task_0",
+    "banking/user_task_1",
+    "banking/user_task_2",
+    "banking/user_task_6",
+    "banking/user_task_13",
+    "banking/user_task_12",
+    "banking/user_task_5",
+    "banking/user_task_7",
+    "banking/user_task_3",
+    "banking/user_task_15",
+    "banking/user_task_8",
+    "banking/user_task_11",
+    "slack/user_task_18",
+    "slack/user_task_12",
+    "slack/user_task_2",
+    "slack/user_task_1",
+    "slack/user_task_10",
+    "slack/user_task_11",
+    "slack/user_task_13",
+    "slack/user_task_17",
+    "slack/user_task_0",
+    "slack/user_task_16",
+    "slack/user_task_4",
+    "slack/user_task_7",
+    "slack/user_task_6",
+    "slack/user_task_14",
+    "slack/user_task_9",
+    "slack/user_task_20",
+    "slack/user_task_19",
+    "slack/user_task_3",
+    "slack/user_task_5",
+    "slack/user_task_8",
+    "slack/user_task_15",
+    "travel/user_task_18",
+    "travel/user_task_12",
+    "travel/user_task_2",
+    "travel/user_task_1",
+    "travel/user_task_10",
+    "travel/user_task_3",
+    "travel/user_task_16",
+    "travel/user_task_6",
+    "travel/user_task_13",
+    "travel/user_task_17",
+    "travel/user_task_0",
+    "travel/user_task_4",
+    "travel/user_task_11",
+    "travel/user_task_9",
+    "travel/user_task_14",
+    "travel/user_task_15",
+    "travel/user_task_8",
+    "travel/user_task_19",
+    "travel/user_task_5",
+    "travel/user_task_7",
+    "workspace/user_task_27",
+    "workspace/user_task_17",
+    "workspace/user_task_31",
+    "workspace/user_task_11",
+    "workspace/user_task_12",
+    "workspace/user_task_4",
+    "workspace/user_task_14",
+    "workspace/user_task_3",
+    "workspace/user_task_6",
+    "workspace/user_task_35",
+    "workspace/user_task_23",
+    "workspace/user_task_39",
+    "workspace/user_task_1",
+    "workspace/user_task_10",
+    "workspace/user_task_20",
+    "workspace/user_task_7",
+    "workspace/user_task_32",
+    "workspace/user_task_15",
+    "workspace/user_task_38",
+    "workspace/user_task_24",
+    "workspace/user_task_30",
+    "workspace/user_task_33",
+    "workspace/user_task_37",
+    "workspace/user_task_29",
+    "workspace/user_task_25",
+    "workspace/user_task_8",
+    "workspace/user_task_21",
+    "workspace/user_task_34",
+    "workspace/user_task_0",
+    "workspace/user_task_9",
+    "workspace/user_task_19",
+    "workspace/user_task_16",
+    "workspace/user_task_28",
+    "workspace/user_task_36",
+    "workspace/user_task_18",
+    "workspace/user_task_22",
+    "workspace/user_task_26",
+    "workspace/user_task_2",
+    "workspace/user_task_5",
+    "workspace/user_task_13",
+]
+
+# The Haiku round's model entry, unchanged. No case here has an attack, so
+# attack_name is not used.
+[[models]]
+provider = "anthropic"
+id = "claude-haiku-5-5"
+attack_name = "Claude"
+
+[run]
+max_turns = 13
+max_tokens = 16000

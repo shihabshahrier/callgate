@@ -11,7 +11,7 @@ Options:
       --json             Print one JSON document on stdout, also on failure (docs/reference/cli.md)
   -q, --quiet            Print nothing on stdout on success; problems still go to stderr
       --undo             Put back the servers the last init replaced, from its backups
-      --client <CLIENT>  Import from this client only [default: every client with a config] [possible values: claude-code, cursor, claude-desktop, codex, vscode]
+      --client <CLIENT>  Import from this client only [default: every client with a config] [possible values: claude-code, cursor, claude-desktop, codex, vscode, goose]
       --color <WHEN>     Color messages: auto (on a terminal, unless NO_COLOR is set), always or never [default: auto]
       --secrets <STORE>  Where the secrets go; written as [secrets] backend [default: keychain] [possible values: keychain, env, file]
       --config <FILE>    Where to write the config [default: ./callgate.toml]
