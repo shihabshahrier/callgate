@@ -16,6 +16,11 @@ const VERSION: &str = "0.2.0";
 const NAME: &str = "ghcr.io/shihabshahrier/callgate";
 /// What must be in no argument, no log and no file that is left.
 const TOKEN: &str = "a-registry-token";
+/// The user and that token in base64, without the padding.
+const ENCODED: &str = "YWN0b3I6YS1yZWdpc3RyeS10b2tlbg";
+/// What the registry gives for it, and what it gives to anyone.
+const BEARER: &str = "a-bearer-token";
+const ANYONE: &str = "an-open-token";
 
 /// Writes what `docker save` writes: `argv[2]` is the architecture, `argv[3]`
 /// what is wrong with it.
@@ -30,7 +35,8 @@ def image(arch):
     layers = [("%s layer %d " % (arch, n)).encode() * 500 for n in range(3)]
     ids = ["sha256:" + hashlib.sha256(l).hexdigest() for l in layers]
     if fault == "another layer": ids[1] = "sha256:" + "0" * 64
-    config = json.dumps({"architecture": arch, "os": "linux", "rootfs": {"type": "layers", "diff_ids": ids}}, indent=1).encode()
+    more = {"variant": "v8"} if fault == "variant" else {}
+    config = json.dumps({"architecture": arch, **more, "os": "linux", "rootfs": {"type": "layers", "diff_ids": ids}}, indent=1).encode()
     kind = "layer.v1.tar" + ("+zstd" if fault == "another form" else "")
     return put(json.dumps({"schemaVersion": 2, "mediaType": OCI + "manifest.v1+json", "config": put(config, "config.v1+json"),
         "layers": [put(l, kind) for l in layers]}).encode(), "manifest.v1+json")
@@ -78,16 +84,19 @@ if tool == "curl":
     path, code, body = url[len("https://ghcr.io"):], "200", ""
     if path.startswith("/token?"):
         assert f"scope=repository:{NAME}:pull" in path and "service=ghcr.io" in path, path
-        if basic in held: body = '{"token": "with"}'
-        elif "Authorization" not in held and state["public"]: body = '{"token": "without"}'
+        if basic in held: body = '{"token": "a-bearer-token"}'
+        elif "Authorization" not in held and state["public"]: body = '{"token": "an-open-token"}'
         else: code, body = "403", '{"errors": [{"code": "DENIED"}]}'
     else:
         what = path[len(f"/v2/{NAME}/manifests/"):]
-        assert "Bearer with" in held or "Bearer without" in held, held
+        assert "Bearer a-bearer-token" in held or "Bearer an-open-token" in held, held
         for kind in ("index", "manifest"): assert f"application/vnd.oci.image.{kind}.v1+json" in held, held
-        log = "read " if "Bearer without" in held else "ask "
+        log = "read " if "Bearer an-open-token" in held else "ask "
         open(home + "/log", "a").write(log + what + "\n")
         body = state["blobs"].get(state["tags"].get(what, what))
+        if state.pop("late", None):
+            body = None
+            json.dump(state, open(home + "/state.json", "w"))
         if body is None: code, body = "404", '{"errors": [{"code": "MANIFEST_UNKNOWN"}]}'
     code = state["status"].get(path.split("?")[0], code)
     open(after("-o"), "w").write(body)
@@ -118,6 +127,7 @@ else:
         if lie != "nothing":
             state["tags"][tag] = sha(index); state["blobs"][sha(index)] = index
             state["blobs"].update(manifests)
+            if lie == "late": state["late"] = True
         json.dump(state, open(home + "/state.json", "w"))
     else:
         import shutil
@@ -230,6 +240,11 @@ impl World {
 
     fn make(&self) -> Output {
         let _ = fs::remove_dir_all(self.at("layout"));
+        self.make_there()
+    }
+
+    /// With the output as it is.
+    fn make_there(&self) -> Output {
         let (built, recorded, out) = (self.at("built"), self.at("recorded"), self.at("layout"));
         let mut args = vec!["image", "make", "--version", self.version];
         args.extend(["--built", text(&built), "--digests", text(&recorded)]);
@@ -247,11 +262,12 @@ impl World {
         }
         let output = self.run(&args);
         // Whatever happened, the token is nowhere.
-        assert!(!said(&output).contains(TOKEN), "{}", said(&output));
+        for form in [TOKEN, ENCODED, BEARER, ANYONE] {
+            assert!(!said(&output).contains(form), "{}", said(&output));
+        }
         for line in self.lines("arguments") {
             assert!(!line.contains(TOKEN), "{line}");
-            let encoded = "YWN0b3I6YS1yZWdpc3RyeS10b2tlbg";
-            assert!(!line.contains(encoded), "{line}");
+            assert!(!line.contains(ENCODED), "{line}");
             assert!(
                 !line.contains("creds") && !line.contains("Bearer"),
                 "{line}"
@@ -367,6 +383,34 @@ for new, old in zip(now["layers"], was["layers"]):
     assert_eq!(blobs.count(), 1 + 2 * (1 + 1 + 3));
     let again = world.make();
     assert_eq!(again.stdout, fs::read(world.at("record")).expect("read"));
+}
+
+/// A layout that is there is somebody's, and stays as it is.
+#[test]
+fn tru_004_an_index_is_not_made_over_another() {
+    let world = World::made(VERSION);
+    let index = fs::read(world.at("layout/index.json")).expect("read");
+    let output = world.make_there();
+    assert_eq!(output.status.code(), Some(1), "{}", said(&output));
+    assert_eq!(
+        fs::read(world.at("layout/index.json")).expect("read"),
+        index
+    );
+}
+
+/// A reader picks an image by its platform, so the index says all of it.
+#[test]
+fn tru_004_the_index_says_the_variant_a_config_has() {
+    let world = World::new();
+    world.save("arm64", "variant");
+    let output = world.make();
+    assert_eq!(output.status.code(), Some(0), "{}", said(&output));
+    fs::write(world.at("record"), &output.stdout).expect("write");
+    let index: Value = serde_json::from_slice(&world.blob(&world.digest("index"))).expect("JSON");
+    let platform = |at: usize| index["manifests"][at]["platform"].clone();
+    assert_eq!(platform(0), json!({"os": "linux", "architecture": "amd64"}));
+    let expected = json!({"os": "linux", "architecture": "arm64", "variant": "v8"});
+    assert_eq!(platform(1), expected);
 }
 
 #[test]
@@ -495,6 +539,23 @@ fn tru_004_what_the_push_left_is_read_back_and_compared() {
     }
 }
 
+/// A registry may take a while to show a push: it is asked again.
+#[test]
+fn tru_004_a_push_that_shows_late_is_waited_for() {
+    let world = World::made(VERSION);
+    world.with("lie", json!("late"));
+    let output = world.image("publish");
+    assert_eq!(output.status.code(), Some(0), "{}", said(&output));
+    assert_eq!(world.pushed(), [format!("push {VERSION}")]);
+    let log = world.lines("log");
+    let asked = log.iter().filter(|line| **line == format!("ask {VERSION}"));
+    assert_eq!(
+        asked.count(),
+        3,
+        "before the push, and twice after: {log:?}"
+    );
+}
+
 /// The layout goes from one job to another: each blob is held to the record.
 #[test]
 fn tru_004_a_layout_that_is_not_the_recorded_one_is_not_pushed() {
@@ -565,6 +626,35 @@ fn tru_004_latest_moves_once_the_image_can_be_read_without_a_token() {
     assert_eq!(world.pushed().len(), 2);
 }
 
+/// The first release may be a candidate, and its package new and private.
+#[test]
+fn tru_004_a_pre_release_that_nobody_can_pull_stops_too() {
+    let world = World::made("0.2.0-rc.1");
+    assert_eq!(world.image("publish").status.code(), Some(0));
+    world.with("public", json!(false));
+    let output = world.image("finish");
+    assert_eq!(output.status.code(), Some(1), "{}", said(&output));
+    assert!(
+        said(&output).contains("makes it public"),
+        "{}",
+        said(&output)
+    );
+}
+
+/// What `latest` is cannot be known, so nothing is pushed over it.
+#[test]
+fn tru_004_a_latest_that_cannot_be_read_is_not_replaced() {
+    let world = World::made(VERSION);
+    assert_eq!(world.image("publish").status.code(), Some(0));
+    for status in ["500", "403"] {
+        let path = "/v2/shihabshahrier/callgate/manifests/latest";
+        world.with("status", json!({ path: status }));
+        let output = world.image("finish");
+        assert_eq!(output.status.code(), Some(1), "{status}: {}", said(&output));
+        assert_eq!(world.pushed().len(), 1, "{status}");
+    }
+}
+
 /// `latest` is never a pre-release, and never goes back: a release that stopped
 /// may be finished after a later one.
 #[test]
@@ -595,6 +685,9 @@ fn tru_004_latest_is_the_highest_release() {
     };
     latest(of("0.1.9"), true, 0);
     latest(of("0.10.0"), false, 0);
+    // Another image that says this version: the version's own tag was read
+    // back as this one, so `latest` is put right.
+    latest(of(VERSION), true, 0);
     // What it is cannot be known, so it is not replaced.
     for body in [of("x"), "{}".to_owned(), "{".to_owned()] {
         latest(body, false, 1);
