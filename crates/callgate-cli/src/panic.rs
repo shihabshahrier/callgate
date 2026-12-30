@@ -94,6 +94,14 @@ fn said(info: &PanicHookInfo<'_>) {
     // As the default hook writes it; a failed write has nowhere to go.
     let _ = write!(
         std::io::stderr().lock(),
-        "\nthread '{name}' panicked{location}:\n{message}\n{tail}"
+        "{}",
+        text_line(name, &location, &message, &tail)
     );
+}
+
+/// The text form of a panic's line: the thread's name, where it panicked,
+/// the message, already redacted, and the backtrace's note or the
+/// backtrace, as the default hook writes them.
+fn text_line(name: &str, location: &str, message: &str, tail: &str) -> String {
+    format!("\nthread '{name}' panicked{location}:\n{message}\n{tail}")
 }
