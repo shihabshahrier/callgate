@@ -52,9 +52,9 @@
 //!    Tokens are cut at whitespace that is not a control character (a tab
 //!    or a newline stays in its token, to be trimmed at its ends) and
 //!    separators, at separators only, both again but not at `:` (so a URL
-//!    keeps its scheme), at quotes and
-//!    brackets only (as rule 4 cuts), and at each quote mark alone (as a
-//!    JSON or shell reader takes a string out). Each reading and token is
+//!    keeps its scheme), at quotes and brackets only (as rule 4 cuts), and
+//!    at each quote mark alone (as a JSON or shell reader takes a string
+//!    out). Each reading and token is
 //!    read as it is; with what a trimming reader drops at either end taken
 //!    off (Unicode spaces, controls, U+FEFF; a U+FFFD that was in the text
 //!    is a character and stays); with only what a WHATWG URL reader drops
@@ -71,12 +71,34 @@
 //!    string in which it stands as a word, because each word is also read
 //!    as a string of its own, by every rule. A word is what lies between
 //!    two delimiters, or a delimiter and an end, in the string as it is
-//!    given, before any reading decodes it. Both kinds are read: with
-//!    every Unicode whitespace character a delimiter
-//!    (`char::is_whitespace`), and with only space, tab, LF, VT, FF and CR
-//!    (C's `isspace`), so U+00A0, U+0085 and the other Unicode spaces stay
-//!    inside a word of that kind. So in `rm -r /p/a=b/../state`, with a space or a
-//!    tab between its words, the path is read whole.
+//!    given, before any reading decodes it. Both kinds are read: with every
+//!    Unicode whitespace character a delimiter (`char::is_whitespace`), and
+//!    with only space, tab, LF, VT, FF and CR (C's `isspace`), so U+00A0,
+//!    U+0085 and the other Unicode spaces stay inside a word of that kind.
+//!    So in `rm -r /p/a=b/../state`, with a space or a tab between its
+//!    words, the path is read whole.
+//!
+//!    **Walk:** each of those forms is also resolved one step at a time as
+//!    one path, split on `/` alone, and refused when at a step its last
+//!    components are a protected directory's as one of three readers reads
+//!    them: an absolute path from any `/`; a path from the working
+//!    directory that starts at the string's start, or inside a component
+//!    right after a character a path may start after; and a path from the
+//!    home after a `~` that stands alone at such a start. A name goes on
+//!    after a letter, a digit, a combining mark, `.`, `-`, `_`, `~`, `@`
+//!    and `\`, so `/p/state-old`, `/p/state@x` and `/p/statement` are
+//!    siblings of `/p/state`; a path may start after any other character,
+//!    and after `@` (`-d @state`). What a `..` takes off may hold anything,
+//!    so no reader's delimiters matter: `--path=/p/a,b/../state`,
+//!    `src=/p/a,b/../state;dst=x/..` and `rm<U+001C>/p/n/../state` are
+//!    refused from any working directory, and `--path=../a,b/../state` from
+//!    `/p/x`. A match is made at a step, so text after the path cannot undo
+//!    it: `state/../notes` is refused from `/p`, as `/p/state/../notes` is.
+//!    Inside a protected directory every relative reading is refused: a
+//!    reader of the working directory, or of a home inside one, that stands
+//!    at or under it at a step. Each component is pushed and popped once,
+//!    and the depths the walk keeps grow only with the readers that start,
+//!    so it is linear in the text.
 //!
 //!    A new file with a name that is not protected, written into a
 //!    protected directory by a spelling no modelled reader reads, is a
@@ -84,10 +106,13 @@
 //!    run time (#313). Rule 5 reads the words these two splittings give; a
 //!    word that only another splitting gives is not read as a word
 //!    (Python's `split()`, JavaScript's `\s` and a shell each split at a
-//!    slightly different set). Rule 5 models word splitting, not a shell:
-//!    in a command line it does not read a path behind a delimiter other
-//!    than whitespace that also stands inside the path, nor a shell's
-//!    escapes, joined quotes, globs or expansions.
+//!    slightly different set), though the walk reads a path in it all the
+//!    same. The walk does not read a path glued to letters that can
+//!    continue a name (`-I../state`), a list joined by a character of its
+//!    lists, a shell's escapes, joined quotes, globs or expansions, nor a
+//!    path read from a base other than `/`, the working directory and the
+//!    home; URL readings (an empty segment for `..` to take off, `%2e`
+//!    dots, a scheme's rest read as absolute) stay with the tokens above.
 //!
 //! 6. **NUL, `?` and `#`:** each reading is also read up to its first NUL,
 //!    as a C reader reads it, and, for rule 5, up to its first `?` or `#`,
