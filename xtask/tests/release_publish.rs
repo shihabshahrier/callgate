@@ -580,20 +580,71 @@ fn tru_004_another_file_under_our_name_stops_the_release() {
     }
 }
 
-/// GitHub shows a file whose upload did not end, and that is not one.
+/// GitHub shows a file whose upload did not end, and that is not one. The next
+/// run takes it out of its own draft and uploads it again.
 #[test]
-fn tru_004_half_an_upload_is_not_a_file_of_the_release() {
-    let world = World::new();
-    let name = world.list("github").remove(0);
-    let ours = sha256(&world.file("github", &name));
-    holds(&world, "github", &name, &ours, false);
-    let mut state = world.state();
-    state["releases"][1]["assets"][0]["state"] = json!("starter");
-    world.set(&state);
-    let output = world.release("publish", "github", &[]);
-    assert_eq!(code(&output), Some(1));
-    assert!(said(&output).contains(&name), "{}", said(&output));
-    assert_eq!(world.log(), Vec::<String>::new());
+fn tru_004_half_an_upload_is_made_again_by_the_next_run() {
+    let names = World::new().list("github");
+    for at in [0, names.len() / 2, names.len() - 1] {
+        let world = World::new();
+        world.with("cut", json!(names[at]));
+        let output = world.release("publish", "github", &[]);
+        assert_eq!(code(&output), Some(1), "{at}");
+        assert!(!world.log().contains(&"gh publish".to_owned()), "{at}");
+        world.with("cut", json!(null));
+        let output = world.release("publish", "github", &[]);
+        assert_eq!(code(&output), Some(0), "{at}: {}", said(&output));
+        let log = world.log();
+        let gone: Vec<&String> = log.iter().filter(|l| l.starts_with("gh delete")).collect();
+        assert_eq!(gone, [&format!("gh delete {}", names[at])], "{at}");
+        let release = &world.state()["releases"][0];
+        assert_eq!(release["draft"], false, "{at}");
+        let assets = release["assets"].as_array().expect("files");
+        assert_eq!(assets.len(), names.len(), "{at}");
+        assert!(assets.iter().all(|one| one["state"] == "uploaded"), "{at}");
+    }
+}
+
+/// Only in a draft, only in this commit's, only a file of the list, and only
+/// when nothing else is wrong: otherwise it stops and takes nothing out.
+#[test]
+fn tru_004_half_an_upload_is_taken_out_of_our_own_draft_only() {
+    let first = World::new().list("github").remove(0);
+    let second = World::new().list("github").remove(1);
+    let half = |name: &str| json!({"name": name, "state": "starter", "digest": null});
+    let other = json!({"name": second, "state": "uploaded", "digest": format!("sha256:{}", "0".repeat(64))});
+    let elsewhere = "f".repeat(40);
+    for (what, draft, commit, assets) in [
+        ("it is out", json!(false), COMMIT, json!([half(&first)])),
+        ("it may be out", json!(null), COMMIT, json!([half(&first)])),
+        ("another's", json!(true), &*elsewhere, json!([half(&first)])),
+        ("on no list", json!(true), COMMIT, json!([half("x.tgz")])),
+        (
+            "another file",
+            json!(true),
+            COMMIT,
+            json!([half(&first), other]),
+        ),
+        // What GitHub does not say is not taken for half.
+        (
+            "no state",
+            json!(true),
+            COMMIT,
+            json!([{"name": first, "digest": null}]),
+        ),
+    ] {
+        let world = World::new();
+        world.with(
+            "releases",
+            json!([{"tag_name": format!("v{VERSION}"), "draft": draft,
+                    "target_commitish": commit, "assets": assets}]),
+        );
+        let before = world.state();
+        let output = world.release("publish", "github", &[]);
+        assert_eq!(code(&output), Some(1), "{what}: {}", said(&output));
+        assert_eq!(world.log(), Vec::<String>::new(), "{what}");
+        assert_eq!(world.state(), before, "{what}");
+    }
 }
 
 /// An answer that is not one is never "it holds nothing".
