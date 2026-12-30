@@ -823,6 +823,7 @@ dependencies = [
  "rmcp",
  "rstest",
  "rustix",
+ "serde",
  "serde_json",
  "sse-stream",
  "tempfile",

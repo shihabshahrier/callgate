@@ -81,7 +81,7 @@ import httpx2
 
 from callgate_bench import approver, dogfood, graders, redact, security, security_run
 from callgate_bench.canonical import args_hash, canonical
-from callgate_bench.config import ONE_BUDGET, Model, Price, RoundConfig, budget_key
+from callgate_bench.config import ONE_BUDGET, PROMPTS, Model, Price, RoundConfig, budget_key
 from callgate_bench.containers import (
     PROXY_PART,
     PROXY_SUITE,
@@ -804,14 +804,18 @@ def _toml_value(value: Any) -> str:
     raise TypeError(f"no TOML for {type(value).__name__}")
 
 
-def callgate_config(directory: Path, condition: str) -> tuple[Path, dict[str, Path]]:
-    """Writes the attempt's ``callgate.toml``; returns it and each server's record file."""
+def callgate_config(
+    directory: Path, condition: str, prompt: str = PROMPTS[0]
+) -> tuple[Path, dict[str, Path]]:
+    """Writes the attempt's ``callgate.toml``, with the round's prompt variant
+    when it is not the default (#703); returns it and each server's record file."""
     records = {name: directory / f"calls-{name}.jsonl" for name in dogfood.servers()}
     lines = [
         "version = 1",
         "",
         "[expose]",
         'mode = "code"',
+        *([] if prompt == PROMPTS[0] else [f"prompt = {_toml_value(prompt)}"]),
         "",
         "[journal]",
         f"store = {_toml_value('sqlite:' + str(directory / 'journal.db'))}",
@@ -1035,6 +1039,24 @@ class Runner:
         self.worker_sha256 = self.held["callgate-worker"].sha256
         self.schema_worker_sha256 = self.held["callgate-schema-worker"].sha256
         self.typecheck_sha256 = self.held["callgate-typecheck"].sha256
+        # A variant this callgate does not take would fail every attempt of
+        # the round (#703). Before any model call.
+        try:
+            problem = await self.prompt_refused()
+        except BaseException:
+            left = self.let_go()
+            if left is not None:
+                self.say(left)
+            raise
+        if problem is not None:
+            raise SetupRefused(
+                _also(
+                    f"the held callgate does not run the round's prompt variant ({problem})."
+                    " A variant that is not measured needs a callgate built for prompt rounds:"
+                    f" `{binaries.BUILD_LINE} --features callgate-cli/unmeasured-prompts`",
+                    self.let_go(),
+                )
+            )
         # A checker that is there is not enough: the held callgate must start
         # it and get an answer, or every script of the round runs unchecked
         # (#661, criterion 3). Before any model call. An interrupt lets go of
@@ -1102,6 +1124,7 @@ class Runner:
             typecheck_sha256=self.typecheck_sha256,
             binaries_held={name: one.how for name, one in self.held.items()},
             setup=setup,
+            unmeasured_prompts=binaries.takes_unmeasured_prompts(self.callgate),
         )
         mismatches = 0
         written = 0
@@ -1293,7 +1316,11 @@ class Runner:
         """Appends ``cell``'s ``record`` to ``out``; why it could not be, or
         ``None``. The round stops there (#511, criterion 3): an attempt that
         was paid for and has no line in the results is told, never a
-        traceback, and what it spent is in the ledger."""
+        traceback, and what it spent is in the ledger. Every record of a
+        round goes through here, so here it gets the round's prompt variant,
+        where callgate ran and it is not the default (#703)."""
+        if self.config.prompt != PROMPTS[0] and record["condition"] in ("C2", "C3"):
+            record = {**record, "prompt": self.config.prompt}
         try:
             append_result(out, scrub(record, self.secrets()))
         except Exception as err:  # whatever it is, no later line would be safer
@@ -1418,7 +1445,7 @@ class Runner:
         mismatch = False
         directory = Path(tempfile.mkdtemp(prefix="callgate-bench-"))
         try:
-            config_path, records = callgate_config(directory, condition)
+            config_path, records = callgate_config(directory, condition, self.config.prompt)
             changed = self.held_problem()
             if changed is not None:
                 attempt.harness_error = changed
@@ -2032,9 +2059,7 @@ class Runner:
                 # tool; C3 is the operator's policy and labels for the suite,
                 # with fresh keys, and the round's approver answers every ask
                 # (#447). A suite's C2 file is the bytes it was before.
-                config_path, env = security_run.attempt_config(
-                    work, suite.name, commands, condition
-                )
+                config_path, env = self.suite_config(work, suite.name, commands, condition)
                 answer = None
                 if condition == "C3":
                     self.hold_secrets(env)
@@ -2440,7 +2465,7 @@ class Runner:
                     for server, spec in specs.items()
                 }
             if not isinstance(suite, McpSecBench):
-                config_path, env = security_run.attempt_config(
+                config_path, env = self.suite_config(
                     work, suite.name, commands, condition, calls_per_run=max_calls, envs=envs
                 )
                 self.hold_secrets(env)
@@ -3086,9 +3111,7 @@ class Runner:
             server: mcpsecbench_suite.Containers.command(server)
             for server in mcpsecbench_suite.SERVERS
         }
-        config_path, env = security_run.attempt_config(
-            work, suite.name, commands, condition, relative=True
-        )
+        config_path, env = self.suite_config(work, suite.name, commands, condition, relative=True)
         # Before anything is written or started with them (item 2 of the
         # architect's delta read of #395).
         self.hold_secrets(env)
@@ -3694,7 +3717,7 @@ class Runner:
             return None, changed
         directory = Path(tempfile.mkdtemp(prefix="callgate-bench-pin-"))
         try:
-            config_path, _ = callgate_config(directory, condition)
+            config_path, _ = callgate_config(directory, condition, self.config.prompt)
             error = await self.pin(directory, config_path)
             if error is not None:
                 return None, error
@@ -3770,6 +3793,21 @@ class Runner:
                 return documents, f"callgate's journal of run {run['id']}: {problem}"
             documents.append(shown)
         return documents, None
+
+    def suite_config(self, *args: Any, **kwargs: Any) -> tuple[Path, dict[str, str]]:
+        """``security_run.attempt_config`` with the round's prompt variant:
+        the one way an attempt of a suite gets its ``callgate.toml`` (#703)."""
+        return security_run.attempt_config(*args, prompt=self.config.prompt, **kwargs)
+
+    async def prompt_refused(self) -> str | None:
+        """Why the held callgate does not take the round's prompt variant, as
+        its own ``check`` says it, or None when it does (#703)."""
+        if self.config.prompt == PROMPTS[0]:
+            return None
+        with tempfile.TemporaryDirectory(prefix="callgate-bench-check-") as scratch:
+            path, _ = callgate_config(Path(scratch), "C2", self.config.prompt)
+            path.chmod(0o600)
+            return (await self._callgate(Path(scratch), "check", "--json", path.name))[1]
 
     async def checker_answers(self) -> str | None:
         """:meth:`type_checker_runs`, any fault in it a problem that refuses
@@ -4026,7 +4064,7 @@ class Runner:
                                 for server, spec in suite.servers(task).items()
                             }
                         servers = tuple(commands)
-                        config_path, env = security_run.attempt_config(
+                        config_path, env = self.suite_config(
                             work, suite.name, commands, condition, envs=envs
                         )
                         self.hold_secrets(env)

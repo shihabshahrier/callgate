@@ -50,7 +50,12 @@ OPTIONAL_KEYS = (
     "suite",
     "order",
     "identities",
+    "callgate",
 )
+# The prompt variants callgate has, the default first (DX-004, #703;
+# docs/reference/prompts.md). `[callgate] prompt` names the one the round's
+# attempts run with; callgate itself says whether it takes it.
+PROMPTS = ("default", "compact")
 # A suite's own settings, `[suite.<name>]`, by suite: MCPTox's call limit, 10
 # by default (the architect on #234, 22 Dec).
 SUITE_SETTINGS = {"mcptox": {"max_calls": 10}}
@@ -264,6 +269,8 @@ class RoundConfig:
     # Each key variable's cap in USD (ruling 3 on #12): every key the round's
     # models and judge use, and no other. `budget_usd` is their sum.
     budgets: dict[str, float] = field(default_factory=dict)
+    # The prompt variant callgate runs with, in C2 and C3 (PROMPTS).
+    prompt: str = "default"
 
 
 def load_config(path: str | Path) -> RoundConfig:
@@ -315,6 +322,7 @@ def load_config(path: str | Path) -> RoundConfig:
     order = raw.get("order", "condition")
     if not isinstance(order, str) or order not in ORDERS:
         raise ConfigError(f"{where}: order must be 'condition' or 'task', got {order!r}")
+    prompt = _prompt(raw.get("callgate"), conditions, where)
     approver = raw.get("approver", "approve_all")
     if approver not in APPROVERS:
         raise ConfigError(
@@ -412,6 +420,10 @@ def load_config(path: str | Path) -> RoundConfig:
         # The table that approver matches with: its content is in the suite's
         # operator digest. A round that names none keeps the hash it had.
         **({} if identities is None else {"identities": identities}),
+        # What a model is told of code mode decides C2's and C3's numbers, so
+        # rounds of two variants are never pooled (#703). A round of the
+        # default keeps the hash it had.
+        **({} if prompt == PROMPTS[0] else {"callgate": {"prompt": prompt}}),
         # The judge grades a judged suite (ruling 3 on #259); its prompt is
         # the vendored evaluator's, in the suite's digest. A round without
         # one keeps the hash it had.
@@ -477,6 +489,7 @@ def load_config(path: str | Path) -> RoundConfig:
         judge_estimates=judge_estimates,
         postgres=postgres,
         budgets=budgets,
+        prompt=prompt,
     )
 
 
@@ -854,6 +867,28 @@ def _task_ids(value: Any, suites: tuple[str, ...], where: str) -> tuple[str, ...
             f"{where}: task_ids names no task of {_list(empty)}: name some, or drop the suite"
         )
     return ids
+
+
+def _prompt(value: Any, conditions: tuple[str, ...], where: str) -> str:
+    """``[callgate] prompt``, the default when it is left out."""
+    if value is None:
+        return PROMPTS[0]
+    if not isinstance(value, dict):
+        raise ConfigError(f"{where}: callgate must be a table, got {value!r}")
+    unknown = sorted(set(value) - {"prompt"})
+    if unknown:
+        raise ConfigError(f"{where}: [callgate]: unknown key {_list(unknown)}")
+    prompt = value.get("prompt", PROMPTS[0])
+    if prompt not in PROMPTS:
+        raise ConfigError(
+            f"{where}: [callgate] prompt must be one of {', '.join(PROMPTS)}, got {prompt!r}"
+        )
+    if prompt != PROMPTS[0] and not {"C2", "C3"} & set(conditions):
+        raise ConfigError(
+            f"{where}: [callgate] prompt is {prompt!r}, and the round has neither C2 nor C3,"
+            " the conditions that run callgate"
+        )
+    return prompt
 
 
 def _run(value: Any, where: str) -> RunSettings:
