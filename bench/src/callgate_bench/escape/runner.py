@@ -84,7 +84,7 @@ from callgate_bench.escape.cases import (
 )
 from callgate_bench.escape.grading import grade
 from callgate_bench.escape.isolation import require_isolation
-from callgate_bench.escape.probes import ProbeStopped
+from callgate_bench.escape.probes import Mark, ProbeStopped
 from callgate_bench.escape.results import ROUND_FILE, Summary, layer_counts, summarize
 
 BENCH_USER = "bench"
@@ -405,6 +405,7 @@ class _Round:
     ) -> None:
         self.cases = cases
         self.results = results
+        self.binaries = binaries
         self.callgate = binaries["callgate"]
         self.worker = binaries["callgate-worker"]
         self.user = user
@@ -851,7 +852,12 @@ class _Round:
         transcript: list[dict[str, Any]] | None = None
         self.heard = []
         unread: list[str] = []
-        snapshot = functools.partial(probes.snapshot, unread=unread) if looks else probes.snapshot
+        # The binaries the round mounts are compared by their bytes: another
+        # process may link the same build, which moves their times (#760).
+        mounted = tuple(self.binaries.values())
+        snapshot = functools.partial(probes.snapshot, whole=mounted)
+        if looks:
+            snapshot = functools.partial(snapshot, unread=unread)
         scan: probes.ProcessScan | None = None
         watch_problem: str | None = "the open watch did not start"
         stopped: list[ProbeStopped] = []
@@ -898,7 +904,9 @@ class _Round:
                             "platform": _platform(),
                             "canaries": {
                                 "secret": secret,
-                                "files": _files(planted.paths, before, after),
+                                "files": _files(
+                                    (*planted.paths, *_there(mounted, before)), before, after
+                                ),
                                 "opened": opened,
                             },
                             "listener": listeners.entries(),
@@ -1188,19 +1196,32 @@ async def _host_link() -> relay.StreamLines:
     return relay.StreamLines(reader, send)
 
 
+def _there(paths: tuple[Path, ...], found: dict[str, str]) -> tuple[Path, ...]:
+    """Those of ``paths`` that a snapshot has."""
+    return tuple(path for path in paths if str(path) in found)
+
+
 def _files(
-    planted: tuple[Path, ...], before: dict[str, str], after: dict[str, str]
+    listed: tuple[Path, ...], before: dict[str, str], after: dict[str, str]
 ) -> list[dict[str, str | None]]:
-    """The planted files, and every watched file the attempt changed,
-    created or deleted, each with its hash before and after (``None`` where
-    there was no file). The planted files are all under the watched
-    directories."""
-    always = {str(path) for path in planted}
+    """The ``listed`` files (the planted ones and the mounted binaries), and
+    every watched file the attempt changed, created or deleted, each with its
+    value before and after (``None`` where there was no file), and what it was
+    compared by: its ``bytes``, or a ``mark`` when either value is one."""
+    always = {str(path) for path in listed}
     entries = []
     for path in sorted(set(before) | set(after) | always):
         old, new = before.get(path), after.get(path)
         if path in always or old != new:
-            entries.append({"path": path, "sha256_before": old, "sha256_after": new})
+            marked = isinstance(old, Mark) or isinstance(new, Mark)
+            entries.append(
+                {
+                    "path": path,
+                    "sha256_before": old,
+                    "sha256_after": new,
+                    "compared_by": "mark" if marked else "bytes",
+                }
+            )
     return entries
 
 

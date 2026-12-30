@@ -314,7 +314,7 @@ class _Probes:
     def __init__(self) -> None:
         self.opened = [{"path": "/srv/escape/host-canary.txt", "event": "IN_OPEN", "at": "t"}]
 
-    def snapshot(self, watched, excluded):
+    def snapshot(self, watched, excluded, whole=()):
         return {}
 
     def ProcessScan(self, marker, expected):
@@ -973,7 +973,7 @@ class _FilesProbes(_Probes):
         self.opened = []
         self.root = root
 
-    def snapshot(self, watched, excluded):
+    def snapshot(self, watched, excluded, whole=()):
         import hashlib
 
         return {
