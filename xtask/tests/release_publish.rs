@@ -198,17 +198,37 @@ impl World {
                 }
             }
         }
-        let sums = world.run(&[
-            "sums",
-            "--version",
-            VERSION,
-            "--files",
-            text(&world.at("files")),
-        ]);
+        world.record();
+        let sums = world.sums();
         assert_eq!(code(&sums), Some(0), "{}", said(&sums));
         fs::write(world.at("SHA256SUMS"), &sums.stdout).expect("write");
         fs::write(world.file("github", "SHA256SUMS"), &sums.stdout).expect("write");
         world
+    }
+
+    /// What the jobs that made the files recorded: every one but the installer
+    /// and the checksums, which the `files` job makes.
+    fn record(&self) {
+        let mut made = Vec::new();
+        for registry in ["crates-io", "pypi", "npm", "github"] {
+            for name in self.list(registry) {
+                if name != "SHA256SUMS" && name != "callgate-installer.sh" {
+                    made.push(self.file(registry, &name).display().to_string());
+                }
+            }
+        }
+        let mut args = vec!["digests"];
+        args.extend(made.iter().map(String::as_str));
+        let output = self.run(&args);
+        assert_eq!(code(&output), Some(0), "{}", said(&output));
+        fs::write(self.at("recorded"), &output.stdout).expect("write");
+    }
+
+    fn sums(&self) -> Output {
+        let (files, recorded) = (self.at("files"), self.at("recorded"));
+        let mut args = vec!["sums", "--version", VERSION, "--files", text(&files)];
+        args.extend(["--digests", text(&recorded)]);
+        self.run(&args)
     }
 
     fn at(&self, name: &str) -> PathBuf {
@@ -724,7 +744,7 @@ fn uploads(world: &World) -> BTreeMap<String, String> {
     };
     for registry in ["crates-io", "pypi", "npm", "github"] {
         for name in world.list(registry) {
-            let ours = [".cdx.json", "SHA256SUMS", ".sh"];
+            let ours = ["SHA256SUMS", "callgate-installer.sh"];
             if !ours.iter().any(|end| name.ends_with(end)) {
                 add(registry, &name);
             }
@@ -838,21 +858,61 @@ fn tru_004_the_checksums_name_every_file_of_the_release_and_no_other() {
         .collect();
     expected.sort();
     assert_eq!(names, expected);
-    let run = || {
-        world.run(&[
-            "sums",
-            "--version",
-            VERSION,
-            "--files",
-            text(&world.at("files")),
-        ])
-    };
-    let more = world.file("npm", "more.tgz");
-    fs::write(&more, "x").expect("write");
-    assert_eq!(code(&run()), Some(1));
-    fs::remove_file(more).expect("remove");
+    for registry in ["crates-io", "pypi", "npm", "github"] {
+        let more = world.file(registry, "more.tgz");
+        fs::write(&more, "x").expect("write");
+        let output = world.sums();
+        assert_eq!(code(&output), Some(1), "{registry}");
+        assert!(said(&output).contains("on no list"), "{}", said(&output));
+        fs::remove_file(more).expect("remove");
+    }
     fs::remove_file(world.file("pypi", &world.list("pypi")[0])).expect("remove");
-    assert_eq!(code(&run()), Some(1));
+    assert_eq!(code(&world.sums()), Some(1));
+}
+
+/// Finding 4 of 8215708258: between `collect` and `sums` the files are in one
+/// job, and a file changed there is not published with a digest made after. The
+/// SBOMs count too: another job makes and records them.
+#[test]
+fn tru_004_a_file_changed_after_its_job_recorded_it_has_no_checksum() {
+    let world = World::new();
+    let recorded = fs::read_to_string(world.at("recorded")).expect("read");
+    let mut changed = 0;
+    for registry in ["crates-io", "pypi", "npm", "github"] {
+        for name in world.list(registry) {
+            if name == "SHA256SUMS" || name == "callgate-installer.sh" {
+                continue;
+            }
+            let file = world.file(registry, &name);
+            fs::write(&file, format!("{name}\n")).expect("write");
+            let output = world.sums();
+            assert_eq!(code(&output), Some(1), "{name}");
+            assert!(output.stdout.is_empty(), "{name}: it wrote digests");
+            assert!(said(&output).contains(&name), "{}", said(&output));
+            fs::write(&file, &name).expect("write");
+            // One no job recorded is not taken for one made here.
+            let without: String = recorded
+                .lines()
+                .filter(|line| !line.ends_with(&format!("  {name}")))
+                .map(|line| format!("{line}\n"))
+                .collect();
+            assert_eq!(without.lines().count() + 1, recorded.lines().count());
+            fs::write(world.at("recorded"), without).expect("write");
+            let output = world.sums();
+            assert_eq!(code(&output), Some(1), "{name} is not recorded");
+            assert!(output.stdout.is_empty(), "{name}: it wrote digests");
+            assert!(said(&output).contains(&name), "{}", said(&output));
+            fs::write(world.at("recorded"), &recorded).expect("write");
+            changed += 1;
+        }
+    }
+    assert_eq!(changed, recorded.lines().count());
+    let output = world.sums();
+    assert_eq!(code(&output), Some(0), "{}", said(&output));
+    let sums = String::from_utf8(output.stdout).expect("text");
+    for line in recorded.lines() {
+        assert!(sums.lines().any(|one| one == line), "{line}");
+    }
 }
 
 /// Criterion 7: the release's own files are four archives, the installer, an

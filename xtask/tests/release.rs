@@ -821,6 +821,124 @@ fn tru_004_the_build_is_called_and_answers_each_files_digest() {
     }
 }
 
+/// The commands of a job's steps, one for each line, and the actions it uses.
+fn commands(job: &Yaml<'static>) -> (Vec<String>, Vec<String>) {
+    let (mut commands, mut actions) = (Vec::new(), Vec::new());
+    let steps = get(job, &["steps"]).and_then(Yaml::as_sequence);
+    for step in steps.into_iter().flatten() {
+        if let Some(run) = get(step, &["run"]).and_then(Yaml::as_str) {
+            let whole = run.replace("\\\n", " ");
+            let lines = whole.lines().map(str::trim);
+            commands.extend(lines.filter(|line| !line.is_empty()).map(str::to_owned));
+        }
+        if let Some(uses) = get(step, &["uses"]).and_then(Yaml::as_str) {
+            actions.push(uses.split('@').next().unwrap_or(uses).to_owned());
+        }
+    }
+    (commands, actions)
+}
+
+/// Finding 4 of 8215708258: the job that has the release's files, and gives
+/// each its digest for the jobs after it, installs nothing. What makes the
+/// SBOMs is other people's code, so it runs in a job that never has a file.
+#[test]
+fn tru_004_the_job_with_the_releases_files_runs_no_code_but_ours() {
+    let all = jobs();
+    let job = |name: &str| {
+        let found = all.iter().find(|(one, ..)| one == name);
+        &found.unwrap_or_else(|| panic!("a job {name}")).1
+    };
+    let (run, actions) = commands(job("files"));
+    let known = [
+        "rustup toolchain install",
+        "cargo xtask ",
+        "shellcheck ",
+        "printf ",
+        "cp ",
+        "{ echo ",
+    ];
+    for line in &run {
+        assert!(
+            known.iter().any(|start| line.starts_with(start)),
+            "files runs {line}"
+        );
+    }
+    for action in &actions {
+        let ours = ["checkout", "download-artifact", "upload-artifact"];
+        assert!(
+            ours.iter().any(|one| *action == format!("actions/{one}")),
+            "files uses {action}"
+        );
+    }
+
+    let (run, actions) = commands(job("sboms"));
+    assert!(
+        run.iter()
+            .any(|line| line.starts_with("cargo install --locked cargo-cyclonedx --version "))
+    );
+    assert!(
+        run.iter()
+            .any(|line| line.starts_with("cargo xtask release sboms "))
+    );
+    assert!(
+        run.iter()
+            .any(|line| line.starts_with("cargo xtask release digests "))
+    );
+    assert_eq!(
+        actions,
+        ["actions/checkout", "actions/upload-artifact"],
+        "it has the tree, and no file of the release"
+    );
+    assert_eq!(
+        get(job("sboms"), &["outputs", "digests"]).and_then(Yaml::as_str),
+        Some("${{ steps.digests.outputs.digests }}")
+    );
+    // It starts with no file, and `files` takes its by what it recorded.
+    assert_eq!(list_of(get(job("sboms"), &["needs"])), ["decide"]);
+    let needs = list_of(get(job("files"), &["needs"]));
+    for one in ["decide", "build", "sboms"] {
+        assert!(
+            needs.iter().any(|need| need == one),
+            "files waits for {one}"
+        );
+    }
+    let steps = get(job("files"), &["steps"]).and_then(Yaml::as_sequence);
+    let given: Vec<&str> = steps
+        .expect("steps")
+        .iter()
+        .filter_map(|step| get(step, &["env"])?.as_mapping())
+        .flat_map(|env| env.values().filter_map(Yaml::as_str))
+        .collect();
+    for one in ["build", "sboms"] {
+        let digests = format!("${{{{ needs.{one}.outputs.digests }}}}");
+        assert!(given.contains(&digests.as_str()), "{one}: {given:?}");
+    }
+    let sums = commands(job("files"))
+        .0
+        .into_iter()
+        .find(|line| line.starts_with("cargo xtask release sums "))
+        .expect("the checksums");
+    assert!(sums.contains(" --digests recorded "), "{sums}");
+
+    // Of the others, none that has a file installs a tool from a registry.
+    for (name, job, _) in &all {
+        let (run, actions) = commands(job);
+        if actions.iter().any(|one| one == "actions/download-artifact") {
+            for line in run {
+                for word in [
+                    "cargo install",
+                    "npm install",
+                    "npx ",
+                    "pip install",
+                    "curl ",
+                ] {
+                    assert!(!line.contains(word), "{name} runs {line}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn tru_004_every_action_of_the_release_is_pinned_by_commit() {
     for name in ["release.yml", "prerelease-build.yml"] {
