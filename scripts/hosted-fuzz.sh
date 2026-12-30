@@ -56,11 +56,18 @@ if [ "$status" -ne 0 ]; then
     done
 fi
 # libFuzzer's status lines start with `#<runs>` and a tab, and it names its
-# seed once, `INFO: Seed: <n>`. The count is the last status line's: a run
-# that found new inputs ends with a dictionary block whose lines start with
-# `#` too, and is not a status line (#753). Each is read whole and printed
-# only if it is all digits.
-runs=$(awk '/^#[0-9]+[[:space:]]/ { token = substr($1, 2) } END { print token }' "$out")
+# seed once, `INFO: Seed: <n>`. The count is the last status line's (#753):
+# - a run that found new inputs ends with a dictionary block whose lines
+#   start with `#` too, and is not a status line;
+# - a crashing input is printed as one line after the last status line, its
+#   bytes 32 to 126 as they are and every other byte escaped, so it can start
+#   with `#777` and a space but never holds a tab (8214942350 on #764).
+# What is left: a target that itself prints raw bytes of its input, with a
+# line break and a tab, could still write a line in a status line's form.
+# That is the targets' matter (their messages print input escaped), not
+# this script's. Each value is read whole and printed only if it is all
+# digits.
+runs=$(awk '/^#[0-9]+\t/ { token = substr($1, 2) } END { print token }' "$out")
 seed=$(awk '/^INFO: Seed: / { print substr($0, 13); exit }' "$out")
 line="fuzz $target: $result"
 if [[ $runs =~ ^[0-9]+$ ]]; then
