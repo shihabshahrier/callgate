@@ -28,26 +28,55 @@ fn answer(runs: &[Value]) -> String {
     json!({"total_count": runs.len(), "workflow_runs": runs}).to_string()
 }
 
+/// A job of the run `run_of` gives.
+fn job(name: &str, status: &str, conclusion: Value) -> Value {
+    json!({
+        "run_id": 7, "head_sha": COMMIT, "name": name,
+        "status": status, "conclusion": conclusion,
+    })
+}
+
+fn green(name: &str) -> Value {
+    job(name, "completed", json!("success"))
+}
+
+fn jobs(all: &[Value]) -> String {
+    json!({"total_count": all.len(), "jobs": all}).to_string()
+}
+
 struct Waited {
     code: Option<i32>,
     said: String,
+    /// The questions for the runs, and those for a run's jobs.
     asked: Vec<String>,
+    asked_jobs: Vec<String>,
     took: Duration,
 }
 
 /// Runs the wait with a `gh` that gives `answers` in turn, the last again and
-/// again. An answer of `!` is a failure of `gh`.
+/// again, and says that each job of a run is green. An answer of `!` is a
+/// failure of `gh`.
 fn wait(answers: &[String], seconds: &str) -> Waited {
+    wait_with_jobs(answers, &[jobs(&[green("build"), green("pass")])], seconds)
+}
+
+/// The same, with a run whose job list is each of `lists` in turn.
+fn wait_with_jobs(answers: &[String], lists: &[String], seconds: &str) -> Waited {
     let dir = tempfile::tempdir().expect("a directory");
     let at = |name: &str| dir.path().join(name);
-    for (n, answer) in answers.iter().enumerate() {
-        fs::write(at(&format!("answer.{n}")), answer).expect("write");
+    for (kind, all) in [("runs", answers), ("jobs", lists)] {
+        for (n, answer) in all.iter().enumerate() {
+            fs::write(at(&format!("{kind}.{n}")), answer).expect("write");
+        }
     }
     let gh = format!(
-        "#!/bin/sh\ncd '{}' || exit 9\necho \"$*\" >> asked\n\
-         n=$(($(wc -l < asked) - 1)); [ -e answer.$n ] || n={}\n\
-         [ \"$(cat answer.$n)\" = '!' ] && exit 1\ncat answer.$n\n",
+        "#!/bin/sh\ncd '{}' || exit 9\n\
+         case \"$*\" in */actions/runs/*/jobs*) k=jobs l={} ;; *) k=runs l={} ;; esac\n\
+         echo \"$*\" >> asked.$k\n\
+         n=$(($(wc -l < asked.$k) - 1)); [ -e $k.$n ] || n=$l\n\
+         [ \"$(cat $k.$n)\" = '!' ] && exit 1\ncat $k.$n\n",
         dir.path().display(),
+        lists.len() - 1,
         answers.len() - 1,
     );
     fs::write(at("gh"), gh).expect("write");
@@ -71,14 +100,18 @@ fn wait(answers: &[String], seconds: &str) -> Waited {
         .env("PATH", path)
         .output()
         .expect("run xtask");
-    Waited {
-        code: output.status.code(),
-        said: String::from_utf8_lossy(&output.stderr).into_owned(),
-        asked: fs::read_to_string(at("asked"))
+    let asked = |kind: &str| {
+        fs::read_to_string(at(&format!("asked.{kind}")))
             .unwrap_or_default()
             .lines()
             .map(str::to_owned)
-            .collect(),
+            .collect()
+    };
+    Waited {
+        code: output.status.code(),
+        said: String::from_utf8_lossy(&output.stderr).into_owned(),
+        asked: asked("runs"),
+        asked_jobs: asked("jobs"),
         took: start.elapsed(),
     }
 }
@@ -181,6 +214,121 @@ fn tru_004_a_wait_that_ends_with_no_answer_stops_the_release() {
                     "{text}: {:?}",
                     waited.took
                 );
+            });
+        }
+    });
+}
+
+/// Finding 8215633815: GitHub calls a run green when a job of it was skipped,
+/// so each job of the run is looked at, whatever its name.
+#[test]
+fn tru_004_a_green_run_with_every_job_green_lets_it_publish() {
+    let run = answer(&[run_of("completed", json!("success"))]);
+    let list = jobs(&[green("build"), green("a job added later"), green("pass")]);
+    let waited = wait_with_jobs(&[run], &[list], "30");
+    assert_eq!(waited.code, Some(0), "{}", waited.said);
+    assert_eq!(waited.asked_jobs.len(), 1, "{:?}", waited.asked_jobs);
+    for part in ["repos/o/callgate/actions/runs/7/jobs?", "filter=latest"] {
+        let asked = &waited.asked_jobs[0];
+        assert!(asked.contains(part), "{part} in {asked}");
+    }
+}
+
+#[test]
+fn tru_004_a_green_run_with_a_job_that_is_not_green_stops_the_release_at_once() {
+    let run = answer(&[run_of("completed", json!("success"))]);
+    for conclusion in [
+        json!("skipped"),
+        json!("cancelled"),
+        json!("neutral"),
+        json!("failure"),
+        json!("new"),
+        json!(null),
+    ] {
+        // One still going does not hide it, and neither does its place.
+        let mut all = vec![
+            job("test (macos-15)", "completed", conclusion.clone()),
+            job("build", "in_progress", json!(null)),
+            green("pass"),
+        ];
+        for _ in 0..all.len() {
+            all.rotate_left(1);
+            let waited = wait_with_jobs(std::slice::from_ref(&run), &[jobs(&all)], "60");
+            assert_eq!(waited.code, Some(1), "{conclusion}: {}", waited.said);
+            assert!(waited.said.contains("test (macos-15)"), "{}", waited.said);
+            assert!(
+                waited
+                    .said
+                    .contains(conclusion.as_str().unwrap_or("no conclusion")),
+                "{}",
+                waited.said
+            );
+            assert_eq!(waited.asked.len(), 1, "{conclusion}");
+        }
+    }
+    // Of two green runs of one push, the jobs of each count.
+    let mut other = run_of("completed", json!("success"));
+    other["id"] = json!(8);
+    let runs = answer(&[run_of("completed", json!("success")), other]);
+    let mut skipped = job("build", "completed", json!("skipped"));
+    skipped["run_id"] = json!(8);
+    let lists = [jobs(&[green("build")]), jobs(&[skipped])];
+    let waited = wait_with_jobs(&[runs], &lists, "60");
+    assert_eq!(waited.code, Some(1), "{}", waited.said);
+    assert!(waited.asked_jobs[1].contains("/runs/8/jobs?"));
+}
+
+#[test]
+fn tru_004_a_job_still_going_or_a_list_cut_short_is_waited_for() {
+    let run = answer(&[run_of("completed", json!("success"))]);
+    let short = json!({"total_count": 2, "jobs": [green("build")]}).to_string();
+    let lists = [
+        "!".to_owned(),
+        jobs(&[green("build"), job("pass", "queued", json!(null))]),
+        short,
+        jobs(&[green("build"), green("pass")]),
+    ];
+    let waited = wait_with_jobs(&[run], &lists, "60");
+    assert_eq!(waited.code, Some(0), "{}", waited.said);
+    assert_eq!(waited.asked_jobs.len(), lists.len());
+}
+
+/// No list of jobs that says it is whole, and all green, by the bound: stop.
+#[test]
+fn tru_004_a_green_run_whose_jobs_cannot_be_read_stops_the_release() {
+    let of_another = |key: &str, value: Value| {
+        let mut one = green("build");
+        one[key] = value;
+        jobs(&[one, green("pass")])
+    };
+    let lists = [
+        json!({"total_count": 2, "jobs": [green("build")]}).to_string(),
+        json!({"jobs": [green("build")]}).to_string(),
+        json!({"total_count": 1}).to_string(),
+        jobs(&[]),
+        jobs(&[job("build", "in_progress", json!(null))]),
+        jobs(&[job("build", "done", json!("success"))]),
+        of_another("run_id", json!(8)),
+        of_another("head_sha", json!("f".repeat(40))),
+        "!".to_owned(),
+        "{".to_owned(),
+    ];
+    let run = answer(&[run_of("completed", json!("success"))]);
+    let mut nameless = run_of("completed", json!("success"));
+    nameless["id"] = json!(null);
+    let nameless = answer(&[nameless]);
+    let whole = jobs(&[green("build")]);
+    let cases = lists
+        .iter()
+        .map(|list| (&run, list))
+        .chain([(&nameless, &whole)]);
+    std::thread::scope(|scope| {
+        for (run, list) in cases {
+            scope.spawn(move || {
+                let waited =
+                    wait_with_jobs(std::slice::from_ref(run), std::slice::from_ref(list), "3");
+                assert_eq!(waited.code, Some(1), "{list}: {}", waited.said);
+                assert!(waited.asked.len() > 1, "{list}: asked once");
             });
         }
     });
