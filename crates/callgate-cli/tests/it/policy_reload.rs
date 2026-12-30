@@ -4,7 +4,8 @@
 //!
 //! What the rows follow: the issue's criteria, the design note 8182388241,
 //! the ruling on it 8182488766 (Q1 to Q5, A1 to A5), the ruling on taint
-//! 8207410162, and the notes on the hash 8207757458 and 8207798039.
+//! 8207410162, the notes on the hash 8207757458 and 8207798039, and the
+//! ruling on an answer after a reload 8208437923.
 //!
 //! - **What reloads:** `[policy]`, `[[rule]]`, `[[label]]`, `[label_kinds]`
 //!   and the `include` list. Any other section is named in one warning per
@@ -14,7 +15,8 @@
 //!   none of the last three hashes as its policy alone did.
 //! - **An answer given after a reload** is decided again: the decision's
 //!   `policy_hash` is the policy in force, and `asked_policy_hash` the one
-//!   the request was asked under.
+//!   the request was asked under. It answers an ask only if every rule that
+//!   asks now was shown with the request.
 //!
 //! How a row sees a reload: `policy explain` gives the hash of the files as
 //! they are, and `serve`'s own decision on an allowed call gives the hash in
@@ -600,9 +602,20 @@ impl Serve<'_> {
 
     /// Waits for a line at `level` that `is` true of.
     async fn logs(&self, level: &str, what: &str, is: impl Fn(&str) -> bool) -> String {
+        self.logs_after(0, level, what, is).await
+    }
+
+    /// [`Serve::logs`], past the first `earlier` lines at `level`.
+    async fn logs_after(
+        &self,
+        earlier: usize,
+        level: &str,
+        what: &str,
+        is: impl Fn(&str) -> bool,
+    ) -> String {
         let until = Instant::now() + RELOAD_LIMIT;
         loop {
-            let lines = self.logged(level);
+            let lines = self.logged(level).split_off(earlier);
             if let Some(line) = lines.iter().map(Value::to_string).find(|line| is(line)) {
                 return line;
             }
@@ -828,12 +841,21 @@ async fn gat_009_a_section_that_does_not_reload_is_named_in_one_warning() {
         "budget",
         "journal",
     ];
+    // Each warning as it was logged, less its time.
+    let same = |line: &str| {
+        let mut line: Value = serde_json::from_str(line).expect("JSON");
+        let time = line.as_object_mut().expect("an object").remove("ts");
+        assert!(time.is_some(), "a line with no time: {line}");
+        line
+    };
+    let mut warned: Vec<(&str, Value)> = Vec::new();
     for (section, text) in changes {
+        let earlier = serve.logged("warn").len();
         setup.save(&conf.with(section, text));
         let check = setup.callgate(&["check"]);
         assert_eq!(check.code, Some(0), "`{section}`: {}", check.stderr);
         let line = serve
-            .logs("warn", &format!("naming `{section}`"), |line| {
+            .logs_after(earlier, "warn", &format!("naming `{section}`"), |line| {
                 crate::support::mentions(line, section)
             })
             .await;
@@ -843,6 +865,7 @@ async fn gat_009_a_section_that_does_not_reload_is_named_in_one_warning() {
                 "`{other}` did not change: {line}"
             );
         }
+        warned.push((section, same(&line)));
     }
     // The last change again, with a rule: the rule holds, the rest does not.
     let with_rule = conf
@@ -862,6 +885,19 @@ async fn gat_009_a_section_that_does_not_reload_is_named_in_one_warning() {
         // `limits` changed twice. A change is seen by at least four polls
         // (the settle is three), so a line for each poll would be more.
         assert!(named <= 2, "`{section}` was named {named} times");
+    }
+    // All eleven, those too that other warnings may name (`server`), by the
+    // whole line of each one's warning, under the same bound.
+    for (section, line) in warned {
+        let times = serve
+            .logged("warn")
+            .iter()
+            .filter(|other| same(&other.to_string()) == line)
+            .count();
+        assert!(
+            (1..=2).contains(&times),
+            "the warning about `{section}` is there {times} times: {line}"
+        );
     }
     serve.stop().await;
 }
@@ -915,6 +951,64 @@ async fn gat_009_a_budget_and_its_count_stay_across_a_reload() {
     let (_, fourth) = serve.call("d", "svc.send").await;
     assert_eq!(refused(&fourth), Some("budget_exceeded"), "{fourth}");
     assert_eq!(setup.received("send"), 3);
+    serve.stop().await;
+}
+
+/// Criterion 1 and Q3: the trusted servers are those `serve` started with.
+/// An edit of `trust_annotations` is named and not applied, though the value
+/// a reload swaps holds the trusted servers. `svc.send` has no label entry:
+/// it is `private` by the pessimistic default, and not when its server is
+/// trusted.
+#[rstest]
+#[case::trust_is_added(false)]
+#[case::trust_is_taken_away(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_009_an_edit_of_trust_annotations_does_not_reload(#[case] trusted: bool) {
+    let setup = Setup::new();
+    let rules = |more: &str| {
+        let open = "[[label]]\ntools = [\"svc.ping\"]\nadd = []\n";
+        let when = r#""private" in tool.sources"#;
+        format!(
+            "{BASE}{open}{}{more}",
+            rule_when("no-private", when, "deny")
+        )
+    };
+    let conf = setup.conf(rules(""));
+    let servers = |trusted: bool| {
+        let with = format!("[server.svc]\ntrust_annotations = {trusted}\n");
+        conf.sections["server"].replacen("[server.svc]\n", &with, 1)
+    };
+    let started = conf.with("server", &servers(trusted));
+    let serve = setup.serve(&started).await;
+    let started_hash = setup.hash();
+    if trusted {
+        assert_sent(&serve, "before").await;
+    } else {
+        assert_denied(&serve, "before", &started_hash).await;
+    }
+
+    // The edit comes with a rule, so the reload is seen.
+    let earlier = serve.logged("warn").len();
+    let more = rules(&rule("no-refund", "svc.refund", "deny"));
+    setup.save(&conf.with("server", &servers(!trusted)).policy(more.clone()));
+    let kept = setup.hash_of(&started.policy(more));
+    assert_ne!(
+        kept,
+        setup.hash(),
+        "the hash does not cover the trusted servers"
+    );
+    serve.in_force(&kept).await;
+    if trusted {
+        let n = assert_sent(&serve, "after").await;
+        assert_eq!(setup.decision(n).await["policy_hash"], kept);
+    } else {
+        assert_denied(&serve, "after", &kept).await;
+    }
+    serve
+        .logs_after(earlier, "warn", "naming `server`", |line| {
+            crate::support::mentions(line, "server")
+        })
+        .await;
     serve.stop().await;
 }
 
@@ -1098,8 +1192,12 @@ async fn gat_009_many_calls_during_many_reloads_are_each_decided_once_under_one_
 
     let records = setup.records(&["call", "decision"]).await;
     let mut decided: BTreeMap<(&str, String), Vec<&Value>> = BTreeMap::new();
+    let mut ids = BTreeSet::new();
     for (run, kind, data) in &records {
         if kind == "decision" {
+            // The gate's count of decisions goes on across the reloads.
+            let id = data["decision_id"].as_str().expect("decision_id");
+            assert!(ids.insert(id), "two decisions are {id}");
             let key = (run.as_str(), data["sequence"].to_string());
             decided.entry(key).or_default().push(data);
         }
@@ -1272,6 +1370,9 @@ async fn gat_009_a_file_that_is_gone_changes_nothing_until_it_is_back(#[case] fi
         .await;
     let n = assert_sent(&serve, "gone").await;
     assert_eq!(setup.decision(n).await["policy_hash"], old);
+    // Ten polls, so that a line for each would be there to count. A build
+    // that logs once passes whatever this wait is.
+    tokio::time::sleep(Duration::from_secs(1)).await;
 
     if file == "callgate.toml" {
         setup.save(&conf.policy(policy(&[&rule("no-send", "svc.send", "deny")])));
@@ -1281,6 +1382,12 @@ async fn gat_009_a_file_that_is_gone_changes_nothing_until_it_is_back(#[case] fi
     let new = setup.hash();
     serve.in_force(&new).await;
     assert_denied(&serve, "back", &new).await;
+    let named = serve
+        .logged("error")
+        .iter()
+        .filter(|line| line.to_string().contains(file))
+        .count();
+    assert_eq!(named, 1, "the missing file is logged once for its change");
     serve.stop().await;
 }
 
@@ -1331,6 +1438,62 @@ async fn gat_009_a_running_script_goes_on_under_the_policy_in_force_at_each_call
     let third = setup.decision(9003).await;
     assert_eq!(third["policy_hash"], new, "{third}");
     assert_eq!(third["verdict"], "deny", "{third}");
+}
+
+/// Criterion 5: what a run has counted carries over a reload. Each script
+/// comes to one short of its limit, waits across the reload, and meets the
+/// limit after it as if there had been none.
+#[rstest]
+#[case::its_calls(
+    ("limits", "[limits]\ncalls_per_run = 3"),
+    "svc.read()\n",
+    "svc.read()\nsvc.read()\n",
+    Some("limit_exceeded"), ("read", 2)
+)]
+#[case::its_budget(
+    ("budget", "[[budget]]\nid = \"few\"\nscope = \"run\"\ntools = [\"svc.send\"]\nmax_calls = 2"),
+    "svc.send()\n",
+    "svc.send()\ntry:\n    svc.send()\nexcept PermissionError:\n    print('refused')\n",
+    None, ("send", 2)
+)]
+#[case::its_denials(
+    ("limits", "[limits]\ndenials_per_run = 2"),
+    "try:\n    svc.refund()\nexcept PermissionError:\n    pass\n",
+    "try:\n    svc.refund()\nexcept PermissionError:\n    pass\nsvc.read()\n",
+    Some("too_many_denials"), ("read", 0)
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_009_a_runs_counts_carry_over_a_reload(
+    #[case] limit: (&'static str, &str),
+    #[case] first: &str,
+    #[case] then: &str,
+    #[case] ends: Option<&str>,
+    #[case] reached: (&str, usize),
+) {
+    let setup = Setup::new();
+    let no_refund = rule("no-refund", "svc.refund", "deny");
+    let conf = setup.conf(policy(&[&no_refund])).with(limit.0, limit.1);
+    let serve = setup.serve(&conf).await;
+    serve.sandbox().await;
+    let mut held = Held::new(&setup, "one");
+    let run = serve.script(&format!(
+        "{first}{}{then}print('to the end')\n",
+        held.line()
+    ));
+    held.reached().await;
+    let more = policy(&[&no_refund, &rule("one-more", "svc.absent", "deny")]);
+    serve.reload(&conf.policy(more)).await;
+    held.release();
+    let answer = run.await.expect("the script");
+    serve.stop().await;
+
+    assert_eq!(refused(&answer), ends, "{answer}");
+    if ends.is_none() {
+        let output = answer["structuredContent"]["output"].as_str();
+        assert_eq!(output, Some("refused\nto the end\n"), "{answer}");
+    }
+    let (tool, times) = reached;
+    assert_eq!(setup.received(tool), times, "calls of `{tool}`: {answer}");
 }
 
 /// Criterion 7: a script that calls all through several reloads. The hashes
@@ -1561,6 +1724,184 @@ async fn gat_009_an_approval_after_a_reload_is_decided_again(
     );
 }
 
+/// Starts a `svc.refund` that is asked about alone, not in a plan: the
+/// number it carries, and the answer to come. A script reaches the tool
+/// through an alias, which the plan cannot follow.
+async fn begin_refund(serve: &Serve<'_>, how: &str) -> (u64, JoinHandle<Value>) {
+    if how == "direct" {
+        return serve.begin("asking", "svc.refund", json!({}));
+    }
+    serve.sandbox().await;
+    let n = 9001;
+    let code = format!(
+        "refund = svc.refund\n\
+         try:\n\
+         \x20   print(refund(n={n}))\n\
+         except PermissionError:\n\
+         \x20   print('refused')\n"
+    );
+    (n, serve.script(&code))
+}
+
+/// A person's "no", and a request nobody answered, hold after a reload to a
+/// policy that allows the call: deciding again never turns either into a
+/// call that is sent.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_009_a_refusal_after_a_reload_that_allows_the_call_holds(
+    #[values("denied", "expired")] end: &str,
+    #[values("direct", "script")] how: &str,
+) {
+    let setup = Setup::new();
+    let mut conf = setup.asking("5m", policy(&[&rule("refunds", "svc.refund", "ask")]));
+    if end == "expired" {
+        let short = conf.sections["approvals"].replace("\"10m\"", "\"15s\"");
+        conf = conf.with("approvals", &short);
+    }
+    let serve = setup.serve(&conf).await;
+    let (n, answer) = begin_refund(&serve, how).await;
+    let id = setup.asked("call").await;
+    let allowing = policy(&[&rule("refunds", "svc.refund", "allow")]);
+    serve.reload(&conf.policy(allowing)).await;
+    // It still waits, so it ends under the new policy.
+    assert_eq!(setup.asked("call").await, id);
+    if end == "denied" {
+        let denied = setup.callgate(&["approvals", "deny", &id]);
+        assert_eq!(denied.code, Some(0), "{}", denied.stderr);
+    }
+    let answer = answer.await.expect("the call");
+    serve.stop().await;
+
+    let code = format!("approval_{end}");
+    assert_eq!(setup.received("refund"), 0, "it was sent: {answer}");
+    if how == "direct" {
+        assert_eq!(refused(&answer), Some(code.as_str()), "{answer}");
+    } else {
+        assert!(text(&answer).contains("refused"), "{answer}");
+    }
+    let decisions = setup.decisions(n).await;
+    let last = decisions.last().expect("a decision");
+    assert_eq!(last["verdict"], "deny", "{decisions:#?}");
+    assert_eq!(last["code"], code, "{decisions:#?}");
+}
+
+/// 8208437923: an answer given under another policy counts only if every
+/// rule that asks now was shown with the request. A rule that was not shown
+/// is a new reason, and the call asks again.
+#[rstest]
+#[case::the_same_rule(&[("refunds", "svc.refund")], &[("refunds", "svc.refund")], true)]
+#[case::one_of_the_rules_shown(
+    &[("refunds", "svc.refund"), ("second", "svc.refund")],
+    &[("refunds", "svc.refund")],
+    true
+)]
+#[case::a_new_rule_about_another_tool(
+    &[("refunds", "svc.refund")],
+    &[("refunds", "svc.refund"), ("second", "svc.read")],
+    true
+)]
+#[case::a_rule_not_shown_too(
+    &[("refunds", "svc.refund")],
+    &[("refunds", "svc.refund"), ("second", "svc.refund")],
+    false
+)]
+#[case::a_rule_not_shown_alone(
+    &[("refunds", "svc.refund")],
+    &[("second", "svc.refund")],
+    false
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_009_an_approval_counts_only_for_the_rules_it_was_shown_with(
+    #[case] shown: &[(&str, &str)],
+    #[case] now: &[(&str, &str)],
+    #[case] counts: bool,
+    #[values("direct", "script")] how: &str,
+) {
+    let setup = Setup::new();
+    let asks = |rules: &[(&str, &str)]| -> String {
+        rules
+            .iter()
+            .map(|(id, tool)| rule(id, tool, "ask"))
+            .collect()
+    };
+    let conf = setup.asking("5m", policy(&[&asks(shown)]));
+    let serve = setup.serve(&conf).await;
+    let old = setup.hash();
+    let (n, answer) = begin_refund(&serve, how).await;
+    let first = setup.asked("call").await;
+    // One more rule moves the hash where the asking rules are the same.
+    let new = policy(&[&asks(now), &rule("no-send", "svc.send", "deny")]);
+    let new = serve.reload(&conf.policy(new)).await;
+    setup.approve(&first);
+
+    if !counts {
+        let second = setup.asked("call").await;
+        assert_ne!(second, first, "the call did not ask again");
+        assert_eq!(setup.received("refund"), 0, "sent on an answer to less");
+        assert_names_both(&setup, n, "ask", &new, &old).await;
+        setup.approve(&second);
+    }
+    let answer = answer.await.expect("the call");
+    serve.stop().await;
+    assert!(text(&answer).contains("refunded"), "{answer}");
+    assert_eq!(setup.received("refund"), 1);
+    if counts {
+        assert_names_both(&setup, n, "allow", &new, &old).await;
+    }
+    let approvals = setup.records(&["approval"]).await;
+    let answered = |id: &str| {
+        let of = |(_, _, a): &&(String, String, Value)| a["approval_id"] == id;
+        approvals.iter().filter(of).count()
+    };
+    assert_eq!(answered(&first), 1, "{approvals:#?}");
+    assert_eq!(
+        approvals.len(),
+        if counts { 1 } else { 2 },
+        "{approvals:#?}"
+    );
+    assert!(
+        approvals
+            .iter()
+            .all(|(_, _, a)| a["response"] == "approved"),
+        "{approvals:#?}"
+    );
+}
+
+/// The same for a site of an approved plan (gate.md, "What approving
+/// binds"): asked about by a rule the plan did not show, its call asks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_009_an_approved_plan_does_not_answer_a_rule_it_did_not_show() {
+    let setup = Setup::new();
+    let refunds = rule("refunds", "svc.refund", "ask");
+    let conf = setup.asking("5m", policy(&[&refunds]));
+    let serve = setup.serve(&conf).await;
+    serve.sandbox().await;
+    let old = setup.hash();
+    let mut held = Held::new(&setup, "one");
+    let run = serve.script(&format!("{}print(svc.refund(n=9001))\n", held.line()));
+    let plan = setup.asked("plan").await;
+    setup.approve(&plan);
+    held.reached().await;
+    let new = policy(&[&refunds, &rule("second", "svc.refund", "ask")]);
+    let new = serve.reload(&conf.policy(new)).await;
+    held.release();
+
+    let id = setup.asked("call").await;
+    assert_eq!(setup.received("refund"), 0, "the plan answered for more");
+    assert_names_both(&setup, 9001, "ask", &new, &old).await;
+    let asked = setup.decision(9001).await;
+    assert_eq!(
+        asked["plan"],
+        json!({"approval_id": plan, "state": "rules"}),
+        "{asked}"
+    );
+    setup.approve(&id);
+    let answer = run.await.expect("the script");
+    serve.stop().await;
+    assert!(text(&answer).contains("refunded"), "{answer}");
+    assert_eq!(setup.received("refund"), 1);
+}
+
 /// A plan approved under the old policy: each site is decided when its call
 /// is made, under the policy in force then.
 #[rstest]
@@ -1631,6 +1972,36 @@ async fn gat_009_a_grant_answered_after_a_reload_covers_no_later_call() {
     assert_eq!(setup.grants(), Vec::<Value>::new(), "it made a grant");
 
     let (_, next) = serve.begin("asking", "svc.refund", json!({}));
+    setup.asked("call").await;
+    assert_eq!(
+        setup.received("refund"),
+        1,
+        "the next call was not asked about"
+    );
+    next.abort();
+}
+
+/// A3 for a plan's item: approved with a grant after a reload, the plan
+/// answers its own site, and no grant is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_009_a_plans_grant_answered_after_a_reload_covers_no_later_call() {
+    let setup = Setup::new();
+    let refunds = rule("refunds", "svc.refund", "ask");
+    let conf = setup.asking("5m", policy(&[&refunds]));
+    let serve = setup.serve(&conf).await;
+    serve.sandbox().await;
+    let run = serve.script("print(svc.refund(n=9001))\n");
+    let plan = setup.asked("plan").await;
+    let new = policy(&[&refunds, &rule("no-send", "svc.send", "deny")]);
+    serve.reload(&conf.policy(new)).await;
+    setup.grant(&plan).await;
+    let answer = run.await.expect("the script");
+    assert_eq!(refused(&answer), None, "{answer}");
+    assert_eq!(setup.received("refund"), 1, "{answer}");
+    assert_eq!(setup.grants(), Vec::<Value>::new(), "it made a grant");
+
+    // The conversation the grant would have been for.
+    let (_, next) = serve.begin("script", "svc.refund", json!({}));
     setup.asked("call").await;
     assert_eq!(
         setup.received("refund"),
@@ -1761,6 +2132,42 @@ async fn gat_009_a_stored_run_resumes_under_the_policy_in_force(
     assert_eq!(setup.received("refund"), 0, "an approval outlived a deny");
     assert_eq!(setup.decision(9001).await["policy_hash"], old);
     assert_names_both(&setup, 9002, "deny", &new, &old).await;
+}
+
+/// A stored plan, approved and resumed after a reload that changed one of its
+/// verdicts, runs nothing. `app_001_a_plan_wait_whose_plan_changed_runs_nothing`
+/// holds it across a restart.
+#[rstest]
+#[case::a_site_asks_that_did_not("svc.read", "ask")]
+#[case::a_site_is_denied_that_was_allowed("svc.read", "deny")]
+#[case::the_site_that_asked_is_denied("svc.refund", "deny")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_009_a_stored_plan_a_reload_changed_runs_nothing(
+    #[case] tool: &str,
+    #[case] now: &str,
+) {
+    let setup = Setup::new();
+    let refunds = rule("refunds", "svc.refund", "ask");
+    let conf = setup.asking("0s", policy(&[&refunds]));
+    let serve = setup.serve(&conf).await;
+    serve.sandbox().await;
+    let code = "print(svc.read(n=9001))\nprint(svc.refund(n=9002))\n";
+    let waiting = serve.script(code).await.expect("the script");
+    assert_eq!(refused(&waiting), Some("approval_pending"), "{waiting}");
+    let run_id = waiting["structuredContent"]["details"]["run_id"].clone();
+    let plan = setup.asked("plan").await;
+
+    let new = policy(&[&refunds, &rule("changed", tool, now)]);
+    serve.reload(&conf.policy(new)).await;
+    setup.approve(&plan);
+    let resume = json!({"run_id": run_id});
+    let answer = spawn(&serve.client, "script", "resume_run", resume)
+        .await
+        .expect("resume_run");
+    serve.stop().await;
+    assert_eq!(refused(&answer), Some("invalid_answer"), "{answer}");
+    assert_eq!(setup.received("read"), 0, "the script ran");
+    assert_eq!(setup.received("refund"), 0, "the script ran");
 }
 
 /// Q4 (a): with a channel, results are recorded whatever the policy says. A
