@@ -1820,4 +1820,106 @@ mod tests {
             assert!(errors[0].contains("rules.toml"), "{named}: {errors:#?}");
         }
     }
+
+    /// A file that an `include` names for the first time settles too (finding
+    /// 1 of 8234898129): the poll has no stamps of it, so what it says is read
+    /// once it has stood still. Here its writer began just before the pass,
+    /// and its first half is a policy of its own, less its last `deny`: it is
+    /// never in force. The mutant: a file the poll did not see taken as read.
+    #[test]
+    fn gat_009_a_new_include_still_being_written_waits_for_the_settle() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let main = dir.path().join("callgate.toml");
+        let include = dir.path().join("rules.toml");
+        let (start, holder) = started(&main, &config("a", "allow"));
+        let t0 = Instant::now();
+        let mut watch = watching(start, Box::new(FileSystem), &holder, t0);
+        let (main_text, half) = pair("main-1", "include-1");
+        let whole =
+            format!("{half}\n[[rule]]\nid = \"no\"\ntools = [\"svc.b\"]\nverdict = \"deny\"\n");
+        saved(&main, &main_text);
+        let at = t0 + Duration::from_secs(60);
+        watch.poll(&holder, at);
+        // The writer of the include began just before the pass.
+        std::fs::write(&include, &half).expect("write the first half");
+        let cut = hash_of(&main, &main_text);
+        watch.poll(&holder, at + SETTLE);
+        std::fs::write(&include, &whole).expect("write the rest");
+        polled_on(&mut watch, &holder, at + SETTLE + POLL);
+        assert_eq!(holder.policy().hash(), hash_of(&main, &main_text));
+        assert!(!holder.was_given(cut), "half of a new include in force");
+    }
+
+    /// A writer at the stamps of the paths, and reads of an open file that
+    /// fail.
+    struct WritesAndFails(Box<WritesAtStamps>, FailsToRead);
+
+    impl Stamps for WritesAndFails {
+        fn of_path(&self, path: &Path) -> Option<Stamp> {
+            self.0.of_path(path)
+        }
+
+        fn of_file(&self, file: &std::fs::File) -> io::Result<Stamp> {
+            self.1.of_file(file)
+        }
+    }
+
+    /// The second way to a read that is not held against the poll's stamps
+    /// (8234966473): a watched include whose first read in the pass fails
+    /// once is read again in the same pass, and a writer has begun after the
+    /// poll's stamp of it. Half of the file is never in force, and the whole
+    /// file is once it settled. The mutant: the second read not held against
+    /// the poll's stamp.
+    #[test]
+    fn gat_009_an_include_read_again_in_a_pass_is_held_against_the_polls_stamp() {
+        for held in ["comparing bytes", "after a settle"] {
+            let dir = tempfile::tempdir().expect("a directory");
+            let main = dir.path().join("callgate.toml");
+            let include = dir.path().join("rules.toml");
+            let (main_text, half) = pair("main-1", "include-1");
+            let whole = |id: &str| {
+                format!(
+                    "{half}\n[[rule]]\nid = \"{id}\"\ntools = [\"svc.b\"]\nverdict = \"deny\"\n"
+                )
+            };
+            // The policy of the first half, from a file that no watch reads.
+            std::fs::write(&include, &half).expect("write");
+            let cut = hash_of(&main, &main_text);
+            std::fs::write(&include, whole("no-1")).expect("write");
+            let (start, holder) = started(&main, &main_text);
+            let t0 = Instant::now();
+            let mut watch = watching(start, Box::new(FileSystem), &holder, t0);
+            let at = if held == "comparing bytes" {
+                t0 + SETTLE + POLL
+            } else {
+                let at = t0 + Duration::from_secs(60);
+                saved(&include, &whole("no-2"));
+                watch.poll(&holder, at);
+                at + SETTLE
+            };
+            let fails = FailsToRead {
+                only: Some(include.clone()),
+                ..FailsToRead::default()
+            };
+            fails.next(1);
+            let (path, text) = (include.clone(), half.clone());
+            // The poll stamps the main file, then the include.
+            let writer = WritesAtStamps::boxed(move |nth, taken| {
+                if (nth, taken) == (2, true) {
+                    std::fs::write(&path, &text).expect("write the first half");
+                }
+            });
+            watch.stamps = Box::new(WritesAndFails(writer, fails.clone()));
+            watch.poll(&holder, at);
+            assert_eq!(fails.failed(), 1, "{held}: no read failed");
+            watch.poll(&holder, at + POLL);
+            assert!(!holder.was_given(cut), "{held}: half a file in force");
+            // The writer goes on within the settle.
+            std::fs::write(&include, whole("no-3")).expect("write the whole file");
+            polled_on(&mut watch, &holder, at + POLL * 2);
+            assert!(!holder.was_given(cut), "{held}: half a file in force");
+            let hash = hash_of(&main, &main_text);
+            assert_eq!(holder.policy().hash(), hash, "{held}");
+        }
+    }
 }
