@@ -2,6 +2,8 @@
 
 [callgate](README.md)
 
+- [Quickstart](quickstart.md)
+
 # Reference
 
 - [CLI](docs/reference/cli.md)
