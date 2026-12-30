@@ -1472,4 +1472,47 @@ mod tests {
         }
         assert_eq!(holder.policy().hash(), hash_of(&main, &limited("b", 30)));
     }
+
+    /// The failure rule's times (rules 2 and 3 of 8233327618), on the poll's
+    /// own clock: a change whose read fails each time is tried again 1 s
+    /// later, then 2 s, 4 s and so on up to 60 s, and is logged at `error`
+    /// once. A new change is read once it settled, whatever is left of that
+    /// wait. The mutants: a try at each poll; a wait that does not grow; one
+    /// that grows past 60 s; a line for each try.
+    #[test]
+    fn gat_009_a_read_that_keeps_failing_is_tried_after_1_s_doubling_to_60_s() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let main = dir.path().join("callgate.toml");
+        let (start, holder) = started(&main, &config("a", "allow"));
+        let (lines, _kept) = Lines::kept();
+        let t0 = Instant::now();
+        let stamps = FailsToRead::default();
+        let mut watch = watching(start, Box::new(stamps.clone()), &holder, t0);
+        saved(&main, &config("b", "deny"));
+        let at = t0 + Duration::from_secs(60);
+        watch.poll(&holder, at);
+        stamps.next(usize::MAX);
+        let first = at + SETTLE;
+        let mut tries = Vec::new();
+        // 200 s of polls.
+        for n in 0..2_000 {
+            let before = stamps.failed();
+            watch.poll(&holder, first + POLL * n);
+            if stamps.failed() > before {
+                tries.push((POLL * n).as_secs_f64());
+            }
+        }
+        assert_eq!(tries, [0.0, 1.0, 3.0, 7.0, 15.0, 31.0, 63.0, 123.0, 183.0]);
+        let errors = lines.at("ERROR", "");
+        assert_eq!(errors.len(), 1, "one change, one line: {errors:#?}");
+
+        // The next try is 43 s away; a new change does not wait for it.
+        stamps.next(0);
+        let text = config("c", "deny");
+        saved(&main, &text);
+        let at = first + POLL * 2_000;
+        watch.poll(&holder, at);
+        watch.poll(&holder, at + SETTLE);
+        assert_eq!(holder.policy().hash(), hash_of(&main, &text));
+    }
 }
