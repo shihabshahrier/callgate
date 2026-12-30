@@ -8,7 +8,7 @@
 
 #![cfg(unix)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -80,25 +80,45 @@ fn sboms(dir: &Path, left_out: &str) -> Output {
         .expect("run xtask")
 }
 
-/// The crates `cargo tree` resolves for a package's binaries, itself left out.
-fn resolved(package: &str, target: &str) -> BTreeSet<String> {
+/// The crates of each package's binaries, itself left out, as the release builds
+/// them: both packages in one `cargo build`, whose features are the two
+/// packages' together. Cargo writes the whole tree of each here, with nothing
+/// left out as said before.
+fn resolved(target: &str) -> BTreeMap<String, BTreeSet<String>> {
     let output = Command::new(env!("CARGO"))
-        .args(["tree", "--locked", "-p", package, "--target", target])
-        .args(["-e", "normal", "--prefix", "none", "--format", "{p}"])
+        .args(["tree", "--locked", "--no-dedupe", "--target", target])
+        .args(["-p", "callgate-cli", "-p", "callgate-schema"])
+        .args(["-e", "normal", "--prefix", "depth", "--format", " {p}"])
         .current_dir(repository())
         .output()
         .expect("run cargo");
     assert!(output.status.success(), "{output:?}");
-    String::from_utf8(output.stdout)
-        .expect("text")
-        .lines()
-        .map(|line| {
-            let mut words = line.split(' ');
-            let (name, version) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
-            format!("{name} {}", version.trim_start_matches('v'))
-        })
-        .filter(|name| *name != format!("{package} {VERSION}"))
-        .collect()
+    let mut own = String::new();
+    let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for line in String::from_utf8(output.stdout).expect("text").lines() {
+        let words: Vec<&str> = line.split(' ').collect();
+        match words[..] {
+            ["0", name, ..] => name.clone_into(&mut own),
+            [_, name, version, ..] => {
+                let one = format!("{name} {}", version.trim_start_matches('v'));
+                found.entry(own.clone()).or_default().insert(one);
+            }
+            // Between the two trees.
+            [""] => {}
+            _ => panic!("cargo tree said {line:?}"),
+        }
+    }
+    assert_eq!(found.len(), 2, "{:?}", found.keys());
+    found
+}
+
+/// The build that the SBOMs describe is that one.
+#[test]
+fn tru_004_the_release_builds_both_packages_at_once() {
+    let workflow = repository().join(".github/workflows/prerelease-build.yml");
+    let text = fs::read_to_string(workflow).expect("read");
+    let build = "cargo build --release --locked -p callgate-cli -p callgate-schema --target";
+    assert_eq!(text.matches(build).count(), 1);
 }
 
 #[test]
@@ -109,6 +129,7 @@ fn tru_004_each_binary_and_target_has_an_sbom_of_what_is_in_it() {
     assert!(output.status.success(), "{said}");
     let mut names = BTreeSet::new();
     for target in TARGETS {
+        let resolved = resolved(target);
         for (binary, package) in BINARIES {
             let name = format!("{binary}-{VERSION}-{target}.cdx.json");
             let text = fs::read_to_string(dir.path().join("out").join(&name)).expect(&name);
@@ -127,7 +148,7 @@ fn tru_004_each_binary_and_target_has_an_sbom_of_what_is_in_it() {
                 .iter()
                 .map(|one| format!("{} {}", text(&one["name"]), text(&one["version"])))
                 .collect();
-            assert_eq!(listed, resolved(package, target), "{name}");
+            assert_eq!(listed, resolved[package], "{name}");
             // Nothing points at what is not listed.
             let mut refs: BTreeSet<String> = all.iter().map(|one| text(&one["bom-ref"])).collect();
             refs.insert(text(&sbom["metadata"]["component"]["bom-ref"]));
