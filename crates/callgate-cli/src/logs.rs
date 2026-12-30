@@ -10,6 +10,13 @@
 //! - `--json` writes one JSON object per line, with `ts`, `level`, `target`
 //!   and `message` at the top and the event's fields beside them; it is
 //!   never colored. Otherwise lines are text, colored per `--color`.
+//!   On a JSON line a number that holds a secret is the string of the
+//!   secret's marker, by the rule of all the JSON callgate shows
+//!   (`Redactor::redact_json`), so the line is still JSON (#774).
+//! - A secret that only the whole line holds, and no one value of it, is
+//!   redacted all the same, last, with its marker where it stood. A `--json`
+//!   line may then not parse: the secret comes before the line's shape
+//!   (#774).
 //! - Every message and field is redacted, with every secret value `serve`
 //!   has loaded, before it is escaped or serialized, so an escape cannot
 //!   hide a secret from the redactor (#187); and every line is redacted
@@ -280,6 +287,13 @@ impl<'r> Fields<'r> {
         }
     }
 
+    /// A number, by the rule of all the JSON callgate shows: one that holds
+    /// a secret is the string of its marker (#774).
+    fn put_number(&mut self, field: &Field, value: &Value) {
+        let shown = self.redaction.redact_json(value);
+        self.put(field, shown);
+    }
+
     fn put(&mut self, field: &Field, value: Value) {
         if field.name() == "message" {
             self.message = Some(match value {
@@ -299,11 +313,11 @@ impl Visit for Fields<'_> {
     }
 
     fn record_u64(&mut self, field: &Field, value: u64) {
-        self.put(field, Value::from(value));
+        self.put_number(field, &Value::from(value));
     }
 
     fn record_i64(&mut self, field: &Field, value: i64) {
-        self.put(field, Value::from(value));
+        self.put_number(field, &Value::from(value));
     }
 
     fn record_bool(&mut self, field: &Field, value: bool) {
@@ -311,10 +325,8 @@ impl Visit for Fields<'_> {
     }
 
     fn record_f64(&mut self, field: &Field, value: f64) {
-        self.put(
-            field,
-            serde_json::Number::from_f64(value).map_or(Value::Null, Value::Number),
-        );
+        let number = serde_json::Number::from_f64(value).map_or(Value::Null, Value::Number);
+        self.put_number(field, &number);
     }
 
     /// A value given with `?` or `%`. One that prints as a JSON array or
