@@ -8,14 +8,16 @@
 |---|---|
 | `config.yaml` in `~/.config/goose/` (Linux and macOS) | Your extensions, under `extensions` |
 
-When `GOOSE_PATH_ROOT` is set to an absolute path, goose and `init` use `$GOOSE_PATH_ROOT/config/` instead; otherwise, when `XDG_CONFIG_HOME` is, `$XDG_CONFIG_HOME/goose/`. callgate does not run on Windows yet ([#617](https://github.com/shihabshahrier/callgate/issues/617)).
+When `GOOSE_PATH_ROOT` is set to an absolute path, goose and `init` use `$GOOSE_PATH_ROOT/config/` instead; otherwise, when `XDG_CONFIG_HOME` is, `$XDG_CONFIG_HOME/goose/`. callgate does not run on Windows yet ([#617](https://github.com/shihabshahrier/callgate/issues/617)). Not read: goose's system file (`/etc/goose/config.yaml`) and the files of `GOOSE_ADDITIONAL_CONFIG_FILES`. goose still runs a server from one of them, outside callgate, and `init` warns about each such file that holds extensions.
 
 What `init` does with each extension:
 
 - **goose's own extensions** (`type: builtin` and `type: platform`) are left as they are, and not listed.
 - **An extension that is off** (`enabled: false`) is neither imported nor removed, and is listed as skipped.
 - **An `sse` extension**, which goose no longer runs, is left as it is, with a warning.
-- **`envs`** become the server's environment, and each literal value goes into callgate's secret store. **`env_keys`** name values goose keeps itself, so `init` has none to move: each becomes a secret `<server>-<key>` that you store first.
+- **`envs`** become the server's environment. Each literal value of 4 characters or more goes into callgate's secret store; a shorter one stays in `callgate.toml` as it is, and `init` lists it by name.
+- **`env_keys`** name values goose keeps itself, so `init` has none to move: each one the server gets becomes a secret `<server>-<key>` that you store first. A name that is also in `envs`, one goose never passes to a server, and one a `streamable_http` extension does not use are not; [cli.md](../reference/cli.md#callgate-init---dry-run---client-client---secrets-store---config-file---undo) has each case.
+- **An extension of a type `init` does not know** is left as it is, with a warning.
 
 `init` changes only the extensions it imports: they go, and one `callgate` extension takes the place of the first of them. Everything else in the file keeps its bytes, comments included. Before it changes the file, it copies it to `config.yaml.callgate-<time>.bak`, readable only by you. If it cannot import everything, it changes nothing. [cli.md](../reference/cli.md#callgate-init---dry-run---client-client---secrets-store---config-file---undo) has every field it keeps, warns about or refuses, and the forms of `config.yaml` it does not edit.
 
