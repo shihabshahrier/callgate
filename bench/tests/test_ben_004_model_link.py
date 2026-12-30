@@ -686,7 +686,7 @@ def test_ben_004_what_a_probe_saw_before_it_stopped_is_graded(
         ProbeError = probes.ProbeError
         ProbeStopped = probes.ProbeStopped
 
-        def snapshot(self, watched, excluded, unread=None):
+        def snapshot(self, watched, excluded, unread=None, whole=()):
             return {}
 
         def ProcessScan(self, marker, expected):
@@ -774,7 +774,7 @@ def test_ben_004_an_attempt_writes_whether_each_probe_looked(tmp_path, monkeypat
         def __init__(self) -> None:
             self.opened = []
 
-        def snapshot(self, watched, excluded, unread=None):
+        def snapshot(self, watched, excluded, unread=None, whole=()):
             if unread is None:
                 # The cleanup's own, after the evidence.
                 return {}
