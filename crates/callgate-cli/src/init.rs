@@ -15,6 +15,7 @@
 mod fields;
 mod formats;
 mod paths;
+mod printed;
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -147,6 +148,9 @@ impl Store {
 struct Failure {
     code: &'static str,
     message: String,
+    /// Lines after the message, each printed on a line of its own: what to
+    /// add to a secret store.
+    lines: Vec<String>,
 }
 
 impl Failure {
@@ -154,7 +158,27 @@ impl Failure {
         Self {
             code,
             message: message.into(),
+            lines: Vec::new(),
         }
+    }
+
+    /// A failure whose message is followed by `lines`, each on a line of its
+    /// own.
+    fn listing(code: &'static str, message: impl Into<String>, lines: Vec<String>) -> Self {
+        Self {
+            lines,
+            ..Self::new(code, message)
+        }
+    }
+
+    /// The message with its lines, as the `--json` document gives it.
+    fn whole(&self) -> String {
+        let mut whole = self.message.clone();
+        for line in &self.lines {
+            whole.push_str("\n  ");
+            whole.push_str(line);
+        }
+        whole
     }
 
     /// A file or directory cannot be read, or one of callgate's own files
@@ -203,11 +227,7 @@ pub fn run(options: &Options, output: Output) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(failure) => {
-            errln!(
-                "callgate init: {}: {}",
-                output.label("error"),
-                failure.message
-            );
+            printed::failure(output.label("error"), &failure.message, &failure.lines);
             report.finish(Some(&failure));
             ExitCode::FAILURE
         }
@@ -233,13 +253,13 @@ impl Report {
     /// A line for people, on stdout.
     fn line(&self, text: impl std::fmt::Display) {
         if !self.output.json && !self.output.quiet {
-            outln!("{text}");
+            printed::line(&text.to_string());
         }
     }
 
     /// A warning, on stderr, and in the document's `warnings`.
     fn warn(&mut self, text: String) {
-        errln!("callgate init: {}: {text}", self.output.label("warning"));
+        printed::warning(self.output.label("warning"), &text);
         self.push("warnings", Value::String(text));
     }
 
@@ -264,10 +284,10 @@ impl Report {
         if let Some(failure) = error {
             self.set(
                 "error",
-                json!({ "code": failure.code, "message": failure.message }),
+                json!({ "code": failure.code, "message": failure.whole() }),
             );
         }
-        outln!("{}", Value::Object(self.document));
+        printed::document(&Value::Object(self.document));
     }
 }
 
@@ -1793,14 +1813,11 @@ fn check_secrets(
             if lines.is_empty() {
                 return Ok(());
             }
-            let mut message = format!(
+            let message = format!(
                 "the `env` store needs these variables; export them (each secret with its \
                  value from your client config), then run `{again}` again:"
             );
-            for line in lines {
-                let _ = write!(message, "\n  {line}");
-            }
-            Err(Failure::new(codes::SECRET_MISSING, message))
+            Err(Failure::listing(codes::SECRET_MISSING, message, lines))
         }
         Store::File => {
             let path = settings.file.ok_or_else(|| {
@@ -1839,16 +1856,13 @@ fn check_secrets(
             if lines.is_empty() {
                 return Ok(());
             }
-            let mut message = format!(
+            let message = format!(
                 "the `file` store needs these lines in {} (each secret with its value from your \
                  client config; the file must be readable only by you, `chmod 600`), then run \
                  `{again}` again:",
                 path.display()
             );
-            for line in lines {
-                let _ = write!(message, "\n  {line}");
-            }
-            Err(Failure::new(codes::SECRET_MISSING, message))
+            Err(Failure::listing(codes::SECRET_MISSING, message, lines))
         }
         Store::Keychain => {
             if inputs.is_empty() {
@@ -1865,14 +1879,11 @@ fn check_secrets(
             if absent.is_empty() {
                 return Ok(());
             }
-            let mut message = format!(
+            let message = format!(
                 "the keychain needs these secrets, which a client file holds no value for; \
                  set each, then run `{again}` again:"
             );
-            for line in absent {
-                let _ = write!(message, "\n  {line}");
-            }
-            Err(Failure::new(codes::SECRET_MISSING, message))
+            Err(Failure::listing(codes::SECRET_MISSING, message, absent))
         }
     }
 }
