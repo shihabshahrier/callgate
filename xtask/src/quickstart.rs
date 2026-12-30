@@ -434,8 +434,15 @@ fn pipx_needs(wheels: &Path) -> Result<(), String> {
 /// runs with `HOME` the temporary home. Not timed.
 fn temporary_keychain(home: &Path) -> Result<(), String> {
     let keychain = home.join("Library/Keychains/quickstart.keychain-db");
-    fs::create_dir_all(keychain.parent().expect("a directory"))
-        .map_err(|e| format!("{}: {e}", keychain.display()))?;
+    // The user's keychain preferences (the default, the search list) are
+    // kept in `Library/Preferences` under the home, which a new home has
+    // not (the architect's 8208068696 on #733).
+    for dir in [
+        keychain.parent().expect("a directory").to_path_buf(),
+        home.join("Library/Preferences"),
+    ] {
+        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
     let path = keychain.display().to_string();
     for args in [
         vec!["create-keychain", "-p", "", &path],
@@ -444,14 +451,7 @@ fn temporary_keychain(home: &Path) -> Result<(), String> {
         vec!["list-keychains", "-d", "user", "-s", &path],
         vec!["default-keychain", "-d", "user", "-s", &path],
     ] {
-        let output = Command::new("security")
-            .args(&args)
-            .env_clear()
-            .env("HOME", home)
-            .env("PATH", std::env::var("PATH").unwrap_or_default())
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("security {}: {e}", args[0]))?;
+        let output = security(home, &args)?;
         if !output.status.success() {
             return Err(format!(
                 "security {} failed: {}",
@@ -460,11 +460,48 @@ fn temporary_keychain(home: &Path) -> Result<(), String> {
             ));
         }
     }
+    // A rig that could not set up has not run the page: read back what
+    // the home's own `security` now sees, and stop before any block when
+    // its default is not the new keychain.
+    let shown = |args: &[&str]| -> Result<String, String> {
+        let output = security(home, args)?;
+        Ok(format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout).trim(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    };
+    let default = shown(&["default-keychain", "-d", "user"])?;
+    let list = shown(&["list-keychains", "-d", "user"])?;
+    let real = fs::canonicalize(&keychain)
+        .map(|real| real.display().to_string())
+        .unwrap_or_else(|_| path.clone());
+    if !default.contains(&path) && !default.contains(&real) {
+        return Err(format!(
+            "the temporary home's default keychain is not the one made for it ({path}): \
+             `security default-keychain -d user` says {default:?}, and \
+             `security list-keychains -d user` says {list:?}"
+        ));
+    }
     println!(
-        "quickstart: the temporary home has a keychain of its own, {} (not timed)",
+        "quickstart: the temporary home has a keychain of its own, {} (not timed): \
+         its default is {default}, its search list {list}",
         keychain.display()
     );
     Ok(())
+}
+
+/// `security <args>` with `HOME` the temporary home, so nothing of the
+/// account's own keychain is read or changed.
+fn security(home: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    Command::new("security")
+        .args(args)
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("security {}: {e}", args[0]))
 }
 
 fn seconds(duration: Duration) -> String {

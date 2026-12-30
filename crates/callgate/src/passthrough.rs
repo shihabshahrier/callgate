@@ -422,6 +422,10 @@ impl Hybrid {
 
 #[async_trait]
 impl Surface for Hybrid {
+    fn instructions(&self) -> Option<&str> {
+        self.code.instructions()
+    }
+
     /// Both halves share one set of calls, so one report is enough.
     async fn activity(&self, from: &CallContext) {
         self.direct.activity(from).await;

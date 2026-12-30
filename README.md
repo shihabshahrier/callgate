@@ -160,6 +160,7 @@ callgate runs list
 | Recipes | One job each: [allow reads, ask before writes](docs/recipes/allow-reads-ask-before-writes.md), [labels and no-trifecta](docs/recipes/labels-and-no-trifecta.md), [approvals in the terminal](docs/recipes/approvals-in-the-terminal.md), [a script's plan](docs/recipes/plan-preview.md), [approvals by callback](docs/recipes/approval-callback.md), [secrets](docs/recipes/secrets.md), [moving a token](docs/recipes/move-a-token.md), [the journal](docs/recipes/journal.md), [a remote server](docs/recipes/remote-server.md), [the benchmark](docs/recipes/benchmark.md), [tool pins](docs/recipes/tool-pins.md), [testing a policy](docs/recipes/testing-a-policy.md) |
 | [CLI reference](docs/reference/cli.md) | Every command, flag, exit status and `--json` document |
 | [Config reference](docs/reference/config.md) | Every key of `callgate.toml` |
+| [Prompt variants](docs/reference/prompts.md) | The texts that describe callgate's tools to a model, and how to choose them |
 | [Docker](docs/reference/docker.md) | The container image: how to run it, its files, and what it cannot run |
 | [Errors](docs/reference/errors.md) | What the model is told when a call does not succeed |
 | [Planned](docs/planned.md) | What callgate does not do yet, and when it is planned |
