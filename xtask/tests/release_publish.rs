@@ -370,9 +370,10 @@ fn holds(world: &World, registry: &str, name: &str, digest: &str, yanked: bool) 
         "crates-io" => {
             let name = name.trim_end_matches(&format!("-{VERSION}.crate"));
             let other = json!({"name": name, "vers": "0.0.0", "cksum": "x", "yanked": true});
+            let later = json!({"name": name, "vers": "99.0.0", "cksum": "y", "yanked": false});
             let one = json!({"name": name, "vers": VERSION, "cksum": digest, "yanked": yanked});
             held[format!("https://index.crates.io/ca/ll/{name}")] =
-                json!(format!("{other}\n{one}\n"));
+                json!(format!("{other}\n{one}\n{later}\n"));
         }
         "pypi" => {
             let older = json!({"filename": "callgate_mcp-0.0.0-py3-none-any.whl", "hashes": {}});
@@ -431,6 +432,22 @@ fn tru_004_another_file_under_our_name_stops_the_release() {
             }
         }
     }
+}
+
+/// GitHub shows a file whose upload did not end, and that is not one.
+#[test]
+fn tru_004_half_an_upload_is_not_a_file_of_the_release() {
+    let world = World::new();
+    let name = world.list("github").remove(0);
+    let ours = sha256(&world.file("github", &name));
+    holds(&world, "github", &name, &ours, false);
+    let mut state = world.state();
+    state["releases"][1]["assets"][0]["state"] = json!("starter");
+    world.set(&state);
+    let output = world.release("publish", "github", &[]);
+    assert_eq!(code(&output), Some(1));
+    assert!(said(&output).contains(&name), "{}", said(&output));
+    assert_eq!(world.log(), Vec::<String>::new());
 }
 
 /// An answer that is not one is never "it holds nothing".
@@ -722,6 +739,23 @@ fn tru_004_the_files_are_those_the_build_recorded() {
             "{name} is not recorded"
         );
     }
+    // One file recorded twice, by two jobs.
+    collect(&world, &recorded);
+    let whole = fs::read_to_string(world.at("recorded")).expect("read");
+    fs::write(world.at("recorded"), whole.repeat(2)).expect("write");
+    let output = world.run(&[
+        "collect",
+        "--version",
+        VERSION,
+        "--from",
+        text(&world.at("uploads")),
+        "--digests",
+        text(&world.at("recorded")),
+        "--out",
+        text(&world.at("again")),
+    ]);
+    assert_eq!(code(&output), Some(1));
+    assert!(said(&output).contains("twice"), "{}", said(&output));
     let mut more = recorded.clone();
     more.insert("more.tgz".to_owned(), "0".repeat(64));
     assert_eq!(
@@ -846,6 +880,17 @@ fn tru_004_the_summary_says_what_is_published_and_what_is_not() {
     for name in world.list("pypi") {
         assert!(line(&name).contains("**not known**"), "{}", line(&name));
     }
+    let other = &world.list("crates-io")[3];
+    holds(&world, "crates-io", other, &"0".repeat(64), false);
+    let output = summary();
+    let text = String::from_utf8(output.stdout).expect("text");
+    let line = text
+        .lines()
+        .find(|line| line.contains(&format!("`{other}`")));
+    assert!(
+        line.is_some_and(|line| line.contains("**another file**")),
+        "{line:?}"
+    );
     // With no files, as when the build failed, it still answers.
     fs::remove_dir_all(world.at("files")).expect("remove");
     let output = summary();

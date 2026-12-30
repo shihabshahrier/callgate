@@ -276,6 +276,7 @@ fn bad_members(top: &str) -> Vec<(String, &'static str, String)> {
         ),
         one(&format!("{top}/licenses/x"), "fifo", ""),
         // The same name again: the later one would win.
+        one(&format!("{top}/LICENSE"), "file", "x"),
         one(&format!("{top}/callgate"), "file", "x"),
         one(&format!("{top}/callgate"), "sym", "/bin/true"),
     ]
@@ -593,7 +594,13 @@ fn tru_004_an_archive_with_another_member_a_link_or_a_way_out_is_refused() {
 /// signal, and what was there still works.
 #[test]
 fn tru_004_an_install_that_stops_half_way_leaves_what_was_there() {
-    for (stop, code) in [("exit 1", 1), ("kill -TERM $PPID; exit 0", 143)] {
+    let stops = [
+        ("exit 1", 1),
+        ("kill -TERM $PPID; exit 0", 143),
+        // The move is made, and the script has not gone on from it yet.
+        ("PATH=${PATH#*:} mv \"$@\"; kill -TERM $PPID; exit 0", 143),
+    ];
+    for (stop, code) in stops {
         for at in 1..=4 {
             for older in [true, false] {
                 let it = Machine::linux();
@@ -715,5 +722,33 @@ fn tru_004_the_installer_is_filled_with_what_the_build_recorded() {
         let output = fill(&it.at("wrong"), &it.at("not-made.sh"));
         assert_eq!(output.status.code(), Some(1), "{wrong}");
         assert!(!it.at("not-made.sh").exists(), "{wrong}");
+    }
+    // A script with a place that is gone, there twice, or for another target.
+    let source = fs::read_to_string(repository().join("packaging/install.sh")).expect("read");
+    let place = "@SHA256:aarch64-apple-darwin@";
+    for changed in [
+        source.replace(place, "none"),
+        source.replace(place, &place.repeat(2)),
+        source.replace("@VERSION@", "1.2.3"),
+        source.clone() + "# @SHA256:riscv64@\n",
+    ] {
+        fs::create_dir_all(it.at("root/packaging")).expect("create");
+        fs::write(it.at("root/packaging/install.sh"), changed).expect("write");
+        let (root, sums, out) = (it.at("root"), it.at("SHA256SUMS"), it.at("not-made.sh"));
+        let text = |path: &Path| path.to_str().expect("text").to_owned();
+        let output = xtask(&[
+            "release",
+            "installer",
+            "--root",
+            &text(&root),
+            "--version",
+            VERSION,
+            "--digests",
+            &text(&sums),
+            "--out",
+            &text(&out),
+        ]);
+        assert_eq!(output.status.code(), Some(1), "{}", said(&output));
+        assert!(!out.exists());
     }
 }

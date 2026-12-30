@@ -45,7 +45,7 @@ callgate holds credentials for every connected service, so a compromised release
 
 The Homebrew tap is another repository, so no job here writes to it.
 
-**When a release stops.** "Re-run failed jobs" on the same run finishes it: the files are the same, what a registry holds already is skipped, and nothing is overwritten. A new dispatch builds everything again, and a new build of a binary is not promised to be the same bytes. So a dispatch finishes only a release that stopped before anything was published, such as one whose `ci` run was cancelled by the next push. After that it stops at the first file a registry holds with other bytes. A release that cannot be finished is followed by one with the next version.
+**When a release stops.** "Re-run failed jobs" on the same run finishes it: the files are the same, what a registry holds already is skipped, and nothing is overwritten. When the reason was the commit's `ci` run (the next push to `main` cancels one that is still going), re-run that first. A new dispatch builds everything again, and a new build of a binary is not promised to be the same bytes. So a dispatch finishes only a release that stopped before anything was published; after that it stops at the first file a registry holds with other bytes. A release that cannot be finished is followed by one with the next version.
 
 ## Provenance and signing
 
