@@ -1285,6 +1285,16 @@ impl fmt::Debug for Approvals {
     }
 }
 
+/// What a request was shown under ([`Approvals::asked_with`]; GAT-009).
+#[derive(Debug, Clone)]
+pub(crate) struct AskedWith {
+    /// The hash of the policy it was asked under.
+    pub(crate) policy_hash: String,
+    /// The ids of the rules that asked: those its answer counts for under
+    /// another policy (8208437923).
+    pub(crate) asking: Vec<String>,
+}
+
 impl Approvals {
     /// An engine signing with `keys`, keeping requests in `store` and
     /// journaling to `journal`; a request expires `timeout` after it is
@@ -2138,6 +2148,37 @@ impl Approvals {
     ) -> Result<Approval, PermitError> {
         self.permit_item(approval_id, item, call, now_ms, Used::Journaled)
             .await
+    }
+
+    /// What request `approval_id` was shown under (GAT-009): the hash of
+    /// the policy and the rules that asked, as its first item's sealed
+    /// detail names them. Each item of a request is made under the one
+    /// policy. `None` when it cannot be read or has no item. Read before
+    /// the item is spent, whose seal check covers the detail.
+    pub(crate) async fn asked_with(&self, approval_id: &str) -> Option<AskedWith> {
+        let row = match self.store.approval(approval_id).await {
+            Ok(row) => row?,
+            Err(error) => {
+                tracing::warn!(approval_id, error = %error, "a request cannot be read");
+                return None;
+            }
+        };
+        let detail = &row.items.first()?.detail;
+        let policy_hash = detail["policy_hash"].as_str()?.to_owned();
+        let asking = detail["asking"]
+            .as_array()
+            .map(|rules| {
+                rules
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(AskedWith {
+            policy_hash,
+            asking,
+        })
     }
 
     /// The proof that request `approval_id`, the approved plan of run

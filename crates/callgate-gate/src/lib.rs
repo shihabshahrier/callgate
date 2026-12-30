@@ -215,6 +215,14 @@ pub struct Call {
     /// The run's approved plan, which did not answer this call, and why
     /// (APP-001): an ask's decision says so.
     plan: Option<PlanUnanswered>,
+    /// The hash of the policy the call's request was asked under, a single
+    /// call's or a plan's, when it is answered under another (GAT-009): its
+    /// decision names both. It plays no other part in the decision.
+    asked: Option<String>,
+    /// The ask whose answer this check decides again, under another policy
+    /// than the ask's (GAT-009): the journal writes the decision at that
+    /// ask's call. It plays no other part in the decision.
+    answers: Option<DecisionId>,
 }
 
 /// Why a run's approved plan did not answer a call's ask (APP-001; the
@@ -304,6 +312,8 @@ impl Call {
             timeout_within: None,
             refused: None,
             plan: None,
+            asked: None,
+            answers: None,
         }
     }
 
@@ -312,6 +322,30 @@ impl Call {
     /// part in the decision.
     pub fn plan_unanswered(mut self, plan: PlanUnanswered) -> Self {
         self.plan = Some(plan);
+        self
+    }
+
+    /// The call, whose request was asked under the policy with hash
+    /// `policy_hash`: if that is not the policy in force, its decision
+    /// names it as `asked_policy_hash` (GAT-009). It plays no other part in
+    /// the decision.
+    pub fn asked_under(mut self, policy_hash: impl Into<String>) -> Self {
+        self.asked = Some(policy_hash.into());
+        self
+    }
+
+    /// The hash [`asked_under`](Self::asked_under) set, if any.
+    pub fn asked_policy_hash(&self) -> Option<&str> {
+        self.asked.as_deref()
+    }
+
+    /// The call, whose ask `ask` a person answered under another policy
+    /// than the ask's, decided again under the policy in force (GAT-009):
+    /// its decision is the answer's, written at that ask's call, and if it
+    /// asks again the call stays open for that answer. It plays no other
+    /// part in the decision.
+    pub fn answering(mut self, ask: DecisionId) -> Self {
+        self.answers = Some(ask);
         self
     }
 
@@ -622,12 +656,18 @@ pub struct Decision {
     /// The grant that allowed this call's ask (APP-004), beside
     /// `allowed_by: "grant"`.
     pub grant_id: Option<String>,
-    /// For the answer to an ask ([`Gate::answer`]), the ask's decision: the
-    /// journal writes the answer at the call the ask was about.
+    /// For the answer to an ask ([`Gate::answer`]), or an answer decided
+    /// again under another policy ([`Call::answering`]; GAT-009), the ask's
+    /// decision: the journal writes the answer at the call the ask was
+    /// about.
     pub answers: Option<DecisionId>,
     /// For an ask, the run's approved plan that did not answer it, and
     /// why (APP-001).
     pub plan: Option<PlanUnanswered>,
+    /// The hash of the policy the call's request was asked under, when it
+    /// is not `policy_hash`, the policy in force (GAT-009): a request
+    /// answered, or a plan's site decided, after a reload.
+    pub asked_policy_hash: Option<String>,
 }
 
 /// A plan site's preview ([`Gate::preview_call`]; APP-001).
@@ -941,6 +981,14 @@ impl Gate {
             ),
         };
         let answers = Some(asked.id.clone());
+        // Answered under another policy than the ask's (GAT-009): the
+        // answer is decided under the policy in force, and names both.
+        let policy_hash = in_force.hash();
+        let asked_policy_hash = if asked.policy_hash == policy_hash {
+            asked.asked_policy_hash.clone()
+        } else {
+            Some(asked.policy_hash.to_string())
+        };
         let mut decision = Decision {
             id,
             verdict,
@@ -950,6 +998,8 @@ impl Gate {
             answers,
             // Only the ask says why its plan did not answer.
             plan: None,
+            policy_hash,
+            asked_policy_hash,
             ..asked
         };
         // An approved call is an allowed call, and an allowed call takes from
@@ -1198,8 +1248,12 @@ impl Gate {
             allowed_by: None,
             approval_id: None,
             grant_id: None,
-            answers: None,
+            answers: call.answers.clone(),
             plan: None,
+            asked_policy_hash: call
+                .asked
+                .clone()
+                .filter(|asked| *asked != in_force.hash().to_string()),
         };
         // Step 4 (APP-004): an ask a live grant covers is an allow, named by
         // the grant. Only an ask: a deny is never loosened, and a person's

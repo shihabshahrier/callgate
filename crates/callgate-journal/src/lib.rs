@@ -3794,9 +3794,18 @@ impl Writer {
     /// to an ask is about the ask's own call (APP-005); any other decision is
     /// about the call at its sequence.
     fn take_call(&mut self, run_id: &str, decision: &Decision) -> Option<(CallArgs, u64)> {
-        // The answer to an ask follows the ask's own call (APP-005).
+        // The answer to an ask follows the ask's own call (APP-005). An
+        // answer decided again under another policy that asks again leaves
+        // the call open to the answer to that ask (GAT-009).
         if let Some(ask) = &decision.answers {
-            return self.asked.get_mut(run_id)?.remove(&ask.to_string());
+            let taken = self.asked.get_mut(run_id)?.remove(&ask.to_string())?;
+            if decision.verdict == callgate_policy::Verdict::Ask && decision.code.is_none() {
+                self.asked
+                    .entry(run_id.to_owned())
+                    .or_default()
+                    .insert(decision.id.to_string(), taken.clone());
+            }
+            return Some(taken);
         }
         let taken = self.take_waiting(run_id, decision)?;
         // An ask that waits for its answer leaves its call open to one more
@@ -4200,6 +4209,11 @@ fn decision_data(decision: &Decision, args: CallArgs, sequence: u64, at_ms: u64)
                 })
                 .collect(),
         );
+    }
+    // A request answered, or a plan's site decided, under another policy
+    // than the one it was asked under (GAT-009): that policy's hash.
+    if let Some(asked) = &decision.asked_policy_hash {
+        data["asked_policy_hash"] = json!(asked);
     }
     // An answered ask (APP-005): what allowed it, and the approval.
     if let Some(allowed_by) = &decision.allowed_by {
