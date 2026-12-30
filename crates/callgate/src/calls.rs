@@ -4431,7 +4431,10 @@ impl Calls {
         lock(&self.run_conversations).remove(run_id);
         lock(&self.resumed).remove(run_id);
         lock(&self.taints).remove(run_id);
-        lock(&self.plans).remove(run_id);
+        // Its plan's hash goes with it, as at the run's end (GAT-009).
+        if let Some(plan) = lock(&self.plans).remove(run_id) {
+            lock(&self.plan_hashes).remove(&plan);
+        }
         self.journal.forget(run_id);
         self.telemetry.run_finished(run_id, None);
     }
