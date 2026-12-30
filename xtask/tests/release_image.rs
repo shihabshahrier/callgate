@@ -605,6 +605,57 @@ fn tru_004_latest_is_read_back_too() {
     }
 }
 
+/// `actions/attest` reads the token from `.docker/config.json` in its home. It
+/// gets a home of its own, and the file is there for that step only.
+#[test]
+fn tru_004_the_signing_actions_login_is_a_file_only_its_user_reads() {
+    let world = World::new();
+    let file = world.at("signing/.docker/config.json");
+    let output = world.run(&["image", "login", "--out", text(&file)]);
+    assert_eq!(output.status.code(), Some(0), "{}", said(&output));
+    assert_eq!(said(&output), "");
+    let mode = fs::metadata(&file).expect("the file").permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let held: Value = serde_json::from_slice(&fs::read(&file).expect("read")).expect("JSON");
+    // `actor:` and the token, in base64.
+    let auth = "YWN0b3I6YS1yZWdpc3RyeS10b2tlbg==";
+    assert_eq!(held, json!({"auths": {"ghcr.io": {"auth": auth}}}));
+    // One that is there is somebody else's.
+    let output = world.run(&["image", "login", "--out", text(&file)]);
+    assert_eq!(output.status.code(), Some(1));
+}
+
+/// The summary's line answers whatever happened, as its other lines do.
+#[test]
+fn tru_004_the_summary_says_whether_the_image_is_there() {
+    let world = World::made(VERSION);
+    let says = |now: &str| {
+        let record = world.at("record");
+        let args = ["image", "status", "--version", VERSION, "--digests"];
+        let output = world.run(&[&args[..], &[text(&record)]].concat());
+        assert_eq!(output.status.code(), Some(0), "{}", said(&output));
+        let line = String::from_utf8(output.stdout).expect("text");
+        assert!(line.starts_with("| container registry | `"), "{line}");
+        assert!(line.trim_end().ends_with(&format!("| {now} |")), "{line}");
+        assert_eq!(line.lines().count(), 1, "{line}");
+        line
+    };
+    says("**not published**");
+    assert_eq!(world.image("publish").status.code(), Some(0));
+    let line = says("published");
+    assert!(line.contains(&format!("`{NAME}@{}`", world.digest("index"))));
+    world.with("public", json!(false));
+    says("**not known**: it cannot be read without a token");
+    world.with("public", json!(true));
+    let mut state = world.state();
+    state["tags"][VERSION] = json!("x");
+    state["blobs"]["x"] = json!("{}");
+    world.set(&state);
+    says("**another image** is there");
+    fs::write(world.at("record"), "").expect("write");
+    says("**not known**: this run made no image");
+}
+
 // ---- the dry run ----------------------------------------------------------------------------
 
 #[test]

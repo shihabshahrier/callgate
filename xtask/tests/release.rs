@@ -689,10 +689,11 @@ fn jobs() -> Vec<(String, Yaml<'static>, Vec<String>)> {
 
 /// The publishing jobs, in the order of criterion 4, and what each one runs.
 /// PyPI's own action uploads what `stage` gives it, and `confirm` looks.
-const PUBLISHES: [(&str, &[&str]); 4] = [
+const PUBLISHES: [(&str, &[&str]); 5] = [
     ("crates-io", &["publish crates-io"]),
     ("pypi", &["stage pypi", "confirm pypi"]),
     ("npm", &["publish npm"]),
+    ("image", &["image publish", "image finish"]),
     ("github", &["publish github"]),
 ];
 
@@ -713,6 +714,9 @@ fn tru_004_the_workflow_publishes_each_registrys_list_once_and_names_nothing_its
             "uv publish",
             "twine",
             "gh release",
+            "skopeo",
+            "docker",
+            "ghcr.io",
         ] {
             assert!(!text.contains(own), "{name} runs `{own}` itself");
         }
@@ -748,7 +752,7 @@ fn list_of(node: Option<&Yaml<'static>>) -> Vec<String> {
     }
 }
 
-/// Criteria 3 and 4: only these four jobs are in the environment the owner
+/// Criteria 3 and 4: only these five jobs are in the environment the owner
 /// approves, each after the one before it, after the commit's CI and after the
 /// files; and `decide` said so.
 #[test]
@@ -846,6 +850,28 @@ fn tru_004_the_build_is_called_and_answers_each_files_digest() {
         );
     }
     assert_eq!(answer.matches("${{").count(), wanted.len(), "{answer}");
+    // The images are files of no list, so they are an answer of their own.
+    let images = get(
+        &called,
+        &["on", "workflow_call", "outputs", "images", "value"],
+    )
+    .and_then(Yaml::as_str)
+    .expect("the images' digests");
+    let made = get(&called, &["jobs", "image", "strategy", "matrix", "include"]);
+    let made = made.and_then(Yaml::as_sequence).expect("a matrix");
+    for entry in made {
+        let platform = get(entry, &["platform"])
+            .and_then(Yaml::as_str)
+            .expect("one");
+        let output = format!("${{{{ jobs.image.outputs.{platform} }}}}");
+        assert!(images.contains(&output), "{output}");
+        let from = get(&called, &["jobs", "image", "outputs", platform]).and_then(Yaml::as_str);
+        assert_eq!(
+            from,
+            Some(&*format!("${{{{ steps.digests.outputs.{platform} }}}}"))
+        );
+    }
+    assert_eq!(images.matches("${{").count(), made.len(), "{images}");
     // The build may write nothing and know no secret, whoever calls it.
     for job in keys(get(&called, &["jobs"]).expect("jobs")) {
         let permissions = get(&called, &["jobs", &job, "permissions"]).expect(&job);
@@ -1056,5 +1082,148 @@ fn tru_004_only_a_publishing_job_can_ask_for_an_identity() {
     let text = fs::read_to_string(path).expect("read");
     for word in ["secrets.", "secrets[", "secrets:"] {
         assert!(!text.contains(word), "a repository secret is read: {word}");
+    }
+}
+
+fn job(name: &str) -> Yaml<'static> {
+    let found = jobs().into_iter().find(|(one, ..)| one == name);
+    found.unwrap_or_else(|| panic!("a job {name}")).1
+}
+
+/// The design 8216190440: the index is made, of what the build recorded, where
+/// there is no token; what is pushed is held to what this job recorded.
+#[test]
+fn tru_004_the_images_index_is_made_before_there_is_a_token() {
+    let index = job("image-index");
+    let (run, actions) = commands(&index);
+    let ours = ["checkout", "download-artifact", "upload-artifact"];
+    for action in &actions {
+        assert!(
+            ours.iter().any(|one| *action == format!("actions/{one}")),
+            "image-index uses {action}"
+        );
+    }
+    let at = |start: &str| run.iter().position(|line| line.starts_with(start));
+    let verified = at("cargo xtask package verify ").expect("the archives are verified");
+    let made = at("cargo xtask release image make ").expect("the index is made");
+    assert!(verified < made, "{run:?}");
+    assert!(run[made].contains(" --digests recorded "), "{}", run[made]);
+    assert_eq!(list_of(get(&index, &["needs"])), ["decide", "build"]);
+    let text = format!("{index:?}");
+    assert!(text.contains("needs.build.outputs.images"));
+    let digests = get(&index, &["outputs", "digests"]).and_then(Yaml::as_str);
+    assert_eq!(digests, Some("${{ steps.index.outputs.digests }}"));
+
+    for name in ["image", "dry-run"] {
+        let job = job(name);
+        let needs = list_of(get(&job, &["needs"]));
+        assert!(needs.iter().any(|need| need == "image-index"), "{name}");
+        let given = get(&job, &["env", "IMAGE"]).and_then(Yaml::as_str);
+        assert_eq!(given, Some("${{ needs.image-index.outputs.digests }}"));
+    }
+    let (run, _) = commands(&job("dry-run"));
+    assert!(
+        run.iter()
+            .any(|line| line.starts_with("cargo xtask release image dry-run "))
+    );
+    // A release does not start with an image that could not be made.
+    let needs = list_of(get(&job("crates-io"), &["needs"]));
+    assert!(needs.iter().any(|need| need == "image-index"));
+}
+
+/// The ruling 8216220562: the digest is signed, by the name and the digest that
+/// were pushed, between the push and `latest`; and only the steps that need the
+/// registry's token have it.
+#[test]
+fn tru_004_the_image_is_signed_after_the_push_and_before_latest() {
+    let image = job("image");
+    let permissions = get(&image, &["permissions"]).expect("permissions");
+    let mut scopes = keys(permissions);
+    scopes.sort();
+    assert_eq!(scopes, ["attestations", "contents", "id-token", "packages"]);
+    let contents = get(permissions, &["contents"]).and_then(Yaml::as_str);
+    assert_eq!(contents, Some("read"));
+    let steps = get(&image, &["steps"]).and_then(Yaml::as_sequence);
+    let steps = steps.expect("steps");
+    let run = |step: &Yaml<'static>| {
+        let run = get(step, &["run"]).and_then(Yaml::as_str);
+        run.unwrap_or_default().to_owned()
+    };
+    let at = |verb: &str| {
+        let verb = format!("cargo xtask release image {verb} ");
+        let found = steps.iter().position(|step| run(step).contains(&verb));
+        found.unwrap_or_else(|| panic!("{verb}"))
+    };
+    let signs = |step: &&Yaml<'static>| {
+        let uses = get(step, &["uses"]).and_then(Yaml::as_str);
+        uses.is_some_and(|uses| uses.starts_with("actions/attest@"))
+    };
+    assert_eq!(steps.iter().filter(signs).count(), 1);
+    let signed = steps.iter().position(|step| signs(&step)).expect("one");
+    assert!(at("publish") < signed && signed < at("finish"));
+    let with = |name: &str| get(&steps[signed], &["with", name]);
+    let text = |name: &str| with(name).and_then(Yaml::as_str);
+    assert_eq!(text("subject-name"), Some("${{ steps.push.outputs.name }}"));
+    assert_eq!(
+        text("subject-digest"),
+        Some("${{ steps.push.outputs.digest }}")
+    );
+    assert_eq!(with("push-to-registry").and_then(Yaml::as_bool), Some(true));
+    for (place, step) in steps.iter().enumerate() {
+        let env = get(step, &["env"]).map(keys).unwrap_or_default();
+        let needs = [at("publish"), at("finish"), signed - 1].contains(&place);
+        let given = env.iter().any(|name| name == "REGISTRY_TOKEN");
+        assert_eq!(given, needs, "step {place}");
+        assert!(!run(step).contains("${{"), "step {place}");
+    }
+    // The release and the summary say which image it is.
+    let (run, _) = commands(&job("github"));
+    let published = run.iter().find(|line| line.contains("publish github "));
+    assert!(published.is_some_and(|line| line.contains(" --image ")));
+    let (run, _) = commands(&job("summary"));
+    let status = "cargo xtask release image status ";
+    assert!(run.iter().any(|line| line.starts_with(status)), "{run:?}");
+    // Nobody else may write a package.
+    for (name, job, _) in jobs() {
+        let scope = get(&job, &["permissions", "packages"]);
+        assert_eq!(scope.is_some(), name == "image", "{name}");
+    }
+}
+
+fn pages(dir: &Path, all: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).expect("read") {
+        let path = entry.expect("an entry").path();
+        if path.is_dir() {
+            pages(&path, all);
+        } else if path.extension().is_some_and(|end| end == "md") {
+            all.push(path);
+        }
+    }
+}
+
+/// A page that names a signing tool the workflow does not run tells its reader
+/// to trust a signature that is not there.
+#[test]
+fn tru_004_no_page_names_a_signing_tool_the_workflow_does_not_run() {
+    let mut all = Vec::new();
+    let root = repository();
+    pages(&root.join("docs"), &mut all);
+    for name in ["README.md", "SECURITY.md"] {
+        all.push(root.join(name));
+    }
+    assert!(all.len() > 15, "{all:?}");
+    let release = fs::read_to_string(root.join(".github/workflows/release.yml")).expect("read");
+    for path in all {
+        let text = fs::read_to_string(&path).expect("read").to_lowercase();
+        for tool in ["cosign", "minisign", "gpg"] {
+            let named = text
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|word| word == tool);
+            assert!(
+                !named || release.contains(tool),
+                "{} names {tool}",
+                path.display()
+            );
+        }
     }
 }
