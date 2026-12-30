@@ -1246,6 +1246,8 @@ mod tests {
     #[derive(Clone, Default)]
     struct FailsToRead {
         fails: Arc<Mutex<usize>>,
+        /// The one file whose reads fail; any file's when `None`.
+        only: Option<PathBuf>,
         /// How many reads failed.
         failed: Arc<Mutex<usize>>,
     }
@@ -1267,6 +1269,11 @@ mod tests {
         }
 
         fn of_file(&self, file: &std::fs::File) -> io::Result<Stamp> {
+            if let Some(only) = &self.only
+                && FileSystem.of_path(only) != Some(FileSystem.of_file(file)?)
+            {
+                return FileSystem.of_file(file);
+            }
             let mut fails = self.fails.lock().expect("the lock");
             if *fails > 0 {
                 *fails -= 1;
@@ -1596,5 +1603,63 @@ mod tests {
         watch.poll(&holder, at);
         watch.poll(&holder, at + SETTLE);
         assert_eq!(holder.policy().hash(), hash_of(&main, &text));
+    }
+
+    /// An included file that cannot be read for a moment, while the main file
+    /// can (rules 2 and 3 of 8233327618): the change is still owed, and a
+    /// later try puts it in force; the first failure is logged, once, with
+    /// the included file's name. The fault outlasts the 2 s of comparing
+    /// bytes, in which every poll reads. The mutant: an included file that
+    /// cannot be read kept as read.
+    #[test]
+    fn gat_009_a_change_whose_included_file_could_not_be_read_is_applied() {
+        for named in ["before the change", "by the change"] {
+            let dir = tempfile::tempdir().expect("a directory");
+            let main = dir.path().join("callgate.toml");
+            let include = dir.path().join("rules.toml");
+            let (main_text, include_text) = pair("main-1", "include-1");
+            std::fs::write(&include, include_text).expect("write");
+            let first = if named == "before the change" {
+                main_text.clone()
+            } else {
+                config("a", "allow")
+            };
+            let (start, holder) = started(&main, &first);
+            let (lines, _kept) = Lines::kept();
+            let t0 = Instant::now();
+            let stamps = FailsToRead {
+                only: Some(include.clone()),
+                ..FailsToRead::default()
+            };
+            let mut watch = watching(start, Box::new(stamps.clone()), &holder, t0);
+            let before = holder.policy().hash().to_owned();
+            saved(&include, &pair("main-1", "include-2").1);
+            if named == "by the change" {
+                saved(&main, &main_text);
+            }
+            let at = t0 + Duration::from_secs(60);
+            watch.poll(&holder, at);
+            stamps.next(usize::MAX);
+            // Tries at 0 and 1 s; the next is at 3 s.
+            for n in 0..25 {
+                watch.poll(&holder, at + SETTLE + POLL * n);
+            }
+            assert!(stamps.failed() > 0, "{named}: no read failed");
+            assert_eq!(holder.policy().hash(), before, "{named}");
+            stamps.next(0);
+            polled_on(&mut watch, &holder, at + SETTLE + POLL * 25);
+            assert_eq!(
+                holder.policy().hash(),
+                hash_of(&main, &main_text),
+                "{named}: the change was dropped"
+            );
+            let errors = lines.at("ERROR", "");
+            assert_eq!(
+                errors.len(),
+                1,
+                "{named}: one change, one line: {errors:#?}"
+            );
+            assert!(errors[0].contains("rules.toml"), "{named}: {errors:#?}");
+        }
     }
 }
