@@ -59,7 +59,7 @@ VS Code (workspace), …/.vscode/mcp.json:
   github (stdio); secrets: GITHUB_PERSONAL_ACCESS_TOKEN as github-github-personal-access-token (a VS Code input, to set yourself)
 would write: …/callgate.toml
 would write: …/callgate.lock
-needs 1 secret(s) the store must already hold (VS Code inputs): github-github-personal-access-token
+needs 1 secret(s) the store must already hold (VS Code inputs or goose's `env_keys`): github-github-personal-access-token
 would change: …/.vscode/mcp.json (after a backup)
 ```
 
