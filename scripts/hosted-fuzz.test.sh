@@ -26,7 +26,11 @@ fail() {
 # FAKE_END says how its "fuzzer" ends: ok; crash, oom, timeout or leak (a
 # file of that kind under fuzz/artifacts/<target>/, then exit 1; FAKE_FILE
 # names it otherwise); plain (exit 1, no file). FAKE_SEED and FAKE_RUNS are
-# what it says of its seed and its runs.
+# what it says of its seed and its runs. With FAKE_DICT set, its last lines
+# are the dictionary block libFuzzer prints after a run that found new
+# inputs (#753). With FAKE_INPUT_LINE set, a crash also prints that line
+# after its last status line, as libFuzzer prints a crashing input: bytes 32
+# to 126 as they are, every other byte escaped, so never a tab.
 mkdir -p "$t/bin"
 cat > "$t/bin/cargo" << 'FAKE'
 #!/usr/bin/env bash
@@ -35,7 +39,15 @@ echo "$*" > "$FAKE_ARGS"
 echo "INFO: Seed: ${FAKE_SEED:-4242}"
 echo "$FAKE_MARKER on stdout"
 echo "$FAKE_MARKER on stderr" >&2
+printf '#2\tINITED cov: 1 ft: 1 corp: 1/1b exec/s: 0 rss: 1Mb\n'
 printf '#%s\tDONE   cov: 1 ft: 1 corp: 1/1b exec/s: 1 rss: 1Mb\n' "${FAKE_RUNS:-1234}"
+if [ -n "${FAKE_DICT:-}" ]; then
+    echo "###### Recommended dictionary. ######"
+    echo '"\x00\x01" # Uses: 12'
+    echo '"jsonrpc" # Uses: 7'
+    echo "###### End of recommended dictionary. ######"
+    echo "Done ${FAKE_RUNS:-1234} runs in 5 second(s)"
+fi
 case $FAKE_END in
     ok) exit 0 ;;
     plain)
@@ -52,6 +64,9 @@ case $FAKE_END in
         file=${FAKE_FILE:-$FAKE_END-0123abcd}
         mkdir -p "fuzz/artifacts/$target"
         printf '%s' "$FAKE_MARKER" > "fuzz/artifacts/$target/$file"
+        if [ -n "${FAKE_INPUT_LINE:-}" ]; then
+            printf '%s\n' "$FAKE_INPUT_LINE" >&2
+        fi
         echo "artifact_prefix='./'; Test unit written to ./fuzz/artifacts/$target/$file" >&2
         printf '0x%s,\n' "$(printf '%s' "$FAKE_MARKER" | od -An -tx1 | tr -d ' \n')" >&2
         echo "Base64: $(printf '%s' "$FAKE_MARKER" | base64)" >&2
@@ -106,6 +121,14 @@ grep -q "$marker" "$t/ok/runner/fuzz-http_body.out" || fail "ok: the output was 
 grep -q -- "+nightly-2026-10-31 fuzz run http_body fuzz/corpus/http_body fuzz/seeds/http_body -- -max_total_time=5 -rss_limit_mb=2048" "$t/ok/args" ||
     fail "ok: cargo was run as '$(cat "$t/ok/args")'"
 
+# 1b. A run that found new inputs ends with libFuzzer's dictionary block,
+# whose lines start with `#` too: the count is still the last status line's
+# (#753).
+run dict ok FAKE_DICT=1
+quiet dict
+[ "$status" -eq 0 ] || fail "dict: exit $status"
+[ "$out" = "fuzz http_body: ok, 1234 runs, seed 4242" ] || fail "dict: printed '$out'"
+
 # 2. Each kind of crash file: its kind, the job fails, and nothing of the
 # input or the output is printed. The input stays where libFuzzer left it.
 for kind in crash oom timeout leak; do
@@ -115,6 +138,14 @@ for kind in crash oom timeout leak; do
     [ "$out" = "fuzz http_body: $kind, 1234 runs, seed 4242" ] || fail "$kind: printed '$out'"
     [ -f "$t/$kind/checkout/fuzz/artifacts/http_body/$kind-0123abcd" ] || fail "$kind: the crash file is gone"
 done
+
+# 2b. A crashing input that starts like a status line, `#777` and a space,
+# printed after the last status line: its digits are the input's, not a
+# count, so the count is still the last status line's (8214942350 on #764).
+run input crash "FAKE_INPUT_LINE=#777 x"
+quiet input
+[ "$status" -ne 0 ] || fail "input: exit 0"
+[ "$out" = "fuzz http_body: crash, 1234 runs, seed 4242" ] || fail "input: printed '$out'"
 
 # 3. An exit with no crash file: `failed`.
 run plain plain
@@ -140,13 +171,15 @@ run flags ok
     fail "flags: cargo was run as '$(cat "$t/flags/args")'"
 
 # 4. A seed or a count of runs that is not all digits is left out, not
-# escaped; the marker in it is not printed.
+# escaped; the marker in it is not printed. A line `#<count>` whose count is
+# not all digits is not a status line, so the count is the last one that is
+# (#753): here the fuzzer's `INITED` line, 2.
 run seed crash "FAKE_SEED=42$marker"
 quiet seed
 [ "$out" = "fuzz http_body: crash, 1234 runs" ] || fail "seed: printed '$out'"
 run runs crash "FAKE_RUNS=12$marker"
 quiet runs
-[ "$out" = "fuzz http_body: crash, seed 4242" ] || fail "runs: printed '$out'"
+[ "$out" = "fuzz http_body: crash, 2 runs, seed 4242" ] || fail "runs: printed '$out'"
 
 # 5. A target's name that is not [a-z0-9_]+ is refused before anything
 # runs, and not printed.
