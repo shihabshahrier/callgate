@@ -3318,6 +3318,30 @@ mod tests {
         );
     }
 
+    /// CON-002: a name is claimed in a few tries however many names share
+    /// its base: for 200, 400 and 800 claims of one base, the tries made are
+    /// at most 2.2 and 4.4 times the first, for server names and for secret
+    /// names (the architect's 6561566842). Counted, not timed.
+    #[test]
+    fn con_002_a_name_is_claimed_in_a_few_tries_however_many_share_its_base() {
+        let tries = |count: usize, base: &str| {
+            let mut names = Names::default();
+            for _ in 0..count {
+                names.claim(base);
+            }
+            names.tries as f64
+        };
+        let bases = [
+            ("server names", server_name("my server")),
+            ("secret names", secret_base("srv", "TOKEN")),
+        ];
+        for (what, base) in bases {
+            let (one, two, four) = (tries(200, &base), tries(400, &base), tries(800, &base));
+            assert!(two / one <= 2.2, "{what}: 2x: {two} tries of {one}");
+            assert!(four / one <= 4.4, "{what}: 4x: {four} tries of {one}");
+        }
+    }
+
     #[test]
     fn con_002_server_names_follow_the_rule_and_collisions_get_a_suffix() {
         let mut names = Names::default();

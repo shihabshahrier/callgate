@@ -1658,6 +1658,47 @@ mod tests {
         }
     }
 
+    /// CON-002: VS Code's `${workspaceFolder}` and `${userHome}` count
+    /// toward both bounds, as `${env:VAR}` does: a path may have 4,096
+    /// bytes for a reference of 18 (the reviewer's second read,
+    /// 6561234771, finding 4).
+    #[test]
+    fn con_002_vscode_paths_count_toward_the_fields_and_the_files_bound() {
+        let long = PathBuf::from(format!("/{}", "p".repeat(3999)));
+        let vars = Vscode {
+            workspace: Some(long.clone()),
+            home: long,
+            lookup: &none,
+        };
+        for reference in ["${workspaceFolder}", "${userHome}"] {
+            let Err(failure) = vars.expand(&reference.repeat(20), "s", "args", false) else {
+                panic!("{reference}: 80,000 bytes in one field, and not refused");
+            };
+            assert!(
+                failure.message.contains("64 KiB"),
+                "{reference}: {}",
+                failure.message
+            );
+            let expansion = Expansion::new(None);
+            let file = InFile {
+                variables: &vars,
+                expansion: &expansion,
+            };
+            let field = reference.repeat(15);
+            let refused = (0..1200).find_map(|_| {
+                file.expand(&field, "s", "args", false)
+                    .err()
+                    .map(|failure| failure.message)
+            });
+            assert!(
+                refused
+                    .as_deref()
+                    .is_some_and(|message| message.contains("64 MiB")),
+                "{reference}: fields of 60,000 bytes over 64 MiB: {refused:?}"
+            );
+        }
+    }
+
     #[test]
     fn con_002_vscode_variables_expand_or_stop_the_import() {
         let lookup = |name: &str| (name == "REGION").then(|| "bd".to_owned());

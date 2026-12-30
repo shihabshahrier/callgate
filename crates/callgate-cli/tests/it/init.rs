@@ -8663,3 +8663,190 @@ fn con_002_the_values_init_keeps_as_secrets_from_a_file_are_bounded() {
     );
     assert!(!result.stderr.contains(&long_value(64)), "a value is shown");
 }
+
+/// CON-002: the bound on what `init` holds as secrets is for the whole run,
+/// not for each file or each section of one: two client files, and the
+/// two sections of one `~/.claude.json`, each under 1 MiB of values and
+/// together over it, are refused, naming the file being read and no value
+/// (the architect's 6561248829, point 2, and 6561566842, finding 2).
+#[test]
+fn con_002_the_values_init_keeps_as_secrets_are_bounded_over_the_run() {
+    // 10 servers, each with a value of 60,000 bytes of its own: 600 kB.
+    let servers = |file: usize| -> serde_json::Map<String, Value> {
+        (0..10)
+            .map(|n| {
+                let value = format!("{file}{n:02}-{}", long_value(59_996));
+                (
+                    format!("s{file}{n}"),
+                    json!({"command": "true", "env": {"TOKEN": value}}),
+                )
+            })
+            .collect()
+    };
+    let files = Machine::new();
+    write_json(&files.claude_project(), &json!({"mcpServers": servers(1)}));
+    write_json(&files.cursor_project(), &json!({"mcpServers": servers(2)}));
+    let sections = Machine::new();
+    let project = sections.project_path().display().to_string();
+    write_json(
+        &sections.claude_user(),
+        &json!({"mcpServers": servers(1), "projects": {project: {"mcpServers": servers(2)}}}),
+    );
+    for (case, machine, args) in [
+        ("two files", &files, vec!["--secrets", "env", "--dry-run"]),
+        (
+            "two sections of one file",
+            &sections,
+            vec!["--client", "claude-code", "--secrets", "env", "--dry-run"],
+        ),
+    ] {
+        let result = machine.init(&args);
+        assert_eq!(result.code, Some(1), "{case}: {}", result.stderr);
+        assert!(
+            result.stderr.contains("1 MiB") && result.stderr.contains(".json"),
+            "{case}: {}",
+            result.stderr
+        );
+        assert!(
+            !result.stderr.contains(&long_value(64)),
+            "{case}: a value is shown"
+        );
+    }
+}
+
+/// CON-002: a VS Code input whose id holds ESC, a CSI and U+202E, for
+/// `--secrets env` and `--secrets file`. The failure lists the line to add
+/// for the input's secret, and nothing it prints is raw; the `--json`
+/// document holds the id, escaped, as the input of the server's secret (the
+/// architect's 6561566842, finding 3). A listed line holds no text of the
+/// file at this head (an input's note is fixed text), so the escape of each
+/// listed line has its own row, `printed::tests`.
+#[test]
+fn con_002_init_prints_the_lines_a_failure_lists_escaped() {
+    let id = "tok\u{1b}[2J\u{202e}x";
+    let server =
+        json!({"type": "stdio", "command": "true", "env": {"K": format!("${{input:{id}}}")}});
+    for (store, line) in [("env", "CALLGATE_SECRET_S_K"), ("file", "\"s-k\"")] {
+        let machine = Machine::new();
+        write_json(
+            &machine.vscode_workspace(),
+            &json!({"servers": {"s": server}}),
+        );
+        let result = machine.init(&["--client", "vscode", "--secrets", store, "--dry-run"]);
+        assert_eq!(result.code, Some(1), "--secrets {store}: {}", result.stderr);
+        let raw = not_raw(&result.stderr);
+        assert!(
+            raw.is_empty(),
+            "--secrets {store}: stderr holds {raw:?}:\n{}",
+            result.stderr
+        );
+        assert!(
+            result.stderr.contains(line),
+            "--secrets {store}: no line for the input's secret:\n{}",
+            result.stderr
+        );
+        let result = machine.init(&[
+            "--client",
+            "vscode",
+            "--secrets",
+            store,
+            "--dry-run",
+            "--json",
+        ]);
+        let raw = not_raw(&result.stdout);
+        assert!(
+            raw.is_empty(),
+            "--secrets {store} --json: holds {raw:?}:\n{}",
+            result.stdout
+        );
+        let document: Value = serde_json::from_str(result.stdout.trim()).expect("one document");
+        assert_eq!(
+            document["servers"][0]["secrets"][0]["input"],
+            json!(id),
+            "--secrets {store} --json: {document}"
+        );
+    }
+}
+
+/// CON-002: a client file's variables are bounded over the whole file,
+/// every section of it, and each file has its own bound (the reviewer's
+/// second read, 6561234771, finding 2). `~/.claude.json`'s user section
+/// and this project's local one, 41.6 MB each once expanded, are refused
+/// together at 64 MiB; a `.mcp.json` and a `.cursor/mcp.json` of 41.6 MB
+/// each are not refused for it.
+#[test]
+fn con_002_a_files_variables_are_bounded_over_all_its_sections_and_each_file_alone() {
+    let value = long_value(7000);
+    // Three servers of 220 arguments of 63,000 bytes once expanded: 41.6 MB.
+    let servers = || -> serde_json::Map<String, Value> {
+        let args: Vec<Value> = (0..220).map(|_| json!("${LONG}".repeat(9))).collect();
+        (0..3)
+            .map(|n| (format!("s{n}"), json!({"command": "true", "args": args})))
+            .collect()
+    };
+    let sections = Machine::new();
+    let project = sections.project_path().display().to_string();
+    write_json(
+        &sections.claude_user(),
+        &json!({"mcpServers": servers(), "projects": {project: {"mcpServers": servers()}}}),
+    );
+    let result = sections.init_with_env(
+        &[("LONG", &value)],
+        &["--client", "claude-code", "--secrets", "env", "--dry-run"],
+    );
+    assert_eq!(result.code, Some(1), "{}", result.stderr);
+    assert!(
+        result.stderr.contains("64 MiB") && result.stderr.contains(".claude.json"),
+        "two sections of one file: {}",
+        result.stderr
+    );
+    assert!(!result.stderr.contains(&value[..64]), "the value is shown");
+
+    let files = Machine::new();
+    write_json(&files.claude_project(), &json!({"mcpServers": servers()}));
+    write_json(&files.cursor_project(), &json!({"mcpServers": servers()}));
+    let result = files.init_with_env(&[("LONG", &value)], &["--secrets", "env", "--dry-run"]);
+    assert!(
+        !result.stderr.contains("64 MiB"),
+        "two files, each within the bound, refused for it: {}",
+        result.stderr
+    );
+}
+
+/// CON-002: a value Codex's config reads from the environment
+/// (`bearer_token_env_var`, `env_http_headers`) has the bound of any value,
+/// 64 KiB: past it, `init` refuses the server, naming it and the variable,
+/// never the value (the architect's 6561566842).
+#[test]
+fn con_002_a_value_codex_reads_from_the_environment_is_bounded() {
+    let value = long_value(70_000);
+    for field in [
+        "bearer_token_env_var = \"BIG\"",
+        "env_http_headers = { \"X-Key\" = \"BIG\" }",
+    ] {
+        let machine = Machine::new();
+        let codex = machine.codex_project();
+        std::fs::create_dir_all(codex.parent().expect("a parent")).expect("mkdir");
+        std::fs::write(
+            &codex,
+            format!("[mcp_servers.remote]\nurl = \"https://mcp.example/mcp\"\n{field}\n"),
+        )
+        .expect("write");
+        let result = machine.init_with_env(
+            &[("BIG", &value)],
+            &["--client", "codex", "--secrets", "env", "--dry-run"],
+        );
+        assert_eq!(result.code, Some(1), "{field}: {}", result.stderr);
+        assert!(
+            result.stderr.contains("`BIG`")
+                && result.stderr.contains("64 KiB")
+                && result.stderr.contains("remote"),
+            "{field}: {}",
+            result.stderr
+        );
+        assert!(
+            !result.stderr.contains(&value[..64]),
+            "{field}: the value is shown"
+        );
+    }
+}
