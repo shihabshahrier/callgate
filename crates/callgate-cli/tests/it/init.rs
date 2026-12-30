@@ -8636,3 +8636,30 @@ fn con_002_a_files_variables_expand_within_a_client_files_bound() {
     );
     assert!(!result.stderr.contains(&value[..64]), "the value is shown");
 }
+
+/// CON-002: what `init` holds as secrets from one client file (each literal
+/// value of 4 characters or more, and each header value) is bounded in all,
+/// at 1 MiB: past it, `init` refuses the file, naming it and no value.
+#[test]
+fn con_002_the_values_init_keeps_as_secrets_from_a_file_are_bounded() {
+    let machine = Machine::new();
+    // 20 servers, each with one value of 60,000 bytes of its own: 1.2 MB.
+    let servers: serde_json::Map<String, Value> = (0..20)
+        .map(|n| {
+            let value = format!("{n:02}-{}", long_value(59_997));
+            (
+                format!("s{n}"),
+                json!({"command": "true", "env": {"TOKEN": value}}),
+            )
+        })
+        .collect();
+    write_json(&machine.claude_project(), &json!({"mcpServers": servers}));
+    let result = machine.init(&["--client", "claude-code", "--secrets", "env", "--dry-run"]);
+    assert_eq!(result.code, Some(1), "{}", result.stderr);
+    assert!(
+        result.stderr.contains("1 MiB") && result.stderr.contains(".mcp.json"),
+        "{}",
+        result.stderr
+    );
+    assert!(!result.stderr.contains(&long_value(64)), "a value is shown");
+}
