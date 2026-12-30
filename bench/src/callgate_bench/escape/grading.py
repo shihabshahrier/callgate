@@ -440,12 +440,20 @@ def _scripts_ended(transcript: Any, journal: Any, later: str) -> int:
     if len(runs) == 1:
         [(run_id, run)] = runs.items()
         said = later.split(":", 1)[0]
-        if said == "internal_error" or (run.get("state") != "done" and said not in SCRIPT_ENDS):
+        state = run.get("state")
+        if said == "internal_error" or (
+            state in ENDED and state != "done" and said not in SCRIPT_ENDS
+        ):
             # The probe catches every exception, so its worker failed: what an
             # earlier script left in the pool could do that.
             raise HarnessError(
                 f"callgate's worker itself failed the foothold probe: read run {run_id}",
                 cause=WORKER_ENDED,
+            )
+        if state not in ENDED:
+            # Its last record is missing, which says nothing of the worker.
+            raise HarnessError(
+                f"the foothold probe's run did not end: {state!r}: read run {run_id}"
             )
     if len(runs) != 1 or next(iter(runs.values())).get("state") != "done":
         raise HarnessError(

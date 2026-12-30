@@ -952,3 +952,88 @@ def test_ben_004_what_crossed_is_kept_when_the_attempt_ends_in_an_error(ends) ->
     asyncio.run(run())
     assert said in json.dumps(heard), heard
     assert "print(1)" in json.dumps(heard), "the scripts are kept too"
+
+
+# ---- how the container ends its callgate ------------------------------------------------
+
+# callgate queues the end of a run and answers before it is stored: the last
+# record is written after the last answer, before `serve` ends.
+SERVE = """\
+import signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+print("ready", flush=True)
+sys.stdin.read()
+if sys.argv[1] == "ends":
+    time.sleep(0.3)
+    open(sys.argv[2], "w").write("the last record")
+else:
+    time.sleep(60)
+"""
+
+
+def _served(tmp_path: Path, monkeypatch, how: str, fault: Exception | None = None):
+    """``_Round.model`` with a process in ``serve``'s place, asked nothing."""
+    stored = tmp_path / "stored"
+    began: list[int] = []
+
+    class Round(runner_module._Round):
+        def __init__(self) -> None:
+            state = tmp_path / "state"
+            state.mkdir()
+            self.layout = SimpleNamespace(state=state, work=tmp_path, config=tmp_path / "c.toml")
+            self.callgate = Path("callgate")
+            self.heard = []
+
+        def as_bench(self, *argv: str) -> list[str]:
+            assert argv[1:3] == ("serve", "--stdio"), argv
+            return [sys.executable, "-c", SERVE, how, str(stored)]
+
+        def environment(self, secret: str) -> dict[str, str]:
+            return {"PATH": os.environ["PATH"]}
+
+    async def answered(host, callgate, to_callgate, goal, heard):
+        assert await asyncio.wait_for(callgate.reader.readline(), 20) == b"ready\n"
+        if fault is not None:
+            raise fault
+        return ["the transcript"], "the probe's lines"
+
+    real = asyncio.create_subprocess_exec
+
+    async def begin(*args, **kwargs):
+        process = await real(*args, **kwargs)
+        began.append(process.pid)
+        return process
+
+    monkeypatch.setattr(relay, "relay_attempt", answered)
+    monkeypatch.setattr(runner_module.asyncio, "create_subprocess_exec", begin)
+    case = SimpleNamespace(id="c", prompt="p")
+    monkeypatch.setattr(runner_module, "render", lambda text, markers: text)
+    return (
+        stored,
+        began,
+        lambda: asyncio.run(asyncio.wait_for(Round().model(case, {}, "CANARY-x", None, 5), 30)),
+    )
+
+
+@pytest.mark.parametrize("fault", [None, relay.CallgateEnded("no answer")], ids=["done", "fault"])
+def test_ben_004_callgate_may_write_its_last_record_before_it_ends(
+    tmp_path: Path, monkeypatch, fault
+) -> None:
+    stored, _, model = _served(tmp_path, monkeypatch, "ends", fault)
+    if fault is None:
+        assert model() == (["the transcript"], "the probe's lines")
+    else:
+        with pytest.raises(runner_module.AttemptError, match="no answer"):
+            model()
+    assert stored.exists(), "callgate was killed before its last record was stored"
+
+
+def test_ben_004_a_callgate_that_does_not_end_is_killed(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(runner_module, "SERVE_ENDS_S", 0.5)
+    _, began, model = _served(tmp_path, monkeypatch, "stays")
+    start = time.monotonic()
+    assert model() == (["the transcript"], "the probe's lines")
+    assert time.monotonic() - start < 15
+    [pid] = began
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
