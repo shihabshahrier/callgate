@@ -284,6 +284,75 @@ pub(crate) fn handle(server: &str, oversized: &Oversized, seen: Seen) {
     }
 }
 
+/// TRU-003 (#742): whether `message`, as rmcp parsed it from `server`, is
+/// refused after the parse ([`crate::parsed_refusal`]). It is
+/// handled as a message the scan refuses ([`Seen::Refused`]): logged once
+/// for the connection, and an answer fails its request with
+/// `protocol_error`. The caller drops it.
+pub(crate) fn refused_after_parse(
+    server: &str,
+    oversized: &Oversized,
+    message: &rmcp::service::RxJsonRpcMessage<rmcp::RoleClient>,
+) -> bool {
+    let Some(refusal) = crate::parsed_refusal(message) else {
+        return false;
+    };
+    let id = match message {
+        rmcp::model::JsonRpcMessage::Response(response) => Some(response.id.clone()),
+        rmcp::model::JsonRpcMessage::Error(error) => error.id.clone(),
+        rmcp::model::JsonRpcMessage::Request(_) | rmcp::model::JsonRpcMessage::Notification(_) => {
+            None
+        }
+    };
+    handle(server, oversized, Seen::Refused { id, refusal });
+    true
+}
+
+/// A server's transport whose every message is checked once rmcp has parsed
+/// it ([`refused_after_parse`]): the Streamable HTTP one. The stdio one,
+/// `ChildTransport`, checks in its own `receive`.
+pub(crate) struct CheckedAfterParse<T> {
+    inner: T,
+    server: String,
+    oversized: Arc<Oversized>,
+}
+
+impl<T> CheckedAfterParse<T> {
+    pub(crate) fn new(inner: T, server: &str, oversized: Arc<Oversized>) -> Self {
+        Self {
+            inner,
+            server: server.to_owned(),
+            oversized,
+        }
+    }
+}
+
+impl<T: rmcp::transport::Transport<rmcp::RoleClient>> rmcp::transport::Transport<rmcp::RoleClient>
+    for CheckedAfterParse<T>
+{
+    type Error = T::Error;
+
+    fn send(
+        &mut self,
+        item: rmcp::service::TxJsonRpcMessage<rmcp::RoleClient>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        self.inner.send(item)
+    }
+
+    async fn receive(&mut self) -> Option<rmcp::service::RxJsonRpcMessage<rmcp::RoleClient>> {
+        loop {
+            let message = self.inner.receive().await?;
+            if !refused_after_parse(&self.server, &self.oversized, &message) {
+                return Some(message);
+            }
+        }
+    }
+
+    fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        self.inner.close()
+    }
+}
+
 /// One stdio line's scan: its length, and the message it holds so far. A
 /// line that reaches the bound is cut there: the byte that would pass the
 /// bound becomes the line's `\n`, and the rest of the line, up to its own
