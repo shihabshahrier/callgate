@@ -8395,6 +8395,30 @@ mod tests {
         assert_eq!(decided_under.len(), 2, "each read did not swap the policy");
     }
 
+    /// GAT-009 (the second note of the reviewer's read 8233240177, ruling
+    /// 8233327618): a run let go here, by its release or by a newer claim,
+    /// drops its plan's hash with its plan, as the run's end does.
+    #[tokio::test]
+    async fn gat_009_a_run_let_go_keeps_no_hash_of_its_plan() {
+        for how in ["released", "claimed again"] {
+            let calls = calls_over(Arc::new(MemoryStore::new()));
+            let run_id = calls.start("code", &CallContext::new(), None).await;
+            let claim = calls.claim_of(&run_id).expect("the run's claim");
+            calls.planned(&run_id, Some(claim), "apr_plan");
+            lock(&calls.plan_hashes).insert("apr_plan".to_owned(), "a hash".to_owned());
+            if how == "released" {
+                assert!(calls.release(&run_id, Some(claim)), "{how}: not released");
+            } else {
+                calls.take_claim(&run_id);
+            }
+            assert_eq!(calls.plan_of(&run_id), None, "{how}: its plan is kept");
+            assert!(
+                !lock(&calls.plan_hashes).contains_key("apr_plan"),
+                "{how}: its plan's hash is kept"
+            );
+        }
+    }
+
     /// The same ruling for a new script: the read at its start gives the
     /// denials `refused_script` checks, so the script reads its
     /// conversation once before it runs.
