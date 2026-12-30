@@ -612,3 +612,125 @@ fn spawn_with<T: Target + Send + Sync + 'static>(
             }
         })
 }
+#[cfg(test)]
+mod tests {
+    use std::sync::{Mutex, RwLock};
+
+    use callgate_gate::PolicyHash;
+
+    use super::*;
+
+    /// A target that holds the policy in force, as `Calls` does, and every
+    /// hash it was given.
+    #[derive(Default)]
+    struct Holder {
+        in_force: RwLock<Option<Arc<InForce>>>,
+        given: Mutex<Vec<PolicyHash>>,
+    }
+
+    impl Holder {
+        fn of(in_force: InForce) -> Holder {
+            let holder = Holder::default();
+            holder.put_in_force(in_force);
+            holder
+        }
+    }
+
+    impl Target for Holder {
+        fn policy(&self) -> Arc<InForce> {
+            let held = self.in_force.read().expect("the lock");
+            Arc::clone(held.as_ref().expect("a policy"))
+        }
+
+        fn put_in_force(&self, in_force: InForce) {
+            self.given.lock().expect("the lock").push(in_force.hash());
+            *self.in_force.write().expect("the lock") = Some(Arc::new(in_force));
+        }
+    }
+
+    /// A config whose one rule is `id`, with `verdict`.
+    fn config(id: &str, verdict: &str) -> String {
+        format!(
+            "version = 1\n\n[server.svc]\ncommand = \"true\"\n\n\
+             [[rule]]\nid = \"{id}\"\nverdict = \"{verdict}\"\n"
+        )
+    }
+
+    /// The hash of the policy `text` puts in force at `main`, with its
+    /// includes as they are on disk.
+    fn hash_of(main: &Path, text: &str) -> PolicyHash {
+        let loaded = config::load(main, text.as_bytes()).expect("a valid config");
+        InForce::new(loaded.policy, loaded.labels, loaded.trusted_servers).hash()
+    }
+
+    /// The config at `main`, loaded as `serve` loads it: what a reload keeps
+    /// of it, and a holder of its policy.
+    fn loaded(main: &Path) -> (Start, Holder) {
+        let text = std::fs::read(main).expect("the config");
+        let loaded = config::load(main, &text).expect("a valid config");
+        let dir = main.parent().expect("a directory").to_path_buf();
+        let start = Start::of(&loaded, Protected::default(), dir, None);
+        let in_force = InForce::new(loaded.policy, loaded.labels, loaded.trusted_servers);
+        (start, Holder::of(in_force))
+    }
+
+    /// `text` saved at `main`, and [`loaded`].
+    fn started(main: &Path, text: &str) -> (Start, Holder) {
+        std::fs::write(main, text).expect("write the config");
+        loaded(main)
+    }
+
+    /// A watch of the files of `start` whose first read is done at `t0`:
+    /// the first poll sees stamps it has not read, and reads the files once
+    /// they have stood still.
+    fn watching(start: Start, stamps: Box<dyn Stamps>, holder: &Holder, t0: Instant) -> Watch {
+        let mut watch = Watch::new(start, stamps);
+        watch.poll(holder, t0);
+        watch.poll(holder, t0 + SETTLE);
+        watch
+    }
+
+    /// Stamps that never move, dated in 2100: a file system whose times
+    /// are coarser than the writes, with a clock ahead of this one.
+    struct Frozen;
+
+    impl Frozen {
+        fn stamp() -> Stamp {
+            Stamp {
+                device: 1,
+                inode: 2,
+                size: 3,
+                modified: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(4_102_444_800)),
+                changed: (4_102_444_800, 0),
+            }
+        }
+    }
+
+    impl Stamps for Frozen {
+        fn of_path(&self, path: &Path) -> Option<Stamp> {
+            path.exists().then(Frozen::stamp)
+        }
+
+        fn of_file(&self, _file: &std::fs::File) -> io::Result<Stamp> {
+            Ok(Frozen::stamp())
+        }
+    }
+
+    /// A coarse timestamp (8208998803): a write that no stamp shows is
+    /// seen by its bytes, since for 2 s after a read the files are compared
+    /// by content at each poll, and each write seen starts that time again.
+    #[test]
+    fn gat_009_a_write_its_stamps_cannot_show_is_seen_by_its_bytes() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let main = dir.path().join("callgate.toml");
+        let (start, holder) = started(&main, &config("a", "allow"));
+        let t0 = Instant::now();
+        let mut watch = watching(start, Box::new(Frozen), &holder, t0);
+        for (n, id) in [(1, "b"), (2, "c")] {
+            let text = config(id, "deny");
+            std::fs::write(&main, &text).expect("write in place");
+            watch.poll(&holder, t0 + SETTLE + Duration::from_millis(900 * n));
+            assert_eq!(holder.policy().hash(), hash_of(&main, &text), "write {n}");
+        }
+    }
+}
