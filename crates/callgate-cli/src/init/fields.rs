@@ -1608,7 +1608,13 @@ mod tests {
             home: PathBuf::from("/h"),
             lookup: &lookup,
         };
-        let Err(failure) = vars.expand(&"${env:LONG}".repeat(5000), "s", "args", false) else {
+        let Err(failure) = vars.expand_in(
+            &"${env:LONG}".repeat(5000),
+            "s",
+            "args",
+            false,
+            &Expansion::new(None),
+        ) else {
             panic!("VS Code: past the bound, and not refused");
         };
         assert!(
@@ -1620,7 +1626,8 @@ mod tests {
         for text in ["${LONG}".repeat(5000), "$COPILOT_MCP_LONG ".repeat(5000)] {
             built.set(0);
             let vars = Copilot(&lookup);
-            let Err(failure) = vars.expand(&text, "s", "args", false) else {
+            let Err(failure) = vars.expand_in(&text, "s", "args", false, &Expansion::new(None))
+            else {
                 panic!("Copilot: past the bound, and not refused");
             };
             assert!(
@@ -1686,7 +1693,13 @@ mod tests {
             lookup: &none,
         };
         for reference in ["${workspaceFolder}", "${userHome}"] {
-            let Err(failure) = vars.expand(&reference.repeat(20), "s", "args", false) else {
+            let Err(failure) = vars.expand_in(
+                &reference.repeat(20),
+                "s",
+                "args",
+                false,
+                &Expansion::new(None),
+            ) else {
                 panic!("{reference}: 80,000 bytes in one field, and not refused");
             };
             assert!(
@@ -1742,19 +1755,20 @@ mod tests {
             home: PathBuf::from("/h"),
             lookup: &lookup,
         };
-        let plain = |text: &str| match vars.expand(text, "s", "args", false) {
-            Ok(Text::Plain(text)) => text,
-            Ok(Text::Input(_)) => panic!("an input"),
-            Ok(Text::Keys { .. }) => panic!("goose keys"),
-            Err(failure) => panic!("{}", failure.message),
-        };
+        let plain =
+            |text: &str| match vars.expand_in(text, "s", "args", false, &Expansion::new(None)) {
+                Ok(Text::Plain(text)) => text,
+                Ok(Text::Input(_)) => panic!("an input"),
+                Ok(Text::Keys { .. }) => panic!("goose keys"),
+                Err(failure) => panic!("{}", failure.message),
+            };
         assert_eq!(
             plain("${workspaceFolder}/d:${userHome}:${env:REGION}"),
             "/w/d:/h:bd"
         );
         assert_eq!(plain("${unclosed"), "${unclosed");
         assert!(matches!(
-            vars.expand("${input:tok}", "s", "env", true),
+            vars.expand_in("${input:tok}", "s", "env", true, &Expansion::new(None)),
             Ok(Text::Input(id)) if id == "tok"
         ));
         for (text, named) in [
@@ -1763,7 +1777,8 @@ mod tests {
             ("${env:UNSET}", "UNSET"),
             ("${workspaceFolderBasename}", "workspaceFolderBasename"),
         ] {
-            let Err(failure) = vars.expand(text, "s", "args", false) else {
+            let Err(failure) = vars.expand_in(text, "s", "args", false, &Expansion::new(None))
+            else {
                 panic!("{text} expanded");
             };
             assert!(failure.message.contains(named), "{}", failure.message);
@@ -1774,8 +1789,14 @@ mod tests {
             lookup: &none,
         };
         assert!(
-            user.expand("${workspaceFolder}", "s", "args", false)
-                .is_err()
+            user.expand_in(
+                "${workspaceFolder}",
+                "s",
+                "args",
+                false,
+                &Expansion::new(None)
+            )
+            .is_err()
         );
     }
 
@@ -1788,16 +1809,23 @@ mod tests {
                 .map(|(_, value)| (*value).to_owned())
         };
         let vars = Copilot(&lookup);
-        let Ok(Text::Plain(text)) = vars.expand(
+        let Ok(Text::Plain(text)) = vars.expand_in(
             "$COPILOT_MCP_MODE/$HOME/${ZONE}/${UNSET:-d}/$",
             "s",
             "args",
             false,
+            &Expansion::new(None),
         ) else {
             panic!("refused");
         };
         assert_eq!(text, "ro/$HOME/sth/d/$");
-        let Err(failure) = vars.expand("$COPILOT_MCP_OTHER", "s", "args", false) else {
+        let Err(failure) = vars.expand_in(
+            "$COPILOT_MCP_OTHER",
+            "s",
+            "args",
+            false,
+            &Expansion::new(None),
+        ) else {
             panic!("an unset name expanded");
         };
         assert!(
