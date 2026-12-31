@@ -1711,4 +1711,253 @@ mod tests {
             "a response that is no request's"
         );
     }
+
+    /// Request `id`'s answer, whole, with its `id` last.
+    fn whole_id_last(id: i64) -> Vec<u8> {
+        format!(
+            "id: e2\ndata: {{\"jsonrpc\":\"2.0\",\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"pong\"}}]}},\"id\":{id}}}\n\n"
+        )
+        .into_bytes()
+    }
+
+    /// An event with id `from`, a `retry` and no data: a polling server's
+    /// first.
+    fn primed(from: &str) -> Vec<u8> {
+        format!("id: {from}\nretry: 50\ndata:\n\n").into_bytes()
+    }
+
+    /// The bytes `events` passes on of `stream`, after which the response
+    /// fails part way (an error, not an end).
+    async fn read_failing(events: Events, stream: &[u8]) -> Vec<u8> {
+        use futures_util::StreamExt as _;
+        let chunks = futures_util::stream::iter([
+            Ok(Bytes::copy_from_slice(stream)),
+            Err(std::io::Error::other("the connection was reset")),
+        ]);
+        let mut bounded = Bounded::new(chunks, events);
+        let mut passed = Vec::new();
+        while let Some(Ok(bytes)) = bounded.next().await {
+            passed.extend_from_slice(&bytes);
+        }
+        passed
+    }
+
+    /// #453, row 1 of the architect's 8248077471 on #782 (A and B): a server
+    /// that polls. Its POST's response is an event with an id and a `retry`
+    /// and no data, and ends before the answer, so callgate keeps request 5
+    /// with rmcp's last event id. The response rmcp asks for again from `e1`
+    /// is that request's: cut part way through the answer, the event is
+    /// held for it and ends no call. The next one brings the answer whole:
+    /// the call gets it, nothing is counted or ended, and nothing is kept
+    /// afterwards. The same when the POST's response fails part way after
+    /// its first event instead of ending: rmcp asks again at once.
+    #[tokio::test]
+    async fn tru_002_a_polling_servers_answer_cut_on_a_reconnect_comes_on_the_next() {
+        for fails in [false, true] {
+            let what = if fails { "failed" } else { "ended" };
+            let oversized = Arc::new(Oversized::default());
+            sent(&oversized, 5);
+            let events = Events::new("web", Arc::clone(&oversized)).resuming(
+                policy(),
+                Some(RequestId::Number(5)),
+                None,
+            );
+            let passed = if fails {
+                read_failing(events, PRIMING).await
+            } else {
+                read(events, PRIMING)
+            };
+            assert_eq!(passed, PRIMING, "{what}");
+            assert_eq!(
+                oversized.held_request("e1"),
+                Some(RequestId::Number(5)),
+                "{what}: kept for request 5"
+            );
+            assert!(
+                read(resumed(&oversized, "e1"), &cut(5)).is_empty(),
+                "{what}"
+            );
+            assert_eq!(
+                accounted(&oversized),
+                (vec![], 0),
+                "{what}: held, not ended"
+            );
+            let again = read(resumed(&oversized, "e1"), &whole(5));
+            assert_eq!(again, whole(5), "{what}: the answer");
+            oversized.received(&message_of(&again));
+            assert_eq!(
+                accounted(&oversized),
+                (vec![], 0),
+                "{what}: nothing counted"
+            );
+            assert_eq!(oversized.held_request("e1"), None, "{what}: nothing kept");
+            assert_eq!(oversized.held_request("e2"), None, "{what}: nothing kept");
+        }
+    }
+
+    /// #453, row 2 of 8248077471 on #782: row 1 with the answer's `id`
+    /// after the cut, so the event held names no request.
+    #[test]
+    fn tru_002_a_polling_servers_answer_cut_before_its_id_comes_on_the_next() {
+        let oversized = Arc::new(Oversized::default());
+        assert_eq!(posted(&oversized, 5, PRIMING), PRIMING);
+        assert!(read(resumed(&oversized, "e1"), &cut_before_id()).is_empty());
+        assert_eq!(accounted(&oversized), (vec![], 0), "held, naming none");
+        let again = read(resumed(&oversized, "e1"), &whole_id_last(5));
+        assert_eq!(again, whole_id_last(5), "the answer");
+        oversized.received(&message_of(&again));
+        assert_eq!(accounted(&oversized), (vec![], 0), "nothing counted");
+        assert_eq!(oversized.held_request("e1"), None, "nothing kept");
+        assert_eq!(oversized.held_request("e2"), None, "nothing kept");
+    }
+
+    /// #453, row 3 of 8248077471 on #782: row 1 where the answer never comes
+    /// (the next response ends with nothing). Each ending of point 4 of
+    /// 8247677679 accounts for the event held once: rmcp gave up (it ends
+    /// call 5), the wait ended (counted), the connection ended (counted).
+    #[tokio::test]
+    async fn tru_002_a_polling_servers_answer_that_never_comes_is_accounted_once() {
+        let cut_on_reconnect = || {
+            let oversized = Arc::new(Oversized::default());
+            posted(&oversized, 5, PRIMING);
+            assert!(read(resumed(&oversized, "e1"), &cut(5)).is_empty());
+            assert!(read(resumed(&oversized, "e1"), b"").is_empty());
+            assert_eq!(accounted(&oversized), (vec![], 0), "held");
+            oversized
+        };
+
+        let oversized = cut_on_reconnect();
+        oversized.received(&given_up(5));
+        oversized.connection_ended("web");
+        assert_eq!(
+            accounted(&oversized),
+            (vec![RequestId::Number(5)], 0),
+            "rmcp gave up"
+        );
+
+        let oversized = cut_on_reconnect();
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_millis(10),
+            oversized.answered(&RequestId::Number(5)),
+        )
+        .await;
+        assert!(waited.is_err());
+        oversized.received(&given_up(5));
+        oversized.connection_ended("web");
+        assert_eq!(accounted(&oversized), (vec![], 1), "the wait ended");
+
+        let oversized = cut_on_reconnect();
+        oversized.connection_ended("web");
+        assert_eq!(accounted(&oversized), (vec![], 1), "the connection ended");
+    }
+
+    /// #453, row 4 of 8248077471 on #782: a polling server's responses are
+    /// never cut, and rmcp gives up: the call gets rmcp's error, nothing is
+    /// ended or counted, and nothing is kept.
+    #[test]
+    fn tru_002_a_polling_servers_request_rmcp_gives_up_on_is_not_counted() {
+        let oversized = Arc::new(Oversized::default());
+        posted(&oversized, 5, PRIMING);
+        assert!(read(resumed(&oversized, "e1"), b"").is_empty());
+        oversized.received(&given_up(5));
+        assert_eq!(
+            accounted(&oversized),
+            (vec![], 0),
+            "nothing ended or counted"
+        );
+        assert_eq!(oversized.held_request("e1"), None, "nothing kept");
+        oversized.connection_ended("web");
+        assert_eq!(accounted(&oversized), (vec![], 0), "at the end");
+    }
+
+    /// #453, row 5 of 8248077471 on #782: rmcp's last event id moves inside a
+    /// response asked for again (an event `e3` with no data), which then
+    /// ends: the one asked for after it, from `e3`, is still request 5's,
+    /// and its cut is held for it.
+    #[test]
+    fn tru_002_a_response_asked_for_again_after_the_last_id_moved_is_still_its_requests() {
+        let oversized = Arc::new(Oversized::default());
+        posted(&oversized, 5, PRIMING);
+        let moved = primed("e3");
+        assert_eq!(read(resumed(&oversized, "e1"), &moved), moved);
+        assert_eq!(oversized.held_request("e1"), None, "moved");
+        assert_eq!(
+            oversized.held_request("e3"),
+            Some(RequestId::Number(5)),
+            "moved"
+        );
+        assert!(read(resumed(&oversized, "e3"), &cut(5)).is_empty());
+        assert_eq!(accounted(&oversized), (vec![], 0), "held for request 5");
+        let again = read(resumed(&oversized, "e3"), &whole(5));
+        assert_eq!(again, whole(5), "the answer");
+        oversized.received(&message_of(&again));
+        assert_eq!(accounted(&oversized), (vec![], 0), "nothing counted");
+    }
+
+    /// #453, row 6 of 8248077471 on #782: after each ending nothing is kept.
+    /// Many calls one after another, more than 64, each to a polling server
+    /// and each ending another way (the answer comes again, rmcp gives up,
+    /// the wait ends, the answer comes with nothing cut), leave the
+    /// connection holding nothing; only the calls whose wait ended count.
+    #[tokio::test]
+    async fn tru_002_calls_one_after_another_leave_nothing_kept() {
+        let oversized = Arc::new(Oversized::default());
+        for id in 0..132 {
+            let from = format!("p{id}");
+            posted(&oversized, id, &primed(&from));
+            match id % 4 {
+                0 => {
+                    assert!(read(resumed(&oversized, &from), &cut(id)).is_empty());
+                    let again = read(resumed(&oversized, &from), &whole(id));
+                    oversized.received(&message_of(&again));
+                }
+                1 => {
+                    assert!(read(resumed(&oversized, &from), &cut(id)).is_empty());
+                    oversized.received(&given_up(id));
+                }
+                2 => {
+                    assert!(read(resumed(&oversized, &from), &cut(id)).is_empty());
+                    let waited = tokio::time::timeout(
+                        std::time::Duration::from_millis(1),
+                        oversized.answered(&RequestId::Number(id)),
+                    )
+                    .await;
+                    assert!(waited.is_err());
+                }
+                _ => {
+                    assert!(read(resumed(&oversized, &from), b"").is_empty());
+                    oversized.received(&message_of(&whole(id)));
+                }
+            }
+            assert_eq!(oversized.held_request(&from), None, "{id}: nothing kept");
+            assert_eq!(oversized.held_request("e2"), None, "{id}: nothing kept");
+        }
+        assert_eq!(oversized.unreadable_lines(), 33, "the waits that ended");
+    }
+
+    /// #453, row 7 of 8248077471 on #782: more than 64 requests a polling
+    /// server is asked again for at once. The oldest, call 0, is forgotten:
+    /// an event cut in its next response, which rmcp asks for again, is
+    /// counted, and does not end call 0, which still waits.
+    #[tokio::test]
+    async fn tru_002_past_64_requests_asked_for_again_the_oldest_is_forgotten() {
+        let oversized = Arc::new(Oversized::default());
+        let waits = Arc::clone(&oversized);
+        let wait = tokio::spawn(async move { waits.answered(&RequestId::Number(0)).await });
+        tokio::task::yield_now().await;
+        for id in 0..65 {
+            posted(&oversized, id, &primed(&format!("p{id}")));
+        }
+        assert_eq!(oversized.held_request("p0"), None, "forgotten");
+        assert_eq!(oversized.held_request("p1"), Some(RequestId::Number(1)));
+        assert_eq!(oversized.held_request("p64"), Some(RequestId::Number(64)));
+        assert!(read(resumed(&oversized, "p0"), &cut(0)).is_empty());
+        assert_eq!(
+            accounted(&oversized),
+            (vec![], 1),
+            "counted, and call 0 not ended"
+        );
+        assert!(!wait.is_finished(), "call 0 still waits");
+        wait.abort();
+    }
 }
