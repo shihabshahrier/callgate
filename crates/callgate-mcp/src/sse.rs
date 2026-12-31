@@ -118,11 +118,40 @@ fn unreadable_data(data: &[u8]) -> Option<(usize, Option<RequestId>)> {
     (!syntax.whole() && !syntax.blank()).then(|| (data.len(), message.answer().cloned()))
 }
 
+/// The longest event id callgate keeps for asking again (#453; point 1 of
+/// the architect's 8247433731 on #782): a server's event id is untrusted,
+/// up to the bound on one event, and what is kept for an event held is
+/// fixed in size. A longer id is not kept, only the fact that it was longer,
+/// and nothing is held from it.
+pub(crate) const ID_BYTES: usize = HEAD_BYTES;
+
+/// rmcp's last event id, as callgate keeps it ([`ID_BYTES`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum LastId {
+    /// rmcp has none.
+    #[default]
+    None,
+    /// At most [`ID_BYTES`].
+    Kept(String),
+    /// Longer: not kept.
+    Long,
+}
+
+impl LastId {
+    fn of(id: &str) -> Self {
+        if id.len() > ID_BYTES {
+            Self::Long
+        } else {
+            Self::Kept(id.to_owned())
+        }
+    }
+}
+
 /// What rmcp takes, for asking again ([`Events::asked_again`]), from events
 /// passed on: the last event id among them, and whether one gave a `retry`.
 #[derive(Debug, Default)]
 struct Resume {
-    id: Option<String>,
+    id: Option<LastId>,
     retry: bool,
 }
 
@@ -151,8 +180,8 @@ fn verdict_in(bytes: &Bytes, first: bool) -> (Option<Verdict>, Resume) {
         };
         // rmcp takes an event's id and `retry` before it looks at its type
         // or data.
-        if event.id.is_some() {
-            resume.id.clone_from(&event.id);
+        if let Some(id) = &event.id {
+            resume.id = Some(LastId::of(id));
         }
         resume.retry |= event.retry.is_some();
         let Some(data) = event.data else {
@@ -248,8 +277,8 @@ pub(crate) struct Events {
     /// The request whose response this is, when known.
     request: Option<RequestId>,
     /// rmcp's last event id: the one it asked for this response from, then
-    /// that of each event passed on with one.
-    last_id: Option<String>,
+    /// that of each event passed on with one; kept up to [`ID_BYTES`].
+    last_id: LastId,
     /// Whether an event passed on gave a `retry`.
     retry_given: bool,
     /// The event id this response was asked for from, until its first
@@ -286,7 +315,7 @@ impl Events {
             answered: None,
             retry: None,
             request: None,
-            last_id: None,
+            last_id: LastId::None,
             retry_given: false,
             resumed: None,
         }
@@ -296,18 +325,23 @@ impl Events {
     /// `retry`: the response to the POST of `request`, or the response
     /// rmcp asked for from event id `from` (then for the request whose event
     /// is held from it, if one is).
+    /// An id over [`ID_BYTES`] is not kept, and nothing is held from it.
     pub(crate) fn resuming(
         mut self,
         retry: Arc<dyn SseRetryPolicy>,
         request: Option<RequestId>,
         from: Option<String>,
     ) -> Self {
+        self.last_id = from.as_deref().map_or(LastId::None, LastId::of);
+        let from = match &self.last_id {
+            LastId::Kept(from) => Some(from.clone()),
+            LastId::None | LastId::Long => None,
+        };
         self.request = request.or_else(|| {
             from.as_deref()
                 .and_then(|from| self.oversized.held_request(from))
         });
         self.retry = Some(retry);
-        self.last_id.clone_from(&from);
         self.resumed = from;
         self
     }
@@ -319,24 +353,37 @@ impl Events {
     /// policy's first interval when the policy gives one. It asks with that
     /// id (`Last-Event-ID`), and the server gives the events after it again.
     /// With no event id it does not ask again for a request's response, and
-    /// asks for nothing again on its standalone stream.
-    fn asked_again(&self) -> bool {
-        self.retry.as_ref().is_some_and(|retry| {
-            self.last_id.is_some() && (self.retry_given || retry.retry(0).is_some())
-        })
+    /// asks for nothing again on its standalone stream. Its last id, when it
+    /// is over [`ID_BYTES`] and so not kept here, is taken as none (point 1 of
+    /// the architect's 8247433731 on #782): the event is accounted for at
+    /// once.
+    fn asked_again(&self) -> Option<&str> {
+        let LastId::Kept(id) = &self.last_id else {
+            return None;
+        };
+        self.retry
+            .as_ref()
+            .filter(|retry| self.retry_given || retry.retry(0).is_some())
+            .map(|_| id.as_str())
     }
 
     /// rmcp takes `resume` from events passed on: an event held moves with
-    /// its last event id.
+    /// its last event id. One over [`ID_BYTES`] holds nothing, and an event
+    /// held is then accounted for at once, as when rmcp does not ask again.
     fn took(&mut self, resume: Resume) {
         self.retry_given |= resume.retry;
-        if let Some(id) = resume.id {
-            if let Some(from) = &mut self.resumed {
-                self.oversized.moved(from, &id);
-                from.clone_from(&id);
+        let Some(id) = resume.id else {
+            return;
+        };
+        match (&id, self.resumed.take()) {
+            (LastId::Kept(to), Some(from)) => {
+                self.oversized.moved(&from, to);
+                self.resumed = Some(to.clone());
             }
-            self.last_id = Some(id);
+            (_, Some(from)) => self.oversized.settle(&from),
+            (_, None) => {}
         }
+        self.last_id = id;
     }
 
     /// A message event came: the first in a response rmcp asked for again
@@ -385,11 +432,11 @@ impl Events {
                 }
             }
         };
-        let asked = self.asked_again();
+        let asked = self.asked_again().map(str::to_owned);
         match (self.resumed.take(), cut) {
             // The event held is asked for again, from rmcp's last event id,
             // whether it was cut again or did not come.
-            (Some(_), _) if asked => {}
+            (Some(_), _) if asked.is_some() => {}
             // Not asked for again: cut again, it is the event held,
             // accounted for once, now.
             (Some(from), Some((id, bytes, head))) => {
@@ -400,14 +447,16 @@ impl Events {
             // request that the response closed before its answer, which
             // accounts for it ([`Oversized::received`]).
             (Some(_), None) | (None, None) => {}
-            (None, Some((id, bytes, head))) if asked => self.oversized.hold(Cut {
-                server: Arc::clone(&self.server),
-                request: self.request.clone(),
-                id,
-                from: self.last_id.clone().unwrap_or_default(),
-                bytes,
-                head,
-            }),
+            (None, Some((id, bytes, head))) if let Some(from) = asked => {
+                self.oversized.hold(Cut {
+                    server: Arc::clone(&self.server),
+                    request: self.request.clone(),
+                    id,
+                    from,
+                    bytes,
+                    head,
+                });
+            }
             (None, Some((id, bytes, head))) => self.unreadable(id, bytes, head, out),
         }
     }

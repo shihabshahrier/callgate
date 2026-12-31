@@ -293,6 +293,29 @@ impl Oversized {
         }
     }
 
+    /// rmcp's last event id moved from `from` to one callgate does not keep
+    /// (over [`crate::sse::ID_BYTES`]): the event held from `from` is
+    /// accounted for now, as when rmcp does not ask again. It ends the
+    /// request it answers, or is counted.
+    pub(crate) fn settle(&self, from: &str) {
+        let cut = {
+            let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
+            let at = held.iter().position(|cut| cut.from == from);
+            at.and_then(|at| held.remove(at))
+        };
+        if let Some(cut) = cut {
+            handle(
+                &cut.server,
+                self,
+                Seen::Unreadable {
+                    id: cut.id,
+                    bytes: cut.bytes,
+                    head: cut.head,
+                },
+            );
+        }
+    }
+
     /// The first message event of a response asked for from `from` came:
     /// it was the event held from `from`, and is accounted for as itself.
     pub(crate) fn came_again(&self, from: &str) {
