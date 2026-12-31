@@ -39,6 +39,7 @@ use std::time::{Duration, Instant};
 
 use callgate_journal::EntryKind;
 use callgate_testkit::Revision;
+use callgate_testkit::stdio::Scenario;
 use rmcp::RoleClient;
 use rmcp::handler::client::ClientHandler;
 use rmcp::model::{
@@ -87,6 +88,10 @@ enum Surface {
     /// A script whose refund's literal the plan's line cuts: its site offers
     /// no grant, so the form has only `answer`.
     NoGrant,
+    /// A script with one refund of two arguments, `order` and `note` (a
+    /// `refund` that takes both): its plan's one site offers two
+    /// constraints.
+    TwoKeys,
 }
 
 impl Surface {
@@ -116,12 +121,19 @@ impl Surface {
                 "print(svc.refund(order='{order}-{}'))\n",
                 "x".repeat(400)
             )),
+            Surface::TwoKeys => script(format!(
+                "print(svc.refund(order='{order}', note='n-{order}'))\n"
+            )),
         };
         in_conversation(params, &format!("c-{order}"))
     }
 
     fn setup(self, approvals: &str) -> Setup {
-        let setup = Setup::new(approvals, "");
+        let setup = if self == Surface::TwoKeys {
+            Setup::with_scenario(approvals, "", &two_keys())
+        } else {
+            Setup::new(approvals, "")
+        };
         if self == Surface::Passthrough {
             let config = setup.path().join("callgate.toml");
             let text = std::fs::read_to_string(&config).expect("config");
@@ -131,6 +143,26 @@ impl Surface {
         }
         setup
     }
+}
+
+/// `svc` as `approval_flows` has it, with a `refund` that takes `order` and
+/// `note`.
+fn two_keys() -> Scenario {
+    Scenario::from_json(
+        &json!({
+            "name": "svc",
+            "tools": [
+                {"name": "refund", "description": "Refunds an order.",
+                 "inputSchema": {"type": "object", "properties": {
+                     "order": {"type": "string"}, "note": {"type": "string"}}}},
+                {"name": "ping", "description": "Answers pong.",
+                 "inputSchema": {"type": "object", "properties": {}}}
+            ],
+            "responses": {"refund": {"text": "refunded"}, "ping": {"text": "pong"}}
+        })
+        .to_string(),
+    )
+    .expect("a valid scenario")
 }
 
 /// `params` in `conversation`, as a client names it in `_meta`.
@@ -984,7 +1016,10 @@ async fn app_005_a_grant_reads_every_field_and_an_empty_one_as_absent() {
     // Criterion 3: `grant` reads every field as today, and `expires: ""`
     // means no expiry was given. Sharpening 2: an empty `scope` with `grant`
     // is an absent one, and gets what an absent one gets today (the first
-    // scope the form offers), never a wider default.
+    // scope the form offers), never a wider default. A bare grant keeps the
+    // whole offer. `keep.order: false` drops the constraint on a direct
+    // call; a plan's request has no `keep.` box, so there it is a key the
+    // form does not have, and refused (#779, ruled in 8244976984).
     let mut problems = Vec::new();
     let mut n = 0;
     for era in [Era::Y2026, Era::Y2025] {
@@ -1005,6 +1040,11 @@ async fn app_005_a_grant_reads_every_field_and_an_empty_one_as_absent() {
                     "{era:?} {surface:?}: a grant naming no scope got {control:?}, not `{first}`"
                 ));
             }
+            if control.1 != json!({"order": format!("o-{n}")}) {
+                problems.push(format!(
+                    "{era:?} {surface:?}: a bare grant did not keep the whole offer: {control:?}"
+                ));
+            }
             for (fields, wanted) in [
                 (json!({"expires": ""}), control.clone()),
                 (json!({"scope": ""}), control.clone()),
@@ -1018,14 +1058,21 @@ async fn app_005_a_grant_reads_every_field_and_an_empty_one_as_absent() {
                     (control.0.clone(), json!({}), control.2),
                 ),
             ] {
-                // A plan's site keeps its whole offer on `main` whatever its
-                // `keep.<key>` says (reported on #676 apart from this
-                // change), so `keep` is held on the direct call alone.
-                if surface == Surface::Script && fields.get("keep.order").is_some() {
-                    continue;
-                }
+                let plan_keep = surface == Surface::Script && fields.get("keep.order").is_some();
                 n += 1;
                 match grant_with(era, surface, &fields, n).await {
+                    Ok(grant) if plan_keep => problems.push(format!(
+                        "{era:?} {surface:?}: grant with {fields}, which a plan's form does not \
+                         have, was taken: {:?}",
+                        grant_shape(&grant)
+                    )),
+                    Err(why) if plan_keep => {
+                        if !why.starts_with("refused") {
+                            problems.push(format!(
+                                "{era:?} {surface:?}: grant with {fields}: {why}, not refused"
+                            ));
+                        }
+                    }
                     Ok(grant) => {
                         let (scope, constraints, lasts) = grant_shape(&grant);
                         let constraints_right = if fields.get("keep.order").is_some() {
@@ -1049,6 +1096,120 @@ async fn app_005_a_grant_reads_every_field_and_an_empty_one_as_absent() {
                     }
                 }
             }
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "{} problems: {problems:#?}",
+        problems.len()
+    );
+}
+
+/// The form a call of `surface` is asked with, in `era`. The request is
+/// then denied in band.
+async fn form_of(era: Era, surface: Surface) -> Value {
+    let setup = surface.setup(APPROVALS);
+    let params = surface.call("o-form");
+    match era {
+        Era::Y2026 => {
+            let (child, client) = setup
+                .serve_with(answering_client(), Revision::V2026_07_28)
+                .await;
+            let (schema, _, state) = ask(&client, params.clone()).await.expect("asked");
+            respond(&client, params, &state, accept(json!({"answer": "deny"}))).await;
+            stop(child, client).await;
+            schema
+        }
+        Era::Y2025 => {
+            let person = Person::default();
+            let (child, client) = setup
+                .serve_with(person.clone(), Revision::V2025_11_25)
+                .await;
+            person.answers(accept(json!({"answer": "deny"})));
+            let ended = outcome(&start(&client, params).await.expect("task"));
+            stop(child, client).await;
+            assert_eq!(
+                ended, "approval_denied",
+                "{era:?} {surface:?}: the form's deny"
+            );
+            person.schema(0)
+        }
+    }
+}
+
+/// The `keep.<key>` boxes of `schema`.
+fn keep_boxes(schema: &Value) -> Vec<String> {
+    schema["properties"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(key, _)| key.clone())
+        .filter(|key| key.starts_with("keep."))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_a_plans_request_shows_no_keep_box() {
+    // #779, ruled in 8244976984: a plan's item takes its whole offer or none
+    // (interface.md), so a plan's request has no `keep.<key>` box, of one
+    // item or of several; a call's request has them. On a script's plan of
+    // one site, with one constraint offered or two: the form offers a grant
+    // and no `keep.` box, a bare `grant` stores the site's whole offer, and
+    // a `keep.<key>` sent to that form, `true` or `false`, with any answer,
+    // is a key the form does not have: refused, and the request stays
+    // pending. With two constraints, one kept and one dropped is the case
+    // that could only fail. The direct call's form keeps its box.
+    let not_on_the_form = "a key the form does not have";
+    let mut problems = Vec::new();
+    let mut n = 100;
+    for era in [Era::Y2026, Era::Y2025] {
+        let direct = form_of(era, Surface::Passthrough).await;
+        if keep_boxes(&direct) != ["keep.order"] {
+            problems.push(format!(
+                "{era:?}: the direct call's form lost its box: {direct}"
+            ));
+        }
+        // The whole offer of the call of order `o-{n}`.
+        let one: fn(usize) -> Value = |n| json!({"order": format!("o-{n}")});
+        let two: fn(usize) -> Value =
+            |n| json!({"order": format!("o-{n}"), "note": format!("n-o-{n}")});
+        for (surface, whole, keeps) in [
+            (
+                Surface::Script,
+                one,
+                vec![json!({"keep.order": true}), json!({"keep.order": false})],
+            ),
+            (
+                Surface::TwoKeys,
+                two,
+                vec![
+                    json!({"keep.order": true, "keep.note": false}),
+                    json!({"keep.order": false}),
+                    json!({"keep.order": true, "keep.note": true}),
+                ],
+            ),
+        ] {
+            let schema = form_of(era, surface).await;
+            if !has(&schema, "scope") || !keep_boxes(&schema).is_empty() {
+                problems.push(format!(
+                    "{era:?} {surface:?}: not a form with a grant and no `keep.` box: {schema}"
+                ));
+            }
+            n += 1;
+            let whole = whole(n);
+            match grant_with(era, surface, &json!({}), n).await {
+                Ok(grant) if grant_shape(&grant).1 == whole => {}
+                Ok(grant) => problems.push(format!(
+                    "{era:?} {surface:?}: a bare grant did not store the whole offer {whole}: {:?}",
+                    grant_shape(&grant)
+                )),
+                Err(why) => problems.push(format!("{era:?} {surface:?}: a bare grant: {why}")),
+            }
+            let responses: Vec<Value> = ["approve", "deny", "grant"]
+                .iter()
+                .flat_map(|answer| keeps.iter().map(|keep| accept(content(answer, keep))))
+                .collect();
+            problems.extend(refused(era, surface, &responses, Some(not_on_the_form)).await);
         }
     }
     assert!(
@@ -1447,19 +1608,18 @@ async fn app_005_the_second_answer_is_read_alone() {
     // 8242063261, section 3: a `grant` whose expiry is no duration is asked
     // once more, with the reason first and no part of the answer. The second
     // answer is read alone: its grant has the second answer's fields only.
-    // On a script's plan, the first named the scope `conversation` (and
-    // dropped the constraint, `keep.order: false`); the second names
-    // neither, so its grant is for the first scope offered (`run`). A plan's
-    // site keeps its whole offer on `main` whatever `keep` says, so `keep`
-    // is held on a direct call after: the first answer unticked `order`, the
-    // second did not, and its grant keeps `order`.
+    // On a script's plan, the first named the scope `conversation`; the
+    // second names none, so its grant is for the first scope offered
+    // (`run`). A plan's form has no `keep.` box (#779), so `keep` is held on
+    // a direct call after: the first answer unticked `order`, the second did
+    // not, and its grant keeps `order`.
     let control = grant_with(Era::Y2025, Surface::Script, &json!({"expires": "30m"}), 0)
         .await
         .map(|grant| grant_shape(&grant))
         .expect("the control: a grant for 30m");
     let (setup, person, child, client) = person_serving(Surface::Script, APPROVALS).await;
     person.answers(accept(json!({"answer": "grant", "scope": "conversation",
-                                 "expires": NOT_A_DURATION, "keep.order": false})));
+                                 "expires": NOT_A_DURATION})));
     person.answers(accept(json!({"answer": "grant", "expires": "30m"})));
     let from = mark(&setup).await;
     let ended = outcome(
@@ -1475,12 +1635,10 @@ async fn app_005_the_second_answer_is_read_alone() {
     let reason = added(&messages[0], &messages[1]).unwrap_or_else(|| {
         panic!("the second message is not the first with the reason before it: {messages:#?}")
     });
-    for sent in [NOT_A_DURATION, "false"] {
-        assert!(
-            !reason.contains(sent),
-            "the reason holds `{sent}`, which was sent: {reason}"
-        );
-    }
+    assert!(
+        !reason.contains(NOT_A_DURATION),
+        "the reason holds `{NOT_A_DURATION}`, which was sent: {reason}"
+    );
     assert!(
         ended.starts_with("ok") && refunds == 1,
         "{ended}, {refunds} refunds"
@@ -1495,7 +1653,7 @@ async fn app_005_the_second_answer_is_read_alone() {
     assert_eq!(
         constraints,
         json!({"order": "o-1"}),
-        "the first answer's keep was kept: {granted:?}"
+        "not the whole offer: {granted:?}"
     );
     assert_eq!(control.0, scope, "the control's scope: {control:?}");
     assert!(
