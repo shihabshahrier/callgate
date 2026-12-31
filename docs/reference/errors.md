@@ -621,6 +621,12 @@ A server that does not finish starting within its `timeout` is one of these too 
 server_unavailable: The call to `mute.ping` failed: server `mute` is unavailable. The server did not answer within 1 s when callgate started or connected to it (`timeout` in its config). The call may or may not have taken effect; check before you repeat it.
 ```
 
+A call whose request an HTTP server answers with a redirect to a URL the lists refuse, or with a redirect that callgate does not follow, is one of these too (CON-006), and nothing is sent to the redirect's target. A 307 or a 308 to a URL the lists refuse is the `not_allowed` above: those statuses say the server did not handle the request, so the call was not made. A redirect that is not followed otherwise has no cause, and the call may have taken effect (#792). That is a 301, 302 or 303, wherever it leads, which says nothing of whether the server ran the call. It is also a 307 or a 308 to an admitted URL on another origin, which callgate does not follow and reports as unknown. The reason names the redirect and its status, not its URL, which is the server's:
+
+```text
+server_unavailable: The call to `web__ping` failed: server `web` is unavailable. The server answered with a redirect (HTTP 303) that callgate does not follow. The call may or may not have taken effect; check before you repeat it.
+```
+
 A call whose server reconnected, ended its HTTP session or said its tools changed, after the call was decided, is sent only once its tool was checked again (data.md, "Dispatcher"). When that check cannot let it go, it was not made: a changed tool is `tool_quarantined`, one that is gone `unknown_tool`, and the rest is `server_unavailable` with `details` `{"server", "cause": "listing_changed"}`. The tool changed and the lock accepted the change meanwhile, or the server changed again or ended a second session:
 
 ```text

@@ -495,11 +495,14 @@ impl Scripts {
                 Ok(pool) => pool,
                 Err(no_pool) => return error_result(&no_pool.answer(Stopped::Script)),
             };
-            return self
-                .run_planned(calls, pool, &run_id, &approval_id, code, from)
-                .await;
+            return crate::stack::boxed(|| {
+                self.run_planned(calls, pool, &run_id, &approval_id, code, from)
+            })
+            .await;
         }
-        if let Some(answer) = self.join(&task, calls, code, from, shaper).await {
+        if let Some(answer) =
+            crate::stack::boxed(|| self.join(&task, calls, code, from, shaper)).await
+        {
             return answer;
         }
         let tools = calls.script_tools_named().await;
@@ -565,8 +568,8 @@ impl Scripts {
             // It runs here while its plan waits too (#630), so no sweep or
             // resume of this process takes it, however late its wait ends.
             let running = self.suspensions.as_deref().map(|s| s.running_here(&run_id));
-            match self
-                .preview(
+            match crate::stack::boxed(|| {
+                self.preview(
                     calls,
                     &run_id,
                     code,
@@ -575,7 +578,8 @@ impl Scripts {
                     snapshot.as_ref(),
                     &stored,
                 )
-                .await
+            })
+            .await
             {
                 // Its plan's row, when it has one, is claimed: the claim's
                 // lease keeps the others off it from here.
@@ -614,8 +618,7 @@ impl Scripts {
             listing,
             stored,
         };
-        self.execute_prepared(calls, pool, &run_id, prepared, from)
-            .await
+        crate::stack::boxed(|| self.execute_prepared(calls, pool, &run_id, prepared, from)).await
     }
 
     /// The request that runs script `code` as run `run_id` with `tools`
@@ -700,8 +703,7 @@ impl Scripts {
             listing,
             stored,
         };
-        self.execute_prepared(calls, pool, run_id, prepared, from)
-            .await
+        crate::stack::boxed(|| self.execute_prepared(calls, pool, run_id, prepared, from)).await
     }
 
     /// Runs `prepared`, run `run_id`, started and past its plan preview,
@@ -792,7 +794,8 @@ impl Scripts {
             }
             None => pool.run(request, &host).await,
         };
-        let answer = self.conclude(calls, &run_id, host, outcome, &held).await;
+        let answer =
+            crate::stack::boxed(|| self.conclude(calls, &run_id, host, outcome, &held)).await;
         self.stopped_running(calls, &run_id, &stored, running).await;
         answer
     }
@@ -908,7 +911,7 @@ impl Scripts {
             "a script sent again in its conversation joined its waiting run"
         );
         task.named(&run_id);
-        let answer = self.resume_here(calls, &run_id, from, shaper).await;
+        let answer = crate::stack::boxed(|| self.resume_here(calls, &run_id, from, shaper)).await;
         // Recorded once it answered as the run, with the run's own answer
         // (F7 of the review of #368 and its re-check; [`joined`]).
         joined(suspensions, &run_id, &conversation, &answer).await;
@@ -1083,7 +1086,7 @@ impl Scripts {
         let claim = Some(token);
         // The same script, analyzed again with the catalog and policy now,
         // must give the plan the person answered.
-        let same = match self.analyze(calls, run_id, code).await {
+        let same = match crate::stack::boxed(|| self.analyze(calls, run_id, code)).await {
             Ok(Decided::Ask { items, summary }) => engine.plan_matches(&row, &items, &summary),
             // Not read now (#567): nothing changes, and the same retry can
             // run the script under its plan at once (the architect's ruling
@@ -1158,15 +1161,17 @@ impl Scripts {
         // asked; this one runs it with the tools and clock it has now.
         let tools = calls.script_tools_named().await;
         let facts = self.limits.replay_facts(SEED, calls.now_ms(), &tools.stubs);
-        self.execute(
-            calls,
-            pool,
-            (run_id, token),
-            code,
-            (tools, facts),
-            Some(approval_id.to_owned()),
-            from,
-        )
+        crate::stack::boxed(|| {
+            self.execute(
+                calls,
+                pool,
+                (run_id, token),
+                code,
+                (tools, facts),
+                Some(approval_id.to_owned()),
+                from,
+            )
+        })
         .await
     }
 
@@ -1307,7 +1312,7 @@ impl Scripts {
             Err::<Option<String>, CallToolResult>(ended.answer)
         };
         let mut approved = None;
-        match self.analyze(calls, run_id, code).await {
+        match crate::stack::boxed(|| self.analyze(calls, run_id, code)).await {
             Err(NoPlan::Script(error)) => {
                 return refuse(crate::plan::script_error(run_id, &error), RunEnd::Failed).await;
             }
@@ -1546,7 +1551,7 @@ impl Scripts {
         let Some(_task) = self.begin_task(run_id) else {
             return error_result(&stopping(Stopped::Resume));
         };
-        self.resume_here(calls, run_id, from, shaper).await
+        crate::stack::boxed(|| self.resume_here(calls, run_id, from, shaper)).await
     }
 
     /// [`resume`](Self::resume), within a run task already under way: a
@@ -1569,9 +1574,10 @@ impl Scripts {
         if one_call {
             return match take(calls, suspensions, &row, from).await {
                 Ok(Taken { row, claimer, .. }) => {
-                    let answer = calls
-                        .send_claimed(suspensions, row, from, None, shaper)
-                        .await;
+                    let answer = crate::stack::boxed(|| {
+                        calls.send_claimed(suspensions, row, from, None, shaper)
+                    })
+                    .await;
                     drop(claimer);
                     answer
                 }
@@ -1593,7 +1599,7 @@ impl Scripts {
             Ok(taken) => taken,
             Err(answer) => return answer,
         };
-        self.replay(calls, Claimed::Script { taken, pool }, from, shaper)
+        crate::stack::boxed(|| self.replay(calls, Claimed::Script { taken, pool }, from, shaper))
             .await
     }
 
@@ -1789,9 +1795,10 @@ impl Scripts {
             // A one-call run (#390), claimed by a `requestState` retry: its
             // call is decided again and sent, with no worker.
             Claimed::Call(Taken { row, claimer, .. }) => {
-                let answer = calls
-                    .send_claimed(suspensions, row, from, None, shaper)
-                    .await;
+                let answer = crate::stack::boxed(|| {
+                    calls.send_claimed(suspensions, row, from, None, shaper)
+                })
+                .await;
                 drop(claimer);
                 return answer;
             }
@@ -1910,8 +1917,8 @@ impl Scripts {
         // A run stored while it waited for its plan starts under it, once
         // the plan still holds (#397).
         if stored.plan {
-            return self
-                .continue_plan(
+            return crate::stack::boxed(|| {
+                self.continue_plan(
                     calls,
                     suspensions,
                     (&row, token),
@@ -1921,7 +1928,8 @@ impl Scripts {
                     again,
                     from,
                 )
-                .await;
+            })
+            .await;
         }
         // What was sent is decided from the verified chain (forward note 3).
         let recorded = Recorded::of(run_id, chain);
@@ -2026,13 +2034,15 @@ impl Scripts {
         // #396 at `d3c445c1`). Stored again, its row is cleared of
         // `live_until_ms` once it stops.
         let duration_ms = snapshot.limits.duration_ms;
-        self.run_claimed(
-            calls,
-            suspensions,
-            (&row, &resumed),
-            (&pool, request, duration_ms),
-            host,
-        )
+        crate::stack::boxed(|| {
+            self.run_claimed(
+                calls,
+                suspensions,
+                (&row, &resumed),
+                (&pool, request, duration_ms),
+                host,
+            )
+        })
         .await
     }
 
@@ -2081,7 +2091,8 @@ impl Scripts {
             }
             Err(error) => Err(error),
         };
-        let answer = self.conclude(calls, run_id, host, outcome, &held).await;
+        let answer =
+            crate::stack::boxed(|| self.conclude(calls, run_id, host, outcome, &held)).await;
         self.stopped_running(calls, run_id, resumed, None).await;
         answer
     }
@@ -2282,7 +2293,7 @@ impl Scripts {
         }
         // The same script, analyzed again with the catalog, policy and
         // taint now, must give the plan the person answered.
-        let same = match self.analyze(calls, run_id, &snapshot.code).await {
+        let same = match crate::stack::boxed(|| self.analyze(calls, run_id, &snapshot.code)).await {
             Ok(Decided::Ask { items, summary }) => engine.plan_matches(&request, &items, &summary),
             // Not read now (#567): nothing ends, and the next continuation
             // may claim the run at once (the architect's ruling 8102432248).
@@ -2350,13 +2361,15 @@ impl Scripts {
         // (C of the architect's review of #396 at `d3c445c1`), and started
         // only within its pre-run window (L of the review at `721a8899`).
         let duration_ms = snapshot.limits.duration_ms;
-        self.run_claimed(
-            calls,
-            suspensions,
-            (row, &resumed),
-            (&pool, request, duration_ms),
-            host,
-        )
+        crate::stack::boxed(|| {
+            self.run_claimed(
+                calls,
+                suspensions,
+                (row, &resumed),
+                (&pool, request, duration_ms),
+                host,
+            )
+        })
         .await
     }
 
@@ -7564,12 +7577,15 @@ impl ToolHost for Host<'_> {
         let mut looked = Vec::with_capacity(calls.len());
         for call in &calls {
             let arguments = Value::Object(call.arguments.clone());
-            looked.push(self.lookup(call.seq, &call.tool, &arguments).await);
+            looked
+                .push(crate::stack::boxed(|| self.lookup(call.seq, &call.tool, &arguments)).await);
         }
         let mut begun = Vec::new();
         for (call, looked) in calls.iter().zip(&looked) {
             let prepared = match looked {
-                Ok((server, found, listed_at)) => self.begin(call, server, found, *listed_at).await,
+                Ok((server, found, listed_at)) => {
+                    crate::stack::boxed(|| self.begin(call, server, found, *listed_at)).await
+                }
                 Err(outcome) => Prepared::Ended(outcome.clone()),
             };
             match prepared {
@@ -7632,7 +7648,7 @@ impl ToolHost for Host<'_> {
                     // never answered it (F4 of the design review of #291; R5
                     // of its re-check), and the report lists it so, once
                     // (F6 of the review of the race fixes on #291).
-                    let _ = self.calls.resolve(started.begun, None).await;
+                    let _ = crate::stack::boxed(|| self.calls.resolve(started.begun, None)).await;
                     self.cut_off(call.seq, &call.tool).await;
                 } else {
                     self.journal_unacted(&started.begun).await;
@@ -7669,46 +7685,49 @@ impl ToolHost for Host<'_> {
                 },
             )
             .collect::<Vec<_>>();
-        let asked =
-            async {
-                // A resumed run's calls that waited answer from the requests they
-                // asked, each its own (APP-006), and one asking call alone asks
-                // as a single call does: its run can be stored and suspended
-                // while it waits. Two or more others ask together, each its own
-                // request (F6).
-                let (resumed, fresh): (Vec<_>, Vec<_>) = asking
-                    .into_iter()
-                    .partition(|(_, started, _)| started.begun.resumes());
-                let (alone, together) = if fresh.len() >= 2 {
-                    (resumed, fresh)
-                } else {
-                    (resumed.into_iter().chain(fresh).collect(), Vec::new())
-                };
-                let waited = {
-                    let begun: Vec<&Begun<'_>> = together
-                        .iter()
-                        .map(|(_, started, _)| &started.begun)
-                        .collect();
-                    self.ask_together(&begun).await
-                };
-                let mut answering: Vec<_> =
-                    alone
-                        .into_iter()
-                        .map(|(call, started, out)| (call, started, None, out))
-                        .chain(together.into_iter().zip(waited).map(
-                            |((call, started, out), waited)| (call, started, Some(waited), out),
-                        ))
-                        .collect();
-                // A batch's answers are acted on in `seq` order (rule 4).
-                answering.sort_by_key(|(call, ..)| call.seq);
-                let mut sending: Vec<Pin<Box<dyn Future<Output = ()> + Send + '_>>> = Vec::new();
-                for (call, started, waited, out) in answering {
-                    if let Some(send) = self.answered(call, *started, waited, out, ends).await {
-                        sending.push(send);
-                    }
-                }
-                join_all(sending).await;
+        let asked = async {
+            // A resumed run's calls that waited answer from the requests they
+            // asked, each its own (APP-006), and one asking call alone asks
+            // as a single call does: its run can be stored and suspended
+            // while it waits. Two or more others ask together, each its own
+            // request (F6).
+            let (resumed, fresh): (Vec<_>, Vec<_>) = asking
+                .into_iter()
+                .partition(|(_, started, _)| started.begun.resumes());
+            let (alone, together) = if fresh.len() >= 2 {
+                (resumed, fresh)
+            } else {
+                (resumed.into_iter().chain(fresh).collect(), Vec::new())
             };
+            let waited = {
+                let begun: Vec<&Begun<'_>> = together
+                    .iter()
+                    .map(|(_, started, _)| &started.begun)
+                    .collect();
+                self.ask_together(&begun).await
+            };
+            let mut answering: Vec<_> = alone
+                .into_iter()
+                .map(|(call, started, out)| (call, started, None, out))
+                .chain(
+                    together
+                        .into_iter()
+                        .zip(waited)
+                        .map(|((call, started, out), waited)| (call, started, Some(waited), out)),
+                )
+                .collect();
+            // A batch's answers are acted on in `seq` order (rule 4).
+            answering.sort_by_key(|(call, ..)| call.seq);
+            let mut sending: Vec<Pin<Box<dyn Future<Output = ()> + Send + '_>>> = Vec::new();
+            for (call, started, waited, out) in answering {
+                if let Some(send) =
+                    crate::stack::boxed(|| self.answered(call, *started, waited, out, ends)).await
+                {
+                    sending.push(send);
+                }
+            }
+            join_all(sending).await;
+        };
         // What sends nothing reaches the script once every call the batch
         // sends is out (F1).
         let deliver = async {
@@ -8054,7 +8073,7 @@ impl Host<'_> {
                 .map(String::as_str),
             recorded: Some(self),
         };
-        match self.calls.begin(dispatch, arguments).await {
+        match crate::stack::boxed(|| self.calls.begin(dispatch, arguments)).await {
             Started::Ended(end) => Prepared::Ended(self.outcome(seq, tool, end)),
             Started::Begun(begun) => Prepared::Begun(Box::new(Begin { begun: *begun })),
         }
@@ -9074,8 +9093,9 @@ fn failed(
                 "The script uses a feature callgate's Python does not have{place}: {}",
                 stop(message)
             ),
-            "Scripts run in Monty, a subset of Python without classes with inheritance, \
-             generators and some modules."
+            "Scripts run in Monty, a subset of Python without `super()`, subclasses of built-in \
+             classes, metaclasses, method decorators, generator functions, `del`, `async with`, \
+             `async for`, third-party packages and several standard library modules."
                 .to_owned(),
             "Write it without that feature and run it again.",
         ),
@@ -11389,7 +11409,8 @@ mod tests {
 
         let journal = Arc::new(callgate_journal::Journal::new(store, config));
         let policy = callgate_policy::Policy::new(Vec::new()).expect("policy");
-        let gate = callgate_gate::Gate::new(policy, journal.clone());
+        let in_force = callgate_gate::InForce::of(policy);
+        let gate = callgate_gate::Gate::new(journal.clone());
         let dispatcher = Arc::new(callgate_mcp::Dispatcher::new(Vec::new()).expect("dispatcher"));
         let calls = Calls::new(
             dispatcher,
@@ -11409,7 +11430,8 @@ mod tests {
             ),
             // The schema work in this process: a unit test has no worker.
             Arc::new(callgate_schema::InProcess::new()),
-        );
+        )
+        .in_force(in_force);
         (calls, journal)
     }
 
@@ -12454,8 +12476,10 @@ mod tests {
                 ))
                 .await;
             let policy = Policy::new(vec![Rule::new("all", Verdict::Allow)]).expect("policy");
-            let decided = callgate_gate::Gate::new(policy, journal.clone())
+            let in_force = callgate_gate::InForce::of(policy);
+            let decided = callgate_gate::Gate::new(journal.clone())
                 .check(
+                    &in_force,
                     &callgate_gate::Call::new("svc.ping", arguments).sequence(seq),
                     &callgate_gate::RunState::new(&self.run_id).calls(seq - 1),
                 )
@@ -12479,9 +12503,11 @@ mod tests {
                 ))
                 .await;
             let policy = Policy::new(vec![Rule::new("refunds", Verdict::Ask)]).expect("policy");
-            let gate = callgate_gate::Gate::new(policy, journal.clone()).approvals(true);
+            let in_force = callgate_gate::InForce::of(policy);
+            let gate = callgate_gate::Gate::new(journal.clone()).approvals(true);
             let asked = gate
                 .check(
+                    &in_force,
                     &callgate_gate::Call::new("svc.refund", arguments).sequence(2),
                     &callgate_gate::RunState::new(&self.run_id).calls(1),
                 )
@@ -12492,7 +12518,7 @@ mod tests {
             let denied = callgate_gate::Answered::Denied {
                 approval_id: self.request.clone(),
             };
-            let decided = gate.answer(ticket, denied).await;
+            let decided = gate.answer(&in_force, ticket, denied).await;
             assert!(matches!(decided, callgate_gate::Outcome::Denied(_)));
         }
 
@@ -13392,9 +13418,11 @@ mod tests {
                     arguments.clone(),
                 ))
                 .await;
-            let asked = callgate_gate::Gate::new(policy, other)
+            let in_force = callgate_gate::InForce::of(policy);
+            let asked = callgate_gate::Gate::new(other)
                 .approvals(true)
                 .check(
+                    &in_force,
                     &callgate_gate::Call::new("svc.refund", arguments.clone()).sequence(3),
                     &callgate_gate::RunState::new(&run.run_id).calls(2),
                 )
@@ -14939,62 +14967,90 @@ mod tests {
         assert_eq!(again, first, "the second call started the pool again");
     }
 
-    /// #135: a worker that sends a `call` after its `done` spoils no later
-    /// run. Each stray is caught after the run's end (`after_end`, in the
-    /// run that just ended) or before the next run's start (`before_start`,
-    /// in the run whose checkout found it). Either way the worker is killed
-    /// and journaled, and every run keeps the answer its own `done` gave.
+    /// #135: a worker that sends a `call` outside a run spoils no run. The
+    /// host looks for one after a run's end and before the next `start`, and
+    /// neither look waits, so each stray here is in the channel by then,
+    /// however slow the machine (#784):
+    ///
+    /// - `after_end`: the `call` comes in one write with its run's `done`. It
+    ///   is caught in the run that just ended, every time.
+    /// - `before_start`: the `call` comes in one write with the worker's
+    ///   `ready`, which the pool reads before any run. It is caught in the
+    ///   run whose checkout finds it, which takes another worker.
+    ///
+    /// Either way the worker is killed and journaled, and every run keeps
+    /// the answer its own `done` gave.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn exe_002_a_message_after_done_is_a_violation_and_spoils_no_run() {
-        let dir = tempfile::tempdir().expect("dir");
-        let worker = callgate_testkit::fake_worker::install_scripted(
-            dir.path(),
-            &[
-                json!({"type": "done", "output": "finished\n", "value": null,
-                       "stats": {"duration_ms": 0, "calls": 0, "peak_memory_bytes": 0}}),
-                json!({"type": "call", "seq": 1, "tool": "svc.ping", "arguments": {},
-                       "position": {"line": 1, "column": 1}}),
-            ],
-        );
-        let scripts = Scripts::new(worker, 1, ScriptLimits::default(), Outputs::default());
-        let (calls, journal) = calls();
-        let mut ids = Vec::new();
-        for n in 0..4 {
-            let answer = scripts
-                .run(&calls, &format!("run {n}"), &CallContext::new(), &Unshaped)
-                .await;
-            let shown = serde_json::to_value(&answer).expect("json");
-            assert_eq!(
-                shown["structuredContent"]["output"], "finished\n",
-                "run {n} was spoiled: {shown}"
+        use callgate_testkit::fake_worker::{install_scripted, install_scripted_start};
+
+        let done = json!({"type": "done", "output": "finished\n", "value": null,
+                          "stats": {"duration_ms": 0, "calls": 0, "peak_memory_bytes": 0}});
+        let stray = json!({"type": "call", "seq": 1, "tool": "svc.ping", "arguments": {},
+                           "position": {"line": 1, "column": 1}});
+        let ready = json!({"type": "ready", "protocol": callgate_proto::PROTOCOL_VERSION,
+                           "engines": ["python"]});
+        let end = json!({"end": true});
+        for (when, reasons) in [
+            ("after_end", ["after_end"; 4].as_slice()),
+            ("before_start", &["before_start"]),
+        ] {
+            let dir = tempfile::tempdir().expect("dir");
+            let worker = if when == "after_end" {
+                let together = json!({"together": [&done, &stray]});
+                install_scripted(dir.path(), &[together, end.clone()])
+            } else {
+                install_scripted_start(dir.path(), &[json!({"together": [&ready, &stray]})], &[])
+            };
+            let scripts = Scripts::new(
+                worker.clone(),
+                1,
+                ScriptLimits::default(),
+                Outputs::default(),
             );
-            assert_eq!(shown["structuredContent"]["calls"], json!([]), "{shown}");
-            ids.push(
-                shown["structuredContent"]["run_id"]
-                    .as_str()
-                    .expect("id")
-                    .to_owned(),
-            );
-        }
-        journal.flush().await.expect("flush");
-        let mut caught = Vec::new();
-        for id in &ids {
-            for entry in journal.entries(id).await.expect("entries") {
-                if entry.data["code"] == "protocol_violation" {
-                    assert_eq!(entry.data["violation"], "malformed", "{}", entry.data);
-                    caught.push(entry.data["reason"].as_str().unwrap_or("").to_owned());
+            if when == "before_start" {
+                // The pool's one worker is ready, its stray read with that.
+                // Those that follow it send nothing outside a run.
+                assert!(scripts.pool().await.is_ok(), "the pool starts");
+                let clean =
+                    install_scripted(&dir.path().join("clean"), &[done.clone(), end.clone()]);
+                std::fs::rename(clean, &worker).expect("the next workers' binary");
+            }
+            let (calls, journal) = calls();
+            let mut ids = Vec::new();
+            for n in 0..4 {
+                let answer = scripts
+                    .run(&calls, &format!("run {n}"), &CallContext::new(), &Unshaped)
+                    .await;
+                let shown = serde_json::to_value(&answer).expect("json");
+                assert_eq!(
+                    shown["structuredContent"]["output"], "finished\n",
+                    "{when}: run {n} was spoiled: {shown}"
+                );
+                assert_eq!(shown["structuredContent"]["calls"], json!([]), "{shown}");
+                ids.push(
+                    shown["structuredContent"]["run_id"]
+                        .as_str()
+                        .expect("id")
+                        .to_owned(),
+                );
+            }
+            journal.flush().await.expect("flush");
+            let mut caught = Vec::new();
+            for id in &ids {
+                for entry in journal.entries(id).await.expect("entries") {
+                    if entry.data["code"] == "protocol_violation" {
+                        assert_eq!(entry.data["violation"], "malformed", "{}", entry.data);
+                        caught.push(entry.data["reason"].as_str().unwrap_or("").to_owned());
+                    }
                 }
             }
+            assert_eq!(
+                caught, reasons,
+                "{when}: each stray, by the check it is for"
+            );
         }
-        // Every run's stray but perhaps the last one's is caught.
-        assert!(caught.len() >= ids.len() - 1, "{caught:?}");
-        assert!(
-            caught
-                .iter()
-                .all(|r| r == "after_end" || r == "before_start"),
-            "{caught:?}"
-        );
     }
 
     /// A worker that breaks the protocol is killed, and the attempt is
@@ -15543,15 +15599,23 @@ mod tests {
     }
 
     /// The texts of a call its check did not let go are in errors.md as they
-    /// are sent.
+    /// are sent: its ninth `server_unavailable` example to its eleventh and
+    /// last.
     #[test]
     fn dx_002_errors_md_shows_the_texts_of_a_call_its_check_refused() {
         let errors = crate::calls::not_made_by_the_check("svc.refund", "svc");
-        for (n, error) in (8..).zip(errors) {
+        for (n, error) in (9..).zip(errors) {
             let shown = crate::suspend::errors_md_example("server_unavailable", n);
             assert_eq!(error.text(), shown);
             assert!(known_not_sent(&error), "{error:?}");
         }
+        let after = std::panic::catch_unwind(|| {
+            crate::suspend::errors_md_example("server_unavailable", 12)
+        });
+        assert!(
+            after.is_err(),
+            "errors.md's server_unavailable has a twelfth example"
+        );
     }
 
     /// The read 8253056035 on #791: a `failed` call with `tool_quarantined`

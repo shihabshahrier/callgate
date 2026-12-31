@@ -14,8 +14,8 @@ use crate::start::{Step, Steps};
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
-use callgate_gate::Gate;
 use callgate_gate::approvals::{KeyRing, KeyRingError};
+use callgate_gate::{Gate, InForce};
 use callgate_journal::{
     Conversations, Journal, JournalConfig, PendingTools, ResultKey, SqliteStore,
 };
@@ -37,7 +37,6 @@ use crate::redaction::{LoadedSecrets, Recording};
 use crate::script::Scripts;
 use crate::suspend::Suspensions;
 use crate::telemetry::Telemetry;
-use crate::tool_labels::ToolLabels;
 use crate::typecheck::TypeChecks;
 
 /// The secret that holds the journal MAC key: 32 random bytes, base64
@@ -284,6 +283,9 @@ pub(crate) struct Parts {
     pub(crate) plan_reads: Option<Arc<crate::plan::PlanReads>>,
     /// Set when `serve` begins its own shutdown (#350).
     pub(crate) stopping: Arc<std::sync::atomic::AtomicBool>,
+    /// The thread that polls the policy files (GAT-009), which ends once
+    /// `stopping` is set; the stop waits for it.
+    pub(crate) reload: Option<std::thread::JoinHandle<()>>,
 }
 
 /// Why `callgate serve` could not start, or did not stop cleanly. The
@@ -517,6 +519,29 @@ impl Service {
         if let Some(sweeper) = parts.sweeper.take() {
             sweeper.stop().await;
         }
+        // `begin_stop` set `stopping`: the poll of the policy files ends at
+        // its next turn (GAT-009), once a pass under way has finished, and
+        // puts no policy in force after it has ended. It is waited for no
+        // longer than `STOP_SETTLE`: a thread that has not ended by then is
+        // left, and could still put a policy in force until the process
+        // exits.
+        // It is waited for no longer than the rest (`STOP_SETTLE`): a read
+        // that hangs must not hold the stop.
+        if let Some(reload) = parts.reload.take() {
+            match crate::reload::end(reload, STOP_SETTLE).await {
+                crate::reload::Ended::Cleanly => {}
+                crate::reload::Ended::Panicked => {
+                    tracing::error!("the poll of the policy files ended with a panic");
+                }
+                crate::reload::Ended::NotInTime => {
+                    tracing::error!(
+                        seconds = STOP_SETTLE.as_secs(),
+                        "the poll of the policy files did not end in time; the stop goes on \
+                         without it"
+                    );
+                }
+            }
+        }
         if let Some(listener) = &parts.listener {
             listener.abort();
         }
@@ -631,8 +656,10 @@ pub(crate) async fn open(
     // #297 (I4): the paths no call may name, from where `serve` runs.
     let cwd = std::env::current_dir().unwrap_or_default();
     let home = crate::config::home();
-    let protected =
-        crate::protected::Protected::of(&loaded, &cwd, home.as_deref()).gate_paths(&cwd, home);
+    let protected_start = crate::protected::Protected::of(&loaded, &cwd, home.as_deref());
+    let protected = protected_start.gate_paths(&cwd, home.clone());
+    // GAT-009: what a reload of the policy keeps from this start.
+    let reload_start = crate::reload::Start::of(&loaded, protected_start, cwd, home);
     // One time source for everything `serve` dates (#266): run ids, the
     // journal, the worker's clock, approvals and spans.
     let clock = crate::clock::from_env();
@@ -899,13 +926,15 @@ pub(crate) async fn open(
     // #298: decision ids unique within the journal, across restarts and
     // every process on the store.
     let instance = crate::calls::gate_instance().map_err(ServeError)?;
-    let gate = Gate::new(loaded.policy, journal.clone())
+    let gate = Gate::new(journal.clone())
         .with_ledger(Arc::new(ledger))
         .approvals(approvals)
-        .protecting(protected)
         .offloading(Arc::new(crate::protected::BlockingThreads))
         .instance(&instance);
-    let labels = ToolLabels::new(loaded.labels, loaded.trusted_servers);
+    // GAT-009: the rules, the labels, the trusted servers and the
+    // protected paths, as the one value calls are decided under.
+    let in_force =
+        InForce::new(loaded.policy, loaded.labels, loaded.trusted_servers).protecting(protected);
     let run_ids = RunIds::new(clock.clone()).map_err(|error| {
         ServeError(format!(
             "no operating-system randomness for run ids: {error}"
@@ -932,7 +961,7 @@ pub(crate) async fn open(
     .calling_modes(loaded.calling_modes)
     // Passthrough offers no scripts, so no refusal points to one.
     .offering_scripts(loaded.expose != ExposeMode::Passthrough)
-    .labels(labels)
+    .in_force(in_force)
     .recording(recording)
     // CON-005: listings kept until they expire by `serve`'s clock, each at
     // most `[limits] listing_ttl_max`, and a server's at least its
@@ -959,8 +988,12 @@ pub(crate) async fn open(
     // Every mode's: a one-call run is a run task too (criterion 8 of #390),
     // passthrough's included.
     let run_tasks = Some(calls.run_tasks());
+    let calls = Arc::new(calls);
+    // GAT-009: the policy files are polled from now on, until the stop.
+    let reload = crate::reload::spawn(Arc::downgrade(&calls), reload_start, stopping.clone())
+        .map_err(|error| ServeError(format!("the policy reload thread cannot start: {error}")))?;
     Ok((
-        Arc::new(calls),
+        calls,
         Parts {
             dispatcher,
             journal,
@@ -973,6 +1006,7 @@ pub(crate) async fn open(
             run_tasks,
             plan_reads: None,
             stopping,
+            reload: Some(reload),
         },
     ))
 }

@@ -20,6 +20,9 @@ pub struct DispatchError {
     /// For a `server_unavailable` whose start passed the server's
     /// `timeout` (#477), that limit.
     start_limit: Option<Duration>,
+    /// For a `server_unavailable` whose request the server answered with a
+    /// redirect that callgate does not follow (#792), its status.
+    redirect: Option<u16>,
     /// The request's own POST was answered 404 for its session (#787).
     session_ended: bool,
     /// The time ran out while the call's tool was checked again (#787).
@@ -38,6 +41,7 @@ impl DispatchError {
             message: message.into(),
             limit: None,
             start_limit: None,
+            redirect: None,
             session_ended: false,
             in_check: false,
         }
@@ -76,6 +80,30 @@ impl DispatchError {
             Some(server),
             "callgate is stopping, so it starts no server and sends nothing",
         )
+    }
+
+    /// `server` answered a request with a redirect of `status` that
+    /// callgate does not follow (#792): a 301, 302 or 303 wherever it leads,
+    /// or a 307 or a 308 to an admitted URL on another origin. Nothing was
+    /// sent to its target. Unlike a 307 or a 308 that the lists refuse
+    /// ([`not_allowed`]), it is not told as a request not made: a 301, 302
+    /// or 303 says nothing of whether the server handled the request, and a
+    /// 307 or a 308 that is not followed is reported as unknown. So the error
+    /// has no cause, and [`redirect`](Self::redirect) gives the status.
+    ///
+    /// [`not_allowed`]: Self::not_allowed
+    pub(crate) fn redirected(server: &str, status: u16) -> Self {
+        Self {
+            redirect: Some(status),
+            ..Self::new(
+                "server_unavailable",
+                Some(server),
+                format!(
+                    "it answered with a redirect (HTTP {status}) that callgate does not \
+                     follow, so nothing was sent to its target"
+                ),
+            )
+        }
     }
 
     /// `server` redirected to `url`, which its `[servers]` lists do not admit
@@ -193,6 +221,13 @@ impl DispatchError {
     /// `timeout` (#477), that limit; `None` for every other error.
     pub fn start_timeout(&self) -> Option<Duration> {
         self.start_limit
+    }
+
+    /// For a `server_unavailable` whose request the server answered with a
+    /// redirect that callgate does not follow (#792), its status; `None` for
+    /// every other error.
+    pub fn redirect(&self) -> Option<u16> {
+        self.redirect
     }
 
     /// The server the error is about, when there is one.

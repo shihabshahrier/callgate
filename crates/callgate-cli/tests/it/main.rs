@@ -8,6 +8,8 @@ mod approval_channels;
 mod approval_expiry;
 mod approval_failures;
 mod approval_flows;
+// An approve or a deny with a form's untouched grant fields (APP-005, #676).
+mod approval_form_fields;
 mod approval_key;
 mod approval_mcp;
 mod approval_processes;
@@ -59,6 +61,10 @@ mod listing_caps;
 mod message_bound;
 mod meta_tools;
 mod model_errors;
+// A machine with no CA roots (CON-001, #475). macOS keeps its roots in the
+// system, where no variable takes them away.
+#[cfg(target_os = "linux")]
+mod no_ca_roots;
 mod numeric_secrets;
 mod observed_types;
 mod open_schemas;
@@ -71,6 +77,9 @@ mod pinning;
 mod plan_preview;
 mod plan_wait_denials;
 mod plan_wait_held;
+// GAT-009 (#697): hot reload of the policy. Its held calls read FIFOs.
+#[cfg(unix)]
+mod policy_reload;
 mod policy_test;
 mod position_redaction;
 mod presets;
@@ -108,6 +117,8 @@ mod site_markers;
 // Workers' scratch directories (EXE-003, #422).
 #[cfg(unix)]
 mod scratch_dirs;
+// What the script language does with each construct (EXE-004, #739).
+mod script_language;
 // The largest script `execute_code` takes (EXE-003, #486).
 mod script_size;
 mod secrets;
@@ -139,3 +150,4 @@ mod version;
 #[cfg(unix)]
 mod worker_memory;
 mod worker_paths;
+mod worker_stack;
