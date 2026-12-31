@@ -600,6 +600,11 @@ async fn con_005_a_bare_name_sends_nothing_to_a_server_with_no_listing_kept() {
     // down: each start writes a line to `beta-starts` and exits. alpha's
     // listing is kept, beta has none. Three bare names in call_tool hint
     // alpha's tool and start beta not once.
+    //
+    // With `load = "start"`, the default (CON-001, #485), the load starts
+    // beta once at `serve`'s start, and it fails; that start is the load's,
+    // not a hint's. So beta's starts are counted from after the load's, and
+    // the rule held is the same: a bare name adds none.
     let setup = Setup::new("code", hinted("alpha", json!(60_000)), plain("beta"), "");
     let starts = setup.path().join("beta-starts");
     let config = setup.path().join("callgate.toml");
@@ -617,6 +622,21 @@ async fn con_005_a_bare_name_sends_nothing_to_a_server_with_no_listing_kept() {
     callgate_testkit::home::write_config(&config, &text.replace(&mock, &down));
     let (child, client) = setup.serve().await;
     get_tool(&client, "alpha.echo").await;
+    let count = || {
+        std::fs::read_to_string(&starts)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while count() == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the load did not start beta"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let by_the_load = count();
     let mut hints = Vec::new();
     for bare in ["echo", "nothing_here", "echo"] {
         let answer = call(&client, "call_tool", json!({"tool": bare, "arguments": {}})).await;
@@ -624,9 +644,9 @@ async fn con_005_a_bare_name_sends_nothing_to_a_server_with_no_listing_kept() {
         hints.push(answer.to_string());
     }
     stop(child, client).await;
-    let started = std::fs::read_to_string(&starts).unwrap_or_default();
+    assert_eq!(by_the_load, 1, "the load started beta other than once");
     assert_eq!(
-        started.lines().count(),
+        count() - by_the_load,
         0,
         "a bare name started beta, which has no listing kept"
     );
