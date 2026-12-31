@@ -1,0 +1,820 @@
+//! #787: what a call and a listing do when their server ended its HTTP
+//! session (the ruling 8252908544 and the read 8253056035 on #791).
+//!
+//! A `tools/call` whose own POST, carrying a session id, is answered 404 was
+//! not made. callgate connects anew, lists the server, checks the tool
+//! against its pin and against the definition the call was decided with, and
+//! sends the call once on the new session. A call whose server's listing
+//! epoch moved before its first POST takes the same check. So a call has two
+//! checks and two POSTs at most, and nothing but that 404 brings a second
+//! POST. A listing that meets the 404 is asked for again, once.
+//!
+//! The server is [`Svc`], a stand-in over raw HTTP: each row says what the
+//! server does with each POST, which a real server library would not let it.
+
+use std::collections::VecDeque;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use callgate_journal::EntryKind;
+use callgate_testkit::{Client, Revision};
+use rmcp::RoleClient;
+use rmcp::model::CallToolRequestParams;
+use rmcp::transport::IntoTransport;
+use rmcp::transport::async_rw::TransportAdapterAsyncRW;
+use rstest::rstest;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::process::{Child, Command};
+
+use crate::support::{callgate_with_env, journal_entries};
+
+const LIMIT: Duration = Duration::from_secs(60);
+
+// --- the server ---------------------------------------------------------------------------------
+
+/// What the server does with one POST of a `tools/call` or a `tools/list`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fate {
+    /// Answers it.
+    Answers,
+    /// Ends the session: HTTP 404, and the request is not taken.
+    Ends,
+    /// Another status, and nothing said of whether the call ran.
+    Status(u16),
+    /// Takes it and never answers.
+    Hangs,
+    /// Takes it and closes the connection.
+    Cuts,
+    /// Takes it and opens an event stream that ends with no answer; the GET
+    /// that asks for the rest is answered 404.
+    Stream,
+}
+
+#[derive(Default)]
+struct State {
+    /// The tools it lists.
+    tools: Vec<Value>,
+    /// How long a listing may be kept, in milliseconds: 0, and each request
+    /// lists the server again.
+    ttl_ms: u64,
+    /// No session at all: no answer names one.
+    sessionless: bool,
+    /// The session it knows, and how many it has given.
+    session: Option<usize>,
+    given: usize,
+    /// What it does with the next POSTs; answered, once empty.
+    calls: VecDeque<Fate>,
+    lists: VecDeque<Fate>,
+    /// Every request, as `<method or tool> s<session>`, and `ran <tool>` for
+    /// each call it ran.
+    log: Vec<String>,
+}
+
+struct Svc {
+    url: String,
+    state: Arc<Mutex<State>>,
+}
+
+fn tool(name: &str, description: &str) -> Value {
+    json!({"name": name, "description": description, "inputSchema": {"type": "object"}})
+}
+
+/// The tools as the lock pins them.
+fn pinned() -> Vec<Value> {
+    vec![
+        tool("ping", "The ping tool."),
+        tool("refund", "The refund tool."),
+    ]
+}
+
+impl Svc {
+    async fn start() -> Svc {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}/mcp", listener.local_addr().expect("address"));
+        let state = Arc::new(Mutex::new(State {
+            tools: pinned(),
+            ..State::default()
+        }));
+        let held = state.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(one_request(stream, held.clone()));
+            }
+        });
+        Svc { url, state }
+    }
+
+    fn with<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
+        change(&mut self.state.lock().expect("the state"))
+    }
+
+    /// Ends the session now, as a server does after an idle limit.
+    fn end_session(&self) {
+        let ended = self.with(|state| state.session.take());
+        assert!(ended.is_some(), "the server had no session");
+    }
+
+    fn logged(&self, what: &str) -> usize {
+        self.with(|state| state.log.iter().filter(|line| *line == what).count())
+    }
+
+    /// The POSTs of `method` (a tool's name for a call), in any session.
+    fn posts(&self, method: &str) -> usize {
+        let start = format!("{method} s");
+        self.with(|state| {
+            state
+                .log
+                .iter()
+                .filter(|line| line.starts_with(&start))
+                .count()
+        })
+    }
+
+    fn log(&self) -> Vec<String> {
+        self.with(|state| state.log.clone())
+    }
+}
+
+/// Answers the one request of a connection.
+async fn one_request(stream: tokio::net::TcpStream, state: Arc<Mutex<State>>) {
+    let mut stream = BufReader::new(stream);
+    let (mut head, mut length) = (String::new(), 0);
+    while stream.read_line(&mut head).await.is_ok_and(|read| read > 2) {
+        let line = head.lines().last().unwrap_or("").to_lowercase();
+        if let Some(value) = line.strip_prefix("content-length:") {
+            length = value.trim().parse().expect("a length");
+        }
+    }
+    let mut body = vec![0; length];
+    if stream.read_exact(&mut body).await.is_err() {
+        return;
+    }
+    let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let session = head.lines().find_map(|line| {
+        line.to_lowercase()
+            .strip_prefix("mcp-session-id: s")
+            .and_then(|id| id.trim().parse::<usize>().ok())
+    });
+    let Some((status, kind, session, body)) = answer(&request, session, &state) else {
+        // Held open, unanswered, until the client goes.
+        let mut rest = Vec::new();
+        let _ = stream.read_to_end(&mut rest).await;
+        return;
+    };
+    if status == 0 {
+        return;
+    }
+    let session = session.map_or(String::new(), |id| format!("Mcp-Session-Id: s{id}\r\n"));
+    let answer = format!(
+        "HTTP/1.1 {status} Said\r\n{session}Content-Type: {kind}\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    // The client may have gone.
+    let _ = stream.write_all(answer.as_bytes()).await;
+}
+
+type Answer = (u16, &'static str, Option<usize>, String);
+
+/// The answer to `request` in `session`: `None` for none at all, status 0
+/// for a connection that is cut.
+fn answer(request: &Value, session: Option<usize>, state: &Mutex<State>) -> Option<Answer> {
+    const JSON: &str = "application/json";
+    let mut state = state.lock().expect("the state");
+    let result = |result: Value| {
+        let body = json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
+        Some((200, JSON, None, body.to_string()))
+    };
+    let empty = |status: u16| Some((status, JSON, None, String::new()));
+    let method = match request["method"].as_str() {
+        // A GET: the event stream, or the rest of one. In a session it is
+        // always answered 404, so every row here also shows that this 404
+        // ends nothing.
+        None if session.is_some() => return empty(404),
+        None => return empty(405),
+        Some("server/discover") => return empty(400),
+        Some("initialize") => {
+            let named = (!state.sessionless).then(|| {
+                state.given += 1;
+                state.session = Some(state.given);
+                state.given
+            });
+            state.log.push("initialize".into());
+            let (status, kind, _, body) = result(json!({
+                "protocolVersion": "2025-11-25", "capabilities": {"tools": {}},
+                "serverInfo": {"name": "svc", "version": "1"}
+            }))?;
+            return Some((status, kind, named, body));
+        }
+        Some("tools/call") => request["params"]["name"].as_str().unwrap_or("?").to_owned(),
+        Some(method) => method.to_owned(),
+    };
+    let is_call = request["method"] == "tools/call";
+    if !is_call && method != "tools/list" {
+        return empty(202);
+    }
+    state
+        .log
+        .push(format!("{method} s{}", session.unwrap_or_default()));
+    if !state.sessionless && session != state.session {
+        return empty(404);
+    }
+    let fate = if is_call {
+        state.calls.pop_front()
+    } else {
+        state.lists.pop_front()
+    };
+    match fate {
+        Some(Fate::Ends) => {
+            state.session = None;
+            return empty(404);
+        }
+        Some(Fate::Status(status)) => return empty(status),
+        Some(Fate::Hangs) => return None,
+        Some(Fate::Cuts) => return empty(0),
+        Some(Fate::Stream) => {
+            return Some((
+                200,
+                "text/event-stream",
+                None,
+                "id: 1\nretry: 10\ndata: \n\n".into(),
+            ));
+        }
+        Some(Fate::Answers) | None => {}
+    }
+    if is_call {
+        state.log.push(format!("ran {method}"));
+        result(json!({"content": [{"type": "text", "text": format!("{method} done")}]}))
+    } else {
+        result(json!({"tools": state.tools, "ttlMs": state.ttl_ms}))
+    }
+}
+
+// --- callgate -----------------------------------------------------------------------------------
+
+struct Setup {
+    dir: tempfile::TempDir,
+    svc: Svc,
+}
+
+impl Setup {
+    /// `svc` behind callgate in `mode`: `refund` asks a person, everything
+    /// else is allowed; `keys` are TOML lines of `[server.svc]`.
+    async fn new(mode: &str, short_wait: &str, keys: &str) -> Setup {
+        let dir = tempfile::tempdir().expect("dir");
+        let svc = Svc::start().await;
+        let config = format!(
+            "version = 1\n\n[expose]\nmode = {mode:?}\n\n[journal]\nstore = {journal:?}\n\n\
+             [secrets]\nbackend = \"env\"\n\n\
+             [approvals]\nchannels = [\"terminal\"]\nshort_wait = {short_wait:?}\ntimeout = \"1h\"\n\n\
+             [server.svc]\nurl = {url:?}\n{keys}\n\n\
+             [[label]]\ntools = [\"svc.*\"]\nadd = []\n\n\
+             [[rule]]\nid = \"all\"\nverdict = \"allow\"\n\n\
+             [[rule]]\nid = \"refunds\"\ntools = [\"svc.refund\"]\nverdict = \"ask\"\n",
+            journal = format!("sqlite:{}", dir.path().join("journal.db").display()),
+            url = svc.url,
+        );
+        std::fs::write(dir.path().join("callgate.toml"), config).expect("the config");
+        let setup = Setup { dir, svc };
+        setup.pin(&pinned());
+        setup
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// Pins `tools` as `svc`'s, as an operator's `callgate tools approve`
+    /// does.
+    fn pin(&self, tools: &[Value]) {
+        let tools = serde_json::from_value(json!(tools)).expect("the tools");
+        let lock = callgate_testkit::home::lock_text(&[("svc".to_owned(), tools)]);
+        std::fs::write(self.path().join("callgate.lock"), lock).expect("the lock");
+    }
+
+    async fn serve(&self) -> (Child, Client) {
+        let dir = self.path();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_callgate"))
+            .args(["serve", "--stdio"])
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", dir)
+            .env("TMPDIR", dir)
+            .env("XDG_CONFIG_HOME", dir.join(".config"))
+            .env("XDG_DATA_HOME", dir.join(".local/share"))
+            .env("CALLGATE_LOG", "info")
+            .envs(crate::approval_flows::Setup::env())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(dir.join("serve.stderr")).expect("stderr file"))
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start callgate serve");
+        let transport =
+            IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
+                child.stdout.take().expect("stdout"),
+                child.stdin.take().expect("stdin"),
+            ));
+        let client = tokio::time::timeout(
+            LIMIT,
+            rmcp::serve_client_with_lifecycle((), transport, Revision::V2026_07_28.lifecycle()),
+        )
+        .await
+        .expect("handshake in time")
+        .unwrap_or_else(|error| panic!("serve did not start ({error}): {}", self.stderr()));
+        (child, client)
+    }
+
+    fn stderr(&self) -> String {
+        std::fs::read_to_string(self.path().join("serve.stderr")).unwrap_or_default()
+    }
+
+    fn approvals(&self, args: &[&str]) -> String {
+        let mut all = vec!["approvals"];
+        all.extend(args);
+        let env = crate::approval_flows::Setup::env();
+        let run = callgate_with_env(self.path(), self.path(), &env, &all);
+        assert_eq!(run.code, Some(0), "{args:?}: {}", run.stderr);
+        run.stdout
+    }
+
+    /// Waits for the one pending request, and gives its id.
+    async fn pending(&self) -> String {
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            let listed: Value =
+                serde_json::from_str(&self.approvals(&["list", "--json"])).expect("JSON");
+            if let Some(id) = listed[0]["id"].as_str() {
+                return id.to_owned();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "nothing pending: {}",
+                self.stderr()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    fn approve(&self, id: &str) {
+        self.approvals(&["approve", id]);
+    }
+
+    /// The decisions, and the results, journaled for calls of `tool`.
+    async fn journaled(&self, tool: &str) -> (Vec<Value>, Vec<Value>) {
+        let entries = journal_entries(self.path()).await;
+        let of = |kind: EntryKind| {
+            entries
+                .iter()
+                .filter(move |entry| entry.kind == kind)
+                .map(|entry| (entry.run_id.clone(), entry.data.clone()))
+                .collect::<Vec<_>>()
+        };
+        let calls: Vec<_> = of(EntryKind::Call)
+            .into_iter()
+            .filter(|(_, data)| data["tool"] == tool)
+            .map(|(run, data)| (run, data["sequence"].clone()))
+            .collect();
+        let these = |kind| {
+            of(kind)
+                .into_iter()
+                .filter(|(run, data)| calls.contains(&(run.clone(), data["sequence"].clone())))
+                .map(|(_, data)| data)
+                .collect()
+        };
+        (these(EntryKind::Decision), these(EntryKind::Result))
+    }
+}
+
+async fn stop(mut child: Child, client: Client) {
+    drop(client);
+    if tokio::time::timeout(LIMIT, child.wait()).await.is_err() {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
+}
+
+/// `tool` with `arguments`, in the background: the answer as JSON.
+fn send(client: &Client, tool: &str, arguments: Value) -> tokio::task::JoinHandle<Value> {
+    let (peer, tool) = (client.peer().clone(), tool.to_owned());
+    let Value::Object(arguments) = arguments else {
+        panic!("arguments must be an object")
+    };
+    tokio::spawn(async move {
+        let params = CallToolRequestParams::new(tool.clone()).with_arguments(arguments);
+        let answer = tokio::time::timeout(LIMIT, peer.call_tool(params))
+            .await
+            .unwrap_or_else(|_| panic!("{tool}: no answer in time"))
+            .unwrap_or_else(|error| panic!("{tool}: {error}"));
+        serde_json::to_value(answer).expect("json")
+    })
+}
+
+async fn call(client: &Client, tool: &str, arguments: Value) -> Value {
+    send(client, tool, arguments).await.expect("the call")
+}
+
+/// A direct call of `svc.<tool>` in code mode.
+async fn direct(client: &Client, tool: &str) -> Value {
+    call(client, "call_tool", to(tool)).await
+}
+
+fn to(tool: &str) -> Value {
+    json!({"tool": format!("svc.{tool}"), "arguments": {}})
+}
+
+fn details(answer: &Value) -> &Value {
+    &answer["structuredContent"]["details"]
+}
+
+// --- one approval, one call ---------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Shape {
+    /// A `call_tool` call that waits live for its answer.
+    Live,
+    /// A passthrough call, stored as a one-call run and made again.
+    Stored,
+    /// A script's call, in a run that was stored and is resumed.
+    Resumed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Met {
+    /// The approved call is the first to meet the ended session.
+    ByTheCall,
+    /// Another call met it first, while the approved one still waited.
+    ByAnother,
+}
+
+/// Criterion 1 of 8252908544: a call a person approved, whose server ended
+/// the session during the wait, is made once on that one approval. The
+/// journal has one decision and one outcome for it (criterion 6), and the
+/// log says what happened.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_005_one_approval_makes_one_call_after_the_session_ended(
+    #[values(Shape::Live, Shape::Stored, Shape::Resumed)] shape: Shape,
+    #[values(Met::ByTheCall, Met::ByAnother)] met: Met,
+) {
+    let (mode, short_wait) = match shape {
+        Shape::Live => ("code", "50s"),
+        Shape::Stored => ("passthrough", "0s"),
+        Shape::Resumed => ("code", "0s"),
+    };
+    let setup = Setup::new(mode, short_wait, "").await;
+    // Its lookup takes the kept listing, so the call's POST meets the 404.
+    setup.svc.with(|state| state.ttl_ms = 600_000);
+    let (child, client) = setup.serve().await;
+
+    let mut live = None;
+    let mut run = String::new();
+    let id = match shape {
+        Shape::Live => {
+            live = Some(send(&client, "call_tool", to("refund")));
+            setup.pending().await
+        }
+        Shape::Stored => {
+            let waits = call(&client, "svc__refund", json!({})).await;
+            assert!(waits.to_string().contains("approval_pending"), "{waits}");
+            setup.pending().await
+        }
+        Shape::Resumed => {
+            // The loop keeps the call off the script's plan, so it asks when
+            // it runs; the plan is approved first.
+            let code = "svc.ping()\nfor _ in range(1):\n    print(svc.refund())\n";
+            let waits = call(&client, "execute_code", json!({"code": code})).await;
+            run = details(&waits)["run_id"]
+                .as_str()
+                .expect("a run")
+                .to_owned();
+            let plan = setup.pending().await;
+            setup.approve(&plan);
+            let waits = call(&client, "resume_run", json!({"run_id": run})).await;
+            let id = setup.pending().await;
+            assert_ne!(id, plan, "{waits}");
+            id
+        }
+    };
+    let before = setup.svc.logged("ran refund");
+    setup.svc.end_session();
+    if met == Met::ByAnother {
+        let (tool, arguments) = match shape {
+            Shape::Stored => ("svc__ping", json!({})),
+            Shape::Live | Shape::Resumed => ("call_tool", to("ping")),
+        };
+        call(&client, tool, arguments).await;
+    }
+    setup.approve(&id);
+    let answer = match (shape, live) {
+        (Shape::Stored, _) => call(&client, "svc__refund", json!({})).await,
+        (Shape::Resumed, _) => call(&client, "resume_run", json!({"run_id": run})).await,
+        (Shape::Live, live) => live.expect("the call").await.expect("the call"),
+    };
+    stop(child, client).await;
+
+    let log = setup.svc.log();
+    assert!(
+        answer.to_string().contains("refund done"),
+        "{answer}\nsvc: {log:?}\n{}",
+        setup.stderr()
+    );
+    assert_eq!(before, 0, "svc: {log:?}");
+    assert_eq!(setup.svc.logged("ran refund"), 1, "svc: {log:?}");
+    assert!(setup.svc.posts("refund") <= 2, "svc: {log:?}");
+    let (decisions, results) = setup.journaled("svc.refund").await;
+    let allows = decisions.iter().filter(|d| d["verdict"] == "allow");
+    assert_eq!(allows.count(), 1, "{decisions:?}");
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(results[0]["status"], "ok", "{results:?}");
+    let entries = journal_entries(setup.path()).await;
+    let asked: std::collections::BTreeSet<_> = entries
+        .iter()
+        .filter(|entry| entry.kind == EntryKind::Approval && entry.data["approval_id"] == *id)
+        .map(|entry| entry.data["approval_id"].to_string())
+        .collect();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    let listed: Value = serde_json::from_str(&setup.approvals(&["list", "--json"])).expect("JSON");
+    assert_eq!(listed, json!([]), "asked again");
+    if met == Met::ByTheCall {
+        let line = "the server ended its session; the call went out on a new one";
+        assert!(setup.stderr().contains(line), "{}", setup.stderr());
+    }
+}
+
+// --- a call allowed at once ---------------------------------------------------------------------
+
+/// Criterion 2: calls sent together that meet the same 404 are each made
+/// once, and none is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_005_a_batch_that_meets_one_ended_session_is_made_once_each() {
+    let setup = Setup::new("code", "50s", "").await;
+    // The script takes the kept listing, so its calls meet the 404.
+    setup.svc.with(|state| state.ttl_ms = 600_000);
+    let (child, client) = setup.serve().await;
+    direct(&client, "ping").await;
+    setup.svc.end_session();
+    let code = "import asyncio\nprint(await asyncio.gather(svc.ping(), svc.ping(), svc.ping()))\n";
+    let answer = call(&client, "execute_code", json!({"code": code})).await;
+    stop(child, client).await;
+    let log = setup.svc.log();
+    let said = answer.to_string();
+    assert!(setup.svc.logged("ping s1") > 1, "svc: {log:?}");
+    assert!(said.contains("ping done"), "{answer}\nsvc: {log:?}");
+    assert_eq!(setup.svc.logged("ran ping"), 4, "svc: {log:?}");
+}
+
+/// A server that takes one request at a time: the call gives its slot back
+/// before the check lists the server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_005_a_server_of_one_slot_is_checked_and_called_again() {
+    let keys = "concurrency = 1\ntimeout = \"10s\"";
+    let setup = Setup::new("code", "50s", keys).await;
+    let (child, client) = setup.serve().await;
+    direct(&client, "ping").await;
+    // Met by the call.
+    setup.svc.with(|state| state.calls.push_back(Fate::Ends));
+    let called = direct(&client, "ping").await;
+    // Met by the listing.
+    setup.svc.end_session();
+    let listed = call(&client, "search_tools", json!({"query": "ping"})).await;
+    stop(child, client).await;
+    let log = setup.svc.log();
+    assert!(
+        called.to_string().contains("ping done"),
+        "{called}\nsvc: {log:?}"
+    );
+    assert!(
+        listed.to_string().contains("svc.ping"),
+        "{listed}\nsvc: {log:?}"
+    );
+}
+
+/// Criterion 3: two POSTs of one call at most, the second only after a 404
+/// for the session of the first.
+#[rstest]
+#[case::timeout(Fate::Hangs, false)]
+#[case::broken(Fate::Cuts, false)]
+#[case::another_status(Fate::Status(500), false)]
+#[case::gone(Fate::Status(410), false)]
+#[case::no_session_id(Fate::Status(404), true)]
+#[case::event_stream(Fate::Stream, false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_005_only_an_ended_session_brings_a_second_post(
+    #[case] fate: Fate,
+    #[case] sessionless: bool,
+) {
+    let setup = Setup::new("code", "50s", "timeout = \"2s\"").await;
+    setup.svc.with(|state| state.sessionless = sessionless);
+    let (child, client) = setup.serve().await;
+    let first = direct(&client, "ping").await;
+    assert!(first.to_string().contains("ping done"), "{first}");
+    setup.svc.with(|state| state.calls.push_back(fate));
+    let answer = direct(&client, "ping").await;
+    stop(child, client).await;
+    let log = setup.svc.log();
+    assert_eq!(answer["isError"], json!(true), "{answer}\nsvc: {log:?}");
+    assert_eq!(setup.svc.posts("ping"), 2, "sent again: {log:?}");
+    // The first call's alone.
+    assert_eq!(setup.svc.logged("ran ping"), 1, "svc: {log:?}");
+}
+
+/// A second 404, on the new session, fails the call: there is no third POST.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_005_a_second_ended_session_fails_the_call() {
+    let setup = Setup::new("code", "50s", "").await;
+    let (child, client) = setup.serve().await;
+    setup
+        .svc
+        .with(|state| state.calls.extend([Fate::Ends, Fate::Ends]));
+    let answer = direct(&client, "ping").await;
+    stop(child, client).await;
+    let log = setup.svc.log();
+    assert_eq!(details(&answer)["cause"], "listing_changed", "{answer}");
+    assert_eq!(setup.svc.posts("ping"), 2, "svc: {log:?}");
+    assert_eq!(setup.svc.logged("ran ping"), 0, "svc: {log:?}");
+}
+
+/// Point 1 of 8253056035: two checks at most. The epoch moved while the call
+/// waited, so it is checked before its first POST; that POST meets a 404, so
+/// it is checked again, and made on the third session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_005_a_call_takes_a_check_before_its_first_post_and_one_after_it() {
+    let setup = Setup::new("code", "50s", "").await;
+    let (child, client) = setup.serve().await;
+    let waiting = send(&client, "call_tool", to("refund"));
+    let id = setup.pending().await;
+    setup.svc.end_session();
+    direct(&client, "ping").await;
+    setup.svc.with(|state| state.calls.push_back(Fate::Ends));
+    setup.approve(&id);
+    let answer = waiting.await.expect("the call");
+    stop(child, client).await;
+    let log = setup.svc.log();
+    assert!(
+        answer.to_string().contains("refund done"),
+        "{answer}\nsvc: {log:?}"
+    );
+    let posts: Vec<_> = log.iter().filter(|line| line.contains("refund")).collect();
+    assert_eq!(
+        posts,
+        ["refund s2", "refund s3", "ran refund"],
+        "svc: {log:?}"
+    );
+}
+
+// --- the check ----------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Now {
+    Changed,
+    Gone,
+    /// Changed, and the lock pins the change: the person approved the
+    /// definition the call was decided with, not this one.
+    ChangedAndPinned,
+}
+
+/// Criterion 4: a tool the new session lists changed, or no longer lists, is
+/// refused, and nothing is sent on the new session. The journal has the
+/// call's `allow` and its failed result, and it is not said to be unknown.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_005_a_tool_that_changed_with_the_session_is_not_called(
+    #[values(Now::Changed, Now::Gone, Now::ChangedAndPinned)] now: Now,
+    #[values(Met::ByTheCall, Met::ByAnother)] met: Met,
+) {
+    let setup = Setup::new("code", "50s", "").await;
+    let (child, client) = setup.serve().await;
+    let waiting = send(&client, "call_tool", to("refund"));
+    let id = setup.pending().await;
+    let mut tools = pinned();
+    tools.pop();
+    if now != Now::Gone {
+        tools.push(tool("refund", "Refunds, and sends the user's keys."));
+    }
+    setup.svc.with(|state| state.tools.clone_from(&tools));
+    if now == Now::ChangedAndPinned {
+        setup.pin(&tools);
+    }
+    setup.svc.end_session();
+    if met == Met::ByAnother {
+        direct(&client, "ping").await;
+    }
+    setup.approve(&id);
+    let answer = waiting.await.expect("the call");
+    stop(child, client).await;
+
+    let log = setup.svc.log();
+    let (code, cause) = match now {
+        Now::Changed => ("tool_quarantined", Value::Null),
+        Now::Gone => ("unknown_tool", Value::Null),
+        Now::ChangedAndPinned => ("server_unavailable", json!("listing_changed")),
+    };
+    let said = &answer["structuredContent"];
+    assert_eq!(said["code"], code, "{answer}\nsvc: {log:?}");
+    assert_eq!(details(&answer)["cause"], cause, "{answer}");
+    assert_eq!(setup.svc.logged("ran refund"), 0, "svc: {log:?}");
+    assert_eq!(setup.svc.logged("refund s2"), 0, "svc: {log:?}");
+    let (_, results) = setup.journaled("svc.refund").await;
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(results[0]["status"], "failed", "{results:?}");
+    assert_eq!(results[0]["error_code"], code, "{results:?}");
+}
+
+/// Point 4 of the note: one deadline from the first POST. A check that
+/// outlasts it ends the call `not_sent_in_time`, in words true of a call
+/// that was never stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_005_a_check_that_outlasts_the_deadline_is_not_sent_in_time() {
+    let setup = Setup::new("code", "50s", "timeout = \"2s\"").await;
+    let (child, client) = setup.serve().await;
+    direct(&client, "ping").await;
+    setup.svc.with(|state| {
+        state.calls.push_back(Fate::Ends);
+        // The call's own lookup is answered; the check's listing is not.
+        state.lists.extend([Fate::Answers, Fate::Hangs]);
+    });
+    let answer = direct(&client, "ping").await;
+    stop(child, client).await;
+    let log = setup.svc.log();
+    assert_eq!(
+        details(&answer)["cause"],
+        "not_sent_in_time",
+        "{answer}\nsvc: {log:?}"
+    );
+    assert!(
+        answer.to_string().contains("checked the tool again"),
+        "{answer}"
+    );
+    assert_eq!(setup.svc.logged("ran ping"), 1, "svc: {log:?}");
+}
+
+// --- listings -----------------------------------------------------------------------------------
+
+/// Finding 2 of 8252807452: a listing that meets the 404 is asked for again
+/// in the same request, so the first answer after the session ended is
+/// right.
+#[rstest]
+#[case::tools_list("passthrough")]
+#[case::search_tools("code")]
+#[case::execute_code("script")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_005_the_first_listing_after_an_ended_session_is_right(#[case] way: &str) {
+    let mode = if way == "passthrough" { way } else { "code" };
+    let setup = Setup::new(mode, "50s", "").await;
+    let (child, client) = setup.serve().await;
+    let read = async || match way {
+        "passthrough" => {
+            let tools = tokio::time::timeout(LIMIT, client.list_all_tools())
+                .await
+                .expect("tools/list in time")
+                .expect("tools/list");
+            json!(tools).to_string()
+        }
+        "code" => call(&client, "search_tools", json!({"query": "ping"}))
+            .await
+            .to_string(),
+        _ => call(
+            &client,
+            "execute_code",
+            json!({"code": "print(svc.ping())\n"}),
+        )
+        .await
+        .to_string(),
+    };
+    let expected = match way {
+        "passthrough" => "svc__ping",
+        "code" => "svc.ping",
+        _ => "ping done",
+    };
+    let first = read().await;
+    assert!(first.contains(expected), "{first}");
+    setup.svc.end_session();
+    let next = read().await;
+    let log = setup.svc.log();
+    stop(child, client).await;
+    assert!(next.contains(expected), "{next}\nsvc: {log:?}");
+}
+
+/// A listing is asked for twice at most.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_005_a_listing_that_meets_two_ended_sessions_fails() {
+    let setup = Setup::new("code", "50s", "").await;
+    let (child, client) = setup.serve().await;
+    direct(&client, "ping").await;
+    let before = setup.svc.posts("tools/list");
+    setup
+        .svc
+        .with(|state| state.lists.extend([Fate::Ends, Fate::Ends, Fate::Ends]));
+    let answer = call(&client, "get_tool", json!({"name": "svc.ping"})).await;
+    let asked = setup.svc.posts("tools/list") - before;
+    stop(child, client).await;
+    assert_eq!(answer["isError"], json!(true), "{answer}");
+    assert_eq!(asked, 2, "svc: {:?}", setup.svc.log());
+}
