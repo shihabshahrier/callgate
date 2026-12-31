@@ -11,7 +11,9 @@
 //!   `callgate_fuzz::holds_private_key` finds in the text.
 //! - `refuse_lines`, the rule the stdio front end applies to a client's
 //!   lines, never passes on a line that repeats a key, and passes every
-//!   other line byte for byte, in order.
+//!   other line that is JSON, or white space alone, byte for byte, in
+//!   order. A line that is not JSON is answered with a parse error and not
+//!   passed on (#453); [`json_or_blank`] tells it as serde_json does.
 #![no_main]
 
 use std::collections::HashSet;
@@ -84,6 +86,15 @@ fn independent(data: &[u8]) -> Option<bool> {
     Some(found)
 }
 
+/// Whether `line` is one JSON value as serde_json reads it, or JSON's white
+/// space alone, once one UTF-8 byte order mark is taken from its start, as
+/// rmcp takes it.
+fn json_or_blank(line: &[u8]) -> bool {
+    let line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
+    line.iter().all(|b| matches!(b, b' ' | b'\t' | b'\r'))
+        || serde_json::from_slice::<serde_json::Value>(line).is_ok()
+}
+
 fuzz_target!(|data: &[u8]| {
     if let Some(found) = independent(data) {
         assert_eq!(
@@ -103,7 +114,7 @@ fuzz_target!(|data: &[u8]| {
     // Every clean input line is passed on, byte for byte, in order.
     let mut passed = out_lines.iter();
     for line in data.split(|b| *b == b'\n') {
-        if callgate_mcp::repeated_key(line).is_none() {
+        if callgate_mcp::repeated_key(line).is_none() && json_or_blank(line) {
             assert!(
                 passed.any(|out| *out == line),
                 "a clean line was changed or lost"
