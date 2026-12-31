@@ -8,7 +8,7 @@ callgate is built by one human owner and several Claude Code sessions. This file
 
 | Role | Who | Does | Never does |
 |---|---|---|---|
-| **Owner** | Shihab Shahriar | Product decisions; approves anything outward-facing (publishing packages, releases, making the repository public, spending money, repository transfer, repository settings); may review any pull request after merge and revert | — |
+| **Owner** | Shihab Shahriar | Product decisions; approves anything outward-facing (publishing packages, releases, making the repository public, spending money, repository transfer, repository settings, deleting a repository); in a security response, merges a fix from the advisory's page or names an admin who does, and chooses how a fix that no release has lands ([response.md](../security/response.md)); may review any pull request after merge and revert | — |
 | **Architect** | A Claude Code session | Writes and updates specs, breaks work into issues, answers spec questions, reviews design, **squash-merges** pull requests after green CI, the tester's review and the reviewer's second read, keeps the other sessions' queues full across phases | Long builds |
 | **Builder** | One or more Claude Code sessions, each in its own worktree | Implements features until the tester's failing tests pass | Edits tests written by the tester without a flagged commit; merges; publishes |
 | **Tester** | A Claude Code session in its own worktree | Writes failing tests from requirement IDs before implementation; reviews builder pull requests; runs red-team, fuzzing and benchmark jobs | Writes implementation code for a feature it is testing |
