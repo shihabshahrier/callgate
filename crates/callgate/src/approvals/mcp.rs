@@ -3767,6 +3767,69 @@ mod tests {
         }
     }
 
+    /// APP-005, #676 (8244500013; bound 1 of 8242063261; 8245363604 and
+    /// 8246220483): what a second ask can begin with is a closed list, each
+    /// line callgate's own fixed text, written out here; and each refusal
+    /// of `form.check` has its entry: its own reason, or the shared one,
+    /// which names no cause. A refusal added to `check` later without an
+    /// entry here fails this row.
+    ///
+    /// The mutant: `past_cap` given the shared reason.
+    #[test]
+    fn app_005_a_second_ask_begins_with_one_of_a_closed_list_of_reasons() {
+        let lines: Vec<String> = Reason::ALL.into_iter().map(again_line).collect();
+        let begins =
+            |reason: &str| format!("callgate could not take the answer: {reason}. Answer again.");
+        assert_eq!(
+            lines,
+            [
+                "the answer has a key the form does not have",
+                "a `keep.` key is not a boolean",
+                "`answer` is not one of approve, deny and grant",
+                "this request offers no grant: answer approve or deny",
+                "`scope` is not one the form offers",
+                "`expires` and `items` are for a grant: leave them empty to approve or deny",
+                "a grant on a request of several items names them in `items`, as the message \
+                 labels them, such as 2,5",
+                "`items` is not the numbers of items that offer a grant, as the message labels \
+                 them, such as 2,5",
+                "a grant's `expires` is not a duration, such as 30m or 2h",
+                "`expires` is longer than the grant's `scope` allows",
+                "callgate cannot take this answer",
+            ]
+            .map(begins)
+        );
+        // One entry per refusal of `form.check`, by its kind.
+        let entries = [
+            (CheckRefusal::NotTheRequest, Reason::NotTaken),
+            (CheckRefusal::ItemTwice, Reason::NotTaken),
+            (CheckRefusal::NoSuchItem, Reason::NotTaken),
+            (CheckRefusal::DidNotAsk, Reason::NotTaken),
+            (CheckRefusal::OffersNoGrant, Reason::NotTaken),
+            (CheckRefusal::ScopeNotOffered, Reason::NotTaken),
+            (CheckRefusal::ConstraintsNotOffered, Reason::NotTaken),
+            (CheckRefusal::PastCap, Reason::PastCap),
+        ];
+        assert_eq!(
+            entries.map(|(kind, _)| kind),
+            CheckRefusal::ALL,
+            "a refusal of check with no entry"
+        );
+        for (kind, reason) in entries {
+            assert_eq!(Reason::of_check(kind), reason, "{kind:?}");
+        }
+        // The shared reason names no cause.
+        let shared = Reason::NotTaken.text();
+        for cause in [
+            "`", "scope", "expires", "items", "keep", "grant", "offer", "duration",
+        ] {
+            assert!(
+                !shared.contains(cause),
+                "the shared reason names {cause}: {shared}"
+            );
+        }
+    }
+
     /// APP-005, #676 (8244500013): the decision to ask a 2025-era client
     /// once more. Only an answer from the form that callgate read and
     /// refused, at most once, while the call waits and the request is
