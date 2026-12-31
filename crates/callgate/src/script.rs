@@ -11618,6 +11618,105 @@ mod tests {
         );
     }
 
+    /// #788, finding 2 of the reviewer's 8257433707 (ruled in 8257472661):
+    /// a record that holds a result nested 63 levels, as a build before
+    /// #788 could record one, served in the reviewer's gather. `refund`
+    /// waited for its request, and `deep` was answered meanwhile; on the
+    /// resume, `deep`'s recorded value is past the one limit, so the script
+    /// gets the error a live result past it gets, and the call is listed
+    /// `ok` with that code and the error's size. Before, the value went to
+    /// the worker, which refuses the message and exits. A unit test: no
+    /// build records such a value now.
+    #[tokio::test]
+    async fn exe_001_a_served_result_past_the_limit_is_the_error_a_live_one_is() {
+        use std::sync::Arc;
+
+        use callgate_journal::{CallRecord, CallStatus, MemoryStore, ResultRecord, RunRecord};
+
+        const RUN: &str = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R9";
+        let depth = callgate_proto::MAX_VALUE_DEPTH + 3;
+        let deep = (0..depth).fold(json!(0), |inner, _| json!([inner]));
+        let store = Arc::new(MemoryStore::new());
+        let key = callgate_journal::ResultKey::new([5; 32]);
+        let config = callgate_journal::JournalConfig::default().result_key(key);
+        let (calls, journal) = calls_journaling(store, config);
+        let refund = json!({"order": "o-1"});
+        journal.run_started(RunRecord::new(RUN, "python")).await;
+        journal
+            .call(CallRecord::new(RUN, 1, "svc.refund", refund.clone()))
+            .await;
+        journal
+            .call(CallRecord::new(RUN, 2, "svc.deep", json!({})))
+            .await;
+        journal
+            .result(ResultRecord::new(RUN, 2, CallStatus::Ok, json!({})))
+            .await;
+        journal
+            .record_outcome(RUN, 2, json!({"result": deep}))
+            .await;
+        journal.flush().await.expect("stored");
+
+        let outputs = Outputs::default();
+        let from = CallContext::new();
+        let scope = Scope::of(&from);
+        let host = Host {
+            calls: &calls,
+            run_id: RUN,
+            listing: calls.script_tools_named().await.listing,
+            summary: Mutex::new(Vec::new()),
+            in_flight: Mutex::new(BTreeMap::new()),
+            sent: Mutex::new(BTreeSet::new()),
+            outputs: &outputs,
+            scope: &scope,
+            pause: PauseClock::default(),
+            client: &from,
+            denials: Denials::new(None),
+            settled: Mutex::new(BTreeSet::new()),
+            settling: tokio::sync::Notify::new(),
+            suspend: None,
+            replay: Some(Replay {
+                recorded: Recorded::read(&journal, RUN).await.expect("read"),
+                pending: BTreeMap::from([(1, "apr_1".to_owned())]),
+                reached: AtomicBool::new(false),
+                later: Mutex::new(Vec::new()),
+            }),
+            stop: Mutex::new(None),
+            results: Results::new(8),
+        };
+        let position = callgate_proto::Position { line: 1, column: 1 };
+        let gather = vec![
+            BatchCall::new(
+                1,
+                "svc.refund".to_owned(),
+                refund.as_object().expect("an object").clone(),
+                position,
+            ),
+            BatchCall::new(2, "svc.deep".to_owned(), Map::new(), position),
+        ];
+        let (done, mut outcomes) = tokio::sync::mpsc::unbounded_channel();
+        host.calls(gather, done).await;
+        let mut deep_outcome = None;
+        while let Ok((seq, outcome)) = outcomes.try_recv() {
+            if seq == 2 {
+                deep_outcome = Some(outcome);
+            }
+        }
+        let Some(ToolOutcome::Error(error)) = deep_outcome else {
+            panic!("the served result was given as it was recorded: {deep_outcome:?}");
+        };
+        assert_eq!(error, host.redacted(&result_too_deep("svc.deep", depth)));
+        let summary = host.summary.lock().expect("the summary");
+        let line = summary
+            .iter()
+            .find(|call| call.seq == 2)
+            .expect("call #2 is listed");
+        assert_eq!(
+            line.report_json(),
+            json!({"seq": 2, "tool": "svc.deep", "status": "ok",
+                   "error_code": "unsupported_response", "size": error.text().len()})
+        );
+    }
+
     /// Item 6 of the review of #466 (the architect's delta read at
     /// `d3c35851`), `unjoinable`'s `runs_here` branch: a stored run whose
     /// row a resubmission cannot decode, marked run by no process
