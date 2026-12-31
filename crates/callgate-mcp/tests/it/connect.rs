@@ -1,7 +1,7 @@
 //! CON-001: connect to stdio and Streamable HTTP servers of both protocol
 //! generations (2026-07-28 stateless, 2025-era sessions): `tools/list` and
 //! `tools/call` succeed, and a 2025-era session is created, reused and
-//! recreated after it expires.
+//! replaced by a new connection after it expires (#787).
 //!
 //! The dispatcher probes with `server/discover` and falls back to
 //! `initialize` (data.md, "Downstream connections"; proposal on #16 for
@@ -145,12 +145,23 @@ async fn con_001_http_session_is_created_reused_and_recreated_after_expiry() {
         "the second call reuses the session"
     );
 
+    // #787: a renewed session is a new connection. The call that meets the
+    // 404 is not sent again on it, and the listing epoch has moved before
+    // anything else is sent.
+    let epoch = dispatcher.list_epoch("github").expect("a server");
     assert_eq!(http.expire_sessions().await, 1);
+    let met = get_issue();
+    let met = within(dispatcher.call(permit(&met).await, met))
+        .await
+        .expect_err("the call that met the 404 was sent again");
+    assert_eq!(met.code(), "listing_changed", "{met}");
+    let moved = dispatcher.list_epoch("github").expect("a server");
+    assert!(moved > epoch, "{moved}, was {epoch}");
     let call = get_issue();
     let permit = permit(&call).await;
     let result = within(dispatcher.call(permit, call))
         .await
-        .expect("call after expiry");
+        .expect("the next call");
     assert_eq!(result.structured_content, Some(issue()));
 
     let after = server.recorder().requests();
