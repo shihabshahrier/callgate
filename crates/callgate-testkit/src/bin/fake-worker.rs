@@ -20,7 +20,7 @@
 //!   from its own executable, which a sandbox lets a worker read; it opens
 //!   no other file. A step is a protocol message, sent; `{"stderr": line}`,
 //!   written to stderr with a `\n`; `{"together": [messages]}`, sent in one
-//!   write, waiting for no `result`; or `{"exit": code}`, which ends the
+//!   write of at most 512 bytes, waiting for no `result`; or `{"exit": code}`, which ends the
 //!   process. The `startup` steps run before `ready`. Then, for each
 //!   script, it takes the `messages` steps in order, whatever the script's
 //!   code says. After each
@@ -271,8 +271,13 @@ fn send(out: &mut impl Write, message: &Value) -> io::Result<()> {
     out.flush()
 }
 
+/// The most bytes a `together` step may send, its frames' lengths among
+/// them: what every system writes to a pipe whole, `PIPE_BUF` on macOS (512;
+/// 4,096 on Linux). A reader can find a longer write in parts.
+const MAX_TOGETHER_BYTES: usize = 512;
+
 /// Sends `messages` in one write to the host, so a read that finds the first
-/// finds them all. Standard output is written line by line, so a `\n` among
+/// finds them all. More than [`MAX_TOGETHER_BYTES`] in all is refused. Standard output is written line by line, so a `\n` among
 /// the bytes, which only a frame's length can hold, would make two writes:
 /// refused, so that a test with such a length never passes by luck.
 fn send_together(out: &mut impl Write, messages: &[Value]) -> io::Result<()> {
@@ -281,7 +286,7 @@ fn send_together(out: &mut impl Write, messages: &[Value]) -> io::Result<()> {
         .map(frame)
         .collect::<io::Result<Vec<_>>>()?
         .concat();
-    if frames.contains(&b'\n') {
+    if frames.len() > MAX_TOGETHER_BYTES || frames.contains(&b'\n') {
         return Err(io::Error::other("these messages do not go in one write"));
     }
     out.write_all(&frames)?;
@@ -312,4 +317,25 @@ fn receive(input: &mut impl Read) -> io::Result<Option<Value>> {
     serde_json::from_slice(&payload)
         .map(Some)
         .map_err(io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #784: `together` sends what a pipe hands over whole, on every system,
+    /// and refuses anything longer, or that would go out in two writes.
+    #[test]
+    fn exe_002_messages_sent_together_fit_one_write() {
+        // Two frames of a JSON string: 4 bytes of length and 2 quotes each.
+        let of = |first: usize, second: usize| {
+            let mut out = Vec::new();
+            let messages = [json!("x".repeat(first)), json!("y".repeat(second))];
+            let sent = send_together(&mut out, &messages);
+            (sent.is_ok(), out.len())
+        };
+        assert_eq!(of(250, 250), (true, 512), "at the bound");
+        assert_eq!(of(250, 251), (false, 0), "one byte over it");
+        assert_eq!(of(8, 100), (false, 0), "a length that is a newline");
+    }
 }
