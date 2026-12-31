@@ -720,6 +720,136 @@ async fn con_001_stopping_during_the_load_leaves_no_server(#[case] how: &str) {
     );
 }
 
+/// The lines of `stderr` that say server `name`'s process was reaped.
+fn reaped_lines<'a>(stderr: &'a str, name: &str) -> Vec<&'a str> {
+    stderr
+        .lines()
+        .filter(|line| {
+            line.contains("the server's process was reaped")
+                && (line.contains(&format!("server=\"{name}\""))
+                    || line.contains(&format!("server={name} ")))
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_001_a_server_started_at_the_load_that_crashes_later_is_reaped_at_info() {
+    // Mutant 8 of 8254726628 on #786 (`started()` never called): the load
+    // starts its servers quietly, and the quiet ends once a server has
+    // started. `s1` starts at the load and is killed afterwards: its
+    // process's end is a crash, reaped (here by `serve`'s stop) at `info`,
+    // as for a server a call started. `gone` fails to start at the load:
+    // its end is reaped at
+    // `debug` and no higher, and reported at its first call (the row
+    // above).
+    let setup = Setup::new(
+        "code",
+        vec![
+            server("s1", None),
+            Spec {
+                name: "gone",
+                list_delay_ms: None,
+                start: Start::NeedsFile("fixed"),
+            },
+        ],
+        "",
+        "",
+    );
+    let (child, client, _) = setup.serve(&[("CALLGATE_LOG", "debug")]).await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline
+        && (setup.listings("s1") == 0 || reaped_lines(&setup.stderr(), "gone").is_empty())
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let pids = setup.mock("s1").pids();
+    assert_eq!(
+        pids.len(),
+        1,
+        "the load started s1 other than once: {pids:?}"
+    );
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", &pids[0].to_string()])
+        .status();
+    // `serve`'s stop reaps s1's process: a server that ended by itself,
+    // killed, is reaped as a crash; one that `serve` stopped would have
+    // exited 0 when its input closed, which is reaped at `debug`.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    stop(child, client).await;
+    let stderr = setup.stderr();
+    let s1 = reaped_lines(&stderr, "s1");
+    let gone = reaped_lines(&stderr, "gone");
+    assert!(
+        !gone.is_empty(),
+        "gone's failed start at the load was not reaped: {stderr}"
+    );
+    for line in &gone {
+        assert!(
+            line.contains("DEBUG"),
+            "gone's failed start at the load was reaped above debug: {line}"
+        );
+    }
+    assert_eq!(s1.len(), 1, "s1's crash was not reaped once: {stderr}");
+    assert!(
+        s1[0].contains(" INFO "),
+        "s1, started at the load and killed afterwards, was reaped at another level than \
+         info: {}",
+        s1[0]
+    );
+}
+
+#[rstest::rstest]
+#[case::the_client_leaves("the_client_leaves")]
+#[case::sigterm("sigterm")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_001_a_stop_during_a_hung_start_at_the_load_does_not_wait_it_out(#[case] how: &str) {
+    // Mutant 9 of 8254726628 on #786 (the stop without `load.abort()`):
+    // `hang` never answers its handshake, and its `timeout` is 2 minutes,
+    // so the load's start of it holds the server for that long. `serve` is
+    // stopped once the load has started it (its client leaves, or
+    // SIGTERM): the stop ends the load first, so it does not wait out the
+    // start. `serve` exits 0 within 30 s, a quarter of the `timeout`, and
+    // nothing of `hang` is left.
+    let mark = marker(50 + u32::from(how == "sigterm"));
+    let hang = format!(
+        "[server.hang]\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"exec sleep {mark}\"]\n\
+         timeout = \"2m\"\n"
+    );
+    let setup = Setup::new("code", Vec::new(), "", &hang);
+    let (mut child, client, _) = setup.serve(&[]).await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline && !running(&format!("sleep {mark}")) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if !running(&format!("sleep {mark}")) {
+        stop(child, client).await;
+        panic!("the load did not start hang: {}", setup.stderr());
+    }
+    let asked = Instant::now();
+    if how == "sigterm" {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &child.id().expect("pid").to_string()])
+            .status();
+    } else {
+        drop(client);
+    }
+    let status = tokio::time::timeout(Duration::from_secs(150), child.wait())
+        .await
+        .map(|waited| waited.expect("wait"));
+    let took = asked.elapsed();
+    let left = left_after(&format!("sleep {mark}"), Duration::from_secs(3));
+    assert!(
+        status.as_ref().is_ok_and(std::process::ExitStatus::success),
+        "serve did not stop cleanly during a hung start at the load ({how}): {status:?}"
+    );
+    assert!(
+        took < Duration::from_secs(30),
+        "serve took {took:?} to stop during a hung start at the load ({how}): it waited \
+         out the start"
+    );
+    assert!(left.is_empty(), "left after serve stopped: {left:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn con_001_initialize_and_tools_list_do_not_wait_for_the_load() {
     // Item 1: `initialize` and `tools/list` are answered without waiting
