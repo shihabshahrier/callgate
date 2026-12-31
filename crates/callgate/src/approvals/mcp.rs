@@ -3784,6 +3784,7 @@ mod tests {
             lines,
             [
                 "the answer has a key the form does not have",
+                "the value of `answer`, `scope`, `expires` or `items` is not text",
                 "a `keep.` key is not a boolean",
                 "`answer` is not one of approve, deny and grant",
                 "this request offers no grant: answer approve or deny",
