@@ -521,13 +521,32 @@ impl Scripts {
             .start_script(code, self.limits.wall_ms, skipped, facts, from)
             .await;
         task.named(&run_id);
+        // The live run's own work, whatever this process does for the run
+        // beside it: once stored, its records need its own row (#544).
+        let runner = calls.journal().claimer(&run_id);
+        let live = self.run_started(calls, &run_id, code, (tools, facts), previewing, from);
+        calls.journal().as_runner(&runner, live).await
+    }
+
+    /// Script `code`'s run `run_id` from its start to its answer, with the
+    /// tools and replay facts it started with; `previewing`, whether its
+    /// plan is decided first.
+    async fn run_started(
+        &self,
+        calls: &Calls,
+        run_id: &str,
+        code: &str,
+        (tools, facts): (ScriptTools, ReplayFacts),
+        previewing: bool,
+        from: &CallContext,
+    ) -> CallToolResult {
         // APP-008: a conversation past `denials_per_conversation` starts no
         // script; it is refused before any worker is used, with its run
         // record, before the pool is started (F7 of the design review of
         // #291): a pool that cannot start does not hide the refusal. A
         // pool that cannot start fails the run before its plan preview, so
         // nobody is asked about a script no worker can run.
-        if let Some(refused) = calls.refused_script(&run_id).await {
+        if let Some(refused) = calls.refused_script(run_id).await {
             return refused;
         }
         let pool = match self.pool().await {
@@ -537,8 +556,8 @@ impl Scripts {
                 let answer = error_result(&error);
                 return calls
                     .finish_script(
-                        &run_id,
-                        calls.claim_of(&run_id),
+                        run_id,
+                        calls.claim_of(run_id),
                         RunEnd::Failed,
                         &answer,
                         None,
@@ -550,28 +569,28 @@ impl Scripts {
             }
         };
         calls
-            .record_stubs(&run_id, &tools.stubs, &tools.names, &tools.parameters)
+            .record_stubs(run_id, &tools.stubs, &tools.names, &tools.parameters)
             .await;
         // EXE-005: the script is checked against the stubs it runs with.
         let check = self.check_request(calls, code, &tools).await;
-        let (request, listing) = self.request(&run_id, code, tools, facts);
+        let (request, listing) = self.request(run_id, code, tools, facts);
         let mut snapshot = self.snapshot(calls, &request, code, from);
         // A run stored while it waited for its plan (#397) keeps its row,
         // and its answer is kept on it. Its start took its claim on what
         // this process keeps for it (C of the architect's review of #396 at
         // `d3c445c1`).
         let stored = RowHold::new();
-        if let Some(claim) = calls.claim_of(&run_id) {
+        if let Some(claim) = calls.claim_of(run_id) {
             stored.set_claim(claim);
         }
         let plan = if previewing {
             // It runs here while its plan waits too (#630), so no sweep or
             // resume of this process takes it, however late its wait ends.
-            let running = self.suspensions.as_deref().map(|s| s.running_here(&run_id));
+            let running = self.suspensions.as_deref().map(|s| s.running_here(run_id));
             match crate::stack::boxed(|| {
                 self.preview(
                     calls,
-                    &run_id,
+                    run_id,
                     code,
                     check.as_ref(),
                     from,
@@ -590,7 +609,7 @@ impl Scripts {
                 // A run it leaves stored is given back before its client is
                 // told: the next continuation takes it at once.
                 Err(answer) => {
-                    self.release_run(calls, &run_id, &stored, running).await;
+                    self.release_run(calls, run_id, &stored, running).await;
                     return answer;
                 }
             }
@@ -599,14 +618,14 @@ impl Scripts {
             // `analyzing` as with a preview (criterion 8 of EXE-005; E2 of
             // the architect's review of #251).
             let journal = calls.journal();
-            journal.run_state(&run_id, RunStateKind::Analyzing).await;
-            if let Err(error) = self.type_check(calls, &run_id, check.as_ref(), from).await {
+            journal.run_state(run_id, RunStateKind::Analyzing).await;
+            if let Err(error) = self.type_check(calls, run_id, check.as_ref(), from).await {
                 let answer = error_result(&error);
                 return calls
-                    .refuse_script(&run_id, stored.claim(), RunEnd::Failed, &answer)
+                    .refuse_script(run_id, stored.claim(), RunEnd::Failed, &answer)
                     .await;
             }
-            journal.run_state(&run_id, RunStateKind::Running).await;
+            journal.run_state(run_id, RunStateKind::Running).await;
             None
         };
         if let Some(snapshot) = &mut snapshot {
@@ -618,7 +637,7 @@ impl Scripts {
             listing,
             stored,
         };
-        crate::stack::boxed(|| self.execute_prepared(calls, pool, &run_id, prepared, from)).await
+        crate::stack::boxed(|| self.execute_prepared(calls, pool, run_id, prepared, from)).await
     }
 
     /// The request that runs script `code` as run `run_id` with `tools`
@@ -1017,6 +1036,23 @@ impl Scripts {
     /// chain does not verify runs nothing.
     #[allow(clippy::too_many_arguments)]
     async fn run_planned(
+        &self,
+        calls: &Calls,
+        pool: WorkerPool,
+        run_id: &str,
+        approval_id: &str,
+        code: &str,
+        from: &CallContext,
+    ) -> CallToolResult {
+        // The retry is a runner of its own (#544).
+        let runner = calls.journal().claimer(run_id);
+        let retried = self.run_planned_here(calls, pool, run_id, approval_id, code, from);
+        calls.journal().as_runner(&runner, retried).await
+    }
+
+    /// [`run_planned`](Self::run_planned), in its runner's scope.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_planned_here(
         &self,
         calls: &Calls,
         pool: WorkerPool,
@@ -1573,13 +1609,11 @@ impl Scripts {
         // A one-call run needs no worker (#390).
         if one_call {
             return match take(calls, suspensions, &row, from).await {
-                Ok(Taken { row, claimer, .. }) => {
-                    let answer = crate::stack::boxed(|| {
-                        calls.send_claimed(suspensions, row, from, None, shaper)
+                Ok(taken) => {
+                    crate::stack::boxed(|| {
+                        calls.send_claimed(suspensions, taken, from, None, shaper)
                     })
-                    .await;
-                    drop(claimer);
-                    answer
+                    .await
                 }
                 Err(answer) => answer,
             };
@@ -1794,18 +1828,30 @@ impl Scripts {
         let (taken, pool) = match claimed {
             // A one-call run (#390), claimed by a `requestState` retry: its
             // call is decided again and sent, with no worker.
-            Claimed::Call(Taken { row, claimer, .. }) => {
-                let answer = crate::stack::boxed(|| {
-                    calls.send_claimed(suspensions, row, from, None, shaper)
+            Claimed::Call(taken) => {
+                return crate::stack::boxed(|| {
+                    calls.send_claimed(suspensions, taken, from, None, shaper)
                 })
                 .await;
-                drop(claimer);
-                return answer;
             }
             Claimed::Script { taken, pool } => (taken, pool),
         };
-        // `claimer` is dropped as this returns: nothing is journaled for the
-        // run then.
+        // Its claimer's work to the last record (#544); nothing is journaled
+        // for the run once this returns.
+        let claimer = taken.claimer.clone();
+        let replayed = self.replay_taken(calls, suspensions, taken, pool, from);
+        calls.journal().as_runner(&claimer, replayed).await
+    }
+
+    /// [`replay`](Self::replay) of a script's run, in its claimer's scope.
+    async fn replay_taken(
+        &self,
+        calls: &Calls,
+        suspensions: &Suspensions,
+        taken: Taken,
+        pool: Result<WorkerPool, ModelError>,
+        from: &CallContext,
+    ) -> CallToolResult {
         let Taken {
             row,
             again,
@@ -4407,11 +4453,28 @@ async fn unjoinable(
         );
         return error_result(&join_unavailable(one_call));
     }
+    // Its end is a runner's of its own, from before its claim (#544).
+    let runner = calls.journal().runner(run_id);
+    let ended = end_undecoded(calls, suspensions, run_id, why, one_call);
+    calls.journal().as_runner(&runner, ended).await
+}
+
+/// [`unjoinable`] for a run that does not run here, in its runner's scope.
+async fn end_undecoded(
+    calls: &Calls,
+    suspensions: &Suspensions,
+    run_id: &str,
+    why: &(dyn std::fmt::Display + Sync),
+    one_call: bool,
+) -> CallToolResult {
     // Claimed first, as `end_refused` claims (M2 of the re-check of #368
     // at `4cf7ae16`): a run ended here can never be claimed and replayed
     // after its end. One that another caller holds, or that ended already,
     // is not ended again.
-    let (held, _claimer) = match suspensions.claim_to_end(run_id, true).await {
+    let (held, _claimer) = match suspensions
+        .claim_to_end(calls.journal().runner(run_id), true)
+        .await
+    {
         Ok(Some(claimed)) => claimed,
         Ok(None) => return error_result(&join_unavailable(one_call)),
         Err(error) => {
@@ -5615,6 +5678,20 @@ async fn end_missing(
     waits: &[Waits],
     missing: &Waits,
 ) {
+    // Its end is a runner's of its own, from before its claim (#544).
+    let runner = calls.journal().runner(&row.run_id);
+    let ended = end_missing_here(calls, suspensions, row, waits, missing);
+    calls.journal().as_runner(&runner, ended).await;
+}
+
+/// [`end_missing`], in its runner's scope.
+async fn end_missing_here(
+    calls: &Calls,
+    suspensions: &Suspensions,
+    row: &SuspendedRow,
+    waits: &[Waits],
+    missing: &Waits,
+) {
     let run_id = row.run_id.as_str();
     // Marked before its claim, so a resume that finds the claim waits for
     // this end, as for `end_refused`'s.
@@ -5745,7 +5822,23 @@ async fn end_refused(
     row: &SuspendedRow,
     waits: &[Waits],
     approval_id: &str,
-    mut refusal: Refusal,
+    refusal: Refusal,
+    answering: bool,
+) -> Option<CallToolResult> {
+    // Its end is a runner's of its own, from before its claim (#544).
+    let runner = calls.journal().runner(&row.run_id);
+    let refused = (approval_id, refusal);
+    let ended = end_refused_here(calls, suspensions, row, waits, refused, answering);
+    calls.journal().as_runner(&runner, ended).await
+}
+
+/// [`end_refused`], in its runner's scope.
+async fn end_refused_here(
+    calls: &Calls,
+    suspensions: &Suspensions,
+    row: &SuspendedRow,
+    waits: &[Waits],
+    (approval_id, mut refusal): (&str, Refusal),
     answering: bool,
 ) -> Option<CallToolResult> {
     let run_id = row.run_id.as_str();
@@ -9446,6 +9539,8 @@ fn shown_name(name: &str, secrets: &LoadedSecrets) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod runner_scopes;
+
     use super::*;
 
     /// A surface for the scripts these tests run: a script's run shapes no
@@ -9869,8 +9964,9 @@ mod tests {
                 .expect("peek")
                 .expect("the row")
                 .live_until_ms;
+            let runner = suspensions.runner(&run);
             let taken = suspensions
-                .take_own(&run, &format!("apr_{n:05}"), live)
+                .take_own(runner, &format!("apr_{n:05}"), live)
                 .await
                 .expect("take");
             assert!(taken.is_some(), "run_{n:05} was not taken");
@@ -9981,6 +10077,9 @@ mod tests {
         /// The refusal kept on the row (`put_refusal`, or `put_answer`), as
         /// a sweep's end keeps it (#368, point 3).
         KeptRefusal,
+        /// The claim: another `serve` claims the row just before the store
+        /// looks, so it is refused (8247893215 on #781).
+        Claim,
     }
 
     /// A suspended store whose first call of one kind fails, as a run's end
@@ -10000,6 +10099,23 @@ mod tests {
                 )));
             }
             Ok(())
+        }
+    }
+
+    impl FailsOnce {
+        /// For [`FailOnce::Claim`], `srv_other` claims run `run_id`'s row
+        /// first.
+        async fn taken_first(&self, run_id: &str, claim: &callgate_journal::Claim) {
+            if self.first(FailOnce::Claim, "a claim").is_err() {
+                let other = callgate_journal::Claim {
+                    claimer: "srv_other".to_owned(),
+                    now_ms: claim.now_ms,
+                    ..Default::default()
+                };
+                let rows: &dyn callgate_journal::SuspendedStore = &*self.0;
+                let taken = rows.claim_to_end(run_id, &other).await;
+                assert!(taken.expect("the test's store"), "the row was free");
+            }
         }
     }
 
@@ -10053,6 +10169,7 @@ mod tests {
             claim: &callgate_journal::Claim,
         ) -> Result<Option<(callgate_journal::SuspendedRow, bool)>, callgate_journal::StoreError>
         {
+            self.taken_first(run_id, claim).await;
             self.0.claim_suspended(run_id, approval_id, claim).await
         }
 
@@ -10108,6 +10225,7 @@ mod tests {
             run_id: &str,
             claim: &callgate_journal::Claim,
         ) -> Result<bool, callgate_journal::StoreError> {
+            self.taken_first(run_id, claim).await;
             self.0.claim_to_end(run_id, claim).await
         }
 
@@ -10116,6 +10234,7 @@ mod tests {
             run_id: &str,
             claim: &callgate_journal::Claim,
         ) -> Result<bool, callgate_journal::StoreError> {
+            self.taken_first(run_id, claim).await;
             self.0.claim_to_end_unless_live(run_id, claim).await
         }
 
@@ -10566,6 +10685,7 @@ mod tests {
         clock.0.fetch_add(24 * 3_600_000, Relaxed);
         match what {
             FailOnce::KeptRefusal => scripts.end_refused_runs(&calls).await,
+            FailOnce::Claim => panic!("no end is written without a claim"),
             FailOnce::Removal => {
                 let answer = scripts
                     .resume(&calls, &run_id, &CallContext::new(), &Unshaped)
@@ -11533,9 +11653,8 @@ mod tests {
             .await
             .expect("claim")
             .expect("the lease passed");
-        journal
-            .run_state(RUN, callgate_journal::RunStateKind::Running)
-            .await;
+        let state = journal.run_state(RUN, callgate_journal::RunStateKind::Running);
+        journal.as_runner(&claimer, state).await;
         journal
             .flush_run(RUN)
             .await
@@ -11995,7 +12114,7 @@ mod tests {
         let missing = waits[0].clone();
         let Taken {
             row,
-            claimer: _claimer,
+            claimer: runner,
             ..
         } = suspensions
             .take_seen(run_id, &gone.approval_id)
@@ -12027,7 +12146,7 @@ mod tests {
         };
 
         let chain = open_chain(&journal, run_id).await;
-        let answer = end_claimed_missing(
+        let ended = end_claimed_missing(
             &calls,
             &suspensions,
             &row,
@@ -12037,9 +12156,11 @@ mod tests {
             &missing,
             KeptFor::Every,
             false,
-        )
-        .await
-        .expect("the stale claimer still holds the row by its lease");
+        );
+        let answer = journal
+            .as_runner(&runner, ended)
+            .await
+            .expect("the stale claimer still holds the row by its lease");
         let refused = error_result(&crate::calls::stale_claim(run_id));
         assert_eq!(
             answer.structured_content, refused.structured_content,
@@ -12065,7 +12186,7 @@ mod tests {
         );
 
         let chain = open_chain(&journal, run_id).await;
-        let answer = end_claimed_missing(
+        let ended = end_claimed_missing(
             &calls,
             &suspensions,
             &row,
@@ -12075,9 +12196,11 @@ mod tests {
             &missing,
             KeptFor::Every,
             false,
-        )
-        .await
-        .expect("the newer claimer ends the run");
+        );
+        let answer = journal
+            .as_runner(&runner, ended)
+            .await
+            .expect("the newer claimer ends the run");
         assert_eq!(
             answer
                 .structured_content
@@ -12184,7 +12307,7 @@ mod tests {
             run_id: &str,
             entries: &[callgate_journal::Entry],
             results: &[callgate_journal::SealedResult],
-            held: &callgate_journal::Held,
+            own: &callgate_journal::OwnRow,
         ) -> Result<bool, callgate_journal::StoreError> {
             if self.appends_fail.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(callgate_journal::StoreError::new("appends fail here"));
@@ -12201,7 +12324,7 @@ mod tests {
             if wait > 0 {
                 tokio::time::sleep(Duration::from_millis(wait)).await;
             }
-            self.inner.append_held(run_id, entries, results, held).await
+            self.inner.append_held(run_id, entries, results, own).await
         }
 
         async fn entries(
@@ -16422,24 +16545,22 @@ mod tests {
     /// A claimer in `serve` of `run`, a one-call run: it claims the row and
     /// sends the call, as a retry with the run's `requestState` does.
     async fn sends(serve: &Serve, run: &Refusable) -> CallToolResult {
-        let Taken { row, claimer, .. } = serve
+        let taken = serve
             .suspensions
             .take_seen(&run.run_id, &run.request)
             .await
             .expect("claim")
             .expect("the row is free");
-        let answer = serve
+        serve
             .calls
             .send_claimed(
                 &serve.suspensions,
-                row,
+                taken,
                 &CallContext::new(),
                 None,
                 &Unshaped,
             )
-            .await;
-        drop(claimer);
-        answer
+            .await
     }
 
     /// The criterion added to #468 from item 9 of the architect's read of
