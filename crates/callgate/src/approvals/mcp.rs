@@ -3852,6 +3852,59 @@ mod tests {
         assert!(line.contains("`expires`") && !line.contains("2d"), "{line}");
     }
 
+    /// The lines logged on this thread.
+    #[derive(Clone, Default)]
+    struct Logged(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logged {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("the lock").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// APP-005, #676 (point 4 of 8246220483): the shared reason is given with
+    /// one `warn` line, naming the refusal it covers by its fixed name and
+    /// the request, with no value of the answer; a reason of its own is
+    /// given with none.
+    ///
+    /// The mutant: the shared reason given with no line.
+    #[test]
+    fn app_005_the_shared_reason_is_given_with_one_warn_line() {
+        let logged = Logged::default();
+        let writer = logged.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let _kept = tracing::subscriber::set_default(subscriber);
+        for kind in CheckRefusal::ALL {
+            logged.0.lock().expect("the lock").clear();
+            let refused = AnswerRefused::of_kind(kind);
+            let Refused(given) = refused_form("apr_9", FormRefused::of_check(&refused));
+            let text =
+                String::from_utf8(logged.0.lock().expect("the lock").clone()).expect("UTF-8");
+            let warned: Vec<&str> = text
+                .lines()
+                .filter(|line| line.contains(" WARN "))
+                .collect();
+            if given.2 == Some(Reason::NotTaken) {
+                assert_eq!(warned.len(), 1, "{kind:?}: {text}");
+                assert!(
+                    warned[0].contains(kind.name()) && warned[0].contains("apr_9"),
+                    "{kind:?}: {text}"
+                );
+                assert!(!warned[0].contains("item 7"), "{kind:?}: a value: {text}");
+            } else {
+                assert!(warned.is_empty(), "{kind:?}: {text}");
+            }
+        }
+    }
+
     /// APP-005, #676 (8244500013): the decision to ask a 2025-era client
     /// once more. Only an answer from the form that callgate read and
     /// refused, at most once, while the call waits and the request is

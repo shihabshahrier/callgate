@@ -171,6 +171,13 @@ impl AnswerRefused {
         self.check
     }
 
+    /// A refusal of `kind`, as `check` gives it for item 7 (test builds
+    /// only).
+    #[cfg(test)]
+    pub(crate) fn of_kind(kind: CheckRefusal) -> Self {
+        Self::checked(kind, format!("item 7: {}", kind.name()))
+    }
+
     /// The code every channel gives a refused answer.
     pub fn code(&self) -> &'static str {
         "invalid_answer"
