@@ -2162,4 +2162,39 @@ mod tests {
         let controls = format!("{exact}\u{7}\u{7}");
         assert!(!CallContext::new().with_client(&controls).client_was_cut());
     }
+
+    /// #453, criterion 5 of the architect's 8013890575, as it is: a client's
+    /// POST whose body is not JSON (text, a byte that is not UTF-8 after a
+    /// readable `id`, JSON cut short) is refused at once by rmcp's service
+    /// behind the front end, with HTTP 415 and rmcp's own text, and reaches
+    /// no server. It is not dropped and does not wait. (On stdio such a line
+    /// gets `-32700` with `id: null`: `keys::tests`.)
+    #[tokio::test]
+    async fn tru_002_a_client_post_that_is_not_json_is_refused_at_once() {
+        let front = FrontEnd::new(Vec::new())
+            .serve_http("127.0.0.1:0".parse().expect("an address"))
+            .await
+            .expect("serve");
+        let client = reqwest::Client::new();
+        for body in [
+            &b"hello, callgate"[..],
+            b"{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"ping\",\"x\":\"\xff\"}",
+            b"{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/li",
+        ] {
+            let answer = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                client
+                    .post(front.url())
+                    .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
+                    .body(body.to_vec())
+                    .send(),
+            )
+            .await
+            .expect("at once")
+            .expect("post");
+            assert_eq!(answer.status(), 415, "{:?}", String::from_utf8_lossy(body));
+        }
+        front.shutdown().await.expect("shut down");
+    }
 }

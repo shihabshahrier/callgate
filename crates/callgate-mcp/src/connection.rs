@@ -325,7 +325,16 @@ impl Server {
         // its `timeout`. The code `timeout` is a call's.
         let started = match tokio::time::timeout(limit, connecting).await {
             Ok(started) => started,
-            Err(_) => Err(DispatchError::start_timed_out(self.name(), limit)),
+            Err(_) => {
+                // An SSE event held for the start's request did not come
+                // again in its time (#453).
+                oversized.count_held();
+                Err(DispatchError::start_timed_out(
+                    self.name(),
+                    limit,
+                    oversized.unreadable_lines(),
+                ))
+            }
         };
         match started {
             Ok((client, group)) => {
@@ -653,6 +662,7 @@ async fn connect(
                 config.lists.clone(),
                 Arc::clone(&refused),
                 session,
+                Arc::clone(&transport_config.retry_config),
             )
             .map_err(|error| {
                 unavailable(name, format!("could not set up the HTTP client: {error}"))

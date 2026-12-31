@@ -26,7 +26,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::connection::SECRET_PREFIX;
 use crate::connection::{Health, Lease, Revision, SESSION_ENDED, Server, Start};
-use crate::error::{DispatchError, service_error, timed_out};
+use crate::error::{DispatchError, service_error, timed_out_after};
 use crate::line::{Ended, Oversized};
 use crate::listing::{ListingLimits, Over, Tally};
 use crate::progress::{Forward, ProgressSink, Routes};
@@ -64,6 +64,9 @@ pub struct Answer {
     /// resource, prompt or completion method, and drops a server's
     /// notifications of them.
     pub not_passed_on: Vec<&'static str>,
+    /// How many lines the server wrote that callgate could not read and
+    /// tied to no request, from its start to the end of the listing (#453).
+    pub unreadable_lines: u64,
 }
 
 /// The capabilities a server can declare that callgate does not pass on to
@@ -298,11 +301,13 @@ impl Dispatcher {
             let params = cursor
                 .take()
                 .map(|cursor| PaginatedRequestParams::default().with_cursor(Some(cursor)));
+            let out = Outgoing::new(&lease.oversized);
             let page = request(
                 server,
                 server.timeout(),
                 redactor.as_deref(),
-                list_page(&lease.peer, &lease.oversized, params),
+                &out,
+                list_page(&lease.peer, &out, params),
             )
             .await?
             .map_err(|ended| match ended {
@@ -312,6 +317,7 @@ impl Dispatcher {
                 Ended::Refused(refusal) => {
                     refused_answer(server.name(), &refusal, redactor.as_deref())
                 }
+                Ended::Unreadable => DispatchError::unreadable(server.name()),
             })?;
             let Page {
                 page,
@@ -545,7 +551,7 @@ impl Dispatcher {
         crate::boxed(|| self.post(server, lease, again, left, progress, None))
             .await
             .map_err(|error| match error.code() {
-                "timeout" => timed_out(server_name, timeout).into(),
+                "timeout" => timed_out_after(server_name, timeout, error.unreadable_lines()).into(),
                 _ => error.into(),
             })
     }
@@ -618,13 +624,16 @@ impl Dispatcher {
             Ended::NotAllowed(url) => DispatchError::not_allowed(server_name, &url),
             Ended::Redirected(status) => DispatchError::redirected(server_name, status),
             Ended::Refused(refusal) => refused_answer(server_name, &refusal, redactor.as_deref()),
+            Ended::Unreadable => DispatchError::unreadable(server_name),
         };
+        let out = Outgoing::new(&lease.oversized);
         let response = match progress {
             None => request(
                 server,
                 timeout,
                 redactor.as_deref(),
-                call_once(&lease.peer, &lease.oversized, params, sent),
+                &out,
+                call_once(&lease.peer, &out, params, sent),
             )
             .await?
             .map_err(ended)?,
@@ -638,7 +647,7 @@ impl Dispatcher {
                 let followed = call_followed(
                     &lease.peer,
                     &lease.routes,
-                    &lease.oversized,
+                    &out,
                     params,
                     sink,
                     redactor.as_deref(),
@@ -646,7 +655,7 @@ impl Dispatcher {
                 );
                 // Boxed (#783): every call's future holds it otherwise.
                 let (response, dropped) =
-                    crate::boxed(|| request(server, timeout, redactor.as_deref(), followed))
+                    crate::boxed(|| request(server, timeout, redactor.as_deref(), &out, followed))
                         .await?
                         .map_err(ended)?;
                 if dropped > 0 {
@@ -689,7 +698,7 @@ impl Dispatcher {
     /// (#381). Each step is bounded by the server's timeout.
     pub async fn probe(&self, name: &str) -> Result<Answer, DispatchError> {
         let server = self.server(name)?;
-        let (revision, not_passed_on) = {
+        let (revision, not_passed_on, oversized) = {
             let lease = self.lease(server).await?;
             let info = lease.peer.peer_info();
             (
@@ -698,6 +707,7 @@ impl Dispatcher {
                 info.as_ref()
                     .map(|info| not_passed_on(&info.capabilities))
                     .unwrap_or_default(),
+                Arc::clone(&lease.oversized),
             )
         };
         let began = std::time::Instant::now();
@@ -709,6 +719,7 @@ impl Dispatcher {
             listed: tools,
             ttl,
             not_passed_on,
+            unreadable_lines: oversized.unreadable_lines(),
         })
     }
 
@@ -945,12 +956,15 @@ fn answered(revision: Option<Revision>, mut result: CallToolResult) -> CallToolR
 async fn call_followed(
     peer: &Peer<RoleClient>,
     routes: &Arc<Routes>,
-    oversized: &Oversized,
+    out: &Outgoing<'_>,
     params: CallToolRequestParams,
     sink: &dyn ProgressSink,
     redactor: Option<&dyn LineRedactor>,
     sent: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<Result<(CallToolResponse, u64), Ended>, ServiceError> {
+    // Before the send: a line that comes once it is out is counted for it
+    // (#453; point 1 of the architect's 8245698866 on #782).
+    out.sending();
     let handle = peer
         .send_request_with_option(
             ClientRequest::CallToolRequest(CallToolRequest::new(params)),
@@ -969,7 +983,7 @@ async fn call_followed(
     let id = handle.id.clone();
     let answer = handle.await_response();
     tokio::pin!(answer);
-    let too_large = oversized.answered(&id);
+    let too_large = out.oversized.answered(&id);
     tokio::pin!(too_large);
     let answer = loop {
         tokio::select! {
@@ -1005,10 +1019,13 @@ fn call_response(answer: ServerResult) -> Result<CallToolResponse, ServiceError>
 /// its redirect refused (CON-006).
 async fn call_once(
     peer: &Peer<RoleClient>,
-    oversized: &Oversized,
+    out: &Outgoing<'_>,
     params: CallToolRequestParams,
     sent: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<Result<CallToolResponse, Ended>, ServiceError> {
+    // Before the send: a line that comes once it is out is counted for it
+    // (#453; point 1 of the architect's 8245698866 on #782).
+    out.sending();
     let handle = peer
         .send_request_with_option(
             ClientRequest::CallToolRequest(CallToolRequest::new(params)),
@@ -1026,7 +1043,7 @@ async fn call_once(
     let id = handle.id.clone();
     let answer = tokio::select! {
         biased;
-        why = oversized.answered(&id) => return Ok(Err(why)),
+        why = out.oversized.answered(&id) => return Ok(Err(why)),
         answer = handle.await_response() => answer,
     };
     abandoned.id = None;
@@ -1205,7 +1222,7 @@ enum Sign {
 /// its redirect refused (CON-006).
 async fn list_page(
     peer: &Peer<RoleClient>,
-    oversized: &Oversized,
+    out: &Outgoing<'_>,
     params: Option<PaginatedRequestParams>,
 ) -> Result<Result<Page, Ended>, ServiceError> {
     let request = ListToolsRequest {
@@ -1213,6 +1230,9 @@ async fn list_page(
         params,
         extensions: Default::default(),
     };
+    // Before the send: a line that comes once it is out is counted for it
+    // (#453; point 1 of the architect's 8245698866 on #782).
+    out.sending();
     let handle = peer
         .send_request_with_option(
             ClientRequest::ListToolsRequest(request),
@@ -1231,13 +1251,13 @@ async fn list_page(
         // The server answered over the bound, and the answer was dropped.
         // rmcp may still hold the request: `abandoned`'s cancellation lets
         // it go (the server, which answered, ignores it).
-        why = oversized.answered(&id) => return Ok(Err(why)),
+        why = out.oversized.answered(&id) => return Ok(Err(why)),
         answer = handle.await_response() => answer,
     };
     abandoned.id = None;
     // rmcp reads `cacheScope: ""` as none; the transport saw it (C4 (d) of
     // the review of #275), and it is warned of as any other bad scope.
-    let empty_scope = oversized.take_empty_cache_scope(&id);
+    let empty_scope = out.oversized.take_empty_cache_scope(&id);
     page_of(answer?)
         .map(|mut page| {
             page.cache_scope_invalid |= empty_scope;
@@ -1270,17 +1290,56 @@ impl Drop for Abandoned {
     }
 }
 
+/// What one request the dispatcher sends to a server carries (#453): its
+/// connection's record of the requests its transport ended, and the
+/// connection's count of the lines it could not read just before the send,
+/// so a `timeout` says how many came in the request's time. The request is
+/// known to the line reader from when the transport takes it to send, before
+/// its first byte is written (`Oversized::sending`), since its id is known
+/// only once rmcp has numbered it (point 1 of the architect's 8245698866 on
+/// #782).
+#[derive(Debug)]
+struct Outgoing<'o> {
+    oversized: &'o Oversized,
+    mark: std::sync::OnceLock<u64>,
+}
+
+impl<'o> Outgoing<'o> {
+    fn new(oversized: &'o Oversized) -> Self {
+        Self {
+            oversized,
+            mark: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The request is about to be sent.
+    fn sending(&self) {
+        let _ = self.mark.set(self.oversized.unreadable_lines());
+    }
+
+    /// The lines that came since just before it was sent: none when it was
+    /// not.
+    fn lines_since(&self) -> u64 {
+        self.mark.get().map_or(0, |at| {
+            self.oversized.unreadable_lines().saturating_sub(*at)
+        })
+    }
+}
+
 /// One request to `server`, bounded by `timeout`: its own timeout, or a
-/// shorter bound the call carries.
+/// shorter bound the call carries. A request that times out says how many
+/// lines its connection could not read from just before its send to its end
+/// (`out`; #453).
 async fn request<T>(
     server: &Server,
     timeout: Duration,
     redactor: Option<&dyn LineRedactor>,
+    out: &Outgoing<'_>,
     request: impl Future<Output = Result<T, ServiceError>>,
 ) -> Result<T, DispatchError> {
     match tokio::time::timeout(timeout, request).await {
         Ok(result) => result.map_err(|error| service_error(server.name(), error, redactor)),
-        Err(_) => Err(timed_out(server.name(), timeout)),
+        Err(_) => Err(timed_out_after(server.name(), timeout, out.lines_since())),
     }
 }
 

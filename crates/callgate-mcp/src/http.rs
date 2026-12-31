@@ -27,8 +27,9 @@ use futures_util::stream::BoxStream;
 use http::header::{ACCEPT, CONTENT_TYPE, RETRY_AFTER, WWW_AUTHENTICATE};
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use rmcp::model::{
-    ClientJsonRpcMessage, ClientRequest, ErrorData, JsonRpcMessage, ServerJsonRpcMessage,
+    ClientJsonRpcMessage, ClientRequest, ErrorData, JsonRpcMessage, RequestId, ServerJsonRpcMessage,
 };
+use rmcp::transport::common::client_side_sse::SseRetryPolicy;
 use rmcp::transport::common::http_header::{
     EVENT_STREAM_MIME_TYPE, HEADER_LAST_EVENT_ID, HEADER_MCP_PROTOCOL_VERSION, HEADER_SESSION_ID,
     JSON_MIME_TYPE,
@@ -106,6 +107,9 @@ pub(crate) struct BoundedHttp {
     server: Arc<str>,
     oversized: Arc<Oversized>,
     session: Arc<Session>,
+    /// rmcp's retry policy for SSE responses, by which it asks for a
+    /// response's events again (#453).
+    retry: Arc<dyn SseRetryPolicy>,
 }
 
 /// Whether the server ended a connection's session (CON-005, #787): it
@@ -155,13 +159,15 @@ impl BoundedHttp {
     /// request), and same-origin 307 and 308 redirects only; with `lists`,
     /// only to a URL they admit for the server, a refusal recorded in
     /// `refused` (CON-006). `session` is told when the server ends the
-    /// connection's session.
+    /// connection's session. `retry`: the retry policy rmcp's transport asks for
+    /// SSE events again by.
     pub(crate) fn new(
         server: &str,
         oversized: Arc<Oversized>,
         lists: Option<Arc<ServerLists>>,
         refused: Arc<Refused>,
         session: Arc<Session>,
+        retry: Arc<dyn SseRetryPolicy>,
     ) -> Result<Self, reqwest::Error> {
         let made = crate::roots::HttpClient::build(|| {
             reqwest::Client::builder()
@@ -178,6 +184,7 @@ impl BoundedHttp {
             server: server.into(),
             oversized,
             session,
+            retry,
         })
     }
 
@@ -245,9 +252,20 @@ impl BoundedHttp {
         }
     }
 
-    /// The SSE events of `response`, each bounded.
-    fn events(&self, response: reqwest::Response) -> BoxStream<'static, Result<Sse, SseError>> {
-        let events = Events::new(&self.server, self.oversized.clone());
+    /// The SSE events of `response`, each bounded: the response to the POST
+    /// of `request`, or the one rmcp asked for again from event id `from`
+    /// (#453).
+    fn events(
+        &self,
+        response: reqwest::Response,
+        request: Option<RequestId>,
+        from: Option<String>,
+    ) -> BoxStream<'static, Result<Sse, SseError>> {
+        let events = Events::new(&self.server, self.oversized.clone()).resuming(
+            Arc::clone(&self.retry),
+            request,
+            from,
+        );
         fused_events(response.bytes_stream(), events)
     }
 }
@@ -296,7 +314,17 @@ fn fused_events<E>(
 where
     E: std::error::Error + Send + Sync + 'static,
 {
-    SseStream::from_bytes_stream(Bounded::new(bytes, events))
+    fused(SseStream::from_bytes_stream(Bounded::new(bytes, events)))
+}
+
+/// `events`, which yield nothing more after their first error ([`fused_events`]).
+/// Since #453 [`Events`] drops an event `sse-stream` cannot read before
+/// `sse-stream` sees it; the fuse stays, so the guarantee does not rest on
+/// that either.
+fn fused(
+    events: impl futures_util::Stream<Item = Result<Sse, SseError>> + Send + 'static,
+) -> BoxStream<'static, Result<Sse, SseError>> {
+    events
         .scan(false, |failed, event| {
             if *failed {
                 return std::future::ready(None);
@@ -710,8 +738,12 @@ impl StreamableHttpClient for BoundedHttp {
             )));
         }
         if starts_with(content_type.as_ref(), EVENT_STREAM_MIME_TYPE) {
+            let request = match &message {
+                JsonRpcMessage::Request(request) => Some(request.id.clone()),
+                _ => None,
+            };
             return Ok(StreamableHttpPostResponse::Sse(
-                self.events(response),
+                self.events(response, request, None),
                 new_session,
             ));
         }
@@ -808,7 +840,7 @@ impl StreamableHttpClient for BoundedHttp {
         if let Some(session_id) = session_id {
             request = request.header(HEADER_SESSION_ID, session_id.as_ref());
         }
-        if let Some(last_event_id) = last_event_id {
+        if let Some(last_event_id) = &last_event_id {
             request = request.header(HEADER_LAST_EVENT_ID, last_event_id);
         }
         if let Some(token) = auth_token {
@@ -837,7 +869,7 @@ impl StreamableHttpClient for BoundedHttp {
                 content_type.map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned()),
             ));
         }
-        Ok(self.events(response))
+        Ok(self.events(response, None, last_event_id))
     }
 }
 
@@ -846,12 +878,25 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
+    /// rmcp's retry policy for SSE responses, as callgate's transport has
+    /// it.
+    fn default_retry() -> Arc<dyn SseRetryPolicy> {
+        rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(
+            "http://127.0.0.1:1/mcp",
+        )
+        .retry_config
+    }
+
     /// Finding 4 of the architect's re-review of #339: after `sse-stream`'s
     /// first error the stream yields nothing more, so no reader is ever
     /// handed the data of two events joined. The input is the architect's:
     /// a field line `sse-stream` fails on inside an event whose data goes on
     /// in the next one; read past the error, the two join into a message
-    /// with a repeated key. Every split of it into two chunks too.
+    /// with a repeated key. Every split of it into two chunks too. Since
+    /// #453, [`Events`] drops an event `sse-stream` cannot read before
+    /// `sse-stream` sees it, so the fuse is tested on `sse-stream`'s own
+    /// reading of the input ([`fused`]), and the input through [`Events`]
+    /// hands no reader anything of it either.
     #[tokio::test]
     async fn tru_003_the_sse_stream_ends_at_its_first_error() {
         let stream = concat!(
@@ -870,11 +915,27 @@ mod tests {
                     .filter(|chunk| !chunk.is_empty())
                     .map(|chunk| Ok(bytes::Bytes::copy_from_slice(chunk)))
                     .collect();
+            let raw: Vec<Result<bytes::Bytes, std::io::Error>> = chunks
+                .iter()
+                .map(|chunk| Ok(chunk.as_ref().expect("bytes").clone()))
+                .collect();
+            let read: Vec<Result<Sse, SseError>> = fused(SseStream::from_bytes_stream(
+                futures_util::stream::iter(raw),
+            ))
+            .collect()
+            .await;
             let events = Events::new("web", Arc::new(Oversized::default()));
-            let read: Vec<Result<Sse, SseError>> =
+            let through: Vec<Result<Sse, SseError>> =
                 fused_events(futures_util::stream::iter(chunks), events)
                     .collect()
                     .await;
+            for event in &through {
+                let data = event
+                    .as_ref()
+                    .map(|event| event.data.as_deref().unwrap_or_default())
+                    .unwrap_or_default();
+                assert!(!data.contains("evil"), "cut {cut}: handed {data:?}");
+            }
             if let Some(at) = read.iter().position(Result::is_err) {
                 errors += 1;
                 assert_eq!(
@@ -927,6 +988,7 @@ mod tests {
             None,
             Arc::default(),
             Arc::default(),
+            default_retry(),
         )
         .expect("client");
         let notice: ClientJsonRpcMessage = serde_json::from_value(serde_json::json!(
@@ -983,6 +1045,7 @@ mod tests {
                 None,
                 Arc::default(),
                 Arc::default(),
+                default_retry(),
             )
             .expect("client");
             let request: ClientJsonRpcMessage = serde_json::from_value(serde_json::json!(
@@ -1017,5 +1080,73 @@ mod tests {
         );
         assert_eq!(scope("Bearer realm=x"), None);
         assert_eq!(scope("Bearer scope="), None);
+    }
+
+    /// #453, criterion 5 of the architect's 8013890575, as it is: a JSON
+    /// answer body that does not parse fails its request at once, before
+    /// any timeout, as an answer the server sent that is not a JSON-RPC
+    /// message (`server_unavailable` once the dispatcher has it). It is not
+    /// dropped and does not wait. The SSE events of an answer are
+    /// `sse::tests::tru_002_an_sse_event_callgate_cannot_read_ends_its_request_or_is_counted`.
+    #[tokio::test]
+    async fn tru_002_a_json_answer_body_that_does_not_parse_fails_its_request_at_once() {
+        for body in [
+            &b"{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"a\":\"caf\xe9\"}}"[..],
+            b"{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"tools\":[",
+            b"{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":tools}",
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listen");
+            let url = format!("http://{}/mcp", listener.local_addr().expect("address"));
+            let body = body.to_vec();
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut chunk).await.expect("read");
+                    if n == 0 {
+                        break;
+                    }
+                    head.extend_from_slice(&chunk[..n]);
+                }
+                let mut answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\n\r\n",
+                    body.len()
+                )
+                .into_bytes();
+                answer.extend_from_slice(&body);
+                let _ = stream.write_all(&answer).await;
+            });
+            let client = BoundedHttp::new(
+                "web",
+                Arc::new(Oversized::default()),
+                None,
+                Arc::new(Refused::default()),
+                Arc::default(),
+                default_retry(),
+            )
+            .expect("client");
+            let request: ClientJsonRpcMessage = serde_json::from_value(serde_json::json!(
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/list"}
+            ))
+            .expect("a request");
+            let answer = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                client.post_message(url.into(), request, None, None, HashMap::new()),
+            )
+            .await
+            .expect("at once");
+            assert!(
+                matches!(
+                    answer,
+                    Err(StreamableHttpError::UnexpectedServerResponse(ref text))
+                        if text.starts_with("the answer is not a JSON-RPC message")
+                ),
+                "{answer:?}"
+            );
+        }
     }
 }

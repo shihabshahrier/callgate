@@ -160,6 +160,19 @@ fn refused(entries: &[Entry]) -> bool {
 
 #[async_trait]
 impl Store for Refusing {
+    /// It keeps no suspended runs.
+    async fn append_held(
+        &self,
+        _run_id: &str,
+        _entries: &[callgate_journal::Entry],
+        _results: &[callgate_journal::SealedResult],
+        _own: &callgate_journal::OwnRow,
+    ) -> Result<bool, callgate_journal::StoreError> {
+        Err(callgate_journal::StoreError::new(
+            "this store keeps no suspended runs",
+        ))
+    }
+
     async fn append(&self, entries: &[Entry]) -> Result<(), StoreError> {
         if refused(entries) {
             return Err(StoreError::new("disk I/O error"));

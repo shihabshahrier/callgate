@@ -84,6 +84,9 @@ pub(crate) struct Shaped {
     pub(crate) result: CallToolResult,
     /// `{"handle", "total_bytes", "returned_bytes"}` when it was cut.
     pub(crate) truncated: Option<Value>,
+    /// `{"depth", "limit"}` when its value nests deeper than a script is
+    /// given (EXE-001, #788).
+    pub(crate) too_deep: Option<Value>,
 }
 
 impl Shaped {
@@ -92,6 +95,18 @@ impl Shaped {
         Self {
             result,
             truncated: None,
+            too_deep: None,
+        }
+    }
+
+    /// `result`, whose value nests `depth` levels, deeper than a script is
+    /// given ([`callgate_proto::MAX_VALUE_DEPTH`], #788): its script gets an
+    /// error in its place, and the journal's record says why.
+    pub(crate) fn too_deep(result: CallToolResult, depth: usize) -> Self {
+        Self {
+            result,
+            truncated: None,
+            too_deep: Some(json!({"depth": depth, "limit": callgate_proto::MAX_VALUE_DEPTH})),
         }
     }
 
@@ -106,6 +121,7 @@ impl Shaped {
         Self {
             result,
             truncated: Some(truncated),
+            too_deep: None,
         }
     }
 }

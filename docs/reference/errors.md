@@ -615,7 +615,7 @@ A call a script makes once `serve`'s stop has shut its servers down (#383) is `s
 server_unavailable: The call to `svc__ping` was not made: callgate is stopping. Its servers are stopped, so nothing was sent. Try again once callgate is running again.
 ```
 
-A server that does not finish starting within its `timeout` is one of these too (#477), whether callgate starts it (stdio) or connects to it (HTTP). The reason says that the server did not answer within the limit, in seconds, when callgate started or connected to it, and names the setting (`timeout` in its config); nothing the server wrote is in it:
+A server that does not finish starting within its `timeout` is one of these too (#477), whether callgate starts it (stdio) or connects to it (HTTP). The reason says that the server did not answer within the limit, in seconds, when callgate started or connected to it, and names the setting (`timeout` in its config); nothing the server wrote is in it. When the server wrote lines callgate could not read in that time (an answer to `initialize` among them, maybe; #453), the reason adds how many: "In that time the server wrote 2 lines callgate could not read (not JSON, cut short, or a byte that is not UTF-8); its answer may have been one of them." With none, it is as here:
 
 ```text
 server_unavailable: The call to `mute.ping` failed: server `mute` is unavailable. The server did not answer within 1 s when callgate started or connected to it (`timeout` in its config). The call may or may not have taken effect; check before you repeat it.
@@ -653,6 +653,12 @@ The tool's server did not answer the call within its `timeout`. (A server that d
 timeout: The call to `repo__list_issues` failed: server `repo` did not answer in time. Each request to a server has a time limit (`timeout` in its config). The call may or may not have taken effect; check before you repeat it.
 ```
 
+A server can write lines callgate cannot read and can tie to no call: not JSON, cut short, or a byte that is not UTF-8, with no `id` read before the line breaks (a log line on a stdio server's stdout, say; data.md, "A line callgate cannot read"; #453). Such a line is dropped and counted. When some arrived between the call's send and its end, its answer may have been one of them: `details` is `{"server", "unreadable_lines": n}`, the lines that arrived in that time, and the reason says so. Nothing of the lines is in the text or the details. A `timeout` with no such line has no `details`, as above.
+
+```text
+timeout: The call to `svc__bomb` failed: server `svc` did not answer in time. Each request to a server has a time limit (`timeout` in its config). While the call waited, the server wrote a line callgate could not read (not JSON, cut short, or a byte that is not UTF-8), which may have been its answer. The call may or may not have taken effect; check before you repeat it.
+```
+
 ### protocol_error
 
 The tool's server answered with a JSON-RPC error, or broke the protocol. The reason is the server's own message, redacted (CRD-003) and then cut to at most 500 characters, so a cut never leaves part of a secret (#133). An answer that repeats a key in one of its objects, at any depth, breaks the protocol too: it reads two ways, so callgate refuses it before reading it, and the reason names the key, redacted, escaped and cut at 64 characters. So does an answer nested 128 deep or more, which serde_json cannot read, and one with an object that has a key serde_json keeps for itself (`$serde_json::private::…`; data.md, "One reading per message"; #336, #588).
@@ -663,6 +669,12 @@ protocol_error: The call to `svc__big` failed with a protocol error. Its answer 
 
 ```text
 protocol_error: The call to `repo__list_issues` failed with a protocol error. The server answered with error -32602: missing field `owner`. Check the arguments against the tool's input schema, then try again.
+```
+
+An answer that callgate cannot read breaks the protocol too (#453): a line that is not JSON, is cut short, or holds a byte that is not UTF-8, whose `id` callgate read whole before the line broke, with no `method` before it. The call fails at once, not after its `timeout`. The server answered, so it ran: the text says it may have acted and to check before the call is repeated, and does not give the advice to try again. It is callgate's own text, with nothing of the line in it. `details` is `{"server", "cause": "unreadable_answer"}` (data.md, "A line callgate cannot read").
+
+```text
+protocol_error: The call to `svc__bomb` failed with a protocol error. Server `svc` answered with a line callgate could not read (not JSON, cut short, or a byte that is not UTF-8), so its answer was dropped. The server answered, so it ran and may have acted; check before you repeat the call.
 ```
 
 ### unsupported_response
@@ -677,6 +689,12 @@ It is also the answer to a call whose answer from the server was over the 16 MiB
 
 ```text
 unsupported_response: The call to `docs__export` got an answer callgate cannot pass on. The answer is over the 16 MiB bound on one message. Use another tool, or ask for less (a narrower query or a smaller page).
+```
+
+A script also gets it for a call whose result nests deeper than a script is given, 60 levels of lists and objects (runtime.md, "How deep a value nests"; #788). The call was made and answered, and the run goes on: the script catches it as a `RuntimeError`. `details` is `{"cause": "result_too_deep", "depth", "limit"}`.
+
+```text
+unsupported_response: The call to `docs.tree` was made, and its result is one callgate cannot give a script. The result nests 61 levels of lists and objects, deeper than the 60 a script is given. Do not make the call again for the same result; ask the tool for less (a narrower query or a smaller page), or use another tool.
 ```
 
 ### credentials_unavailable

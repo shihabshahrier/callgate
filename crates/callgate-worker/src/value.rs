@@ -6,13 +6,18 @@
 //! set, bytes, a function, a non-finite float) is refused ([`json_form`],
 //! #113); in the final value, such a value leaves as its `repr()`.
 
+use callgate_proto::MAX_VALUE_DEPTH;
 use callgate_proto::private_key::private_name;
 use monty_types::{MontyObject, ObjectRef};
 use serde_json::{Map, Number, Value};
 
-/// Deepest nesting converted; deeper values become their `repr()`, so a
-/// self-referencing or very deep structure cannot exhaust the stack.
-const MAX_DEPTH: usize = 64;
+/// Whether `object`, `depth` lists, tuples and dicts deep, is a list, tuple
+/// or dict that would nest past [`MAX_VALUE_DEPTH`] (#788): the host reads
+/// no deeper value. It also bounds the walk, so a self-referencing or very
+/// deep structure cannot exhaust the stack.
+fn too_deep(object: ObjectRef<'_>, depth: usize) -> bool {
+    depth >= MAX_VALUE_DEPTH && matches!(object.type_name(), "list" | "tuple" | "dict")
+}
 
 /// `value` as a Monty object.
 pub(crate) fn to_monty(value: &Value) -> MontyObject {
@@ -47,15 +52,15 @@ fn number(n: &Number) -> MontyObject {
 
 /// `object` as JSON, if it has a JSON form: `None`, a `bool`, an `int`, a
 /// finite `float`, a `str`, and lists, tuples and dicts with `str` keys of
-/// those, at most [`MAX_DEPTH`] deep. Otherwise what it is, for a message:
-/// its type, or why it has no form.
+/// those, nested at most [`MAX_VALUE_DEPTH`] levels. Otherwise what it is,
+/// for a message: its type, or why it has no form.
 pub(crate) fn json_form(object: ObjectRef<'_>) -> Result<Value, String> {
     json_form_at(object, 0)
 }
 
 fn json_form_at(object: ObjectRef<'_>, depth: usize) -> Result<Value, String> {
-    if depth > MAX_DEPTH {
-        return Err(format!("nested deeper than {MAX_DEPTH} levels"));
+    if too_deep(object, depth) {
+        return Err(format!("nested deeper than {MAX_VALUE_DEPTH} levels"));
     }
     let type_name = object.type_name();
     let no_form = || Err(format!("a {type_name}"));
@@ -98,13 +103,15 @@ fn json_form_at(object: ObjectRef<'_>, depth: usize) -> Result<Value, String> {
     }
 }
 
-/// `object` as JSON.
+/// `object` as JSON, nested at most [`MAX_VALUE_DEPTH`] levels: a list,
+/// tuple or dict that would nest deeper is its `repr()`, as a value JSON
+/// cannot hold is.
 pub(crate) fn to_json(object: ObjectRef<'_>) -> Value {
     to_json_at(object, 0)
 }
 
 fn to_json_at(object: ObjectRef<'_>, depth: usize) -> Value {
-    if depth > MAX_DEPTH {
+    if too_deep(object, depth) {
         return Value::String(object.py_repr());
     }
     match object.type_name() {
@@ -211,6 +218,55 @@ mod tests {
             deep = MontyObject::list(vec![deep]);
         }
         refused(deep, "nested deeper");
+    }
+
+    /// `inner` inside `levels` lists.
+    fn listed(levels: usize, inner: MontyObject) -> MontyObject {
+        (0..levels).fold(inner, |object, _| MontyObject::list(vec![object]))
+    }
+
+    /// #788: an argument may nest [`MAX_VALUE_DEPTH`] levels, counted as
+    /// the host counts them, an empty list or dict included, and no more.
+    #[test]
+    fn exe_001_an_argument_nests_at_most_the_value_limit() {
+        let at = listed(MAX_VALUE_DEPTH, MontyObject::int(0));
+        let form = json_form(at.as_ref()).expect("at the limit");
+        assert_eq!(callgate_proto::value_depth(&form), MAX_VALUE_DEPTH);
+        let at_empty = listed(MAX_VALUE_DEPTH - 1, MontyObject::dict([]));
+        assert!(json_form(at_empty.as_ref()).is_ok());
+        let limit = MAX_VALUE_DEPTH.to_string();
+        for over in [
+            listed(MAX_VALUE_DEPTH + 1, MontyObject::int(0)),
+            listed(MAX_VALUE_DEPTH, MontyObject::list(vec![])),
+            listed(MAX_VALUE_DEPTH, MontyObject::dict([])),
+        ] {
+            let refused = json_form(over.as_ref()).expect_err("past the limit");
+            assert!(refused.contains(&limit), "{refused}");
+        }
+    }
+
+    /// #788: a final value's parts past [`MAX_VALUE_DEPTH`] leave as their
+    /// `repr()`, so a `done` is never past the protocol's limit.
+    #[test]
+    fn exe_001_a_final_values_parts_past_the_value_limit_leave_as_their_repr() {
+        let at = listed(MAX_VALUE_DEPTH, MontyObject::int(0));
+        let whole = to_json(at.as_ref());
+        assert_eq!(callgate_proto::value_depth(&whole), MAX_VALUE_DEPTH);
+        assert_eq!(whole, json_form(at.as_ref()).expect("at the limit"));
+        for (deeper, repr) in [(1, "[0]"), (4, "[[[[0]]]]")] {
+            let over = listed(MAX_VALUE_DEPTH + deeper, MontyObject::int(0));
+            let written = to_json(over.as_ref());
+            let mut expected = json!(repr);
+            for _ in 0..MAX_VALUE_DEPTH {
+                expected = json!([expected]);
+            }
+            assert_eq!(written, expected, "{deeper} past");
+        }
+        let empty = listed(MAX_VALUE_DEPTH, MontyObject::list(vec![]));
+        assert_eq!(
+            callgate_proto::value_depth(&to_json(empty.as_ref())),
+            MAX_VALUE_DEPTH
+        );
     }
 
     #[test]

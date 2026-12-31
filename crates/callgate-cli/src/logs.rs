@@ -10,6 +10,16 @@
 //! - `--json` writes one JSON object per line, with `ts`, `level`, `target`
 //!   and `message` at the top and the event's fields beside them; it is
 //!   never colored. Otherwise lines are text, colored per `--color`.
+//!   On a JSON line every value is redacted by the rule of all the JSON
+//!   callgate shows (`Redactor::redact_json`): a number that holds a secret
+//!   is the string of the secret's marker, so the line is still JSON. A list
+//!   or an object that a field prints stays one when only a number's value
+//!   shows the secret; with the secret in one of its numbers as written, it
+//!   is kept as one string with the marker in it (#774).
+//! - A secret that only the whole line holds, and no one value of it, is
+//!   redacted all the same, last, with its marker where it stood. A `--json`
+//!   line may then not parse: the secret comes before the line's shape
+//!   (#774).
 //! - Every message and field is redacted, with every secret value `serve`
 //!   has loaded, before it is escaped or serialized, so an escape cannot
 //!   hide a secret from the redactor (#187); and every line is redacted
@@ -262,7 +272,15 @@ impl<'r> Fields<'r> {
         }
     }
 
-    fn put(&mut self, field: &Field, value: Value) {
+    /// Keeps `value`, whatever its kind, redacted by the rule of all the
+    /// JSON callgate shows: a number that holds a secret, on its own or in
+    /// an array or object, and a string that is wholly such a number, is the
+    /// string of the secret's marker (#774). An array or object is one here
+    /// only if `record_debug` could still read it as JSON: with the secret
+    /// in one of its numbers as written, it comes as one string that holds
+    /// the marker.
+    fn put(&mut self, field: &Field, value: &Value) {
+        let value = self.redaction.redact_json(value);
         if field.name() == "message" {
             self.message = Some(match value {
                 Value::String(text) => text,
@@ -276,40 +294,38 @@ impl<'r> Fields<'r> {
 
 impl Visit for Fields<'_> {
     fn record_str(&mut self, field: &Field, value: &str) {
-        let text = self.redaction.redact(value);
-        self.put(field, Value::String(text));
+        self.put(field, &Value::from(value));
     }
 
     fn record_u64(&mut self, field: &Field, value: u64) {
-        self.put(field, Value::from(value));
+        self.put(field, &Value::from(value));
     }
 
     fn record_i64(&mut self, field: &Field, value: i64) {
-        self.put(field, Value::from(value));
+        self.put(field, &Value::from(value));
     }
 
     fn record_bool(&mut self, field: &Field, value: bool) {
-        self.put(field, Value::Bool(value));
+        self.put(field, &Value::Bool(value));
     }
 
     fn record_f64(&mut self, field: &Field, value: f64) {
-        self.put(
-            field,
-            serde_json::Number::from_f64(value).map_or(Value::Null, Value::Number),
-        );
+        let number = serde_json::Number::from_f64(value).map_or(Value::Null, Value::Number);
+        self.put(field, &number);
     }
 
     /// A value given with `?` or `%`. One that prints as a JSON array or
     /// object (a list of rule ids) is kept as JSON, unless it holds
     /// a key serde_json keeps for itself: that can log another value than it
-    /// prints (#588).
+    /// prints (#588). The text is redacted before it is read as JSON: a
+    /// secret that is JSON itself would not be found once read.
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
         let text = self.redaction.redact(&format!("{value:?}"));
         let json = ((text.starts_with('[') || text.starts_with('{'))
             && callgate_proto::private_key::private_key(text.as_bytes()).is_none())
         .then(|| serde_json::from_str::<Value>(&text).ok())
         .flatten();
-        self.put(field, json.unwrap_or(Value::String(text)));
+        self.put(field, &json.unwrap_or(Value::String(text)));
     }
 }
 

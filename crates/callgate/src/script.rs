@@ -48,7 +48,9 @@ use callgate_policy::Caller;
 use callgate_proto::errors::{ErrorCode, ModelError};
 use callgate_proto::text::{redact_and_cut_bytes, redact_and_cut_chars};
 use callgate_proto::typecheck::CheckRequest;
-use callgate_proto::{FailureKind, Language, Limits, MAX_SCRIPT_BYTES, Position, Stream};
+use callgate_proto::{
+    FailureKind, Language, Limits, MAX_SCRIPT_BYTES, MAX_VALUE_DEPTH, Position, Stream, value_depth,
+};
 use rmcp::model::{CallToolResult, ContentBlock, Tool};
 use serde_json::{Map, Value, json};
 
@@ -57,8 +59,8 @@ use crate::approvals::{
 };
 use crate::calls::{
     Begun, CallEnd, Calls, ClaimToken, Dispatch, Failing, LOCAL_USER, NOT_SENT, OnRecord, Printed,
-    Ready, Resolved, Shaper, Started, counts_as_denial, dispatch_error, quarantined_tool,
-    too_many_denials, unknown_tool,
+    Ready, Resolved, Shaper, Started, counts_as_denial, dispatch_error, is_result_too_deep,
+    quarantined_tool, result_too_deep, too_many_denials, unknown_tool,
 };
 use crate::config::ExecuteLimits;
 use crate::given_once::{Rebuilt, WaitedFor};
@@ -521,13 +523,32 @@ impl Scripts {
             .start_script(code, self.limits.wall_ms, skipped, facts, from)
             .await;
         task.named(&run_id);
+        // The live run's own work, whatever this process does for the run
+        // beside it: once stored, its records need its own row (#544).
+        let runner = calls.journal().claimer(&run_id);
+        let live = self.run_started(calls, &run_id, code, (tools, facts), previewing, from);
+        calls.journal().as_runner(&runner, live).await
+    }
+
+    /// Script `code`'s run `run_id` from its start to its answer, with the
+    /// tools and replay facts it started with; `previewing`, whether its
+    /// plan is decided first.
+    async fn run_started(
+        &self,
+        calls: &Calls,
+        run_id: &str,
+        code: &str,
+        (tools, facts): (ScriptTools, ReplayFacts),
+        previewing: bool,
+        from: &CallContext,
+    ) -> CallToolResult {
         // APP-008: a conversation past `denials_per_conversation` starts no
         // script; it is refused before any worker is used, with its run
         // record, before the pool is started (F7 of the design review of
         // #291): a pool that cannot start does not hide the refusal. A
         // pool that cannot start fails the run before its plan preview, so
         // nobody is asked about a script no worker can run.
-        if let Some(refused) = calls.refused_script(&run_id).await {
+        if let Some(refused) = calls.refused_script(run_id).await {
             return refused;
         }
         let pool = match self.pool().await {
@@ -537,8 +558,8 @@ impl Scripts {
                 let answer = error_result(&error);
                 return calls
                     .finish_script(
-                        &run_id,
-                        calls.claim_of(&run_id),
+                        run_id,
+                        calls.claim_of(run_id),
                         RunEnd::Failed,
                         &answer,
                         None,
@@ -550,28 +571,28 @@ impl Scripts {
             }
         };
         calls
-            .record_stubs(&run_id, &tools.stubs, &tools.names, &tools.parameters)
+            .record_stubs(run_id, &tools.stubs, &tools.names, &tools.parameters)
             .await;
         // EXE-005: the script is checked against the stubs it runs with.
         let check = self.check_request(calls, code, &tools).await;
-        let (request, listing) = self.request(&run_id, code, tools, facts);
+        let (request, listing) = self.request(run_id, code, tools, facts);
         let mut snapshot = self.snapshot(calls, &request, code, from);
         // A run stored while it waited for its plan (#397) keeps its row,
         // and its answer is kept on it. Its start took its claim on what
         // this process keeps for it (C of the architect's review of #396 at
         // `d3c445c1`).
         let stored = RowHold::new();
-        if let Some(claim) = calls.claim_of(&run_id) {
+        if let Some(claim) = calls.claim_of(run_id) {
             stored.set_claim(claim);
         }
         let plan = if previewing {
             // It runs here while its plan waits too (#630), so no sweep or
             // resume of this process takes it, however late its wait ends.
-            let running = self.suspensions.as_deref().map(|s| s.running_here(&run_id));
+            let running = self.suspensions.as_deref().map(|s| s.running_here(run_id));
             match crate::stack::boxed(|| {
                 self.preview(
                     calls,
-                    &run_id,
+                    run_id,
                     code,
                     check.as_ref(),
                     from,
@@ -590,7 +611,7 @@ impl Scripts {
                 // A run it leaves stored is given back before its client is
                 // told: the next continuation takes it at once.
                 Err(answer) => {
-                    self.release_run(calls, &run_id, &stored, running).await;
+                    self.release_run(calls, run_id, &stored, running).await;
                     return answer;
                 }
             }
@@ -599,14 +620,14 @@ impl Scripts {
             // `analyzing` as with a preview (criterion 8 of EXE-005; E2 of
             // the architect's review of #251).
             let journal = calls.journal();
-            journal.run_state(&run_id, RunStateKind::Analyzing).await;
-            if let Err(error) = self.type_check(calls, &run_id, check.as_ref(), from).await {
+            journal.run_state(run_id, RunStateKind::Analyzing).await;
+            if let Err(error) = self.type_check(calls, run_id, check.as_ref(), from).await {
                 let answer = error_result(&error);
                 return calls
-                    .refuse_script(&run_id, stored.claim(), RunEnd::Failed, &answer)
+                    .refuse_script(run_id, stored.claim(), RunEnd::Failed, &answer)
                     .await;
             }
-            journal.run_state(&run_id, RunStateKind::Running).await;
+            journal.run_state(run_id, RunStateKind::Running).await;
             None
         };
         if let Some(snapshot) = &mut snapshot {
@@ -618,7 +639,7 @@ impl Scripts {
             listing,
             stored,
         };
-        crate::stack::boxed(|| self.execute_prepared(calls, pool, &run_id, prepared, from)).await
+        crate::stack::boxed(|| self.execute_prepared(calls, pool, run_id, prepared, from)).await
     }
 
     /// The request that runs script `code` as run `run_id` with `tools`
@@ -1017,6 +1038,23 @@ impl Scripts {
     /// chain does not verify runs nothing.
     #[allow(clippy::too_many_arguments)]
     async fn run_planned(
+        &self,
+        calls: &Calls,
+        pool: WorkerPool,
+        run_id: &str,
+        approval_id: &str,
+        code: &str,
+        from: &CallContext,
+    ) -> CallToolResult {
+        // The retry is a runner of its own (#544).
+        let runner = calls.journal().claimer(run_id);
+        let retried = self.run_planned_here(calls, pool, run_id, approval_id, code, from);
+        calls.journal().as_runner(&runner, retried).await
+    }
+
+    /// [`run_planned`](Self::run_planned), in its runner's scope.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_planned_here(
         &self,
         calls: &Calls,
         pool: WorkerPool,
@@ -1573,13 +1611,11 @@ impl Scripts {
         // A one-call run needs no worker (#390).
         if one_call {
             return match take(calls, suspensions, &row, from).await {
-                Ok(Taken { row, claimer, .. }) => {
-                    let answer = crate::stack::boxed(|| {
-                        calls.send_claimed(suspensions, row, from, None, shaper)
+                Ok(taken) => {
+                    crate::stack::boxed(|| {
+                        calls.send_claimed(suspensions, taken, from, None, shaper)
                     })
-                    .await;
-                    drop(claimer);
-                    answer
+                    .await
                 }
                 Err(answer) => answer,
             };
@@ -1794,18 +1830,30 @@ impl Scripts {
         let (taken, pool) = match claimed {
             // A one-call run (#390), claimed by a `requestState` retry: its
             // call is decided again and sent, with no worker.
-            Claimed::Call(Taken { row, claimer, .. }) => {
-                let answer = crate::stack::boxed(|| {
-                    calls.send_claimed(suspensions, row, from, None, shaper)
+            Claimed::Call(taken) => {
+                return crate::stack::boxed(|| {
+                    calls.send_claimed(suspensions, taken, from, None, shaper)
                 })
                 .await;
-                drop(claimer);
-                return answer;
             }
             Claimed::Script { taken, pool } => (taken, pool),
         };
-        // `claimer` is dropped as this returns: nothing is journaled for the
-        // run then.
+        // Its claimer's work to the last record (#544); nothing is journaled
+        // for the run once this returns.
+        let claimer = taken.claimer.clone();
+        let replayed = self.replay_taken(calls, suspensions, taken, pool, from);
+        calls.journal().as_runner(&claimer, replayed).await
+    }
+
+    /// [`replay`](Self::replay) of a script's run, in its claimer's scope.
+    async fn replay_taken(
+        &self,
+        calls: &Calls,
+        suspensions: &Suspensions,
+        taken: Taken,
+        pool: Result<WorkerPool, ModelError>,
+        from: &CallContext,
+    ) -> CallToolResult {
         let Taken {
             row,
             again,
@@ -4407,11 +4455,28 @@ async fn unjoinable(
         );
         return error_result(&join_unavailable(one_call));
     }
+    // Its end is a runner's of its own, from before its claim (#544).
+    let runner = calls.journal().runner(run_id);
+    let ended = end_undecoded(calls, suspensions, run_id, why, one_call);
+    calls.journal().as_runner(&runner, ended).await
+}
+
+/// [`unjoinable`] for a run that does not run here, in its runner's scope.
+async fn end_undecoded(
+    calls: &Calls,
+    suspensions: &Suspensions,
+    run_id: &str,
+    why: &(dyn std::fmt::Display + Sync),
+    one_call: bool,
+) -> CallToolResult {
     // Claimed first, as `end_refused` claims (M2 of the re-check of #368
     // at `4cf7ae16`): a run ended here can never be claimed and replayed
     // after its end. One that another caller holds, or that ended already,
     // is not ended again.
-    let (held, _claimer) = match suspensions.claim_to_end(run_id, true).await {
+    let (held, _claimer) = match suspensions
+        .claim_to_end(calls.journal().runner(run_id), true)
+        .await
+    {
         Ok(Some(claimed)) => claimed,
         Ok(None) => return error_result(&join_unavailable(one_call)),
         Err(error) => {
@@ -5615,6 +5680,20 @@ async fn end_missing(
     waits: &[Waits],
     missing: &Waits,
 ) {
+    // Its end is a runner's of its own, from before its claim (#544).
+    let runner = calls.journal().runner(&row.run_id);
+    let ended = end_missing_here(calls, suspensions, row, waits, missing);
+    calls.journal().as_runner(&runner, ended).await;
+}
+
+/// [`end_missing`], in its runner's scope.
+async fn end_missing_here(
+    calls: &Calls,
+    suspensions: &Suspensions,
+    row: &SuspendedRow,
+    waits: &[Waits],
+    missing: &Waits,
+) {
     let run_id = row.run_id.as_str();
     // Marked before its claim, so a resume that finds the claim waits for
     // this end, as for `end_refused`'s.
@@ -5745,7 +5824,23 @@ async fn end_refused(
     row: &SuspendedRow,
     waits: &[Waits],
     approval_id: &str,
-    mut refusal: Refusal,
+    refusal: Refusal,
+    answering: bool,
+) -> Option<CallToolResult> {
+    // Its end is a runner's of its own, from before its claim (#544).
+    let runner = calls.journal().runner(&row.run_id);
+    let refused = (approval_id, refusal);
+    let ended = end_refused_here(calls, suspensions, row, waits, refused, answering);
+    calls.journal().as_runner(&runner, ended).await
+}
+
+/// [`end_refused`], in its runner's scope.
+async fn end_refused_here(
+    calls: &Calls,
+    suspensions: &Suspensions,
+    row: &SuspendedRow,
+    waits: &[Waits],
+    (approval_id, mut refusal): (&str, Refusal),
     answering: bool,
 ) -> Option<CallToolResult> {
     let run_id = row.run_id.as_str();
@@ -7337,14 +7432,26 @@ impl Host<'_> {
         ToolOutcome::Halt
     }
 
-    /// A call served from its recorded outcome, in the answer's calls:
-    /// with the status its outcome had the first time, and, for a call its
-    /// server answered, the size of what the script got (JRN-003): the
-    /// recorded outcome is that, so a resumed run's report lists the call
-    /// as the uninterrupted run's does.
-    fn record_served(&self, seq: u64, tool: &str, outcome: &ToolOutcome) {
+    /// A call served from its recorded outcome: what the script is given,
+    /// and its line in the answer's calls, with the status its outcome had
+    /// the first time and, for a call its server answered, the size of what
+    /// the script got (JRN-003). The recorded outcome is that, so a resumed
+    /// run's report lists the call as the uninterrupted run's does. A
+    /// recorded value is given through [`given`](Self::given), as a live one
+    /// is, so one past the limit is the error a live one is (#788: a build
+    /// before it recorded such values as they were).
+    fn served_outcome(&self, seq: u64, tool: &str, outcome: ToolOutcome) -> ToolOutcome {
+        if let ToolOutcome::Result(value) = outcome {
+            // As the script got it the first time: redacted then.
+            return self.given(seq, tool, value, None, None);
+        }
         let bytes = |len: usize| u64::try_from(len).unwrap_or(u64::MAX);
-        match outcome {
+        match &outcome {
+            // Told by its cause: `unsupported_response` alone is also a call
+            // that failed (finding 1 of the reviewer's 8257433707).
+            ToolOutcome::Error(error) if is_result_too_deep(error) => {
+                self.record_too_deep(seq, tool, error);
+            }
             ToolOutcome::Error(error) => {
                 let status = match error.code() {
                     ErrorCode::Denied
@@ -7363,13 +7470,59 @@ impl Host<'_> {
                 let size = (status == "tool_error").then(|| bytes(error.text().len()));
                 self.record_sized(seq, tool, status, Some(error), size);
             }
-            ToolOutcome::Result(value) => {
-                self.record_sized(seq, tool, "ok", None, Some(bytes(json_len(value))));
-            }
             // The denial that ended the run (APP-008).
             ToolOutcome::End(error) => self.record(seq, tool, "denied", Some(error)),
             _ => self.record(seq, tool, "ok", None),
         }
+        outcome
+    }
+
+    /// What the script is given of call `seq`'s answer, `value`, and the
+    /// call's line in the run's `calls` (EXE-001, #788): the value, redacted
+    /// with `redact` when given, listed `ok` with its size; or, nested deeper
+    /// than a script is given ([`MAX_VALUE_DEPTH`]), [`result_too_deep`] in
+    /// its place, listed `ok` with that code and the error's size, since the
+    /// call was made and answered. A value past the limit is refused before
+    /// it is redacted. Every value the host gives the worker for a call in a
+    /// run, live or resumed, passes here: a live answer
+    /// ([`outcome_given`](Self::outcome_given)) and one served from the
+    /// run's record ([`served_outcome`](Self::served_outcome)). It is the one
+    /// check of a value's depth, at the one limit. `callgate replay` is the
+    /// one path that gives a recorded value unmeasured (`ReplayHost` in
+    /// `replay.rs`; the architect's ruling 8258338033): a replay's promise is
+    /// what the script had the first time. `depth` is the value's, when its
+    /// path measured it already.
+    fn given(
+        &self,
+        seq: u64,
+        tool: &str,
+        value: Value,
+        depth: Option<usize>,
+        redact: Option<&LoadedSecrets>,
+    ) -> ToolOutcome {
+        let depth = depth.unwrap_or_else(|| value_depth(&value));
+        if depth > MAX_VALUE_DEPTH {
+            let error = self.redacted(&result_too_deep(tool, depth));
+            self.record_too_deep(seq, tool, &error);
+            return ToolOutcome::Error(error);
+        }
+        // The script never holds a loaded secret (CRD-003). Redaction does
+        // not deepen a value.
+        let value = match redact {
+            Some(secrets) => secrets.redact(&value),
+            None => value,
+        };
+        let size = u64::try_from(json_len(&value)).unwrap_or(u64::MAX);
+        self.record_sized(seq, tool, "ok", None, Some(size));
+        ToolOutcome::Result(value)
+    }
+
+    /// Lists call `seq`, whose result was too deep for its script and which
+    /// got `error` in its place ([`given`](Self::given)): `ok`, since it was
+    /// made and answered, with the error's code and the size of its text.
+    fn record_too_deep(&self, seq: u64, tool: &str, error: &ModelError) {
+        let size = u64::try_from(error.text().len()).unwrap_or(u64::MAX);
+        self.record_sized(seq, tool, "ok", Some(error), Some(size));
     }
 
     fn record(&self, seq: u64, tool: &str, status: &'static str, error: Option<&ModelError>) {
@@ -7901,8 +8054,7 @@ impl Host<'_> {
                     self.record(call.seq, &call.tool, "ok", None);
                     return Some(ToolOutcome::Stop(stop));
                 }
-                self.record_served(call.seq, &call.tool, &outcome);
-                Some(outcome)
+                Some(self.served_outcome(call.seq, &call.tool, outcome))
             }
             Served::Stop(error) => Some(self.stop_with(Stop::Failed(error))),
             Served::Send => None,
@@ -8168,9 +8320,20 @@ impl Host<'_> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(seq);
-        let end = self.calls.send(*ready, out).await;
+        // Normalized once, as it comes: the journal's record says whether
+        // the script can be given it (#788), and the script gets it.
+        let mut given = None;
+        let secrets = self.calls.secrets();
+        let end = self
+            .calls
+            .send_shaped(
+                *ready,
+                |result| for_a_script(result, secrets, &mut given),
+                Some(out),
+            )
+            .await;
         result_entry_stored(self.calls, self.run_id).await;
-        let outcome = self.outcome(seq, tool, end);
+        let outcome = self.outcome_given(seq, tool, end, given);
         self.settled_outcome(seq, outcome, ends.done).await;
     }
 
@@ -8223,6 +8386,18 @@ impl Host<'_> {
     /// What the script gets of call `seq`'s end: the tool's result
     /// normalized and redacted, or an error, and the call's summary line.
     fn outcome(&self, seq: u64, tool: &str, end: CallEnd) -> ToolOutcome {
+        self.outcome_given(seq, tool, end, None)
+    }
+
+    /// [`outcome`](Self::outcome), with `given` the result of an answered
+    /// call as [`for_a_script`] normalized it, and how deep it nests.
+    fn outcome_given(
+        &self,
+        seq: u64,
+        tool: &str,
+        end: CallEnd,
+        given: Option<(Normalized, usize)>,
+    ) -> ToolOutcome {
         let calls = self.calls;
         // Another claim took the run, as a refused record of it said (#435,
         // part 3): the run stops at this call, whatever it ended with.
@@ -8252,13 +8427,11 @@ impl Host<'_> {
                 // secret's length (the tester's review of #292).
                 // Its `structuredContent` was vetted against the tool's
                 // output schema as it came back (`Calls::vetted`, #347).
-                match normalize_redacted(&result, Some(calls.secrets())) {
+                let (given, depth) =
+                    given.unwrap_or_else(|| normalized_for_a_script(&result, calls.secrets()));
+                match given {
                     Normalized::Value(value) => {
-                        // The script never holds a loaded secret (CRD-003).
-                        let value = calls.secrets().redact(&value);
-                        let size = u64::try_from(json_len(&value)).unwrap_or(u64::MAX);
-                        self.record_sized(seq, tool, "ok", None, Some(size));
-                        ToolOutcome::Result(value)
+                        self.given(seq, tool, value, Some(depth), Some(calls.secrets()))
                     }
                     Normalized::ToolError { message } => {
                         let error = ModelError::with_outside_reason(
@@ -9301,6 +9474,39 @@ fn outcome_unknown(status: &str, error: Option<&ModelError>) -> bool {
     }
 }
 
+/// `result`, answered to a script's call, as [`Calls::send_shaped`] takes
+/// it (#788): normalized and redacted into `given`, for
+/// [`Host::outcome_given`], and marked for the journal when its value nests
+/// deeper than a script is given ([`MAX_VALUE_DEPTH`]).
+fn for_a_script(
+    result: CallToolResult,
+    secrets: &LoadedSecrets,
+    given: &mut Option<(Normalized, usize)>,
+) -> crate::sizes::Shaped {
+    let (normalized, depth) = normalized_for_a_script(&result, secrets);
+    *given = Some((normalized, depth));
+    if depth > MAX_VALUE_DEPTH {
+        crate::sizes::Shaped::too_deep(result, depth)
+    } else {
+        crate::sizes::Shaped::whole(result)
+    }
+}
+
+/// `result` normalized as a script gets it, a tool error's message
+/// redacted (the value is redacted whole after), and how deep its value
+/// nests ([`value_depth`]; `0` for a tool error).
+fn normalized_for_a_script(
+    result: &CallToolResult,
+    secrets: &LoadedSecrets,
+) -> (Normalized, usize) {
+    let normalized = normalize_redacted(result, Some(secrets));
+    let depth = match &normalized {
+        Normalized::Value(value) => value_depth(value),
+        Normalized::ToolError { .. } => 0,
+    };
+    (normalized, depth)
+}
+
 /// Whether a call that `failed` with `error` is known not to have been
 /// sent ([`outcome_unknown`]).
 fn known_not_sent(error: &ModelError) -> bool {
@@ -9461,6 +9667,8 @@ fn shown_name(name: &str, secrets: &LoadedSecrets) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod runner_scopes;
+
     use super::*;
 
     /// A surface for the scripts these tests run: a script's run shapes no
@@ -9884,8 +10092,9 @@ mod tests {
                 .expect("peek")
                 .expect("the row")
                 .live_until_ms;
+            let runner = suspensions.runner(&run);
             let taken = suspensions
-                .take_own(&run, &format!("apr_{n:05}"), live)
+                .take_own(runner, &format!("apr_{n:05}"), live)
                 .await
                 .expect("take");
             assert!(taken.is_some(), "run_{n:05} was not taken");
@@ -9996,6 +10205,9 @@ mod tests {
         /// The refusal kept on the row (`put_refusal`, or `put_answer`), as
         /// a sweep's end keeps it (#368, point 3).
         KeptRefusal,
+        /// The claim: another `serve` claims the row just before the store
+        /// looks, so it is refused (8247893215 on #781).
+        Claim,
     }
 
     /// A suspended store whose first call of one kind fails, as a run's end
@@ -10015,6 +10227,23 @@ mod tests {
                 )));
             }
             Ok(())
+        }
+    }
+
+    impl FailsOnce {
+        /// For [`FailOnce::Claim`], `srv_other` claims run `run_id`'s row
+        /// first.
+        async fn taken_first(&self, run_id: &str, claim: &callgate_journal::Claim) {
+            if self.first(FailOnce::Claim, "a claim").is_err() {
+                let other = callgate_journal::Claim {
+                    claimer: "srv_other".to_owned(),
+                    now_ms: claim.now_ms,
+                    ..Default::default()
+                };
+                let rows: &dyn callgate_journal::SuspendedStore = &*self.0;
+                let taken = rows.claim_to_end(run_id, &other).await;
+                assert!(taken.expect("the test's store"), "the row was free");
+            }
         }
     }
 
@@ -10068,6 +10297,7 @@ mod tests {
             claim: &callgate_journal::Claim,
         ) -> Result<Option<(callgate_journal::SuspendedRow, bool)>, callgate_journal::StoreError>
         {
+            self.taken_first(run_id, claim).await;
             self.0.claim_suspended(run_id, approval_id, claim).await
         }
 
@@ -10123,6 +10353,7 @@ mod tests {
             run_id: &str,
             claim: &callgate_journal::Claim,
         ) -> Result<bool, callgate_journal::StoreError> {
+            self.taken_first(run_id, claim).await;
             self.0.claim_to_end(run_id, claim).await
         }
 
@@ -10131,6 +10362,7 @@ mod tests {
             run_id: &str,
             claim: &callgate_journal::Claim,
         ) -> Result<bool, callgate_journal::StoreError> {
+            self.taken_first(run_id, claim).await;
             self.0.claim_to_end_unless_live(run_id, claim).await
         }
 
@@ -10581,6 +10813,7 @@ mod tests {
         clock.0.fetch_add(24 * 3_600_000, Relaxed);
         match what {
             FailOnce::KeptRefusal => scripts.end_refused_runs(&calls).await,
+            FailOnce::Claim => panic!("no end is written without a claim"),
             FailOnce::Removal => {
                 let answer = scripts
                     .resume(&calls, &run_id, &CallContext::new(), &Unshaped)
@@ -11548,9 +11781,8 @@ mod tests {
             .await
             .expect("claim")
             .expect("the lease passed");
-        journal
-            .run_state(RUN, callgate_journal::RunStateKind::Running)
-            .await;
+        let state = journal.run_state(RUN, callgate_journal::RunStateKind::Running);
+        journal.as_runner(&claimer, state).await;
         journal
             .flush_run(RUN)
             .await
@@ -11564,6 +11796,105 @@ mod tests {
         assert!(
             matches!(&stop, Some(Stop::Failed(error)) if *error == crate::calls::stale_claim(RUN)),
             "{stop:?}"
+        );
+    }
+
+    /// #788, finding 2 of the reviewer's 8257433707 (ruled in 8257472661):
+    /// a record that holds a result nested 63 levels, as a build before
+    /// #788 could record one, served in the reviewer's gather. `refund`
+    /// waited for its request, and `deep` was answered meanwhile; on the
+    /// resume, `deep`'s recorded value is past the one limit, so the script
+    /// gets the error a live result past it gets, and the call is listed
+    /// `ok` with that code and the error's size. Before, the value went to
+    /// the worker, which refuses the message and exits. A unit test: no
+    /// build records such a value now.
+    #[tokio::test]
+    async fn exe_001_a_served_result_past_the_limit_is_the_error_a_live_one_is() {
+        use std::sync::Arc;
+
+        use callgate_journal::{CallRecord, CallStatus, MemoryStore, ResultRecord, RunRecord};
+
+        const RUN: &str = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R9";
+        let depth = callgate_proto::MAX_VALUE_DEPTH + 3;
+        let deep = (0..depth).fold(json!(0), |inner, _| json!([inner]));
+        let store = Arc::new(MemoryStore::new());
+        let key = callgate_journal::ResultKey::new([5; 32]);
+        let config = callgate_journal::JournalConfig::default().result_key(key);
+        let (calls, journal) = calls_journaling(store, config);
+        let refund = json!({"order": "o-1"});
+        journal.run_started(RunRecord::new(RUN, "python")).await;
+        journal
+            .call(CallRecord::new(RUN, 1, "svc.refund", refund.clone()))
+            .await;
+        journal
+            .call(CallRecord::new(RUN, 2, "svc.deep", json!({})))
+            .await;
+        journal
+            .result(ResultRecord::new(RUN, 2, CallStatus::Ok, json!({})))
+            .await;
+        journal
+            .record_outcome(RUN, 2, json!({"result": deep}))
+            .await;
+        journal.flush().await.expect("stored");
+
+        let outputs = Outputs::default();
+        let from = CallContext::new();
+        let scope = Scope::of(&from);
+        let host = Host {
+            calls: &calls,
+            run_id: RUN,
+            listing: calls.script_tools_named().await.listing,
+            summary: Mutex::new(Vec::new()),
+            in_flight: Mutex::new(BTreeMap::new()),
+            sent: Mutex::new(BTreeSet::new()),
+            outputs: &outputs,
+            scope: &scope,
+            pause: PauseClock::default(),
+            client: &from,
+            denials: Denials::new(None),
+            settled: Mutex::new(BTreeSet::new()),
+            settling: tokio::sync::Notify::new(),
+            suspend: None,
+            replay: Some(Replay {
+                recorded: Recorded::read(&journal, RUN).await.expect("read"),
+                pending: BTreeMap::from([(1, "apr_1".to_owned())]),
+                reached: AtomicBool::new(false),
+                later: Mutex::new(Vec::new()),
+            }),
+            stop: Mutex::new(None),
+            results: Results::new(8),
+        };
+        let position = callgate_proto::Position { line: 1, column: 1 };
+        let gather = vec![
+            BatchCall::new(
+                1,
+                "svc.refund".to_owned(),
+                refund.as_object().expect("an object").clone(),
+                position,
+            ),
+            BatchCall::new(2, "svc.deep".to_owned(), Map::new(), position),
+        ];
+        let (done, mut outcomes) = tokio::sync::mpsc::unbounded_channel();
+        host.calls(gather, done).await;
+        let mut deep_outcome = None;
+        while let Ok((seq, outcome)) = outcomes.try_recv() {
+            if seq == 2 {
+                deep_outcome = Some(outcome);
+            }
+        }
+        let Some(ToolOutcome::Error(error)) = deep_outcome else {
+            panic!("the served result was given as it was recorded: {deep_outcome:?}");
+        };
+        assert_eq!(error, host.redacted(&result_too_deep("svc.deep", depth)));
+        let summary = host.summary.lock().expect("the summary");
+        let line = summary
+            .iter()
+            .find(|call| call.seq == 2)
+            .expect("call #2 is listed");
+        assert_eq!(
+            line.report_json(),
+            json!({"seq": 2, "tool": "svc.deep", "status": "ok",
+                   "error_code": "unsupported_response", "size": error.text().len()})
         );
     }
 
@@ -12010,7 +12341,7 @@ mod tests {
         let missing = waits[0].clone();
         let Taken {
             row,
-            claimer: _claimer,
+            claimer: runner,
             ..
         } = suspensions
             .take_seen(run_id, &gone.approval_id)
@@ -12042,7 +12373,7 @@ mod tests {
         };
 
         let chain = open_chain(&journal, run_id).await;
-        let answer = end_claimed_missing(
+        let ended = end_claimed_missing(
             &calls,
             &suspensions,
             &row,
@@ -12052,9 +12383,11 @@ mod tests {
             &missing,
             KeptFor::Every,
             false,
-        )
-        .await
-        .expect("the stale claimer still holds the row by its lease");
+        );
+        let answer = journal
+            .as_runner(&runner, ended)
+            .await
+            .expect("the stale claimer still holds the row by its lease");
         let refused = error_result(&crate::calls::stale_claim(run_id));
         assert_eq!(
             answer.structured_content, refused.structured_content,
@@ -12080,7 +12413,7 @@ mod tests {
         );
 
         let chain = open_chain(&journal, run_id).await;
-        let answer = end_claimed_missing(
+        let ended = end_claimed_missing(
             &calls,
             &suspensions,
             &row,
@@ -12090,9 +12423,11 @@ mod tests {
             &missing,
             KeptFor::Every,
             false,
-        )
-        .await
-        .expect("the newer claimer ends the run");
+        );
+        let answer = journal
+            .as_runner(&runner, ended)
+            .await
+            .expect("the newer claimer ends the run");
         assert_eq!(
             answer
                 .structured_content
@@ -12199,7 +12534,7 @@ mod tests {
             run_id: &str,
             entries: &[callgate_journal::Entry],
             results: &[callgate_journal::SealedResult],
-            held: &callgate_journal::Held,
+            own: &callgate_journal::OwnRow,
         ) -> Result<bool, callgate_journal::StoreError> {
             if self.appends_fail.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(callgate_journal::StoreError::new("appends fail here"));
@@ -12216,7 +12551,7 @@ mod tests {
             if wait > 0 {
                 tokio::time::sleep(Duration::from_millis(wait)).await;
             }
-            self.inner.append_held(run_id, entries, results, held).await
+            self.inner.append_held(run_id, entries, results, own).await
         }
 
         async fn entries(
@@ -16519,24 +16854,22 @@ mod tests {
     /// A claimer in `serve` of `run`, a one-call run: it claims the row and
     /// sends the call, as a retry with the run's `requestState` does.
     async fn sends(serve: &Serve, run: &Refusable) -> CallToolResult {
-        let Taken { row, claimer, .. } = serve
+        let taken = serve
             .suspensions
             .take_seen(&run.run_id, &run.request)
             .await
             .expect("claim")
             .expect("the row is free");
-        let answer = serve
+        serve
             .calls
             .send_claimed(
                 &serve.suspensions,
-                row,
+                taken,
                 &CallContext::new(),
                 None,
                 &Unshaped,
             )
-            .await;
-        drop(claimer);
-        answer
+            .await
     }
 
     /// The criterion added to #468 from item 9 of the architect's read of

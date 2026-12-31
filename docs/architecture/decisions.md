@@ -29,6 +29,8 @@ Each decision records the context, the choice, the alternatives considered, and 
 - **Decision:** rmcp 3.8 (official Rust SDK, Apache-2.0) for both the upstream server and the downstream clients. Downstream HTTP uses `ClientLifecycleMode::Auto`; the proxy uses `call_tool_once` to pass `input_required` through; `RequestStateCodec` seals `requestState`.
 - **Alternatives:** our own MCP implementation (no reason; rmcp tracks the spec the day it ships).
 - **Consequences:** rmcp releases often; we pin the minor version and upgrade deliberately. rmcp does not support the legacy HTTP+SSE transport; that stays P2.
+- **rmcp gaps callgate covers on its own side** (we do not wait for them):
+  - rmcp issue #938: rmcp drops a message serde_json cannot parse with a `debug` line and nothing else, on stdio (either side) and in an SSE event, so a request it answered waits out its timeout. callgate's scans decide such a line first (#453; data.md, "A line callgate cannot read").
 
 ## ADR-004: policy = our TOML rule format with CEL conditions; most restrictive wins; default deny
 

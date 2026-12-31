@@ -3877,15 +3877,6 @@ impl Calls {
         }))
     }
 
-    /// [`send_shaped`](Self::send_shaped), the whole result kept.
-    pub(crate) async fn send(
-        &self,
-        ready: Ready<'_>,
-        sent: tokio::sync::oneshot::Sender<()>,
-    ) -> CallEnd {
-        self.send_shaped(ready, Shaped::whole, Some(sent)).await
-    }
-
     /// `result` as its caller may read it: its `structuredContent` dropped
     /// unless the tool has no output schema, or the content is valid
     /// against it (TYP-003), checked in a schema worker (#347). The rest of
@@ -4056,6 +4047,7 @@ impl Calls {
                 .map(|label| Taint::call(label.clone(), namespaced.clone(), None)),
         );
         let mut cause = None;
+        let mut too_deep = None;
         let (status, recorded, code, end, truncated) = match outcome {
             Ok(result) => {
                 let (status, code) = if result.is_error == Some(true) {
@@ -4071,6 +4063,7 @@ impl Calls {
                     .vetted(&namespaced, result, output_schema.as_deref())
                     .await;
                 let shaped = shape(result);
+                too_deep = shaped.too_deep;
                 (
                     status,
                     recorded,
@@ -4142,6 +4135,9 @@ impl Calls {
         let was_cut = truncated.is_some();
         if let Some(truncated) = truncated {
             record = record.truncated(truncated);
+        }
+        if let Some(too_deep) = too_deep {
+            record = record.too_deep(too_deep);
         }
         self.journal.result(record).await;
         // TYP-004: a successful result of a tool without an `outputSchema`
@@ -5639,7 +5635,22 @@ pub(crate) fn dispatch_error(name: &str, error: &DispatchError) -> ModelError {
     if error.code() == "server_unavailable"
         && let Some(limit) = error.start_timeout()
     {
-        return start_timed_out(name, error.server().unwrap_or("?"), limit);
+        return start_timed_out(
+            name,
+            error.server().unwrap_or("?"),
+            limit,
+            error.unreadable_lines(),
+        );
+    }
+    if error.unreadable_answer() {
+        return unreadable_answer(name, error.server().unwrap_or("?"));
+    }
+    if error.code() == "timeout" && error.unreadable_lines() > 0 {
+        return timed_out_after_unreadable_lines(
+            name,
+            error.server().unwrap_or("?"),
+            error.unreadable_lines(),
+        );
     }
     if error.code() == "server_unavailable"
         && let Some(status) = error.redirect()
@@ -5647,6 +5658,55 @@ pub(crate) fn dispatch_error(name: &str, error: &DispatchError) -> ModelError {
         return redirected(name, error.server().unwrap_or("?"), status);
     }
     shown_error(name, error.code(), error.server(), error.message())
+}
+
+/// A call whose answer was a line callgate could not read (#453; answer 1
+/// and the rules of 8244720795): callgate's own words, with nothing of the
+/// line. The server answered, so it ran: the text says it may have acted
+/// and to check before the call is repeated, never `protocol_error`'s
+/// advice to try again, and never `timeout`'s words that it may not have
+/// happened.
+fn unreadable_answer(name: &str, server: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::ProtocolError,
+        format!("{} failed with a protocol error.", the_call(name)),
+        format!(
+            "Server `{server}` answered with a line callgate could not read (not JSON, cut \
+             short, or a byte that is not UTF-8), so its answer was dropped."
+        ),
+        "The server answered, so it ran and may have acted; check before you repeat the call.",
+    )
+    .details(json!({"server": server, "cause": "unreadable_answer"}))
+}
+
+/// A call that timed out while its server wrote `lines` lines callgate
+/// could not read and tied to no request (#453, answer 2): its answer may
+/// have been one of them. A `timeout` with no such line is [`shown_error`]'s,
+/// as it was.
+fn timed_out_after_unreadable_lines(name: &str, server: &str, lines: u64) -> ModelError {
+    let wrote = if lines == 1 {
+        "a line callgate could not read (not JSON, cut short, or a byte that is not UTF-8), \
+         which may have been its answer"
+            .to_owned()
+    } else {
+        format!(
+            "{lines} lines callgate could not read (not JSON, cut short, or a byte that is not \
+             UTF-8); its answer may have been one of them"
+        )
+    };
+    ModelError::new(
+        ErrorCode::Timeout,
+        format!(
+            "{} failed: server `{server}` did not answer in time.",
+            the_call(name)
+        ),
+        format!(
+            "Each request to a server has a time limit (`timeout` in its config). While the call \
+             waited, the server wrote {wrote}."
+        ),
+        "The call may or may not have taken effect; check before you repeat it.",
+    )
+    .details(json!({"server": server, "unreadable_lines": lines}))
 }
 
 /// A call whose request the server answered with a redirect that callgate
@@ -5679,18 +5739,32 @@ fn redirected(name: &str, server: &str, status: u16) -> ModelError {
 /// starts and an HTTP one it connects to, so the reason is true of both
 /// (finding 1 of 8138075864). Every other `server_unavailable` keeps the
 /// one fixed reason ([`shown_error`]).
-fn start_timed_out(name: &str, server: &str, limit: Duration) -> ModelError {
+fn start_timed_out(name: &str, server: &str, limit: Duration, unreadable_lines: u64) -> ModelError {
+    let mut reason = format!(
+        "The server did not answer within {} s when callgate started or connected to it \
+         (`timeout` in its config).",
+        limit.as_secs_f64()
+    );
+    // What came instead, when callgate could not read it (#453; point 3 of
+    // the architect's 8245698866 on #782): never a part of it.
+    match unreadable_lines {
+        0 => {}
+        1 => reason.push_str(
+            " In that time the server wrote a line callgate could not read (not JSON, cut \
+             short, or a byte that is not UTF-8), which may have been its answer.",
+        ),
+        n => reason.push_str(&format!(
+            " In that time the server wrote {n} lines callgate could not read (not JSON, cut \
+             short, or a byte that is not UTF-8); its answer may have been one of them."
+        )),
+    }
     ModelError::new(
         ErrorCode::ServerUnavailable,
         format!(
             "{} failed: server `{server}` is unavailable.",
             the_call(name)
         ),
-        format!(
-            "The server did not answer within {} s when callgate started or \
-             connected to it (`timeout` in its config).",
-            limit.as_secs_f64()
-        ),
+        reason,
         "The call may or may not have taken effect; check before you repeat it.",
     )
 }
@@ -5783,6 +5857,40 @@ fn message_too_large(name: &str, server: &str) -> ModelError {
         "Use another tool, or ask for less (a narrower query or a smaller page).",
     )
     .details(json!({"server": server, "cause": "message_too_large"}))
+}
+
+/// A script's call whose result nests `depth` levels, deeper than a script
+/// is given ([`callgate_proto::MAX_VALUE_DEPTH`]; EXE-001, #788): the call
+/// was made and answered, and the script gets this in place of its result.
+/// Its wire kind is `tool_error`, as every code is but a refusal's, an
+/// expiry's and a timeout's: the call was made, and gave no value the script
+/// can hold. A script catches it as a `RuntimeError`.
+pub(crate) fn result_too_deep(name: &str, depth: usize) -> ModelError {
+    let limit = callgate_proto::MAX_VALUE_DEPTH;
+    ModelError::new(
+        ErrorCode::UnsupportedResponse,
+        format!(
+            "{} was made, and its result is one callgate cannot give a script.",
+            the_call(name)
+        ),
+        format!(
+            "The result nests {depth} levels of lists and objects, deeper than the {limit} a \
+             script is given."
+        ),
+        "Do not make the call again for the same result; ask the tool for less (a narrower \
+         query or a smaller page), or use another tool.",
+    )
+    .details(json!({"cause": "result_too_deep", "depth": depth, "limit": limit}))
+}
+
+/// Whether `error` is [`result_too_deep`]'s, as a recorded outcome holds
+/// it: told by its cause, since `unsupported_response` is also the code of
+/// calls that failed (#788).
+pub(crate) fn is_result_too_deep(error: &ModelError) -> bool {
+    error.code() == ErrorCode::UnsupportedResponse
+        && error
+            .details_value()
+            .is_some_and(|details| details["cause"] == "result_too_deep")
 }
 
 /// `server_unavailable`, cause `not_sent_in_time`: a stored one-call run's
@@ -6134,7 +6242,7 @@ mod tests {
     /// checked by the row of its last examples (#787).
     #[test]
     fn con_001_a_start_past_its_timeout_is_errors_md_golden() {
-        let error = start_timed_out("mute.ping", "mute", Duration::from_secs(1));
+        let error = start_timed_out("mute.ping", "mute", Duration::from_secs(1), 0);
         assert_eq!(
             error.text(),
             crate::suspend::errors_md_example("server_unavailable", 7)
@@ -6153,6 +6261,21 @@ mod tests {
             crate::suspend::errors_md_example("server_unavailable", 8)
         );
         assert_eq!(error.details_value(), None);
+    }
+
+    /// #788: a script's call whose result nests too deep, as errors.md's
+    /// third `unsupported_response` example shows it.
+    #[test]
+    fn exe_001_a_result_too_deep_for_a_script_is_errors_md_golden() {
+        let error = result_too_deep("docs.tree", callgate_proto::MAX_VALUE_DEPTH + 1);
+        assert_eq!(
+            error.text(),
+            crate::suspend::errors_md_example("unsupported_response", 3)
+        );
+        assert_eq!(
+            error.details_value().expect("details"),
+            &json!({"cause": "result_too_deep", "depth": 61, "limit": 60})
+        );
     }
 
     /// `Calls` over no servers and an in-memory journal, its conversations
@@ -9782,6 +9905,66 @@ mod tests {
                 .await
                 .expect("joined");
             assert_eq!(calls.grant_scopes(&run), scopes, "a request naming {case}");
+        }
+    }
+
+    /// #453, rule 3 of the architect's 8244720795: an answer callgate could
+    /// not read is told as such, with nothing of the line; the text says the
+    /// server may have acted and to check before the call is repeated, and
+    /// never to try again, nor in `timeout`'s words that the call may not
+    /// have happened. A timeout during which such lines came says its answer
+    /// may have been one of them, and counts them in `details`.
+    #[test]
+    fn tru_002_an_unreadable_answer_says_the_server_may_have_acted() {
+        let error = unreadable_answer("svc__bomb", "svc");
+        let text = error.text();
+        assert_eq!(error.code(), ErrorCode::ProtocolError);
+        assert!(text.contains("a line callgate could not read"), "{text}");
+        assert!(
+            text.contains("may have acted") && text.contains("check before you repeat"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("try again") && !text.contains("may or may not have taken effect"),
+            "{text}"
+        );
+        assert_eq!(
+            error.details_value(),
+            Some(&json!({"server": "svc", "cause": "unreadable_answer"}))
+        );
+        for (lines, says) in [
+            (1, "a line callgate could not read"),
+            (3, "3 lines callgate could not read"),
+        ] {
+            let error = timed_out_after_unreadable_lines("svc__bomb", "svc", lines);
+            assert_eq!(error.code(), ErrorCode::Timeout);
+            assert!(error.text().contains(says), "{}", error.text());
+            assert!(error.text().contains("may have been"), "{}", error.text());
+            assert_eq!(
+                error.details_value(),
+                Some(&json!({"server": "svc", "unreadable_lines": lines}))
+            );
+        }
+    }
+
+    /// #453, point 3 of the architect's 8245698866 on #782: a call whose
+    /// server's start ended at its `timeout` is told how many lines callgate
+    /// could not read arrived while it waited, when some did, so "did not
+    /// answer" is not all it hears; and nothing of the lines.
+    #[test]
+    fn tru_002_a_start_that_ended_at_its_timeout_says_how_many_lines_came() {
+        let limit = Duration::from_secs(3);
+        let plain = start_timed_out("svc__bomb", "svc", limit, 0).text();
+        assert!(!plain.contains("could not read"), "{plain}");
+        for (lines, says) in [
+            (1, "the server wrote a line callgate could not read"),
+            (2, "the server wrote 2 lines callgate could not read"),
+        ] {
+            let error = start_timed_out("svc__bomb", "svc", limit, lines);
+            assert_eq!(error.code(), ErrorCode::ServerUnavailable);
+            let text = error.text();
+            assert!(text.contains("did not answer within 3 s"), "{text}");
+            assert!(text.contains(says), "{text}");
         }
     }
 }

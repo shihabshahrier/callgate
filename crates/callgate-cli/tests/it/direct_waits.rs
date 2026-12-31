@@ -1597,21 +1597,22 @@ pub(crate) fn held_for(holds: &Path, run: &str) -> Vec<String> {
 
 /// (ii), window (b): a stale claimer's `conclude` after its check said its
 /// claim still held the row. Script run S asks for a refund, then reads
-/// `untrusted` data. Claimer A replays it, sends both calls and is held
-/// right after that check (`claim_held`), before it concludes. Its whole
-/// lease passes (the 60 s to start the run, the script's 30 s and the 30 s
-/// grace); claimer B, in the same `serve`, claims the run, joins its
-/// conversations, serves the calls A journaled, and is held before its own
-/// check (`run_ending`). A goes
-/// on: its claim is not the current one here, so its conclude removes
-/// nothing, its answer is withheld (`taint_unavailable`) and it journals
-/// no end. B goes on with its own entry: its answer is delivered, the
-/// run's one end is B's, and the conversation has the `untrusted` its
-/// answer carried, so the refund it asks for next is denied. Before, A's
-/// conclude took B's entry and mark with it, and A delivered. (B decides
-/// nothing here: every call it meets was journaled by A. A one-call
-/// claimer cannot conclude before a newer one decides, since only a
-/// claimer that decided nothing ends without a decision on record.)
+/// `untrusted` data. Claimer A replays it, sends both calls and is held right
+/// after that check (`claim_held`), before it concludes. Its whole lease
+/// passes (the 60 s to start the run, the script's 30 s and the 30 s grace);
+/// claimer B, in the same `serve`, claims the run, joins its conversations,
+/// serves the calls A journaled, and is held before its own check
+/// (`run_ending`). A goes on: its claim is not the current one here, so its
+/// conclude removes nothing, its answer is withheld and it journals no end. It
+/// is answered as a claimer that lost its claim (`run_resuming`), as one of
+/// another process is: the journal knows that its row is B's (#544). B goes on
+/// with its own entry: its answer is delivered, the run's one end is B's, and
+/// the conversation has the `untrusted` its answer carried, so the refund it
+/// asks for next is denied. Before, A's conclude took B's entry and mark with
+/// it, and A delivered. (B decides nothing here: every call it meets was
+/// journaled by A. A one-call claimer cannot conclude before a newer one
+/// decides, since only a claimer that decided nothing ends without a decision
+/// on record.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_002_c_ii_a_stale_claimers_conclude_removes_nothing_and_is_withheld() {
     let setup = Setup::with("code", "0s", NO_REFUND_AFTER_UNTRUSTED);
@@ -1649,7 +1650,7 @@ async fn app_002_c_ii_a_stale_claimers_conclude_removes_nothing_and_is_withheld(
     };
     let next = refund(&client, Some("c1"), "o-2").await;
     stop(child, client).await;
-    assert_eq!(code_of(&stale), "taint_unavailable", "{stale}");
+    assert_eq!(code_of(&stale), "run_resuming", "{stale}");
     assert!(
         current["isError"] != json!(true) && current.to_string().contains("done"),
         "{current}"
@@ -1740,13 +1741,13 @@ async fn app_002_c_iii_two_stale_claimers_drop_nothing_the_third_holds() {
 }
 
 /// (iv): a stale claimer that arrives after the run ended. A is held right
-/// after it journals the request's answer (`approval_journaled`), before
-/// it joins anything here. Its whole lease passes; C claims the run, sends
-/// the refund and ends it. A goes on: it joins the run here, finds its
-/// time to send gone and answers `run_resuming`. After that, this process
-/// keeps nothing for the run: no conversations' entry, no mark, no claim,
-/// no span and no journal writer state. Before, A kept what it put in,
-/// since the row it found was taken by a claim of this process.
+/// after it journals the request's answer (`approval_journaled`), before it
+/// joins anything here. Its whole lease passes; C claims the run, sends the
+/// refund and ends it. A goes on: its row is C's, so it sends nothing and is
+/// answered as a claimer that lost its claim, with the run's end (#544). After
+/// that, this process keeps nothing for the run: no conversations' entry, no
+/// mark, no claim, no span and no journal writer state. Before, A kept what it
+/// put in, since the row it found was taken by a claim of this process.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_002_c_iv_a_stale_claimer_after_the_runs_end_leaves_nothing_here() {
     let collector = callgate_testkit::otlp::Collector::discarding().await;
@@ -1777,7 +1778,7 @@ async fn app_002_c_iv_a_stale_claimer_after_the_runs_end_leaves_nothing_here() {
     stop(child, client).await;
     assert!(refunded(&ended), "{ended}");
     assert_eq!(setup.called("refund"), 1);
-    assert_eq!(code_of(&stale), "run_resuming", "{stale}");
+    assert!(refunded(&stale), "{stale}");
     assert!(
         held.is_empty(),
         "this process still keeps {held:?} for the run"
