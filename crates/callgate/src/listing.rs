@@ -1999,7 +1999,12 @@ mod tests {
             }
             servers.listings.relisted("svc", "t").await
         };
-        let (first, second) = tokio::join!(first, second);
+        // The start fails after a second. A check that does not share the
+        // failure starts the server again, and again.
+        let both = async { tokio::join!(first, second) };
+        let (first, second) = tokio::time::timeout(Duration::from_secs(8), both)
+            .await
+            .expect("a check did not end with the failed start");
         servers.dispatcher.shutdown().await;
         assert!(first.is_err(), "{first:?}");
         assert_eq!(second.err(), first.err());
