@@ -3921,15 +3921,15 @@ impl Calls {
         tool_name: &str,
         listed_at: u64,
     ) -> Result<(Option<Tool>, u64), ModelError> {
-        let now = self
-            .dispatcher
-            .connected_epoch(server)
+        // Boxed, as the listing below (#783): connecting may start the
+        // server, and this runs inside a run's call, at its deepest.
+        let now = crate::stack::boxed(|| self.dispatcher.connected_epoch(server))
             .await
             .map_err(|error| dispatch_error(name, &error))?;
         if now == listed_at {
             return Ok((None, now));
         }
-        match self.listings.relisted(server, tool_name).await {
+        match crate::stack::boxed(|| self.listings.relisted(server, tool_name)).await {
             Ok(Lookup::Offered(tool, epoch)) => Ok((Some(tool), epoch)),
             Ok(Lookup::Quarantined(changed)) => Err(quarantined_tool(server, tool_name, &changed)),
             Ok(Lookup::NotListed) => Err(unknown_tool(

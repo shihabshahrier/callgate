@@ -82,3 +82,13 @@ pub enum Peer {}
 
 impl callgate_proto::UntrustedParser<Peer> for rmcp::model::ServerJsonRpcMessage {}
 impl callgate_proto::UntrustedParser<Peer> for rmcp::model::ClientJsonRpcMessage {}
+
+/// The future `make` returns, on the heap, made in a frame of its own that
+/// is gone before it is first polled (#783). A caller that wrote
+/// `Box::pin(f())` would hold `f()`'s future in its own frame, which every
+/// poll of the caller takes in a debug build; this holds a pointer.
+/// `callgate::stack::boxed` is the same for the crates above this one.
+#[inline(never)]
+pub(crate) fn boxed<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make())
+}

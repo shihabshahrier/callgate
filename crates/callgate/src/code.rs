@@ -281,7 +281,7 @@ impl CodeMode {
     /// A script's run belongs to its request's conversation, which the
     /// client names, never the model (ruling 1 on #209).
     async fn execute_code(&self, code: &str, from: &CallContext) -> CallToolResult {
-        self.scripts.run(&self.calls, code, from, self).await
+        crate::stack::boxed(|| self.scripts.run(&self.calls, code, from, self)).await
     }
 
     /// `server.tool`, split at the first dot, when the server is known.
@@ -461,9 +461,10 @@ impl Resume for CodeMode {
                         if let Some(waits) = from.stored_waits() {
                             waits.set_has_run(true);
                         }
-                        mode.scripts
-                            .replay(&mode.calls, claimed, &from, &mode)
-                            .await
+                        crate::stack::boxed(|| {
+                            mode.scripts.replay(&mode.calls, claimed, &from, &mode)
+                        })
+                        .await
                     }
                     Err(answer) => answer,
                 };
@@ -491,7 +492,7 @@ impl CodeMode {
             }
             Ok(MetaToolCall::GetTool { name }) => self.get_tool(name).await,
             Ok(MetaToolCall::CallTool { tool, arguments }) => {
-                Ok(self.call_tool(tool, arguments, from).await)
+                Ok(crate::stack::boxed(|| self.call_tool(tool, arguments, from)).await)
             }
             Ok(MetaToolCall::ExecuteCode { code }) => Ok(self.execute_code(code, from).await),
             // Offered only where runs can wait for a person (APP-006).
@@ -502,7 +503,9 @@ impl CodeMode {
             )),
             Ok(MetaToolCall::ResumeRun {
                 run_id: Some(run_id),
-            }) => Ok(self.scripts.resume(&self.calls, run_id, from, self).await),
+            }) => Ok(
+                crate::stack::boxed(|| self.scripts.resume(&self.calls, run_id, from, self)).await,
+            ),
             Ok(MetaToolCall::ResumeRun { run_id: None }) => {
                 Ok(self.scripts.list(&self.calls, from).await)
             }

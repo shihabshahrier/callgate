@@ -66,12 +66,22 @@ pub(crate) fn current_thread_without_drivers() -> io::Result<Runtime> {
     build(&mut tokio::runtime::Builder::new_current_thread())
 }
 
+/// The stack of each thread a command's runtime starts, its workers and
+/// its blocking threads (#783): set here, not left to std's default, which
+/// `RUST_MIN_STACK` changes. A run resumed inside a request is polled
+/// whole on that request's worker thread, and a call of it can start its
+/// server from there: `serve`'s deepest path. The rule is that the deepest
+/// known path uses at most half of this in a debug build; the rows of
+/// `tests/it/worker_stack.rs` run it at half. An overflow aborts the
+/// process. The stack is address space each thread reserves when it
+/// starts: only the pages it touches take memory.
+const WORKER_STACK: usize = 2 * 1024 * 1024;
+
 fn build(builder: &mut tokio::runtime::Builder) -> io::Result<Runtime> {
     // The test hook `CALLGATE_TEST_WORKER_STACK` (test-hooks builds): each
-    // of the runtime's threads on a stack of that size (#783).
-    if let Some(bytes) = callgate::lifetime::test_worker_stack() {
-        builder.thread_stack_size(bytes);
-    }
+    // of the runtime's threads on a stack of that size in place of
+    // `WORKER_STACK`.
+    builder.thread_stack_size(callgate::lifetime::test_worker_stack().unwrap_or(WORKER_STACK));
     let runtime = builder.build()?;
     // The test hook `CALLGATE_TEST_HOLD_RUNTIME` (test-hooks builds).
     callgate::lifetime::test_hold_runtime(runtime.handle());
