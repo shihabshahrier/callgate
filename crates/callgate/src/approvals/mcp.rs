@@ -1888,8 +1888,8 @@ async fn waits(
 /// of `approve`, `deny` and `grant`; for a grant, `scope` (of `run` and
 /// `conversation`, those an item offers) and `expires`.
 ///
-/// - A request of one item: a boolean per offered constraint, true by
-///   default, to keep it.
+/// - A call's request of one item: a boolean per offered constraint, true
+///   by default, to keep it. A plan's request has none (#779).
 /// - A request of several items, a plan's (a batch's calls each ask a
 ///   request of their own) (G4 of the review of
 ///   `8d148ea7` on #289): `items`, the numbers of the items to grant as the
@@ -1963,10 +1963,16 @@ fn form_scopes(row: &ApprovalRow) -> Vec<&'static str> {
         .collect()
 }
 
-/// The constraints the flat form offers to keep or drop: those of a
-/// request of one item whose key is a plain word. A request of several
-/// items grants each item's whole offer ([`FORM_ITEMS`]).
+/// The constraints the flat form offers to keep or drop: those of a call's
+/// request, of one item, whose key is a plain word. A plan's request, of
+/// one item or several, and a request of several items grant each item's
+/// whole offer ([`FORM_ITEMS`]; #779).
 fn form_offer(row: &ApprovalRow) -> Vec<(String, Value)> {
+    // A plan's item takes its whole offer or none (#779, ruled in
+    // 8244976984): only a call's request has boxes.
+    if row.kind != "call" {
+        return Vec::new();
+    }
     let [item] = row.items.as_slice() else {
         return Vec::new();
     };
