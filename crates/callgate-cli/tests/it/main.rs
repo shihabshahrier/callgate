@@ -8,6 +8,8 @@ mod approval_channels;
 mod approval_expiry;
 mod approval_failures;
 mod approval_flows;
+// An approve or a deny with a form's untouched grant fields (APP-005, #676).
+mod approval_form_fields;
 mod approval_key;
 mod approval_mcp;
 mod approval_processes;
