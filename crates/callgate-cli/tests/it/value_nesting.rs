@@ -845,3 +845,92 @@ async fn exe_001_a_call_whose_result_was_too_deep_is_listed_ok_with_its_code_liv
     );
     session.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_001_callgate_replay_gives_a_recorded_value_past_the_limit_as_it_is_and_reports_its_worker()
+ {
+    // The architect's ruling 8258338033: `callgate replay` serves a
+    // recording as it is, unmeasured, since a replay's promise is what the
+    // script had the first time. Only a build before #788 recorded a value
+    // past the limit; this row writes one in its place. A run's record
+    // for `svc.ping` is swapped for one holding a value nested 63 levels,
+    // sealed under the same key (the `results` table refuses an update, not
+    // a delete). Replayed, the worker refuses the message: the replay
+    // reports it and exits, with no panic and no hang.
+    let setup = crate::replay::Setup::new("code", true, "", "");
+    let (run_id, output) = crate::replay::record(&setup, "print(svc.ping())\n").await;
+    assert!(output.contains("pong"), "{output}");
+
+    let depth = VALUE_LIMIT + 3;
+    let deep = (0..depth).fold(json!(0), |inner, _| json!([inner]));
+    let key: [u8; 32] = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        crate::replay::RESULT_KEY,
+    )
+    .expect("base64")
+    .try_into()
+    .expect("32 bytes");
+    let sealed = callgate_journal::ResultKey::new(key)
+        .seal(
+            &run_id,
+            1,
+            &serde_json::to_vec(&json!({"result": deep})).expect("JSON"),
+        )
+        .expect("sealed");
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
+        )
+        .await
+        .expect("open the store");
+    let removed = sqlx::query("DELETE FROM results WHERE run_id = ? AND sequence = 1")
+        .bind(&run_id)
+        .execute(&pool)
+        .await
+        .expect("delete the recorded result");
+    assert_eq!(removed.rows_affected(), 1, "no recorded result for call #1");
+    sqlx::query("INSERT INTO results (run_id, sequence, sealed) VALUES (?, 1, ?)")
+        .bind(&run_id)
+        .bind(sealed)
+        .execute(&pool)
+        .await
+        .expect("insert the deep result");
+    pool.close().await;
+
+    let dir = setup.path();
+    let env = [(
+        "CALLGATE_SECRET_CALLGATE_RESULT_KEY",
+        crate::replay::RESULT_KEY,
+    )];
+    // What the worker said, and that the run was not replayed.
+    let says = |message: &str| {
+        message.starts_with("the replay's worker failed: the worker stopped")
+            && message.contains("sandbox protocol: message nests deeper than 64 levels")
+            && message.ends_with(&format!("so run {run_id} was not replayed"))
+    };
+    // The text view: one line on stderr, nothing on stdout, exit 1. The
+    // runner fails the row past 60 s, so it did not hang.
+    let replayed = crate::support::callgate_with_env(dir, dir, &env, &["replay", &run_id]);
+    assert_eq!(replayed.code, Some(1), "{}", replayed.stderr);
+    assert!(!replayed.stderr.contains("panicked"), "{}", replayed.stderr);
+    assert!(replayed.stdout.is_empty(), "{}", replayed.stdout);
+    let line = replayed
+        .stderr
+        .trim_end()
+        .strip_prefix("callgate replay: error: ")
+        .unwrap_or_else(|| panic!("{}", replayed.stderr));
+    assert!(says(line), "{line}");
+    // `--json`: the refusal as `io_error`, as cli.md's failures table has a
+    // worker that dies.
+    let replayed =
+        crate::support::callgate_with_env(dir, dir, &env, &["replay", &run_id, "--json"]);
+    assert_eq!(replayed.code, Some(1), "{}", replayed.stderr);
+    assert!(!replayed.stderr.contains("panicked"), "{}", replayed.stderr);
+    let document: Value = serde_json::from_str(&replayed.stdout).expect("one JSON document");
+    assert_eq!(document["error"]["code"], "io_error", "{document}");
+    assert!(
+        says(document["error"]["message"].as_str().unwrap_or_default()),
+        "{document}"
+    );
+}
