@@ -1952,6 +1952,118 @@ mod tests {
         );
     }
 
+    /// The definition of `svc.t` as `servers` keeps it.
+    fn kept_t(servers: &Servers) -> Tool {
+        lock(&servers.listings.kept)[&(LOCAL_USER.to_owned(), "svc".to_owned())].tools[0].clone()
+    }
+
+    /// #795, criterion 3, and rule 2 of 8255847934 on #786: the kept
+    /// listings checked again against reloaded pins change what the catalog
+    /// is built from. `svc.t` has no pin, so the stored catalog leaves it
+    /// out; once a lock pins it, the next catalog offers it, with no listing
+    /// of `svc` (criterion 4).
+    ///
+    /// The mutant: `refresh` without moving the count, so the stored
+    /// catalog is still served.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn con_005_795_a_catalog_is_not_served_past_a_pins_reload() {
+        let servers = Servers::new(&["svc"], r#"{"ttlMs": 600000}"#, SetClock::at(NOW));
+        let before = servers.listings.catalog().await;
+        assert!(before.tool("svc.t").is_none(), "svc.t has no pin yet");
+        servers.write_lock(&[("svc.t", &kept_t(&servers))]);
+        let after = servers.listings.catalog().await;
+        let listed = servers.listed(0);
+        servers.dispatcher.shutdown().await;
+        assert!(
+            after.tool("svc.t").is_some(),
+            "the catalog stored before the pins were reloaded was served"
+        );
+        assert_eq!(listed, 1, "svc was listed one more time");
+    }
+
+    /// #795, criterion 3, and rule 2 of 8255847934 on #786: the calling
+    /// modes set change what the catalog states. Once `svc.t` is code only,
+    /// the next catalog says so, with no listing of `svc`.
+    ///
+    /// The mutant: `set_modes` without moving the count.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn con_005_795_a_catalog_is_not_served_past_new_calling_modes() {
+        let servers = Servers::new(&["svc"], r#"{"ttlMs": 600000}"#, SetClock::at(NOW));
+        let _ = servers.listings.catalog().await;
+        servers.write_lock(&[("svc.t", &kept_t(&servers))]);
+        let full = callgate_catalog::Detail::parse("full").expect("full");
+        let before = servers.listings.catalog().await.describe(&["svc.t"], full);
+        assert!(!before.contains("code only"), "{before}");
+        servers
+            .listings
+            .set_modes(Arc::new(crate::calling::CallingModes::new(
+                &["svc.t".to_owned()],
+                &[],
+                &[],
+            )));
+        let after = servers.listings.catalog().await.describe(&["svc.t"], full);
+        let listed = servers.listed(0);
+        servers.dispatcher.shutdown().await;
+        assert!(
+            after.contains("code only"),
+            "the catalog stored before the modes were set was served: {after}"
+        );
+        assert_eq!(listed, 1, "svc was listed one more time");
+    }
+
+    /// #795, criterion 3: a secret loaded changes what the catalog is
+    /// built from, its redaction. A kept listing whose tool's description
+    /// holds a value; once the value is loaded as a secret, the catalog no
+    /// longer shows it.
+    ///
+    /// The mutant: the secrets' generation not checked when the stored
+    /// catalog is served.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn con_005_795_a_catalog_is_not_served_past_a_secret_loaded() {
+        const VALUE: &str = "tok-CANARY-catalog-0123456789";
+        let described = tool(&format!("The t tool. Key: {VALUE}."));
+        let dir = tempfile::tempdir().expect("dir");
+        let mut pinned = callgate_catalog::lock::Lock::new();
+        pinned.insert("svc.t", definition(&described));
+        std::fs::write(dir.path().join("callgate.lock"), pinned.text()).expect("write");
+        let pins = Pins::load(
+            dir.path().join("callgate.lock"),
+            1 << 20,
+            Arc::new(PendingTools::memory()),
+        )
+        .expect("pins");
+        let secrets = Arc::new(LoadedSecrets::default());
+        let listings = Listings::new(
+            Arc::new(Dispatcher::new(Vec::new()).expect("dispatcher")),
+            vec!["svc".to_owned()],
+            secrets.clone(),
+            Arc::new(pins),
+        );
+        listings
+            .keep(
+                LOCAL_USER,
+                "svc",
+                vec![described],
+                Taken {
+                    expires_at_ms: u64::MAX,
+                    ..Taken::default()
+                },
+            )
+            .await;
+        let full = callgate_catalog::Detail::parse("full").expect("full");
+        let before = listings.listed_catalog().describe(&["svc.t"], full);
+        assert!(before.contains(VALUE), "{before}");
+        secrets.add(
+            &callgate_secrets::SecretName::parse("key").expect("name"),
+            &callgate_secrets::SecretString::from(VALUE),
+        );
+        let after = listings.listed_catalog().describe(&["svc.t"], full);
+        assert!(
+            !after.contains(VALUE),
+            "the catalog stored before the secret was loaded was served: {after}"
+        );
+    }
+
     /// CON-001 (8249259727, rule 2): after the load at `serve`'s start, the
     /// first request that needs a server uses the load's listing of it,
     /// whatever its `ttlMs`, 0 included, once; the second is under ruling 5
