@@ -5618,32 +5618,11 @@ mod tests {
         }
     }
 
-    /// APP-001, ruling 9 of the review of #288: the largest plan the bounds
-    /// allow is a body the callback channel takes, under its 1 MiB. Each
-    /// site is made as large as the bounds let it be, in the body:
-    ///
-    /// - 64 sites that bind, each with arguments shown whole in just under
-    ///   2,048 bytes, all `"`, which the text escapes and JSON escapes
-    ///   again, the most a byte of them can take in the body;
-    /// - 256 listed sites, each with 50 arguments of 200 emoji, raw and
-    ///   four bytes each, so the line and its arguments are cut at their
-    ///   bounds;
-    /// - each with a long reason, four rules and three labels with their
-    ///   calls, which the config and the taint set, not the script;
-    /// - and more sites past both bounds, which are counted.
-    ///
-    /// Also: the first 64 bind and no more, and the listed ones are not
-    /// bound.
-    ///
-    /// G2 of the architect's review of `8d148ea7` on #289: an offer is shown
-    /// whole or not made, and the bound on an offer line keeps the largest
-    /// plan, with every site offering, under 1 MiB. So every site offers a
-    /// grant in both scopes, and the plan is checked twice: with the
-    /// arguments above (a site whose offer does not fit offers none), and
-    /// with each site's arguments the longest constraints the gate still
-    /// offers whole ([`longest_offered`]), where every site must offer.
-    #[tokio::test]
-    async fn app_001_the_largest_plan_fits_the_callbacks_limit() {
+    /// The two largest plans the bounds allow, as
+    /// `app_001_the_largest_plan_fits_the_callbacks_limit` builds and holds
+    /// them: "the largest arguments" and "the longest offers", each its
+    /// sites. Also for the second ask's message of a 2025-era client (#676).
+    pub(super) async fn largest_plans() -> [(&'static str, Vec<PlanItem>); 2] {
         use callgate_gate::approvals::{MAX_SHOWN_ARGUMENTS, MAX_VALUE_CHARS};
         let quotes = "\"".repeat(MAX_VALUE_CHARS / 2);
         let mut whole = serde_json::Map::new();
@@ -5748,10 +5727,39 @@ mod tests {
         })
         .await;
         let listed_offer = longest_offered(&quotes, |arguments| offers(arguments, false)).await;
-        let plans = [
+        [
             ("the largest arguments", plan(&whole, &wide)),
             ("the longest offers", plan(&bound_offer, &listed_offer)),
-        ];
+        ]
+    }
+
+    /// APP-001, ruling 9 of the review of #288: the largest plan the bounds
+    /// allow is a body the callback channel takes, under its 1 MiB. Each
+    /// site is made as large as the bounds let it be, in the body:
+    ///
+    /// - 64 sites that bind, each with arguments shown whole in just under
+    ///   2,048 bytes, all `"`, which the text escapes and JSON escapes
+    ///   again, the most a byte of them can take in the body;
+    /// - 256 listed sites, each with 50 arguments of 200 emoji, raw and
+    ///   four bytes each, so the line and its arguments are cut at their
+    ///   bounds;
+    /// - each with a long reason, four rules and three labels with their
+    ///   calls, which the config and the taint set, not the script;
+    /// - and more sites past both bounds, which are counted.
+    ///
+    /// Also: the first 64 bind and no more, and the listed ones are not
+    /// bound.
+    ///
+    /// G2 of the architect's review of `8d148ea7` on #289: an offer is shown
+    /// whole or not made, and the bound on an offer line keeps the largest
+    /// plan, with every site offering, under 1 MiB. So every site offers a
+    /// grant in both scopes, and the plan is checked twice: with the
+    /// arguments above (a site whose offer does not fit offers none), and
+    /// with each site's arguments the longest constraints the gate still
+    /// offers whole ([`longest_offered`]), where every site must offer.
+    #[tokio::test]
+    async fn app_001_the_largest_plan_fits_the_callbacks_limit() {
+        let plans = largest_plans().await;
         for (shape, items) in plans {
             let total = items.len();
             let summary = PlanSummary {
