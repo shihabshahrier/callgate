@@ -5457,6 +5457,16 @@ pub(crate) fn result_too_deep(name: &str, depth: usize) -> ModelError {
     .details(json!({"cause": "result_too_deep", "depth": depth, "limit": limit}))
 }
 
+/// Whether `error` is [`result_too_deep`]'s, as a recorded outcome holds
+/// it: told by its cause, since `unsupported_response` is also the code of
+/// calls that failed (#788).
+pub(crate) fn is_result_too_deep(error: &ModelError) -> bool {
+    error.code() == ErrorCode::UnsupportedResponse
+        && error
+            .details_value()
+            .is_some_and(|details| details["cause"] == "result_too_deep")
+}
+
 /// `server_unavailable`, cause `not_sent_in_time`: a stored one-call run's
 /// call `name`, to `server`, whose claim's time to send ran out before the
 /// server took it. The server's slot or start held it (B of the review of

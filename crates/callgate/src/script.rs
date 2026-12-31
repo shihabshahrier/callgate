@@ -59,8 +59,8 @@ use crate::approvals::{
 };
 use crate::calls::{
     Begun, CallEnd, Calls, ClaimToken, Dispatch, Failing, LOCAL_USER, NOT_SENT, OnRecord, Printed,
-    Ready, Resolved, Shaper, Started, counts_as_denial, dispatch_error, quarantined_tool,
-    result_too_deep, too_many_denials, unknown_tool,
+    Ready, Resolved, Shaper, Started, counts_as_denial, dispatch_error, is_result_too_deep,
+    quarantined_tool, result_too_deep, too_many_denials, unknown_tool,
 };
 use crate::config::ExecuteLimits;
 use crate::given_once::{Rebuilt, WaitedFor};
@@ -7339,14 +7339,25 @@ impl Host<'_> {
         ToolOutcome::Halt
     }
 
-    /// A call served from its recorded outcome, in the answer's calls:
-    /// with the status its outcome had the first time, and, for a call its
-    /// server answered, the size of what the script got (JRN-003): the
-    /// recorded outcome is that, so a resumed run's report lists the call
-    /// as the uninterrupted run's does.
-    fn record_served(&self, seq: u64, tool: &str, outcome: &ToolOutcome) {
+    /// A call served from its recorded outcome: what the script is given,
+    /// and its line in the answer's calls, with the status its outcome had
+    /// the first time and, for a call its server answered, the size of what
+    /// the script got (JRN-003). The recorded outcome is that, so a resumed
+    /// run's report lists the call as the uninterrupted run's does. A
+    /// recorded value is given through [`given`](Self::given), as a live one
+    /// is, so one past the limit is the error a live one is (#788: a build
+    /// before it recorded such values as they were).
+    fn served_outcome(&self, seq: u64, tool: &str, outcome: ToolOutcome) -> ToolOutcome {
+        if let ToolOutcome::Result(value) = outcome {
+            return self.given(seq, tool, value, None);
+        }
         let bytes = |len: usize| u64::try_from(len).unwrap_or(u64::MAX);
-        match outcome {
+        match &outcome {
+            // Told by its cause: `unsupported_response` alone is also a call
+            // that failed (finding 1 of the reviewer's 8257433707).
+            ToolOutcome::Error(error) if is_result_too_deep(error) => {
+                self.record_too_deep(seq, tool, error);
+            }
             ToolOutcome::Error(error) => {
                 let status = match error.code() {
                     ErrorCode::Denied
@@ -7365,13 +7376,41 @@ impl Host<'_> {
                 let size = (status == "tool_error").then(|| bytes(error.text().len()));
                 self.record_sized(seq, tool, status, Some(error), size);
             }
-            ToolOutcome::Result(value) => {
-                self.record_sized(seq, tool, "ok", None, Some(bytes(json_len(value))));
-            }
             // The denial that ended the run (APP-008).
             ToolOutcome::End(error) => self.record(seq, tool, "denied", Some(error)),
             _ => self.record(seq, tool, "ok", None),
         }
+        outcome
+    }
+
+    /// What the script is given of call `seq`'s answer, `value` (redacted),
+    /// and the call's line in the run's `calls` (EXE-001, #788): the value,
+    /// listed `ok` with its size; or, nested deeper than a script is given
+    /// ([`MAX_VALUE_DEPTH`]), [`result_too_deep`] in its place, listed `ok`
+    /// with that code and the error's size, since the call was made and
+    /// answered. Every value the host gives the worker for a call passes
+    /// here, live ([`outcome_given`](Self::outcome_given)) or served from the
+    /// record ([`served_outcome`](Self::served_outcome)): it is the one check
+    /// of a value's depth, at the one limit. `depth` is the value's, when
+    /// its path measured it already.
+    fn given(&self, seq: u64, tool: &str, value: Value, depth: Option<usize>) -> ToolOutcome {
+        let depth = depth.unwrap_or_else(|| value_depth(&value));
+        if depth > MAX_VALUE_DEPTH {
+            let error = self.redacted(&result_too_deep(tool, depth));
+            self.record_too_deep(seq, tool, &error);
+            return ToolOutcome::Error(error);
+        }
+        let size = u64::try_from(json_len(&value)).unwrap_or(u64::MAX);
+        self.record_sized(seq, tool, "ok", None, Some(size));
+        ToolOutcome::Result(value)
+    }
+
+    /// Lists call `seq`, whose result was too deep for its script and which
+    /// got `error` in its place ([`given`](Self::given)): `ok`, since it was
+    /// made and answered, with the error's code and the size of its text.
+    fn record_too_deep(&self, seq: u64, tool: &str, error: &ModelError) {
+        let size = u64::try_from(error.text().len()).unwrap_or(u64::MAX);
+        self.record_sized(seq, tool, "ok", Some(error), Some(size));
     }
 
     fn record(&self, seq: u64, tool: &str, status: &'static str, error: Option<&ModelError>) {
@@ -7903,8 +7942,7 @@ impl Host<'_> {
                     self.record(call.seq, &call.tool, "ok", None);
                     return Some(ToolOutcome::Stop(stop));
                 }
-                self.record_served(call.seq, &call.tool, &outcome);
-                Some(outcome)
+                Some(self.served_outcome(call.seq, &call.tool, outcome))
             }
             Served::Stop(error) => Some(self.stop_with(Stop::Failed(error))),
             Served::Send => None,
@@ -8280,21 +8318,11 @@ impl Host<'_> {
                 let (given, depth) =
                     given.unwrap_or_else(|| normalized_for_a_script(&result, calls.secrets()));
                 match given {
-                    // EXE-001 (#788): the worker reads no deeper value. The
-                    // call was made, and the journal's record says so.
-                    Normalized::Value(_) if depth > MAX_VALUE_DEPTH => {
-                        let error = self.redacted(&result_too_deep(tool, depth));
-                        // The script gets the error's text as its exception.
-                        let size = u64::try_from(error.text().len()).unwrap_or(u64::MAX);
-                        self.record_sized(seq, tool, "ok", Some(&error), Some(size));
-                        ToolOutcome::Error(error)
-                    }
                     Normalized::Value(value) => {
                         // The script never holds a loaded secret (CRD-003).
+                        // Redaction does not deepen it.
                         let value = calls.secrets().redact(&value);
-                        let size = u64::try_from(json_len(&value)).unwrap_or(u64::MAX);
-                        self.record_sized(seq, tool, "ok", None, Some(size));
-                        ToolOutcome::Result(value)
+                        self.given(seq, tool, value, Some(depth))
                     }
                     Normalized::ToolError { message } => {
                         let error = ModelError::with_outside_reason(
