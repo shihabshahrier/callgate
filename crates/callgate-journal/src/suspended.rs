@@ -366,6 +366,36 @@ pub struct Held {
     pub lease_until_ms: u64,
 }
 
+/// What makes a stored run's row its writer's own (#544): each record of
+/// the run is stored only while the row is still this
+/// ([`Store::append_held`](crate::Store::append_held)).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnRow {
+    /// A claimer's: taken under its claim.
+    Held(Held),
+    /// A live run's that stored its row and has not claimed it: untaken, as
+    /// the run stored it. Any claim of it, by this process or another, and
+    /// any later store of the run, makes it another's.
+    Untaken {
+        /// The request it was stored waiting for.
+        approval_id: String,
+        /// The row's [`SuspendedRow::mark`].
+        mark: Vec<u8>,
+    },
+}
+
+impl OwnRow {
+    /// Whether `row` is still the writer's own.
+    pub(crate) fn is(&self, row: &SuspendedRow) -> bool {
+        match self {
+            Self::Held(held) => holds(row, held),
+            Self::Untaken { approval_id, mark } => {
+                !row.taken && row.approval_id == *approval_id && row.mark() == mark
+            }
+        }
+    }
+}
+
 /// One more request a stored run waits for: another asking call of its
 /// batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1175,24 +1205,32 @@ impl MemoryStore {
     }
 }
 
-/// Whether run `run_id`'s row is taken under the claim `held`, exactly:
-/// its claimer and its lease, whatever the time. Read on `connection`,
-/// whose transaction holds the write lock.
-pub(crate) async fn still_held_on(
+/// Whether run `run_id`'s row is still `own`, one read of it on the
+/// caller's transaction, which holds the write lock.
+pub(crate) async fn still_own_on(
     connection: &mut sqlx::SqliteConnection,
     run_id: &str,
-    held: &Held,
+    own: &OwnRow,
 ) -> Result<bool, StoreError> {
-    let found: Option<i64> = sqlx::query_scalar(
-        "SELECT 1 FROM suspended
-         WHERE run_id = ?1 AND taken = 1 AND claimer = ?2 AND lease_until_ms = ?3",
-    )
-    .bind(run_id)
-    .bind(&held.claimer)
-    .bind(int(held.lease_until_ms))
-    .fetch_optional(&mut *connection)
-    .await
-    .map_err(sql)?;
+    let query = match own {
+        OwnRow::Held(held) => sqlx::query_scalar(
+            "SELECT 1 FROM suspended
+             WHERE run_id = ?1 AND taken = 1 AND claimer = ?2 AND lease_until_ms = ?3",
+        )
+        .bind(run_id)
+        .bind(&held.claimer)
+        .bind(int(held.lease_until_ms)),
+        OwnRow::Untaken { approval_id, mark } => sqlx::query_scalar(
+            "SELECT 1 FROM suspended
+             WHERE run_id = ?1 AND taken = 0 AND approval_id = ?2
+               AND substr(sealed, 1, ?4) = ?3",
+        )
+        .bind(run_id)
+        .bind(approval_id)
+        .bind(mark)
+        .bind(i64::try_from(MARK_BYTES).unwrap_or(i64::MAX)),
+    };
+    let found: Option<i64> = query.fetch_optional(&mut *connection).await.map_err(sql)?;
     Ok(found.is_some())
 }
 
@@ -4011,6 +4049,131 @@ mod tests {
         let row = store.suspended("run_1").await.expect("peek");
         assert_eq!(row.map(|row| row.live_until_ms), Some(0));
     }
+
+    /// #544, in both stores: a live run's record is stored only while its
+    /// row is still untaken, as the run stored it. A claim of the row, the
+    /// row given back, the run stored again on another request or on the
+    /// same one, and the row gone each refuse it, and nothing of the group
+    /// is stored.
+    #[tokio::test]
+    async fn app_006_a_live_runs_record_needs_its_own_untaken_row() {
+        let dir = tempfile::tempdir().expect("dir");
+        let sqlite = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("open");
+        let memory = MemoryStore::default();
+        // What becomes of the row, and whether a record is stored then.
+        let steps = [
+            ("as stored", true),
+            ("its live hold ended", true),
+            ("claimed", false),
+            ("given back, untaken", true),
+            ("stored again on the same request", false),
+            ("stored on another request", false),
+            ("gone", false),
+        ];
+        for store in [
+            &memory as &dyn SuspendedStoreAndJournal,
+            &sqlite as &dyn SuspendedStoreAndJournal,
+        ] {
+            let live = SuspendedRow {
+                live_until_ms: 5_000,
+                holder: None,
+                ..row("run_1", "apr_1")
+            };
+            store.put_suspended(&live).await.expect("put");
+            let own = OwnRow::Untaken {
+                approval_id: "apr_1".to_owned(),
+                mark: live.mark().to_vec(),
+            };
+            let mut stored = 0;
+            let mut now_ms = 10_000;
+            let mut held = None;
+            for (step, may) in steps {
+                match step {
+                    "as stored" => {}
+                    "its live hold ended" => {
+                        let ended = store.not_running("run_1", "apr_1", live.mark());
+                        ended.await.expect("ended");
+                    }
+                    "claimed" => {
+                        let claim = Claim {
+                            claimer: "srv_2".to_owned(),
+                            now_ms,
+                            ..Claim::default()
+                        };
+                        let taken = store.take_suspended("run_1", "apr_1", &claim).await;
+                        held = Some(taken.expect("claim").expect("the row is free").held());
+                    }
+                    "given back, untaken" => {
+                        let held = held.take().expect("claimed before");
+                        assert!(store.give_back("run_1", &held).await.expect("given"));
+                    }
+                    "stored again on the same request" | "stored on another request" => {
+                        now_ms += 1_000_000;
+                        let claim = Claim {
+                            claimer: "srv_2".to_owned(),
+                            now_ms,
+                            ..Claim::default()
+                        };
+                        let on = store.suspended("run_1").await.expect("read");
+                        let on = on.expect("the row").approval_id;
+                        let taken = store.take_suspended("run_1", &on, &claim).await;
+                        let taken = taken.expect("claim").expect("the row is free");
+                        let other = step == "stored on another request";
+                        let mut again = SuspendedRow {
+                            approval_id: if other { "apr_2" } else { "apr_1" }.to_owned(),
+                            ..taken
+                        };
+                        // Sealed anew, as every store of a run is; on the
+                        // other request, with the first row's mark again, so
+                        // the request alone tells the two apart.
+                        again.sealed = live.sealed.clone();
+                        if !other {
+                            again.sealed[0] ^= 1;
+                        }
+                        assert!(store.put_suspended(&again).await.expect("put"), "{step}");
+                    }
+                    _ => {
+                        now_ms += 1_000_000;
+                        let claim = Claim {
+                            claimer: "srv_2".to_owned(),
+                            now_ms,
+                            ..Claim::default()
+                        };
+                        let taken = store.take_suspended("run_1", "apr_2", &claim).await;
+                        let held = taken.expect("claim").expect("the row is free").held();
+                        let gone = store.delete_suspended("run_1", &held).await;
+                        assert!(gone.expect("deleted"), "{step}");
+                    }
+                }
+                let entry = crate::Entry {
+                    run_id: "run_1".to_owned(),
+                    index: stored,
+                    kind: crate::EntryKind::RunState,
+                    data: serde_json::json!({"state": "running"}),
+                    prev_hash: None,
+                    hash: format!("{stored:064x}"),
+                };
+                let result = crate::SealedResult {
+                    run_id: "run_1".to_owned(),
+                    sequence: stored,
+                    sealed: vec![1],
+                };
+                let appended = store.append_held("run_1", &[entry], &[result], &own).await;
+                assert_eq!(appended, Ok(may), "{step}");
+                let sealed = store.sealed_result("run_1", stored).await.expect("read");
+                assert_eq!(sealed.is_some(), may, "{step}: its result");
+                stored += u64::from(may);
+                let entries = store.entries("run_1").await.expect("entries");
+                assert_eq!(entries.len() as u64, stored, "{step}: its entry");
+            }
+        }
+    }
+
+    /// A store of runs and of their entries.
+    trait SuspendedStoreAndJournal: SuspendedStore + crate::Store {}
+    impl<T: SuspendedStore + crate::Store> SuspendedStoreAndJournal for T {}
 
     /// #435 part 1 (criteria 1 to 3): storing a run that is already stored
     /// is a compare-and-set on the storer's own claim. The storer's claim

@@ -90,7 +90,7 @@ pub use store::{
 };
 pub use suspended::{
     AlsoWaits, Claim, ConversationRun, Held, LEASE_GRACE_MS, MAX_JOIN_CANDIDATES, MAX_JOINS_SHOWN,
-    MAX_STATE_BYTES, Proven, SuspendedJoin, SuspendedRow, SuspendedScript, SuspendedStore,
+    MAX_STATE_BYTES, OwnRow, Proven, SuspendedJoin, SuspendedRow, SuspendedScript, SuspendedStore,
 };
 pub use task::TaskEnd;
 
@@ -3272,9 +3272,10 @@ impl Writer {
         let (entries, results) = (&group.entries, &group.results);
         match &group.held {
             Some(held) => {
+                let own = OwnRow::Held(held.clone());
                 self.within_timeout(
                     self.store
-                        .append_held(&group.run_id, entries, results, held),
+                        .append_held(&group.run_id, entries, results, &own),
                 )
                 .await
             }
