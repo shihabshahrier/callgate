@@ -220,6 +220,17 @@ pub(crate) struct Listings {
     keeps: std::sync::atomic::AtomicU64,
 }
 
+/// A task that is stopped when this is dropped: the listing a call asked
+/// for, which ends with the call (CON-001; finding 1 of 8251936045 on
+/// #786). A task that has ended is not changed by it.
+struct StoppedWithCaller<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for StoppedWithCaller<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// `clock`'s time, in milliseconds since 1970, when it can be read.
 fn ms_now(clock: &dyn Clock) -> Option<u64> {
     clock
@@ -598,15 +609,18 @@ impl Listings {
         let started = self.now_ms().unwrap_or(0);
         // In a task of its own, as `listed_as` lists (#783; 8250768936 on
         // #786): the server's start and listing do not run on the stack of
-        // the call that asked, which can be deep in a resumed run.
-        let listing = {
+        // the call that asked, which can be deep in a resumed run. The task
+        // is stopped when this call is dropped (finding 1 of 8251936045),
+        // so a dropped call leaves no listing in flight, as when it ran
+        // here.
+        let mut listing = StoppedWithCaller(tokio::spawn({
             let dispatcher = Arc::clone(&self.dispatcher);
             let server = server.to_owned();
-            tokio::spawn(async move { dispatcher.listing(&server).await })
-        };
+            async move { dispatcher.listing(&server).await }
+        }));
         // A panic in it is this call's, as if it had run here; a task
         // cancelled is the runtime stopping.
-        let listed = match listing.await {
+        let listed = match (&mut listing.0).await {
             Ok(listed) => listed,
             Err(ended) if ended.is_panic() => std::panic::resume_unwind(ended.into_panic()),
             Err(_) => Err(DispatchError::stopping(server)),
