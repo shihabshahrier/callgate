@@ -20,6 +20,10 @@ pub struct DispatchError {
     /// For a `server_unavailable` whose start passed the server's
     /// `timeout` (#477), that limit.
     start_limit: Option<Duration>,
+    /// The request's own POST was answered 404 for its session (#787).
+    session_ended: bool,
+    /// The time ran out while the call's tool was checked again (#787).
+    in_check: bool,
 }
 
 impl DispatchError {
@@ -34,7 +38,16 @@ impl DispatchError {
             message: message.into(),
             limit: None,
             start_limit: None,
+            session_ended: false,
+            in_check: false,
         }
+    }
+
+    /// Whether the request's own POST, carrying a session id, was answered
+    /// 404: the server had ended the session, and did not take the request
+    /// (#787). The one failure after which callgate sends a request again.
+    pub(crate) fn session_ended(&self) -> bool {
+        self.session_ended
     }
 
     /// A server that did not answer within `limit` of its start (#477):
@@ -92,6 +105,44 @@ impl DispatchError {
         }
     }
 
+    /// A call to `server` whose claim or deadline ran out before the server
+    /// could take it: it was not sent.
+    pub(crate) fn not_sent_in_time(server: &str) -> Self {
+        Self::new(
+            "not_sent_in_time",
+            Some(server),
+            "the call's time to be sent ran out before the server could take it (the server was \
+             busy or still starting, its tools were being checked again, or the call was decided \
+             too late), so it was not sent",
+        )
+    }
+
+    /// [`not_sent_in_time`](Self::not_sent_in_time), while its tool was
+    /// checked again.
+    pub(crate) fn check_too_long(server: &str) -> Self {
+        Self {
+            in_check: true,
+            ..Self::not_sent_in_time(server)
+        }
+    }
+
+    /// For `not_sent_in_time`, whether the time ran out while the call's
+    /// tool was checked again before its send
+    /// ([`Dispatcher::call_sending`](crate::Dispatcher::call_sending)).
+    pub fn in_check(&self) -> bool {
+        self.in_check
+    }
+
+    /// A call to `server` that was not sent, or not taken, because the
+    /// server's tools are not known to be the ones it was checked with.
+    pub(crate) fn listing_changed(server: &str, why: impl fmt::Display) -> Self {
+        Self::new(
+            "listing_changed",
+            Some(server),
+            format!("{why}, so the call was not sent"),
+        )
+    }
+
     /// A machine-readable reason:
     ///
     /// - `invalid_config`: [`Dispatcher::new`](crate::Dispatcher::new)
@@ -111,6 +162,8 @@ impl DispatchError {
     /// - `listing_changed`: the server's tools may have changed since they
     ///   were checked (its listing epoch moved), or it ended the HTTP session
     ///   the request was sent on (#787); the request was not taken;
+    /// - `not_sent_in_time`: the call's time ran out before the server could
+    ///   take it, and it was not sent;
     /// - `protocol_error`: the server answered with a JSON-RPC error or broke
     ///   the protocol;
     /// - `timeout`: the server did not answer in time;
@@ -195,12 +248,14 @@ pub(crate) fn service_error(
         ServiceError::TransportSend(error)
             if crate::http::met_ended_session(error.error.as_ref()) =>
         {
-            DispatchError::new(
-                "listing_changed",
-                Some(server),
-                "the server ended its session (HTTP 404), so the request was not made; its tools \
-                 are checked again on a new one",
-            )
+            DispatchError {
+                session_ended: true,
+                ..DispatchError::new(
+                    "listing_changed",
+                    Some(server),
+                    "the server ended its session (HTTP 404), so the request was not made",
+                )
+            }
         }
         // An HTTP error's whole body can be in it (rmcp's
         // `UnexpectedServerResponse`): the server's text, so redacted and

@@ -2,7 +2,9 @@
 //! (data.md, "Dispatcher"; overview.md, "The central invariant").
 
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::fmt;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -19,10 +21,11 @@ use rmcp::{Peer, RoleClient};
 use serde_json::Value;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tokio_util::task::TaskTracker;
 
 use crate::connection::SECRET_PREFIX;
-use crate::connection::{Health, Revision, Server, Start};
+use crate::connection::{Health, Lease, Revision, SESSION_ENDED, Server, Start};
 use crate::error::{DispatchError, service_error, timed_out};
 use crate::line::{Ended, Oversized};
 use crate::listing::{ListingLimits, Over, Tally};
@@ -249,11 +252,23 @@ impl Dispatcher {
     /// [`list_tools`](Self::list_tools), with what the server said of how
     /// long the listing may be kept (`ttlMs`, SEP-2549; CON-005). rmcp's
     /// own cache stays off: every call lists the server. A listing that
-    /// finds the server's HTTP session ended fails with `listing_changed`
-    /// and is not asked for again here (#787): the next one goes out on a
-    /// new connection.
+    /// finds the server's HTTP session ended is asked for once more, from
+    /// its first page, on a new connection (#787): a listing changes nothing
+    /// on the server. A second ended session fails it (`listing_changed`).
     pub async fn listing(&self, server: &str) -> Result<Listed, DispatchError> {
         let server = self.server(server)?;
+        // The first one's lease is gone once it returns, so a server of one
+        // slot has it free for the second.
+        // Boxed (#783), as every step of a call below: the caller holds the
+        // two futures otherwise.
+        match crate::boxed(|| self.listed_once(server)).await {
+            Err(error) if error.session_ended() => crate::boxed(|| self.listed_once(server)).await,
+            listed => listed,
+        }
+    }
+
+    /// One listing of `server`, on one connection.
+    async fn listed_once(&self, server: &Server) -> Result<Listed, DispatchError> {
         let lease = self.lease(server).await?;
         // Once connected, before the first page is asked for: a change
         // while the listing runs makes it out of date at once.
@@ -345,7 +360,12 @@ impl Dispatcher {
         call: Call,
         progress: Option<&dyn ProgressSink>,
     ) -> Result<CallToolResult, DispatchError> {
-        self.call_sending(permit, call, progress, None).await
+        self.call_sending::<Infallible>(permit, call, progress, None, None)
+            .await
+            .map_err(|error| match error {
+                CallError::Dispatch(error) => error,
+                CallError::Check(never) => match never {},
+            })
     }
 
     /// [`call_reporting`](Self::call_reporting), telling `sent` once the
@@ -355,13 +375,31 @@ impl Dispatcher {
     /// failed on the way, drops `sent` untold. A script's batch delivers
     /// none of its refusals before each of its allowed calls is out (F1 of
     /// the re-check of #285).
-    pub async fn call_sending(
+    ///
+    /// `recheck` checks the call's tool as its server lists it now, and gives
+    /// the listing epoch it was checked at, or why the call is refused (#787;
+    /// the rulings 8252908544 and 8253056035 on #791). It gets no permit and
+    /// sends no call. It is asked:
+    ///
+    /// - before the first POST, when the server's listing epoch moved since
+    ///   the call's tool was checked, whatever moved it: nothing was sent;
+    /// - after the first POST, when that POST was answered 404 for its
+    ///   session: the server did not take the call.
+    ///
+    /// The call then goes out at that epoch, or not at all. So it has two
+    /// checks and two POSTs at most, and nothing but that 404 brings the
+    /// second POST, which ends the call whatever it ends with. The server's
+    /// timeout, counted from the first POST, bounds the whole. With no
+    /// `recheck`, a call whose epoch moved is refused (`listing_changed`),
+    /// and none is sent again.
+    pub async fn call_sending<E>(
         &self,
         permit: Permit,
         call: Call,
         progress: Option<&dyn ProgressSink>,
         sent: Option<tokio::sync::oneshot::Sender<()>>,
-    ) -> Result<CallToolResult, DispatchError> {
+        recheck: Option<Recheck<'_, E>>,
+    ) -> Result<CallToolResult, CallError<E>> {
         // data.md, "Dispatcher", step 1: the call must be the permitted one,
         // the same tool (#30) with the same arguments.
         let server = call.tool().split_once('.').map(|(server, _)| server);
@@ -374,7 +412,8 @@ impl Dispatcher {
                     permit.tool(),
                     call.tool()
                 ),
-            ));
+            )
+            .into());
         }
         if args_hash(call.args()) != *permit.args_hash() {
             return Err(DispatchError::new(
@@ -384,7 +423,8 @@ impl Dispatcher {
                     "the arguments of `{}` are not the ones its permit was issued for",
                     call.tool()
                 ),
-            ));
+            )
+            .into());
         }
         let (server_name, tool) = split_tool(call.tool())?;
         let server = self.server(server_name)?;
@@ -400,7 +440,8 @@ impl Dispatcher {
                         call.tool(),
                         json_kind(other)
                     ),
-                ));
+                )
+                .into());
             }
         };
 
@@ -409,28 +450,27 @@ impl Dispatcher {
         // none left, it is not sent even to a free server (N1 of the review
         // of `7f02e192`): a timeout polls its future once before its
         // deadline.
-        let not_in_time = || {
-            DispatchError::new(
-                "not_sent_in_time",
-                Some(server_name),
-                "the call's time to be sent ran out before the server could take it (the \
-                 server was busy or still starting, or the call was decided too late), so \
-                 it was not sent",
-            )
-        };
         // A call whose answer may be waited for no time at all (a zero bound
         // from N9's stored timeout) is not sent either: a send bounded by
         // zero could reach the server and still be reported `timeout` (Z of
         // the architect's review of #396 at `d3c445c1`).
-        if call.timeout_bound().is_some_and(|bound| bound.is_zero()) {
-            return Err(not_in_time());
+        if call.timeout_bound().is_some_and(|bound| bound.is_zero())
+            || call.send_wait().is_some_and(|wait| wait.is_zero())
+        {
+            return Err(DispatchError::not_sent_in_time(server_name).into());
         }
-        let lease = match call.send_wait() {
-            Some(wait) if wait.is_zero() => return Err(not_in_time()),
-            Some(wait) => tokio::time::timeout(wait, self.lease(server))
+        // A resumed one-call run's send is bounded by the timeout its claim's
+        // lease was measured by, when that is shorter (N9 of the review of
+        // `34b9457c`).
+        let timeout = call
+            .timeout_bound()
+            .map_or(server.timeout(), |bound| bound.min(server.timeout()));
+        let send_by = call.send_wait().map(|wait| Instant::now() + wait);
+        let mut lease = match send_by {
+            Some(by) => tokio::time::timeout_at(by, crate::boxed(|| self.lease(server)))
                 .await
-                .map_err(|_| not_in_time())??,
-            None => self.lease(server).await?,
+                .map_err(|_| DispatchError::not_sent_in_time(server_name))??,
+            None => crate::boxed(|| self.lease(server)).await?,
         };
         // C2 of the review of #275: its tool was checked at a listing epoch.
         // A reconnect in this lease, or a `list_changed` since, moved it,
@@ -438,13 +478,18 @@ impl Dispatcher {
         if let Some(expected) = call.listing_epoch()
             && server.epoch() != expected
         {
-            return Err(DispatchError::new(
-                "listing_changed",
-                Some(server_name),
-                "the server's tools changed since the call's tool was checked, so it was not sent",
-            ));
+            let Some(recheck) = recheck else {
+                return Err(DispatchError::listing_changed(
+                    server_name,
+                    "the server's tools may have changed since the call's tool was checked",
+                )
+                .into());
+            };
+            // The check lists the server, which takes a slot of its own.
+            drop(lease);
+            let by = send_by.unwrap_or_else(|| Instant::now() + timeout);
+            lease = crate::boxed(|| self.lease_checked(server, recheck, by)).await?;
         }
-        let redactor = self.inner.redactor();
         let mut params = CallToolRequestParams::new(tool.to_owned());
         if let Some(arguments) = arguments {
             params = params.with_arguments(arguments);
@@ -469,6 +514,85 @@ impl Dispatcher {
         if !meta.0.0.is_empty() {
             params.meta = Some(meta);
         }
+
+        let deadline = Instant::now() + timeout;
+        let again = params.clone();
+        let first =
+            crate::boxed(|| self.post(server, lease, params, timeout, progress, sent)).await;
+        // The allow list of what is sent again, one entry long: the POST's
+        // own 404 for its session says that the server did not take it.
+        let recheck = match (&first, recheck) {
+            (Err(error), Some(recheck)) if error.session_ended() => recheck,
+            _ => return Ok(first?),
+        };
+        // `post` took the first lease, so its slot is free again.
+        let lease = crate::boxed(|| self.lease_checked(server, recheck, deadline)).await?;
+        tracing::info!(
+            server = %server_name,
+            tool,
+            "the server ended its session; the call went out on a new one, once its tool was \
+             checked there"
+        );
+        let left = deadline.saturating_duration_since(Instant::now());
+        crate::boxed(|| self.post(server, lease, again, left, progress, None))
+            .await
+            .map_err(|error| match error.code() {
+                "timeout" => timed_out(server_name, timeout).into(),
+                _ => error.into(),
+            })
+    }
+
+    /// `recheck`'s answer, then a lease of `server` at the listing epoch it
+    /// gave, both by `by`. Past it, the call is not sent. No lease of the
+    /// caller's may be held: the check lists the server.
+    async fn lease_checked<'s, E>(
+        &self,
+        server: &'s Server,
+        recheck: Recheck<'_, E>,
+        by: Instant,
+    ) -> Result<Lease<'s>, CallError<E>> {
+        let name = server.name();
+        let checked = async {
+            let epoch = recheck().await.map_err(CallError::Check)?;
+            let lease =
+                crate::boxed(|| self.lease(server))
+                    .await
+                    .map_err(|error| match error.code() {
+                        "stopping" | "not_allowed" => error,
+                        // Whatever kept it from connecting, the call was not sent.
+                        _ => DispatchError::listing_changed(name, error.message()),
+                    })?;
+            if server.epoch() != epoch {
+                return Err(DispatchError::listing_changed(
+                    name,
+                    "the server's tools may have changed again since they were checked",
+                )
+                .into());
+            }
+            Ok(lease)
+        };
+        match tokio::time::timeout_at(by, checked).await {
+            // A timeout polls its future once more at its deadline.
+            Ok(Ok(_)) if Instant::now() >= by => Err(DispatchError::check_too_long(name).into()),
+            Ok(checked) => checked,
+            Err(_) => Err(DispatchError::check_too_long(name).into()),
+        }
+    }
+
+    /// One `tools/call` on `lease`, answered within `timeout`: one POST to an
+    /// HTTP server. The lease ends with it.
+    async fn post(
+        &self,
+        server: &Server,
+        lease: Lease<'_>,
+        params: CallToolRequestParams,
+        timeout: Duration,
+        progress: Option<&dyn ProgressSink>,
+        sent: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> Result<CallToolResult, DispatchError> {
+        let server_name = server.name();
+        let tool = params.name.to_string();
+        let redactor = self.inner.redactor();
         // Dropping the request on a timeout sends `notifications/cancelled`.
         // An answer over the bound on one message fails the call at once
         // (#170).
@@ -486,12 +610,6 @@ impl Dispatcher {
             Ended::NotAllowed(url) => DispatchError::not_allowed(server_name, &url),
             Ended::Refused(refusal) => refused_answer(server_name, &refusal, redactor.as_deref()),
         };
-        // A resumed one-call run's send is bounded by the timeout its claim's
-        // lease was measured by, when that is shorter (N9 of the review of
-        // `34b9457c`).
-        let timeout = call
-            .timeout_bound()
-            .map_or(server.timeout(), |bound| bound.min(server.timeout()));
         let response = match progress {
             None => request(
                 server,
@@ -601,7 +719,22 @@ impl Dispatcher {
     /// server that was never started is reported as such, and not started.
     pub async fn health(&self, server: &str) -> Result<Health, DispatchError> {
         let redactor = self.inner.redactor();
-        Ok(self.server(server)?.health(redactor.as_deref()).await)
+        let server = self.server(server)?;
+        let health = server.health(redactor.as_deref()).await;
+        // A server that ended its session answered. Whether it is healthy,
+        // a new connection says (#787), once.
+        if !matches!(&health, Health::Unhealthy { reason } if reason == SESSION_ENDED) {
+            return Ok(health);
+        }
+        match self.lease(server).await {
+            Ok(lease) => drop(lease),
+            Err(error) => {
+                return Ok(Health::Unhealthy {
+                    reason: error.message().to_owned(),
+                });
+            }
+        }
+        Ok(server.health(redactor.as_deref()).await)
     }
 
     /// Stops every started server: closes connections and ends stdio
@@ -887,6 +1020,31 @@ async fn call_once(
     };
     abandoned.id = None;
     Ok(Ok(call_response(answer?)?))
+}
+
+/// The check of a call's tool that [`Dispatcher::call_sending`] asks for
+/// before it sends the call to a server whose tools may have changed: the
+/// server's tool as it is listed now, against its pin and against the
+/// definition the call was decided with. It gives the listing epoch of that
+/// listing, or why the call is refused.
+pub type Recheck<'a, E> = &'a (dyn Fn() -> Checking<'a, E> + Send + Sync);
+
+/// One [`Recheck`], under way.
+pub type Checking<'a, E> = Pin<Box<dyn Future<Output = Result<u64, E>> + Send + 'a>>;
+
+/// Why [`Dispatcher::call_sending`] has no tool result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallError<E> {
+    /// The dispatcher's own reason.
+    Dispatch(DispatchError),
+    /// The [`Recheck`]'s: the call was not made.
+    Check(E),
+}
+
+impl<E> From<DispatchError> for CallError<E> {
+    fn from(error: DispatchError) -> Self {
+        CallError::Dispatch(error)
+    }
 }
 
 /// What a server said of how long its listing may be kept: a page's

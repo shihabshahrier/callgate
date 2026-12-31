@@ -9262,8 +9262,11 @@ const AGAIN: &str = "Submitting this script again starts a new run and repeats t
 /// - `rejected` (before the gate, the lookup's `server_unavailable` too) or
 ///   `denied` (by the gate, or a decision it could not record);
 /// - `failed` with `journal_error` or `credentials_unavailable`, or with a
-///   `server_unavailable` whose cause is `not_allowed` or
-///   `listing_too_large`.
+///   `server_unavailable` whose cause is `listing_changed`,
+///   `listing_too_large`, `not_allowed`, `not_sent_in_time` or `stopping`:
+///   the table on #787 has every way to each;
+/// - `failed` with `tool_quarantined` or `unknown_tool`, which only the
+///   check of a call's tool before it is sent gives (`Calls::rechecked`).
 ///
 /// So a `timeout`, a `server_unavailable` once sent, a `protocol_error`, an
 /// `unsupported_response` (an answer callgate could not pass on), an
@@ -9282,12 +9285,24 @@ fn outcome_unknown(status: &str, error: Option<&ModelError>) -> bool {
 /// sent ([`outcome_unknown`]).
 fn known_not_sent(error: &ModelError) -> bool {
     match error.code() {
-        ErrorCode::JournalError | ErrorCode::CredentialsUnavailable => true,
+        ErrorCode::JournalError
+        | ErrorCode::CredentialsUnavailable
+        | ErrorCode::ToolQuarantined
+        | ErrorCode::UnknownTool => true,
         ErrorCode::ServerUnavailable => error
             .details_value()
             .and_then(|details| details.get("cause"))
             .and_then(Value::as_str)
-            .is_some_and(|cause| matches!(cause, "not_allowed" | "listing_too_large" | "stopping")),
+            .is_some_and(|cause| {
+                matches!(
+                    cause,
+                    "listing_changed"
+                        | "listing_too_large"
+                        | "not_allowed"
+                        | "not_sent_in_time"
+                        | "stopping"
+                )
+            }),
         _ => false,
     }
 }

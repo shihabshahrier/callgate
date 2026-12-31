@@ -31,7 +31,7 @@ use callgate_journal::{
     ResultRecord, RunEnd, RunFinished, RunRecord, RunStateKind, idempotency_key,
 };
 use callgate_mcp::{
-    CONVERSATION_META_KEY, CallContext, Conversation, ConversationSource, DispatchError,
+    CONVERSATION_META_KEY, CallContext, CallError, Conversation, ConversationSource, DispatchError,
     Dispatcher, ProgressSink, error_result,
 };
 use callgate_policy::labels::LabelUse;
@@ -3626,6 +3626,7 @@ impl Calls {
             rules,
             holding,
             claim,
+            tool_hash,
         }))
     }
 
@@ -3748,12 +3749,18 @@ impl Calls {
             rules,
             holding,
             claim,
+            tool_hash,
         } = ready;
         let started = Instant::now();
-        let outcome = self
-            .dispatcher
-            .call_sending(permit, call, progress, sent)
-            .await;
+        // The one place that sends a call, so every call has its check.
+        let recheck = || -> callgate_mcp::Checking<'_, ModelError> {
+            crate::stack::boxed(|| self.rechecked(name, &namespaced, &tool_hash))
+        };
+        let outcome = crate::stack::boxed(|| {
+            self.dispatcher
+                .call_sending(permit, call, progress, sent, Some(&recheck))
+        })
+        .await;
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         // A stored one-call run's claimer journals nothing more for its run
         // once its claim no longer holds the row, its call's result included
@@ -3789,7 +3796,9 @@ impl Calls {
         // nothing.
         let from_server = match &outcome {
             Ok(_) => true,
-            Err(error) => error.code() == "protocol_error",
+            Err(CallError::Dispatch(error)) => error.code() == "protocol_error",
+            // callgate's own refusal: nothing of the call's answer is in it.
+            Err(CallError::Check(_)) => false,
         };
         let labels_added = if from_server { sources } else { Vec::new() };
         self.taint(
@@ -3824,8 +3833,21 @@ impl Calls {
                 )
             }
             Err(error) => {
-                tracing::warn!(tool = %namespaced, error = %error, "a call failed");
-                let error = dispatch_error(name, &error);
+                let error = match error {
+                    CallError::Dispatch(error) => {
+                        tracing::warn!(tool = %namespaced, error = %error, "a call failed");
+                        dispatch_error(name, &error)
+                    }
+                    CallError::Check(error) => {
+                        tracing::warn!(
+                            tool = %namespaced,
+                            code = error.code().as_str(),
+                            "a call was not made: its tool, checked again before it was sent, \
+                             was refused"
+                        );
+                        error
+                    }
+                };
                 // The cause callgate named for a `server_unavailable`, which
                 // its record keeps (item 2 of the architect's read of #396
                 // at `e838de3c`, answer (a)): `stopping` says nothing was
@@ -3938,6 +3960,46 @@ impl Calls {
                 "Call a tool its server lists now; `search_tools` finds them.",
             )),
             Err(error) => Err(dispatch_error(name, &error)),
+        }
+    }
+
+    /// The check of tool `namespaced` that the dispatcher asks for between a
+    /// call's decision and its send ([`Dispatcher::call_sending`]; #787): its
+    /// server listed now, through the pin check. It passes, with the
+    /// listing's epoch, only on the definition the call was decided with,
+    /// `tool_hash`: the lock may have changed since, and what a person
+    /// approved, the arguments' check, the labels and the output schema are
+    /// all of that definition. Every error is one of a call that was not
+    /// made ([`known_not_sent`](crate::script)).
+    async fn rechecked(
+        &self,
+        name: &str,
+        namespaced: &str,
+        tool_hash: &str,
+    ) -> Result<u64, ModelError> {
+        let (server, tool_name) = namespaced.split_once('.').unwrap_or(("?", namespaced));
+        match crate::stack::boxed(|| self.listings.relisted(server, tool_name)).await {
+            Ok(Lookup::Offered(tool, epoch)) => {
+                let now = callgate_catalog::lock::pin(&callgate_catalog::lock::definition(&tool));
+                if now == tool_hash {
+                    Ok(epoch)
+                } else {
+                    Err(listing_changed(name, server))
+                }
+            }
+            Ok(Lookup::Quarantined(changed)) => Err(quarantined_tool(server, tool_name, &changed)),
+            Ok(Lookup::NotListed) => Err(unknown_tool(
+                name,
+                "Its server no longer lists it: the server reconnected or said its tools changed.",
+                "Call a tool its server lists now; `search_tools` finds them.",
+            )),
+            Err(error) => Err(match error.code() {
+                "stopping" | "not_allowed" | "listing_too_large" => dispatch_error(name, &error),
+                _ => {
+                    tracing::warn!(tool = %namespaced, error = %error, "a tool could not be checked");
+                    unchecked(name, server)
+                }
+            }),
         }
     }
 
@@ -4762,6 +4824,8 @@ pub(crate) struct Ready<'a> {
     /// The claim its runner holds on what this process keeps for the run,
     /// which its result's taint goes in under (C of the same review).
     claim: Option<ClaimToken>,
+    /// The hash of the tool's definition the call was decided with.
+    tool_hash: String,
 }
 
 /// How [`Calls::begin`] left a call.
@@ -5275,18 +5339,10 @@ pub(crate) fn conversation_spent_error(name: Option<&str>, reason: String) -> Mo
 /// on; the rest goes to the log.
 pub(crate) fn dispatch_error(name: &str, error: &DispatchError) -> ModelError {
     if error.code() == "listing_changed" {
-        let server = error.server().unwrap_or("?");
-        return ModelError::new(
-            ErrorCode::ServerUnavailable,
-            format!(
-                "{} was not made: server `{server}`'s tools changed as it was about to be sent.",
-                the_call(name)
-            ),
-            "callgate sends a call only to tools it checked against their pins, and the server \
-             reconnected or said its tools changed.",
-            "Call it again; callgate checks the server's new tools first.",
-        )
-        .details(json!({"server": server, "cause": "listing_changed"}));
+        return listing_changed(name, error.server().unwrap_or("?"));
+    }
+    if error.in_check() {
+        return checked_too_long(name, error.server().unwrap_or("?"));
     }
     if error.code() == "not_sent_in_time" {
         return not_sent_in_time(name, error.server().unwrap_or("?"));
@@ -5455,6 +5511,68 @@ fn not_sent_in_time(name: &str, server: &str) -> ModelError {
     .details(json!({"server": server, "cause": "not_sent_in_time"}))
 }
 
+/// `server_unavailable`, cause `not_sent_in_time`: the call's time ran out
+/// while its tool was checked again ([`Calls::rechecked`]). True of a call
+/// that was never stored too, unlike [`not_sent_in_time`].
+fn checked_too_long(name: &str, server: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::ServerUnavailable,
+        format!(
+            "{} was not made: its time ran out before server `{server}` could take it.",
+            the_call(name)
+        ),
+        "The server reconnected or said its tools changed, so callgate checked the tool again \
+         before it sent the call, and the time it had for that (at most `timeout` in the \
+         server's config) passed meanwhile.",
+        "Make the call again; it asks for approval again if the policy asks.",
+    )
+    .details(json!({"server": server, "cause": "not_sent_in_time"}))
+}
+
+/// `server_unavailable`, cause `listing_changed`: a call that was not sent,
+/// or not taken, since the server's tools are not the ones it was checked
+/// with.
+fn listing_changed(name: &str, server: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::ServerUnavailable,
+        format!(
+            "{} was not made: server `{server}`'s tools changed as it was about to be sent.",
+            the_call(name)
+        ),
+        "callgate sends a call only to tools it checked against their pins, and the server \
+         reconnected or said its tools changed.",
+        "Call it again; callgate checks the server's new tools first.",
+    )
+    .details(json!({"server": server, "cause": "listing_changed"}))
+}
+
+/// `server_unavailable`, cause `listing_changed`: a call that was not made
+/// because its tool could not be checked again, the server being out of
+/// reach or its listing failing.
+fn unchecked(name: &str, server: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::ServerUnavailable,
+        format!(
+            "{} was not made: callgate could not list server `{server}`'s tools again.",
+            the_call(name)
+        ),
+        "The server reconnected or said its tools changed, and callgate sends a call only to \
+         tools it checked against their pins.",
+        "Try again later; if it keeps failing, tell the user the server is unavailable.",
+    )
+    .details(json!({"server": server, "cause": "listing_changed"}))
+}
+
+/// The errors callgate itself words for a call its check did not let go.
+#[cfg(test)]
+pub(crate) fn not_made_by_the_check(name: &str, server: &str) -> [ModelError; 3] {
+    [
+        listing_changed(name, server),
+        unchecked(name, server),
+        checked_too_long(name, server),
+    ]
+}
+
 /// The call `name`, as an error's first sentence starts: the model's name,
 /// quoted whole or not at all, since the answer is redacted only after and
 /// `ModelError::new` cuts each sentence (#147 review).
@@ -5504,7 +5622,12 @@ fn listing_too_large(name: &str, server: &str, limit: &str) -> ModelError {
 }
 
 /// [`dispatch_error`], from the error's code, server and message.
-fn shown_error(name: &str, code: &str, server: Option<&str>, message: &str) -> ModelError {
+pub(crate) fn shown_error(
+    name: &str,
+    code: &str,
+    server: Option<&str>,
+    message: &str,
+) -> ModelError {
     let server = server.unwrap_or("?");
     let call = the_call(name);
     let may_have_run = "The call may or may not have taken effect; check before you repeat it.";

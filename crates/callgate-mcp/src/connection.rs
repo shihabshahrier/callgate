@@ -71,7 +71,7 @@ const CRASH_LOOP_EXITS: u32 = 3;
 const FIRST_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// Why a connection whose HTTP session ended is replaced (#787).
-const SESSION_ENDED: &str = "the server ended its session (HTTP 404)";
+pub(crate) const SESSION_ENDED: &str = "the server ended its session (HTTP 404)";
 
 /// A running MCP client for one server.
 type Client = RunningService<RoleClient, ClientConfig>;
