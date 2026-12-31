@@ -1242,4 +1242,68 @@ mod tests {
         }
         assert_eq!(accounted(&oversized), (vec![], 1), "past 64 held");
     }
+
+    /// #453, point 1 of the architect's 8247433731 on #782: what is kept
+    /// for an event held is fixed in size, and a server's event id is
+    /// untrusted. An event id is kept up to [`HEAD_BYTES`]; a cut event whose
+    /// last event id is one byte over is not held, and is accounted for at
+    /// once, as when no reconnect follows: its call ends, once, as an answer
+    /// callgate could not read, and nothing is counted. One at the bound is
+    /// held. An id over the bound that moves rmcp's last id past an event
+    /// held, or that a response is asked for again from, holds nothing
+    /// either: the event held is accounted for then.
+    #[test]
+    fn tru_002_an_sse_event_after_an_event_id_over_the_bound_is_not_held() {
+        let five = || vec![RequestId::Number(5)];
+        let error = serde_json::to_string(&unreadable(RequestId::Number(5))).expect("JSON");
+        let ended = format!("data: {error}\n\n").into_bytes();
+        for (what, length, held) in [
+            ("one byte over the bound", HEAD_BYTES + 1, false),
+            ("at the bound", HEAD_BYTES, true),
+        ] {
+            let oversized = Arc::new(Oversized::default());
+            sent(&oversized, 5);
+            let primed = format!("id: {}\nretry: 50\ndata:\n\n", "i".repeat(length));
+            let events = Events::new("web", Arc::clone(&oversized)).resuming(
+                policy(),
+                Some(RequestId::Number(5)),
+                None,
+            );
+            let passed = read(events, &[primed.as_bytes(), &cut(5)].concat());
+            oversized.connection_ended("web");
+            if held {
+                assert_eq!(passed, primed.as_bytes(), "{what}");
+                assert_eq!(
+                    accounted(&oversized),
+                    (vec![], 1),
+                    "{what}: held, then counted"
+                );
+            } else {
+                assert_eq!(passed, [primed.as_bytes(), &ended].concat(), "{what}");
+                assert_eq!(accounted(&oversized), (five(), 0), "{what}: ended at once");
+            }
+        }
+
+        // rmcp's last id moves to one over the bound while an event is held.
+        let oversized = holding();
+        let long = format!("id: {}\ndata:\n\n", "i".repeat(HEAD_BYTES + 1));
+        let passed = read(resumed(&oversized, "e1"), long.as_bytes());
+        assert_eq!(passed, long.as_bytes());
+        assert_eq!(accounted(&oversized), (five(), 0), "moved past the bound");
+        oversized.connection_ended("web");
+        assert_eq!(accounted(&oversized), (five(), 0), "once");
+
+        // A response asked for again from an id over the bound.
+        let oversized = Arc::new(Oversized::default());
+        sent(&oversized, 5);
+        let from = "i".repeat(HEAD_BYTES + 1);
+        let passed = read(resumed(&oversized, &from), &cut(5));
+        oversized.connection_ended("web");
+        assert_eq!(passed, ended, "asked for again from a long id");
+        assert_eq!(
+            accounted(&oversized),
+            (five(), 0),
+            "asked for again from a long id"
+        );
+    }
 }
