@@ -661,6 +661,12 @@ It is also the answer to a call whose answer from the server was over the 16 MiB
 unsupported_response: The call to `docs__export` got an answer callgate cannot pass on. The answer is over the 16 MiB bound on one message. Use another tool, or ask for less (a narrower query or a smaller page).
 ```
 
+A script also gets it for a call whose result nests deeper than a script is given, 60 levels of lists and objects (runtime.md, "How deep a value nests"; #788). The call was made and answered, and the run goes on: the script catches it as a `RuntimeError`. `details` is `{"cause": "result_too_deep", "depth", "limit"}`.
+
+```text
+unsupported_response: The call to `docs.tree` was made, and its result is one callgate cannot give a script. The result nests 61 levels of lists and objects, deeper than the 60 a script is given. Do not make the call again for the same result; ask the tool for less (a narrower query or a smaller page), or use another tool.
+```
+
 ### credentials_unavailable
 
 The secret that the server's settings refer to could not be read. The log names the secret and the backend; the model is not told.

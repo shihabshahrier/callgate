@@ -570,9 +570,9 @@ async fn con_003_783_a_joined_runs_lookup_starts_its_stopped_stdio_server_on_hal
     // it is answered; its failure reaches the run only once `serve` has seen
     // the connection end, and the script catches it. The refund's lookup
     // then lists `svc`, and that listing starts it. The first call's
-    // argument is nested as deep as a run takes it (a call message wraps
-    // arguments in two levels).
-    let deepest = callgate_proto::MAX_NESTING_DEPTH - 2;
+    // argument is nested as deep as a run takes a value
+    // (`callgate_proto::MAX_VALUE_DEPTH`, #788).
+    let deepest = callgate_proto::MAX_VALUE_DEPTH;
     let scenario = Scenario::from_json(
         &json!({
             "name": "svc",
@@ -689,13 +689,12 @@ async fn con_003_783_a_joined_runs_first_call_starts_a_stdio_server_on_the_stack
 async fn app_006_783_arguments_and_a_result_nested_as_deep_as_a_run_takes_on_half_the_worker_stack()
 {
     // The first row's path with its input nested as deep as the run
-    // takes it: `svc.ping`'s argument at the sandbox protocol's bound (a
-    // call message wraps arguments in two levels), and the refund's
-    // result as deep as the worker reads it (a result message wraps a
-    // value in two levels; a deeper one stops the worker, #788). The
-    // gate, the journal and the redactor walk both inside the run.
-    let wrapping = 2;
-    let deepest = callgate_proto::MAX_NESTING_DEPTH - wrapping;
+    // takes it: `svc.ping`'s argument and the refund's result each at the
+    // limit of a value either side sends (`callgate_proto::MAX_VALUE_DEPTH`;
+    // a deeper argument is refused in the worker, and a deeper result is an
+    // error of its call, #788). The gate, the journal and the redactor walk
+    // both inside the run.
+    let deepest = callgate_proto::MAX_VALUE_DEPTH;
     let mut result = json!(1);
     for _ in 1..deepest {
         result = json!([result]);

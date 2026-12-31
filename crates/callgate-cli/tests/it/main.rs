@@ -145,6 +145,10 @@ mod typecheck_confined;
 mod typecheck_valid;
 mod unpassed_methods;
 mod unreadable_requests;
+// A value nested to the sandbox protocol's limit (EXE-001); it counts the
+// pool's workers with `ps`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod value_nesting;
 mod version;
 #[cfg(unix)]
 mod worker_memory;

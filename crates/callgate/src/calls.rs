@@ -3872,15 +3872,6 @@ impl Calls {
         }))
     }
 
-    /// [`send_shaped`](Self::send_shaped), the whole result kept.
-    pub(crate) async fn send(
-        &self,
-        ready: Ready<'_>,
-        sent: tokio::sync::oneshot::Sender<()>,
-    ) -> CallEnd {
-        self.send_shaped(ready, Shaped::whole, Some(sent)).await
-    }
-
     /// `result` as its caller may read it: its `structuredContent` dropped
     /// unless the tool has no output schema, or the content is valid
     /// against it (TYP-003), checked in a schema worker (#347). The rest of
@@ -4043,6 +4034,7 @@ impl Calls {
                 .map(|label| Taint::call(label.clone(), namespaced.clone(), None)),
         );
         let mut cause = None;
+        let mut too_deep = None;
         let (status, recorded, code, end, truncated) = match outcome {
             Ok(result) => {
                 let (status, code) = if result.is_error == Some(true) {
@@ -4058,6 +4050,7 @@ impl Calls {
                     .vetted(&namespaced, result, output_schema.as_deref())
                     .await;
                 let shaped = shape(result);
+                too_deep = shaped.too_deep;
                 (
                     status,
                     recorded,
@@ -4116,6 +4109,9 @@ impl Calls {
         let was_cut = truncated.is_some();
         if let Some(truncated) = truncated {
             record = record.truncated(truncated);
+        }
+        if let Some(too_deep) = too_deep {
+            record = record.too_deep(too_deep);
         }
         self.journal.result(record).await;
         // TYP-004: a successful result of a tool without an `outputSchema`
@@ -5725,6 +5721,40 @@ fn message_too_large(name: &str, server: &str) -> ModelError {
     .details(json!({"server": server, "cause": "message_too_large"}))
 }
 
+/// A script's call whose result nests `depth` levels, deeper than a script
+/// is given ([`callgate_proto::MAX_VALUE_DEPTH`]; EXE-001, #788): the call
+/// was made and answered, and the script gets this in place of its result.
+/// Its wire kind is `tool_error`, as every code is but a refusal's, an
+/// expiry's and a timeout's: the call was made, and gave no value the script
+/// can hold. A script catches it as a `RuntimeError`.
+pub(crate) fn result_too_deep(name: &str, depth: usize) -> ModelError {
+    let limit = callgate_proto::MAX_VALUE_DEPTH;
+    ModelError::new(
+        ErrorCode::UnsupportedResponse,
+        format!(
+            "{} was made, and its result is one callgate cannot give a script.",
+            the_call(name)
+        ),
+        format!(
+            "The result nests {depth} levels of lists and objects, deeper than the {limit} a \
+             script is given."
+        ),
+        "Do not make the call again for the same result; ask the tool for less (a narrower \
+         query or a smaller page), or use another tool.",
+    )
+    .details(json!({"cause": "result_too_deep", "depth": depth, "limit": limit}))
+}
+
+/// Whether `error` is [`result_too_deep`]'s, as a recorded outcome holds
+/// it: told by its cause, since `unsupported_response` is also the code of
+/// calls that failed (#788).
+pub(crate) fn is_result_too_deep(error: &ModelError) -> bool {
+    error.code() == ErrorCode::UnsupportedResponse
+        && error
+            .details_value()
+            .is_some_and(|details| details["cause"] == "result_too_deep")
+}
+
 /// `server_unavailable`, cause `not_sent_in_time`: a stored one-call run's
 /// call `name`, to `server`, whose claim's time to send ran out before the
 /// server took it. The server's slot or start held it (B of the review of
@@ -6031,6 +6061,21 @@ mod tests {
         assert!(
             last.is_err(),
             "errors.md's server_unavailable has a ninth example"
+        );
+    }
+
+    /// #788: a script's call whose result nests too deep, as errors.md's
+    /// third `unsupported_response` example shows it.
+    #[test]
+    fn exe_001_a_result_too_deep_for_a_script_is_errors_md_golden() {
+        let error = result_too_deep("docs.tree", callgate_proto::MAX_VALUE_DEPTH + 1);
+        assert_eq!(
+            error.text(),
+            crate::suspend::errors_md_example("unsupported_response", 3)
+        );
+        assert_eq!(
+            error.details_value().expect("details"),
+            &json!({"cause": "result_too_deep", "depth": 61, "limit": 60})
         );
     }
 
