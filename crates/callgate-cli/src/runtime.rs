@@ -67,6 +67,11 @@ pub(crate) fn current_thread_without_drivers() -> io::Result<Runtime> {
 }
 
 fn build(builder: &mut tokio::runtime::Builder) -> io::Result<Runtime> {
+    // The test hook `CALLGATE_TEST_WORKER_STACK` (test-hooks builds): each
+    // of the runtime's threads on a stack of that size (#783).
+    if let Some(bytes) = callgate::lifetime::test_worker_stack() {
+        builder.thread_stack_size(bytes);
+    }
     let runtime = builder.build()?;
     // The test hook `CALLGATE_TEST_HOLD_RUNTIME` (test-hooks builds).
     callgate::lifetime::test_hold_runtime(runtime.handle());

@@ -39,6 +39,23 @@ pub fn test_hold_runtime(runtime: &tokio::runtime::Handle) {
     let _ = runtime;
 }
 
+/// The test hook `CALLGATE_TEST_WORKER_STACK=<bytes>` (#783): in builds
+/// with test hooks, the size of the stack of each thread a command's
+/// runtime starts, in place of the command's own, so a test runs `serve`'s
+/// deepest paths on a smaller stack and a path that grew past it fails that
+/// test. A value that is not a number of bytes panics: the test that set it
+/// is wrong. In other builds it is `None`.
+#[doc(hidden)]
+#[must_use]
+pub fn test_worker_stack() -> Option<usize> {
+    #[cfg(feature = "test-hooks")]
+    if let Some(bytes) = std::env::var_os("CALLGATE_TEST_WORKER_STACK") {
+        let bytes = bytes.to_str().and_then(|bytes| bytes.parse().ok());
+        return Some(bytes.expect("CALLGATE_TEST_WORKER_STACK is a number of bytes"));
+    }
+    None
+}
+
 /// How a task ended, once it has: `true` when it panicked.
 #[derive(Clone, Debug)]
 pub struct Ended(watch::Receiver<Option<bool>>);
