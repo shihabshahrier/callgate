@@ -2426,11 +2426,9 @@ mod tests {
         let _ = listings.catalog().await;
         let before = listings.listed_catalog();
         std::fs::remove_file(&up).expect("down");
-        for pid in mock.pids() {
-            let _ = std::process::Command::new("kill")
-                .args(["-KILL", &pid.to_string()])
-                .status();
-        }
+        let pids = mock.pids();
+        assert_eq!(pids.len(), 1, "svc started other than once: {pids:?}");
+        mock.kill(pids[0]);
         let failed = listings.catalog().await;
         let after = listings.listed_catalog();
         let kept = lock(&listings.kept).contains_key(&(LOCAL_USER.to_owned(), "svc".to_owned()));

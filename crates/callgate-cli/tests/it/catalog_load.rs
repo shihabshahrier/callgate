@@ -768,13 +768,11 @@ async fn con_001_a_server_started_at_the_load_that_crashes_later_is_reaped_at_in
         1,
         "the load started s1 other than once: {pids:?}"
     );
-    let _ = std::process::Command::new("kill")
-        .args(["-KILL", &pids[0].to_string()])
-        .status();
-    // `serve`'s stop reaps s1's process: a server that ended by itself,
-    // killed, is reaped as a crash; one that `serve` stopped would have
-    // exited 0 when its input closed, which is reaped at `debug`.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The kit's kill returns once the process has exited. `serve`'s stop
+    // then reaps it: a server that ended by itself, killed, is reaped as a
+    // crash; one that `serve` stopped would have exited 0 when its input
+    // closed, which is reaped at `debug`.
+    setup.mock("s1").kill(pids[0]);
     stop(child, client).await;
     let stderr = setup.stderr();
     let s1 = reaped_lines(&stderr, "s1");
