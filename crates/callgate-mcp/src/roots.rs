@@ -130,6 +130,25 @@ mod tests {
         assert_eq!(http.no_roots_for("http://a.example/mcp"), None);
     }
 
+    /// With a root found, the first client's error is returned and no second
+    /// client is made, also when the settings would work a second time.
+    #[test]
+    fn con_001_with_a_root_no_second_client_is_made() {
+        let made = std::cell::Cell::new(0);
+        let settings = || {
+            made.set(made.get() + 1);
+            if made.get() == 1 {
+                broken()
+            } else {
+                Client::builder()
+            }
+        };
+        let error =
+            HttpClient::build_with(settings, || 1, |_| false).expect_err("a root was found");
+        assert!(error.is_builder(), "{error:?}");
+        assert_eq!(made.get(), 1);
+    }
+
     /// A first client that is made asks the loader nothing, and reaches
     /// `https://` hosts as before.
     #[test]
