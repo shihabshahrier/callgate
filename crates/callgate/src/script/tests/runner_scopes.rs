@@ -32,9 +32,46 @@ struct Written {
 struct Under {
     rows: Arc<MemoryStore>,
     written: std::sync::Mutex<Vec<Written>>,
+    /// Set by a test: another `serve` takes a run at its call's `allow`.
+    takes: std::sync::Mutex<Option<TakesAtAllow>>,
+}
+
+/// Another `serve`, its clock ahead of the runner's, takes the run's row
+/// around the write of its call's `allow`, once.
+struct TakesAtAllow {
+    approval_id: String,
+    /// Takes it right before the write, which the store then refuses.
+    /// Otherwise right after, and the runner's journal is told so before the
+    /// write is answered.
+    before: bool,
+    journal: Arc<callgate_journal::Journal>,
 }
 
 impl Under {
+    /// `srv_other` takes the row of `own`, a claim whose lease still has
+    /// time by this process's clock.
+    async fn taken(&self, run_id: &str, own: &OwnRow, takes: &TakesAtAllow) {
+        let OwnRow::Held(held) = own else {
+            panic!("the call is not decided under a claim: {own:?}");
+        };
+        assert!(
+            crate::clock::now_ms(&crate::clock::SystemClock) < held.lease_until_ms,
+            "the lease passed"
+        );
+        let other = Claim {
+            claimer: "srv_other".to_owned(),
+            now_ms: held.lease_until_ms,
+            ..Claim::default()
+        };
+        let rows = &self.rows;
+        let taken = rows.take_suspended(run_id, &takes.approval_id, &other);
+        taken.await.expect("claim").expect("the lease passed there");
+        if !takes.before {
+            let lost = callgate_journal::LetGo::Lost;
+            takes.journal.settle_claim(run_id, held, lost);
+        }
+    }
+
     fn note(&self, entries: &[Entry], own: Option<&OwnRow>) {
         for entry in entries {
             let mut written = self.written.lock().expect("written");
@@ -83,7 +120,20 @@ impl callgate_journal::Store for Under {
         results: &[SealedResult],
         own: &OwnRow,
     ) -> Result<bool, StoreError> {
+        let allows =
+            |entry: &Entry| entry.kind == EntryKind::Decision && entry.data["verdict"] == "allow";
+        let takes = if entries.iter().any(allows) {
+            self.takes.lock().expect("takes").take()
+        } else {
+            None
+        };
+        if let Some(takes) = takes.as_ref().filter(|takes| takes.before) {
+            self.taken(run_id, own, takes).await;
+        }
         let stored = self.rows.append_held(run_id, entries, results, own).await?;
+        if let Some(takes) = takes.as_ref().filter(|takes| !takes.before) {
+            self.taken(run_id, own, takes).await;
+        }
         if stored {
             self.note(entries, Some(own));
         }
@@ -624,5 +674,54 @@ async fn app_006_a_claimer_refused_its_claim_journals_nothing() {
         assert_eq!(shop.store.of(&run_id), [], "{how}");
         assert_eq!(entries().await.expect("entries"), before, "{how}");
         assert_eq!(shop.refunds(), 0, "{how}");
+    }
+}
+
+/// 8250216435 on #781: a one-call run's claimer that loses its row while
+/// its own clock still gives it time to send sends nothing, answers as a
+/// lost claim does, and stores nothing more under that claim. The row goes
+/// to a `serve` whose clock runs ahead, approved and claimed here:
+///
+/// - right before the call's `allow` is written: the store refuses the
+///   record, so the gate gives no permit;
+/// - right after it, with the loss known here by the time the call goes on:
+///   the journal is asked once more before the send (`ensure_writable`),
+///   and only that stops it, since the permit is given and time is left.
+#[tokio::test]
+async fn app_006_a_claimer_that_lost_its_row_sends_nothing_with_time_left() {
+    for (before, what) in [(true, "before its allow"), (false, "after its allow")] {
+        let shop = Shop::open().await;
+        let first = shop.serve(Duration::ZERO);
+        let waits = first.call("direct").await;
+        assert_eq!(code_of(&waits), "approval_pending", "{what}: {waits:?}");
+        let approve = crate::approvals::Answer::Approve;
+        let (run_id, approval_id) = shop.answers(&first, approve).await;
+        first.flush().await;
+        let _ = shop.store.of(&run_id);
+
+        let next = shop.serve(Duration::ZERO);
+        *shop.store.takes.lock().expect("takes") = Some(TakesAtAllow {
+            approval_id,
+            before,
+            journal: next.calls.journal().clone(),
+        });
+        let answer = next.resume(&run_id).await;
+        assert!(
+            shop.store.takes.lock().expect("takes").is_none(),
+            "{what}: the row was not taken"
+        );
+        assert_eq!(shop.refunds(), 0, "{what}: the call was sent");
+        assert_eq!(code_of(&answer), "run_resuming", "{what}: {answer:?}");
+        let row = shop.store.rows.suspended(&run_id).await.expect("read");
+        let row = row.expect("the row");
+        assert_eq!(row.claimer.as_deref(), Some("srv_other"), "{what}");
+
+        // Whether the run's flush fails is not this row's: a refused record
+        // may be told there.
+        let _ = next.calls.journal().flush_run(&run_id).await;
+        let entries = callgate_journal::Store::entries(&*shop.store, &run_id).await;
+        let last = entries.expect("entries").pop().expect("an entry");
+        let decided = if before { "ask" } else { "allow" };
+        assert_eq!(last.data["verdict"], decided, "{what}: {last:?}");
     }
 }
