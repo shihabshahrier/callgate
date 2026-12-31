@@ -5,8 +5,10 @@
 //! [`callgate_proto::MAX_NESTING_DEPTH`] levels, the message object
 //! included. A `result` wraps the call's value in 2 levels
 //! (`{"type": "result", ..., "outcome": {"value": V}}`) and a `call` wraps
-//! each argument in 2 (`{"type": "call", ..., "arguments": {"v": V}}`), so
-//! the deepest value either side may send is [`VALUE_LIMIT`]. A value
+//! each argument in 2 (`{"type": "call", ..., "arguments": {"v": V}}`); a
+//! `calls` batch wraps each argument in 4, the deepest wrapping, so the
+//! deepest value either side may send is [`VALUE_LIMIT`]
+//! ([`callgate_proto::MAX_VALUE_DEPTH`], the ruling 8255965958). A value
 //! "nested `n` levels" here is `n` arrays and objects, one inside the
 //! other, around a scalar: `[[0]]` is nested 2 levels.
 //!
@@ -19,9 +21,12 @@
 //!
 //! On `main` at `8aa452ee` the two rows at the limit pass: they guard the
 //! limit, so a fix that refuses less than the other side reads turns them
-//! red. The two rows one level over fail there: the worker refuses the
-//! result's message and exits, and the host refuses the call's message and
-//! stops the worker, and in both the client gets `internal_error`.
+//! red. With the limit at 62, the two rows one level over failed there: the
+//! worker refused the result's message and exited, and the host refused the
+//! call's message and stopped the worker, and in both the client got
+//! `internal_error`. At 60 they fail on code without the fix, since a value
+//! nested 61 still passes: the result reaches the script whole, and the
+//! arguments are sent.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Stdio;
@@ -40,9 +45,8 @@ use tokio::process::{Child, Command};
 const LIMIT: Duration = Duration::from_secs(60);
 
 /// The deepest value either side of the sandbox protocol may send: the
-/// message's limit less the 2 levels a `result` or a `call` wraps around
-/// it (criterion 1).
-const VALUE_LIMIT: usize = callgate_proto::MAX_NESTING_DEPTH - 2;
+/// message's limit less the deepest wrapping, a batch's 4 (criterion 1).
+const VALUE_LIMIT: usize = callgate_proto::MAX_VALUE_DEPTH;
 
 /// `{"v": [[...[0]...]]}`, nested `levels` levels in all (at least 1).
 fn nested(levels: usize) -> Value {
