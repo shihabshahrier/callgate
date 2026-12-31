@@ -149,3 +149,4 @@ mod version;
 #[cfg(unix)]
 mod worker_memory;
 mod worker_paths;
+mod worker_stack;

@@ -263,13 +263,18 @@ impl Server {
         let routes = Arc::new(Routes::default());
         let oversized = Arc::new(Oversized::default());
         oversized.redacting(start.stderr);
-        let connecting = connect(
-            &self.config,
-            start,
-            Arc::clone(&routes),
-            Arc::clone(&oversized),
-            Arc::clone(&self.epoch),
-        );
+        // Boxed in a frame of its own (#783): every call's lease holds
+        // this start's future otherwise, a server's start being the largest
+        // future a call awaits.
+        let connecting = crate::boxed(|| {
+            connect(
+                &self.config,
+                start,
+                Arc::clone(&routes),
+                Arc::clone(&oversized),
+                Arc::clone(&self.epoch),
+            )
+        });
         // Past it, the server is unavailable (#477): it did not answer within
         // its `timeout`. The code `timeout` is a call's.
         let started = match tokio::time::timeout(limit, connecting).await {
@@ -535,10 +540,13 @@ async fn connect(
             // not lost to it. The patience leaves a server that ignores the
             // probe its fallback within the timeout, which bounds the whole
             // start (#300).
-            crate::probe::start(transport, config.timeout, |probe| Watched {
-                inner: probe,
-                routes: Arc::clone(&routes),
-                epoch: Arc::clone(&epoch),
+            // Boxed (#783), as the HTTP handshake below.
+            crate::boxed(|| {
+                crate::probe::start(transport, config.timeout, |probe| Watched {
+                    inner: probe,
+                    routes: Arc::clone(&routes),
+                    epoch: Arc::clone(&epoch),
+                })
             })
             .await
             .map_err(|error| *error)
@@ -589,9 +597,9 @@ async fn connect(
                 routes,
                 epoch,
             };
-            let served = client_config()
-                .serve_with_lifecycle(transport, lifecycle())
-                .await;
+            // Boxed (#783): a start inside a call holds it otherwise.
+            let served =
+                crate::boxed(|| client_config().serve_with_lifecycle(transport, lifecycle())).await;
             // A redirect outside `[servers]` (CON-006) says so.
             if served.is_err()
                 && let Some(url) = refused.take()
