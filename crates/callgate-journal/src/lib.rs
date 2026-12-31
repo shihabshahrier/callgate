@@ -4530,6 +4530,17 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Store for ReadsFail {
+        /// It keeps no suspended runs.
+        async fn append_held(
+            &self,
+            _run_id: &str,
+            _entries: &[crate::Entry],
+            _results: &[crate::SealedResult],
+            _own: &crate::OwnRow,
+        ) -> Result<bool, crate::StoreError> {
+            Err(crate::StoreError::new("this store keeps no suspended runs"))
+        }
+
         async fn append(&self, entries: &[Entry]) -> Result<(), StoreError> {
             self.0.append(entries).await
         }
@@ -4671,6 +4682,17 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Store for NoEnd {
+        /// It keeps no suspended runs.
+        async fn append_held(
+            &self,
+            _run_id: &str,
+            _entries: &[crate::Entry],
+            _results: &[crate::SealedResult],
+            _own: &crate::OwnRow,
+        ) -> Result<bool, crate::StoreError> {
+            Err(crate::StoreError::new("this store keeps no suspended runs"))
+        }
+
         async fn append(&self, entries: &[Entry]) -> Result<(), StoreError> {
             if self.refuse.load(std::sync::atomic::Ordering::SeqCst)
                 && entries.iter().any(|e| e.kind == EntryKind::RunFinished)
@@ -7110,6 +7132,17 @@ mod tests {
 
     #[async_trait]
     impl Store for RefusesSome {
+        /// It keeps no suspended runs.
+        async fn append_held(
+            &self,
+            _run_id: &str,
+            _entries: &[crate::Entry],
+            _results: &[crate::SealedResult],
+            _own: &crate::OwnRow,
+        ) -> Result<bool, crate::StoreError> {
+            Err(crate::StoreError::new("this store keeps no suspended runs"))
+        }
+
         async fn append(&self, entries: &[Entry]) -> Result<(), StoreError> {
             if entries
                 .iter()

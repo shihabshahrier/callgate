@@ -12162,7 +12162,7 @@ mod tests {
             run_id: &str,
             entries: &[callgate_journal::Entry],
             results: &[callgate_journal::SealedResult],
-            held: &callgate_journal::Held,
+            own: &callgate_journal::OwnRow,
         ) -> Result<bool, callgate_journal::StoreError> {
             if self.appends_fail.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(callgate_journal::StoreError::new("appends fail here"));
@@ -12179,7 +12179,7 @@ mod tests {
             if wait > 0 {
                 tokio::time::sleep(Duration::from_millis(wait)).await;
             }
-            self.inner.append_held(run_id, entries, results, held).await
+            self.inner.append_held(run_id, entries, results, own).await
         }
 
         async fn entries(

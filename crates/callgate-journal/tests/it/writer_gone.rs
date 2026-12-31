@@ -31,6 +31,19 @@ struct PanicStore {
 
 #[async_trait]
 impl Store for PanicStore {
+    /// It keeps no suspended runs.
+    async fn append_held(
+        &self,
+        _run_id: &str,
+        _entries: &[callgate_journal::Entry],
+        _results: &[callgate_journal::SealedResult],
+        _own: &callgate_journal::OwnRow,
+    ) -> Result<bool, callgate_journal::StoreError> {
+        Err(callgate_journal::StoreError::new(
+            "this store keeps no suspended runs",
+        ))
+    }
+
     async fn append(&self, _entries: &[Entry]) -> Result<(), StoreError> {
         self.entered.notify_one();
         let _permit = self.gate.acquire().await;

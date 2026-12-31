@@ -5187,10 +5187,10 @@ mod tests {
             run_id: &str,
             entries: &[callgate_journal::Entry],
             results: &[callgate_journal::SealedResult],
-            held: &Held,
+            own: &callgate_journal::OwnRow,
         ) -> Result<bool, StoreError> {
             self.pass().await;
-            self.rows.append_held(run_id, entries, results, held).await
+            self.rows.append_held(run_id, entries, results, own).await
         }
 
         async fn entries(&self, run_id: &str) -> Result<Vec<callgate_journal::Entry>, StoreError> {
