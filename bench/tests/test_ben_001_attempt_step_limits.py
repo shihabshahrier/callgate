@@ -199,12 +199,14 @@ def _stalled_round(tmp_path: Path, step: str, limit_name: str) -> None:
     )
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 def test_ben_001_an_attempt_whose_serve_never_answers_initialize_ends_within_its_limit(
     tmp_path: Path,
 ) -> None:
     _stalled_round(tmp_path, "initialize", INITIALIZE_LIMIT)
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 def test_ben_001_an_attempt_whose_serve_never_answers_tools_list_ends_within_its_limit(
     tmp_path: Path,
 ) -> None:

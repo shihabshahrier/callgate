@@ -103,6 +103,7 @@ def test_ben_001_timing_efficiency_clips_to_the_attempts_windows() -> None:
     assert (efficiency["callgate_ms"], efficiency["approval_wait_ms"]) == (0, 200), efficiency
 
 
+@pytest.mark.serial  # #532: measures time
 def test_ben_001_timing_the_runner_records_each_tool_calls_window(tmp_path: Path) -> None:
     run = _dogfood(tmp_path, tasks=_single_tasks(1))
     (record,) = run.records()
@@ -235,6 +236,7 @@ class _Session:
         raise self.error
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 @pytest.mark.parametrize(
     "error",
     [RuntimeError("the transport broke"), __import__("asyncio").CancelledError()],
@@ -252,12 +254,14 @@ def test_ben_001_timing_any_end_of_a_tool_call_keeps_its_window(error: BaseExcep
     call = ToolCall("1", "call_tool", {"tool": "notes.list_notes", "arguments": {}})
 
     async def go() -> None:
-        await runner.Runner.call(None, attempt, _Session(error), call)  # type: ignore[arg-type]
+        # The call takes 1 s, so its window is 1 s or more from one closed
+        # at once (#523, #488).
+        await runner.Runner.call(None, attempt, _Session(error, 1.0), call)  # type: ignore[arg-type]
 
     with pytest.raises(type(error)):
         asyncio.run(go())
     (window,) = attempt.tool_windows
-    assert window[1] - window[0] == attempt.usage.tool_ms >= 50, (window, attempt.usage)
+    assert window[1] - window[0] == attempt.usage.tool_ms >= 1000, (window, attempt.usage)
 
 
 def test_ben_001_timing_a_call_of_no_duration_outside_every_window_is_a_disagreement() -> None:

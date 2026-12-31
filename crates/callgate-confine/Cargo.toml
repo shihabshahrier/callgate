@@ -1,12 +1,13 @@
 [package]
 name = "callgate-confine"
-description = "A worker process's start-up confinement: descriptors, resource limits, Landlock and seccomp."
+description = "A sandboxed process's start-up confinement: descriptors, resource limits, Landlock and seccomp."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-# Published with `callgate-cli`, whose two worker binaries use it (#347).
+# Published with `callgate-cli`, whose two worker binaries (#347) and type
+# checker (EXE-005) use it.
 readme = "README.md"
 include = ["src/**/*", "README.md", "LICENSE", "NOTICE", "licenses/*"]
 
@@ -16,11 +17,16 @@ serde_json.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # Closing inherited descriptors, rlimits, `no_new_privs`, and the probes
-# (ptrace, the home directory from the user database), without unsafe code.
-nix = { workspace = true, features = ["fs", "ptrace", "process", "resource", "signal", "user"] }
+# (ptrace, the home directory from the user database), without unsafe code;
+# the address-space mappings of `space` (#584); the network probes' sockets, of
+# families std does not open (#620).
+nix = { workspace = true, features = ["fs", "mman", "ptrace", "process", "resource", "signal", "socket", "user"] }
 # Syscall numbers for the seccomp allowlist (Linux); the KERN_PROCARGS2
 # sysctl of the parent_env probe (macOS).
 libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Self-confinement before any input (ADR-007): Landlock deny-all and a seccomp

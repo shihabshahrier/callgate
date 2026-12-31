@@ -13,6 +13,7 @@ mod child;
 mod connection;
 mod dispatcher;
 mod error;
+mod finite;
 mod front;
 mod group;
 mod http;
@@ -25,17 +26,27 @@ mod server;
 mod server_lists;
 mod sse;
 mod stderr;
+#[doc(hidden)]
+pub mod test_hooks;
 
 pub use connection::{Health, INHERITED_ENV, Revision};
-pub use dispatcher::{Answer, Dispatcher, Listed, Page, TtlHint, inheritable, page_of};
+pub use dispatcher::{
+    Answer, Dispatcher, Listed, NOT_PASSED_ON, Page, TtlHint, inheritable, page_of,
+};
 pub use error::DispatchError;
+pub use finite::parsed_refusal;
+// TRU-003's message fuzz targets check that a refusal holds what it says (#756).
+#[doc(hidden)]
+pub use finite::{ParsedMessage, RefusalStep, parsed_refusal_step, refusal_holds};
 pub use front::{
     CONVERSATION_HEADER, CONVERSATION_META_KEY, CallContext, ClientAsk, Conversation,
     ConversationSource, FrontEnd, FrontEndError, HTTP_PATH, HttpFrontEnd, InputSender,
     MAX_CLIENT_NAME_CHARS, MAX_CONVERSATION_ID_CHARS, Retry, Session, StoredWaits, Surface,
     error_result, is_conversation_id, random_id,
 };
-pub use group::{GRACE as SERVER_STOP_GRACE, stop_all as stop_all_servers};
+pub use group::{
+    GRACE as SERVER_STOP_GRACE, kill_all_now as kill_all_servers_now, stop_all as stop_all_servers,
+};
 // TRU-003's fuzz target `http_body` reads bodies as the HTTP client does.
 #[doc(hidden)]
 pub use http::{BoundedBody, read_sse_events};
@@ -43,7 +54,12 @@ pub use http::{BoundedBody, read_sse_events};
 pub use keys::{
     KeyScan, MAX_NESTING, Refusal, is_refused_answer, refusal, refuse_lines, repeated_key,
 };
-pub use line::scan_lines as scan_stdio_lines;
+// TRU-003's fuzz target `stdio_line_scan` scans lines as the reader does.
+#[doc(hidden)]
+pub use line::{
+    ScannedLines as ScannedStdioLines, keeps_id as stdio_scan_keeps_id,
+    scan_lines as scan_stdio_lines,
+};
 pub use listing::{ListingLimits, MAX_MESSAGE_BYTES};
 // TRU-003's fuzz target `tools_list_pages` counts pages as listings do.
 #[doc(hidden)]

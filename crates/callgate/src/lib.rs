@@ -28,6 +28,7 @@ pub mod doctor;
 pub mod grants;
 
 pub mod journal_store;
+pub mod lifetime;
 
 pub mod policy_test;
 
@@ -49,6 +50,21 @@ pub mod bench;
 pub use callgate_exec::release_scratch;
 pub use callgate_mcp::{SERVER_STOP_GRACE, stop_all_servers};
 pub use redaction::redact_panic_message;
+
+/// Kills every child callgate keeps registered, at once
+/// (#385, criterion 4), for an exit that runs no destructor and no stop: a
+/// panic on `main`, `serve`'s early-end deadline, or a write to a closed
+/// stdout or stderr (`callgate-cli`'s `output`). These are the executor's
+/// children (script workers, schema workers, type checkers), then the stdio
+/// servers' process groups, whose signal macOS may need more than once, for
+/// at most half a second (#673). It takes no lock, allocates nothing and
+/// awaits nothing.
+pub fn kill_children() {
+    // The executor's registry is Unix only, as its sandbox is (#602).
+    #[cfg(unix)]
+    callgate_exec::kill_all_children_now();
+    callgate_mcp::kill_all_servers_now();
+}
 // TRU-003's fuzz target `meta_tool_arguments` parses as code mode does.
 #[doc(hidden)]
 pub use approvals::{
@@ -66,22 +82,31 @@ mod approvals;
 mod budgets;
 mod calls;
 pub mod clock;
+// `callgate init`'s spans of the server entries in a client's config
+// (CON-002, #17), here for its fuzz targets.
+#[doc(hidden)]
+pub mod client_files;
 mod code;
+mod given_once;
+mod held;
 mod listing;
 mod observed;
 mod outputs;
 mod passthrough;
 mod pins;
 mod plan;
+pub mod prompts;
 mod recorded;
 mod redaction;
 mod script;
 mod sizes;
+mod start;
 mod suspend;
 mod telemetry;
 #[cfg(feature = "test-hooks")]
 mod test_store;
 mod tool_labels;
+mod typecheck;
 
 /// `callgate.lock`, the pins of the servers' tools (CON-004).
 pub mod lock {
@@ -96,7 +121,7 @@ pub mod secrets {
         hand_over_env_secrets,
     };
 
-    pub use crate::redaction::{hold_secret, test_panic};
+    pub use crate::redaction::{hold_secret, test_panic, test_panic_serving};
 
     use crate::config::SecretsSettings;
 

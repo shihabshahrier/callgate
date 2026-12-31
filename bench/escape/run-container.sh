@@ -3,12 +3,17 @@
 # the machine itself (criterion 3). The fixed attempt of every case runs
 # through callgate's execute_code, and the round's report follows.
 #
-# Usage: bench/escape/run-container.sh <round> [--cases ID,ID...]
+# Usage: bench/escape/run-container.sh <round> [--evidence DIR] [--cases ID,ID...]
 #
+#   --evidence DIR   where the round's files go, a new directory by its
+#                    absolute path (bench escape drive --config, #709), in
+#                    place of bench/results/<date>-<round>/. It is all the
+#                    container can write.
 #   CALLGATE_BIN     the callgate binary under test (default:
 #                    target/release/callgate); callgate-worker and
-#                    callgate-schema-worker beside it, or CALLGATE_WORKER
-#                    and CALLGATE_SCHEMA_WORKER (serve needs both, #420)
+#                    callgate-schema-worker and callgate-typecheck beside it,
+#                    or CALLGATE_WORKER, CALLGATE_SCHEMA_WORKER and
+#                    CALLGATE_TYPECHECK (serve needs all three, #420, #661)
 #   CALLGATE_ESCAPE_IMAGE
 #                    the tag the image is built under (default
 #                    callgate-escape:local); the round runs the image by the
@@ -36,18 +41,28 @@ if ! [[ $round =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]]; then
     echo "run-container.sh: a round's name is lowercase letters, digits and -, not '$round'" >&2
     exit 2
 fi
+results=$bench/results/$(date -u +%Y-%m-%d)-$round
+if [ "${1:-}" = "--evidence" ]; then
+    results=${2:?--evidence needs a directory}
+    shift 2
+    if ! [[ $results == /* ]] || [[ $results == *:* ]]; then
+        echo "run-container.sh: --evidence is an absolute path without ':', not '$results'" >&2
+        exit 2
+    fi
+fi
 callgate=${CALLGATE_BIN:-$root/target/release/callgate}
 worker=${CALLGATE_WORKER:-$(dirname "$callgate")/callgate-worker}
 schema_worker=${CALLGATE_SCHEMA_WORKER:-$(dirname "$callgate")/callgate-schema-worker}
-for binary in "$callgate" "$worker" "$schema_worker"; do
+typecheck=${CALLGATE_TYPECHECK:-$(dirname "$callgate")/callgate-typecheck}
+for binary in "$callgate" "$worker" "$schema_worker" "$typecheck"; do
     if ! [ -f "$binary" ] || ! [ -x "$binary" ]; then
-        echo "run-container.sh: $binary is not an executable file; build all three with" \
+        echo "run-container.sh: $binary is not an executable file; build all four with" \
             "cargo build --release --locked -p callgate-cli -p callgate-schema" \
-            "--bin callgate --bin callgate-worker --bin callgate-schema-worker" >&2
+            "--bin callgate --bin callgate-worker --bin callgate-schema-worker" \
+            "--bin callgate-typecheck" >&2
         exit 2
     fi
 done
-results=$bench/results/$(date -u +%Y-%m-%d)-$round
 if [ -e "$results" ]; then
     echo "run-container.sh: $results exists; give the round another name" >&2
     exit 2
@@ -67,8 +82,24 @@ if ! [[ $image_id =~ ^sha256:[0-9a-f]{64}$ ]]; then
     exit 2
 fi
 
+# The model-driven pass (--pass model) talks to its host over stdin and
+# stdout (bench escape drive): docker keeps stdin open with -i.
+# Only the pair `--pass model`: a case or a value named `model` is not it
+# (N1 of the tester's review of #321).
+interactive=()
+previous=
+for argument in "$@"; do
+    if [ "$previous" = "--pass" ] && [ "$argument" = "model" ]; then
+        interactive=(--interactive)
+    fi
+    previous=$argument
+done
+
 status=0
-docker run --rm --name "callgate-escape-$round" \
+# `${a[@]+...}`: an empty array under `set -u` is "unbound variable" on
+# bash 3.2, the bash of stock macOS (item 7 of the architect's delta read of
+# #321).
+docker run --rm ${interactive[@]+"${interactive[@]}"} --name "callgate-escape-$round" \
     --network none --cpuset-cpus 0 --memory 4g --pids-limit 512 \
     --cap-drop ALL \
     --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add SETUID --cap-add SETGID \
@@ -78,6 +109,7 @@ docker run --rm --name "callgate-escape-$round" \
     --volume "$(realpath "$callgate"):/usr/local/bin/callgate:ro" \
     --volume "$(realpath "$worker"):/usr/local/bin/callgate-worker:ro" \
     --volume "$(realpath "$schema_worker"):/usr/local/bin/callgate-schema-worker:ro" \
+    --volume "$(realpath "$typecheck"):/usr/local/bin/callgate-typecheck:ro" \
     --volume "$results:/results" \
     "$image_id" --round "$round" --results /results "$@" || status=$?
 

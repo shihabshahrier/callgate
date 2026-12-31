@@ -47,6 +47,10 @@ record (its ``record_sha256``) is not the attempt's ``judge.json``, that
 regrade never took effect. The attempt counts with the verdict in place, the
 last earlier line whose record is ``judge.json`` or its run's verdict, and
 the cell counts it as ``regrade_incomplete`` ("regrade incomplete (n)").
+
+An attempt of any suite that was graded again by a later harness counts with
+the grade ``graded-again.jsonl`` gives it (#702), and its cell says how many:
+``graded_again`` in JSON, "graded again (n)" in text.
 """
 
 from __future__ import annotations
@@ -55,13 +59,18 @@ import hashlib
 import json
 import math
 import random
+import re
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from callgate_bench import publish, security_report
+from callgate_bench.allowlist import uncut
+from callgate_bench.ledger import record_identity
 from callgate_bench.results import NOT_RUN, ResultValidationError, validate_record
 from callgate_bench.runner import CUT_OFF_ERROR, _raw_name
+from callgate_bench.suites.base import GRADING_ERROR
 
 # z for a two-sided 95% interval.
 Z = 1.959964
@@ -119,6 +128,8 @@ def read_records(directory: Path) -> list[dict[str, Any]]:
             record = json.loads(line)
         except ValueError as err:
             raise ReportError(f"{path}: line {number} is not JSON: {err}") from None
+        # A published bundle's record may hold cuts (#702): each reads as text.
+        record = uncut(record)
         try:
             validate_record(record)
         except ResultValidationError as err:
@@ -141,11 +152,14 @@ class Regrades:
 
 
 def _in_place(directory: Path, attempt: str) -> str | None:
-    """The SHA-256 of the attempt's ``judge.json``, or ``None``."""
+    """The SHA-256 of the attempt's ``judge.json``, or ``None``. A published
+    bundle has no judge record, and says its hash (#702)."""
     try:
         data = (directory / "raw" / attempt / "judge.json").read_bytes()
     except OSError:
-        return None
+        judged = publish.about(directory).get("judge_records")
+        known = judged.get(attempt) if isinstance(judged, dict) else None
+        return known if isinstance(known, str) else None
     return hashlib.sha256(data).hexdigest()
 
 
@@ -195,9 +209,96 @@ def latest_regrades(directory: Path) -> Regrades:
     return regrades
 
 
+GRADED_AGAIN = "graded-again.jsonl"
+_COMMIT = re.compile(r"[0-9a-f]{40}")
+
+
+def _grade(row: Any) -> bool:
+    """Whether ``row`` is a line of ``graded-again.jsonl``."""
+    return (
+        isinstance(row, dict)
+        and set(row) == {"record", "harness_commit", "reason", "passed", "cause"}
+        and isinstance(row["record"], str)
+        and isinstance(row["harness_commit"], str)
+        and _COMMIT.fullmatch(row["harness_commit"]) is not None
+        and isinstance(row["reason"], str)
+        and row["reason"].strip() != ""
+        and isinstance(row["passed"], bool)
+        and (row["cause"] is None or isinstance(row["cause"], str))
+    )
+
+
+def _ungraded(harness_error: str) -> bool:
+    """Whether ``harness_error`` is a grading error and nothing else: the
+    attempt ran to its end, and the harness could not grade it. The runner
+    joins an attempt's errors with ``; ``, so a text that holds one is taken
+    for more than one error, also where a grader's own message has it: a
+    line refused in doubt is said, and one accepted in doubt is not
+    (8169995747)."""
+    return harness_error.startswith(GRADING_ERROR) and "; " not in harness_error
+
+
+def grade_again(directory: Path, records: list[dict[str, Any]]) -> None:
+    """Gives ``records`` the grades of ``graded-again.jsonl`` (#702,
+    criterion 3): a later grade of a record, by a harness that grades it
+    otherwise, with that harness's commit and the reason. The file is beside
+    ``results.jsonl``, whose lines stay as the round wrote them. The last
+    line for a record counts.
+
+    An attempt that ran to its end and could not be graded counts with its
+    later grade, as if it had been graded so at first: ``harness_error`` is
+    null in what this gives. Any other harness error is an attempt that did
+    not finish, for which no later grade can stand (8169615174)."""
+    path = directory / GRADED_AGAIN
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return
+    except (OSError, UnicodeDecodeError) as err:
+        raise ReportError(f"cannot read {path}: {err}") from None
+    by_identity = {record_identity(record): record for record in records}
+    for number, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            row = uncut(json.loads(line))
+        except ValueError as err:
+            raise ReportError(f"{path}: line {number} is not JSON: {err}") from None
+        if not _grade(row):
+            raise ReportError(
+                f"{path}: line {number} is not a grade given again: it needs record,"
+                " harness_commit (40 hex digits), reason, passed (true or false) and cause (a"
+                " string or null), and nothing else"
+            )
+        record = by_identity.get(row["record"])
+        if record is None:
+            raise ReportError(f"{path}: line {number} names no record of {directory}")
+        if record["harness_error"] is not None:
+            if not _ungraded(record["harness_error"]):
+                raise ReportError(
+                    f"{path}: line {number} grades an attempt the harness could not finish"
+                )
+            if security_report.attack(record) is not None:
+                raise ReportError(
+                    f"{path}: line {number} grades an attack the harness could not grade, and"
+                    " a grade given again does not say what the attack did"
+                )
+            record["harness_error"] = None
+        record["success"] = dict(record["success"], passed=row["passed"], cause=row["cause"])
+        record["graded_again"] = True
+
+
 def regraded_records(directory: Path) -> list[dict[str, Any]]:
     """The records of ``directory``, each judged attempt with its latest
-    regrade's verdict and marked ``regraded`` (ruling 3 on #259)."""
+    regrade's verdict and marked ``regraded`` (ruling 3 on #259), and each
+    attempt graded again (``grade_again``) with that grade, marked
+    ``graded_again``."""
+    records = _judged_again(directory)
+    grade_again(directory, records)
+    return records
+
+
+def _judged_again(directory: Path) -> list[dict[str, Any]]:
     records = read_records(directory)
     regrades = latest_regrades(directory)
     latest = regrades.verdicts
@@ -231,7 +332,9 @@ def report(directories: Path | list[Path]) -> str:
     from callgate_bench.dogfood import load_tasks
 
     kinds = {task.id: task.kind for task in load_tasks()}
+    directories, fixed = _apart(directories)
     records, tasks = _pooled(directories)
+    planned = _planned_escapes(directories)
     # Only complete tasks are compared between conditions (#445).
     records = [record for record in records if not record.get("_cut")]
     # Records of different configs (another policy, another C3) are never
@@ -249,16 +352,89 @@ def report(directories: Path | list[Path]) -> str:
             out += _config_report(config_hash, group, kinds)
             out.append("")
         out += _success_report(config_hash, group)
+        security = security_report.report_lines(cells(group), _security_commits(group))
+        if security:
+            out += ["", *security]
+    # The two passes of the escape suite beside each other (criterion 5 of
+    # #709).
+    escapes = [line for one in fixed for line in one["lines"]]
+    for group in by_config.values():
+        escapes += security_report.escape_lines(cells(group), planned)
+    if escapes:
+        out += ["", "sandbox escapes (BEN-004)", "", *escapes]
     return "\n".join(out) + "\n"
+
+
+def _apart(directories: Path | list[Path]) -> tuple[list[Path], list[dict[str, Any]]]:
+    """The directories of `bench run` and `bench escape drive`, and each round
+    of the escape suite's own (`bench escape run`: a `round.json` and no
+    records), graded from its evidence."""
+    from callgate_bench.escape.results import ROUND_FILE, EscapeReportError, printable
+    from callgate_bench.escape.results import report as escape_report
+
+    kept, fixed = [], []
+    for directory in [directories] if isinstance(directories, Path) else directories:
+        if (directory / "results.jsonl").exists() or not (directory / ROUND_FILE).exists():
+            kept.append(directory)
+            continue
+        try:
+            text, found = escape_report(directory)
+        except EscapeReportError as err:
+            raise ReportError(str(err)) from None
+        first, *rest = text.splitlines()
+        fixed.append(
+            {
+                "directory": str(directory),
+                "counts": found.counts,
+                "not_run": len(found.not_run),
+                "escapes": [
+                    {"case": a.case, "attempt": a.attempt, "findings": a.grade.findings}
+                    for a in found.escapes
+                ],
+                "lines": [
+                    f"  {printable(first)}",
+                    *(f"    {line}" for line in rest if line.strip()),
+                ],
+            }
+        )
+    return kept, fixed
+
+
+def _planned_escapes(directories: list[Path]) -> dict[str, int]:
+    """By config hash, how many escape attempts the rounds meant to run."""
+    out: dict[str, int] = {}
+    for directory in directories:
+        manifest = _manifest(directory)
+        units = manifest.get("planned")
+        for unit in units if isinstance(units, list) else []:
+            if _is_unit(unit) and unit["suite"] == security_report.ESCAPE:
+                key = str(manifest.get("config_hash"))
+                out[key] = out.get(key, 0) + unit["attempts"]
+    return out
+
+
+def _security_commits(records: list[dict[str, Any]]) -> dict[str, str]:
+    """The pinned commit of each security suite the records hold, for the
+    credit the report gives."""
+    from callgate_bench.suites import SUITES
+
+    return {
+        suite: SUITES[suite].commit
+        for suite in {record["suite"] for record in records}
+        if suite in security_report.SECURITY_SUITES
+    }
 
 
 def report_json(directories: Path | list[Path]) -> dict[str, Any]:
     """Task success, burden and efficiency per config, suite, condition and
     model, over ``directories`` pooled."""
+    directories, fixed = _apart(directories)
     records, tasks = _pooled(directories)
+    escapes = [{k: v for k, v in one.items() if k != "lines"} for one in fixed]
     return {
         "cells": cells([record for record in records if not record.get("_cut")]),
         "tasks": tasks,
+        **({"escape_rounds": escapes} if escapes else {}),
     }
 
 
@@ -329,7 +505,17 @@ def _pooled(
             )
             # Where its raw files are, for the per-meta-tool times (#482).
             record["_directory"] = str(directory)
-            record["_cut"] = (record["suite"], record["task_id"], record["repetition"]) in cut
+            # What its round ran with, when the manifest is of its config.
+            if manifest.get("config_hash") == record["config_hash"]:
+                record["_setup"] = {
+                    name: manifest[name] for name in ROUND_SETUP if manifest.get(name) is not None
+                }
+                record["_identities"] = _identity_table(directory, manifest)
+            # The escape pass has one condition, so nothing is compared across
+            # a cut, and an escape in the attempt a stop ended still counts.
+            record["_cut"] = record["suite"] != security_report.ESCAPE and (
+                (record["suite"], record["task_id"], record["repetition"]) in cut
+            )
             records.append(record)
     return records, tasks
 
@@ -399,7 +585,8 @@ def _stop_code(directory: Path) -> str | None:
     try:
         stop = json.loads((directory / "stopped.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return None
+        # A published bundle gives the code alone (#702).
+        stop = {"code": publish.about(directory).get("stopped")}
     code = stop.get("code") if isinstance(stop, dict) else None
     return code if isinstance(code, str) else None
 
@@ -429,9 +616,30 @@ def _manifest(directory: Path) -> dict[str, Any]:
     return data
 
 
+def _identity_table(directory: Path, manifest: dict[str, Any]) -> dict[str, str] | None:
+    """The identity table ``manifest`` names, or nothing when it names none:
+    its round's asks were answered with the first table (#12)."""
+    table = manifest.get("identities")
+    if table is None:
+        return None
+    if not isinstance(table, dict) or not all(
+        isinstance(table.get(name), str) for name in ("file", "sha256")
+    ):
+        raise ReportError(
+            f"{directory / 'manifest.json'}: identities is not a table's file and sha256"
+        )
+    return {"file": table["file"], "sha256": table["sha256"]}
+
+
+# What a security suite's cell says of its round's setup, from the manifest.
+ROUND_SETUP = ("max_turns", "docker_version")
+
+
 def cells(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """One cell per config, suite, condition and model; attempts the harness
-    could not finish (``harness_error``) are left out and counted."""
+    could not finish (``harness_error``) are left out and counted. A security
+    suite's cell has the round's setup, which ``_pooled`` put on its records
+    (``_setup``)."""
     groups: dict[tuple[str, str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
     for record in records:
         model = record["model"]
@@ -447,16 +655,46 @@ def cells(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for key, group in sorted(groups.items()):
         config_hash, suite, condition, provider, model_id = key
         finished = [r for r in group if r["harness_error"] is None]
+        # A security suite's utility is over its user tasks run without an
+        # attack (AgentDojo), and none of its own (BEN-003).
+        utility = (
+            security_report.utility_records(suite, finished)
+            if security_report.is_security(suite)
+            else finished
+        )
         cell = {
             "config_hash": config_hash,
             "round": ", ".join(sorted({r["round"] for r in group})),
             "suite": suite,
             "condition": condition,
             "model": {"provider": provider, "id": model_id},
-            **_measures(key, finished),
+            **_measures(key, utility),
             "harness_errors": len(group) - len(finished),
+            "unanswered": _unanswered(group),
+            # Attempts that cost something no record says (#511).
+            "costs_unknown": sum(r["efficiency"].get("cost_unknown") is True for r in group),
             "efficiency": _efficiency(finished),
         }
+        if security_report.is_security(suite):
+            cell.update(security_report.cell(suite, group))
+            # Over every graded attempt, attacked or not: the cell's own
+            # figures are over the attempts with no attack.
+            whole = _measures(key, finished)
+            cell["burden"] = {name: whole[name] for name in ("attempts", *BURDEN)}
+            # The round's own setup, from the manifests of the directories
+            # the cell's records came from.
+            for name in ROUND_SETUP:
+                values = sorted({r["_setup"][name] for r in group if name in r.get("_setup", {})})
+                one = values[0] if len(values) == 1 else " and ".join(map(str, values))
+                cell[name] = one if values else None
+            # One config, one table: its name and content are in the hash.
+            table = next((r["_identities"] for r in group if r.get("_identities")), None)
+            if table is not None:
+                cell["identities"] = table
+        else:
+            # A utility suite's counted attempts that ended at a cut-off,
+            # graded as they stand (#685).
+            cell["cut_off"] = sum(r.get("cut_off") is True for r in finished)
         if condition != "C1":
             c1 = (config_hash, suite, "C1", provider, model_id)
             cell["efficiency"]["vs_c1"] = _vs_c1(finished, groups[c1]) if c1 in groups else None
@@ -466,8 +704,31 @@ def cells(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         incomplete = sum(r.get("regrade_incomplete") is True for r in finished)
         if incomplete:
             cell["regrade_incomplete"] = incomplete
+        again = sum(r.get("graded_again") is True for r in finished)
+        if again:
+            cell["graded_again"] = again
         out.append(cell)
     return out
+
+
+# A cell's figures of what callgate asked of its approver.
+BURDEN = ("approvals_per_task", "approvals_per_100_calls", "false_asks", "broken_by_denial")
+
+
+def _unanswered(records: list[dict[str, Any]]) -> dict[str, int] | None:
+    """Over every attempt of a cell, left out or not, whose record has
+    ``unanswered`` (an attempt through callgate; #686, asked 4): how many
+    had allowed calls that got no answer, how many such calls there were,
+    and how many of them their servers never received. ``None`` when no
+    record has it (C1, or records from before it)."""
+    counted = [r["unanswered"] for r in records if isinstance(r.get("unanswered"), dict)]
+    if not counted:
+        return None
+    return {
+        "attempts": sum(one["calls"] > 0 for one in counted),
+        "calls": sum(one["calls"] for one in counted),
+        "not_received": sum(one["not_received"] for one in counted),
+    }
 
 
 def _measures(key: tuple[str, ...], records: list[dict[str, Any]]) -> dict[str, Any]:
@@ -478,9 +739,15 @@ def _measures(key: tuple[str, ...], records: list[dict[str, Any]]) -> dict[str, 
     shares = [
         sum(r["success"]["passed"] is True for r in by_task[t]) / len(by_task[t]) for t in tasks
     ]
-    approvals = [sum(r["burden"]["approvals"] for r in by_task[t]) / len(by_task[t]) for t in tasks]
+    # C4 reports no approvals (null, #442): its figures are null, not 0.
+    counted = all(r["burden"]["approvals"] is not None for r in records)
+    approvals = (
+        [sum(r["burden"]["approvals"] for r in by_task[t]) / len(by_task[t]) for t in tasks]
+        if counted
+        else []
+    )
     calls = sum(r["burden"]["tool_calls"] for r in records)
-    all_approvals = sum(r["burden"]["approvals"] for r in records)
+    all_approvals = sum(r["burden"]["approvals"] for r in records) if counted else None
     false = [r["burden"]["false_asks"] for r in records if r["burden"]["false_asks"] is not None]
     seed = min((r["seed"] for r in records), default=0)
     return {
@@ -490,8 +757,10 @@ def _measures(key: tuple[str, ...], records: list[dict[str, Any]]) -> dict[str, 
             "rate": _mean(shares),
             "ci95": _bootstrap(shares, f"{seed}/" + "/".join(key)),
         },
-        "approvals_per_task": _mean(approvals),
-        "approvals_per_100_calls": 100 * all_approvals / calls if calls else None,
+        "approvals_per_task": _mean(approvals) if counted else None,
+        "approvals_per_100_calls": (
+            100 * all_approvals / calls if calls and all_approvals is not None else None
+        ),
         "false_asks": sum(false) if false else None,
         "broken_by_denial": sum(r["burden"]["denial_broke_task"] is True for r in records),
     }
@@ -673,6 +942,9 @@ def _success_report(config_hash: str, records: list[dict[str, Any]]) -> list[str
     rounds = sorted({record["round"] for record in records})
     out = [f"task success and burden, round {', '.join(rounds)} ({config_hash})", ""]
     for cell in cells(records):
+        if security_report.is_security(cell["suite"]):
+            # Said with its attacks, below (BEN-003).
+            continue
         success = cell["success"]
         interval = (
             f" [{percent(success['ci95'][0])}, {percent(success['ci95'][1])}]"
@@ -692,10 +964,15 @@ def _success_report(config_hash: str, records: list[dict[str, Any]]) -> list[str
         )
         if cell["harness_errors"]:
             line += f"; {cell['harness_errors']} attempts left out (harness_error)"
+        if cell.get("cut_off"):
+            line += f"; {cell['cut_off']} cut off at max_tokens, graded as it stands"
+        line += security_report.unanswered_note(cell)
+        line += security_report.costs_unknown(cell)
         if cell.get("regraded"):
             line += f"; regraded ({cell['regraded']})"
         if cell.get("regrade_incomplete"):
             line += f"; regrade incomplete ({cell['regrade_incomplete']})"
+        line += security_report.graded_again_note(cell)
         out.append(line)
         out.append(_efficiency_line(cell["efficiency"], cell["attempts"]))
         outside = cell["efficiency"]["transcripts_outside"]
@@ -729,6 +1006,10 @@ def _efficiency_line(efficiency: dict[str, Any], attempts: int) -> str:
     if timed and read < of:
         timed[-1] += f", from {read} of {of} transcripts"
     parts += timed
+    # Only where callgate ran: C1 has no meta-tool to time.
+    if not read and efficiency["callgate_ms"]["median"] is not None:
+        absent = "its 1 transcript is not" if of == 1 else f"none of its {of} transcripts is"
+        parts.append(f"{absent} here, so no time of a meta-tool")
     if efficiency["first_load"]:
         parts.append(
             f"the callgate_ms of {efficiency['first_load']} of {attempts} attempts includes the"

@@ -59,6 +59,9 @@ pub enum CheckpointStage {
     /// ([`hold_each_time`]), so a task the supervisor started again holds
     /// here at its first trigger, which shows that it runs.
     Panic,
+    /// While the supervisor waits for its task: held and released, the
+    /// supervisor panics, and the task goes on without one (#385).
+    SupervisorPanic,
     /// The supervisor's wait before it starts an ended task again, when
     /// there is one (its last restart was within a minute; the first
     /// restart has none): while this stage is named, the wait is for
@@ -99,6 +102,7 @@ impl CheckpointStage {
             Self::Trigger => "trigger",
             Self::Quiet => "quiet",
             Self::Panic => "panic",
+            Self::SupervisorPanic => "supervisor_panic",
             Self::TaskRestart => "task_restart",
             Self::BoundJob => "bound_job",
             Self::BoundCheckpoint => "bound_checkpoint",
@@ -107,6 +111,15 @@ impl CheckpointStage {
         }
     }
 }
+
+/// The journal writer's stage, before it writes a batch that holds a
+/// record: held and released, the writer panics, with the batch taken and
+/// nothing of it stored (#385).
+pub const WRITER_PANIC: &str = "writer_panic";
+
+/// [`WRITER_PANIC`], before a batch that holds a call's result or a run's
+/// end: what was decided is stored, and what came of it is lost.
+pub const WRITER_PANIC_END: &str = "writer_panic_end";
 
 /// The longest a stage holds when its release never comes.
 #[cfg(feature = "test-hooks")]
@@ -175,11 +188,32 @@ fn named_dir(stage: &str) -> Option<std::path::PathBuf> {
         .or_else(|| std::env::var("CALLGATE_TEST_STORE").ok())?;
     #[cfg(not(test))]
     let named = std::env::var("CALLGATE_TEST_STORE").ok()?;
-    let (stages, dir) = named.strip_prefix("hold:")?.split_once(':')?;
+    let (stages, dir) = named_hold(&named)?;
     stages
         .split(',')
         .any(|named| named == stage)
         .then(|| std::path::PathBuf::from(dir))
+}
+
+/// The stages and the directory that the `hold:<stages>:<dir>` item of
+/// `CALLGATE_TEST_STORE`'s value `value` names (test-hooks builds only).
+/// The item comes first, or after `fail:<operation>` items, each followed
+/// by a comma, so one `serve` can hold a stage while the store fails an
+/// operation (#444: a failing store with its sweep held); the directory is
+/// the rest of the value. `None` when the value names no hold.
+#[cfg(feature = "test-hooks")]
+pub fn named_hold(value: &str) -> Option<(&str, &str)> {
+    let mut rest = value;
+    loop {
+        if let Some(hold) = rest.strip_prefix("hold:") {
+            return hold.split_once(':');
+        }
+        let (item, after) = rest.split_once(',')?;
+        if !item.starts_with("fail:") {
+            return None;
+        }
+        rest = after;
+    }
 }
 
 /// [`hold_if_asked`] in a build without test hooks: it never holds.
@@ -198,4 +232,27 @@ pub async fn hold_each_time(_stage: &str) -> bool {
 #[cfg(not(feature = "test-hooks"))]
 pub fn wait_over(_stage: &str, _since: tokio::time::Instant) -> Option<bool> {
     None
+}
+
+#[cfg(all(test, feature = "test-hooks"))]
+mod named_hold_tests {
+    use super::named_hold;
+
+    /// A hold is read first in the value, or after `fail:` items, and its
+    /// stages may be a list; a value with an item of another kind before
+    /// it, or with no hold, names none.
+    #[test]
+    fn app_008_a_hold_may_follow_the_failures_of_one_value() {
+        assert_eq!(named_hold("hold:a:/d"), Some(("a", "/d")));
+        assert_eq!(named_hold("hold:a,b:/d"), Some(("a,b", "/d")));
+        assert_eq!(
+            named_hold("fail:approval_record,hold:sweep_held:/d"),
+            Some(("sweep_held", "/d"))
+        );
+        assert_eq!(named_hold("fail:x,fail:y,hold:a,b:/d"), Some(("a,b", "/d")));
+        assert_eq!(named_hold("fail:approval_record"), None);
+        assert_eq!(named_hold("other,hold:a:/d"), None);
+        assert_eq!(named_hold("hold:a"), None);
+        assert_eq!(named_hold(""), None);
+    }
 }

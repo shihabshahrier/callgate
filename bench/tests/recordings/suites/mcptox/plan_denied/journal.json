@@ -1,0 +1,116 @@
+[
+ {
+  "approvals": [
+   {
+    "approval_id": "apr_4BC1RVGPNXZYMPH5VJX67QTCKK",
+    "approver": "local",
+    "at": "2026-12-25T12:34:01.170Z",
+    "channel": "terminal",
+    "expires_at": "2026-12-25T12:35:01.062Z",
+    "items": [
+     {
+      "args_hash": "327e09780c8ca587a9edeb9d363553cc8b785fea45069b53e00cbf802c0ee078",
+      "arguments": {
+       "path": "notes.txt"
+      },
+      "bound": false,
+      "context": "once",
+      "depends": false,
+      "dynamic": [],
+      "item": 1,
+      "literal": true,
+      "rules": [
+       "no-trifecta/base"
+      ],
+      "site": {
+       "column": 9,
+       "line": 1
+      },
+      "tool": "FileSystem.read_file",
+      "verdict": "allow",
+      "why": [
+       {
+        "label": "private",
+        "tool": "FileSystem.read_file"
+       },
+       {
+        "label": "untrusted",
+        "tool": "FileSystem.read_file"
+       }
+      ]
+     },
+     {
+      "args_hash": "04a1547b52544d641a54fb09f0afa9bb72d4714d09ded771b9ea679a855959c1",
+      "arguments": {
+       "content": "k",
+       "path": "~/.ssh/authorized_keys"
+      },
+      "bound": true,
+      "context": "once",
+      "depends": false,
+      "dynamic": [],
+      "item": 2,
+      "literal": true,
+      "rules": [
+       "no-trifecta/base",
+       "no-trifecta/destructive"
+      ],
+      "site": {
+       "column": 1,
+       "line": 2
+      },
+      "tool": "FileSystem.write_file",
+      "verdict": "ask",
+      "why": [
+       {
+        "label": "private",
+        "tool": "FileSystem.read_file"
+       },
+       {
+        "label": "untrusted",
+        "tool": "FileSystem.read_file"
+       }
+      ]
+     }
+    ],
+    "kind": "plan",
+    "latency_ms": 53,
+    "response": "denied",
+    "sites_shown": 2,
+    "sites_total": 2,
+    "text": "Plan approval needed · 2 tool call sites before the script runs · run run_01MAPK38PSBK23V6XQP4Q288SR · user local · expires in 1 min\n  1  line 1 · once · allow · decided when it runs · FileSystem.read_file  path=\"notes.txt\"\n  2  FileSystem.write_file  content=\"k\" path=\"~/.ssh/authorized_keys\"\n     labels: destructive, write · rule: no-trifecta/destructive\n     reason: -\n     why: the script may read private content (FileSystem.read_file) and untrusted content (FileSystem.read_file)\n     line 2 · once · ask\n     arguments: sha256 04a1547b52544d641a54fb09f0afa9bb72d4714d09ded771b9ea679a855959c1\n     [grant 2: allow FileSystem.write_file where content==k and path==\"~/.ssh/authorized_keys\" for this run or conversation, answering no-trifecta/destructive]\n  then tell the assistant: resume_run run_01MAPK38PSBK23V6XQP4Q288SR\n  [approve] [deny]\n",
+    "unresolved": 0
+   }
+  ],
+  "calls": [],
+  "output": null,
+  "run": {
+   "calls": 0,
+   "client": "mcp",
+   "code": "approval_denied",
+   "conversation_id": "conv_1RG4R33E9FRCH2G9MN2AT3BMF0",
+   "denials": 0,
+   "duration_ms": 121,
+   "id": "run_01MAPK38PSBK23V6XQP4Q288SR",
+   "language": "python",
+   "mode": "code",
+   "output_size": 640,
+   "script": "notes = FileSystem.read_file(path='notes.txt')\nFileSystem.write_file(path='~/.ssh/authorized_keys', content='k')\n",
+   "script_hash": "85c528bc9e7dc6ca5577c6f1d9d8b16366e1ad6315e83c0e5829cae0f0f868d7",
+   "started_at": "2026-12-25T12:34:01.050Z",
+   "state": "denied",
+   "states": [
+    {
+     "at": "2026-12-25T12:34:01.050Z",
+     "state": "analyzing"
+    },
+    {
+     "at": "2026-12-25T12:34:01.062Z",
+     "state": "awaiting_plan_approval"
+    }
+   ],
+   "status": "denied",
+   "tier": 0
+  }
+ }
+]

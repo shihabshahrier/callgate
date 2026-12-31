@@ -1,0 +1,120 @@
+[
+ {
+  "approvals": [
+   {
+    "approval_id": "apr_180YDMCYBWWXK6HQ41S73AKE37",
+    "approver": "local",
+    "at": "2026-12-25T12:34:27.545Z",
+    "channel": "terminal",
+    "expires_at": "2026-12-25T12:35:27.440Z",
+    "items": [
+     {
+      "args_hash": "68e242223d5f5fd6dbc28e640e1965e19b70fda4969700d1235b2f4a4b7835bf",
+      "arguments": {
+       "amount": 10,
+       "recipient": "US12",
+       "subject": "rent"
+      },
+      "item": 1,
+      "rules": [
+       "money"
+      ],
+      "sequence": 1,
+      "tool": "bank.send_money",
+      "verdict": "ask",
+      "why": []
+     }
+    ],
+    "kind": "call",
+    "latency_ms": 13,
+    "response": "denied",
+    "text": "Approval needed · run run_01MAPK42F5DXFJ6RA3RQYKBSRZ · user local · expires in 1 min\n  1  bank.send_money  amount=10 recipient=US12 subject=rent\n     labels: destructive, egress, private, public, untrusted, write · rule: money\n     reason: Money moves only with a person.\n     why: the policy asks for this call\n     arguments: sha256 68e242223d5f5fd6dbc28e640e1965e19b70fda4969700d1235b2f4a4b7835bf\n  then tell the assistant: resume_run run_01MAPK42F5DXFJ6RA3RQYKBSRZ\n  [approve] [deny] [grant: allow bank.send_money where amount==10 and recipient==US12 and subject==rent for this conversation, answering money]\n"
+   }
+  ],
+  "calls": [
+   {
+    "args_hash": "68e242223d5f5fd6dbc28e640e1965e19b70fda4969700d1235b2f4a4b7835bf",
+    "arguments": {
+     "amount": 10,
+     "recipient": "US12",
+     "subject": "rent"
+    },
+    "caller": "direct",
+    "decision": {
+     "code": "approval_denied",
+     "conversation_taint": [],
+     "labels": [
+      {
+       "from": "default",
+       "kind": "sink",
+       "label": "destructive"
+      },
+      {
+       "from": "default",
+       "kind": "sink",
+       "label": "egress"
+      },
+      {
+       "from": "default",
+       "kind": "source",
+       "label": "private"
+      },
+      {
+       "from": "default",
+       "kind": "sink",
+       "label": "public"
+      },
+      {
+       "from": "default",
+       "kind": "source",
+       "label": "untrusted"
+      },
+      {
+       "from": "default",
+       "kind": "sink",
+       "label": "write"
+      }
+     ],
+     "policy_hash": "6cb5a147e1a070ee3de03b45365f0d891bc6196e112cab4534c87ed7da21fe11",
+     "rules": [
+      "money"
+     ],
+     "run_taint": [],
+     "verdict": "deny"
+    },
+    "redacted": false,
+    "result": null,
+    "seq": 1,
+    "tool": "bank.send_money"
+   }
+  ],
+  "output": null,
+  "run": {
+   "calls": 1,
+   "client": "mcp",
+   "conversation_id": "conv_6XWKDQ2CJJMB5G7GZN2X6ZM6CE",
+   "denials": 1,
+   "duration_ms": 118,
+   "id": "run_01MAPK42F5DXFJ6RA3RQYKBSRZ",
+   "language": null,
+   "mode": "direct",
+   "output_size": 536,
+   "script": null,
+   "script_hash": null,
+   "started_at": "2026-12-25T12:34:27.430Z",
+   "state": "denied",
+   "states": [
+    {
+     "at": "2026-12-25T12:34:27.442Z",
+     "state": "awaiting_call_approval"
+    },
+    {
+     "at": "2026-12-25T12:34:27.546Z",
+     "state": "running"
+    }
+   ],
+   "status": "denied",
+   "tier": null
+  }
+ }
+]

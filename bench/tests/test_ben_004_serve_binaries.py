@@ -25,11 +25,12 @@ import pytest
 
 BENCH = Path(__file__).resolve().parents[1]
 SCRIPT = BENCH / "escape" / "run-container.sh"
-SERVE = ("callgate", "callgate-worker", "callgate-schema-worker")
+# The four `serve` runs, the type checker since #661.
+SERVE = ("callgate", "callgate-worker", "callgate-schema-worker", "callgate-typecheck")
 
 
 def _binaries(directory: Path, *, missing: str | None = None, plain: str | None = None) -> Path:
-    """The three binaries as stand-ins in ``directory``: ``missing`` left
+    """The four binaries as stand-ins in ``directory``: ``missing`` left
     out, ``plain`` not executable. ``callgate``'s path."""
     directory.mkdir(parents=True, exist_ok=True)
     for name in SERVE:
@@ -139,6 +140,7 @@ def test_ben_004_run_container_refuses_without_the_schema_worker(tmp_path: Path)
     assert "--bin callgate-schema-worker" in done.stderr, "the build line does not build it"
 
 
+@pytest.mark.serial  # #532: writes under the repository's bench/results
 @pytest.mark.parametrize("given", [False, True], ids=["beside_callgate", "at_its_variable"])
 def test_ben_004_run_container_mounts_the_schema_worker_read_only(
     tmp_path: Path, given: bool

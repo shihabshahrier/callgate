@@ -338,6 +338,15 @@ async fn typ_001_serve_survives_a_script_run_with_a_long_ref_chain_in_a_stub() {
     );
 }
 
+/// Left out on macOS, by name, with the architect's yes (8138249586 on
+/// #584; #601, criterion 3). Its one lever is an address-space limit the
+/// worker inherits and cannot raise. macOS's `sh` refuses to set one, and
+/// #601's rule 3 forbids starting a program under one there. What it holds,
+/// that a worker which cannot confine itself stops `serve`'s start, runs
+/// through code with no macOS branch above the call to `confine`.
+/// `schema_worker::gat_002_serve_refuses_to_start_without_a_schema_worker_and_doctor_says_why`
+/// holds the refusal on macOS.
+#[cfg(not(target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gat_002_serve_does_not_start_without_its_schema_worker() {
     // F3 of the re-review of #338, moved by #347 (ADR-019): the schema work

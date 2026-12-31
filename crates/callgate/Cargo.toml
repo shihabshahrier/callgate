@@ -59,9 +59,24 @@ serde.workspace = true
 serde_json.workspace = true
 # Listing every downstream server at once, one listing of a server at a
 # time (CON-004).
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+# The type checker's working directory, as the worker's (EXE-005).
+tempfile.workspace = true
 tracing.workspace = true
 toml.workspace = true
+# The spans of the server entries in a client's TOML config (CON-002, #17).
+toml_parser.workspace = true
+# The events of goose's config.yaml, with their spans (CON-002, #17).
+saphyr-parser.workspace = true
+
+# The journal's file system type, so a lock file proves a stored run's
+# process gone only on a local one (#589, APP-006).
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
+# The journal's drive type, for the same (#589, APP-006).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 # The benches (`benches/`, G7) use the facade's `bench` entry points.
@@ -77,11 +92,18 @@ jsonschema.workspace = true
 # The schema work in this process, for unit tests that build `Calls` (#347):
 # `callgate` itself never links `jsonschema` (`cargo xtask schema-deps`).
 callgate-schema.workspace = true
+# A plan request's body within its limit, whatever the policy holds
+# (approvals/tests/body_bound.rs, #407).
+proptest.workspace = true
 # A fake worker's directory, in a temporary directory (script.rs tests).
 tempfile.workspace = true
+# A call's end for its client, in the retry tests (approvals/mcp.rs).
+tokio-util.workspace = true
 # Captures the budget ledger's warning in a unit test (budgets.rs, GAT-007).
 tracing-subscriber.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
+# `test-util`: a paused clock in mcp.rs's bound test (#429, item 2 of
+# the review of #469).
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time", "test-util"] }
 
 # The counted bench (benches/counted.rs, #373): the process's CPU time and
 # context switches, and leave for a tracer after its warm-up.
@@ -111,6 +133,10 @@ name = "counted"
 harness = false
 
 [features]
+# Takes a prompt variant that is not measured yet (DX-004, #703), for the
+# round that measures it. No shipped build has it: `cargo xtask package`
+# refuses a binary that does.
+unmeasured-prompts = []
 # OpenTelemetry export (JRN-006), on in release builds (ruling OQ1 on #223).
 # Without it, `check` refuses a set `[telemetry] otlp_endpoint`.
 default = ["telemetry"]

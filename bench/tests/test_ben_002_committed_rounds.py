@@ -10,10 +10,13 @@ that gains or loses a task changes the estimate the owner confirmed.
 from __future__ import annotations
 
 import json
+import shutil
 import tomllib
 from pathlib import Path
+from typing import Any
 
 import pytest
+from support import dump_toml
 
 from callgate_bench.config import load_config, suite_task_ids
 from callgate_bench.plan import build_plan
@@ -88,14 +91,60 @@ def _order(ids, seed: int = 7) -> list:
 def test_ben_002_the_sized_rounds_run_the_seeds_draw() -> None:
     """The sizes table on #12: ben-002-utility runs every MCP-Universe task
     and the first 20 of MCPMark's in the seeded order, phase0-baseline the
-    same; ben-002-livemcpbench the first 10 of its suite's."""
+    same. ben-002-livemcpbench has its own rule, in the rows below."""
     utility = load_config(ROUNDS / "ben-002-utility.toml")
     drawn = sorted(suite_task_ids("mcp-universe")) + _order(suite_task_ids("mcpmark"))[:20]
     assert list(utility.task_ids or ()) == drawn
     assert utility.repetitions == 1
-    live = load_config(ROUNDS / "ben-002-livemcpbench.toml")
-    assert list(live.task_ids or ()) == _order(suite_task_ids("livemcpbench"))[:10]
+
+
+def test_ben_002_a_task_whose_tool_is_not_listed_is_skipped_and_named() -> None:
+    """The eligibility rule (8208192697 on #12): the order is walked from its
+    start, and a task that names a tool the image does not list is left out."""
+    from callgate_bench.suites.livemcpbench import first_eligible
+
+    tools = {"a": ["x"], "b": ["x", "gone", "lost"], "c": [], "d": ["y"], "e": ["gone"]}
+    order = ["d", "b", "a", "c", "e"]
+    listed = {"x", "y"}
+    assert first_eligible(order, tools, listed, 3) == (["d", "a", "c"], {"b": ["gone", "lost"]})
+    # A task after the last one taken is not looked at, so it is not named.
+    assert first_eligible(order, tools, listed, 1) == (["d"], {})
+    with pytest.raises(ValueError, match="3 of the 5 tasks are eligible, not 4"):
+        first_eligible(order, tools, listed, 4)
+
+
+def test_ben_002_the_livemcpbench_round_runs_the_first_ten_eligible_tasks() -> None:
+    from callgate_bench.suites.livemcpbench import LiveMcpBench, first_eligible, listed_tools
+
+    path = ROUNDS / "ben-002-livemcpbench.toml"
+    live = load_config(path)
+    tools = {task.id: task.meta["tools"] for task in LiveMcpBench().load_tasks()}
+    order = _order(suite_task_ids("livemcpbench"))
+    taken, skipped = first_eligible(order, tools, listed_tools(), 10)
+    assert list(live.task_ids or ()) == taken
     assert live.repetitions == 1
+    # It names each task it skips, with every tool that is not there.
+    assert list(skipped) == ["0dafdf66-af3a-4110-ab79-d9c037f7bc62"]
+    comments = [li for li in path.read_text(encoding="utf-8").splitlines() if li.startswith("#")]
+    said = " ".join(line.removeprefix("#").strip() for line in comments)
+    for task, missing in skipped.items():
+        assert task in said and all(f"`{tool}`" in said for tool in missing), (task, missing)
+    # The method text gives the eligible tasks of the whole order.
+    listed = listed_tools()
+    eligible = [task for task in order if all(tool in listed for tool in tools[task])]
+    plan = (ROUNDS.parents[1] / "docs/benchmark/plan.md").read_text(encoding="utf-8")
+    assert f"{len(eligible)} of the {len(order)} are eligible" in plan
+
+
+def test_ben_002_the_listed_tools_are_both_listings() -> None:
+    from callgate_bench.suites.livemcpbench import listed_tools
+
+    listed = listed_tools()
+    # One of `tools.tsv`, one of `tools-live.tsv`, and one of the server that
+    # could not be listed.
+    assert {"deepwiki_fetch", "mcp_howtocook_whatToEat"} <= listed
+    assert "get-tickets" not in listed
+    assert not [name for name in listed if "#" in name or not name.strip()]
 
 
 def test_ben_002_every_sweep_round_runs_a_prefix_of_one_seeded_list() -> None:
@@ -154,8 +203,9 @@ def test_ben_002_the_estimates_count_each_suites_own_tasks() -> None:
 # per key: a round's budget is its real cap.
 LIMITS = {"ANTHROPIC_API_KEY": 200.0, "OPENROUTER_API_KEY": 6.0}
 # The plan per model inside the Anthropic key (8009004697 on #12): Opus 40
-# USD in all, its pilot included; Haiku 15.
-MODEL_LIMITS = {"anthropic/claude-opus-5-6": 40.0, "anthropic/claude-haiku-5-5": 15.0}
+# USD in all, its pilot included; Haiku 27, raised from 15 for BEN-003's two
+# Haiku rounds (8210187941 on #12).
+MODEL_LIMITS = {"anthropic/claude-opus-5-6": 40.0, "anthropic/claude-haiku-5-5": 27.0}
 # A round whose records are committed here has run (the architect commits
 # them after reading them, 8010199063 on #12): it claims what it cost.
 RESULTS = ROUNDS.parent / "results"
@@ -217,3 +267,55 @@ def test_ben_002_a_round_that_has_run_claims_its_recorded_cost() -> None:
     assert _claims(ROUNDS / "pilot-anthropic-opus.toml", opus) == pytest.approx(
         {"ANTHROPIC_API_KEY": 3.7754}, abs=1e-4
     )
+
+
+# The bench's Postgres server (README, "MCPMark's postgres tasks"): the URL
+# the pilots and the sweep rounds name.
+POSTGRES = "postgresql://cgbench@127.0.0.1:55432/postgres"
+
+
+@pytest.mark.parametrize("path", COMMITTED, ids=lambda p: p.stem)
+def test_ben_002_a_round_with_postgres_tasks_names_the_benchs_server(path: Path) -> None:
+    """A real run refuses a round with MCPMark's postgres tasks and no
+    `postgres` (`runner.unrunnable`, ruling 2 on #259), before any call. A
+    committed round that runs such a task names the bench's server, so it is
+    not refused for that."""
+    from callgate_bench.runner import postgres_tasks, unrunnable
+
+    config = load_config(path)
+    assert not [p for p in unrunnable(config) if "no postgres URL" in p], path.name
+    if postgres_tasks(config):
+        assert config.postgres == POSTGRES, (path.name, config.postgres)
+
+
+def _refused_c4_cells(config: Any) -> list[str]:
+    """What a real run would refuse in ``config`` for C4 with a model that is
+    not Anthropic's (`runner.unrunnable`)."""
+    from callgate_bench.runner import unrunnable
+
+    return [problem for problem in unrunnable(config) if problem.startswith("C4 x")]
+
+
+@pytest.mark.parametrize("path", COMMITTED, ids=lambda p: p.stem)
+def test_ben_002_no_committed_round_holds_a_c4_cell_a_real_run_refuses(path: Path) -> None:
+    """C4 runs on Anthropic's models only (#442). A round with C4 and another
+    provider's model loads and a dry run plans it, but a real run refuses it
+    before any key or request (the architect's 8159894871). So no committed
+    round holds such a cell: one that did fails here when it is committed."""
+    assert _refused_c4_cells(load_config(path)) == [], path.name
+
+
+def test_ben_002_the_c4_check_names_a_round_that_holds_the_cell(tmp_path: Path) -> None:
+    """The row above can fail: a committed round of an open model, its
+    conditions set to C4, beside the committed tables, is named."""
+    for table in TABLES:
+        if (ROUNDS / table).exists():
+            shutil.copy(ROUNDS / table, tmp_path / table)
+    source = ROUNDS / "sweep-open-deepseek-flash.toml"
+    config = tomllib.loads(source.read_text())
+    config["conditions"] = ["C4"]
+    held = tmp_path / source.name
+    held.write_text(dump_toml(config))
+    named = _refused_c4_cells(load_config(held))
+    assert named, "the round holds C4 with an open model and nothing names it"
+    assert all("openai-compatible/" in problem for problem in named), named

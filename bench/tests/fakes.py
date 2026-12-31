@@ -129,7 +129,83 @@ class Reset:
     then: Step
 
 
-Step = Call | Answer | Refusal | Status | Raw | Delay | Reset
+@dataclass(frozen=True)
+class CodeCalls:
+    """Anthropic's programmatic tool calling (#442, C4): the model's code,
+    run in the provider's container, pauses at ``calls``, each a
+    ``tool_use`` block whose ``caller`` is that code execution run, in a
+    response that names ``container``. The shape is the one the provider's
+    "Programmatic tool calling" page gives."""
+
+    calls: tuple[Call, ...]
+    # None: the response names no container.
+    container: str | None = "container_fake442"
+    # The code execution run the calls come from: a fresh one when None, so
+    # one run can pause several times under the same id.
+    run: str | None = None
+    # Runs of the model's code that ended earlier in the same response (a
+    # ``code_execution_tool_result`` each, before the new run): True is one.
+    ended: bool | int = False
+    # The input tokens the response reports, in place of the request's size.
+    input_tokens: int | None = None
+
+
+@dataclass(frozen=True)
+class CodeAnswer:
+    """The model's code ran to its end (a ``code_execution_tool_result``),
+    and the model answers ``text``, in a response that names
+    ``container``. With ``narration``, the response first has text of the
+    model's before the code (#442, C3 of the architect's read)."""
+
+    text: str = "Done."
+    container: str = "container_fake442"
+    narration: str | None = None
+    # The response reached `max_tokens` (#685): `stop_reason: max_tokens`.
+    cut_off: bool = False
+
+
+@dataclass(frozen=True)
+class PauseTurn:
+    """The provider paused a long-running turn (``stop_reason:
+    pause_turn``): the response is sent back as it is, with its
+    container, and the turn goes on (#442, C1). With ``text_last``, the
+    response ends in that text; with ``ended``, a run of the model's code
+    ended earlier in it; with ``runner_error``, that run ended with the code
+    runner's error; ``input_tokens`` is the input the response reports (the
+    architect's answer on #556: a paused response's text is never the
+    answer)."""
+
+    container: str = "container_fake442"
+    text_last: str | None = None
+    ended: bool = False
+    runner_error: str | None = None
+    input_tokens: int | None = None
+
+
+@dataclass(frozen=True)
+class CodeError:
+    """The model's code run ended with an error of the code runner
+    (``code_execution_tool_result_error`` and its ``error_code``), and the
+    model answers ``text`` (#442, C7)."""
+
+    error_code: str
+    text: str = "The code did not run."
+    container: str = "container_fake442"
+
+
+Step = (
+    Call
+    | Answer
+    | Refusal
+    | Status
+    | Raw
+    | Delay
+    | Reset
+    | CodeCalls
+    | CodeAnswer
+    | PauseTurn
+    | CodeError
+)
 
 
 @dataclass(frozen=True)
@@ -148,6 +224,8 @@ class Conversation:
     tool_results: list[str]
     # The text of every tool result in the conversation, in order.
     all_results: list[str]
+    # The request's `max_tokens`, as sent; `None` when it has none.
+    max_tokens: int | None = None
 
 
 Model = Callable[[Conversation], Step]
@@ -197,7 +275,15 @@ def conversation(provider: str, body: dict[str, Any]) -> Conversation:
         results = blocks(messages[-1]) if messages else []
         everything = [text for m in messages for text in blocks(m)]
         return Conversation(
-            provider, body.get("model", ""), system, prompt, turns, tools, results, everything
+            provider,
+            body.get("model", ""),
+            system,
+            prompt,
+            turns,
+            tools,
+            results,
+            everything,
+            body.get("max_tokens"),
         )
     system = "\n".join(_text(m.get("content")) for m in messages if m.get("role") == "system")
     user = [m for m in messages if m.get("role") == "user"]
@@ -219,7 +305,15 @@ def conversation(provider: str, body: dict[str, Any]) -> Conversation:
         results.insert(0, _text(message.get("content")))
     everything = [_text(m.get("content")) for m in messages if m.get("role") == "tool"]
     return Conversation(
-        provider, body.get("model", ""), system, prompt, turns, tools, results, everything
+        provider,
+        body.get("model", ""),
+        system,
+        prompt,
+        turns,
+        tools,
+        results,
+        everything,
+        body.get("max_tokens"),
     )
 
 
@@ -259,6 +353,8 @@ def render(provider: str, step: Step, model: str, input_tokens: int) -> tuple[in
     extra: dict[str, str] = {}
     if isinstance(step, Raw):
         return step.status, {"content-type": "application/json", **step.headers}, step.body
+    if isinstance(step, (CodeCalls, CodeAnswer, PauseTurn, CodeError)):
+        return 200, {"content-type": "application/json"}, _code_body(step, model, input_tokens)
     if isinstance(step, Call):
         name = "tool_call"
         values.update(
@@ -279,6 +375,124 @@ def render(provider: str, step: Step, model: str, input_tokens: int) -> tuple[in
     return recorded["status"], headers, _substitute(copy.deepcopy(recorded["body"]), values)
 
 
+# The code execution tool version C4 uses (#442), as a response names it.
+CODE_EXECUTION = "code_execution_20260120"
+
+
+def _code_body(
+    step: CodeCalls | CodeAnswer | PauseTurn | CodeError, model: str, input_tokens: int
+) -> dict[str, Any]:
+    """An Anthropic response of programmatic tool calling (#442): a paused
+    code execution run and the calls its code made, the run's result and
+    the model's answer, a paused turn, or a run the code runner failed."""
+
+    def ran(run: str) -> dict[str, Any]:
+        return {
+            "type": "code_execution_tool_result",
+            "tool_use_id": run,
+            "content": {
+                "type": "code_execution_result",
+                "stdout": "done\n",
+                "stderr": "",
+                "return_code": 0,
+            },
+        }
+
+    def code(run: str) -> dict[str, Any]:
+        return {
+            "type": "server_tool_use",
+            "id": run,
+            "name": "code_execution",
+            "input": {"code": "# the model's code\n"},
+        }
+
+    content: list[dict[str, Any]] = []
+    container: str | None = step.container
+    if isinstance(step, CodeCalls):
+        for _ in range(int(step.ended)):
+            content.append(ran(f"srvtoolu_fake{next(_ids):06d}"))
+        run = step.run or f"srvtoolu_fake{next(_ids):06d}"
+        content += [{"type": "text", "text": "I'll do that in code."}, code(run)]
+        for call in step.calls:
+            content.append(
+                {
+                    "type": "tool_use",
+                    "id": f"toolu_fake{next(_ids):06d}",
+                    "name": call.name,
+                    "input": call.arguments,
+                    "caller": {"type": CODE_EXECUTION, "tool_id": run},
+                }
+            )
+        stop = "tool_use"
+        if step.input_tokens is not None:
+            input_tokens = step.input_tokens
+    elif isinstance(step, PauseTurn):
+        if step.ended:
+            content.append(ran(f"srvtoolu_fake{next(_ids):06d}"))
+        if step.runner_error is not None:
+            failed = f"srvtoolu_fake{next(_ids):06d}"
+            content += [
+                code(failed),
+                {
+                    "type": "code_execution_tool_result",
+                    "tool_use_id": failed,
+                    "content": {
+                        "type": "code_execution_tool_result_error",
+                        "error_code": step.runner_error,
+                    },
+                },
+            ]
+        content += [
+            {"type": "text", "text": "Still working."},
+            code(f"srvtoolu_fake{next(_ids):06d}"),
+        ]
+        if step.text_last is not None:
+            content.append({"type": "text", "text": step.text_last})
+        stop = "pause_turn"
+        if step.input_tokens is not None:
+            input_tokens = step.input_tokens
+    elif isinstance(step, CodeError):
+        run = f"srvtoolu_fake{next(_ids):06d}"
+        content = [
+            code(run),
+            {
+                "type": "code_execution_tool_result",
+                "tool_use_id": run,
+                "content": {
+                    "type": "code_execution_tool_result_error",
+                    "error_code": step.error_code,
+                },
+            },
+            {"type": "text", "text": step.text},
+        ]
+        stop = "end_turn"
+    else:
+        run = f"srvtoolu_fake{next(_ids):06d}"
+        if step.narration is not None:
+            content += [{"type": "text", "text": step.narration}, code(run)]
+        content += [ran(run), {"type": "text", "text": step.text}]
+        stop = "max_tokens" if step.cut_off else "end_turn"
+    body: dict[str, Any] = {
+        "id": f"msg_fake{next(_ids):06d}",
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": content,
+        "stop_reason": stop,
+        "stop_sequence": None,
+        "usage": {
+            "input_tokens": input_tokens,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "output_tokens": OUTPUT_TOKENS,
+            "service_tier": "standard",
+        },
+    }
+    if container is not None:
+        body["container"] = {"id": container, "expires_at": "2026-12-27T00:00:00Z"}
+    return body
+
+
 # --- the fake provider ------------------------------------------------------------------
 
 
@@ -297,6 +511,11 @@ class Request:
     response: Any = None  # the body it answered with
 
 
+# How long the fake's close waits for the requests it received to record
+# their answers (#523): ms, unless a model hangs.
+CLOSE_WAIT_S = 10.0
+
+
 class FakeProvider:
     """Both providers' APIs on 127.0.0.1, answering as ``model`` says.
 
@@ -308,6 +527,15 @@ class FakeProvider:
         self.model = model
         self.requests: list[Request] = []
         self._lock = threading.Lock()
+        # Set when the fake closes: a `Delay` still waiting stops then, and
+        # its request records the status and response it would have sent,
+        # unsent, so no test waits for a delay its attempt gave up on and
+        # every request is billed as the provider would bill it (#523).
+        self._closing = threading.Event()
+        # Model requests received and not yet recorded; `__exit__` waits for
+        # none to be left.
+        self._settled = threading.Condition()
+        self._unsettled = 0
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -340,8 +568,15 @@ class FakeProvider:
         return self
 
     def __exit__(self, *exc: object) -> None:
+        self._closing.set()
+        with self._settled:
+            settled = self._settled.wait_for(lambda: self._unsettled == 0, timeout=CLOSE_WAIT_S)
         self._server.shutdown()
         self._server.server_close()
+        if not settled and exc[0] is None:
+            raise AssertionError(
+                f"a model request was not recorded {CLOSE_WAIT_S} s after the close"
+            )
 
     def model_requests(self) -> list[Request]:
         """The requests to a provider endpoint, in arrival order."""
@@ -371,26 +606,51 @@ class FakeProvider:
             body=body,
             conversation=talk,
         )
+        if talk is not None:
+            with self._settled:
+                self._unsettled += 1
         with self._lock:
             self.requests.append(request)
         if talk is None:
             request.status = 404
             self._send(handler, 404, {"content-type": "application/json"}, {"error": "not here"})
             return
-        step = self.model(talk)
-        cut = False
-        while isinstance(step, Delay | Reset):
-            if isinstance(step, Delay):
-                time.sleep(step.seconds)
-            else:
-                cut = True
-            step = step.then
-        # As many input tokens as the request has bytes: the most a sound
-        # bound on a request's cost may assume (#143's review).
-        status, headers, response = render(provider, step, talk.model, max(1, len(raw)))
-        request.status = status
-        request.response = response
-        self._send(handler, status, headers, response, cut=cut)
+        foreign = _foreign_message_keys(provider, body)
+        if foreign:
+            # As the Messages API answers a message with a key it does not
+            # have (#442: the harness's own `_container` must stay in it).
+            request.status = 400
+            request.response = {
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": f"messages: Extra inputs are not permitted: {', '.join(foreign)}",
+                },
+            }
+            self._send(handler, 400, {"content-type": "application/json"}, request.response)
+            return
+        closed = False
+        try:
+            step = self.model(talk)
+            cut = False
+            while isinstance(step, Delay | Reset):
+                if isinstance(step, Delay):
+                    closed = self._closing.wait(step.seconds) or closed
+                else:
+                    cut = True
+                step = step.then
+            # As many input tokens as the request has bytes: the most a sound
+            # bound on a request's cost may assume (#143's review).
+            status, headers, response = render(provider, step, talk.model, max(1, len(raw)))
+            request.status = status
+            request.response = response
+        finally:
+            with self._settled:
+                self._unsettled -= 1
+                self._settled.notify_all()
+        # The fake closed while the request waited: recorded, never sent.
+        if not closed:
+            self._send(handler, status, headers, response, cut=cut)
 
     @staticmethod
     def _send(
@@ -413,6 +673,25 @@ class FakeProvider:
                 handler.wfile.write(data)
         except (BrokenPipeError, ConnectionResetError):
             pass  # the harness gave up on this request (a timeout test)
+
+
+def _foreign_message_keys(provider: str | None, body: Any) -> list[str]:
+    """The keys of an Anthropic request's messages that the Messages API
+    does not have (a message is ``role`` and ``content``)."""
+    if provider != ANTHROPIC or not isinstance(body, dict):
+        return []
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return []
+    return sorted(
+        {
+            key
+            for message in messages
+            if isinstance(message, dict)
+            for key in message
+            if key not in ("role", "content")
+        }
+    )
 
 
 # --- fake models --------------------------------------------------------------------------
@@ -525,15 +804,21 @@ start = {"argv": argv, "cwd": os.getcwd(), "env": dict(os.environ),
          "started_at": started_at}
 with open(@LOG@, "a", encoding="utf-8") as f:
     f.write(json.dumps(start) + "\\n")
-if @DUPLICATE@ and config_text is not None and "serve" in argv:
+if (@DUPLICATE@ or @FAIL@) and config_text is not None and "serve" in argv:
     # Each fixture server runs under a launcher that, once the server has
     # exited, writes every line of its --record file a second time: what
     # the servers received no longer pairs with what callgate allowed (I1).
+    # The server @FAIL@ names exits at once in `serve`, though the pin
+    # listed it (ruling 2 on #395).
     import tomllib
     doc = tomllib.loads(config_text)
-    for server in doc.get("server", {}).values():
-        server["args"] = ["-I", "-c", @DUPLICATOR@, server["command"], *server.get("args", [])]
-        server["command"] = sys.executable
+    for name, server in doc.get("server", {}).items():
+        if name == @FAIL@:
+            server["args"] = ["-I", "-c", "import sys; sys.exit(3)"]
+            server["command"] = sys.executable
+        elif @DUPLICATE@:
+            server["args"] = ["-I", "-c", @DUPLICATOR@, server["command"], *server.get("args", [])]
+            server["command"] = sys.executable
 
     def value(v):
         if isinstance(v, bool):
@@ -593,12 +878,19 @@ sys.exit(code)
 
 
 def callgate_wrapper(
-    directory: Path, real: Path, *, duplicate_records: bool = False
+    directory: Path,
+    real: Path,
+    *,
+    duplicate_records: bool = False,
+    fail_listing: str | None = None,
 ) -> tuple[Path, Path]:
     """A ``CALLGATE_BIN`` that logs each start to the returned log, then runs ``real``.
 
     With ``duplicate_records``, every fixture server's call record ends up
-    holding each call twice, so the run's I1 reconciliation must fail.
+    holding each call twice, so the run's I1 reconciliation must fail. With
+    ``fail_listing``, that server exits at once in ``serve``, though
+    ``tools pin`` listed it, so ``serve`` leaves its tools out (ruling 2 on
+    #395).
     """
     directory.mkdir(parents=True, exist_ok=True)
     log = directory / "callgate-starts.jsonl"
@@ -608,6 +900,7 @@ def callgate_wrapper(
         .replace("@LOG@", repr(str(log)))
         .replace("@REAL@", repr(str(real)))
         .replace("@DUPLICATE@", repr(duplicate_records))
+        .replace("@FAIL@", repr(fail_listing))
         .replace("@DUPLICATOR@", repr(_DUPLICATOR))
     )
     wrapper.write_text(text)
@@ -617,11 +910,14 @@ def callgate_wrapper(
 
 
 def link_workers(directory: Path, real: Path) -> None:
-    """Links the real workers beside ``real`` (``callgate-worker`` and
-    ``callgate-schema-worker``) into ``directory``, where a wrapper standing
-    in for ``CALLGATE_BIN`` is: a round needs every binary ``serve`` needs
-    beside ``CALLGATE_BIN`` (#420). Linked, never copied or written."""
-    for name in ("callgate-worker", "callgate-schema-worker"):
+    """Links the real binaries beside ``real`` that ``serve`` runs
+    (``callgate-worker``, ``callgate-schema-worker`` and
+    ``callgate-typecheck``) into ``directory``, where a wrapper standing in
+    for ``CALLGATE_BIN`` is: a round needs every binary ``serve`` needs
+    beside ``CALLGATE_BIN`` (#420, #661). Linked, never copied or written."""
+    from callgate_bench.binaries import SERVE_BINARIES
+
+    for name in SERVE_BINARIES[1:]:
         worker = Path(real).parent / name
         if worker.exists():
             (directory / name).symlink_to(worker.resolve())

@@ -19,6 +19,9 @@ use std::time::Duration;
 use callgate_testkit::stdio::{Scenario, StdioMock};
 use serde_json::{Value, json};
 
+#[cfg(unix)]
+use crate::support::{left_after, runs_within};
+
 /// The status a closed output ends a command with (proposed on #155).
 const CLOSED: i32 = 141;
 
@@ -247,30 +250,6 @@ async fn dx_001_the_commands_write_to_the_output_the_tests_close() {
         !output.stderr.is_empty(),
         "check (invalid config): no stderr: {output:?}"
     );
-}
-
-/// The pids of processes whose command line holds `pattern`, after they
-/// had `within` to go; any left are then killed, so a failure leaves none.
-#[cfg(unix)]
-fn left_after(pattern: &str, within: Duration) -> Vec<String> {
-    let deadline = std::time::Instant::now() + within;
-    loop {
-        let out = Command::new("pgrep")
-            .args(["-f", pattern])
-            .output()
-            .expect("pgrep");
-        let pids: Vec<String> = String::from_utf8_lossy(&out.stdout)
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect();
-        if pids.is_empty() || std::time::Instant::now() > deadline {
-            for pid in &pids {
-                let _ = Command::new("kill").args(["-9", pid]).status();
-            }
-            return pids;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
 }
 
 #[cfg(unix)]
@@ -670,11 +649,10 @@ async fn dx_001_serve_stdio_stops_its_servers_when_stdout_closes_mid_session() {
     assert!(answer.contains("pong"), "{answer}");
     // The server runs, with its `sleep`; the client closes its end of
     // serve's stdout, then asks for something.
-    let running = Command::new("pgrep")
-        .args(["-f", &format!("sleep {mark}")])
-        .status()
-        .expect("pgrep");
-    assert!(running.success(), "the server's sleep is not running");
+    assert!(
+        runs_within(&format!("sleep {mark}"), Duration::from_secs(10)),
+        "the server's sleep is not running"
+    );
     drop(stdout);
     send(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}));
     let (done, receive) = std::sync::mpsc::channel();

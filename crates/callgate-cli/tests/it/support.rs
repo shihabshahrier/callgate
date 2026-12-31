@@ -1,10 +1,16 @@
 //! Running the `callgate` binary in a clean environment and checking its output.
 
+use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::io::AsyncBufReadExt as _;
 
 /// Upper bound for one `callgate` run. A run that hits it is killed and fails
-/// the test instead of hanging the suite.
+/// the test instead of hanging the suite; what it was doing then is added to
+/// its `stderr` ([`run_with_env`]).
 pub const TIMEOUT: Duration = Duration::from_secs(60);
 
 /// What one run of the binary produced.
@@ -35,7 +41,7 @@ pub fn callgate(cwd: &Path, args: &[&str]) -> Run {
 /// [`callgate`] with its own time limit, for tests where a hang is the failure.
 pub fn callgate_within(cwd: &Path, args: &[&str], limit: Duration) -> Run {
     run_within(
-        assert_cmd::Command::new(env!("CARGO_BIN_EXE_callgate")).args(args),
+        Command::new(env!("CARGO_BIN_EXE_callgate")).args(args),
         cwd,
         limit,
     )
@@ -44,12 +50,12 @@ pub fn callgate_within(cwd: &Path, args: &[&str], limit: Duration) -> Run {
 /// Runs an arbitrary program the same way as [`callgate`]. Its only caller
 /// is a Linux-only test, so it is Linux-only too (dead code elsewhere, #144).
 #[cfg(target_os = "linux")]
-pub fn run(command: &mut assert_cmd::Command, cwd: &Path) -> Run {
+pub fn run(command: &mut Command, cwd: &Path) -> Run {
     run_within(command, cwd, TIMEOUT)
 }
 
 /// [`run`] with its own time limit.
-pub fn run_within(command: &mut assert_cmd::Command, cwd: &Path, limit: Duration) -> Run {
+pub fn run_within(command: &mut Command, cwd: &Path, limit: Duration) -> Run {
     let home = tempfile::tempdir().expect("create a temporary home directory");
     run_with_env(command, cwd, home.path(), &[], limit)
 }
@@ -58,7 +64,7 @@ pub fn run_within(command: &mut assert_cmd::Command, cwd: &Path, limit: Duration
 /// of the clean environment (for example `CALLGATE_CONFIG`).
 pub fn callgate_with_env(cwd: &Path, home: &Path, env: &[(&str, &str)], args: &[&str]) -> Run {
     run_with_env(
-        assert_cmd::Command::new(env!("CARGO_BIN_EXE_callgate")).args(args),
+        Command::new(env!("CARGO_BIN_EXE_callgate")).args(args),
         cwd,
         home,
         env,
@@ -74,23 +80,73 @@ pub fn callgate_with_stdin(
     args: &[&str],
     stdin: &str,
 ) -> Run {
-    run_with_env(
-        assert_cmd::Command::new(env!("CARGO_BIN_EXE_callgate"))
-            .args(args)
-            .write_stdin(stdin.to_owned()),
+    run_with_input(
+        Command::new(env!("CARGO_BIN_EXE_callgate")).args(args),
         cwd,
         home,
         env,
+        stdin,
+        TIMEOUT,
+    )
+}
+
+/// [`callgate_with_env`] with each of `removed` taken out of the
+/// environment after the harness has set its own variables, for a test of
+/// what callgate does when one of them is unset.
+pub fn callgate_with_env_removed(
+    cwd: &Path,
+    home: &Path,
+    env: &[(&str, &str)],
+    removed: &[&str],
+    args: &[&str],
+) -> Run {
+    run_with_env_removed(
+        Command::new(env!("CARGO_BIN_EXE_callgate")).args(args),
+        cwd,
+        home,
+        env,
+        removed,
+        "",
         TIMEOUT,
     )
 }
 
 /// [`run_within`] with a given home directory and extra variables.
+///
+/// A process still there at `limit` is killed, and `stderr` then ends with
+/// where it was ([`killed_at`], #682), so the failure of the test that
+/// prints it says so. The same goes to the test's own stderr at the kill,
+/// for a test that prints only something else, or never gets there.
 pub fn run_with_env(
-    command: &mut assert_cmd::Command,
+    command: &mut Command,
     cwd: &Path,
     home: &Path,
     env: &[(&str, &str)],
+    limit: Duration,
+) -> Run {
+    run_with_input(command, cwd, home, env, "", limit)
+}
+
+/// [`run_with_env`] with `stdin` piped to the process, then closed.
+pub fn run_with_input(
+    command: &mut Command,
+    cwd: &Path,
+    home: &Path,
+    env: &[(&str, &str)],
+    stdin: &str,
+    limit: Duration,
+) -> Run {
+    run_with_env_removed(command, cwd, home, env, &[], stdin, limit)
+}
+
+/// [`run_with_input`], with each of `removed` taken out of the environment.
+fn run_with_env_removed(
+    command: &mut Command,
+    cwd: &Path,
+    home: &Path,
+    env: &[(&str, &str)],
+    removed: &[&str],
+    stdin: &str,
     limit: Duration,
 ) -> Run {
     command
@@ -105,14 +161,28 @@ pub fn run_with_env(
         .env("TMPDIR", home)
         .env("USERPROFILE", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("XDG_DATA_HOME", home.join(".local/share"));
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        // goose's system file (`/etc/goose/config.yaml`, or under
+        // `%PROGRAMDATA%`) is the machine's own: every run names one under
+        // the test's home that does not exist, read only by a build for
+        // tests (#17, 8114147416). A test of the system file sets its own.
+        .env(
+            "CALLGATE_TEST_GOOSE_SYSTEM_CONFIG",
+            home.join("goose-system/config.yaml"),
+        );
     for (key, value) in env {
         command.env(key, value);
     }
-    let output = command.timeout(limit).output().expect("start the process");
+    for key in removed {
+        command.env_remove(key);
+    }
+    let ended = finish(command, stdin, limit, &mut |at| eprintln!("{at}"));
     let redact = |bytes: &[u8]| {
         let mut text = String::from_utf8_lossy(bytes).into_owned();
-        for dir in [cwd.to_path_buf(), cwd.canonicalize().unwrap_or_default()] {
+        // The canonical form first: on macOS the given form is a suffix of
+        // it (`/var/...` inside `/private/var/...`), and replacing it first
+        // would leave `/private[DIR]` (#17).
+        for dir in [cwd.canonicalize().unwrap_or_default(), cwd.to_path_buf()] {
             let dir = dir.display().to_string();
             if !dir.is_empty() {
                 text = text.replace(&dir, "[DIR]");
@@ -120,11 +190,263 @@ pub fn run_with_env(
         }
         text
     };
-    Run {
-        code: output.status.code(),
-        stdout: redact(&output.stdout),
-        stderr: redact(&output.stderr),
+    let mut stderr = redact(&ended.stderr);
+    if let Some(at) = ended.killed_at {
+        if !stderr.is_empty() && !stderr.ends_with('\n') {
+            stderr.push('\n');
+        }
+        stderr.push_str(&at);
     }
+    Run {
+        code: ended.status.code(),
+        stdout: redact(&ended.stdout),
+        stderr,
+    }
+}
+
+/// How a process [`finish`] ran ended.
+struct Ended {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    /// [`killed_at`]'s text, when it was still there at the limit.
+    killed_at: Option<String>,
+}
+
+/// Runs `command` with `stdin` to its end, or kills it at `limit` and tells
+/// `say` where it was ([`killed_at`]).
+fn finish(command: &mut Command, stdin: &str, limit: Duration, say: &mut dyn FnMut(&str)) -> Ended {
+    let started = Instant::now();
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start the process");
+    let mut input = child.stdin.take().expect("stdin");
+    let bytes = stdin.as_bytes().to_vec();
+    // On a thread of its own: the process may read none of it. A process
+    // that ended without reading it is no failure of the write.
+    let writer = std::thread::spawn(move || {
+        let _ = input.write_all(&bytes);
+    });
+    let stdout = Stream::read(child.stdout.take().expect("stdout"));
+    let stderr = Stream::read(child.stderr.take().expect("stderr"));
+    let mut killed = None;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait for the process") {
+            break status;
+        }
+        if started.elapsed() >= limit {
+            let at = killed_at(child.id(), limit, started, &stdout, &stderr);
+            // Now, before the readers are joined: a process it started can
+            // hold a stream open past the kill, and the test then waits.
+            say(&at);
+            killed = Some(at);
+            let _ = child.kill();
+            break child.wait().expect("wait for the killed process");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let _ = writer.join();
+    Ended {
+        status,
+        stdout: stdout.finish(),
+        stderr: stderr.finish(),
+        killed_at: killed,
+    }
+}
+
+/// A stream of a process, read to its end on a thread of its own: its bytes
+/// so far, and when the last of them came.
+struct Stream {
+    seen: Arc<Mutex<(Vec<u8>, Option<Instant>)>>,
+    reader: std::thread::JoinHandle<()>,
+}
+
+impl Stream {
+    fn read(mut from: impl Read + Send + 'static) -> Stream {
+        let seen = Arc::new(Mutex::new((Vec::new(), None)));
+        let into = Arc::clone(&seen);
+        let reader = std::thread::spawn(move || {
+            let mut chunk = [0; 8192];
+            loop {
+                match from.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let mut seen = into.lock().expect("seen");
+                        seen.0.extend_from_slice(&chunk[..n]);
+                        seen.1 = Some(Instant::now());
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        Stream { seen, reader }
+    }
+
+    /// How many bytes came, and when the last did, after `started`.
+    fn so_far(&self, started: Instant) -> String {
+        let seen = self.seen.lock().expect("seen");
+        match seen.1 {
+            Some(last) => format!(
+                "{} bytes, the last {:.1} s after its start",
+                seen.0.len(),
+                last.duration_since(started).as_secs_f64()
+            ),
+            None => "nothing".to_owned(),
+        }
+    }
+
+    /// Every byte, once the stream has ended.
+    fn finish(self) -> Vec<u8> {
+        self.reader.join().expect("the reader");
+        std::mem::take(&mut self.seen.lock().expect("seen").0)
+    }
+}
+
+/// Where the process `pid` was at the limit that kills it (#682): what it
+/// had printed and when, and on Linux each of its threads. It names no
+/// argument and no variable of the process, which can hold a key.
+fn killed_at(
+    pid: u32,
+    limit: Duration,
+    started: Instant,
+    stdout: &Stream,
+    stderr: &Stream,
+) -> String {
+    format!(
+        "[test helper] process {pid} was still there after {limit:?}, and was killed.\n\
+         stdout: {}\nstderr: {}\n{}",
+        stdout.so_far(started),
+        stderr.so_far(started),
+        threads_of(pid)
+    )
+}
+
+/// Each thread of `pid`, a line each: its name, its state, where in the
+/// kernel it waits and the number of its system call, as far as `/proc`
+/// gives them; under it its kernel stack, which only root may read; then
+/// the processes it started that are still there, by name and state.
+#[cfg(target_os = "linux")]
+fn threads_of(pid: u32) -> String {
+    let read = |path: &str| {
+        std::fs::read_to_string(path)
+            .map(|text| text.trim().to_owned())
+            .unwrap_or_default()
+    };
+    // The state is the first field after the name, which is in brackets and
+    // can hold any character.
+    let state = |dir: &str| {
+        let stat = read(&format!("{dir}/stat"));
+        let after = stat.rsplit_once(')').map_or("", |(_, after)| after);
+        after.split_whitespace().next().unwrap_or("?").to_owned()
+    };
+    let mut out = String::new();
+    let mut children = Vec::new();
+    let mut threads: Vec<u32> = std::fs::read_dir(format!("/proc/{pid}/task"))
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .collect();
+    threads.sort_unstable();
+    for thread in threads {
+        let dir = format!("/proc/{pid}/task/{thread}");
+        // The number alone: the rest of the line is the call's arguments.
+        let call = read(&format!("{dir}/syscall"));
+        let call = call.split_whitespace().next().unwrap_or("?");
+        out.push_str(&format!(
+            "thread {thread} {:?}: state {}, waits in {:?}, system call {call}\n",
+            read(&format!("{dir}/comm")),
+            state(&dir),
+            read(&format!("{dir}/wchan")),
+        ));
+        for line in read(&format!("{dir}/stack")).lines() {
+            out.push_str(&format!("    {line}\n"));
+        }
+        children.extend(
+            read(&format!("{dir}/children"))
+                .split_whitespace()
+                .map(str::to_owned),
+        );
+    }
+    for child in children {
+        let dir = format!("/proc/{child}");
+        out.push_str(&format!(
+            "child process {child} {:?}: state {}\n",
+            read(&format!("{dir}/comm")),
+            state(&dir)
+        ));
+    }
+    out
+}
+
+/// Nothing: only Linux says it in files.
+#[cfg(not(target_os = "linux"))]
+fn threads_of(_pid: u32) -> String {
+    String::new()
+}
+
+/// #682: a command killed at its limit says where it was, and nothing of
+/// what it was given.
+#[test]
+fn dx_001_682_a_command_killed_at_its_limit_says_where_it_was() {
+    let dir = tempfile::tempdir().expect("dir");
+    let run = run_with_env(
+        Command::new("sh").args([
+            "-c",
+            "echo said; echo warned >&2; exec sleep 60",
+            "sh",
+            "key-in-an-argument",
+        ]),
+        dir.path(),
+        dir.path(),
+        &[("CALLGATE_SECRET_A", "key-in-a-variable")],
+        Duration::from_secs(3),
+    );
+    assert_eq!(run.code, None, "{run:?}");
+    assert_eq!(run.stdout, "said\n");
+    let said = &run.stderr;
+    assert!(said.starts_with("warned\n[test helper] process "), "{said}");
+    assert!(
+        said.contains("was still there after 3s, and was killed"),
+        "{said}"
+    );
+    assert!(said.contains("stdout: 5 bytes, the last "), "{said}");
+    assert!(said.contains("stderr: 7 bytes, the last "), "{said}");
+    #[cfg(target_os = "linux")]
+    {
+        let thread = said
+            .lines()
+            .find(|line| line.starts_with("thread "))
+            .unwrap_or_else(|| panic!("no thread: {said}"));
+        assert!(thread.contains("\"sleep\": state S, waits in "), "{said}");
+    }
+    assert!(!said.contains("key-in-"), "{said}");
+}
+
+/// #682: where it was is said at the kill, not once its streams end: a
+/// process it started can hold them open past it. This one does for 5 s.
+#[test]
+fn dx_001_682_where_a_killed_command_was_is_said_before_its_streams_end() {
+    let dir = tempfile::tempdir().expect("dir");
+    let ended = dir.path().join("ended");
+    let mut said = Vec::new();
+    let run = finish(
+        Command::new("sh")
+            .args(["-c", "(sleep 5; : > ended) & exec sleep 60"])
+            .current_dir(dir.path()),
+        "",
+        Duration::from_secs(1),
+        &mut |at| said.push((at.to_owned(), ended.exists())),
+    );
+    assert!(ended.exists(), "the streams ended before the holder did");
+    let [(at, late)] = said.as_slice() else {
+        panic!("said {} times", said.len());
+    };
+    assert_eq!(run.killed_at.as_deref(), Some(at.as_str()));
+    assert!(!late, "said only once the streams had ended: {at}");
 }
 
 /// `callgate check <file>` run from the directory that holds `file`.
@@ -353,4 +675,292 @@ pub async fn approve_plan(callgate: impl Fn(&[&str]) -> Run) -> (String, String)
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// How long a test waits for `serve`'s script sandbox (#497). On a loaded
+/// host the pool's first start can fail: a worker not `ready` within
+/// `READY_LIMIT` (10 s, `callgate-exec`'s `sandbox.rs`) fails it, and a
+/// script is answered `executor_unavailable`. `serve` starts the pool
+/// again on a script once the backoff is over (`FIRST_RETRY`, 1 s,
+/// doubling to `MAX_RETRY`, 60 s; `script.rs`). With every start taking
+/// its full 10 s, they begin at 0, 11, 23, 37, 55 and 81 s, the last ending
+/// at 91 s: 120 s outlasts the first start and five retries, with room.
+pub const SANDBOX_DEADLINE: Duration = Duration::from_secs(120);
+
+/// The wait between two tries of a script `serve` had no sandbox for: the
+/// first backoff, so a try comes as each backoff ends, and the journal
+/// gets at most one refused run a second.
+const SANDBOX_TRY: Duration = Duration::from_secs(1);
+
+/// The lines of `serve`'s stderr, each also written to the test's own
+/// stderr as an inherited stderr was: what [`with_sandbox`] quotes when
+/// the sandbox never starts.
+#[derive(Clone, Default)]
+pub struct ServeStderr(Arc<Mutex<Vec<String>>>);
+
+impl ServeStderr {
+    /// Reads `child`'s stderr, which must be piped, to its end.
+    pub fn keep(&self, child: &mut tokio::process::Child) {
+        let stderr = child.stderr.take().expect("serve's stderr is piped");
+        let kept = Arc::clone(&self.0);
+        tokio::spawn(async move {
+            let mut lines = tokio::io::BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                eprintln!("{line}");
+                kept.lock().expect("serve's stderr").push(line);
+            }
+        });
+    }
+
+    /// The lines read so far that contain `text`.
+    pub fn lines_with(&self, text: &str) -> Vec<String> {
+        let kept = self.0.lock().expect("serve's stderr");
+        kept.iter()
+            .filter(|line| line.contains(text))
+            .cloned()
+            .collect()
+    }
+}
+
+/// The answer `send` gets for a script, sent again while `serve` answers
+/// it `executor_unavailable` (#497): a test that needs a script to run does
+/// not assume the pool's first start made it. Only that code is tried
+/// again; any other answer is returned as it came, for the test to judge,
+/// and a test whose subject is `executor_unavailable` does not use this.
+/// Each refused try is a failed run in the journal (`run_started` and
+/// `run_finished`, nothing sent), and a refused `resume_run` leaves its run
+/// stored, unclaimed. Past [`SANDBOX_DEADLINE`] the test fails, quoting
+/// `serve`'s "could not start" line from `stderr`.
+pub async fn with_sandbox(
+    stderr: &ServeStderr,
+    mut send: impl AsyncFnMut() -> serde_json::Value,
+) -> serde_json::Value {
+    let started = Instant::now();
+    loop {
+        let answer = send().await;
+        if answer["structuredContent"]["code"] != "executor_unavailable" {
+            return answer;
+        }
+        assert!(
+            started.elapsed() < SANDBOX_DEADLINE,
+            "serve's script sandbox did not start within {SANDBOX_DEADLINE:?}: {:?}; the last \
+             answer: {answer}",
+            stderr.lines_with("could not start")
+        );
+        tokio::time::sleep(SANDBOX_TRY).await;
+    }
+}
+
+/// The pids of the processes whose command line holds `pattern`. `pgrep`
+/// ends with 1 when none does; any other failure is its own, and fails the
+/// test instead of reading as none (#489).
+#[cfg(unix)]
+pub fn processes(pattern: &str) -> Vec<String> {
+    let out = std::process::Command::new("pgrep")
+        .args(["-f", pattern])
+        .output()
+        .expect("pgrep");
+    assert!(
+        matches!(out.status.code(), Some(0 | 1)),
+        "pgrep -f {pattern:?} failed: {}: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether a process whose command line holds `pattern` runs within
+/// `within`. A wrapper's `sleep <mark> &` is the wrapper's own copy until
+/// that copy runs `sleep`, which on a loaded machine may be after the
+/// server the wrapper became has answered (#489).
+#[cfg(unix)]
+pub fn runs_within(pattern: &str, within: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        if !processes(pattern).is_empty() {
+            return true;
+        }
+        if std::time::Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// The pids of processes whose command line holds `pattern`, after they
+/// had `within` to go; then any left are killed, so a failure leaves none.
+#[cfg(unix)]
+pub fn left_after(pattern: &str, within: std::time::Duration) -> Vec<String> {
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        let pids = processes(pattern);
+        if pids.is_empty() || std::time::Instant::now() > deadline {
+            for pid in &pids {
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", pid])
+                    .status();
+            }
+            return pids;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// The denials conversation `key` has counted, as the store in `dir` holds
+/// them.
+pub async fn denials_counted(dir: &std::path::Path, key: &str) -> Option<i64> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store read-only");
+    let counted = sqlx::query_scalar("SELECT denials FROM conversations WHERE key = ?")
+        .bind(key)
+        .fetch_optional(&pool)
+        .await
+        .expect("read the conversation");
+    pool.close().await;
+    counted
+}
+
+// --- EXE-005: scripts that run unchecked ------------------------------------------------------
+
+/// The variable `serve` takes the type checker's path from (EXE-005).
+pub const TYPECHECK_ENV: &str = "CALLGATE_TYPECHECK";
+
+/// A path in `dir` where no type checker is (EXE-005; the architect's
+/// ruling 8083816106 on #251). A `serve` started with [`TYPECHECK_ENV`]
+/// set to it cannot start a checker, so each script fails open with cause
+/// `crash` (runtime.md, "Fail open") and runs unchecked. A test of what
+/// comes after the check, for a script the check refuses (a positional
+/// argument, say), starts `serve` this way. Then
+/// [`assert_scripts_ran_unchecked`] states why the script got that far.
+///
+/// One script per `serve`: the checker's start at `serve`'s start-up and
+/// the script's own start are two failures, below the three that begin
+/// the backoff (`unavailable`), so the cause is always `crash`.
+pub fn absent_checker(dir: &Path) -> PathBuf {
+    dir.join("no-callgate-typecheck-here")
+}
+
+/// Checks the journal `callgate serve` wrote to `<dir>/journal.db`: it has
+/// at least one script run, and every script run has one `type_check`
+/// record, of state `unchecked` and cause `crash`. That is, the scripts
+/// ran unchecked because the checker could not start ([`absent_checker`]).
+pub async fn assert_scripts_ran_unchecked(dir: &Path) {
+    use callgate_journal::EntryKind;
+    let entries = journal_entries(dir).await;
+    let scripts: std::collections::BTreeSet<&str> = entries
+        .iter()
+        .filter(|e| e.kind == EntryKind::RunStarted && e.data["language"].is_string())
+        .map(|e| e.run_id.as_str())
+        .collect();
+    assert!(!scripts.is_empty(), "no script run in the journal");
+    for run in scripts {
+        let checks: Vec<&serde_json::Value> = entries
+            .iter()
+            .filter(|e| e.kind == EntryKind::TypeCheck && e.run_id == run)
+            .map(|e| &e.data)
+            .collect();
+        assert!(
+            matches!(
+                checks.as_slice(),
+                [check] if check["state"] == "unchecked" && check["cause"] == "crash"
+            ),
+            "run {run} did not run unchecked by a checker that could not start: {checks:?}"
+        );
+    }
+}
+
+/// The variables a test's `callgate` finds its user directories by, with
+/// `home` as its home, as [`callgate_with_env`] sets them.
+fn home_env(home: &Path) -> impl Fn(&str) -> Option<std::ffi::OsString> + '_ {
+    |name| {
+        let dir = match name {
+            "HOME" | "USERPROFILE" => home.to_path_buf(),
+            "XDG_CONFIG_HOME" => home.join(".config"),
+            "XDG_DATA_HOME" => home.join(".local/share"),
+            _ => return None,
+        };
+        Some(dir.into_os_string())
+    }
+}
+
+/// callgate's own directory in the user config directory of `home`, by the
+/// function callgate finds it with: Application Support on macOS (#601).
+pub fn own_config_dir(home: &Path) -> std::path::PathBuf {
+    callgate::config::user_config_dir(&home_env(home))
+        .expect("a user config directory")
+        .join("callgate")
+}
+
+/// The same in the user data directory: callgate's state directory.
+pub fn own_data_dir(home: &Path) -> std::path::PathBuf {
+    callgate::config::user_data_dir(&home_env(home))
+        .expect("a user data directory")
+        .join("callgate")
+}
+
+/// Waits until the operating system has let go of the lock of each process
+/// that run `run_id`'s stored row names (`holder`, `claimer`; #589). The
+/// wait is this test's own shared try on that process's lock file beside
+/// the journal in `dir`, let go at once, for at most 10 s. A killed
+/// `serve`'s lock can outlive it for a moment: a child it was starting
+/// holds the descriptor between `fork` and `exec` (data.md, "Suspended
+/// runs"), and Windows frees a killed process's locks a little after the
+/// process ends. A lock still held after 10 s fails the test, since that is
+/// what a handle kept past an `exec` would look like. The wait is printed
+/// as `#589 let go after <n> ms`.
+pub(crate) async fn until_let_go(dir: &Path, run_id: &str) {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let row: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT holder, claimer FROM suspended WHERE run_id = ?1")
+            .bind(run_id)
+            .fetch_optional(&pool)
+            .await
+            .expect("the stored run's holders");
+    pool.close().await;
+    let began = Instant::now();
+    let (holder, claimer) = row.unwrap_or_default();
+    for name in [holder, claimer].into_iter().flatten() {
+        // No file: nothing proves that process gone, and nothing to wait for.
+        let Ok(file) = std::fs::File::open(dir.join("held").join(format!("{name}.lock"))) else {
+            continue;
+        };
+        loop {
+            match file.try_lock_shared() {
+                Ok(()) => {
+                    let _ = file.unlock();
+                    break;
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    assert!(
+                        began.elapsed() < Duration::from_secs(10),
+                        "the lock of {name} is still held 10 s after its process ended: a \
+                         handle kept past an exec?"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(std::fs::TryLockError::Error(error)) => {
+                    panic!("the lock file of {name} cannot be tried: {error}")
+                }
+            }
+        }
+    }
+    eprintln!("#589 let go after {} ms", began.elapsed().as_millis());
 }

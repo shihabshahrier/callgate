@@ -39,8 +39,10 @@ fn call(seq: u64, tool: &str, arguments: Value, line: u32) -> ToolCall {
 
 #[test]
 fn exe_006_the_protocol_version_goes_up() {
-    // 2 added `calls` (EXE-006); 3 the `type_error` call error kind (#399).
-    assert_eq!(PROTOCOL_VERSION, 3);
+    // 2 added `calls` (EXE-006); 3 the `type_error` call error kind (#399);
+    // 4 the `too_deep` failure kind (#495); 5 the `past_bound` failure kind
+    // (#518).
+    assert_eq!(PROTOCOL_VERSION, 5);
 }
 
 #[test]

@@ -32,8 +32,31 @@ pub enum ExecError {
     WorkerStart(String),
     /// A probe did not report as probes do.
     ProbeOutput(String),
+    /// A probe could not tell whether the sandbox refuses its operation: a
+    /// call of its own failed for a reason that says nothing about it.
+    ProbeInconclusive {
+        /// The probe's name.
+        probe: &'static str,
+        /// Whether the call was made under the sandbox. Otherwise it is one
+        /// a network probe makes before the sandbox is on (#620).
+        confined: bool,
+        /// Which call, and what it gave.
+        reason: String,
+    },
     /// The pool was asked for no workers.
     EmptyPool,
+    /// No worker starts: the process is ending, and its workers' scratch
+    /// homes are already removed (`release_scratch`, #633). A start that
+    /// meets this is not a failure of the worker or of what it runs.
+    Stopping,
+    /// A run asked for more memory than the pool's workers were started
+    /// for (#584).
+    MemoryAbovePool {
+        /// The run's memory limit, in bytes.
+        memory_bytes: u64,
+        /// The pool's, in MiB.
+        memory_mb: u64,
+    },
 }
 
 impl fmt::Display for ExecError {
@@ -48,8 +71,40 @@ impl fmt::Display for ExecError {
             Self::Io(error) => write!(f, "worker I/O: {error}"),
             Self::WorkerStart(reason) => write!(f, "the worker did not start: {reason}"),
             Self::ProbeOutput(reason) => write!(f, "sandbox probe {reason}"),
+            Self::ProbeInconclusive {
+                probe,
+                confined,
+                reason,
+            } => {
+                let when = if *confined { "under the" } else { "before the" };
+                write!(
+                    f,
+                    "sandbox probe {probe}: inconclusive {when} sandbox: {reason}"
+                )
+            }
             Self::EmptyPool => f.write_str("a worker pool needs at least one worker"),
+            Self::Stopping => f.write_str(
+                "callgate is stopping, and its workers' scratch homes are already removed",
+            ),
+            Self::MemoryAbovePool {
+                memory_bytes,
+                memory_mb,
+            } => write!(
+                f,
+                "a run with a memory limit of {memory_bytes} bytes, more than the {memory_mb} MiB \
+                 the pool's workers were started for"
+            ),
         }
+    }
+}
+
+impl ExecError {
+    /// Whether this is [`ExecError::Stopping`]: no worker starts because
+    /// the process is ending (#633). Every site that tells this refusal
+    /// apart asks here, never the error's text.
+    #[must_use]
+    pub fn is_stopping(&self) -> bool {
+        matches!(self, Self::Stopping)
     }
 }
 
@@ -62,7 +117,10 @@ impl std::error::Error for ExecError {
             | Self::Truncated { .. }
             | Self::WorkerStart(_)
             | Self::ProbeOutput(_)
-            | Self::EmptyPool => None,
+            | Self::ProbeInconclusive { .. }
+            | Self::EmptyPool
+            | Self::Stopping
+            | Self::MemoryAbovePool { .. } => None,
         }
     }
 }

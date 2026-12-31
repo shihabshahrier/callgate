@@ -11,7 +11,7 @@ Options:
       --json             Print one JSON document on stdout, also on failure (docs/reference/cli.md)
       --since <WHEN>     Only runs started since WHEN: a duration ago (90s, 30m, 1h, 2d) or an RFC 3339 time (2026-11-02T23:40:00Z)
   -q, --quiet            Print nothing on stdout on success; problems still go to stderr
-      --status <STATUS>  Only runs with this status [possible values: ok, error, denied, waiting, running, abandoned, interrupted, expired]
+      --status <STATUS>  Only runs with this status [possible values: ok, error, denied, waiting, running, abandoned, interrupted, expired, closed]
       --store <URL>      The journal to read, as sqlite:<path>, instead of the config's
       --color <WHEN>     Color messages: auto (on a terminal, unless NO_COLOR is set), always or never [default: auto]
       --limit <N>        At most N runs, the newest [default: 20]
@@ -24,9 +24,10 @@ callgate serve writes it. A run's status is ok, error, denied, waiting (for an
 approval), running (not ended yet), abandoned (not ended, though its wall-time
 limit and a minute have passed: callgate stopped before it could end it),
 interrupted (a run that waited for an approval and went on, past its wall-time
-limit and 30 seconds with no end: resume_run continues it) or expired (its
-approval request expired with nobody answering). A run whose request a person
-denied is denied.
+limit and 30 seconds with no end: resume_run continues it), expired (its
+approval request expired with nobody answering) or closed (one of its approval
+requests is missing from the store, and callgate stopped while it ended the
+run). A run whose request a person denied is denied.
 
 Exit status:
   0  done

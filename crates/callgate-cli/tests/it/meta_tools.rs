@@ -370,11 +370,9 @@ async fn exp_002_call_tool_gates_every_call() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exp_002_execute_code_runs_a_script_that_calls_two_tools() {
     let setup = Setup::new();
-    let code = "\
-issues = repo.list_issues(owner=\"acme\", repo=\"site\")
-customer = crm.get_customer(id=\"c_77\")
-print(len(issues[\"issues\"]), customer[\"name\"])
-";
+    // The script is the corpus's (criterion 5 of EXE-005), so a false
+    // `type_error` fails this flow and the corpus test.
+    let code = crate::corpus::TWO_TOOLS;
 
     play(
         &setup,

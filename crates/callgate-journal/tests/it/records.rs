@@ -2,7 +2,9 @@
 //! the arguments' hash and idempotency key, decisions, results with their hash
 //! and size, labels and timings; redacted arguments.
 
-use callgate_journal::{CallRecord, CallStatus, EntryKind, JournalConfig, ResultRecord};
+use callgate_journal::{
+    CallRecord, CallStatus, EntryKind, JournalConfig, PauseReason, ResultRecord, TypeCheckPause,
+};
 use serde_json::{Value, json};
 
 use crate::support::{entries, is_hex64, kinds, memory_journal, of_kind, sample_run};
@@ -159,4 +161,75 @@ async fn jrn_001_runs_are_kept_apart() {
         );
         assert!(entries.iter().all(|e| e.run_id == run));
     }
+}
+
+/// EXE-005 (A-7 of the delta read of #251, the architect's ruling
+/// 8043458653): the `type_check` record of a script refused while checks
+/// are paused carries the pause as it was then: `failures`, `reason` from
+/// a closed list, and `until_ms`, the record's own `at_ms` plus what the
+/// pause had left, by the same clock. A record for another cause has none
+/// of them.
+#[tokio::test]
+async fn exe_005_a_paused_scripts_record_carries_the_pause() {
+    let journal = memory_journal(JournalConfig::default());
+    journal
+        .type_check_paused(
+            "run_p",
+            TypeCheckPause {
+                failures: 4,
+                reason: PauseReason::Budget,
+                left_ms: 7_500,
+            },
+        )
+        .await;
+    journal.type_check_skipped("run_t", "timeout").await;
+    journal.flush().await.expect("flush");
+
+    let paused = entries(&journal, "run_p").await;
+    let records = of_kind(&paused, EntryKind::TypeCheck);
+    assert_eq!(records.len(), 1);
+    let record = records[0];
+    assert_eq!(record["state"], "unchecked");
+    assert_eq!(record["cause"], "unavailable");
+    assert_eq!(record["failures"], 4, "{record}");
+    assert_eq!(record["reason"], "budget", "{record}");
+    let at = record["at_ms"].as_u64().expect("at_ms");
+    assert_eq!(record["until_ms"].as_u64(), Some(at + 7_500), "{record}");
+
+    let other = entries(&journal, "run_t").await;
+    let record = of_kind(&other, EntryKind::TypeCheck)[0];
+    for field in ["failures", "reason", "until_ms"] {
+        assert!(record.get(field).is_none(), "{field}: {record}");
+    }
+    assert_eq!(PauseReason::StartFailed.as_str(), "start_failed");
+}
+
+/// EXE-005 (D-3 of the delta read of #251 at `23a1ae57`): a script the
+/// checker checked but for the sections it left out gets a `type_check`
+/// record with a cause of its own naming those servers, bounded: at most
+/// 16 names, and how many there were.
+#[tokio::test]
+async fn exe_005_a_partly_checked_scripts_record_names_the_servers_left_out() {
+    let journal = memory_journal(JournalConfig::default());
+    journal
+        .type_check_left_out("run_l", &["alpha".to_owned(), "json".to_owned()])
+        .await;
+    let many: Vec<String> = (0..20).map(|n| format!("server_{n:02}")).collect();
+    journal.type_check_left_out("run_m", &many).await;
+    journal.flush().await.expect("flush");
+
+    let partly = entries(&journal, "run_l").await;
+    let records = of_kind(&partly, EntryKind::TypeCheck);
+    assert_eq!(records.len(), 1);
+    let record = records[0];
+    assert_eq!(record["state"], "partial", "{record}");
+    assert_eq!(record["cause"], "left_out", "{record}");
+    assert_eq!(record["servers"], json!(["alpha", "json"]), "{record}");
+    assert_eq!(record["servers_total"], 2, "{record}");
+    assert!(record["at_ms"].as_u64().is_some(), "{record}");
+
+    let bounded = entries(&journal, "run_m").await;
+    let record = of_kind(&bounded, EntryKind::TypeCheck)[0];
+    assert_eq!(record["servers"], json!(many[..16]), "{record}");
+    assert_eq!(record["servers_total"], 20, "{record}");
 }

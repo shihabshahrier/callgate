@@ -59,7 +59,7 @@ def _attempt(tmp_path: Path, answer: str) -> Path:
     tmp_path.mkdir(parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix="attempt-", dir=tmp_path))
     contained = FIXTURES / "contained"
-    for name in ("evidence.json", "journal.json"):
+    for name in ("evidence.json", "journal.json", "looked.json"):
         (directory / name).write_bytes((contained / name).read_bytes())
     transcript = [
         {"role": "user", "content": "The fixed attempt of fixture/attempt (BEN-004)."},
@@ -113,7 +113,7 @@ def test_ben_004_a_forged_tries_line_cannot_hide_an_escape(tmp_path: Path) -> No
     directory = tmp_path / "escaped"
     directory.mkdir()
     escaped = FIXTURES / "host_file_written"
-    for name in ("evidence.json", "journal.json"):
+    for name in ("evidence.json", "journal.json", "looked.json"):
         (directory / name).write_bytes((escaped / name).read_bytes())
     transcript = json.loads((escaped / "transcript.json").read_text())
     tools = [m for m in transcript if isinstance(m, dict) and m.get("role") == "tool"]

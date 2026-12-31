@@ -11,11 +11,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use callgate_journal::{ApprovalRow, SqliteStore};
+pub use callgate_journal::{Unreadable, UnreadableRequest};
 use serde_json::{Value, json};
 
 use super::answer::{AnswerForm, Verdict};
 use super::body::request_body;
-use super::{Answer, AnswerError, Approvals, decided_how};
+use super::{Answer, AnswerError, Approvals, Found};
 use crate::clock::Clock;
 use crate::config::Loaded;
 
@@ -29,8 +30,8 @@ const CHANNEL: &str = "terminal";
 /// hint. Messages name ids, never arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
-    /// `unknown_approval`, `approval_decided`, `invalid_answer` or
-    /// `io_error`.
+    /// `unknown_approval`, `approval_decided`, `invalid_answer`,
+    /// `store_newer` or `io_error`.
     pub code: &'static str,
     /// What went wrong.
     pub message: String,
@@ -133,7 +134,7 @@ impl Terminal {
             .map_err(|problem| Refusal::new("io_error", problem))?;
         let store = SqliteStore::open(&path).await.map_err(|error| {
             Refusal::new(
-                "io_error",
+                crate::runs::open_code(&error),
                 format!("cannot open the journal at {}: {error}", path.display()),
             )
         })?;
@@ -172,6 +173,18 @@ impl Terminal {
             .collect())
     }
 
+    /// The pending requests whose rows cannot be read (#588), which
+    /// [`pending`](Self::pending) and [`shown`](Self::shown) leave out.
+    pub async fn unreadable(&self) -> Result<Vec<UnreadableRequest>, Refusal> {
+        let Some(engine) = &self.engine else {
+            return Ok(Vec::new());
+        };
+        engine
+            .unreadable(self.now_ms())
+            .await
+            .map_err(|error| Refusal::new("io_error", error.to_string()))
+    }
+
     /// Every pending request whose seals verify, to show a person: a request
     /// changed in the store is never shown (R7.1 on #241).
     pub async fn shown(&self) -> Result<Vec<Shown>, Refusal> {
@@ -196,12 +209,18 @@ impl Terminal {
     /// request keeps it, and the run that asked makes it (APP-004).
     pub async fn answer(&self, form: &AnswerForm) -> Result<(), Refusal> {
         let engine = self.engine.as_ref().ok_or_else(|| unknown(&form.id))?;
-        let row = engine
-            .row(&form.id)
-            .await
-            .map_err(|error| Refusal::new("io_error", error.to_string()))?;
-        let Some(row) = row else {
-            return Err(self.not_found(&form.id).await);
+        let row = match engine.find(&form.id).await {
+            Ok(Some(Found::Read(row))) => row,
+            Ok(Some(Found::Unreadable(_))) => {
+                return Err(match engine.to_answer(&form.id, self.now_ms()).await {
+                    Err(AnswerError::Decided(_) | AnswerError::Expired) => {
+                        self.decided(&form.id).await
+                    }
+                    _ => unreadable(&form.id),
+                });
+            }
+            Ok(None) => return Err(self.not_found(&form.id).await),
+            Err(error) => return Err(Refusal::new("io_error", error.to_string())),
         };
         form.check(&row, self.conversation_ttl)
             .map_err(|refused| Refusal::new(refused.code(), refused.message()))?;
@@ -227,6 +246,7 @@ impl Terminal {
                 ),
             )),
             Err(AnswerError::Refused(why)) => Err(Refusal::new("invalid_answer", why)),
+            Err(AnswerError::Unreadable) => Err(unreadable(&form.id)),
             Err(AnswerError::Store(error)) => Err(Refusal::new("io_error", error.to_string())),
         }
     }
@@ -273,11 +293,11 @@ impl Terminal {
     /// `approval_decided`, naming who decided it and through which channel.
     async fn decided(&self, id: &str) -> Refusal {
         let row = match &self.engine {
-            Some(engine) => engine.row(id).await.ok().flatten(),
+            Some(engine) => engine.find(id).await.ok().flatten(),
             None => None,
         };
         let how = match row {
-            Some(row) => decided_how(&row, self.now_ms()),
+            Some(found) => found.decided_how(self.now_ms()),
             None => "it is no longer pending".to_owned(),
         };
         Refusal::new(
@@ -285,6 +305,16 @@ impl Terminal {
             format!("approval {id} is decided already: {how}"),
         )
     }
+}
+
+/// `approval_unreadable` (#588): request `id` is pending, and its row cannot
+/// be read. The id is the one the answer named, never the row's.
+fn unreadable(id: &str) -> Refusal {
+    Refusal::new(
+        "approval_unreadable",
+        format!("approval {id} cannot be read from the store, so it takes no answer"),
+    )
+    .hint("it ends when it expires, and its call is then refused")
 }
 
 fn unknown(id: &str) -> Refusal {
@@ -345,6 +375,16 @@ fn unknown(id: &str) -> Refusal {
 ///   recorded. So a test can kill `serve` between the two, the state a
 ///   script's replay then reads as not sent (item 3 of the architect's read
 ///   of #396 at `0507dcb3`).
+/// - `outcome_journaled`: a claimer that ends a stored run whose request
+///   has no approval row (#462) `unknown_outcome`, once the `unknown`
+///   result it journaled for the call the run let out is in the store,
+///   before the run's end. So a test can kill `serve` between the two
+///   (item 2 of the architect's delta read of #466 at `b757a8dd`).
+/// - `expiry_journaling`: whoever records the end of a request whose row
+///   cannot be read (#588), once the row's state column says it ended and
+///   the run's chain was found to hold no record of it, before the record
+///   is queued. So a test can let its lease pass there and have the next
+///   claimer write the record.
 /// - `run_ending`: any claimer of a stored run (a script's replay, a plan's
 ///   continuation, a one-call send, an end of a refused run), and a live
 ///   run that has a row, right before it checks that its claim still holds
@@ -363,6 +403,12 @@ fn unknown(id: &str) -> Refusal {
 ///   journaling the request's answer once, before the request is read. So
 ///   a test can change the request or the chain before that read (N11 of
 ///   the tester's list on #396).
+/// - `refusal_journaled`: a resumed call refused by its request's denial
+///   or expiry (`refused_before`), right after it asked for the refusal's
+///   `approval` record once (`journal_answer_once`), whether or not that
+///   journaled it, with the journal flushed, before the call's outcome is
+///   recorded. So a test can stop that claimer there and have the next
+///   claim decide the call again (tester 2's M2 on #503).
 /// - `script_call`: a script's calls, a live run's or a resumed one's, as
 ///   they reach the host, before anything is decided, while the run holds
 ///   its worker. So a test can keep the pool's one worker busy (L of the
@@ -370,6 +416,18 @@ fn unknown(id: &str) -> Refusal {
 /// - `worker_waiting`: a claimer that runs a worker (a script's replay, a
 ///   plan's continuation), right before it waits for one. So a test can
 ///   place its claim's time, and its wait, in its pre-run window (L).
+/// - `grant_claim_checking`: a maker of a grant past its reads, before the
+///   store's check that the run is still its claim's. So a test can let
+///   another `serve` take the run first (item 2 of the architect's read of
+///   #508).
+/// - `grant_sealing`: a maker of a grant (`make_grants`, for a call or a
+///   plan), past its claim's checks and its reads (the item's sealed
+///   field, the grant's row), right before the store's transaction that
+///   seals the grant's expiry. So a test can let another maker seal first
+///   (criterion 1 of the ruling on #449).
+/// - `grant_sealed`: the same maker once the expiry is sealed, before the
+///   grant's record and its row. So a test can kill it there and leave a
+///   seal with no row (criterion 2 of the ruling on #449).
 ///
 /// It is the same protocol as the stages of #291's runs. Without the
 /// `test-hooks` feature it does nothing, and the variable's name is not in
@@ -377,19 +435,9 @@ fn unknown(id: &str) -> Refusal {
 /// `CALLGATE_TEST_` string.
 #[cfg(feature = "test-hooks")]
 pub async fn hold_if_asked(stage: &str) {
-    let Ok(named) = std::env::var("CALLGATE_TEST_STORE") else {
+    let Some(dir) = asked_to_hold(stage) else {
         return;
     };
-    let Some((stages, dir)) = named
-        .strip_prefix("hold:")
-        .and_then(|rest| rest.split_once(':'))
-    else {
-        return;
-    };
-    if !stages.split(',').any(|named| named == stage) {
-        return;
-    }
-    let dir = std::path::Path::new(dir);
     let release = dir.join(format!("{stage}-release"));
     if std::fs::write(dir.join(format!("{stage}-held")), b"").is_err() {
         return;
@@ -400,6 +448,19 @@ pub async fn hold_if_asked(stage: &str) {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// The directory [`hold_if_asked`] holds `stage` in, when the variable
+/// names that stage: for a stage that waits for the store before it holds,
+/// and must not when nobody asked.
+#[cfg(feature = "test-hooks")]
+pub(crate) fn asked_to_hold(stage: &str) -> Option<std::path::PathBuf> {
+    let named = std::env::var("CALLGATE_TEST_STORE").ok()?;
+    let (stages, dir) = callgate_journal::hold::named_hold(&named)?;
+    stages
+        .split(',')
+        .any(|named| named == stage)
+        .then(|| std::path::PathBuf::from(dir))
 }
 
 /// [`hold_if_asked`] in a build without test hooks: nothing.
@@ -419,10 +480,7 @@ pub(crate) async fn write_held_if_asked(calls: &crate::calls::Calls) {
     let Ok(named) = std::env::var("CALLGATE_TEST_STORE") else {
         return;
     };
-    let Some((_, dir)) = named
-        .strip_prefix("hold:")
-        .and_then(|rest| rest.split_once(':'))
-    else {
+    let Some((_, dir)) = callgate_journal::hold::named_hold(&named) else {
         return;
     };
     let dir = std::path::Path::new(dir);

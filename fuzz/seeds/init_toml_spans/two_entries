@@ -1,0 +1,5 @@
+ÿ[mcp_servers.a]
+command = "x"
+
+[mcp_servers.b]
+url = "https://example.test/mcp"

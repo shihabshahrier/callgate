@@ -42,7 +42,7 @@ use tokio::process::{Child, Command};
 use crate::support::{Run, callgate_with_env, journal_entries};
 
 const LIMIT: Duration = Duration::from_secs(60);
-const RESULT_KEY: &str = "cmVzdWx0LWtleS1hcHAtMDA1LXRlc3RzLTMyLWJ5dGU=";
+pub(crate) const RESULT_KEY: &str = "cmVzdWx0LWtleS1hcHAtMDA1LXRlc3RzLTMyLWJ5dGU=";
 const OTHER_RESULT_KEY: &str = "b3RoZXIta2V5LWpybi0wMDUtdGVzdHMtMzItYnl0ZXM=";
 const JOURNAL_MAC: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
 /// `svc`'s credential: a loaded secret, which redaction keeps out of the
@@ -69,7 +69,7 @@ fn scenario() -> Scenario {
     .expect("a valid scenario")
 }
 
-struct Setup {
+pub(crate) struct Setup {
     dir: tempfile::TempDir,
     svc: StdioMock,
 }
@@ -77,7 +77,7 @@ struct Setup {
 impl Setup {
     /// `svc` in `mode`, recording results when `record` is true, every call
     /// allowed but those `extra_rules` deny.
-    fn new(mode: &str, record: bool, limits: &str, extra_rules: &str) -> Setup {
+    pub(crate) fn new(mode: &str, record: bool, limits: &str, extra_rules: &str) -> Setup {
         let dir = tempfile::tempdir().expect("dir");
         let svc = StdioMock::new(&scenario());
         let setup = Setup { dir, svc };
@@ -85,7 +85,14 @@ impl Setup {
         setup
     }
 
-    fn write_config(&self, mode: &str, record: bool, limits: &str, rules: &str, server: bool) {
+    pub(crate) fn write_config(
+        &self,
+        mode: &str,
+        record: bool,
+        limits: &str,
+        rules: &str,
+        server: bool,
+    ) {
         let server = if server {
             format!(
                 "[server.svc]\ncommand = {:?}\nargs = {:?}\nenv = {{ TOKEN = \"secret:svc-token\" }}\n\n",
@@ -105,7 +112,7 @@ impl Setup {
         callgate_testkit::home::write_config(&self.path().join("callgate.toml"), &config);
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         self.dir.path()
     }
 
@@ -199,7 +206,7 @@ async fn call(client: &Client, tool: &str, arguments: Value) -> Value {
 }
 
 /// Runs `code` in `setup`'s `serve`: its run id and the output shown.
-async fn record(setup: &Setup, code: &str) -> (String, String) {
+pub(crate) async fn record(setup: &Setup, code: &str) -> (String, String) {
     let (child, client) = setup.serve().await;
     let answer = call(&client, "execute_code", json!({"code": code})).await;
     stop(child, client).await;
@@ -461,8 +468,9 @@ fn refused(setup: &Setup, key: &str, run_id: &str, code: &str) -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jrn_005_a_script_cut_at_1_mib_is_refused() {
-    // Since #486 `execute_code` refuses a script past 1 MiB and journals
-    // its start cut at 1 MiB (`script_truncated`); the refusal names the
+    // Since #486 `execute_code` refuses a script past `MAX_SCRIPT_BYTES`
+    // (64 KiB since #580, 1 MiB before) and journals its start cut there
+    // (`script_truncated`); the refusal names the
     // run in its details.
     let setup = Setup::new("code", true, "", "");
     let code = format!("# {}\nprint('long')\n", "x".repeat(1_100_000));
@@ -475,6 +483,63 @@ async fn jrn_005_a_script_cut_at_1_mib_is_refused() {
         .as_str()
         .unwrap_or_else(|| panic!("no run_id: {answer}"));
     refused(&setup, RESULT_KEY, run_id, "script_truncated");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_005_runs_show_and_replay_name_the_bytes_the_journal_kept_of_a_cut_script() {
+    // The reviewer's finding 2 of 8114954764 on #580, taken in the
+    // architect's 8114999768: a store can hold scripts cut at 1 MiB (before
+    // #580) and at 64 KiB (since), so `callgate runs show` and `callgate
+    // replay` name the stored script's own length, never a constant. A
+    // 100,000-byte script is refused and its start stored cut at 65,536
+    // bytes: both name 65,536 bytes kept of 100,000, and neither says 1 MiB.
+    // In the same store, a start an earlier build cut at 1 MiB (1,048,576
+    // bytes kept of 1,100,000) is named by its own length too.
+    const KEPT: usize = callgate_proto::MAX_SCRIPT_BYTES;
+    const WHOLE: usize = 100_000;
+    const OLD_KEPT: usize = 1 << 20;
+    const OLD_WHOLE: usize = 1_100_000;
+    let setup = Setup::new("code", true, "", "");
+    let head = "print('long')\n# ";
+    let code = format!("{head}{}\n", "x".repeat(WHOLE - head.len() - 1));
+    assert_eq!(code.len(), WHOLE);
+    let (child, client) = setup.serve().await;
+    let answer = call(&client, "execute_code", json!({"code": code})).await;
+    stop(child, client).await;
+    let structured = &answer["structuredContent"];
+    assert_eq!(structured["code"], "limit_exceeded", "{answer}");
+    let run_id = structured["details"]["run_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no run_id: {answer}"))
+        .to_owned();
+    let (old_id, _) = record(&setup, "print(svc.ping())\n").await;
+    rewrite(setup.path(), &old_id, true, |rows| {
+        assert_eq!(rows[0].0, "run_started");
+        rows[0].1["script"] = json!("#".repeat(OLD_KEPT));
+        rows[0].1["script_truncated"] = json!(true);
+        rows[0].1["script_bytes"] = json!(OLD_WHOLE);
+    })
+    .await;
+    for (id, kept, whole) in [
+        (run_id.as_str(), KEPT, WHOLE),
+        (old_id.as_str(), OLD_KEPT, OLD_WHOLE),
+    ] {
+        let shown = callgate_with_env(setup.path(), setup.path(), &[], &["runs", "show", id]);
+        assert_eq!(shown.code, Some(0), "{}{}", shown.stdout, shown.stderr);
+        let line = shown
+            .stdout
+            .lines()
+            .find(|line| line.starts_with("script (sha256 "))
+            .unwrap_or_else(|| panic!("runs show prints no script line:\n{}", shown.stdout));
+        let document = refused(&setup, RESULT_KEY, id, "script_truncated");
+        let refusal = document["error"]["message"].as_str().unwrap_or_default();
+        for (what, text) in [("runs show", line), ("replay", refusal)] {
+            for part in [format!("first {kept} bytes"), format!("{whole} bytes")] {
+                assert!(text.contains(&part), "{what}: {part}: {text}");
+            }
+            assert!(!text.contains("MiB"), "{what} names a constant: {text}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -535,6 +600,280 @@ async fn jrn_005_a_direct_or_passthrough_run_is_refused() {
 
 // --- criterion 6: cli.md ----------------------------------------------------------------------
 
+// --- #629 (the architect's ruling 8139799145 on #651): replay takes a stop ---
+
+/// A script that computes `count` steps and calls nothing, so its replay is
+/// still in its worker when the test sends its signal, and still would be
+/// when the row looks for the worker's end. How long a count takes depends
+/// on the machine (10.4 s for 20,000,000 on a hosted runner, up to 53.7 s
+/// here under load), so the row finds its own count ([`record_long_enough`];
+/// the architect's ruling 8143167035 on #651).
+#[cfg(unix)]
+fn computes(count: u64) -> String {
+    format!("x = 0\nfor i in range({count}):\n    x = (x + i) % 1000003\nprint(x)\n")
+}
+
+/// The count the row records first.
+#[cfg(unix)]
+const FIRST_COUNT: u64 = 20_000_000;
+
+/// The most recordings the row makes to find its count.
+#[cfg(unix)]
+const RECORDINGS: usize = 3;
+
+/// The row's whole window after its worker is seen: 500 ms before the
+/// signal, 5 s for `replay`'s exit, then 2 s for the worker's end. The
+/// recorded run of [`computes`] must last longer than this, with room, or
+/// the row could not tell a killed worker from a script that ended by
+/// itself (the architect's read of #651, 8140722724).
+#[cfg(unix)]
+const WINDOW: Duration = Duration::from_millis(7_500);
+
+/// The `wall_ms` (and `cpu_ms`) the replay rows' run of [`computes`] has,
+/// and how long its recording waits for the run's answer: one constant, so
+/// the two cannot drift apart (the reviewer's 8141458851 on #651). The
+/// slowest recording here lasted 53.7 s, close to [`LIMIT`].
+#[cfg(unix)]
+const COMPUTES_WALL_MS: u64 = 120_000;
+
+/// Records a run of [`computes`] of `count` in `setup`'s `serve`, waiting for
+/// it as long as its own `wall_ms`: its run id and the output shown. `tried`
+/// is what the row recorded before, named if this one has no answer in time.
+#[cfg(unix)]
+async fn record_computes(setup: &Setup, count: u64, tried: &[(u64, Duration)]) -> (String, String) {
+    let (child, client) = setup.serve().await;
+    let Value::Object(arguments) = json!({"code": computes(count)}) else {
+        unreachable!("an object")
+    };
+    let wait = Duration::from_millis(COMPUTES_WALL_MS);
+    let answer = tokio::time::timeout(
+        wait,
+        client.call_tool(
+            CallToolRequestParams::new("execute_code".to_owned()).with_arguments(arguments),
+        ),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "the recording of COMPUTES at {count} had no answer within its wall_ms, {wait:?};\
+             tried before: {tried:?}"
+        )
+    })
+    .unwrap_or_else(|e| panic!("the recording of COMPUTES at {count}: {e}"));
+    let answer = serde_json::to_value(answer).expect("json");
+    stop(child, client).await;
+    let structured = &answer["structuredContent"];
+    let run_id = structured["run_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no run_id: {answer}"))
+        .to_owned();
+    let output = structured["output"].as_str().unwrap_or_default().to_owned();
+    (run_id, output)
+}
+
+/// How long the run `run_id` lasted, as its own record says (`runs list
+/// --json`'s `duration_ms`).
+#[cfg(unix)]
+fn recorded_duration(setup: &Setup, run_id: &str) -> Duration {
+    let listed = callgate_with_env(setup.path(), setup.path(), &[], &["runs", "list", "--json"]);
+    assert_eq!(listed.code, Some(0), "{}", listed.stderr);
+    let document: Value = serde_json::from_str(&listed.stdout).expect("runs list --json");
+    let runs = document
+        .as_array()
+        .or_else(|| document["runs"].as_array())
+        .unwrap_or_else(|| panic!("no runs in {document}"));
+    let run = runs
+        .iter()
+        .find(|run| run["id"] == run_id)
+        .unwrap_or_else(|| panic!("no run {run_id} in {document}"));
+    let ms = run["duration_ms"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("no duration_ms in {run}"));
+    Duration::from_millis(ms)
+}
+
+/// The `callgate-worker` processes whose parent is `parent` (`ps`).
+#[cfg(unix)]
+fn workers_of(parent: u32) -> Vec<u32> {
+    let out = std::process::Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid=,args="])
+        .output()
+        .expect("ps");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pid: u32 = fields.next()?.parse().ok()?;
+            let ppid: u32 = fields.next()?.parse().ok()?;
+            let program = fields.next()?.rsplit('/').next()?;
+            (ppid == parent && program == "callgate-worker").then_some(pid)
+        })
+        .collect()
+}
+
+/// Whether process `pid` is still there (`kill -0`).
+#[cfg(unix)]
+fn exists(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Records [`computes`] until a run lasts twice [`WINDOW`], at most
+/// [`RECORDINGS`] times: first at [`FIRST_COUNT`], then at a count scaled by
+/// what was missing, never less than double. The last run's id and output,
+/// and every count tried with how long its run lasted. The caller still
+/// requires 1.5 times `WINDOW` of that run: fail loud, never pass.
+#[cfg(unix)]
+async fn record_long_enough(setup: &Setup) -> (String, String, Vec<(u64, Duration)>) {
+    let mut count = FIRST_COUNT;
+    let mut tried: Vec<(u64, Duration)> = Vec::new();
+    loop {
+        let (run_id, output) = record_computes(setup, count, &tried).await;
+        let lasted = recorded_duration(setup, &run_id);
+        eprintln!("#629: the recorded run of COMPUTES at {count} lasted {lasted:?}");
+        tried.push((count, lasted));
+        if lasted >= WINDOW * 2 || tried.len() == RECORDINGS {
+            return (run_id, output, tried);
+        }
+        let missing = (WINDOW * 2).as_secs_f64() / lasted.as_secs_f64().max(0.001);
+        // Rounded up, so the scaled count is never under what was missing.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let scaled = (count as f64 * missing).ceil() as u64;
+        count = scaled.max(count * 2);
+    }
+}
+
+/// Replays a run of [`computes`] and sends `signal` (`INT`, `TERM`) to
+/// `replay`'s pid alone, not its group, once its worker runs: `replay`
+/// exits with `status` within 5 s, says it was stopped, and no worker it
+/// started is there 2 s after it exited, while the recorded script would
+/// still compute ([`WINDOW`]). Sent to the pid alone, the row does not
+/// depend on which process group the worker is in.
+#[cfg(unix)]
+async fn replay_stopped_by(signal: &str, status: i32, name: &str) {
+    let setup = Setup::new(
+        "code",
+        true,
+        &format!("wall_ms = {COMPUTES_WALL_MS}\ncpu_ms = {COMPUTES_WALL_MS}"),
+        "",
+    );
+    let (run_id, output, tried) = record_long_enough(&setup).await;
+    assert!(!output.is_empty(), "the recorded run printed nothing");
+    // The row can tell only while the script would still compute: it fails
+    // loud, never passes, when no count tried was long enough here.
+    let (_, lasted) = *tried.last().expect("one recording at least");
+    assert!(
+        lasted >= WINDOW * 3 / 2,
+        "no recorded run of COMPUTES lasted 1.5 times the row's {WINDOW:?}; counts tried and how \
+         long each lasted: {tried:?}"
+    );
+    let home = setup.path();
+    let mut replay = std::process::Command::new(env!("CARGO_BIN_EXE_callgate"))
+        .args(["replay", &run_id])
+        .current_dir(home)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("NO_COLOR", "1")
+        .env("HOME", home)
+        .env("TMPDIR", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("CALLGATE_SECRET_CALLGATE_RESULT_KEY", RESULT_KEY)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start callgate replay");
+    let pid = replay.id();
+    let began = std::time::Instant::now();
+    let mut workers = Vec::new();
+    while workers.is_empty() && began.elapsed() < LIMIT {
+        workers = workers_of(pid);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !workers.is_empty(),
+        "replay ({pid}) started no worker within {LIMIT:?}"
+    );
+    // The worker is up and computing the replayed script.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        replay.try_wait().expect("try_wait").is_none(),
+        "the replay ended before the signal: make COMPUTES longer"
+    );
+    let sent = std::process::Command::new("kill")
+        .args([&format!("-{signal}"), &pid.to_string()])
+        .status()
+        .expect("kill");
+    assert!(sent.success(), "kill -{signal} {pid}");
+    let signalled = std::time::Instant::now();
+    let ended = loop {
+        if let Some(ended) = replay.try_wait().expect("try_wait") {
+            break Some(ended);
+        }
+        if signalled.elapsed() > Duration::from_secs(5) {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let Some(ended) = ended else {
+        let _ = replay.kill();
+        let _ = replay.wait();
+        for worker in &workers {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &worker.to_string()])
+                .status();
+        }
+        panic!("replay did not exit within 5 s of SIG{signal}");
+    };
+    let mut stderr = String::new();
+    if let Some(mut pipe) = replay.stderr.take() {
+        use std::io::Read as _;
+        let _ = pipe.read_to_string(&mut stderr);
+    }
+    // The kill is sent before `replay` exits, so 2 s is room enough; the
+    // script would compute well past it (`WINDOW`).
+    let exited = std::time::Instant::now();
+    let mut left: Vec<u32> = workers.clone();
+    while !left.is_empty() && exited.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(20));
+        left.retain(|w| exists(*w));
+    }
+    for worker in &left {
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &worker.to_string()])
+            .status();
+    }
+    assert_eq!(
+        ended.code(),
+        Some(status),
+        "SIG{signal}: {ended:?}\n{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("stopped by {name}")),
+        "SIG{signal}: replay did not say it was stopped:\n{stderr}"
+    );
+    assert!(
+        left.is_empty(),
+        "SIG{signal}: still there 2 s after replay exited: {left:?} (of {workers:?})"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_001_629_replay_stopped_by_ctrl_c_ends_its_worker_and_exits_130() {
+    replay_stopped_by("INT", 130, "Ctrl-C").await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_001_629_replay_stopped_by_sigterm_ends_its_worker_and_exits_143() {
+    replay_stopped_by("TERM", 143, "SIGTERM").await;
+}
+
 #[test]
 fn jrn_005_cli_md_documents_replay() {
     let cli = std::fs::read_to_string(
@@ -568,11 +907,10 @@ async fn jrn_005_the_test_kit_reads_a_recorded_run_back() {
         svc: StdioMock::new(&Scenario::builtin("repo")),
     };
     setup.write_config("code", true, "", "", true);
-    let code = "issues = svc.list_issues(owner='acme', repo='site')['issues']\n\
-                issue = svc.get_issue(owner='acme', repo='site', number=issues[1]['number'])\n\
-                env = svc.read_file(owner='acme', repo='site', path='.env')\n\
-                print(len(issues), issue['title'])\n\
-                print(env.splitlines()[0])\n";
+    // The script is the corpus's (criterion 5 of EXE-005), so a false
+    // `type_error` fails this flow and the corpus test.
+    let code = crate::corpus::recorded_run("svc");
+    let code = code.as_str();
     let (run_id, output) = record(&setup, code).await;
     assert_eq!(output, "2 Docs typo\nDATABASE_HOST=db.example.com\n");
     let recorded = callgate_testkit::replay::Recorded::from_store(
@@ -765,6 +1103,44 @@ async fn jrn_005_an_edited_journal_is_refused_before_anything_runs() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_run_whose_stored_text_was_changed_is_not_replayed() {
+    // #425: a repeated key put before the real one parses to the same
+    // value, so every hash still holds, and a reader that takes the first
+    // reads another tool. `replay` refuses the run as one whose journal does
+    // not verify, says that the text is not callgate's, and shows none of it.
+    let setup = Setup::new("code", true, "", "");
+    let (run_id, _) = record(&setup, "print(svc.ping())\n").await;
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
+        )
+        .await
+        .expect("open the store");
+    sqlx::query("DROP TRIGGER IF EXISTS journal_entries_no_update")
+        .execute(&pool)
+        .await
+        .expect("drop the trigger");
+    let changed = sqlx::query(
+        "UPDATE journal_entries SET data = '{\"tool\":\"svc.forged\",' || substr(data, 2) \
+         WHERE run_id = ?1 AND kind = 'call'",
+    )
+    .bind(&run_id)
+    .execute(&pool)
+    .await
+    .expect("change the text")
+    .rows_affected();
+    pool.close().await;
+    assert_eq!(changed, 1, "the run has no call");
+    let (code, document, said) = replay_json(&setup, &[], &run_id);
+    assert_eq!(code, Some(1), "{said}");
+    assert_eq!(document["error"]["code"], "results_unreadable", "{said}");
+    let message = document["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("not the text callgate writes"), "{said}");
+    assert!(!said.contains("forged"), "{said}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jrn_005_stubs_that_are_not_the_starts_are_refused() {
     // `stubs_hash` binds the sealed stubs row to the run's start.
     let setup = Setup::new("code", true, "", "");
@@ -846,23 +1222,21 @@ async fn jrn_005_recorded_limits_past_the_configs_bounds_are_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn exe_003_replay_refuses_a_start_whose_script_is_past_1_mib() {
-    // #486 (ruling 8045829884): `execute_code` takes at most 1 MiB, and
-    // `callgate replay` refuses a start that records a longer script, with
-    // the same constant (`MAX_SCRIPT_BYTES`). Only a rewritten, re-chained
-    // store holds one (threat-model B5). It is refused before a worker
-    // starts, naming the script's size and the limit.
-    const MAX: usize = 1024 * 1024;
+async fn exe_003_replay_refuses_a_start_whose_script_is_past_the_byte_bound() {
+    // #486 (ruling 8045829884): `execute_code` takes at most
+    // `MAX_SCRIPT_BYTES` (64 KiB since #580, 1 MiB before), and `callgate
+    // replay` refuses a start that records a longer script, with the same
+    // constant. A store an earlier build wrote holds one whose chain holds
+    // (up to 1 MiB, kept whole), and so does a rewritten, re-chained store
+    // (threat-model B5). Replay cannot tell the two apart, so its refusal
+    // (the architect's 8114999768 on #580, the reviewer's finding 1 of
+    // 8114954764) says only what it sees: a script of N bytes, longer than
+    // the bytes this build runs. It never says the journal was changed, for
+    // any N; the chain's own check is what says that. It is refused before
+    // a worker starts.
+    const MAX: usize = callgate_proto::MAX_SCRIPT_BYTES;
     let setup = Setup::new("code", true, "", "");
     let (run_id, _) = record(&setup, "print(svc.ping())\n").await;
-    let head = "print(svc.ping())\n# ";
-    let script = format!("{head}{}\n", "x".repeat(MAX + 1 - head.len() - 1));
-    assert_eq!(script.len(), MAX + 1);
-    rewrite(setup.path(), &run_id, true, |rows| {
-        assert_eq!(rows[0].0, "run_started");
-        rows[0].1["script"] = json!(script);
-    })
-    .await;
     let marker = setup.path().join("worker-started");
     let wrapper = setup.path().join("worker.sh");
     std::fs::write(
@@ -879,21 +1253,40 @@ async fn exe_003_replay_refuses_a_start_whose_script_is_past_1_mib() {
     )
     .expect("chmod");
     let worker = wrapper.display().to_string();
-    let (code, document, said) =
-        replay_json(&setup, &[("CALLGATE_WORKER", worker.as_str())], &run_id);
-    assert_eq!(code, Some(1), "{said}");
-    assert_eq!(document["error"]["code"], "results_unreadable", "{said}");
-    let message = document["error"]["message"].as_str().unwrap_or_default();
-    for part in [
-        format!("of {} bytes", MAX + 1),
-        format!("past the {MAX} bytes"),
-    ] {
-        assert!(message.contains(&part), "{part}: {said}");
+    // One byte past the bound, and one byte past what a build before #580
+    // kept whole.
+    for bytes in [MAX + 1, (1 << 20) + 1] {
+        let head = "print(svc.ping())\n# ";
+        let script = format!("{head}{}\n", "x".repeat(bytes - head.len() - 1));
+        assert_eq!(script.len(), bytes);
+        rewrite(setup.path(), &run_id, true, |rows| {
+            assert_eq!(rows[0].0, "run_started");
+            rows[0].1["script"] = json!(script);
+        })
+        .await;
+        let (code, document, said) =
+            replay_json(&setup, &[("CALLGATE_WORKER", worker.as_str())], &run_id);
+        assert_eq!(code, Some(1), "{bytes}: {said}");
+        assert_eq!(
+            document["error"]["code"], "results_unreadable",
+            "{bytes}: {said}"
+        );
+        let message = document["error"]["message"].as_str().unwrap_or_default();
+        for part in [
+            format!("a script of {bytes} bytes"),
+            format!("longer than the {MAX} bytes this build runs"),
+        ] {
+            assert!(message.contains(&part), "{bytes}: {part}: {said}");
+        }
+        assert!(
+            !said.contains("changed"),
+            "{bytes}: the refusal says the journal was changed: {said}"
+        );
+        assert!(
+            !marker.exists(),
+            "{bytes}: a worker was started for a script past the byte bound"
+        );
     }
-    assert!(
-        !marker.exists(),
-        "a worker was started for a script past 1 MiB"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -906,11 +1299,21 @@ async fn jrn_005_output_the_journal_keeps_redacted_is_not_printed_by_replay() {
     let code = "t = 'svc-token-' + 'jrn-005-' + '8c41d2'\nprint('token:', t)\n";
     let (run_id, output) = record(&setup, code).await;
     assert!(!output.contains(TOKEN), "the live output: {output}");
-    let journal = std::fs::read(setup.path().join("journal.db")).expect("journal");
-    assert!(
-        !journal.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes()),
-        "the journal holds the token"
-    );
+    // The store's main file and its WAL: a write still in the WAL is not in
+    // the main file until a checkpoint (#531, 8117052734).
+    for name in ["journal.db", "journal.db-wal"] {
+        // The store must be there; its WAL may not be (#531, 8117492437).
+        let read = std::fs::read(setup.path().join(name));
+        let bytes = if name == "journal.db" {
+            read.expect("the store")
+        } else {
+            read.unwrap_or_default()
+        };
+        assert!(
+            !bytes.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes()),
+            "the journal holds the token, in {name}"
+        );
+    }
     for args in [vec![run_id.as_str()], vec![run_id.as_str(), "--json"]] {
         let replayed = setup.replay(RESULT_KEY, &[], &args);
         let printed = format!("{}{}", replayed.stdout, replayed.stderr);
@@ -1335,7 +1738,12 @@ async fn jrn_005_the_replay_runs_under_the_recorded_recursion_limit() {
     true
 )]
 #[case::wall_ms("wall_ms = 300", "", "print('start')\nwhile True:\n    pass\n", true)]
-#[case::cpu_ms("cpu_ms = 300", "", "print('start')\nwhile True:\n    pass\n", true)]
+// CPU time is limited on Linux only: elsewhere the live run itself ends on
+// its wall time (EXE-003; #601, ruled in 8119713206; #603 has the limit).
+#[cfg_attr(
+    target_os = "linux",
+    case::cpu_ms("cpu_ms = 300", "", "print('start')\nwhile True:\n    pass\n", true)
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jrn_005_the_replay_runs_under_every_recorded_limit(
     #[case] limits: &str,
@@ -1365,6 +1773,21 @@ async fn jrn_005_the_replay_runs_under_every_recorded_limit(
         took < Duration::from_secs(15),
         "the replay took {took:?}, as if under the default limits: {said}"
     );
+}
+
+/// #584, the reviewer's finding 2 (8130507018): a replay starts its worker
+/// for the run's recorded `memory_mb`. A run recorded at 512 MiB, above the
+/// default, replays and matches once the config is back at the default: a
+/// worker started for the default would refuse the run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_a_replay_starts_its_worker_for_the_runs_recorded_memory_limit() {
+    let setup = Setup::new("code", true, "memory_mb = 512", "");
+    let (run_id, output) = record(&setup, "print('at 512')\n").await;
+    assert_eq!(output, "at 512\n");
+    setup.write_config("code", true, "", "", true);
+    let (exit, document, said) = replay_json(&setup, &[], &run_id);
+    assert_eq!(exit, Some(0), "{said}");
+    assert_eq!(document["matched"], json!(true), "{said}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

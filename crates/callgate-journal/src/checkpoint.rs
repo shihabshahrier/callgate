@@ -113,6 +113,63 @@ pub const WAL_BOUND: u64 = 64 * 1024 * 1024;
 /// the file's size against B sound.
 pub const WAL_FILE_LIMIT: u64 = 2 * WAL_CLOSE_AT;
 
+/// B, R and the file limit as this process uses them: [`WAL_BOUND`],
+/// [`WAL_CLOSE_AT`] and [`WAL_FILE_LIMIT`]. A test-hooks build takes a
+/// smaller B from `CALLGATE_TEST_WAL_BOUND=<bytes>`, with R and the file
+/// limit in the same proportion to it, so a test takes the WAL past B in a
+/// few writes (#488). `doctor` shows the product's own bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WalBounds {
+    /// R ([`WAL_CLOSE_AT`]).
+    pub(crate) close_at: u64,
+    /// B ([`WAL_BOUND`]).
+    pub(crate) bound: u64,
+    /// `journal_size_limit` ([`WAL_FILE_LIMIT`]).
+    pub(crate) file_limit: u64,
+}
+
+impl WalBounds {
+    /// The product's bounds.
+    const PRODUCT: Self = Self {
+        close_at: WAL_CLOSE_AT,
+        bound: WAL_BOUND,
+        file_limit: WAL_FILE_LIMIT,
+    };
+
+    /// The bounds with B at `bound`, the others in the product's
+    /// proportion to it.
+    #[cfg(feature = "test-hooks")]
+    const fn scaled(bound: u64) -> Self {
+        Self {
+            close_at: bound / (WAL_BOUND / WAL_CLOSE_AT),
+            bound,
+            file_limit: bound / (WAL_BOUND / WAL_FILE_LIMIT),
+        }
+    }
+}
+
+/// The bounds in force in this process.
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) const fn wal_bounds() -> WalBounds {
+    WalBounds::PRODUCT
+}
+
+/// The bounds in force in this process: `CALLGATE_TEST_WAL_BOUND`'s, read
+/// once, else the product's. A value that is no number of bytes is a
+/// mistake in the test, and panics.
+#[cfg(feature = "test-hooks")]
+pub(crate) fn wal_bounds() -> WalBounds {
+    static BOUNDS: OnceLock<WalBounds> = OnceLock::new();
+    *BOUNDS.get_or_init(|| match std::env::var("CALLGATE_TEST_WAL_BOUND") {
+        Ok(bytes) => WalBounds::scaled(
+            bytes
+                .parse()
+                .expect("CALLGATE_TEST_WAL_BOUND is a number of bytes"),
+        ),
+        Err(_) => WalBounds::PRODUCT,
+    })
+}
+
 /// How often a turn's end reads the size of `-wal` against [`WAL_BOUND`]:
 /// every this many turns, while `-wal` is at most [`WAL_FILE_LIMIT`].
 pub(crate) const BOUND_EVERY: u64 = 16;
@@ -510,7 +567,7 @@ async fn write_count(
 }
 
 /// Whether `error` is SQLite's `SQLITE_BUSY`, extended codes included.
-fn is_busy(error: &sqlx::Error) -> bool {
+pub(crate) fn is_busy(error: &sqlx::Error) -> bool {
     error
         .as_database_error()
         .and_then(|error| error.code())
@@ -784,7 +841,7 @@ impl Shared {
     /// checkpoints itself (Case 2) when the task is [`Late`], and wakes it
     /// for a trigger at once when it is not.
     fn bound_read(self: &Arc<Self>, bytes: u64, turn: &WriteTurn) {
-        if bytes <= WAL_BOUND {
+        if bytes <= wal_bounds().bound {
             self.past_b_since.store(0, Ordering::Release);
             return;
         }
@@ -833,7 +890,7 @@ impl Shared {
         let reader_event_age_ms = (reader != 0).then(|| now.saturating_sub(reader));
         tracing::warn!(
             wal_bytes = bytes,
-            bound = WAL_BOUND,
+            bound = wal_bounds().bound,
             past_b_ms = past_ms,
             reader_event_age_ms,
             last_elsewhere = self.last_elsewhere.load(Ordering::Acquire),
@@ -940,7 +997,7 @@ impl Shared {
             }
         };
         self.bound_every_turn
-            .store(bytes > WAL_FILE_LIMIT, Ordering::Relaxed);
+            .store(bytes > wal_bounds().file_limit, Ordering::Relaxed);
         Some(bytes)
     }
 
@@ -970,7 +1027,7 @@ impl Shared {
         }
         self.reader_present.store(true, Ordering::Release);
         self.reader_event.store(now, Ordering::Release);
-        if wal_bytes <= WAL_BOUND {
+        if wal_bytes <= wal_bounds().bound {
             return false;
         }
         let first = match self.reader_past_b_since.compare_exchange(
@@ -988,7 +1045,7 @@ impl Shared {
             tracing::warn!(
                 wal_bytes,
                 held_by = "reader",
-                bound = WAL_BOUND,
+                bound = wal_bounds().bound,
                 held_ms,
                 "the journal's WAL is past its bound and readers kept two checkpoints, held_ms \
                  apart, from copying it: it cannot be copied into journal.db or restarted \
@@ -1003,7 +1060,7 @@ impl Shared {
     /// time starts again, and under B, Case 1 may warn again.
     fn restarted(&self, wal_bytes: u64) {
         self.past_b_since.store(0, Ordering::Release);
-        if wal_bytes <= WAL_BOUND {
+        if wal_bytes <= wal_bounds().bound {
             self.reader_warning_armed.store(true, Ordering::Release);
         }
     }
@@ -1104,7 +1161,7 @@ impl Shared {
         began: Instant,
     ) -> Result<(), StoreError> {
         let before = wal_checkpoint(conn, NOOP).await?;
-        if in_use(before.log, self.page) <= WAL_BOUND {
+        if in_use(before.log, self.page) <= wal_bounds().bound {
             // The task, or another process, brought it back meanwhile.
             return Ok(());
         }
@@ -1124,7 +1181,7 @@ impl Shared {
                     tracing::warn!(
                         wal_bytes,
                         held_by = "checkpoint",
-                        bound = WAL_BOUND,
+                        bound = wal_bounds().bound,
                         not_shown,
                         "the journal's WAL is past its bound and another process's checkpoint \
                          of the store is running: it cannot be restarted until that checkpoint \
@@ -1135,7 +1192,7 @@ impl Shared {
                     tracing::warn!(
                         wal_bytes,
                         held_by = "checkpoint",
-                        bound = WAL_BOUND,
+                        bound = wal_bounds().bound,
                         not_shown,
                         "the journal's WAL is past its bound and a checkpoint of the store was \
                          running: it could not be restarted then; writes go on",
@@ -1182,7 +1239,7 @@ impl Shared {
                     held_by = "writers",
                     cause = late.cause(),
                     mode = mode(FULL),
-                    bound = WAL_BOUND,
+                    bound = wal_bounds().bound,
                     held_ms,
                     restarted,
                     not_shown,
@@ -1196,7 +1253,7 @@ impl Shared {
                     held_by = "writers",
                     cause = late.cause(),
                     mode = mode(FULL),
-                    bound = WAL_BOUND,
+                    bound = wal_bounds().bound,
                     held_ms,
                     restarted,
                     not_shown,
@@ -1216,6 +1273,7 @@ impl Shared {
 pub(crate) struct Checkpointer {
     stop: watch::Sender<bool>,
     supervisor: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    ended: crate::task::Ended,
 }
 
 impl Checkpointer {
@@ -1237,10 +1295,17 @@ impl Checkpointer {
             page,
             last_restart: None,
         };
+        let (supervisor, ended) = crate::task::Watched::new(supervisor.run(conn), || {});
         Ok(Self {
             stop,
-            supervisor: tokio::sync::Mutex::new(Some(tokio::spawn(supervisor.run(conn)))),
+            supervisor: tokio::sync::Mutex::new(Some(tokio::spawn(supervisor))),
+            ended,
         })
+    }
+
+    /// Ends once the supervisor has: `true` when it panicked (#385).
+    pub(crate) fn ended(&self) -> crate::TaskEnd {
+        self.ended.wait()
     }
 
     /// Stops the task and its supervisor: a checkpoint in flight finishes,
@@ -1285,6 +1350,14 @@ async fn connect(
     Ok((conn, u64::try_from(page).unwrap_or(4096)))
 }
 
+/// The supervisor's stage: held and released, it panics (#385).
+async fn panic_if_asked() -> std::convert::Infallible {
+    if hold_if_asked(CheckpointStage::SupervisorPanic.name()).await {
+        panic!("the journal's checkpoint supervisor panics, as a test asked");
+    }
+    std::future::pending().await
+}
+
 /// Owns the task: when it ends while the store is open (a panic, or its
 /// connection lost), says so once, at once, and starts it again on a new
 /// connection, at once unless it last did so within [`WARN_EVERY`]
@@ -1315,7 +1388,11 @@ impl Supervisor {
                 turn: self.turn.clone(),
                 stopped: self.stopped.clone(),
             };
-            let ended = tokio::spawn(task.run()).await;
+            let mut task = tokio::spawn(task.run());
+            let ended = tokio::select! {
+                ended = &mut task => ended,
+                never = panic_if_asked() => match never {},
+            };
             if *self.stopped.borrow() {
                 if let Err(joined) = ended {
                     tracing::warn!(
@@ -1689,7 +1766,7 @@ impl Task {
             wait_over(CheckpointStage::Quiet.name(), since)
                 .map_or_else(|| since.elapsed() < CHECKPOINT_QUIET, |over| !over)
         });
-        if seen > WAL_CLOSE_AT && !backing_off {
+        if seen > wal_bounds().close_at && !backing_off {
             let closed = self.close(seen, copy).await?;
             return Ok(Cycled {
                 left: closed.left,
@@ -1828,6 +1905,37 @@ mod tests {
     use crate::hold::STORE_HOOK;
     use crate::store::wal_path;
 
+    /// The supervisor panics while its task runs (#385, row 7a): its end
+    /// says so, and the store still closes.
+    #[tokio::test]
+    async fn jrn_001_a_supervisor_that_panics_says_so_and_the_store_closes() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let hooks = dir.path().join("hooks");
+        std::fs::create_dir(&hooks).expect("the hooks directory");
+        STORE_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(format!("hold:supervisor_panic:{}", hooks.display()));
+        });
+        let store = crate::SqliteStore::open_serving(
+            dir.path().join("journal.db"),
+            crate::Durability::default(),
+        )
+        .await
+        .expect("open");
+        let end = || {
+            let tasks = crate::Store::tasks(&store);
+            let [(_, end)] = <[_; 1]>::try_from(tasks).ok().expect("one task");
+            end
+        };
+        std::fs::write(hooks.join("supervisor_panic-release"), b"").expect("the release");
+        let limit = std::time::Duration::from_secs(5);
+        let panicked = tokio::time::timeout(limit, end()).await;
+        assert_eq!(panicked, Ok(true), "the supervisor's end");
+        let closed = tokio::time::timeout(limit, crate::Store::close(&store)).await;
+        assert_eq!(closed, Ok(()), "the store's close");
+        assert_eq!(tokio::time::timeout(limit, end()).await, Ok(true));
+        STORE_HOOK.with(|hook| *hook.borrow_mut() = None);
+    }
+
     /// The `task_late` stage (#461): named and not released, a reader event
     /// of any age counts as younger than `TASK_LATE`, so `late()` never
     /// answers `WithoutEffect` for it; released, `TASK_LATE` has passed
@@ -1889,5 +1997,16 @@ mod tests {
         }
 
         STORE_HOOK.with(|hook| *hook.borrow_mut() = None);
+    }
+
+    /// #488: a test's smaller B keeps the product's proportions, so the
+    /// order the task relies on (R, then the file's limit, then B) holds.
+    #[test]
+    fn jrn_001_a_tests_smaller_bound_scales_the_others_with_it() {
+        assert_eq!(WalBounds::scaled(WAL_BOUND), WalBounds::PRODUCT);
+        let small = WalBounds::scaled(WAL_BOUND / 4);
+        assert_eq!(small.close_at, WAL_CLOSE_AT / 4);
+        assert_eq!(small.file_limit, WAL_FILE_LIMIT / 4);
+        assert!(small.close_at < small.file_limit && small.file_limit < small.bound);
     }
 }

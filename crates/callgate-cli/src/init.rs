@@ -1,15 +1,20 @@
-//! `callgate init` (CON-002, #17): imports the MCP servers that Claude Code
-//! and Cursor are configured with into a new `callgate.toml`, moves the
-//! literal secrets in their configs into the secret store, and rewires each
-//! client config to one callgate entry, after a private backup. Only the
-//! `mcpServers` sections change, by compare-and-swap, so what a client
-//! writes to the rest of its file meanwhile is kept; `callgate init --undo`
-//! puts the original sections back the same way.
+//! `callgate init` (CON-002, #17): imports the MCP servers that Claude Code,
+//! Cursor, Claude Desktop, Codex and VS Code (with the Copilot harness's file)
+//! are configured with into a new `callgate.toml`, moves the literal secrets
+//! in their configs into the secret store, and rewires each client file to
+//! one callgate entry, after a private backup. Only the imported entries
+//! change, by compare-and-swap, so what a client writes to the rest of its
+//! file meanwhile is kept, byte for byte; `callgate init --undo` puts the
+//! original entries back the same way.
 //!
 //! Client configs are untrusted input: each file is read with a size limit
 //! and parsed strictly, and every server entry is checked before anything is
 //! written. Nothing changes unless the whole import can be done. Values from
 //! `env` and headers are treated as secrets and never printed.
+
+mod fields;
+mod formats;
+mod paths;
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -20,16 +25,21 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use callgate::client_files::value_span;
 use callgate::config;
 use callgate::secrets::{
     EnvStore, ExposeSecret, FileStore, MIN_SECRET_CHARS, SecretName, SecretStore, SecretString,
     env_var_name,
 };
 use callgate::serve::{HostKey, JOURNAL_MAC, host_keys};
+use callgate_proto::private_key::private_key_place;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::{Output, block_on, codes};
+
+use formats::{Cut, Loaded};
+use paths::{Dialect, Format, Source};
 
 /// The largest client config read (`~/.claude.json` keeps history too).
 const MAX_CLIENT_FILE: u64 = 64 * 1024 * 1024;
@@ -51,26 +61,42 @@ pub struct Options {
     pub config: Option<PathBuf>,
 }
 
-/// A client callgate imports from (Phase 1).
+/// A client callgate imports from: Phase 1's two, and Phase 3's (#17).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Client {
     ClaudeCode,
     Cursor,
+    ClaudeDesktop,
+    Codex,
+    /// VS Code, with the Copilot harness's file it reads.
+    Vscode,
+    Goose,
 }
 
 impl Client {
+    /// Every client, in the order `init` reads them and names the programs
+    /// that read a file.
+    const ALL: [Client; 6] = [
+        Client::ClaudeCode,
+        Client::Cursor,
+        Client::ClaudeDesktop,
+        Client::Codex,
+        Client::Vscode,
+        Client::Goose,
+    ];
+
     pub fn parse(flag: &str) -> Option<Client> {
-        match flag {
-            "claude-code" => Some(Client::ClaudeCode),
-            "cursor" => Some(Client::Cursor),
-            _ => None,
-        }
+        Client::ALL.into_iter().find(|client| client.flag() == flag)
     }
 
     fn label(self) -> &'static str {
         match self {
             Client::ClaudeCode => "Claude Code",
             Client::Cursor => "Cursor",
+            Client::ClaudeDesktop => "Claude Desktop",
+            Client::Codex => "Codex",
+            Client::Vscode => "VS Code",
+            Client::Goose => "goose",
         }
     }
 
@@ -79,6 +105,10 @@ impl Client {
         match self {
             Client::ClaudeCode => "claude-code",
             Client::Cursor => "cursor",
+            Client::ClaudeDesktop => "claude-desktop",
+            Client::Codex => "codex",
+            Client::Vscode => "vscode",
+            Client::Goose => "goose",
         }
     }
 }
@@ -247,15 +277,15 @@ impl Report {
 /// its scope as the client calls it.
 type Place = (Vec<String>, &'static str);
 
-/// One client config file that has servers to import.
+/// One client file that has servers to import.
 struct ClientFile {
-    client: Client,
-    path: PathBuf,
+    source: Source,
     /// The file as read, for the backup.
     bytes: Vec<u8>,
-    json: Value,
-    /// The `mcpServers` objects imported from, as paths of object keys.
-    places: Vec<Place>,
+    loaded: Loaded,
+    /// The servers objects imported from, each with the entries that leave
+    /// it.
+    cuts: Vec<Cut>,
 }
 
 /// A server to import.
@@ -270,11 +300,23 @@ struct Server {
     transport: Transport,
 }
 
+/// A server neither imported nor removed: a disabled Codex server (answer 3
+/// of 8109468138).
+struct Skipped {
+    name: String,
+    client: &'static str,
+    path: PathBuf,
+    reason: &'static str,
+}
+
 enum Transport {
     Stdio {
         command: String,
         args: Vec<String>,
         env: Vec<(String, Setting)>,
+        /// Variables the server gets from callgate's own environment
+        /// (Codex's `env_vars`, #17).
+        env_inherit: Vec<String>,
     },
     Http {
         url: String,
@@ -293,44 +335,73 @@ enum Setting {
         name: SecretName,
         value: SecretString,
     },
+    /// A secret whose value is in no file: a VS Code input
+    /// (`${input:<id>}`), which the editor asks for, or goose's `env_keys`,
+    /// whose values goose keeps itself. The store must hold it before
+    /// `init` goes on (answer 2 of 8109468138; 8113532998, ruling 1).
+    Missing {
+        name: SecretName,
+        from: Unfilled,
+    },
     Literal(String),
 }
 
-/// The files `init` looks at, in order, for `client`.
-fn candidates(client: Client, home: &Path, project: &Path) -> Vec<(PathBuf, Vec<Place>)> {
-    let top = vec!["mcpServers".to_owned()];
-    match client {
-        Client::ClaudeCode => {
-            let mut user = vec![(top.clone(), "user scope")];
-            // Claude Code keys local-scope servers by the project directory.
-            let mut keys = vec![project.display().to_string()];
-            if let Ok(canonical) = project.canonicalize() {
-                let canonical = canonical.display().to_string();
-                if !keys.contains(&canonical) {
-                    keys.push(canonical);
+/// Where a secret whose value is in no file comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Unfilled {
+    /// A VS Code input, by its id.
+    Input(String),
+    /// goose's `env_keys` entries the value is made of, by name, and what
+    /// the value is when it is more than one entry's value alone (the whole
+    /// value of a header, with the entries filled in): `None` when it is
+    /// that one entry's value (the reviewer's second read of #718).
+    GooseKeys {
+        keys: Vec<String>,
+        holds: Option<String>,
+    },
+}
+
+impl Unfilled {
+    /// What the secret's value is, for the line that says to add it.
+    fn note(&self) -> String {
+        match self {
+            Unfilled::Input(_) => INPUT_NOTE.to_owned(),
+            Unfilled::GooseKeys { keys, holds } => {
+                let named = keys
+                    .iter()
+                    .map(|key| format!("`{key}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let entries = if keys.len() == 1 { "entry" } else { "entries" };
+                match (keys.as_slice(), holds) {
+                    ([key], None) => {
+                        format!("goose's `env_keys` entry `{key}`: the value you gave goose for it")
+                    }
+                    (_, Some(holds)) => {
+                        format!("{holds}, with goose's `env_keys` {entries} {named} filled in")
+                    }
+                    (_, None) => {
+                        format!("the value with goose's `env_keys` {entries} {named} filled in")
+                    }
                 }
             }
-            for key in keys {
-                user.push((
-                    vec!["projects".to_owned(), key, "mcpServers".to_owned()],
-                    "local scope",
-                ));
-            }
-            vec![
-                (home.join(".claude.json"), user),
-                (project.join(".mcp.json"), vec![(top, "project scope")]),
-            ]
         }
-        Client::Cursor => vec![
-            (
-                home.join(".cursor").join("mcp.json"),
-                vec![(top.clone(), "global")],
-            ),
-            (
-                project.join(".cursor").join("mcp.json"),
-                vec![(top, "project")],
-            ),
-        ],
+    }
+
+    /// The same, for the plan's line.
+    fn short(&self) -> &'static str {
+        match self {
+            Unfilled::Input(_) => "a VS Code input, to set yourself",
+            Unfilled::GooseKeys { .. } => "from goose's `env_keys`, to set yourself",
+        }
+    }
+
+    /// The same, for `--json`.
+    fn json(&self) -> (&'static str, Value) {
+        match self {
+            Unfilled::Input(id) => ("input", json!(id)),
+            Unfilled::GooseKeys { keys, .. } => ("env_keys", json!(keys)),
+        }
     }
 }
 
@@ -369,16 +440,48 @@ fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>, Failure> {
 }
 
 /// `bytes`, the file at `path`, as JSON. The parser's message names a line
-/// and column, never a value.
+/// and column, never a value. A file with a key serde_json keeps for itself
+/// is refused: that object can read as another value, and the file would be
+/// written back changed (#588).
 fn parse_json(path: &Path, bytes: &[u8]) -> Result<Value, Failure> {
+    parse_json_as(path, bytes, "JSON")
+}
+
+/// [`parse_json`], naming the file's format (`JSONC` for a blanked JSONC
+/// text) when it does not parse.
+fn parse_json_as(path: &Path, bytes: &[u8], format: &str) -> Result<Value, Failure> {
+    refuse_byte_order_mark(path, bytes, format)?;
+    if let Some(found) = private_key_place(bytes) {
+        return Err(Failure::client_file(format!(
+            "{} has the key `{}`, which serde_json keeps for itself (line {}, column {}); rename or \
+             remove it",
+            path.display(),
+            found.name,
+            found.line,
+            found.column
+        )));
+    }
     serde_json::from_slice(bytes).map_err(|error| {
         Failure::client_file(format!(
-            "{} is not valid JSON (line {}, column {})",
+            "{} is not valid {format} (line {}, column {})",
             path.display(),
             error.line(),
             error.column()
         ))
     })
+}
+
+/// A file that starts with a byte order mark (U+FEFF) is refused, in the
+/// same words whatever its `format` (JSON, JSONC or TOML), naming the mark.
+fn refuse_byte_order_mark(path: &Path, bytes: &[u8], format: &str) -> Result<(), Failure> {
+    if bytes.starts_with("\u{feff}".as_bytes()) {
+        return Err(Failure::client_file(format!(
+            "{} is not valid {format}: it starts with a byte order mark (U+FEFF), which \
+             callgate init does not read; save it without one",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 /// The object at `keys` inside `json`.
@@ -421,7 +524,9 @@ pub(crate) fn wiring(home: &Path, project: &Path) -> Vec<Wiring> {
                 unwired: Vec::new(),
                 unreadable: Vec::new(),
             };
-            for (path, places) in candidates(client, home, project) {
+            for Source { path, places, .. } in
+                paths::sources(client, &paths::Dirs::new(home, project))
+            {
                 let json = match read_client_file(&path) {
                     Ok(Some((_, json))) => json,
                     Ok(None) => continue,
@@ -467,6 +572,12 @@ fn is_callgate_entry(entry: &Value) -> bool {
     callgate_entry(entry).is_some()
 }
 
+/// Whether goose's `entry` is one `init` writes: callgate's own, by its
+/// `cmd` and `args` (8114147416).
+fn is_goose_callgate_entry(entry: &Value) -> bool {
+    is_callgate_entry(&json!({ "command": entry.get("cmd"), "args": entry.get("args") }))
+}
+
 /// `entry` as one `init` writes: `Some` with the config it names
 /// (`serve --stdio --config <file>`, #178), or `Some(None)` for one an
 /// earlier `init` wrote without `--config`; `None` for any other entry.
@@ -488,13 +599,9 @@ fn callgate_entry(entry: &Value) -> Option<Option<&str>> {
     }
 }
 
-/// `${VAR}` and `${VAR:-default}` in `text` replaced from the environment, as
-/// Claude Code does. An unset variable without a default stops the import.
-fn expand(text: &str, server: &str, what: &str) -> Result<String, Failure> {
-    expand_with(text, server, what, &|name| std::env::var(name).ok())
-}
-
-/// [`expand`] with `lookup` for the environment.
+/// `${VAR}` and `${VAR:-default}` in `text` replaced from the environment
+/// (`lookup`), as Claude Code does. An unset variable without a default stops
+/// the import.
 fn expand_with(
     text: &str,
     server: &str,
@@ -590,214 +697,365 @@ struct Clients {
     /// The files with servers to import.
     files: Vec<ClientFile>,
     servers: Vec<Server>,
+    skipped: Vec<Skipped>,
+    /// What reading found to say: a field not imported, a file not read.
+    warnings: Vec<String>,
     /// Every file looked at, for "nothing to import".
     looked_at: Vec<PathBuf>,
 }
 
-/// The servers of every client file, and the files they came from.
+/// The servers of every client file, and the files they came from. A file
+/// that several chosen clients read (`.mcp.json`, the Copilot file) is read
+/// once.
 fn read_clients(options: &Options, home: &Path, project: &Path) -> Result<Clients, Failure> {
-    let clients = match options.client {
+    let chosen: Vec<Client> = match options.client {
         Some(client) => vec![client],
-        None => vec![Client::ClaudeCode, Client::Cursor],
+        None => Client::ALL.to_vec(),
     };
-    let mut files = Vec::new();
-    let mut servers = Vec::new();
-    let mut looked_at = Vec::new();
-    let mut names = Names::default();
-    let mut secret_names = Names::default();
-    for client in clients {
-        for (path, places) in candidates(client, home, project) {
-            looked_at.push(path.clone());
-            let Some((bytes, json)) = read_client_file(&path)? else {
-                continue;
-            };
-            let mut used = Vec::new();
-            for (keys, scope) in places {
-                let Some(map) = object_at(&json, &keys) else {
-                    continue;
-                };
-                if map.len() > MAX_SERVERS {
-                    return Err(Failure::client_file(format!(
-                        "{} has more than {MAX_SERVERS} servers",
-                        path.display()
-                    )));
-                }
-                let mut any = false;
-                for (original, entry) in map {
-                    if is_callgate_entry(entry) {
-                        continue;
-                    }
-                    any = true;
-                    let name = names.claim(&server_name(original));
-                    let transport = transport(original, &name, entry, &mut secret_names)?;
-                    servers.push(Server {
-                        file: files.len(),
-                        scope,
-                        original: original.clone(),
-                        name,
-                        transport,
-                    });
-                }
-                if any {
-                    used.push((keys, scope));
-                }
-            }
-            if !used.is_empty() {
-                files.push(ClientFile {
-                    client,
-                    path,
-                    bytes,
-                    json,
-                    places: used,
-                });
+    let dirs = paths::Dirs::new(home, project);
+    let lookup = |name: &str| std::env::var(name).ok();
+    let mut sources: Vec<Source> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for client in &chosen {
+        for source in paths::sources(*client, &dirs) {
+            if seen.insert(fs::canonicalize(&source.path).unwrap_or_else(|_| source.path.clone())) {
+                sources.push(source);
             }
         }
     }
-    Ok(Clients {
-        files,
-        servers,
-        looked_at,
-    })
+    let mut clients = Clients {
+        files: Vec::new(),
+        servers: Vec::new(),
+        skipped: Vec::new(),
+        warnings: Vec::new(),
+        looked_at: Vec::new(),
+    };
+    let mut names = Names::default();
+    let mut secret_names = Names::default();
+    // goose's file, and the ids `init` takes out of it, for the warnings
+    // about its other layers.
+    let mut goose_user: Option<(PathBuf, BTreeSet<String>)> = None;
+    for source in sources {
+        clients.looked_at.push(source.path.clone());
+        let Some(bytes) = read_bytes(&source.path)? else {
+            continue;
+        };
+        let loaded = formats::load(&source.path, source.format, &bytes)?;
+        let mut cuts = Vec::new();
+        for (keys, scope) in &source.places {
+            let map = match value_at(&loaded.json, keys) {
+                None | Some(Value::Null) => continue,
+                Some(Value::Object(map)) => map,
+                // Ruling 1 of 8111972963.
+                Some(_) => {
+                    return Err(Failure::client_file(format!(
+                        "{}: `{}` is not an object of servers, so callgate init cannot read its \
+                         servers; fix it or remove it",
+                        source.path.display(),
+                        keys.join(".")
+                    )));
+                }
+            };
+            if map.len() > MAX_SERVERS {
+                return Err(Failure::client_file(format!(
+                    "{} has more than {MAX_SERVERS} servers",
+                    source.path.display()
+                )));
+            }
+            let goose = source.dialect == Dialect::Goose;
+            // How the file turns a server off, for the messages.
+            let off = if goose {
+                "`enabled: false`"
+            } else {
+                "`enabled = false`"
+            };
+            let mut removed = BTreeSet::new();
+            let mut any = false;
+            // A disabled server named as `init` names its entry, or that is
+            // callgate's own under any name: its name, and whether it is
+            // callgate's own (8158499372).
+            let mut disabled_entry = None;
+            // An entry `init` leaves as it is under the id it writes its own
+            // under: what that entry is (the architect's read of #718, items
+            // 3 and 6).
+            let mut left_entry = None;
+            // The text goose's references fill over this file (8174381135,
+            // point 2).
+            let mut filled = fields::Filled::new(&source.path);
+            for (original, entry) in map {
+                let own = if goose {
+                    is_goose_callgate_entry(entry)
+                } else {
+                    is_callgate_entry(entry)
+                };
+                let disabled = match source.dialect {
+                    Dialect::Codex => fields::codex_disabled(original, entry)?,
+                    // goose's `type` and `enabled`, as goose reads them
+                    // (8166093952, addition 3).
+                    Dialect::Goose => match fields::goose_state(original, entry)? {
+                        fields::GooseState::Left { what, warning } => {
+                            if original == formats::ENTRY && left_entry.is_none() {
+                                left_entry = Some(what);
+                            }
+                            clients.warnings.extend(warning);
+                            continue;
+                        }
+                        fields::GooseState::Disabled => true,
+                        fields::GooseState::On => false,
+                    },
+                    _ => false,
+                };
+                if disabled {
+                    if (own || original == formats::ENTRY) && disabled_entry.is_none() {
+                        disabled_entry = Some((original.clone(), own));
+                    }
+                    clients.skipped.push(Skipped {
+                        name: original.clone(),
+                        client: source.readers[0].flag(),
+                        path: source.path.clone(),
+                        reason: if goose {
+                            "disabled in goose (`enabled: false`), so it is neither imported \
+                             nor removed"
+                        } else {
+                            "disabled in Codex (`enabled = false`), so it is neither imported \
+                             nor removed"
+                        },
+                    });
+                    continue;
+                }
+                // callgate's own entry, from an earlier `init`: not imported,
+                // and replaced by the new one.
+                if own {
+                    removed.insert(original.clone());
+                    continue;
+                }
+                let name = names.claim(&server_name(original));
+                let secrets = &mut secret_names;
+                let read = match source.dialect {
+                    Dialect::Claude => fields::Read {
+                        transport: transport_with_lookup(original, &name, entry, secrets, &lookup)?,
+                        warnings: Vec::new(),
+                    },
+                    Dialect::Vscode { workspace } => {
+                        let variables = fields::Vscode {
+                            workspace: workspace.then(|| dirs.project.clone()),
+                            home: dirs.home.clone(),
+                            lookup: &lookup,
+                        };
+                        fields::vscode(original, &name, entry, secrets, &variables)?
+                    }
+                    Dialect::Copilot => {
+                        fields::copilot(original, &name, entry, secrets, &fields::Copilot(&lookup))?
+                    }
+                    Dialect::Codex => fields::codex(original, &name, entry, secrets, &lookup)?,
+                    Dialect::Goose => fields::goose(original, &name, entry, secrets, &mut filled)?,
+                };
+                clients.warnings.extend(read.warnings);
+                any = true;
+                removed.insert(original.clone());
+                clients.servers.push(Server {
+                    file: clients.files.len(),
+                    scope,
+                    original: original.clone(),
+                    name,
+                    transport: read.transport,
+                });
+            }
+            // `init` would put its entry next to one it leaves as it is: say
+            // so, rather than leave it to the re-read's refusal (the
+            // architect's read of #718, item 3).
+            if any && let Some(what) = left_entry {
+                return Err(Failure::client_file(format!(
+                    "{}: server `{}` is {what}, which callgate init leaves as it is, and callgate \
+                     init writes its own entry under that id, so it left the file as it is; give \
+                     that entry another id, or remove it, and run callgate init again",
+                    source.path.display(),
+                    formats::ENTRY
+                )));
+            }
+            // `init` would put its entry next to the disabled one, which it
+            // neither turns on nor removes (second read of #678, finding 1;
+            // 8158499372).
+            if any && let Some((name, own)) = disabled_entry {
+                let why = if own {
+                    format!(
+                        "is callgate's own entry from an earlier `callgate init`, disabled \
+                         ({off}), and callgate init does not add a second one"
+                    )
+                } else {
+                    format!(
+                        "is disabled ({off}), and callgate init writes its entry under that name"
+                    )
+                };
+                return Err(Failure::client_file(format!(
+                    "{}: server `{name}` {why}, so it left the file as it is; remove that entry, \
+                     or turn it on, and run callgate init again",
+                    source.path.display()
+                )));
+            }
+            if any {
+                if goose {
+                    goose_user = Some((source.path.clone(), removed.clone()));
+                }
+                cuts.push(Cut {
+                    keys: keys.clone(),
+                    scope,
+                    removed,
+                });
+            }
+        }
+        if !cuts.is_empty() {
+            clients.files.push(ClientFile {
+                source,
+                bytes,
+                loaded,
+                cuts,
+            });
+        }
+    }
+    // Files no client of `init` reads, whose servers would be lost from
+    // view (8109468138, answer 4; 8112692341, notes 1 and 2).
+    if chosen.contains(&Client::Vscode) {
+        let settings = paths::vscode_settings(&dirs);
+        if let Some(warning) = formats::unread_servers(
+            &settings,
+            Format::Jsonc,
+            &["mcp", "servers"],
+            "VS Code reads servers from an `mcp.json` file now, and callgate init does not import them from settings",
+        ) {
+            clients.warnings.push(warning);
+        }
+        let github = paths::github_mcp_json(&dirs);
+        if let Some(warning) = formats::unread_servers(
+            &github,
+            Format::Jsonc,
+            &["mcpServers"],
+            "VS Code does not read that file, so callgate init does not import them",
+        ) {
+            clients.warnings.push(warning);
+        }
+    }
+    if chosen.contains(&Client::Goose) {
+        clients
+            .warnings
+            .extend(goose_layer_warnings(&dirs, goose_user.as_ref()));
+    }
+    if chosen.contains(&Client::Codex) {
+        for file in paths::codex_profiles(&dirs) {
+            if let Some(warning) = formats::unread_servers(
+                &file,
+                Format::Toml,
+                &[callgate::client_files::TOML_SERVERS],
+                "Codex lays that file over config.toml only for `codex --profile`, and callgate init does not import from it",
+            ) {
+                clients.warnings.push(warning);
+            }
+        }
+    }
+    Ok(clients)
 }
 
-/// One server entry, checked, with its secrets named.
+/// The warnings about goose's other layers (8113532998, ruling 4): its
+/// system file, and each file of `GOOSE_ADDITIONAL_CONFIG_FILES`. goose
+/// merges them under its user file, entry by entry and field by field, and
+/// `init` neither imports from them nor changes them: one warning for each
+/// layer with extensions, with their count, naming each id that `init`
+/// takes out of the user file (`user`, with the ids it takes out), and
+/// `callgate`, since goose would lay that layer's entry over the one `init`
+/// writes. A layer that cannot be read, or is past the bounds, is one
+/// warning with the reason; one with no extensions, none.
+fn goose_layer_warnings(
+    dirs: &paths::Dirs,
+    user: Option<&(PathBuf, BTreeSet<String>)>,
+) -> Vec<String> {
+    let var = |name: &str| std::env::var_os(name);
+    let user_file = dirs.goose.join("config.yaml");
+    let user_file = fs::canonicalize(&user_file).unwrap_or(user_file);
+    let system = callgate::client_files::test_goose_system_config()
+        .or_else(|| paths::goose_system_file(paths::Os::this(), &var));
+    let mut warnings = Vec::new();
+    let mut seen = BTreeSet::new();
+    for layer in system
+        .into_iter()
+        .chain(paths::goose_additional_files(&var))
+    {
+        let real = fs::canonicalize(&layer).unwrap_or_else(|_| layer.clone());
+        if real == user_file || !seen.insert(real) {
+            continue;
+        }
+        let shown = layer.display();
+        let ids = match formats::goose_layer_ids(&layer) {
+            Ok(None) => continue,
+            Ok(Some(ids)) if ids.is_empty() => continue,
+            Ok(Some(ids)) => ids,
+            Err(reason) => {
+                warnings.push(format!(
+                    "goose also reads {shown}, which callgate init could not read ({reason}); \
+                     the servers in it are not imported, and the file is left as it is"
+                ));
+                continue;
+            }
+        };
+        let mut warning = format!(
+            "goose also reads {shown}, which has {} extension(s); callgate init does not import \
+             them and leaves the file as it is",
+            ids.len()
+        );
+        let named: Vec<String> = ids
+            .iter()
+            .filter(|id| {
+                user.is_some_and(|(_, taken)| taken.contains(*id) || *id == formats::ENTRY)
+            })
+            .map(|id| format!("`{id}`"))
+            .collect();
+        if let Some((file, _)) = user
+            && !named.is_empty()
+        {
+            let _ = write!(
+                warning,
+                ". With the entries callgate init takes out of {}, goose would still find {} in \
+                 that file, and lay it over what callgate init writes, and may run it outside \
+                 callgate; remove it there, or move it into callgate.toml by hand",
+                file.display(),
+                named.join(", ")
+            );
+        }
+        warnings.push(warning);
+    }
+    warnings
+}
+
+/// One server entry as Claude Code, Cursor and Claude Desktop write it,
+/// checked, with its secrets named, reading this process's environment.
+#[cfg(test)]
 fn transport(
     original: &str,
     name: &str,
     entry: &Value,
     secrets: &mut Names,
 ) -> Result<Transport, Failure> {
-    let shown = original;
-    let Some(entry) = entry.as_object() else {
-        return Err(Failure::server(format!(
-            "server `{shown}` is not an object"
-        )));
-    };
-    let kind = string(entry, "type", shown)?;
-    let url = string(entry, "url", shown)?;
-    let http = match kind {
-        None => url.is_some(),
-        Some("stdio") => false,
-        Some("http" | "streamable-http" | "streamableHttp" | "sse") => true,
-        Some(other) => {
-            return Err(Failure::server(format!(
-                "server `{shown}` has the type `{other}`, which callgate cannot import"
-            )));
-        }
-    };
-    let secret = |key: &str, value: String, secrets: &mut Names| -> Result<Setting, Failure> {
-        if value.chars().count() < MIN_SECRET_CHARS {
-            return Ok(Setting::Literal(value));
-        }
-        let text = secrets.claim(&secret_base(name, key));
-        let name = SecretName::parse(&text)
-            .map_err(|error| Failure::server(format!("server `{shown}`: {error}")))?;
-        let value = SecretString::from(value);
-        // Held while the command runs, so a panic's message is redacted of
-        // it (#43).
-        callgate::secrets::hold_secret(&name, &value);
-        callgate::secrets::test_panic("after_secret_read", value.expose_secret());
-        Ok(Setting::Secret { name, value })
-    };
-    if http {
-        let Some(url) = url else {
-            return Err(Failure::server(format!(
-                "server `{shown}` is an HTTP server without a `url`"
-            )));
-        };
-        if url.contains("${") {
-            return Err(Failure::server(format!(
-                "the `url` of server `{shown}` refers to a variable; callgate.toml keeps no \
-                 environment values outside secrets, so pass it in a header instead"
-            )));
-        }
-        let mut auth = None;
-        let mut headers = Vec::new();
-        let mut seen = BTreeSet::new();
-        for (header, value) in string_map(entry, "headers", shown)? {
-            let lower = header.to_ascii_lowercase();
-            if !is_http_token(header) || RESERVED_HEADERS.contains(&lower.as_str()) {
-                return Err(Failure::server(format!(
-                    "server `{shown}` sends the header {header:?}, which callgate.toml cannot \
-                     hold: it is not an HTTP header name, or callgate or the MCP transport \
-                     sets it itself"
-                )));
-            }
-            if !seen.insert(lower) {
-                return Err(Failure::server(format!(
-                    "server `{shown}` sends the header `{header}` twice"
-                )));
-            }
-            let value = expand(value, shown, &format!("header `{header}`"))?;
-            // Every header value is a secret (#17); the store keeps none this short.
-            let short = |what: &str| -> Failure {
-                Failure::server(format!(
-                    "{what} of server `{shown}` is shorter than {MIN_SECRET_CHARS} characters"
-                ))
-            };
-            let bearer = header
-                .eq_ignore_ascii_case("authorization")
-                .then(|| bearer_token(&value))
-                .flatten();
-            if let Some(token) = bearer {
-                // `auth` sends `Bearer ` itself, so the store holds the token alone.
-                if token.chars().count() < MIN_SECRET_CHARS {
-                    return Err(short("the bearer token"));
-                }
-                auth = Some(secret("authorization", token, secrets)?);
-            } else {
-                if value.chars().count() < MIN_SECRET_CHARS {
-                    return Err(short(&format!("the header `{header}`")));
-                }
-                headers.push((header.to_owned(), secret(header, value, secrets)?));
-            }
-        }
-        return Ok(Transport::Http {
-            url: url.to_owned(),
-            legacy_sse: kind == Some("sse"),
-            auth,
-            headers,
-        });
-    }
-    let Some(command) = string(entry, "command", shown)? else {
-        return Err(Failure::server(format!(
-            "server `{shown}` has neither `command` nor `url`"
-        )));
-    };
-    let command = expand(command, shown, "command")?;
-    if command.is_empty() {
-        return Err(Failure::server(format!(
-            "server `{shown}` has an empty `command`"
-        )));
-    }
-    let args = match entry.get("args") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(items)) if items.len() <= 256 => items
-            .iter()
-            .map(|item| match item {
-                Value::String(text) if text.len() <= MAX_TEXT => expand(text, shown, "args"),
-                _ => Err(Failure::server(format!(
-                    "an argument of server `{shown}` is not a string of at most 64 KiB"
-                ))),
-            })
-            .collect::<Result<_, _>>()?,
-        Some(_) => {
-            return Err(Failure::server(format!(
-                "`args` of server `{shown}` is not a list of at most 256 strings"
-            )));
-        }
-    };
-    let mut env = Vec::new();
-    for (key, value) in string_map(entry, "env", shown)? {
-        if !is_env_name(key) {
-            return Err(Failure::server(format!(
-                "server `{shown}` sets the environment variable `{key}`, which is not a valid name"
-            )));
-        }
-        let value = expand(value, shown, &format!("environment variable `{key}`"))?;
-        env.push((key.to_owned(), secret(key, value, secrets)?));
-    }
-    Ok(Transport::Stdio { command, args, env })
+    transport_with_lookup(original, name, entry, secrets, &|name| {
+        std::env::var(name).ok()
+    })
+}
+
+/// One server entry as Claude Code, Cursor and Claude Desktop write it,
+/// checked, with its secrets named, with `lookup` for the environment.
+fn transport_with_lookup(
+    original: &str,
+    name: &str,
+    entry: &Value,
+    secrets: &mut Names,
+    lookup: fields::Lookup<'_>,
+) -> Result<Transport, Failure> {
+    fields::transport_with(
+        original,
+        name,
+        entry,
+        secrets,
+        &fields::Claude(lookup),
+        fields::Types { local: false },
+    )
 }
 
 /// Headers that callgate or the MCP transport sets itself, as `callgate
@@ -902,11 +1160,24 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
     let Clients {
         files,
         servers,
+        skipped,
+        warnings,
         looked_at,
     } = read_clients(options, &home, &project)?;
+    for warning in warnings {
+        report.warn(warning);
+    }
     if servers.is_empty() {
-        let mut message =
-            "nothing to import: no Claude Code or Cursor server outside callgate in ".to_owned();
+        // Skipped servers are listed, with their reasons, as in a plan
+        // (second read of #678, finding 2).
+        print_skipped(&skipped, report);
+        // The files name their clients; the message names none (#17).
+        let mut message = if skipped.is_empty() {
+            "nothing to import: no server outside callgate in "
+        } else {
+            "nothing to import: no server outside callgate that can be imported in "
+        }
+        .to_owned();
         message.push_str(
             &looked_at
                 .iter()
@@ -914,6 +1185,16 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
                 .collect::<Vec<_>>()
                 .join(", "),
         );
+        if !skipped.is_empty() {
+            message.push_str("; skipped: ");
+            message.push_str(
+                &skipped
+                    .iter()
+                    .map(|skip| format!("`{}`", skip.name))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+        }
         return Err(Failure::new(codes::NOTHING_TO_IMPORT, message));
     }
     let config_path = options
@@ -925,6 +1206,14 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
         .flat_map(|server| server.settings())
         .filter(|setting| matches!(setting, Setting::Secret { .. }))
         .collect();
+    let inputs: Vec<(&SecretName, String)> = servers
+        .iter()
+        .flat_map(|server| server.settings())
+        .filter_map(|setting| match setting {
+            Setting::Missing { name, from } => Some((name, from.note())),
+            _ => None,
+        })
+        .collect();
     let config_text = render_config(&files, &servers, options.store);
 
     report.set("config", json!(config_path.display().to_string()));
@@ -934,12 +1223,25 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
             "store": options.store.backend(),
             "names": secrets.iter().filter_map(|setting| match setting {
                 Setting::Secret { name, .. } => Some(name.to_string()),
-                Setting::Literal(_) => None,
+                _ => None,
             }).collect::<Vec<_>>(),
             "stored": false,
         }),
     );
-    print_plan(&files, &servers, report);
+    if !inputs.is_empty()
+        && let Some(Value::Object(section)) = report.document.get_mut("secrets")
+    {
+        section.insert(
+            "inputs".into(),
+            json!(
+                inputs
+                    .iter()
+                    .map(|(name, _)| name.to_string())
+                    .collect::<Vec<_>>()
+            ),
+        );
+    }
+    print_plan(&files, &servers, &skipped, report);
     for server in &servers {
         if let Transport::Http {
             legacy_sse: true, ..
@@ -952,6 +1254,35 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
             ));
         }
     }
+    // The config is loaded and every client file's edit worked out and
+    // checked now, so a config that does not load (#679) or a file `init`
+    // cannot edit exactly stops it before it creates, stores or writes
+    // anything, and the dry run stops the same way (second read of #678,
+    // finding 1).
+    let loaded_config = load_rendered(&files, &servers, options.store, &config_path, &config_text)?;
+    let planned_config = entry_config(&config_path)?;
+    let rewirings = plan_rewiring(&files, &planned_config)?;
+    // The two checks that only read, before the dry run's branch too
+    // (8161570990). The config is still created new, so a file that appears
+    // meanwhile is not replaced.
+    if config_path.exists() {
+        return Err(Failure::new(
+            codes::CONFIG_EXISTS,
+            format!(
+                "{} exists; callgate init writes a new config and never merges into one; move \
+                 it away or pass --config <another file>",
+                config_path.display()
+            ),
+        ));
+    }
+    check_secrets(
+        options.store,
+        &config_path,
+        &config_text,
+        &secrets,
+        &inputs,
+        &again(options),
+    )?;
     if options.dry_run {
         if !secrets.is_empty() {
             report.line(format_args!(
@@ -969,39 +1300,47 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
             "would write: {}",
             lock_path(&config_path).display()
         ));
+        if !inputs.is_empty() {
+            report.line(format_args!(
+                "needs {} secret(s) the store must already hold (VS Code inputs or goose's \
+                 `env_keys`): {}",
+                inputs.len(),
+                inputs
+                    .iter()
+                    .map(|(name, _)| name.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
         for file in &files {
             report.line(format_args!(
-                "would change: {} (after a backup)",
-                file.path.display()
+                "would change: {} ({}after a backup)",
+                file.source.path.display(),
+                readers_note(&file.source)
             ));
             report.push(
                 "files",
-                json!({"file": file.path.display().to_string(), "backup": null}),
+                json!({
+                    "file": file.source.path.display().to_string(),
+                    "clients": reader_flags(&file.source),
+                    "backup": null,
+                }),
             );
         }
         return Ok(());
     }
 
-    if config_path.exists() {
-        return Err(Failure::new(
-            codes::CONFIG_EXISTS,
-            format!(
-                "{} exists; callgate init writes a new config and never merges into one; move \
-                 it away or pass --config <another file>",
-                config_path.display()
-            ),
-        ));
-    }
     // Removed again if the config is not written (#183).
     let directories = NewDirectories::create(&config_path)?;
     let entry_config = entry_config(&config_path)?;
-    let stored = store_secrets(
-        options.store,
-        &config_path,
-        &config_text,
-        &secrets,
-        &again(options),
-    )?;
+    // The same edits, unless the directories just created resolve the
+    // config's path to another name than the one planned with.
+    let rewirings = if entry_config == planned_config {
+        rewirings
+    } else {
+        plan_rewiring(&files, &entry_config)?
+    };
+    let stored = store_secrets(options.store, &config_text, &secrets)?;
     if let Err(error) = write_new(&config_path, config_text.as_bytes(), None) {
         forget(&stored);
         return Err(Failure::io(format!(
@@ -1029,8 +1368,50 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
             section.insert("stored".into(), json!(options.store == Store::Keychain));
         }
     }
-    write_first_lock(&config_path, &config_text, report);
-    rewire(&files, &entry_config, report)
+    write_first_lock(&config_path, loaded_config, report);
+    rewire(&files, &rewirings, report)
+}
+
+/// The config `init` would write (`config_text`, at `config_path`), loaded
+/// before anything is written (#679). One that does not load stops `init`:
+/// `invalid_server`, naming the server and its client file, when a config
+/// with that server alone does not load either; otherwise `config_invalid`.
+fn load_rendered(
+    files: &[ClientFile],
+    servers: &[Server],
+    store: Store,
+    config_path: &Path,
+    config_text: &str,
+) -> Result<callgate::config::Loaded, Failure> {
+    let problems = match callgate::config::load(config_path, config_text.as_bytes()) {
+        Ok(loaded) => return Ok(loaded),
+        Err(problems) => problems,
+    };
+    let first = |problems: &[callgate::config::Diagnostic]| {
+        problems.first().map_or_else(
+            || "it is not valid".to_owned(),
+            |problem| problem.message.clone(),
+        )
+    };
+    for server in servers {
+        let alone = render_config(files, std::slice::from_ref(server), store);
+        if let Err(found) = callgate::config::load(config_path, alone.as_bytes()) {
+            return Err(Failure::server(format!(
+                "server `{}` in {} cannot be imported as it is: {}",
+                server.original,
+                files[server.file].source.path.display(),
+                first(&found)
+            )));
+        }
+    }
+    Err(Failure::new(
+        codes::CONFIG_INVALID,
+        format!(
+            "the config callgate init would write to {} does not load: {}",
+            config_path.display(),
+            first(&problems)
+        ),
+    ))
 }
 
 /// `callgate.lock`, next to the config at `config`.
@@ -1045,8 +1426,9 @@ fn lock_path(config: &Path) -> PathBuf {
 /// server is listed once and its tools pinned as listed, so what was set up
 /// is what is offered. A server that cannot list is named, and its tools
 /// stay quarantined until `callgate tools accept`. A lock already there is
-/// kept: `init` never replaces pins.
-fn write_first_lock(config_path: &Path, config_text: &str, report: &mut Report) {
+/// kept: `init` never replaces pins. `loaded` is the config as written,
+/// loaded before anything was ([`load_rendered`]).
+fn write_first_lock(config_path: &Path, loaded: callgate::config::Loaded, report: &mut Report) {
     let path = lock_path(config_path);
     if path.exists() {
         report.warn(format!(
@@ -1055,20 +1437,7 @@ fn write_first_lock(config_path: &Path, config_text: &str, report: &mut Report) 
         ));
         return;
     }
-    let loaded = match callgate::config::load(config_path, config_text.as_bytes()) {
-        Ok(loaded) => loaded,
-        Err(_) => {
-            report.warn(format!(
-                "no {} written: the config does not load; `callgate check` says why",
-                path.display()
-            ));
-            return;
-        }
-    };
-    let first = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    let first = match crate::runtime::multi_thread() {
         Ok(runtime) => {
             let first = runtime.block_on(callgate::tools::first_lock(loaded));
             runtime.shutdown_background();
@@ -1108,7 +1477,9 @@ fn write_first_lock(config_path: &Path, config_text: &str, report: &mut Report) 
 
 /// The config file as the client entry names it (#178): its canonical
 /// path, once written. A client starts callgate in whatever directory it
-/// runs in, so the entry never depends on one.
+/// runs in, so the entry never depends on one. Directories `init` has yet
+/// to create ([`missing_directories`]) are named under the canonical path
+/// of the one they go in.
 fn entry_config(path: &Path) -> Result<String, Failure> {
     let shown = path.display();
     let Some(name) = path.file_name() else {
@@ -1118,15 +1489,26 @@ fn entry_config(path: &Path) -> Result<String, Failure> {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    let directory = fs::canonicalize(directory)
+    let missing = missing_directories(path);
+    let existing = match missing.first().and_then(|first| first.parent()) {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        Some(_) => Path::new("."),
+        None => directory,
+    };
+    let existing = fs::canonicalize(existing)
         .map_err(|error| Failure::io(format!("cannot write {shown}: {error}")))?;
-    if !directory.is_dir() {
+    if !existing.is_dir() {
         return Err(Failure::io(format!(
             "cannot write {shown}: {} is not a directory",
-            directory.display()
+            existing.display()
         )));
     }
-    let canonical = directory.join(name);
+    let mut canonical = existing;
+    if let Some(first) = missing.first() {
+        let base = first.parent().unwrap_or(Path::new(""));
+        canonical.push(directory.strip_prefix(base).unwrap_or(directory));
+    }
+    let canonical = canonical.join(name);
     canonical.to_str().map(str::to_owned).ok_or_else(|| {
         Failure::io(format!(
             "{} is not valid UTF-8, so a client config cannot name it; pass --config <another file>",
@@ -1210,25 +1592,43 @@ fn secret_names(secrets: &[&Setting]) -> String {
         .iter()
         .filter_map(|setting| match setting {
             Setting::Secret { name, .. } => Some(name.to_string()),
-            Setting::Literal(_) => None,
+            _ => None,
         })
         .collect::<Vec<_>>()
         .join(", ")
 }
 
+/// "read by A and B; " for a file more than one program reads (8111388586),
+/// for the line that names it; nothing for a file one client reads.
+fn readers_note(source: &Source) -> String {
+    if source.readers.len() > 1 {
+        format!("read by {}; ", source.reader_labels())
+    } else {
+        String::new()
+    }
+}
+
+/// The programs that read `source`, as `--json` names them.
+fn reader_flags(source: &Source) -> Vec<&'static str> {
+    source.readers.iter().map(|reader| reader.flag()).collect()
+}
+
 /// Per file and scope, each server with its transport, and which of its
-/// values became secrets and which stayed literal, by name only (#17).
-fn print_plan(files: &[ClientFile], servers: &[Server], report: &mut Report) {
+/// values became secrets and which stayed literal, by name only (#17); then
+/// the servers skipped, and why.
+fn print_plan(files: &[ClientFile], servers: &[Server], skipped: &[Skipped], report: &mut Report) {
     for (index, file) in files.iter().enumerate() {
-        for (_, scope) in &file.places {
+        let source = &file.source;
+        for cut in &file.cuts {
+            let scope = cut.scope;
             report.line(format_args!(
                 "{} ({scope}), {}:",
-                file.client.label(),
-                file.path.display()
+                source.reader_labels(),
+                source.path.display()
             ));
             for server in servers
                 .iter()
-                .filter(|s| s.file == index && s.scope == *scope)
+                .filter(|s| s.file == index && s.scope == scope)
             {
                 let (transport, settings): (&str, Vec<(&str, &Setting)>) = match &server.transport {
                     Transport::Stdio { env, .. } => (
@@ -1257,6 +1657,9 @@ fn print_plan(files: &[ClientFile], servers: &[Server], report: &mut Report) {
                     .iter()
                     .filter_map(|(key, setting)| match setting {
                         Setting::Secret { name, .. } => Some(format!("{key} as {name}")),
+                        Setting::Missing { name, from } => {
+                            Some(format!("{key} as {name} ({})", from.short()))
+                        }
                         Setting::Literal(_) => None,
                     })
                     .collect();
@@ -1281,13 +1684,22 @@ fn print_plan(files: &[ClientFile], servers: &[Server], report: &mut Report) {
                     json!({
                         "name": server.name,
                         "original": server.original,
-                        "client": file.client.flag(),
+                        "client": source.readers[0].flag(),
+                        "clients": reader_flags(source),
                         "scope": scope,
-                        "file": file.path.display().to_string(),
+                        "file": source.path.display().to_string(),
                         "transport": transport,
                         "secrets": settings.iter().filter_map(|(key, setting)| match setting {
                             Setting::Secret { name, .. } => {
                                 Some(json!({"setting": key, "secret": name.to_string()}))
+                            }
+                            Setting::Missing { name, from } => {
+                                let (field, value) = from.json();
+                                Some(json!({
+                                    "setting": key,
+                                    "secret": name.to_string(),
+                                    field: value,
+                                }))
                             }
                             Setting::Literal(_) => None,
                         }).collect::<Vec<_>>(),
@@ -1297,41 +1709,68 @@ fn print_plan(files: &[ClientFile], servers: &[Server], report: &mut Report) {
             }
         }
     }
+    print_skipped(skipped, report);
 }
 
-/// Makes sure every secret is in `store`: stores them in the keychain, or,
-/// for `env` and `file`, says what to add and stops when one is missing,
+/// The servers skipped, and why: a line each, and the document's `skipped`.
+fn print_skipped(skipped: &[Skipped], report: &mut Report) {
+    for skip in skipped {
+        report.line(format_args!(
+            "  {}: skipped, {} ({})",
+            skip.name,
+            skip.reason,
+            skip.path.display()
+        ));
+        report.push(
+            "skipped",
+            json!({
+                "name": skip.name,
+                "client": skip.client,
+                "file": skip.path.display().to_string(),
+                "reason": skip.reason,
+            }),
+        );
+    }
+}
+
+/// The checks of the secrets that only read, made before anything is
+/// written, by the dry run too (8161570990): for `env` and `file`, every
+/// secret must be in `store` already, or this says what to add and stops,
 /// then to run `again`. Those two cannot create the keys `serve` needs for
 /// the config at `config_path` (`config_text`): the journal MAC key once it
 /// refers to a secret, and the approval, resume and result keys once it
 /// can ask or keep suspended runs. So they are checked with them, by the
 /// rule `serve` and `doctor` use (#179; Q5 on #280); the keychain `serve`
 /// writes them to itself.
-/// The names stored, so a later failure can remove them.
-fn store_secrets(
+/// A VS Code input or a goose `env_keys` value (`inputs`, each with what it
+/// is) has no value to store: the store must hold it already, or `init`
+/// says how to add it and stops (answer 2 of 8109468138).
+/// The keychain is read only for those.
+fn check_secrets(
     store: Store,
     config_path: &Path,
     config_text: &str,
     secrets: &[&Setting],
+    inputs: &[(&SecretName, String)],
     again: &str,
-) -> Result<Vec<SecretName>, Failure> {
+) -> Result<(), Failure> {
     let settings = config::secrets_settings(config_text.as_bytes());
     let wanted: Vec<(&SecretName, &SecretString)> = secrets
         .iter()
         .filter_map(|setting| match setting {
             Setting::Secret { name, value } => Some((name, value)),
-            Setting::Literal(_) => None,
+            _ => None,
         })
         .collect();
     let keys = match callgate::config::load(config_path, config_text.as_bytes()) {
         Ok(loaded) => host_keys(&loaded),
         // `init`'s own config always loads; failing that, the journal MAC
         // key, as before Q5.
-        Err(_) if wanted.is_empty() => Vec::new(),
+        Err(_) if wanted.is_empty() && inputs.is_empty() => Vec::new(),
         Err(_) => vec![JOURNAL_MAC],
     };
-    if wanted.is_empty() && keys.is_empty() {
-        return Ok(Vec::new());
+    if wanted.is_empty() && inputs.is_empty() && keys.is_empty() {
+        return Ok(());
     }
     match store {
         Store::Env => {
@@ -1342,11 +1781,17 @@ fn store_secrets(
                 .map(|(name, _)| format!("export {}=…", env_var_name(name)))
                 .collect();
             lines.extend(
+                inputs
+                    .iter()
+                    .filter(|(name, _)| block_on(env.get(name, None)).is_err())
+                    .map(|(name, note)| format!("export {}=…  # {note}", env_var_name(name))),
+            );
+            lines.extend(
                 keys.iter()
                     .filter_map(|key| key_line(Store::Env, Some(&env), *key)),
             );
             if lines.is_empty() {
-                return Ok(Vec::new());
+                return Ok(());
             }
             let mut message = format!(
                 "the `env` store needs these variables; export them (each secret with its \
@@ -1377,13 +1822,22 @@ fn store_secrets(
                 })
                 .map(|(name, _)| FileStore::line(name))
                 .collect();
+            lines.extend(
+                inputs
+                    .iter()
+                    .filter(|(name, _)| {
+                        file.as_ref()
+                            .is_none_or(|file| block_on(file.get(name, None)).is_err())
+                    })
+                    .map(|(name, note)| format!("{}  # {note}", FileStore::line(name))),
+            );
             let reader = file.as_ref().map(|file| file as &dyn SecretStore);
             lines.extend(
                 keys.iter()
                     .filter_map(|key| key_line(Store::File, reader, *key)),
             );
             if lines.is_empty() {
-                return Ok(Vec::new());
+                return Ok(());
             }
             let mut message = format!(
                 "the `file` store needs these lines in {} (each secret with its value from your \
@@ -1397,24 +1851,70 @@ fn store_secrets(
             Err(Failure::new(codes::SECRET_MISSING, message))
         }
         Store::Keychain => {
+            if inputs.is_empty() {
+                return Ok(());
+            }
             let backend = callgate::secrets::open(&settings)
                 .map_err(|error| Failure::new(error.code(), error.to_string()))?;
             let keychain = backend.store();
-            let mut stored = Vec::new();
-            for (name, value) in wanted {
-                let value = SecretString::from(value.expose_secret().to_owned());
-                if let Err(error) = block_on(keychain.put(name, None, value)) {
-                    for name in &stored {
-                        let _ = block_on(keychain.delete(name, None));
-                    }
-                    return Err(Failure::new(error.code(), error.to_string()));
-                }
-                stored.push(name.clone());
+            let absent: Vec<String> = inputs
+                .iter()
+                .filter(|(name, _)| block_on(keychain.get(name, None)).is_err())
+                .map(|(name, note)| format!("callgate secrets set {name}  # {note}"))
+                .collect();
+            if absent.is_empty() {
+                return Ok(());
             }
-            Ok(stored)
+            let mut message = format!(
+                "the keychain needs these secrets, which a client file holds no value for; \
+                 set each, then run `{again}` again:"
+            );
+            for line in absent {
+                let _ = write!(message, "\n  {line}");
+            }
+            Err(Failure::new(codes::SECRET_MISSING, message))
         }
     }
 }
+
+/// Stores the secrets in the keychain, once [`check_secrets`] has passed;
+/// the `env` and `file` stores hold them already. The names stored, so a
+/// later failure can remove them.
+fn store_secrets(
+    store: Store,
+    config_text: &str,
+    secrets: &[&Setting],
+) -> Result<Vec<SecretName>, Failure> {
+    let wanted: Vec<(&SecretName, &SecretString)> = secrets
+        .iter()
+        .filter_map(|setting| match setting {
+            Setting::Secret { name, value } => Some((name, value)),
+            _ => None,
+        })
+        .collect();
+    if store != Store::Keychain || wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let settings = config::secrets_settings(config_text.as_bytes());
+    let backend = callgate::secrets::open(&settings)
+        .map_err(|error| Failure::new(error.code(), error.to_string()))?;
+    let keychain = backend.store();
+    let mut stored = Vec::new();
+    for (name, value) in wanted {
+        let value = SecretString::from(value.expose_secret().to_owned());
+        if let Err(error) = block_on(keychain.put(name, None, value)) {
+            for name in &stored {
+                let _ = block_on(keychain.delete(name, None));
+            }
+            return Err(Failure::new(error.code(), error.to_string()));
+        }
+        stored.push(name.clone());
+    }
+    Ok(stored)
+}
+
+/// What a VS Code input's line says it is.
+const INPUT_NOTE: &str = "a VS Code input: the value you give VS Code when it asks";
 
 /// The line to add for `key`, one of `serve`'s own keys, to `store`
 /// (`env` or `file`, read from `reader`, or `None` when the file does not
@@ -1488,8 +1988,8 @@ fn render_config(files: &[ClientFile], servers: &[Server], store: Store) -> Stri
         let _ = writeln!(
             text,
             "#   {} ({})",
-            file.path.display(),
-            file.client.label()
+            file.source.path.display(),
+            file.source.reader_labels()
         );
     }
     text.push_str(
@@ -1507,7 +2007,12 @@ fn render_config(files: &[ClientFile], servers: &[Server], store: Store) -> Stri
     for server in servers {
         let _ = writeln!(text, "\n[server.{}]", server.name);
         match &server.transport {
-            Transport::Stdio { command, args, env } => {
+            Transport::Stdio {
+                command,
+                args,
+                env,
+                env_inherit,
+            } => {
                 let _ = writeln!(text, "command = {}", toml_string(command));
                 if !args.is_empty() {
                     let items: Vec<String> = args.iter().map(|arg| toml_string(arg)).collect();
@@ -1521,6 +2026,11 @@ fn render_config(files: &[ClientFile], servers: &[Server], store: Store) -> Stri
                         })
                         .collect();
                     let _ = writeln!(text, "env = {{ {} }}", items.join(", "));
+                }
+                if !env_inherit.is_empty() {
+                    let items: Vec<String> =
+                        env_inherit.iter().map(|name| toml_string(name)).collect();
+                    let _ = writeln!(text, "env_inherit = [{}]", items.join(", "));
                 }
             }
             Transport::Http {
@@ -1551,7 +2061,7 @@ fn render_config(files: &[ClientFile], servers: &[Server], store: Store) -> Stri
 
 fn reference(setting: &Setting) -> String {
     match setting {
-        Setting::Secret { name, .. } => format!("secret:{name}"),
+        Setting::Secret { name, .. } | Setting::Missing { name, .. } => format!("secret:{name}"),
         Setting::Literal(value) => value.clone(),
     }
 }
@@ -1582,11 +2092,14 @@ fn toml_string(value: &str) -> String {
 /// reading it and replacing it (another program writes it meanwhile).
 const ATTEMPTS: usize = 5;
 
-/// One `mcpServers` section of a client file: its path of object keys, and
-/// the hash of the value `init` wrote there.
+/// One servers object of a client file: its path of object keys, the hash
+/// of the value `init` wrote there, and the entries `init` took out of it
+/// (none in a version 2 record, whose objects were replaced whole).
+#[derive(Clone)]
 struct Section {
     keys: Vec<String>,
     written: String,
+    removed: BTreeSet<String>,
 }
 
 /// One file `init` changed: where its backup is, and its sections.
@@ -1594,33 +2107,135 @@ struct Changed {
     file: PathBuf,
     backup: PathBuf,
     sections: Vec<Section>,
+    /// How its entries were taken out (version 3); `None` for a version 2
+    /// record (Phase 1), whose sections were replaced whole.
+    splice: Option<Spliced>,
 }
 
-/// Backs up every client file, records the backups for `--undo`, then points
-/// each imported `mcpServers` section at callgate, serving `config`.
-fn rewire(files: &[ClientFile], config: &str, report: &mut Report) -> Result<(), Failure> {
-    rewire_with(files, config, &mut || {}, report)
+/// The format of a file whose entries `init` took out, and the entry it put
+/// in their place.
+struct Spliced {
+    format: Format,
+    entry: Value,
+}
+
+impl Format {
+    fn name(self) -> &'static str {
+        match self {
+            Format::Json => "json",
+            Format::Jsonc => "jsonc",
+            Format::Toml => "toml",
+            Format::Yaml => "yaml",
+        }
+    }
+
+    fn named(name: &str) -> Option<Format> {
+        [Format::Json, Format::Jsonc, Format::Toml, Format::Yaml]
+            .into_iter()
+            .find(|format| format.name() == name)
+    }
+}
+
+/// The entry `init` puts in `source`: this callgate, serving `config`, with
+/// `"type": "stdio"` in VS Code's own files, whose page requires it
+/// (8111972963).
+fn callgate_entry_for(source: &Source, command: &str, config: &str) -> Value {
+    if source.dialect == Dialect::Goose {
+        // The fields goose's `stdio` extension cannot default, and `name`,
+        // so goose writes it back under the same key (8113436632).
+        return json!({
+            "name": formats::ENTRY,
+            "type": "stdio",
+            "enabled": true,
+            "cmd": command,
+            "args": ["serve", "--stdio", "--config", config],
+        });
+    }
+    let mut entry = Map::new();
+    if source.typed_entry() {
+        entry.insert("type".into(), json!("stdio"));
+    }
+    entry.insert("command".into(), json!(command));
+    entry.insert(
+        "args".into(),
+        json!(["serve", "--stdio", "--config", config]),
+    );
+    Value::Object(entry)
+}
+
+/// Backs up every client file, records the backups for `--undo`, then takes
+/// the imported entries out of each and puts its callgate entry in their
+/// place, as [`plan_rewiring`] worked out.
+fn rewire(
+    files: &[ClientFile],
+    rewirings: &[Rewiring],
+    report: &mut Report,
+) -> Result<(), Failure> {
+    rewire_with(files, rewirings, &mut || {}, report)
+}
+
+/// One file's edit, worked out before anything is written.
+struct Rewiring {
+    entry: Value,
+    /// The hashes of its sections as read, which they must still have.
+    imported: Vec<String>,
+    /// Its sections as the edit leaves them.
+    sections: Vec<Section>,
+}
+
+/// Each file's edit, with one callgate entry serving `config`, worked out
+/// and checked on the files as read, so a file the splice cannot edit
+/// exactly stops `init` before it writes anything.
+fn plan_rewiring(files: &[ClientFile], config: &str) -> Result<Vec<Rewiring>, Failure> {
+    let exe = std::env::current_exe()
+        .map_err(|error| Failure::io(format!("cannot find this callgate binary: {error}")))?;
+    let command = exe.display().to_string();
+    let mut rewirings = Vec::new();
+    for file in files {
+        let (path, format) = (&file.source.path, file.source.format);
+        let entry = callgate_entry_for(&file.source, &command, config);
+        let text = formats::rewired(path, format, &file.loaded, &file.cuts, &entry)?;
+        let after = formats::load(path, format, text.as_bytes())?;
+        let hash = |loaded: &Loaded, keys: &[String], removed: &BTreeSet<String>| {
+            formats::section_hash_of(loaded, format, keys, removed).ok_or_else(|| {
+                Failure::client_file(format!(
+                    "cannot find `{}` in {}",
+                    keys.join("."),
+                    path.display()
+                ))
+            })
+        };
+        let mut imported = Vec::new();
+        let mut sections = Vec::new();
+        for cut in &file.cuts {
+            imported.push(hash(&file.loaded, &cut.keys, &cut.removed)?);
+            sections.push(Section {
+                keys: cut.keys.clone(),
+                written: hash(&after, &cut.keys, &cut.removed)?,
+                removed: cut.removed.clone(),
+            });
+        }
+        rewirings.push(Rewiring {
+            entry,
+            imported,
+            sections,
+        });
+    }
+    Ok(rewirings)
 }
 
 /// [`rewire`], running `between` after each edit is computed and before the
 /// file is compared and replaced: where another program's write would land.
 fn rewire_with(
     files: &[ClientFile],
-    config: &str,
+    rewirings: &[Rewiring],
     between: &mut dyn FnMut(),
     report: &mut Report,
 ) -> Result<(), Failure> {
-    let exe = std::env::current_exe()
-        .map_err(|error| Failure::io(format!("cannot find this callgate binary: {error}")))?;
-    let entry = json!({"callgate": {
-        "command": exe.display().to_string(),
-        "args": ["serve", "--stdio", "--config", config],
-    }});
-    let written = section_hash(&entry);
     let stamp = utc_stamp(SystemTime::now());
     let mut changed = Vec::new();
-    for file in files {
-        let backup = backup_path(&file.path, &stamp);
+    for (file, rewiring) in files.iter().zip(rewirings) {
+        let backup = backup_path(&file.source.path, &stamp);
         write_new(&backup, &file.bytes, Some(0o600)).map_err(|error| {
             Failure::file(format!(
                 "cannot write the backup {}: {error}",
@@ -1628,41 +2243,41 @@ fn rewire_with(
             ))
         })?;
         changed.push(Changed {
-            file: file.path.clone(),
+            file: file.source.path.clone(),
             backup,
-            sections: file
-                .places
-                .iter()
-                .map(|(keys, _)| Section {
-                    keys: keys.clone(),
-                    written: written.clone(),
-                })
-                .collect(),
+            sections: rewiring.sections.clone(),
+            splice: Some(Spliced {
+                format: file.source.format,
+                entry: rewiring.entry.clone(),
+            }),
         });
     }
     save_undo(&changed)?;
-    for file in files {
-        // The sections must still hold what was imported; anything else in
-        // the file may have changed, and is kept.
-        let imported: Vec<(Vec<String>, String)> = file
-            .places
-            .iter()
-            .filter_map(|(keys, _)| Some((keys.clone(), section_hash(value_at(&file.json, keys)?))))
-            .collect();
-        rewire_file(&file.path, &imported, &entry, between).map_err(|failure| {
+    for (file, rewiring) in files.iter().zip(rewirings) {
+        rewire_file(
+            &file.source.path,
+            file.source.format,
+            &file.cuts,
+            &rewiring.imported,
+            &rewiring.entry,
+            between,
+        )
+        .map_err(|failure| {
             failure.and("; `callgate init --undo` restores every file changed so far")
         })?;
     }
-    for change in &changed {
+    for (file, change) in files.iter().zip(&changed) {
         report.line(format_args!(
-            "rewired: {} (backup: {})",
+            "rewired: {} ({}backup: {})",
             change.file.display(),
+            readers_note(&file.source),
             change.backup.display()
         ));
         report.push(
             "files",
             json!({
                 "file": change.file.display().to_string(),
+                "clients": reader_flags(&file.source),
                 "backup": change.backup.display().to_string(),
             }),
         );
@@ -1675,11 +2290,14 @@ fn rewire_with(
     Ok(())
 }
 
-/// Points the sections of the file at `path` at `entry`, if they still hold
-/// the `imported` values (by hash).
+/// Takes each cut's entries out of the file at `path` (in `format`) and puts
+/// `entry` in their place, if its sections still hold the `imported` values
+/// (by hash).
 fn rewire_file(
     path: &Path,
-    imported: &[(Vec<String>, String)],
+    format: Format,
+    cuts: &[Cut],
+    imported: &[String],
     entry: &Value,
     between: &mut dyn FnMut(),
 ) -> Result<(), Failure> {
@@ -1687,19 +2305,21 @@ fn rewire_file(
     swap(
         path,
         |bytes| {
-            edit_sections(path, bytes, imported, |_, text, span| {
-                Ok(render_section(text, span, entry))
-            })
-            .map_err(|error| match error {
-                Edit::Changed => Failure::new(
-                    codes::SERVERS_CHANGED,
-                    format!(
-                        "the servers in {shown} changed while callgate init ran, so it was not \
-                         rewired; run `callgate init --undo`, then `callgate init` again"
-                    ),
-                ),
-                Edit::Failed(failure) => failure,
-            })
+            let loaded = formats::load(path, format, bytes)?;
+            for (cut, hash) in cuts.iter().zip(imported) {
+                if formats::section_hash_of(&loaded, format, &cut.keys, &cut.removed).as_ref()
+                    != Some(hash)
+                {
+                    return Err(Failure::new(
+                        codes::SERVERS_CHANGED,
+                        format!(
+                            "the servers in {shown} changed while callgate init ran, so it was \
+                             not rewired; run `callgate init --undo`, then `callgate init` again"
+                        ),
+                    ));
+                }
+            }
+            formats::rewired(path, format, &loaded, cuts, entry).map(String::into_bytes)
         },
         between,
     )
@@ -1783,44 +2403,6 @@ fn splice(text: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
     out
 }
 
-/// `value` as JSON to put at `span` of `text`: on one line where the old
-/// value was on one line, otherwise pretty-printed with the old value's
-/// indentation, so the file keeps its layout.
-fn render_section(text: &str, span: &Range<usize>, value: &Value) -> String {
-    let old = &text[span.clone()];
-    if !old.contains('\n') {
-        return value.to_string();
-    }
-    let leading = |line: &str| -> String {
-        line.chars()
-            .take_while(|c| matches!(c, ' ' | '\t'))
-            .collect()
-    };
-    let line_start = text[..span.start].rfind('\n').map_or(0, |at| at + 1);
-    let indent = leading(&text[line_start..span.start]);
-    let unit = old
-        .lines()
-        .nth(1)
-        .map(leading)
-        .and_then(|inner| inner.strip_prefix(indent.as_str()).map(str::to_owned))
-        .filter(|unit| !unit.is_empty())
-        .unwrap_or_else(|| "  ".to_owned());
-    let pretty = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
-    let lines: Vec<String> = pretty
-        .lines()
-        .enumerate()
-        .map(|(n, line)| {
-            // serde_json indents by two spaces per level, and a line never
-            // starts inside a string.
-            let rest = line.trim_start_matches(' ');
-            let depth = (line.len() - rest.len()) / 2;
-            let outer = if n == 0 { "" } else { indent.as_str() };
-            format!("{outer}{}{rest}", unit.repeat(depth))
-        })
-        .collect();
-    lines.join("\n")
-}
-
 /// The value at `keys` inside `json`.
 fn value_at<'a>(json: &'a Value, keys: &[String]) -> Option<&'a Value> {
     keys.iter().try_fold(json, |value, key| value.get(key))
@@ -1861,135 +2443,17 @@ fn section_hash(value: &Value) -> String {
     }
     let mut text = String::new();
     canonical(value, &mut text);
+    hex_sha256(&text)
+}
+
+/// Lowercase hex SHA-256 of `text`.
+fn hex_sha256(text: &str) -> String {
     Sha256::digest(text.as_bytes())
         .iter()
         .fold(String::with_capacity(64), |mut hex, byte| {
             let _ = write!(hex, "{byte:02x}");
             hex
         })
-}
-
-/// The byte range of the value at `keys` (object keys from the top) in
-/// `text`, which is valid JSON. Of keys that repeat, the last counts, as it
-/// does for the parser.
-fn value_span(text: &str, keys: &[String]) -> Option<Range<usize>> {
-    Scanner { text, at: 0 }.find(keys)
-}
-
-/// Walks valid JSON text without building values.
-struct Scanner<'a> {
-    text: &'a str,
-    at: usize,
-}
-
-impl Scanner<'_> {
-    fn peek(&self) -> Option<u8> {
-        self.text.as_bytes().get(self.at).copied()
-    }
-
-    fn whitespace(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-            self.at += 1;
-        }
-    }
-
-    /// Skips the string that starts here.
-    fn string(&mut self) -> Option<()> {
-        if self.peek()? != b'"' {
-            return None;
-        }
-        self.at += 1;
-        loop {
-            match self.peek()? {
-                b'\\' => self.at += 2,
-                b'"' => {
-                    self.at += 1;
-                    return Some(());
-                }
-                _ => self.at += 1,
-            }
-        }
-    }
-
-    /// Skips the value that starts here, after whitespace, and returns its
-    /// range.
-    fn value(&mut self) -> Option<Range<usize>> {
-        self.whitespace();
-        let start = self.at;
-        match self.peek()? {
-            b'"' => self.string()?,
-            b'{' | b'[' => {
-                let mut depth = 0usize;
-                loop {
-                    match self.peek()? {
-                        b'"' => {
-                            self.string()?;
-                            continue;
-                        }
-                        b'{' | b'[' => depth += 1,
-                        b'}' | b']' => {
-                            depth = depth.checked_sub(1)?;
-                            if depth == 0 {
-                                self.at += 1;
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                    self.at += 1;
-                }
-            }
-            _ => {
-                while !matches!(
-                    self.peek(),
-                    None | Some(b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r')
-                ) {
-                    self.at += 1;
-                }
-            }
-        }
-        Some(start..self.at)
-    }
-
-    /// The range of the value at `keys`, from here.
-    fn find(&mut self, keys: &[String]) -> Option<Range<usize>> {
-        let Some((first, rest)) = keys.split_first() else {
-            return self.value();
-        };
-        self.whitespace();
-        if self.peek()? != b'{' {
-            return None;
-        }
-        self.at += 1;
-        let mut found = None;
-        loop {
-            self.whitespace();
-            match self.peek()? {
-                b'}' => return found,
-                b',' => {
-                    self.at += 1;
-                    continue;
-                }
-                _ => {}
-            }
-            let key_start = self.at;
-            self.string()?;
-            let key: String = serde_json::from_str(&self.text[key_start..self.at]).ok()?;
-            self.whitespace();
-            if self.peek()? != b':' {
-                return None;
-            }
-            self.at += 1;
-            if key == *first {
-                found = Scanner {
-                    text: self.text,
-                    at: self.at,
-                }
-                .find(rest);
-            }
-            self.value()?;
-        }
-    }
 }
 
 fn backup_path(file: &Path, stamp: &str) -> PathBuf {
@@ -2097,21 +2561,33 @@ fn undo_record() -> Option<PathBuf> {
 fn save_undo(changed: &[Changed]) -> Result<(), Failure> {
     let record = undo_record()
         .ok_or_else(|| Failure::io("no user data directory is known to record the backups in"))?;
+    // Version 3 (#17): each file's format and the entry put in, and each
+    // section's removed entries by name. No entry's text: the backup has it,
+    // and an entry can hold a secret.
     let files: Vec<Value> = changed
         .iter()
         .map(|change| {
-            json!({
+            let mut file = json!({
                 "file": change.file.display().to_string(),
                 "backup": change.backup.display().to_string(),
                 "sections": change
                     .sections
                     .iter()
-                    .map(|section| json!({"keys": section.keys, "written": section.written}))
+                    .map(|section| json!({
+                        "keys": section.keys,
+                        "written": section.written,
+                        "removed": section.removed,
+                    }))
                     .collect::<Vec<_>>(),
-            })
+            });
+            if let Some(spliced) = &change.splice {
+                file["format"] = json!(spliced.format.name());
+                file["entry"] = spliced.entry.clone();
+            }
+            file
         })
         .collect();
-    let mut bytes = serde_json::to_vec_pretty(&json!({"version": 2, "files": files}))
+    let mut bytes = serde_json::to_vec_pretty(&json!({"version": 3, "files": files}))
         .map_err(|error| Failure::io(error.to_string()))?;
     bytes.push(b'\n');
     let dir = record.parent().unwrap_or(Path::new("."));
@@ -2132,8 +2608,10 @@ fn save_undo(changed: &[Changed]) -> Result<(), Failure> {
 /// the last import changed, from its backup, and leaves the rest of the file
 /// as it is now. It first checks that every section still holds what `init`
 /// wrote; if one does not (the user or another tool changed the servers),
-/// it changes nothing. Each backup is deleted once its file is restored.
-/// `callgate.toml` stays.
+/// it changes nothing. A file `init` took entries out of gets them back in
+/// their order at the callgate entry's place, or its backup whole when the
+/// file is still byte for byte what `init` wrote. Each backup is deleted
+/// once its file is restored. `callgate.toml` stays.
 fn undo(report: &mut Report) -> Result<(), Failure> {
     report.set("undo", json!(true));
     undo_with(&mut || {}, report)
@@ -2176,21 +2654,14 @@ fn undo_with(between: &mut dyn FnMut(), report: &mut Report) -> Result<(), Failu
     for change in &changed {
         match plan_undo(change)? {
             Some(plan) => plans.push((change, plan)),
-            None => refused.push(format!(
-                "{} (its original is in {})",
-                change.file.display(),
-                change.backup.display()
-            )),
+            None => refused.push(change),
         }
     }
     if !refused.is_empty() {
+        let others: Vec<&Changed> = plans.iter().map(|(change, _)| *change).collect();
         return Err(Failure::new(
             codes::SERVERS_CHANGED,
-            format!(
-                "the servers in {} changed since callgate init (by you or another tool), so \
-                 nothing was restored; copy the servers you want from the backup by hand",
-                refused.join(", ")
-            ),
+            refused_undo(&refused, &others),
         ));
     }
 
@@ -2199,6 +2670,7 @@ fn undo_with(between: &mut dyn FnMut(), report: &mut Report) -> Result<(), Failu
         let restored = match plan {
             Undo::AlreadyOriginal => Ok(()),
             Undo::Restore(originals) => restore(change, &originals, between),
+            Undo::Unsplice(spliced) => unsplice(change, spliced, between),
         };
         match restored {
             Ok(()) => {
@@ -2273,19 +2745,165 @@ fn restore(
     )
 }
 
+/// Why `--undo` restores nothing: the files whose servers changed since
+/// `init`, with their backups. `--undo` restores every file or none, so the
+/// `others` it would have restored are named too, with the way to restore
+/// them: put the changed files' servers back by hand, and `--undo` takes
+/// those as already restored (the architect's read of #718, item 4).
+fn refused_undo(refused: &[&Changed], others: &[&Changed]) -> String {
+    let named: Vec<String> = refused
+        .iter()
+        .map(|change| {
+            format!(
+                "{} (its original is in {})",
+                change.file.display(),
+                change.backup.display()
+            )
+        })
+        .collect();
+    let mut message = format!(
+        "the servers in {} changed since callgate init (by you or another tool), so nothing was \
+         restored",
+        named.join(", ")
+    );
+    if others.is_empty() {
+        message.push_str("; copy the servers you want from the backup by hand");
+        return message;
+    }
+    let files = |changes: &[&Changed]| {
+        changes
+            .iter()
+            .map(|change| change.file.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let one = refused.len() == 1;
+    // goose's entries are compared as written, so pasted back they must be
+    // written as the backup writes them (8174381135, point 3).
+    let goose = refused.iter().any(|change| {
+        change
+            .splice
+            .as_ref()
+            .is_some_and(|spliced| matches!(spliced.format, Format::Yaml))
+    });
+    let _ = write!(
+        message,
+        ": callgate init --undo restores every file or none, so {} {} not restored either. Put \
+         the servers in {} back by hand as {}{}, take the `callgate` entry out, and callgate \
+         init --undo then restores the others; or copy the servers you want from the {} by hand",
+        files(others),
+        if others.len() == 1 { "was" } else { "were" },
+        files(refused),
+        if one {
+            "its backup has them"
+        } else {
+            "their backups have them"
+        },
+        if goose {
+            " (goose's entries are compared as written, so as the backup writes them and in its \
+             order)"
+        } else {
+            ""
+        },
+        if one { "backup" } else { "backups" },
+    );
+    message
+}
+
+/// Puts the entries `init` took out of `change`'s file back from its backup,
+/// if its sections still hold what `init` wrote: the backup whole when the
+/// file is still exactly what `init` made of it, otherwise each run of
+/// entries in its order at the callgate entry's place, so that everything
+/// changed since outside the servers stays (8151063400, point 4).
+fn unsplice(change: &Changed, spliced: &Spliced, between: &mut dyn FnMut()) -> Result<(), Failure> {
+    let format = spliced.format;
+    let backup_bytes = read_bytes(&change.backup)?.ok_or_else(|| {
+        Failure::file(format!("the backup {} is missing", change.backup.display()))
+    })?;
+    let backup = formats::load(&change.backup, format, &backup_bytes)?;
+    let cuts: Vec<Cut> = change
+        .sections
+        .iter()
+        .map(|section| Cut {
+            keys: section.keys.clone(),
+            scope: "",
+            removed: section.removed.clone(),
+        })
+        .collect();
+    // What `init` wrote, made again from the backup: the edit is a function
+    // of the text alone.
+    let rewired = formats::rewired(&change.file, format, &backup, &cuts, &spliced.entry).ok();
+    let changed = |why: &str| {
+        Failure::new(
+            codes::SERVERS_CHANGED,
+            format!(
+                "the servers in {} {why}, so it was not restored; its original is in {}",
+                change.file.display(),
+                change.backup.display()
+            ),
+        )
+    };
+    swap(
+        &change.file,
+        |bytes| {
+            let current = formats::load(&change.file, format, bytes)?;
+            for section in &change.sections {
+                let now =
+                    formats::section_hash_of(&current, format, &section.keys, &section.removed);
+                if now.as_ref() != Some(&section.written) {
+                    return Err(changed("changed while callgate init --undo ran"));
+                }
+            }
+            if rewired
+                .as_deref()
+                .is_some_and(|text| text.as_bytes() == bytes)
+            {
+                return Ok(backup_bytes.clone());
+            }
+            match formats::restored(&change.file, format, &current, &backup, &cuts) {
+                Ok(Some(text)) => Ok(text.into_bytes()),
+                Ok(None) => Err(changed(
+                    "no longer hold callgate's entry as callgate init wrote it",
+                )),
+                // The servers put back would not read as the backup's, or
+                // the file's other values would change (ruling 8182336724
+                // on #718): nothing is written, and the backup is named.
+                Err(failure) => Err(Failure::new(
+                    failure.code,
+                    format!(
+                        "{}: callgate init --undo could not put its servers back without \
+                         changing something else in the file, so it left the file as it is; \
+                         its original is in {}: copy the servers you want from it by hand",
+                        change.file.display(),
+                        change.backup.display()
+                    ),
+                )),
+            }
+        },
+        between,
+    )
+}
+
 /// What `--undo` does to one file.
-enum Undo {
+enum Undo<'a> {
     /// The sections already hold the original servers: `init` stopped before
     /// it rewrote this file.
     AlreadyOriginal,
     /// The sections hold what `init` wrote; put back each original value, as
-    /// its exact text from the backup, in the order of the sections.
+    /// its exact text from the backup, in the order of the sections (a
+    /// version 2 record).
     Restore(Vec<String>),
+    /// The sections hold what `init` wrote; put back the entries it took out
+    /// (a version 3 record).
+    Unsplice(&'a Spliced),
 }
 
 /// What `--undo` would do to `change`'s file, or `None` when its servers
 /// changed since `init` and it must not be touched.
-fn plan_undo(change: &Changed) -> Result<Option<Undo>, Failure> {
+fn plan_undo(change: &Changed) -> Result<Option<Undo<'_>>, Failure> {
+    if let Some(spliced) = &change.splice {
+        return plan_unsplice(change, spliced);
+    }
     let backup = read_bytes(&change.backup)?.ok_or_else(|| {
         Failure::file(format!("the backup {} is missing", change.backup.display()))
     })?;
@@ -2322,11 +2940,47 @@ fn plan_undo(change: &Changed) -> Result<Option<Undo>, Failure> {
     })
 }
 
+/// [`plan_undo`] for a file `init` took entries out of: the sections are
+/// compared by their values, so a file written in another layout since
+/// still undoes, and one whose servers changed does not.
+fn plan_unsplice<'a>(change: &Changed, spliced: &'a Spliced) -> Result<Option<Undo<'a>>, Failure> {
+    let format = spliced.format;
+    let backup = read_bytes(&change.backup)?.ok_or_else(|| {
+        Failure::file(format!("the backup {} is missing", change.backup.display()))
+    })?;
+    let backup = formats::load(&change.backup, format, &backup)?;
+    let target = fs::canonicalize(&change.file).unwrap_or_else(|_| change.file.clone());
+    let Some(current) = read_bytes(&target)? else {
+        return Ok(None);
+    };
+    let current = formats::load(&change.file, format, &current)?;
+    let (mut written, mut original) = (true, true);
+    for section in &change.sections {
+        let now = formats::section_hash_of(&current, format, &section.keys, &section.removed);
+        let before = formats::section_hash_of(&backup, format, &section.keys, &section.removed);
+        written &= now.as_ref() == Some(&section.written);
+        original &= now.is_some() && now == before;
+    }
+    Ok(if written {
+        Some(Undo::Unsplice(spliced))
+    } else if original {
+        Some(Undo::AlreadyOriginal)
+    } else {
+        None
+    })
+}
+
+/// The record `save_undo` wrote: version 3, or version 2 from Phase 1.
 fn parse_undo(bytes: &[u8]) -> Option<Vec<Changed>> {
     let record: Value = serde_json::from_slice(bytes).ok()?;
-    if record.get("version")? != &json!(2) {
+    let version = record.get("version")?;
+    let spliced = if version == &json!(3) {
+        true
+    } else if version == &json!(2) {
+        false
+    } else {
         return None;
-    }
+    };
     record
         .get("files")?
         .as_array()?
@@ -2345,13 +2999,30 @@ fn parse_undo(bytes: &[u8]) -> Option<Vec<Changed>> {
                             .map(|key| key.as_str().map(str::to_owned))
                             .collect::<Option<Vec<_>>>()?,
                         written: section.get("written")?.as_str()?.to_owned(),
+                        removed: match section.get("removed") {
+                            None if !spliced => BTreeSet::new(),
+                            removed => removed?
+                                .as_array()?
+                                .iter()
+                                .map(|name| name.as_str().map(str::to_owned))
+                                .collect::<Option<_>>()?,
+                        },
                     })
                 })
                 .collect::<Option<Vec<_>>>()?;
+            let splice = if spliced {
+                Some(Spliced {
+                    format: Format::named(entry.get("format")?.as_str()?)?,
+                    entry: entry.get("entry")?.clone(),
+                })
+            } else {
+                None
+            };
             Some(Changed {
                 file: PathBuf::from(entry.get("file")?.as_str()?),
                 backup: PathBuf::from(entry.get("backup")?.as_str()?),
                 sections,
+                splice,
             })
         })
         .collect()
@@ -2360,6 +3031,59 @@ fn parse_undo(bytes: &[u8]) -> Option<Vec<Changed>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `init --help` with its lines joined, as a reader takes it.
+    fn init_help() -> String {
+        crate::INIT_HELP
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// #762, criterion 2: `init --help` names the files of every client
+    /// `--client` takes, as "<client> (<files>)". A client the flag takes and
+    /// the help does not name fails here.
+    #[test]
+    fn dx_001_init_help_names_the_files_of_every_client_the_flag_takes() {
+        let command = crate::cli();
+        let init = command.find_subcommand("init").expect("init");
+        let flag = init
+            .get_arguments()
+            .find(|arg| arg.get_id() == "client")
+            .expect("--client");
+        let taken = flag.get_possible_values();
+        assert!(!taken.is_empty(), "--client takes no value");
+        let help = init_help();
+        let missing: Vec<&str> = taken
+            .iter()
+            .map(|value| {
+                Client::parse(value.get_name())
+                    .unwrap_or_else(|| panic!("--client {} is no client", value.get_name()))
+            })
+            .filter(|client| !help.contains(&format!("{} (", client.label())))
+            .map(Client::label)
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "init --help names no files of {missing:?}"
+        );
+    }
+
+    /// #762, criterion 1: the help says that a goose `env_keys` entry becomes
+    /// a secret the store must already hold, as it says of a VS Code input.
+    #[test]
+    fn dx_001_init_help_says_a_goose_env_keys_entry_is_a_secret_the_store_must_hold() {
+        let help = init_help();
+        let said = help.split(". ").any(|sentence| {
+            sentence.contains("goose")
+                && sentence.contains("env_keys")
+                && sentence.contains("becomes a secret the store must")
+        });
+        assert!(
+            said,
+            "init --help does not say what becomes of goose's env_keys: {help}"
+        );
+    }
 
     #[test]
     fn con_002_server_names_follow_the_rule_and_collisions_get_a_suffix() {
@@ -2553,6 +3277,56 @@ mod tests {
         json!({"callgate": {"command": "/bin/callgate", "args": ["serve", "--stdio"]}})
     }
 
+    /// The cuts that take every entry out of `CLIENT`'s two sections, and
+    /// the sections' hashes as read.
+    fn cuts_of(text: &str) -> (Vec<Cut>, Vec<String>) {
+        let json: Value = serde_json::from_str(text).expect("json");
+        sections_of(text)
+            .into_iter()
+            .map(|(keys, hash)| {
+                let removed = value_at(&json, &keys)
+                    .and_then(Value::as_object)
+                    .expect("an object")
+                    .keys()
+                    .cloned()
+                    .collect();
+                let cut = Cut {
+                    keys,
+                    scope: "user scope",
+                    removed,
+                };
+                (cut, hash)
+            })
+            .unzip()
+    }
+
+    /// Rewires the file at `path` from `CLIENT` as `init` does now.
+    fn rewire_client(path: &Path, between: &mut dyn FnMut()) -> Result<(), Failure> {
+        let (cuts, imported) = cuts_of(CLIENT);
+        rewire_file(
+            path,
+            Format::Json,
+            &cuts,
+            &imported,
+            &entry()["callgate"],
+            between,
+        )
+    }
+
+    /// Rewires the file at `path` from `CLIENT` as Phase 1's `init` did,
+    /// replacing each section whole, for the version 2 undo.
+    fn rewire_v2(path: &Path) {
+        let edited = edit_sections(
+            path,
+            CLIENT.as_bytes(),
+            &sections_of(CLIENT),
+            |_, text, span| Ok(callgate::client_files::render_value(text, span, &entry())),
+        )
+        .ok()
+        .expect("edited");
+        fs::write(path, edited).expect("write");
+    }
+
     fn sections_of(text: &str) -> Vec<(Vec<String>, String)> {
         let json: Value = serde_json::from_str(text).expect("json");
         [
@@ -2591,7 +3365,7 @@ mod tests {
             path,
             CLIENT.as_bytes(),
             &sections_of(CLIENT),
-            |_, text, span| Ok(render_section(text, span, &entry())),
+            |_, text, span| Ok(callgate::client_files::render_value(text, span, &entry())),
         )
         .ok()
         .expect("edited");
@@ -2624,7 +3398,6 @@ mod tests {
     #[test]
     fn con_002_a_concurrent_write_elsewhere_in_the_file_is_kept() {
         let (_dir, path) = client(CLIENT);
-        let imported = sections_of(CLIENT);
         let mut writes = 0;
         let mut client_writes = || {
             if writes == 0 {
@@ -2638,7 +3411,7 @@ mod tests {
             writes += 1;
         };
 
-        rewire_file(&path, &imported, &entry(), &mut client_writes).expect("rewired");
+        rewire_client(&path, &mut client_writes).expect("rewired");
 
         assert_eq!(writes, 2, "the edit ran again on the fresh content");
         let json: Value = serde_json::from_slice(&fs::read(&path).expect("read")).expect("json");
@@ -2652,12 +3425,10 @@ mod tests {
     #[test]
     fn con_002_a_concurrent_change_to_the_servers_stops_the_rewrite() {
         let (_dir, path) = client(CLIENT);
-        let imported = sections_of(CLIENT);
         let changed = CLIENT.replace("db-mcp", "db-mcp-2");
         let mut client_writes = || fs::write(&path, &changed).expect("write");
 
-        let failure = rewire_file(&path, &imported, &entry(), &mut client_writes)
-            .expect_err("the servers changed");
+        let failure = rewire_client(&path, &mut client_writes).expect_err("the servers changed");
 
         assert!(
             failure.message.contains("changed while callgate init ran"),
@@ -2671,7 +3442,6 @@ mod tests {
     #[test]
     fn con_002_a_file_that_keeps_changing_is_left_alone() {
         let (_dir, path) = client(CLIENT);
-        let imported = sections_of(CLIENT);
         let mut n = 0;
         let mut client_writes = || {
             n += 1;
@@ -2679,8 +3449,7 @@ mod tests {
             fs::write(&path, text).expect("write");
         };
 
-        let failure =
-            rewire_file(&path, &imported, &entry(), &mut client_writes).expect_err("never settles");
+        let failure = rewire_client(&path, &mut client_writes).expect_err("never settles");
 
         assert_eq!(n, ATTEMPTS);
         assert!(
@@ -2700,7 +3469,7 @@ mod tests {
         let (dir, path) = client(CLIENT);
         let backup = dir.path().join("backup.json");
         fs::write(&backup, CLIENT).expect("backup");
-        rewire_file(&path, &sections_of(CLIENT), &entry(), &mut || {}).expect("rewired");
+        rewire_v2(&path);
         let later = fs::read_to_string(&path)
             .expect("read")
             .replace("\"numStartups\": 3", "\"numStartups\": 9");
@@ -2713,8 +3482,10 @@ mod tests {
                 .map(|(keys, _)| Section {
                     keys,
                     written: section_hash(&entry()),
+                    removed: BTreeSet::new(),
                 })
                 .collect(),
+            splice: None,
         };
 
         let Some(Undo::Restore(originals)) = plan_undo(&change).expect("plan") else {
@@ -2733,7 +3504,7 @@ mod tests {
         let (dir, path) = client(CLIENT);
         let backup = dir.path().join("backup.json");
         fs::write(&backup, CLIENT).expect("backup");
-        rewire_file(&path, &sections_of(CLIENT), &entry(), &mut || {}).expect("rewired");
+        rewire_v2(&path);
         let edited =
             fs::read_to_string(&path)
                 .expect("read")
@@ -2747,8 +3518,10 @@ mod tests {
                 .map(|(keys, _)| Section {
                     keys,
                     written: section_hash(&entry()),
+                    removed: BTreeSet::new(),
                 })
                 .collect(),
+            splice: None,
         };
 
         assert!(plan_undo(&change).expect("plan").is_none());

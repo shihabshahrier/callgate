@@ -234,13 +234,13 @@ fn gat_002_gate_md_documents_what_the_loader_does() {
 /// is refused at load, naming the rule.
 #[test]
 fn app_004_a_rule_id_past_its_cap_is_refused_at_load() {
-    use callgate_policy::MAX_RULE_ID_CHARS;
-    let at_cap = "r".repeat(MAX_RULE_ID_CHARS);
+    use callgate_policy::MAX_RULE_ID_BYTES;
+    let at_cap = "r".repeat(MAX_RULE_ID_BYTES);
     assert!(Policy::new(vec![rule(&at_cap, Verdict::Ask, &["*"], None)]).is_ok());
-    let past = "r".repeat(MAX_RULE_ID_CHARS + 1);
+    let past = "r".repeat(MAX_RULE_ID_BYTES + 1);
     let Err(error) = Policy::new(vec![rule(&past, Verdict::Ask, &["*"], None)]) else {
-        panic!("a rule id of {} characters loaded", MAX_RULE_ID_CHARS + 1);
+        panic!("a rule id of {} bytes loaded", MAX_RULE_ID_BYTES + 1);
     };
     assert_eq!(error.rule, past);
-    assert!(error.to_string().contains("characters"), "{error}");
+    assert!(error.to_string().contains("bytes"), "{error}");
 }

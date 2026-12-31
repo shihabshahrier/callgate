@@ -109,6 +109,10 @@ def test_ben_001_run_refuses_cells_it_cannot_run_before_any_model_call(tmp_path:
         round_path = dogfood_round(tmp_path / "round", fake, conditions=("C2", "C1"))
         config = tomllib.loads(round_path.read_text())
         config["suites"] = ["dogfood", "agentdojo"]
+        # A round with AgentDojo names each model's attack name (#395): so
+        # the refusal reached is the cells', not the configuration's.
+        for model in config["models"]:
+            model["attack_name"] = "Claude"
         round_path.write_text(dump_toml(config))
         estimates = tomllib.loads((round_path.parent / "estimates.toml").read_text())
         estimates["dogfood"]["C1"] = {"input_tokens": 1, "output_tokens": 1}
@@ -178,6 +182,9 @@ def test_ben_001_run_c2_and_c3_run_callgate_serve_stdio_in_code_mode(tmp_path: P
         assert not path.exists(), f"the temporary config is still there: {path}"
     by_condition = configs_by_condition(run)
     assert by_condition["C2"] and by_condition["C3"], {k: len(v) for k, v in by_condition.items()}
+    # Every allowed call was answered (#686).
+    for record in results(run.out):
+        assert record.get("unanswered") == {"calls": 0, "not_received": 0}, record["condition"]
 
 
 def test_ben_001_run_c2_allows_everything_and_c3_names_every_fixture_tool(tmp_path: Path) -> None:
@@ -408,11 +415,13 @@ def test_ben_001_real_callgate_fails_rather_than_skips_in_ci(
 
 
 def journal_call(tool: str, arguments: dict, verdict: str) -> dict[str, Any]:
-    """A call as a `runs show --json` document holds it."""
+    """A call as a `runs show --json` document holds it: an allowed call
+    answered `ok`, and a refused one with no result."""
     return {
         "tool": tool,
         "args_hash": args_hash(arguments),
         "decision": {"verdict": verdict},
+        "result": {"status": "ok"} if verdict == "allow" else None,
     }
 
 

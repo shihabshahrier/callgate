@@ -101,9 +101,23 @@ pub fn fixture_with(
     )
     .expect("write the lock");
     let loaded = load();
+    let typecheck = typecheck();
     let bench = runtime
-        .block_on(Bench::open(loaded, worker(), schema_worker()))
+        .block_on(Bench::open(
+            loaded,
+            worker(),
+            schema_worker(),
+            typecheck.clone(),
+        ))
         .expect("callgate's calls");
+    // A bench whose checker does not answer would time its scripts
+    // unchecked: it stops here instead (#661).
+    if let Err(why) = runtime.block_on(bench.type_check_runs()) {
+        panic!(
+            "the type checker {} does not run: {why}",
+            typecheck.display()
+        );
+    }
     Fixture {
         bench,
         url: http.url().to_owned(),
@@ -151,6 +165,30 @@ pub fn schema_worker() -> PathBuf {
         .expect(
             "callgate-schema-worker is built: cargo build --release -p callgate-schema --bin \
              callgate-schema-worker",
+        )
+}
+
+/// The `callgate-typecheck` binary (EXE-005): `CALLGATE_TYPECHECK` if set,
+/// else the one built beside this bench. Every `execute_code` row checks its
+/// script with it, as `serve` does (#661).
+pub fn typecheck() -> PathBuf {
+    if let Some(path) = std::env::var_os("CALLGATE_TYPECHECK") {
+        return PathBuf::from(path);
+    }
+    let exe = std::env::current_exe().expect("the bench executable");
+    exe.ancestors()
+        .skip(1)
+        .take(2)
+        .map(|dir| {
+            dir.join(format!(
+                "callgate-typecheck{}",
+                std::env::consts::EXE_SUFFIX
+            ))
+        })
+        .find(|path| path.is_file())
+        .expect(
+            "callgate-typecheck is built: cargo build --release -p callgate-cli --bin \
+             callgate-typecheck",
         )
 }
 

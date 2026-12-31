@@ -163,6 +163,11 @@ if argv[:2] == ["image", "inspect"]:
 if argv[:2] == ["network", "inspect"]:
     print(json.dumps([{"IPAM": {"Config": [{"Subnet": "172.17.0.0/16"}]}}]))
     sys.exit(0)
+# The listings an attempt makes before it creates anything (D6 of the
+# architect's review of #395): nothing carries its label, so it removes
+# nothing.
+if argv[:1] == ["ps"] or (argv[:2] == ["network", "ls"] and "--filter" in argv):
+    sys.exit(0)
 if argv[:2] == ["network", "ls"]:
     print("bridge-id")
     sys.exit(0)
@@ -176,7 +181,7 @@ if argv[:2] == ["run", "-d"]:
     sys.exit(0)
 if argv[:1] != ["run"]:
     sys.exit(125)
-valued = {"--network", "--cap-drop", "--security-opt", "--pids-limit", "--memory",
+valued = {"--network", "--cap-drop", "--security-opt", "--pids-limit", "--memory", "--cpus",
           "--user", "--mount", "--label", "--name", "-e", "--entrypoint"}
 mounts, i = {}, 1
 while i < len(argv) and argv[i].startswith("-"):
@@ -445,6 +450,7 @@ def _kill_left(state: Path) -> None:
 # ---- criterion 1: a grader that never returns --------------------------------------------
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 @pytest.mark.parametrize(
     "slow_start_s",
     [0.0, LIMIT_S + 2],
@@ -509,6 +515,7 @@ def test_ben_002_a_grader_that_never_returns_ends_its_attempt_within_its_limit(
 # ---- criterion 3: what the child gets ----------------------------------------------------
 
 
+@pytest.mark.serial  # #532: holds a time bound
 @pytest.mark.parametrize("suite", [MCPMARK, UNIVERSE])
 def test_ben_002_a_graders_child_gets_no_model_key_and_no_judge_key(
     tmp_path: Path, suite: str
@@ -541,6 +548,7 @@ def test_ben_002_a_graders_child_gets_no_model_key_and_no_judge_key(
 # ---- criterion 5: a grader that raises, a child that dies --------------------------------
 
 
+@pytest.mark.serial  # #532: holds a time bound
 @pytest.mark.parametrize(
     ("suite", "behaviour", "last_output"),
     [
@@ -563,6 +571,7 @@ def test_ben_002_a_grader_that_raises_or_dies_is_a_harness_error_with_its_last_o
     assert record["success"]["passed"] is False
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_002_an_mcpmark_verify_that_raises_is_a_graded_fail(tmp_path: Path) -> None:
     # A `verify.py` is a script whose exit status is its verdict: an uncaught
     # exception fails the task, as `run_script` says today, and is not a
@@ -575,6 +584,7 @@ def test_ben_002_an_mcpmark_verify_that_raises_is_a_graded_fail(tmp_path: Path) 
     assert record["success"]["passed"] is False
 
 
+@pytest.mark.serial  # #532: holds a time bound
 @pytest.mark.parametrize("suite", [MCPMARK, UNIVERSE])
 def test_ben_002_a_graders_last_line_leaves_no_key_of_the_run_in_its_record(
     tmp_path: Path, suite: str

@@ -73,6 +73,7 @@ impl From<GrantsError> for Failure {
         let code = match error.code {
             "journal_missing" => code::JOURNAL_MISSING,
             "unknown_grant" => code::UNKNOWN_GRANT,
+            "store_newer" => code::STORE_NEWER,
             _ => code::IO_ERROR,
         };
         Failure {
@@ -86,10 +87,7 @@ impl From<GrantsError> for Failure {
 pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
     let (name, sub) = args.subcommand().expect("clap requires a subcommand");
     let what = format!("callgate grants {name}");
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
+    let runtime = match crate::runtime::current_thread() {
         Ok(runtime) => runtime,
         Err(error) => {
             return fail(

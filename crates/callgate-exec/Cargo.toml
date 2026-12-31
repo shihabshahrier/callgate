@@ -12,6 +12,10 @@ readme = "README.md"
 include = ["src/**/*", "README.md", "LICENSE", "NOTICE", "licenses/*"]
 
 [dependencies]
+# The rule by which a macOS kernel release gets the workers' address-space
+# limit (#584), which `doctor` and `check` read, and the release itself: the
+# workers' own code, so host and worker go by one function.
+callgate-confine.workspace = true
 callgate-gate.workspace = true
 callgate-proto.workspace = true
 # Tool arguments and results, and probe reports.
@@ -20,6 +24,9 @@ serde_json.workspace = true
 # sequence"), removed with the worker.
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "process", "rt", "sync", "time", "macros"] }
+# A full registry of the children the exit's kill reads is said once, at
+# `warn` (#385).
+tracing.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # Signal numbers: SIGSYS (a seccomp kill) and SIGXCPU (RLIMIT_CPU).
@@ -48,7 +55,9 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "time"] }
 
 [target.'cfg(unix)'.dev-dependencies]
-rustix.workspace = true
+# `net`: the I8 network probes' own calls made unconfined, to know what the
+# kernel gives this user before any sandbox (#620, condition 3).
+rustix = { workspace = true, features = ["net"] }
 
 [lints]
 workspace = true

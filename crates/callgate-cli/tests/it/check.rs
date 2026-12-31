@@ -115,9 +115,9 @@ fn dx_001_check_does_not_resolve_secrets() {
 command = "github-mcp-server"
 env     = { GITHUB_TOKEN = "secret:github-readonly", OTHER = "secret:not-set-anywhere" }
 
-[server.admax]
-url  = "https://admax.example/mcp"
-auth = "secret:admax-ops"
+[server.ads]
+url  = "https://ads.example/mcp"
+auth = "secret:ads-ops"
 "#,
     );
 
@@ -1520,7 +1520,22 @@ fn exe_003_check_accepts_limits_from_1_to_the_hard_maxima() {
         "[execute.limits]\nwall_ms = 600000\ncpu_ms = 600000\nmemory_mb = 4096\noutput_kb = 1024\nrecursion = 10000\n",
         "[execute.limits]\nwall_ms = 1\ncpu_ms = 1\nmemory_mb = 1\noutput_kb = 1\nrecursion = 1\n",
     ] {
-        assert_valid(&check_text(&config_with(body)), "callgate.toml");
+        let run = check_text(&config_with(body));
+        if cfg!(target_os = "linux") {
+            assert_valid(&run, "callgate.toml");
+        } else {
+            // CPU time is limited on Linux only, and `check` says so (#601).
+            let line = 1 + config_with(body)
+                .lines()
+                .position(|line| line.starts_with("cpu_ms"))
+                .expect("a cpu_ms line");
+            let line = u32::try_from(line).expect("a line");
+            assert_valid_with_warnings_saying(
+                &run,
+                "callgate.toml",
+                &[("callgate.toml", line, "cpu_ms")],
+            );
+        }
     }
 }
 
@@ -1715,7 +1730,7 @@ fn dx_001_check_reads_at_most_the_size_limit() {
     // memory. The address-space limit keeps a failing implementation from
     // eating the machine's memory before the timeout kills it.
     let dir = tempfile::tempdir().expect("temporary directory");
-    let mut command = assert_cmd::Command::new("/bin/sh");
+    let mut command = std::process::Command::new("/bin/sh");
     command.args([
         "-c",
         r#"ulimit -v 4194304 && exec "$0" check /dev/zero"#,
@@ -2768,4 +2783,116 @@ fn dx_001_check_names_the_presets_it_loaded() {
         "{}",
         text.stderr
     );
+}
+
+/// #407 (the architect's ruling, 8071758161): what a plan request repeats on
+/// every site has a cap, each an error that names the key and the limit. At
+/// the cap a config loads; past it, or with a control character, it does not.
+#[test]
+fn app_001_check_caps_server_names_reasons_and_rule_ids() {
+    let server = |name: &str| format!("version = 1\n\n[server.{name}]\ncommand = \"g\"\n");
+    let rule = |id: &str, reason: &str| {
+        format!(
+            "version = 1\n\n[server.shop]\ncommand = \"g\"\n\n[[rule]]\nid = {}\n\
+             tools = [\"shop.*\"]\nverdict = \"deny\"\nreason = {}\n",
+            toml_basic(id),
+            toml_basic(reason)
+        )
+    };
+    let label = |name: &str| {
+        format!(
+            "version = 1\n\n[server.shop]\ncommand = \"g\"\n\n[[label]]\n\
+             tools = [\"shop.*\"]\nadd = [{}]\n",
+            toml_basic(name)
+        )
+    };
+    let mut wrong = Vec::new();
+    for (name, config) in [
+        ("a server name of 64", server(&"s".repeat(64))),
+        ("a reason of 256 ASCII", rule("r", &"x".repeat(256))),
+        (
+            "a reason of 256 bytes in 64 emoji",
+            rule("r", &"😀".repeat(64)),
+        ),
+        ("a rule id of 64 ASCII", rule(&"r".repeat(64), "No.")),
+        (
+            "a rule id of 64 bytes in 16 emoji",
+            rule(&"😀".repeat(16), "No."),
+        ),
+        (
+            "a label name of 32",
+            format!(
+                "{}\n[label_kinds]\nsources = [{}]\n",
+                label(&"l".repeat(32)),
+                toml_basic(&"l".repeat(32))
+            ),
+        ),
+    ] {
+        let run = check_text(&config);
+        if run.code != Some(0) {
+            wrong.push(format!("{name} was refused:\n{}", run.stderr));
+        }
+    }
+    for (name, config, says) in [
+        (
+            "a server name of 65",
+            server(&"s".repeat(65)),
+            ["server name", "64 characters"],
+        ),
+        (
+            "a reason of 257 ASCII",
+            rule("r", &"x".repeat(257)),
+            ["`reason`", "256 bytes"],
+        ),
+        (
+            "a reason of 65 emoji, 260 bytes",
+            rule("r", &"😀".repeat(65)),
+            ["`reason`", "256 bytes"],
+        ),
+        (
+            "a reason with a line break",
+            rule("r", "One line.\nAnother."),
+            ["`reason`", "control character"],
+        ),
+        (
+            "a reason with C1's CSI",
+            rule("r", "One\u{9b}2J"),
+            ["`reason`", "control character"],
+        ),
+        (
+            "a rule id of 65 ASCII",
+            rule(&"r".repeat(65), "No."),
+            ["rule id", "64 bytes"],
+        ),
+        (
+            "a rule id of 17 emoji, 68 bytes",
+            rule(&"😀".repeat(17), "No."),
+            ["rule id", "64 bytes"],
+        ),
+        (
+            "a rule id with a tab",
+            rule("r\tq", "No."),
+            ["rule id", "control character"],
+        ),
+        // Held already, by the name's own form: at most 32 of `a` to `z`,
+        // digits, `_` and `-`.
+        (
+            "a label name of 33",
+            label(&"l".repeat(33)),
+            ["label name", "31 lowercase"],
+        ),
+        (
+            "a label name with a tab",
+            label("l\tq"),
+            ["label name", "31 lowercase"],
+        ),
+    ] {
+        let run = check_text(&config);
+        if run.code != Some(1) {
+            wrong.push(format!("{name} loaded"));
+        } else if !says.iter().all(|part| run.stderr.contains(part)) {
+            wrong.push(format!("{name} does not say {says:?}:\n{}", run.stderr));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

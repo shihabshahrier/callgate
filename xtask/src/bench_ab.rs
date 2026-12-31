@@ -54,6 +54,9 @@ pub(crate) fn build(root: &Path, out: &Path) -> ExitCode {
 fn build_into(root: &Path, out: &Path) -> Result<(), String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let schema = root.join("crates/callgate-schema").is_dir();
+    // The type checker (EXE-005), at a commit that has it: the benches then
+    // check each script as `serve` does (#661).
+    let typecheck = root.join("crates/callgate-typecheck").is_dir();
     let mut workers = Command::new(&cargo);
     workers.current_dir(root).args([
         "build",
@@ -64,6 +67,9 @@ fn build_into(root: &Path, out: &Path) -> Result<(), String> {
         "--bin",
         "callgate-worker",
     ]);
+    if typecheck {
+        workers.args(["--bin", "callgate-typecheck"]);
+    }
     if schema {
         workers.args(["-p", "callgate-schema", "--bin", "callgate-schema-worker"]);
     }
@@ -103,6 +109,9 @@ fn build_into(root: &Path, out: &Path) -> Result<(), String> {
     let mut names = vec!["callgate-worker"];
     if schema {
         names.push("callgate-schema-worker");
+    }
+    if typecheck {
+        names.push("callgate-typecheck");
     }
     for name in names {
         let name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
@@ -259,6 +268,10 @@ fn one(build: &Path, samples: &Path) -> Result<Figures, String> {
         "callgate-schema-worker{}",
         std::env::consts::EXE_SUFFIX
     ));
+    let typecheck = build.join(format!(
+        "callgate-typecheck{}",
+        std::env::consts::EXE_SUFFIX
+    ));
     for (bench, filter) in [
         ("gate_overhead", "gate_overhead/(mock_alone|calls_call)$"),
         ("tier0_latency", "tier0_latency/"),
@@ -271,6 +284,9 @@ fn one(build: &Path, samples: &Path) -> Result<Figures, String> {
             .env("CRITERION_HOME", samples.join("criterion"));
         if schema_worker.is_file() {
             command.env("CALLGATE_SCHEMA_WORKER", &schema_worker);
+        }
+        if typecheck.is_file() {
+            command.env("CALLGATE_TYPECHECK", &typecheck);
         }
         let status = command
             .stdout(std::process::Stdio::null())

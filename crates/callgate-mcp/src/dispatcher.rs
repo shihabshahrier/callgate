@@ -54,6 +54,33 @@ pub struct Answer {
     pub round_trip: Duration,
     /// The tools, as listed (for `callgate doctor`'s pin check, CON-004).
     pub listed: Vec<rmcp::model::Tool>,
+    /// How long the server says the listing may be kept (CON-005).
+    pub ttl: TtlHint,
+    /// What it declares that callgate does not pass on, among
+    /// [`NOT_PASSED_ON`], in that order (#381): `serve` answers no
+    /// resource, prompt or completion method, and drops a server's
+    /// notifications of them.
+    pub not_passed_on: Vec<&'static str>,
+}
+
+/// The capabilities a server can declare that callgate does not pass on to
+/// its clients, in the order `callgate doctor` names them (#381, the
+/// architect's ruling 8110163100): every byte a server sends the model
+/// passes the gate as a tool result, and these would not.
+pub const NOT_PASSED_ON: [&str; 3] = ["resources", "prompts", "completions"];
+
+/// The ones of [`NOT_PASSED_ON`] that `capabilities` declares, in order.
+fn not_passed_on(capabilities: &rmcp::model::ServerCapabilities) -> Vec<&'static str> {
+    let declared = [
+        capabilities.resources.is_some(),
+        capabilities.prompts.is_some(),
+        capabilities.completions.is_some(),
+    ];
+    NOT_PASSED_ON
+        .into_iter()
+        .zip(declared)
+        .filter_map(|(name, declared)| declared.then_some(name))
+        .collect()
 }
 
 /// Sends permitted tool calls to downstream servers, and lists their tools.
@@ -79,6 +106,9 @@ struct Inner {
     servers: HashMap<String, Server>,
     health_interval_ms: AtomicU64,
     health_checks_started: AtomicBool,
+    /// The health checks' loop's end, once it has started and ended: `true`
+    /// when it panicked (#385, row 10a).
+    health_checks_ended: Arc<tokio::sync::watch::Sender<Option<bool>>>,
     /// Progress notifications dropped over the rate or a full queue (#19).
     progress_dropped: AtomicU64,
     /// This dispatcher, as the owner of its stdio servers' process groups.
@@ -130,6 +160,7 @@ impl Dispatcher {
                 servers: map,
                 health_interval_ms: AtomicU64::new(millis(DEFAULT_HEALTH_INTERVAL)),
                 health_checks_started: AtomicBool::new(false),
+                health_checks_ended: Arc::new(tokio::sync::watch::channel(None).0),
                 progress_dropped: AtomicU64::new(0),
                 owner: crate::group::owner(),
                 drains: TaskTracker::new(),
@@ -521,24 +552,31 @@ impl Dispatcher {
 
     /// Starts `server` if it is not running and lists its tools, as
     /// `callgate doctor` checks it (DX-005): the protocol revision its
-    /// connection negotiated, how many tools it offers, and how long the
-    /// listing took. Each step is bounded by the server's timeout.
+    /// connection negotiated, how many tools it offers, how long the
+    /// listing took, and what it declares that callgate does not pass on
+    /// (#381). Each step is bounded by the server's timeout.
     pub async fn probe(&self, name: &str) -> Result<Answer, DispatchError> {
         let server = self.server(name)?;
-        let revision = {
+        let (revision, not_passed_on) = {
             let lease = self.lease(server).await?;
-            lease
-                .peer
-                .peer_info()
-                .and_then(|info| Revision::of(&info.protocol_version))
+            let info = lease.peer.peer_info();
+            (
+                info.as_ref()
+                    .and_then(|info| Revision::of(&info.protocol_version)),
+                info.as_ref()
+                    .map(|info| not_passed_on(&info.capabilities))
+                    .unwrap_or_default(),
+            )
         };
         let began = std::time::Instant::now();
-        let listed = self.list_tools(name).await?;
+        let Listed { tools, ttl, .. } = self.listing(name).await?;
         Ok(Answer {
             revision,
-            tools: listed.len(),
+            tools: tools.len(),
             round_trip: began.elapsed(),
-            listed,
+            listed: tools,
+            ttl,
+            not_passed_on,
         })
     }
 
@@ -633,13 +671,36 @@ impl Dispatcher {
         {
             return;
         }
-        tokio::spawn(health_checks(Arc::downgrade(&self.inner)));
+        let checks = tokio::spawn(health_checks(Arc::downgrade(&self.inner)));
+        let ended = Arc::clone(&self.inner.health_checks_ended);
+        tokio::spawn(async move {
+            let panicked = match checks.await {
+                Ok(()) => false,
+                Err(joined) => joined.is_panic(),
+            };
+            ended.send_replace(Some(panicked));
+        });
+    }
+
+    /// The health checks' loop's end: pending until it has started (with
+    /// the first server's lease) and ended; `true` when it panicked. A
+    /// member of `serve`'s set (#385, row 10a). Once the dispatcher is gone
+    /// it resolves as ended, not panicked.
+    pub fn health_checks_ended(&self) -> impl Future<Output = bool> + Send + 'static {
+        let mut ended = self.inner.health_checks_ended.subscribe();
+        async move {
+            match ended.wait_for(Option::is_some).await {
+                Ok(ended) => ended.unwrap_or(false),
+                Err(_) => false,
+            }
+        }
     }
 }
 
 /// Every interval, checks each running stdio server, until the dispatcher
 /// is dropped.
 async fn health_checks(inner: Weak<Inner>) {
+    crate::test_hooks::panic_member_if_asked("health-checks");
     loop {
         let Some(interval) = inner
             .upgrade()
@@ -647,25 +708,51 @@ async fn health_checks(inner: Weak<Inner>) {
         else {
             return;
         };
+        let interval = crate::test_hooks::health_interval().unwrap_or(interval);
         tokio::time::sleep(interval).await;
         let Some(dispatcher) = inner.upgrade() else {
             return;
         };
         // In parallel, so one hung server does not delay the others' checks.
         let mut checks = JoinSet::new();
+        let mut names = std::collections::HashMap::new();
         for (name, server) in &dispatcher.servers {
             if server.is_stdio() && server.is_running().await {
                 let dispatcher = Arc::clone(&dispatcher);
                 let name = name.clone();
-                checks.spawn(async move {
-                    if let Some(server) = dispatcher.servers.get(&name) {
+                let checked = name.clone();
+                let task = checks.spawn(async move {
+                    crate::test_hooks::panic_first_check_if_asked();
+                    if let Some(server) = dispatcher.servers.get(&checked) {
                         server.health(dispatcher.redactor().as_deref()).await;
                     }
                 });
+                names.insert(task.id(), name);
             }
         }
         drop(dispatcher);
-        while checks.join_next().await.is_some() {}
+        // A check that panicked is recovered on purpose, not silently
+        // (#385, row 10b): logged with its server's name, only whether it
+        // panicked (#43), and counted as failed, so its server stops and the
+        // next lease starts it again.
+        while let Some(joined) = checks.join_next_with_id().await {
+            let Err(failed) = joined else {
+                continue;
+            };
+            let Some(name) = names.get(&failed.id()) else {
+                continue;
+            };
+            let reason = format!(
+                "the health check: {}",
+                callgate_proto::text::join_error_text(failed.is_panic())
+            );
+            tracing::warn!(server = %name, reason, "a health check ended");
+            if let Some(inner) = inner.upgrade()
+                && let Some(server) = inner.servers.get(name)
+            {
+                server.check_failed(&reason).await;
+            }
+        }
     }
 }
 
@@ -1837,9 +1924,21 @@ mod tests {
                 let dispatcher = Arc::clone(&dispatcher);
                 tokio::spawn(async move { dispatcher.list_tools("svc").await.map(|_| ()) })
             };
-            // Odd rounds let the start reach the server's state first.
-            if round % 2 == 1 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+            // Odd rounds: the racing start has started the server before
+            // the shutdown begins, so it holds the server's state (its
+            // handshake) or has finished, and the shutdown must stop what
+            // it started. Even rounds stay the open race (the tester's read
+            // of #388 at `5b14537c`, point 2).
+            let won = round % 2 == 1;
+            if won {
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                while mock.pids().len() == before {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "round {round}: the racing start did not start the server in 30 s"
+                    );
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
             }
             dispatcher.shutdown().await;
             let raced = racing.await.expect("the racing start");
@@ -1849,6 +1948,14 @@ mod tests {
             if mock.pids().len() == before {
                 let error = raced.expect_err("served with no server started");
                 assert_eq!(error.code(), "stopping", "round {round}: {error}");
+            }
+            if won {
+                let started: Vec<u32> = mock.pids().into_iter().skip(before).collect();
+                assert!(
+                    !started.is_empty() && started.iter().all(|pid| !still_runs(*pid)),
+                    "round {round}: the server the racing start started runs after the \
+                     shutdown: {started:?}"
+                );
             }
             let running: Vec<u32> = mock
                 .pids()

@@ -1,27 +1,35 @@
 """The binaries ``callgate serve`` needs, in one place (#420).
 
-``serve`` runs scripts in ``callgate-worker`` and, since #372, compiles and
-checks every tool schema in ``callgate-schema-worker``; it does not start
-without them. It finds each beside the ``callgate`` executable (or at
-``CALLGATE_WORKER`` and ``CALLGATE_SCHEMA_WORKER``, which the harnesses never
-pass on: they give ``serve`` an environment of their own). So a harness
-that runs ``CALLGATE_BIN`` needs the other two beside it, and the runner,
-the escape suite and the security suites' attempts take them from here.
+``serve`` runs scripts in ``callgate-worker``; since #372 it compiles and
+checks every tool schema in ``callgate-schema-worker``, and it does not start
+without them; since EXE-005 (#251) it checks each script with
+``callgate-typecheck``, and without it scripts run unchecked (fail open). It
+finds each beside the ``callgate`` executable (or at ``CALLGATE_WORKER``,
+``CALLGATE_SCHEMA_WORKER`` and ``CALLGATE_TYPECHECK``, which the harnesses
+never pass on: they give ``serve`` an environment of their own). So a
+harness that runs ``CALLGATE_BIN`` needs the other three beside it, and the
+runner, the escape suite and the security suites' attempts take them from
+here: a round that ran three would measure another system (#661).
 """
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import os
+import shutil
+from dataclasses import dataclass
 from pathlib import Path
 
 # `callgate` first: the one `CALLGATE_BIN` names.
-SERVE_BINARIES = ("callgate", "callgate-worker", "callgate-schema-worker")
+# The same four as `xtask/src/package.rs`'s `BINARIES`, which a test holds.
+SERVE_BINARIES = ("callgate", "callgate-worker", "callgate-schema-worker", "callgate-typecheck")
 
-# What builds all three, from the repository's root.
+# What builds all four, from the repository's root.
 BUILD_LINE = (
     "cargo build --release --locked -p callgate-cli -p callgate-schema"
     " --bin callgate --bin callgate-worker --bin callgate-schema-worker"
+    " --bin callgate-typecheck"
 )
 
 
@@ -35,6 +43,10 @@ def beside(callgate: Path) -> dict[str, Path]:
     }
 
 
+class HeldLink(OSError):
+    """A held file that is a link: the round would run whatever it leads to."""
+
+
 def not_runnable(binaries: dict[str, Path]) -> list[str]:
     """Each of ``binaries`` that is not an executable file, one line each."""
     return [
@@ -42,6 +54,59 @@ def not_runnable(binaries: dict[str, Path]) -> list[str]:
         for path in binaries.values()
         if not path.is_file() or not os.access(path, os.X_OK)
     ]
+
+
+@dataclass(frozen=True)
+class Held:
+    """A binary the round holds (ruling 4 of the architect's full review of
+    #395): where, its SHA-256 there, and ``"link"`` or ``"copy"``."""
+
+    path: Path
+    sha256: str
+    how: str
+
+
+def hold(callgate: Path, directory: Path) -> dict[str, Held]:
+    """Each binary ``serve`` needs beside ``callgate``, held for a round in
+    ``directory``, which must not exist: hard-linked, so that a rebuild,
+    which replaces the original path with a new file, leaves the round the
+    bytes it hashed; copied, read and execute only, only when a link cannot
+    be made (another filesystem, ``EPERM``). ``directory`` is made 0555 once
+    they are in. Each is hashed where it is held, and the round runs it from
+    there. A binary named through a link is held as the file it leads to:
+    callgate finds its workers beside its resolved executable, so a held
+    link would run the originals (item 3 of the architect's second comment
+    of the delta read of #395). ``HeldLink`` when one is a link all the
+    same."""
+    directory.mkdir(parents=True)
+    held: dict[str, Held] = {}
+    for name, source in beside(callgate).items():
+        target = directory / name
+        source = source.resolve()
+        try:
+            os.link(source, target)
+            how = "link"
+        except OSError:
+            shutil.copyfile(source, target)
+            target.chmod(0o555)
+            how = "copy"
+        if target.is_symlink():
+            raise HeldLink(f"{name} is held as a link, at {target}: the round would not run it")
+        held[name] = Held(target, hashlib.sha256(target.read_bytes()).hexdigest(), how)
+    directory.chmod(0o555)
+    return held
+
+
+# What a callgate built with `unmeasured-prompts` says of itself, and no other
+# build holds: the words `cargo xtask package` refuses a binary by (#703).
+PROMPT_ROUNDS_MARK = b"this is a build for prompt rounds"
+
+
+def takes_unmeasured_prompts(callgate: Path) -> bool:
+    """Whether ``callgate`` was built to run prompt variants that are not
+    measured (the cargo feature ``unmeasured-prompts``), which nothing we
+    ship is."""
+    return PROMPT_ROUNDS_MARK in callgate.read_bytes()
 
 
 # The build profiles a timed run says it measured (#445).

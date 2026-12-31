@@ -12,7 +12,7 @@ rust-version = "1.99"
 [workspace.dependencies]
 # Workspace crates. Dependency direction (docs/architecture/overview.md):
 # proto <- policy <- gate <- (catalog, journal, secrets, exec, mcp) <- callgate <- cli.
-# The worker depends only on proto.
+# The worker depends only on proto and confine; so does the type checker.
 callgate = { path = "crates/callgate", version = "0.0.1" }
 callgate-catalog = { path = "crates/callgate-catalog", version = "0.0.1" }
 callgate-confine = { path = "crates/callgate-confine", version = "0.0.1" }
@@ -24,6 +24,7 @@ callgate-policy = { path = "crates/callgate-policy", version = "0.0.1" }
 callgate-proto = { path = "crates/callgate-proto", version = "0.0.1" }
 callgate-schema = { path = "crates/callgate-schema", version = "0.0.1" }
 callgate-secrets = { path = "crates/callgate-secrets", version = "0.0.1" }
+callgate-typecheck = { path = "crates/callgate-typecheck", version = "0.0.1" }
 callgate-worker = { path = "crates/callgate-worker", version = "0.0.1" }
 
 # External crates. Each one arrives with the feature that needs it.
@@ -82,6 +83,10 @@ regex-syntax = { version = "0.8.11", default-features = false, features = ["std"
 # proc-macro2's span locations. Both already in the tree through derives.
 syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "visit"] }
 proc-macro2 = { version = "1.0.107", default-features = false, features = ["span-locations"] }
+# `xtask site` (DX-003, #693): the built site's HTML read for its references,
+# policy and anchors (the tokenizer only), and the staged pages' links.
+html5ever = { version = "0.40.1", default-features = false }
+pulldown-cmark = { version = "0.13.6", default-features = false }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 futures-util = { version = "0.3.34", default-features = false }
 # Chunks of an HTTP body or SSE stream, bounded per message (#170). Already in
@@ -111,7 +116,15 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std", "registry", "fmt", "ansi", "env-filter"] }
 clap = "4.6.7"
 toml = { version = "1.1.8", default-features = false, features = ["std", "parse"] }
+# The spans of the server entries in Codex's config.toml, for `callgate init`
+# (CON-002, #17): the lexer and parser under `toml`, already in the lock file.
+toml_parser = { version = "1.1.5", default-features = false, features = ["std"] }
+# The events and spans of goose's config.yaml, for `callgate init` (CON-002,
+# #17): the parser under the tests' `saphyr`, already in the lock file
+# (MIT OR Apache-2.0). The loader, `saphyr`, stays test-only (8166093952).
+saphyr-parser = { version = "0.5.0", default-features = false }
 # Protected paths compare NFKC-folded text (#297, the ruling on #309).
+unicode-ident = "1.0.27"
 unicode-normalization = "0.1.26"
 
 # The Tier 0 Python interpreter in the worker (EXE-002; runtime.md, ADR-006).
@@ -120,9 +133,25 @@ unicode-normalization = "0.1.26"
 # checker and the runtime must agree on semantics. 1.5.0's checker built
 # only against salsa 0.28.2, which has RUSTSEC-2026-0308 (a use-after-free);
 # 1.7.0's builds against 0.28.5, the fixed release. A Monty upgrade moves
-# monty, monty-types, monty-alloc and the ruff pins below together (ADR-013).
+# monty, monty-types, monty-alloc, monty-type-checking, the salsa pins and
+# the ruff pins below together (ADR-013).
 monty = { version = "=1.7.0", default-features = false }
 monty-types = { version = "=1.7.0", default-features = false }
+# EXE-005's type checker (`callgate-typecheck`; #228): `ty`, as Monty embeds
+# it, at Monty's version, with its typeshed built in.
+monty-type-checking = { version = "=1.7.0", default-features = false }
+# `monty-type-checking` 1.7.0 asks for salsa 0.28.5, but its `ty` 0.0.21
+# does not build against 0.28.6 (`cycle_initial` takes a fourth argument),
+# so the three salsa crates are pinned at 0.28.5 for the checker alone.
+# 0.28.5 is the first release without RUSTSEC-2026-0308.
+salsa = { version = "=0.28.5", default-features = false }
+salsa-macros = "=0.28.5"
+salsa-macro-rules = "=0.28.5"
+# A stack of a named size on a confined process's main thread, allocated
+# before it is confined: the worker's (#495) and the type checker's (ruling
+# 8044945570 on #251). Already in the lockfile, through the parser's
+# `stacker` feature.
+stacker = "0.1.25"
 # Integers of any size between JSON and the interpreter (the worker).
 num-bigint = "0.4.8"
 # The worker's global allocator, so Monty's memory limit holds (EXE-003).
@@ -142,6 +171,9 @@ criterion = { version = "0.8.2", default-features = false, features = ["cargo_be
 insta = "1.49.0"
 proptest = "1.12.0"
 rstest = "0.28.0"
+# CON-002 (#17): the tests read goose's `config.yaml` back after `init`
+# rewires it. A maintained YAML 1.2 parser (MIT OR Apache-2.0).
+saphyr = { version = "0.5.0", default-features = false }
 # Python's parser, pinned to the version Monty uses (ADR-013): the catalog's
 # tests check that generated stubs parse and define what they should
 # (TYP-001), and the plan extractor parses scripts with it (APP-001).
@@ -156,6 +188,9 @@ ruff_text_size = "=0.0.21"
 # inherits only stdin, stdout and stderr (EXE-002). Already in the lockfile.
 rustix = { version = "1.1.6", default-features = false, features = ["std"] }
 tempfile = "3.27.0"
+# The container image's CA roots (#692): Mozilla's, as data. Already in the lock
+# through rustls-platform-verifier; no shipped binary links it.
+webpki-root-certs = "1.0.11"
 # OpenAI's o200k_base, only to check that 20 `signature` lines fit in 1,000
 # tokens (DIS-002, #23); the product never depends on a tokenizer.
 tiktoken-rs = "0.12.1"

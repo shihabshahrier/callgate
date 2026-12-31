@@ -9,9 +9,20 @@
 # 0.9.150; the feature has been stable in use since 0.9.59.
 experimental = ["setup-scripts"]
 
+# The compile-fail tests (`trybuild`) each run a cargo build, in one build
+# directory that they lock: side by side, each waits for the others' builds
+# while its own time runs. One at a time, a test's time is its own build's
+# (#635).
+[test-groups]
+compile-fail = { max-threads = 1 }
+
 [profile.default]
 # Flaky tests are fixed or quarantined, not retried (docs/engineering/testing.md).
 retries = 0
+
+[[profile.default.overrides]]
+filter = 'test(/^compile_fail::/)'
+test-group = "compile-fail"
 
 [profile.ci]
 fail-fast = false
@@ -24,38 +35,69 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 # EXE-003's pool test runs 1,000 violations, each killing a worker that the
 # pool replaces: the count is the point, a pool that survives one kill but
 # leaks on the thousandth. Alone it takes about 3 minutes at the box's load,
-# so with the rest of the run it can pass 5; it gets 15 (#267). Every other
-# test keeps the 5-minute kill.
+# so with the rest of the run it can pass 5; it gets 15 (#267). Every test but
+# this one and the compile-fail tests below keeps the 5-minute kill.
 [[profile.ci.overrides]]
 filter = 'test(=redteam::limits::exe_003_pool_survives_1000_violations)'
 slow-timeout = { period = "60s", terminate-after = 15 }
 
+# The compile-fail tests build a crate and its dependencies from nothing.
+# Measured alone, one after another, with two build jobs on the shared machine
+# (#635): the slowest took between 113 s and 1,291 s for the same build. The
+# kill is that largest time plus half, 1,937 s, in whole minutes.
+[[profile.ci.overrides]]
+filter = 'test(/^compile_fail::/)'
+slow-timeout = { period = "60s", terminate-after = 33 }
+
 [profile.ci.junit]
 path = "junit.xml"
+
+# #534: a CI test shard runs the build job's archive on another runner, with
+# no setup script (they run cargo build). The archive carries what the setup
+# scripts build, beside the test binaries, where the tests look for them.
+[profile.ci.archive]
+include = [
+    { path = "debug/mock-mcp-server", relative-to = "target", on-missing = "error" },
+    { path = "debug/fake-worker", relative-to = "target", on-missing = "error" },
+    { path = "debug/outside-group", relative-to = "target", on-missing = "error" },
+    { path = "debug/refuse-sockets", relative-to = "target", on-missing = "error" },
+    { path = "debug/callgate-worker", relative-to = "target", on-missing = "error" },
+    { path = "debug/callgate-schema-worker", relative-to = "target", on-missing = "error" },
+    { path = "debug/callgate-typecheck", relative-to = "target", on-missing = "error" },
+]
+
+[profile.release-depth]
+# The plan's and the worker's depth and token tests (#567, criterion 5), for
+# `cargo nextest run --release --profile release-depth` in ci.yml's
+# release-depth job and in the nightly: the stack a parse needs differs by
+# profile, and the test job builds debug only.
+default-filter = '(package(callgate-catalog) & test(/^plan::(depth_tests|token_tests)::/)) | (package(callgate-worker) & test(/^gather::tests::exe_003_/))'
+slow-timeout = { period = "60s", terminate-after = 10 }
 
 [profile.redteam]
 # Red-team tests only: every test in a module named `redteam`
 # (docs/engineering/testing.md). Run with `cargo nextest run --profile redteam`.
 default-filter = 'test(/(^|::)redteam::/)'
 
-# Builds the testkit's `mock-mcp-server`, `fake-worker` and `outside-group` before the tests
+# Builds the testkit's `mock-mcp-server`, `fake-worker`, `outside-group` and `refuse-sockets` before the tests
 # of any crate that uses the testkit, so no test runs cargo itself and none starts a stale
 # binary (`callgate_testkit::stdio::mock_server_path`).
 [scripts.setup.mock-server]
-command = "cargo build --quiet --locked -p callgate-testkit --bin mock-mcp-server --bin fake-worker --bin outside-group"
+command = "cargo build --quiet --locked -p callgate-testkit --bin mock-mcp-server --bin fake-worker --bin outside-group --bin refuse-sockets"
 
 [[profile.default.scripts]]
 filter = "rdeps(callgate-testkit)"
 setup = "mock-server"
 
-# Builds `callgate-worker` and `callgate-schema-worker` before the tests of any
-# crate that starts workers (EXE-002, #347), for the same reasons: no test runs
+# Builds `callgate-worker`, `callgate-schema-worker` and `callgate-typecheck`
+# before the tests of any crate that starts workers (EXE-002, #347; the
+# checker for the benches' rows, #661), for the same reasons: no test runs
 # cargo, none starts a stale worker (`worker_path` and `schema_worker_path` in
 # crates/callgate-exec/tests/it/support.rs). The script worker is
 # `callgate-cli`'s, beside `callgate` (#112); the schema worker is
 # `callgate-schema`'s, the only crate that links `jsonschema`.
 [scripts.setup.worker]
-command = "cargo build --quiet --locked -p callgate-cli -p callgate-schema --bin callgate-worker --bin callgate-schema-worker"
+command = "cargo build --quiet --locked -p callgate-cli -p callgate-schema --bin callgate-worker --bin callgate-schema-worker --bin callgate-typecheck"
 
 [[profile.default.scripts]]
 filter = "rdeps(callgate-exec)"

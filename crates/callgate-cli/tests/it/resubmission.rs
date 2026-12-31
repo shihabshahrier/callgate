@@ -635,6 +635,41 @@ async fn app_006_a_resubmission_after_a_restart_finds_the_stored_run() {
     assert_eq!(setup.runs().await.len(), 1, "a second run started");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_589_a_joining_call_claims_a_dead_holders_run_at_once() {
+    // #589, criterion 2 and case 4 of the tester's list: `serve` A is killed
+    // (SIGKILL) while the first call waits live, and the request is
+    // approved. After a restart the same script, sent again in its
+    // conversation, joins the stored run, and A's lock ended with A: the
+    // call claims the run at once and runs it. The call made before the ask
+    // is not made again, the refund is made once, and there is one run.
+    let setup = Setup::new("5m");
+    let (child, client) = setup.serve().await;
+    let peer = client.peer().clone();
+    let lost = tokio::spawn(async move {
+        let _ = peer
+            .call_tool(params("execute_code", json!({"code": SCRIPT}), Some("c1")))
+            .await;
+    });
+    let pending = setup.wait_pending(1).await;
+    kill(child, client).await;
+    let _ = lost.await;
+    crate::support::until_let_go(setup.path(), &pending[0].1).await;
+    setup.approve(&pending[0].0).await;
+
+    let (child, client) = setup.serve().await;
+    let joined = submit(&setup, &client, Some("c1"), SCRIPT).await;
+    stop(child, client).await;
+    assert!(output(&joined).contains("done"), "{joined}");
+    assert_eq!(
+        setup.called("ping"),
+        1,
+        "the call before the ask was made again"
+    );
+    assert_eq!(setup.called("refund"), 1, "the refund");
+    assert_eq!(setup.runs().await.len(), 1, "a second run started");
+}
+
 // --- criteria 4 and 5: what is not joined --------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1996,7 +2031,8 @@ async fn app_006_a_refusal_after_sixteen_finished_runs_is_kept_for_its_script() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_006_a_run_ended_for_a_missing_request_is_never_run_again() {
-    // M2: c1's run R waits and its request row is then gone. The first
+    // M2: c1's run R waits and its request row is then gone, once `serve`
+    // has started (its start's sweep ends such a run, #462). The first
     // resubmission claims R, then ends it with `journal_error`, and runs
     // nothing; the second starts R2. `resume_run R` answers R's kept
     // answer, that `journal_error`, and makes no call. It does so again
@@ -2008,6 +2044,8 @@ async fn app_006_a_run_ended_for_a_missing_request_is_never_run_again() {
     let (child, client) = setup.serve().await;
     let (run, requests) = pending_run(&submit(&setup, &client, Some("c1"), SCRIPT).await);
     stop(child, client).await;
+
+    let (child, client) = setup.serve().await;
     assert_eq!(
         edit_store(
             setup.path(),
@@ -2017,8 +2055,6 @@ async fn app_006_a_run_ended_for_a_missing_request_is_never_run_again() {
         .await,
         1
     );
-
-    let (child, client) = setup.serve().await;
     let ended = submit(&setup, &client, Some("c1"), SCRIPT).await;
     let again = submit(&setup, &client, Some("c1"), SCRIPT).await;
     let calls = (setup.called("ping"), setup.called("refund"));
@@ -2433,6 +2469,213 @@ async fn app_001_an_approved_plan_wait_runs_its_script_once_by_resume_run() {
     assert_ne!(new_run, run, "a finished run was joined: {anew}");
     assert_ne!(new_requests, requests, "{anew}");
     assert_eq!(made(&setup), (1, 1), "the new script ran before its plan");
+}
+
+/// [`PLANNED`], holding 300 MiB before its calls: more than 256 MiB and less
+/// than 512.
+const PLANNED_HOLDING_300_MIB: &str = "x = 'a' * (300 * 1024 * 1024)\n\
+                                       svc.ping()\nsvc.refund(order='o-1')\n\
+                                       print(len(x))\nprint('done')\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_resumed_plan_wait_keeps_the_memory_limit_it_started_with() {
+    // #584, the ruling 8130567338 on the reviewer's finding 1: a run stored
+    // while it waits for its plan keeps the memory limit it started with
+    // (data.md). It is stored under `memory_mb = 512`, the config is lowered
+    // to 256, the plan is approved, and `resume_run` runs the script once on
+    // a worker for 512: it holds 300 MiB, so neither a worker started for 256
+    // nor the run under 256 could finish it.
+    tokio::time::timeout(Duration::from_secs(240), async {
+        let setup = Setup::with("0s", "[execute.limits]\nmemory_mb = 512\n");
+        let (child, client) = setup.serve().await;
+        let (run, requests) =
+            pending_run(&send(&client, Some("c1"), PLANNED_HOLDING_300_MIB).await);
+        stop(child, client).await;
+        setup.write_config(
+            "[\"terminal\"]",
+            "0s",
+            "[execute.limits]\nmemory_mb = 256\n",
+        );
+        setup.approve(&requests[0]).await;
+        let (child, client) = setup.serve().await;
+        let resumed = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+        stop(child, client).await;
+        ran(&resumed, &run);
+        assert!(output(&resumed).contains("314572800"), "{resumed}");
+        assert_eq!(made(&setup), (1, 1), "the script's calls, once each");
+    })
+    .await
+    .expect("the test ran past its limit");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_an_approved_plan_wait_whose_read_passes_its_bound_ends_nothing_and_runs_once_later()
+ {
+    // #567: approved, the stored wait's `resume_run` reads its plan again
+    // in a slot, which the test stage `plan_read` holds past the type
+    // check's bound (10 s). Nothing ends and no worker runs: its claimer
+    // has journaled and counted the plan's answer, stores its records,
+    // ends its claim at once and answers `run_resuming` with
+    // `retry_after_ms` 0 (the architect's ruling 8102432248). Released, the
+    // same `resume_run` claims the run again at once and runs the script
+    // once, under the plan, to its end; the journal holds the plan's answer
+    // once.
+    let setup = Setup::new("0s");
+    let stages = setup.path().join("stages");
+    std::fs::create_dir_all(&stages).expect("the stages' directory");
+    let release = stages.join("plan_read-release");
+    let hold = format!("hold:plan_read:{}", stages.display());
+    let (child, client) = setup.serve_with(&[("CALLGATE_TEST_STORE", &hold)]).await;
+    // The script's own read goes through; the resume's is held.
+    std::fs::write(&release, b"").expect("release");
+    let (run, requests) = pending_run(&send(&client, Some("c1"), PLANNED).await);
+    setup.approve(&requests[0]).await;
+    std::fs::remove_file(&release).expect("hold the next read");
+    let refused = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    let before = made(&setup);
+    std::fs::write(&release, b"").expect("release");
+    let resumed = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&refused), "run_resuming", "{refused}");
+    assert_eq!(
+        refused["structuredContent"]["details"]["retry_after_ms"],
+        json!(0),
+        "{refused}"
+    );
+    assert!(
+        refused
+            .to_string()
+            .contains("its script could not be read again in time"),
+        "{refused}"
+    );
+    assert_eq!(before, (0, 0), "a worker ran before its plan was read");
+    ran(&resumed, &run);
+    assert_eq!(made(&setup), (1, 1), "the script ran twice");
+    assert_eq!(
+        refunds_allowed_by(setup.path(), &run).await,
+        [json!("plan")]
+    );
+    let approvals = crate::support::journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.run_id == run && e.kind == callgate_journal::EntryKind::Approval)
+        .count();
+    assert_eq!(approvals, 1, "the plan's answer is journaled once");
+}
+
+/// The bytes process `pid` maps now (`VmSize`).
+#[cfg(target_os = "linux")]
+fn mapped_bytes(pid: u32) -> u64 {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("serve's status");
+    let kib: u64 = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmSize:"))
+        .expect("VmSize")
+        .trim()
+        .trim_end_matches(" kB")
+        .trim()
+        .parse()
+        .expect("kB");
+    kib << 10
+}
+
+/// Process `pid`'s soft limit on its address space, as `/proc` gives it:
+/// a number of bytes, or `unlimited`.
+#[cfg(target_os = "linux")]
+fn address_space_limit(pid: u32) -> String {
+    let limits = std::fs::read_to_string(format!("/proc/{pid}/limits")).expect("serve's limits");
+    limits
+        .lines()
+        .find_map(|line| line.strip_prefix("Max address space"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .expect("the address space's soft limit")
+        .to_owned()
+}
+
+/// Sets process `pid`'s soft limit on its address space to `soft` (bytes,
+/// or `unlimited`). The hard limit stays as it is.
+#[cfg(target_os = "linux")]
+fn limit_address_space(pid: u32, soft: &str) {
+    let status = std::process::Command::new("prlimit")
+        .arg(format!("--pid={pid}"))
+        .arg(format!("--as={soft}:"))
+        .status()
+        .expect("prlimit");
+    assert!(status.success(), "prlimit --as={soft}: {status}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_an_approved_plan_whose_second_read_cannot_start_its_thread_keeps_its_approval() {
+    // #567, finding 2 of the second read of #580 (8110535021), and the
+    // architect's ruling 8110750378: approved, the stored wait's
+    // `resume_run` reads its plan again, on a thread of
+    // `callgate_proto::STACK_BYTES` that cannot start, because `serve`'s
+    // address space is held to what it maps now and half that stack more.
+    // A read that did not start is "not read", never a script error: the
+    // script and its plan did not change, so nothing ends, no worker
+    // runs, the person's approval stays, and the call is answered
+    // `run_resuming` with a retry, logged once at error level. With the
+    // hold lifted, the same `resume_run` runs the script once, under the
+    // plan, to its end; the journal holds the plan's answer once.
+    let setup = Setup::new("0s");
+    let log = setup.path().join("serve.log");
+    let mut child = setup
+        .command(&["serve", "--stdio"])
+        // One allocator arena, so that new arenas do not take the room the
+        // hold leaves (glibc).
+        .env("MALLOC_ARENA_MAX", "1")
+        .stdin(Stdio::piped())
+        .stderr(std::fs::File::create(&log).expect("log file"))
+        .spawn()
+        .expect("start callgate serve");
+    let transport =
+        IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
+            child.stdout.take().expect("stdout"),
+            child.stdin.take().expect("stdin"),
+        ));
+    let client = tokio::time::timeout(
+        LIMIT,
+        rmcp::serve_client_with_lifecycle((), transport, Revision::V2026_07_28.lifecycle()),
+    )
+    .await
+    .expect("handshake in time")
+    .expect("handshake with callgate serve --stdio");
+    let pid = child.id().expect("serve's pid");
+    let (run, requests) = pending_run(&send(&client, Some("c1"), PLANNED).await);
+    setup.approve(&requests[0]).await;
+    let room = (callgate_proto::STACK_BYTES / 2) as u64;
+    let unheld = address_space_limit(pid);
+    limit_address_space(pid, &(mapped_bytes(pid) + room).to_string());
+    let refused = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    let before = made(&setup);
+    let held_log = std::fs::read_to_string(&log).expect("log");
+    limit_address_space(pid, &unheld);
+    let resumed = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&refused), "run_resuming", "{refused}");
+    assert!(
+        refused["structuredContent"]["details"]["retry_after_ms"].is_u64(),
+        "no retry: {refused}"
+    );
+    assert_eq!(before, (0, 0), "a worker ran before its plan was read");
+    let errors: Vec<&str> = held_log
+        .lines()
+        .filter(|line| line.contains("ERROR"))
+        .collect();
+    assert_eq!(errors.len(), 1, "logged once at error level: {held_log}");
+    ran(&resumed, &run);
+    assert_eq!(made(&setup), (1, 1), "the script ran twice");
+    assert_eq!(
+        refunds_allowed_by(setup.path(), &run).await,
+        [json!("plan")]
+    );
+    let approvals = crate::support::journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.run_id == run && e.kind == callgate_journal::EntryKind::Approval)
+        .count();
+    assert_eq!(approvals, 1, "the plan's answer is journaled once");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2928,10 +3171,9 @@ async fn app_001_a_plan_that_changed_ends_its_run_also_when_the_change_is_revert
     // analyzed again has another plan. The `resume_run` that finds it ends
     // the run: `invalid_answer`, saying the plan changed since it was
     // approved, and nothing runs. The change is then reverted. Nothing
-    // runs under the old request: `resume_run` gets the ended run's kept
-    // answer, the retry with the plan's state gets `approval_decided` (its
-    // run ended and its answer was delivered, as a stored run's retry gets
-    // today), and the identical script is a new script, asked about in a
+    // runs under the old request: `resume_run` and the retry with the plan's
+    // state both get the ended run's kept answer, since the plan never went
+    // on (the architect's 8083969774 on #519), and the identical script is a new script, asked about in a
     // new plan request. Nothing reaches the server.
     use crate::approval_mcp::{approve, input_required, retry, the_request};
     const PINGS_ASK: &str = "[[rule]]\nid = \"pings\"\ntools = [\"svc.ping\"]\nverdict = \"ask\"\n";
@@ -2983,7 +3225,10 @@ async fn app_001_a_plan_that_changed_ends_its_run_also_when_the_change_is_revert
         by_resume["structuredContent"], ended["structuredContent"],
         "not the kept answer"
     );
-    assert_eq!(code_of(&by_retry), "approval_decided", "{by_retry}");
+    assert_eq!(
+        by_retry["structuredContent"], ended["structuredContent"],
+        "the retry did not get the kept answer: {by_retry}"
+    );
     assert!(message.contains("Plan approval needed"), "{message}");
     assert_eq!(pending.len(), 1, "{pending:?}");
     assert_eq!(pending[0]["kind"], "plan", "{pending:?}");
@@ -3105,8 +3350,9 @@ async fn approvals_of(dir: &Path, approval_id: &str) -> usize {
 /// collected by each of the three continuations, its end delivered and
 /// its row gone. A later `requestState` retry with the same state, on a
 /// `serve` with no call waiting for it (here, after a restart), finds the
-/// plan claimed: `approval_decided`, with one `approval` record and one
-/// `run_finished`, and nothing ran.
+/// run's end in its chain and is answered by it: `approval_denied` (#435,
+/// part 4), with one `approval` record and one `run_finished`, and nothing
+/// ran.
 #[rstest::rstest]
 #[case::by_resume_run("resume_run")]
 #[case::by_the_identical_script("script")]
@@ -3140,7 +3386,7 @@ async fn app_001_a_retry_after_a_delivered_plan_denial_ends_nothing_twice(#[case
     );
     stop_answering(child, client).await;
     assert_eq!(code_of(&refused), "approval_denied", "{refused}");
-    assert_eq!(code_of(&again), "approval_decided", "{again}");
+    assert_eq!(code_of(&again), "approval_denied", "{again}");
     assert_eq!(
         approvals_of(setup.path(), &request).await,
         1,
@@ -3425,9 +3671,9 @@ async fn app_006_a_plan_wait_whose_script_mac_was_edited_is_not_joined() {
 /// A of the review of #419, the start-up sweep's case: the plan is denied
 /// while `serve` is down, so the next start's sweep ends the run and keeps
 /// its refusal for the script, and the identical script takes it. A later
-/// `requestState` retry with the same state, after another restart, finds
-/// the plan claimed: `approval_decided`, with one `approval` record and one
-/// `run_finished`, and nothing ran.
+/// `requestState` retry with the same state, after another restart, is
+/// answered by the run's end: `approval_denied` (#435, part 4), with one
+/// `approval` record and one `run_finished`, and nothing ran.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_001_a_retry_after_a_plan_denial_the_start_up_sweep_kept_ends_nothing_twice() {
     use crate::approval_mcp::{approve, input_required, retry, the_request};
@@ -3455,7 +3701,7 @@ async fn app_001_a_retry_after_a_plan_denial_the_start_up_sweep_kept_ends_nothin
     );
     stop_answering(child, client).await;
     assert_eq!(code_of(&refused), "approval_denied", "{refused}");
-    assert_eq!(code_of(&again), "approval_decided", "{again}");
+    assert_eq!(code_of(&again), "approval_denied", "{again}");
     assert_eq!(
         approvals_of(setup.path(), &request).await,
         1,
@@ -3983,4 +4229,52 @@ async fn app_001_an_approved_plan_wait_over_a_chain_that_does_not_verify_is_not_
     assert_eq!(code_of(&retried), "journal_error", "{retried}");
     assert_eq!(made(&setup), (0, 0), "a plan wait over a broken chain ran");
     plan_unclaimed(setup.path(), &request).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_an_ended_plan_runs_row_claimed_again_is_not_replayed() {
+    // #435 part 5 (8060881511), a guard: builder 1's read (8066592028) and
+    // the ruling 8071687321 say #466 closes it, by `claimed_chain`, which
+    // `Scripts::replay` reads before the stored state is opened and the
+    // plan claimed. A person approves the stored plan, and `resume_run`
+    // runs it to its end. Then the store looks as if that claimer
+    // journaled `run_finished` and stopped before it kept the end on its
+    // row: the rows are put back as they were stored, taken, its lease
+    // past, as item 2d of #444's tests builds it. The next `serve` (its
+    // sweep or its `resume_run`) claims the row again and must not replay
+    // the run (`continue_plan`): one `run_finished`, each call made once.
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run, requests) = pending_run(&send(&client, Some("c1"), PLANNED).await);
+    stop(child, client).await;
+    for statement in [
+        "CREATE TABLE suspended_kept AS SELECT * FROM suspended",
+        "CREATE TABLE suspended_requests_kept AS SELECT * FROM suspended_requests",
+    ] {
+        edit_store(setup.path(), statement, &[]).await;
+    }
+    setup.approve(&requests[0]).await;
+    let (child, client) = setup.serve().await;
+    let done = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    stop(child, client).await;
+    ran(&done, &run);
+    assert_eq!(made(&setup), (1, 1), "the approved plan's run: {done}");
+    for statement in [
+        "INSERT OR REPLACE INTO suspended SELECT * FROM suspended_kept",
+        "INSERT OR REPLACE INTO suspended_requests SELECT * FROM suspended_requests_kept",
+        "DROP TABLE suspended_kept",
+        "DROP TABLE suspended_requests_kept",
+    ] {
+        edit_store(setup.path(), statement, &[]).await;
+    }
+    stopped_claimer(setup.path(), &run, None).await;
+    let (child, client) = setup.serve().await;
+    let again = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    stop(child, client).await;
+    assert_eq!(
+        ends_of(setup.path(), &run).await,
+        1,
+        "the ended run was ended again: {again}"
+    );
+    assert_eq!(made(&setup), (1, 1), "the ended run was replayed: {again}");
 }

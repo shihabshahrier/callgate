@@ -9,6 +9,8 @@ pub(crate) const CONFIG_INVALID: &str = "config_invalid";
 /// Shared: a file or directory callgate needs cannot be read, or one of its
 /// own files cannot be written.
 pub(crate) const IO_ERROR: &str = "io_error";
+/// Shared: the store's format is newer than this callgate reads (#531).
+pub(crate) const STORE_NEWER: &str = "store_newer";
 /// Shared: Ctrl-C or SIGTERM stopped the command, which cleaned up first
 /// (`doctor`; `serve` exits 0 on them).
 pub(crate) const INTERRUPTED: &str = "interrupted";
@@ -67,7 +69,8 @@ pub(crate) const HOLDS_SECRET: &str = "holds_secret";
 /// `replay`: the run ran no script, a direct or passthrough call (JRN-005,
 /// OQ2 on #222).
 pub(crate) const NOT_A_SCRIPT_RUN: &str = "not_a_script_run";
-/// `replay`: the journal kept the run's script cut at 1 MiB.
+/// `replay`: the journal kept the run's script cut, at its first
+/// `MAX_SCRIPT_BYTES` (64 KiB since #580, 1 MiB before).
 pub(crate) const SCRIPT_TRUNCATED: &str = "script_truncated";
 /// `replay`: the journal kept the run's script redacted.
 pub(crate) const SCRIPT_REDACTED: &str = "script_redacted";
@@ -91,6 +94,11 @@ pub(crate) const FIXTURES_FAILED: &str = "fixtures_failed";
 /// `policy test`, `policy explain`: the fixture or call file cannot be
 /// parsed, or names a label the policy does not have (GAT-008).
 pub(crate) const FIXTURE_INVALID: &str = "fixture_invalid";
+
+/// `bench`: the benchmark harness is not where it was looked for (#40).
+pub(crate) const HARNESS_NOT_FOUND: &str = "harness_not_found";
+/// `bench`: `uv`, which runs the harness, is not on `PATH` (#40).
+pub(crate) const UV_NOT_FOUND: &str = "uv_not_found";
 
 /// `secrets`: a value was given on the command line.
 pub(crate) const VALUE_ON_COMMAND_LINE: &str = "value_on_command_line";
@@ -119,6 +127,7 @@ pub(crate) const STORE: &[&str] = &[
 pub(crate) const ALL: &[&str] = &[
     CONFIG_INVALID,
     IO_ERROR,
+    STORE_NEWER,
     NOTHING_TO_IMPORT,
     CONFIG_EXISTS,
     FILE_CHANGED,
@@ -143,6 +152,8 @@ pub(crate) const ALL: &[&str] = &[
     HOLDS_SECRET,
     FIXTURES_FAILED,
     FIXTURE_INVALID,
+    HARNESS_NOT_FOUND,
+    UV_NOT_FOUND,
     NOT_A_SCRIPT_RUN,
     SCRIPT_TRUNCATED,
     SCRIPT_REDACTED,
@@ -152,9 +163,11 @@ pub(crate) const ALL: &[&str] = &[
     OUTPUT_MISSING,
     OUTPUT_REDACTED,
     // `approvals`' own (`callgate::terminal::Refusal`, APP-005): no request
-    // has the id, it is decided already, the answer is refused.
+    // has the id, it is decided already, its row cannot be read, the answer
+    // is refused.
     "unknown_approval",
     "approval_decided",
+    "approval_unreadable",
     "invalid_answer",
     VALUE_ON_COMMAND_LINE,
     EMPTY_VALUE,
@@ -179,13 +192,18 @@ mod tests {
     use super::*;
 
     /// Decision on #108: a CLI code never collides with a model-facing one,
-    /// but for the three approval answer codes (APP-005, the architect's
-    /// ruling of 2026-11-11 on #217): what happened to an answer has one
+    /// but for the four approval answer codes (APP-005, the architect's
+    /// ruling of 2026-11-11 on #217, and `approval_unreadable` of #588): what happened to an answer has one
     /// name in every channel, the CLI's and the MCP channel's tool results
     /// alike.
     #[test]
     fn dx_001_cli_codes_are_apart_from_the_model_catalog() {
-        const ANSWER_CODES: [&str; 3] = ["invalid_answer", "approval_decided", "unknown_approval"];
+        const ANSWER_CODES: [&str; 4] = [
+            "invalid_answer",
+            "approval_decided",
+            "unknown_approval",
+            "approval_unreadable",
+        ];
         let model: BTreeSet<&str> = ErrorCode::ALL.iter().map(|code| code.as_str()).collect();
         let shared: Vec<&&str> = ALL
             .iter()

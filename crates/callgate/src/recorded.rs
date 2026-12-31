@@ -4,7 +4,7 @@
 //! `results` table ([`outcome_value`]). Before a resumed run's call is
 //! dispatched, the run manager looks the call up by run and sequence
 //! ([`Recorded::serve`]), in a journal whose chain verifies
-//! ([`Recorded::read`]; a broken one refuses the resume with
+//! ([`read_chain`]; a broken one refuses the resume with
 //! `journal_error`):
 //!
 //! - **Recorded, and the same call.** The recorded outcome is the answer,
@@ -19,6 +19,11 @@
 //!   call, or sealed under another key): the run stops with
 //!   `journal_error`, naming the run and the sequence, and nothing is sent
 //!   (ruling 3 on #221).
+//! - **Its result in the chain, its payload not kept** (#493; the entry is
+//!   stored before the payload, and a result past `run_results_mb` is never
+//!   recorded): the run stops with `journal_error`, cause
+//!   `result_not_kept`, naming the call. Nothing is sent, and the call gets
+//!   no second result.
 //! - **Sent, never recorded** (a crash in between): what the call did is
 //!   unknown, and it is never sent again. The run stops with
 //!   `unknown_outcome`, naming the call, and a `result` record with status
@@ -44,7 +49,7 @@
 //! and a served call is not decided, so a replay would start clean. The
 //! journal holds what each result and read added (`labels_added`), so
 //! [`Recorded::taint`] gives the run's taint back, from the chain that
-//! [`Recorded::read`] verified, and the replay starts with it: the pending
+//! [`read_chain`] verified, and the replay starts with it: the pending
 //! call and every later one are decided with the taint the run had. A
 //! pending call of a batch (EXE-006) was decided before the batch's
 //! results came back (ruling 1 on #229), so what they added is held back
@@ -55,7 +60,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use callgate_exec::ToolOutcome;
 use callgate_gate::approvals::Taint;
 use callgate_journal::{
-    Entry, EntryKind, Journal, Replayed, ResultRecord, RunEnd, RunFinished, verify_chain,
+    Entry, EntryKind, Journal, Replayed, ResultRecord, RunEnd, RunFinished, Unreadable,
+    verify_chain,
 };
 use callgate_proto::errors::{ErrorCode, ModelError};
 use serde_json::{Value, json};
@@ -115,7 +121,10 @@ pub(crate) struct Recorded {
     calls: BTreeMap<u64, Entry>,
     /// Per sequence, its `read_output` entry (A5 of the review of #280).
     reads: BTreeMap<u64, Entry>,
-    sent: BTreeSet<u64>,
+    /// The calls the run let out, each with how the chain answers it.
+    sent: BTreeMap<u64, Answered>,
+    /// Whether it is a one-call run (#390), which records no payload.
+    one_call: bool,
     /// Per sequence, the size of a result the run's script got (`ok` or
     /// `tool_error`), as its record holds it: what a replay counts toward
     /// `run_results_mb` again (#311).
@@ -135,34 +144,139 @@ pub(crate) struct Recorded {
 /// The function a script reads its kept outputs with.
 const READ_OUTPUT: &str = "callgate.read_output";
 
-/// Run `run_id`'s entries, once its chain verifies; else the reason.
-async fn verified(journal: &Journal, run_id: &str) -> Result<Vec<Entry>, String> {
-    journal
-        .entries(run_id)
-        .await
-        .map_err(|error| error.to_string())
-        .and_then(|entries| {
-            verify_chain(&entries)
-                .map(|()| entries)
-                .map_err(|error| error.to_string())
-        })
+/// The chain of a run a claimer holds: read once under its claim, verified,
+/// with no end in it. Its entries are private, and [`read_chain`] is the
+/// only one that makes one, which only `script::claimed_chain` calls (A of
+/// the architect's delta read of #466 at `30ecad76`), and a plan's retry of
+/// a run with no row, before it claims the plan (#435, part 4): a claimer that has
+/// one knows its run has not ended, and one that has none has been answered.
+/// So no code that replays, sends or ends a claimed run asks again.
+#[derive(Debug)]
+pub(crate) struct Chain {
+    entries: Vec<Entry>,
 }
 
-/// The requests whose `approval` record run `run_id`'s chain holds, once
-/// the chain verifies (H of the architect's read of #419's `c361954f`): a
-/// claimer that stopped after it claimed a run may or may not have got its
-/// records stored. `Err` with the reason when the journal cannot be read or
-/// does not verify; nothing is journaled here.
-pub(crate) async fn approvals_recorded(
-    journal: &Journal,
-    run_id: &str,
-) -> Result<BTreeSet<String>, String> {
-    Ok(verified(journal, run_id)
-        .await?
+impl Chain {
+    /// The entries, in order.
+    pub(crate) fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    /// The requests whose `approval` record the chain holds (H of the
+    /// architect's read of #419's `c361954f`): a claimer that stopped after
+    /// it claimed a run may or may not have got its records stored.
+    pub(crate) fn approvals(&self) -> BTreeSet<String> {
+        requests_recorded(&self.entries)
+    }
+}
+
+/// The requests whose decision or expiry chain `entries` holds, by id: the
+/// one reader of it, for every claimer that asks whether a request's record
+/// was written. It is the `approval` record, or, for a request whose row
+/// could not be read, the `approval_invalid` one whose reason says that
+/// (#588). An `approval_invalid` for any other reason is about a token or a
+/// seal, and ends no request.
+pub(crate) fn requests_recorded(entries: &[Entry]) -> BTreeSet<String> {
+    entries
         .iter()
-        .filter(|entry| entry.kind == EntryKind::Approval)
+        .filter(|entry| match entry.kind {
+            EntryKind::Approval => true,
+            EntryKind::ApprovalInvalid => entry.data["reason"]
+                .as_str()
+                .is_some_and(|word| Unreadable::parse(word).is_some()),
+            _ => false,
+        })
         .filter_map(|entry| entry.data["approval_id"].as_str().map(str::to_owned))
-        .collect())
+        .collect()
+}
+
+/// What [`read_chain`] finds.
+#[derive(Debug)]
+pub(crate) enum ChainRead {
+    /// The chain could not be read, for this reason: it says nothing.
+    Unread(String),
+    /// It was read and does not verify, for this reason. `ended`: the
+    /// entries as read hold a `run_finished`.
+    Broken { ended: bool, error: String },
+    /// It verifies, and holds the run's end: its entries.
+    Ended(Vec<Entry>),
+    /// It verifies, and holds no end.
+    Open(Chain),
+}
+
+/// Reads run `run_id`'s chain, once, and says which of the four it is.
+/// Journals nothing. Only for the claimer of the run
+/// (`script::claimed_chain`), or, for a run with no row to claim, the plan's
+/// retry that goes on to claim its plan (`Scripts::run_planned`).
+pub(crate) async fn read_chain(journal: &Journal, run_id: &str) -> ChainRead {
+    let (entries, broken) = match verdict(journal, run_id).await {
+        Ok(read) => read,
+        Err(error) => return ChainRead::Unread(error),
+    };
+    let ended = has_end(&entries);
+    match broken {
+        Some(error) => ChainRead::Broken { ended, error },
+        None if ended => ChainRead::Ended(entries),
+        None => ChainRead::Open(Chain { entries }),
+    }
+}
+
+/// What [`read_end`] finds.
+#[derive(Debug)]
+pub(crate) enum EndRead {
+    /// The chain could not be read, for this reason: it says nothing.
+    Unread(String),
+    /// It was read and does not verify. `ended`: the entries as read hold
+    /// a `run_finished`.
+    Broken { ended: bool },
+    /// It verifies, and holds the run's end: its entries.
+    Ended(Vec<Entry>),
+    /// It verifies, and holds no end.
+    None,
+}
+
+/// How run `run_id` ended, by its chain, for a caller that holds no claim on
+/// it (item 4 of the architect's read of #466 at `1564b28a`): what
+/// [`read_chain`] says, with no [`Chain`] to go on from.
+pub(crate) async fn read_end(journal: &Journal, run_id: &str) -> EndRead {
+    match verdict(journal, run_id).await {
+        Err(error) => EndRead::Unread(error),
+        Ok((entries, Some(_))) => EndRead::Broken {
+            ended: has_end(&entries),
+        },
+        Ok((entries, None)) if has_end(&entries) => EndRead::Ended(entries),
+        Ok((_, None)) => EndRead::None,
+    }
+}
+
+/// Run `run_id`'s entries as read, with why they do not verify; or why they
+/// cannot be read. An entry that was read and does not decode (an unknown
+/// `kind`, `data` that is not JSON) is a chain that cannot be trusted, not
+/// one that cannot be read: the entries that do decode are what it holds,
+/// and they say whether the run ended (#498).
+async fn verdict(journal: &Journal, run_id: &str) -> Result<(Vec<Entry>, Option<String>), String> {
+    let read = journal
+        .entries_decoded(run_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    if read.undecodable > 0 {
+        let error = format!(
+            "{} of run {run_id}'s journal entries do not decode",
+            read.undecodable
+        );
+        return Ok((read.entries, Some(error)));
+    }
+    let broken = verify_chain(&read.entries)
+        .err()
+        .map(|error| error.to_string());
+    Ok((read.entries, broken))
+}
+
+/// Whether `entries` hold a run's end.
+fn has_end(entries: &[Entry]) -> bool {
+    entries
+        .iter()
+        .any(|entry| entry.kind == EntryKind::RunFinished)
 }
 
 /// How [`Recorded::serve`] answers a call.
@@ -177,42 +291,31 @@ pub(crate) enum Served {
 }
 
 impl Recorded {
-    /// What `journal` holds of run `run_id`, once its chain verifies
-    /// (ruling (b) on the review of #242): what was sent is decided from
-    /// these entries, so whoever can write the store must not be able to
-    /// delete or edit an allow and have the call sent again. A journal that
-    /// cannot be read, or whose chain is broken, refuses the resume with
-    /// `journal_error`: nothing is served or sent, and the run ends with
-    /// that code. (A chain cut at its end still verifies; threat-model B5
-    /// records it, and APP-007's receipts close it.)
-    pub(crate) async fn read(journal: &Journal, run_id: &str) -> Result<Self, ModelError> {
-        let entries = match verified(journal, run_id).await {
-            Ok(entries) => entries,
-            // The run's end is its caller's, once it checked that its claim
-            // still holds the row ([`refuse`](Self::refuse)).
-            Err(error) => {
-                tracing::warn!(run_id = %run_id, error = %error, "a run's journal does not verify; it is not resumed");
-                return Err(unresumable(run_id));
-            }
-        };
+    /// What `chain`, run `run_id`'s, holds (ruling (b) on the review of
+    /// #242): what was sent is decided from verified entries, so whoever can
+    /// write the store must not be able to delete or edit an allow and have
+    /// the call sent again. (A chain cut at its end still verifies;
+    /// threat-model B5 records it, and APP-007's receipts close it.)
+    pub(crate) fn of(run_id: &str, chain: Chain) -> Self {
+        let entries = chain.entries;
+        // What was sent, by the one rule a claimer of a run with no
+        // approval row asks too ([`first_unsettled`]), so the two cannot
+        // differ (item 2 of the architect's delta read of #466 at
+        // `b757a8dd`).
+        let sent = let_out(&entries);
+        let one_call = is_one_call(&entries);
         let mut calls: BTreeMap<u64, Entry> = BTreeMap::new();
         let mut reads = BTreeMap::new();
-        let mut sent = BTreeSet::new();
         let mut sizes = BTreeMap::new();
         let mut decided_at = BTreeMap::new();
         let mut taint: Vec<(usize, Taint)> = Vec::new();
-        let mut approvals = BTreeSet::new();
+        let approvals = requests_recorded(&entries);
         let mut add = |at: usize, label: &str, tool: &str, run_id: Option<&str>| {
             if !taint.iter().any(|(_, had)| had.label == label) {
                 taint.push((at, Taint::call(label, tool, run_id.map(str::to_owned))));
             }
         };
-        for (at, entry) in entries.into_iter().enumerate() {
-            if entry.kind == EntryKind::Approval
-                && let Some(approval_id) = entry.data["approval_id"].as_str()
-            {
-                approvals.insert(approval_id.to_owned());
-            }
+        for (at, entry) in entries.iter().enumerate() {
             let Some(seq) = entry.data["sequence"].as_u64() else {
                 continue;
             };
@@ -225,29 +328,19 @@ impl Recorded {
                 .collect();
             match entry.kind {
                 EntryKind::Call => {
-                    calls.entry(seq).or_insert(entry);
+                    calls.entry(seq).or_insert_with(|| entry.clone());
                 }
                 EntryKind::ReadOutput => {
                     let source = entry.data["source_run_id"].as_str().map(str::to_owned);
                     for label in &added {
                         add(at, label, READ_OUTPUT, source.as_deref());
                     }
-                    reads.entry(seq).or_insert(entry);
+                    reads.entry(seq).or_insert_with(|| entry.clone());
                 }
                 EntryKind::Decision => {
                     decided_at.entry(seq).or_insert(at);
-                    if entry.data["verdict"] == "allow" {
-                        sent.insert(seq);
-                    }
                 }
                 EntryKind::Result => {
-                    // Refused because callgate was stopping: nothing was
-                    // written to the server, so the `allow` before it was
-                    // not sent (answer (a) on item 2 of #396). Only that
-                    // cause; a later `allow` is sent again.
-                    if refused_stopping(&entry.data) {
-                        sent.remove(&seq);
-                    }
                     // A result the script got counts toward the run's
                     // results (DAT-002); a failure, an abandoned or unknown
                     // call does not, as in the live run.
@@ -268,20 +361,32 @@ impl Recorded {
                 _ => {}
             }
         }
-        Ok(Self {
+        Self {
             run_id: run_id.to_owned(),
             calls,
             reads,
             sent,
+            one_call,
             sizes,
             taint,
             decided_at,
             approvals,
-        })
+        }
     }
 
-    /// Whether the run's chain holds an `approval` record of request
-    /// `approval_id` (H of the architect's read of #419's `c361954f`).
+    /// [`of`](Self::of) what `journal` holds of run `run_id` now; a chain
+    /// that is not whole and open is `journal_error`, and nothing is
+    /// journaled.
+    #[cfg(test)]
+    pub(crate) async fn read(journal: &Journal, run_id: &str) -> Result<Self, ModelError> {
+        match read_chain(journal, run_id).await {
+            ChainRead::Open(chain) => Ok(Self::of(run_id, chain)),
+            _ => Err(unresumable(run_id)),
+        }
+    }
+
+    /// Whether the run's chain holds the record of request `approval_id`
+    /// ([`requests_recorded`]) (H of the architect's read of #419's `c361954f`).
     pub(crate) fn holds_approval(&self, approval_id: &str) -> bool {
         self.approvals.contains(approval_id)
     }
@@ -386,11 +491,33 @@ impl Recorded {
             }
         };
         let Some(recorded) = recorded else {
-            if self.sent.contains(&seq) {
-                journal
-                    .result(ResultRecord::unknown_outcome(run_id, seq))
-                    .await;
-                return Served::Stop(unknown_outcome(run_id, seq, tool));
+            match self.sent.get(&seq) {
+                // Its result is in the chain, and its payload is not kept
+                // (#493): the call is known to have ended, so it is neither
+                // `unknown_outcome` nor given a second result. A one-call
+                // run never keeps a payload, so there it is no news.
+                Some(Answered::Known) if !self.one_call => {
+                    let same_call = self.calls.get(&seq).is_some_and(|entry| {
+                        journal.records_call(entry, run_id, seq, tool, arguments)
+                    });
+                    return Served::Stop(if same_call {
+                        result_not_kept(run_id, seq, tool)
+                    } else {
+                        diverged(run_id, seq, tool)
+                    });
+                }
+                Some(answered) => {
+                    // Unless the chain holds its result already: an
+                    // `unknown` one an earlier claimer journaled, or a
+                    // one-call run's.
+                    if *answered == Answered::No {
+                        journal
+                            .result(ResultRecord::unknown_outcome(run_id, seq))
+                            .await;
+                    }
+                    return Served::Stop(unknown_outcome(run_id, seq, tool));
+                }
+                None => {}
             }
             // A call the journal holds with no outcome (the call that asked)
             // is decided again only as that same call: a script that now
@@ -431,6 +558,121 @@ impl Recorded {
     }
 }
 
+/// How a run's chain answers a call it let out ([`let_out`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Answered {
+    /// No result after the `allow` that let it out.
+    No,
+    /// A result that says nothing of what the call did: `unknown` (a
+    /// resume found it sent with no result) or `abandoned` (the run ended
+    /// while it was in flight).
+    Unknown,
+    /// A result the call came back with: `ok`, `tool_error` or `failed`;
+    /// or the outcome a replay served from the record (`replayed`).
+    Known,
+}
+
+/// The calls run chain `entries` let out, by sequence, each with how the
+/// chain answers it, from the entries alone (data.md, "Idempotency"). A
+/// call is let out by an `allow`, and stays out unless a result after it
+/// says callgate refused it because it was stopping, which wrote nothing
+/// to the server (answer (a) on item 2 of #396); only that cause, and a
+/// later `allow` lets it out again, its answer from none. What was sent is
+/// this, for [`read_chain`] and for [`first_unsettled`] alike (item 2
+/// of the architect's delta read of #466 at `b757a8dd`).
+pub(crate) fn let_out(entries: &[Entry]) -> BTreeMap<u64, Answered> {
+    let mut out = BTreeMap::new();
+    for entry in entries {
+        let Some(seq) = entry.data["sequence"].as_u64() else {
+            continue;
+        };
+        match entry.kind {
+            EntryKind::Decision if entry.data["verdict"] == "allow" => {
+                out.insert(seq, Answered::No);
+            }
+            EntryKind::Result if refused_stopping(&entry.data) => {
+                out.remove(&seq);
+            }
+            EntryKind::Result => {
+                if let Some(answered) = out.get_mut(&seq) {
+                    *answered = match entry.data["status"].as_str() {
+                        Some("ok" | "tool_error" | "failed") => Answered::Known,
+                        _ => Answered::Unknown,
+                    };
+                }
+            }
+            EntryKind::Replayed => {
+                if let Some(answered) = out.get_mut(&seq) {
+                    *answered = Answered::Known;
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The first call of run chain `entries` that is not settled, by
+/// sequence, with how the chain answers it; `None` when the run is
+/// settled (item 2 of the architect's delta read of #466 at `b757a8dd`).
+/// A run is settled when every call it let out ([`let_out`]) has a known
+/// answer and, for a one-call run (#390), when it let out no call at all:
+/// a one-call run records no result to serve, so [`Recorded::serve`]
+/// answers its call `unknown_outcome` once it was let out, whatever came
+/// back. Pure, over the whole chain, every sequence: a claimer that ends a
+/// run whose request has no approval row ends it `request_missing` only
+/// when this proves nothing is out, and `unknown_outcome` at this call
+/// otherwise, as a resume ends a run with a call sent and no recorded
+/// result.
+pub(crate) fn first_unsettled(entries: &[Entry]) -> Option<(u64, Answered)> {
+    let one_call = is_one_call(entries);
+    let_out(entries)
+        .into_iter()
+        .find(|(_, answered)| one_call || *answered != Answered::Known)
+}
+
+/// Whether run chain `entries` is a one-call run's (#390): one that started
+/// as a direct or passthrough call.
+fn is_one_call(entries: &[Entry]) -> bool {
+    entries
+        .iter()
+        .find(|entry| entry.kind == EntryKind::RunStarted)
+        .is_some_and(|entry| matches!(entry.data["mode"].as_str(), Some("direct" | "passthrough")))
+}
+
+/// The first call of script run `run_id`, by sequence, whose result its
+/// chain `entries` holds and the store keeps no payload of (#493), before
+/// call `before` when that is given: where a replay of the run would stop
+/// ([`Recorded::serve`]), so a claimer that ends the run without one ends
+/// it there too. A payload that cannot be read now is not said to be
+/// missing: the read may only have failed.
+pub(crate) async fn first_not_kept(
+    journal: &Journal,
+    run_id: &str,
+    entries: &[Entry],
+    before: Option<u64>,
+) -> Option<u64> {
+    if is_one_call(entries) {
+        return None;
+    }
+    for (seq, answered) in let_out(entries) {
+        if before.is_some_and(|before| seq >= before) {
+            break;
+        }
+        if answered != Answered::Known {
+            continue;
+        }
+        match journal.recorded_outcome(run_id, seq).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return Some(seq),
+            Err(error) => {
+                tracing::warn!(run_id, seq, error = %error, "a recorded result cannot be read");
+            }
+        }
+    }
+    None
+}
+
 /// Whether result entry `data` is a call refused because callgate was
 /// stopping: `failed`, `server_unavailable`, cause `stopping` (data.md,
 /// "Idempotency"). Nothing was written to the server.
@@ -442,7 +684,7 @@ fn refused_stopping(data: &Value) -> bool {
 
 /// `unknown_outcome`: call `seq` to `tool` was sent and its result never
 /// recorded.
-fn unknown_outcome(run_id: &str, seq: u64, tool: &str) -> ModelError {
+pub(crate) fn unknown_outcome(run_id: &str, seq: u64, tool: &str) -> ModelError {
     ModelError::new(
         ErrorCode::UnknownOutcome,
         format!(
@@ -468,9 +710,34 @@ fn unreadable(run_id: &str, seq: u64) -> ModelError {
     .details(json!({"run_id": run_id, "seq": seq}))
 }
 
+/// The cause a run ends with at a call whose result its chain holds and
+/// whose payload the store does not (#493), in its `run_finished` and in its
+/// answer's `details`.
+pub(crate) const RESULT_NOT_KEPT: &str = "result_not_kept";
+
+/// `journal_error`, cause `result_not_kept`: call `seq` to `tool` has its
+/// result in the chain, and its payload is not kept. Why it is not is not
+/// known here, so the text does not say. Nor does it say the call
+/// succeeded, or that it was sent: its result may be a failure, and some
+/// failures were refused before they were sent.
+pub(crate) fn result_not_kept(run_id: &str, seq: u64, tool: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::JournalError,
+        format!(
+            "`{tool}` (call #{seq}) ended, but what it returned was not kept, so the run stopped."
+        ),
+        "callgate never sends a call twice, and it cannot go on without what this one returned.",
+        format!(
+            "Ask the user to check what `{tool}` did before you run the script again: that would \
+             make the call again."
+        ),
+    )
+    .details(json!({"run_id": run_id, "seq": seq, "tool": tool, "cause": RESULT_NOT_KEPT}))
+}
+
 /// `journal_error`: run `run_id`'s journal cannot be read, or does not
 /// verify, so nothing in it is trusted.
-fn unresumable(run_id: &str) -> ModelError {
+pub(crate) fn unresumable(run_id: &str) -> ModelError {
     ModelError::new(
         ErrorCode::JournalError,
         "callgate could not resume the run: its journal cannot be read or does not verify.",
@@ -481,7 +748,7 @@ fn unresumable(run_id: &str) -> ModelError {
 }
 
 impl Recorded {
-    /// Ends run `run_id`, whose journal [`read`](Self::read) refused, with
+    /// Ends run `run_id`, whose chain does not verify and shows no end, with
     /// `journal_error`. Its caller journals it once it checked that its
     /// claim still holds the row, as every claimer checks right before it
     /// journals an end (N8 of the architect's review of #396 at
@@ -535,7 +802,7 @@ mod tests {
 
     use callgate_gate::{Call, Gate, Outcome, RunState, args_hash, canonical_json};
     use callgate_journal::{
-        CallRecord, CallStatus, JournalConfig, MemoryStore, RejectedCall, ResultKey,
+        CallRecord, CallStatus, JournalConfig, MemoryStore, RejectedCall, ResultKey, RunRecord,
         idempotency_key,
     };
     use callgate_policy::{Policy, Rule, Verdict};
@@ -814,6 +1081,9 @@ mod tests {
         ];
         for (name, result, resent) in cases {
             let (journal, gate) = journal();
+            journal
+                .run_started(RunRecord::without_script(RUN).mode("direct"))
+                .await;
             match result {
                 Some((code, cause)) => refused(&journal, &gate, 1, &args, code, cause).await,
                 None => sent(&journal, &gate, 1, TOOL, &args, None).await,
@@ -828,6 +1098,172 @@ mod tests {
                 stopped(served, ErrorCode::UnknownOutcome);
             }
         }
+    }
+
+    /// #493: a call the chain holds a result of, and the store no payload,
+    /// stops the run with `journal_error`, cause `result_not_kept`: a
+    /// script's call that came back (`ok`, `tool_error` or `failed`) is not
+    /// `unknown_outcome`. Its text is errors.md's, and it gets no second
+    /// result.
+    #[tokio::test]
+    async fn jrn_004_a_result_with_no_payload_is_not_an_unknown_outcome() {
+        let args = json!({"owner": "acme"});
+        for status in [CallStatus::Ok, CallStatus::ToolError, CallStatus::Failed] {
+            let (journal, gate) = journal();
+            sent(&journal, &gate, 1, TOOL, &args, None).await;
+            journal
+                .result(ResultRecord::new(RUN, 1, status, json!({})))
+                .await;
+            let served = recorded(&journal)
+                .await
+                .serve(&journal, 1, TOOL, &args)
+                .await;
+            let error = stopped(served, ErrorCode::JournalError);
+            assert_eq!(
+                error.details_value(),
+                Some(&json!({
+                    "run_id": RUN, "seq": 1, "tool": TOOL, "cause": "result_not_kept"
+                }))
+            );
+            let catalog = std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../docs/reference/errors.md"),
+            )
+            .expect("docs/reference/errors.md");
+            let shown = error
+                .text()
+                .replace(TOOL, "shop.refunds_issue")
+                .replace("#1", "#4");
+            assert!(
+                catalog.lines().any(|line| line == shown),
+                "errors.md does not show {shown}"
+            );
+            let results = entries_of(&journal, EntryKind::Result).await;
+            assert_eq!(results.len(), 1, "{status:?}: {results:?}");
+        }
+    }
+
+    /// #493, D3 of the architect's read of #566, and script mode of
+    /// `app_002_i2_only_a_stopping_refusal_reads_as_not_sent`: a script's
+    /// call that ended `failed` for any reason but callgate stopping is not
+    /// made again, and with no payload the run stops `result_not_kept`. Some
+    /// of these were refused before they were sent, so the text does not
+    /// say that the call was.
+    #[tokio::test]
+    async fn jrn_004_a_scripts_failed_call_with_no_payload_is_not_said_to_be_sent() {
+        let args = json!({"owner": "acme"});
+        for (code, cause) in [
+            ("server_unavailable", Some("listing_changed")),
+            ("server_unavailable", Some("not_sent_in_time")),
+            ("server_unavailable", None),
+            ("timeout", Some("stopping")),
+        ] {
+            let what = format!("{code}, {cause:?}");
+            let (journal, gate) = journal();
+            refused(&journal, &gate, 1, &args, code, cause).await;
+            let served = recorded(&journal)
+                .await
+                .serve(&journal, 1, TOOL, &args)
+                .await;
+            let error = stopped(served, ErrorCode::JournalError);
+            let details = error.details_value().expect("details");
+            assert_eq!(details["cause"], "result_not_kept", "{what}: {details}");
+            assert!(
+                error
+                    .text()
+                    .contains("(call #1) ended, but what it returned was not kept"),
+                "{what}: {}",
+                error.text()
+            );
+            let results = entries_of(&journal, EntryKind::Result).await;
+            assert_eq!(results.len(), 1, "{what}: {results:?}");
+        }
+    }
+
+    /// #493: the same chain with a script that now calls something else
+    /// there has diverged; the call it did not make is not named as ended.
+    #[tokio::test]
+    async fn jrn_004_a_result_with_no_payload_is_only_its_own_calls() {
+        let (journal, gate) = journal();
+        let args = json!({"owner": "acme"});
+        sent(&journal, &gate, 1, TOOL, &args, None).await;
+        journal
+            .result(ResultRecord::new(RUN, 1, CallStatus::Ok, json!({})))
+            .await;
+        let served = recorded(&journal)
+            .await
+            .serve(&journal, 1, "repo.close_issue", &args)
+            .await;
+        stopped(served, ErrorCode::InternalError);
+        assert_eq!(entries_of(&journal, EntryKind::Result).await.len(), 1);
+    }
+
+    /// #493: a chain that holds a result for a call never gets a second
+    /// from a replay, whatever stops it. An `unknown` one an earlier
+    /// claimer wrote before it stopped stays the only one; a one-call run
+    /// records no payload, so its answered call is still
+    /// `unknown_outcome`, and its `ok` stays the only one too.
+    #[tokio::test]
+    async fn jrn_004_an_unknown_outcome_adds_no_second_result() {
+        let args = json!({"owner": "acme"});
+        for (mode, status) in [
+            ("code", CallStatus::Unknown),
+            ("direct", CallStatus::Ok),
+            ("passthrough", CallStatus::Failed),
+        ] {
+            let (journal, gate) = journal();
+            journal
+                .run_started(RunRecord::without_script(RUN).mode(mode))
+                .await;
+            sent(&journal, &gate, 1, TOOL, &args, None).await;
+            journal
+                .result(ResultRecord::new(RUN, 1, status, json!({})))
+                .await;
+            let served = recorded(&journal)
+                .await
+                .serve(&journal, 1, TOOL, &args)
+                .await;
+            stopped(served, ErrorCode::UnknownOutcome);
+            let results = entries_of(&journal, EntryKind::Result).await;
+            assert_eq!(results.len(), 1, "{mode}: {results:?}");
+        }
+    }
+
+    /// #493: where a claimer that replays nothing finds the first call with
+    /// a result and no payload: the lowest, only before the call it is told
+    /// of, never in a one-call run, and never at a payload it cannot read.
+    #[tokio::test]
+    async fn jrn_004_the_first_payload_not_kept_is_the_lowest_before_a_call_out() {
+        let args = json!({"owner": "acme"});
+        let store = Arc::new(MemoryStore::new());
+        let journal = journal_over(store.clone(), [5; 32]);
+        let gate = allowing(&journal);
+        let kept = ToolOutcome::Result(json!(1));
+        sent(&journal, &gate, 1, TOOL, &args, Some(&kept)).await;
+        for seq in [2, 3] {
+            sent(&journal, &gate, seq, TOOL, &args, None).await;
+            journal
+                .result(ResultRecord::new(RUN, seq, CallStatus::Ok, json!({})))
+                .await;
+        }
+        sent(&journal, &gate, 4, TOOL, &args, None).await;
+        journal.flush().await.expect("stored");
+        let mut entries = journal.entries(RUN).await.expect("entries");
+        for (before, want) in [
+            (None, Some(2)),
+            (Some(4), Some(2)),
+            (Some(3), Some(2)),
+            (Some(2), None),
+        ] {
+            let found = first_not_kept(&journal, RUN, &entries, before).await;
+            assert_eq!(found, want, "before {before:?}");
+        }
+        // Call 1's payload is there and does not open under this key.
+        let rekeyed = journal_over(store, [6; 32]);
+        let found = first_not_kept(&rekeyed, RUN, &entries, Some(2)).await;
+        assert_eq!(found, None);
+        entries.insert(0, entry(EntryKind::RunStarted, json!({"mode": "direct"})));
+        assert_eq!(first_not_kept(&journal, RUN, &entries, None).await, None);
     }
 
     /// Condition 4 of the same answer: once the call refused with
@@ -1406,5 +1842,340 @@ mod tests {
         );
         // A sequence with no decision holds nothing back.
         assert!(recorded.added_after_decision(9).is_empty());
+    }
+
+    /// Items 2 and 3 of the design read of #588: an `approval_invalid`
+    /// record ends a request only when its reason is one of the two words
+    /// for a row that cannot be read, and no reason of a token's is one of
+    /// them, so the two are told apart by the word.
+    #[test]
+    fn app_005_only_an_unreadable_rows_record_ends_its_request() {
+        use callgate_gate::approvals::Invalid;
+        // Matched exhaustively: a new reason is added here, and checked.
+        let next = |reason: Invalid| match reason {
+            Invalid::Malformed => Some(Invalid::UnknownKey),
+            Invalid::UnknownKey => Some(Invalid::ExpiredKey),
+            Invalid::ExpiredKey => Some(Invalid::WrongBinding),
+            Invalid::WrongBinding => Some(Invalid::Expired),
+            Invalid::Expired => Some(Invalid::AlreadyUsed),
+            Invalid::AlreadyUsed => Some(Invalid::Tampered),
+            Invalid::Tampered => None,
+        };
+        let tokens: Vec<Invalid> =
+            std::iter::successors(Some(Invalid::Malformed), |reason| next(*reason)).collect();
+        assert_eq!(tokens.len(), 7);
+        let record =
+            |kind, reason: &str| entry(kind, json!({"approval_id": "apr_1", "reason": reason}));
+        for reason in tokens {
+            let entries = [record(EntryKind::ApprovalInvalid, reason.as_str())];
+            assert!(requests_recorded(&entries).is_empty(), "{reason}");
+        }
+        for word in Unreadable::ALL {
+            let entries = [record(EntryKind::ApprovalInvalid, word.as_str())];
+            assert!(requests_recorded(&entries).contains("apr_1"), "{word:?}");
+            // Of that kind alone.
+            let entries = [record(EntryKind::Decision, word.as_str())];
+            assert!(requests_recorded(&entries).is_empty(), "{word:?}");
+        }
+        let entries = [record(EntryKind::Approval, "")];
+        assert!(requests_recorded(&entries).contains("apr_1"));
+    }
+
+    /// An entry of `kind` holding `data`: all [`let_out`] reads of it.
+    fn entry(kind: EntryKind, data: Value) -> Entry {
+        Entry {
+            run_id: RUN.to_owned(),
+            index: 0,
+            kind,
+            data,
+            prev_hash: None,
+            hash: String::new(),
+        }
+    }
+
+    /// Item 2 of the architect's delta read of #466 at `b757a8dd`: whether
+    /// a chain is settled, over the kinds of entry that touch a call. A
+    /// call is let out by an `allow` (an ask approved later lets it out by
+    /// the `allow` it is decided with then) and not by a deny or an ask; a
+    /// result refused because callgate was stopping means it was not sent,
+    /// until a later `allow`. A script's call let out is settled by a known
+    /// result (`ok`, `tool_error`, `failed`) or a `replayed` record, and
+    /// not by an `unknown` or `abandoned` one; a one-call run is settled
+    /// only if it let out no call. The first call not settled is the
+    /// lowest, whatever order the entries came in.
+    #[test]
+    fn app_006_a_run_is_settled_only_when_its_chain_proves_nothing_is_out() {
+        let started = |mode: &str| entry(EntryKind::RunStarted, json!({"mode": mode}));
+        let call = |seq: u64| entry(EntryKind::Call, json!({"sequence": seq, "tool": TOOL}));
+        let decided = |seq: u64, verdict: &str| {
+            entry(
+                EntryKind::Decision,
+                json!({"sequence": seq, "verdict": verdict}),
+            )
+        };
+        let result = |seq: u64, status: &str| {
+            entry(
+                EntryKind::Result,
+                json!({"sequence": seq, "status": status}),
+            )
+        };
+        let unavailable = |seq: u64, cause: &str| {
+            entry(
+                EntryKind::Result,
+                json!({"sequence": seq, "status": "failed", "error_code": "server_unavailable", "cause": cause}),
+            )
+        };
+        let replayed =
+            |seq: u64| entry(EntryKind::Replayed, json!({"sequence": seq, "tool": TOOL}));
+        let script = || vec![started("code"), call(1)];
+        let one_call = |mode: &str| vec![started(mode), call(1)];
+        let with = |mut head: Vec<Entry>, tail: Vec<Entry>| {
+            head.extend(tail);
+            head
+        };
+        /// What is read, the chain, and its first call not settled.
+        type Case = (&'static str, Vec<Entry>, Option<(u64, Answered)>);
+        let cases: Vec<Case> = vec![
+            ("a script that let out nothing", script(), None),
+            ("a deny", with(script(), vec![decided(1, "deny")]), None),
+            (
+                "an ask with no answer yet",
+                with(script(), vec![decided(1, "ask")]),
+                None,
+            ),
+            (
+                "an allow with no result",
+                with(script(), vec![decided(1, "allow")]),
+                Some((1, Answered::No)),
+            ),
+            (
+                "an ask approved later, its allow with no result",
+                with(script(), vec![decided(1, "ask"), decided(1, "allow")]),
+                Some((1, Answered::No)),
+            ),
+            (
+                "an ask approved later, answered",
+                with(
+                    script(),
+                    vec![decided(1, "ask"), decided(1, "allow"), result(1, "ok")],
+                ),
+                None,
+            ),
+            (
+                "ok",
+                with(script(), vec![decided(1, "allow"), result(1, "ok")]),
+                None,
+            ),
+            (
+                "tool_error",
+                with(script(), vec![decided(1, "allow"), result(1, "tool_error")]),
+                None,
+            ),
+            (
+                "failed",
+                with(script(), vec![decided(1, "allow"), result(1, "failed")]),
+                None,
+            ),
+            (
+                "failed, server_unavailable for another cause than stopping",
+                with(
+                    script(),
+                    vec![decided(1, "allow"), unavailable(1, "not_sent_in_time")],
+                ),
+                None,
+            ),
+            (
+                "abandoned",
+                with(script(), vec![decided(1, "allow"), result(1, "abandoned")]),
+                Some((1, Answered::Unknown)),
+            ),
+            (
+                "unknown",
+                with(script(), vec![decided(1, "allow"), result(1, "unknown")]),
+                Some((1, Answered::Unknown)),
+            ),
+            (
+                "a known result, then an unknown one",
+                with(
+                    script(),
+                    vec![decided(1, "allow"), result(1, "ok"), result(1, "unknown")],
+                ),
+                Some((1, Answered::Unknown)),
+            ),
+            (
+                "refused because callgate was stopping",
+                with(
+                    script(),
+                    vec![decided(1, "allow"), unavailable(1, "stopping")],
+                ),
+                None,
+            ),
+            (
+                "refused because callgate was stopping, then allowed again",
+                with(
+                    script(),
+                    vec![
+                        decided(1, "allow"),
+                        unavailable(1, "stopping"),
+                        decided(1, "allow"),
+                    ],
+                ),
+                Some((1, Answered::No)),
+            ),
+            (
+                "replayed",
+                with(
+                    script(),
+                    vec![decided(1, "allow"), result(1, "ok"), replayed(1)],
+                ),
+                None,
+            ),
+            (
+                "replayed, the result before it not in the chain",
+                with(script(), vec![decided(1, "allow"), replayed(1)]),
+                None,
+            ),
+            (
+                "a replayed record for a call not let out",
+                with(script(), vec![replayed(1)]),
+                None,
+            ),
+            (
+                "a result for a call not let out",
+                with(script(), vec![decided(1, "deny"), result(1, "failed")]),
+                None,
+            ),
+            (
+                "the call it waited on answered, a later one out",
+                with(
+                    script(),
+                    vec![
+                        decided(1, "ask"),
+                        decided(1, "allow"),
+                        result(1, "ok"),
+                        call(2),
+                        decided(2, "allow"),
+                    ],
+                ),
+                Some((2, Answered::No)),
+            ),
+            (
+                "the lowest call not settled, whatever the order",
+                with(
+                    script(),
+                    vec![
+                        call(3),
+                        decided(3, "allow"),
+                        result(3, "unknown"),
+                        call(2),
+                        decided(2, "allow"),
+                    ],
+                ),
+                Some((2, Answered::No)),
+            ),
+            (
+                "a script with no run_started",
+                vec![call(1), decided(1, "allow"), result(1, "ok")],
+                None,
+            ),
+            (
+                "a one-call run that let out nothing",
+                one_call("direct"),
+                None,
+            ),
+            (
+                "a one-call run's deny",
+                with(one_call("direct"), vec![decided(1, "deny")]),
+                None,
+            ),
+            (
+                "a one-call run's call let out and answered",
+                with(
+                    one_call("direct"),
+                    vec![decided(1, "allow"), result(1, "ok")],
+                ),
+                Some((1, Answered::Known)),
+            ),
+            (
+                "a one-call run's call let out with no result",
+                with(one_call("passthrough"), vec![decided(1, "allow")]),
+                Some((1, Answered::No)),
+            ),
+            (
+                "a one-call run's call refused because callgate was stopping",
+                with(
+                    one_call("direct"),
+                    vec![decided(1, "allow"), unavailable(1, "stopping")],
+                ),
+                None,
+            ),
+            // C of the architect's delta read of #466 at `30ecad76`.
+            (
+                "an unknown result, then a known one: the last result stands",
+                with(
+                    script(),
+                    vec![decided(1, "allow"), result(1, "unknown"), result(1, "ok")],
+                ),
+                None,
+            ),
+            (
+                "allowed twice, one result after both",
+                with(
+                    script(),
+                    vec![decided(1, "allow"), decided(1, "allow"), result(1, "ok")],
+                ),
+                None,
+            ),
+            (
+                "allowed again after its result: out again",
+                with(
+                    script(),
+                    vec![decided(1, "allow"), result(1, "ok"), decided(1, "allow")],
+                ),
+                Some((1, Answered::No)),
+            ),
+            (
+                "a call let out after a run_finished still counts",
+                with(
+                    script(),
+                    vec![
+                        decided(1, "allow"),
+                        result(1, "ok"),
+                        entry(EntryKind::RunFinished, json!({"state": "done"})),
+                        call(2),
+                        decided(2, "allow"),
+                    ],
+                ),
+                Some((2, Answered::No)),
+            ),
+            (
+                "a result after a run_finished still settles its call",
+                with(
+                    script(),
+                    vec![
+                        decided(1, "allow"),
+                        entry(EntryKind::RunFinished, json!({"state": "failed"})),
+                        result(1, "ok"),
+                    ],
+                ),
+                None,
+            ),
+            (
+                "sequence 0 is a sequence like any other",
+                with(script(), vec![call(0), decided(0, "allow")]),
+                Some((0, Answered::No)),
+            ),
+            (
+                "a one-call run's call let out, its result unknown",
+                with(
+                    one_call("direct"),
+                    vec![decided(1, "allow"), result(1, "unknown")],
+                ),
+                Some((1, Answered::Unknown)),
+            ),
+        ];
+        for (name, entries, want) in cases {
+            assert_eq!(first_unsettled(&entries), want, "{name}");
+        }
     }
 }

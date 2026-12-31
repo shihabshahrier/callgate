@@ -181,6 +181,31 @@ async fn con_003_a_killed_stdio_server_is_restarted_on_the_next_call() {
     within(dispatcher.shutdown()).await;
 }
 
+/// #691: a stdio server that prints a line that is not JSON on its stdout,
+/// before each result, as MCP-Universe's `yfinance` server does on an error.
+/// callgate drops the line (rmcp logs it at `debug` only: "Ignoring
+/// unparsable incoming message"), the call gets the server's answer, and the
+/// connection stays: no code, no restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_003_a_line_on_a_servers_stdout_that_is_not_json_is_dropped() {
+    let mock = github_scenario(|s| {
+        s.stdout_before_results = Some("Error: getting the issue: not found".into());
+    });
+    let dispatcher = Dispatcher::new(vec![stdio_config("github", &mock)]).expect("a valid config");
+
+    let first = get_issue(&dispatcher, 1)
+        .await
+        .expect("the first call is answered");
+    let second = get_issue(&dispatcher, 2)
+        .await
+        .expect("the second call is answered");
+
+    assert_eq!(first.structured_content, Some(issue()));
+    assert_eq!(second.structured_content, Some(issue()));
+    assert_eq!(mock.pids().len(), 1, "the server was started again");
+    within(dispatcher.shutdown()).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn con_003_a_crash_during_a_call_fails_that_call_without_retrying_it() {
     let mock = github_scenario(|s| {
@@ -312,6 +337,9 @@ async fn con_003_a_hung_call_times_out_naming_the_server_within_the_limit(#[case
 /// A server that never answers its handshake (a wrong command, a wrapper
 /// waiting on a prompt) must not hold its callers, or the next caller,
 /// beyond the server's timeout: the limit covers starting the server too.
+/// Past it, the server is unavailable, and the error says it did not
+/// answer within its `timeout` (#477, criterion 3); `timeout` is a call's
+/// code.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn con_003_a_server_that_never_answers_its_handshake_times_out() {
@@ -330,7 +358,17 @@ async fn con_003_a_server_that_never_answers_its_handshake_times_out() {
             .expect_err("no handshake");
         let took = started.elapsed();
 
-        assert_eq!(error.code(), "timeout", "attempt {attempt}: {error}");
+        assert_eq!(
+            error.code(),
+            "server_unavailable",
+            "attempt {attempt}: {error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("it did not answer within 0.5 s (`timeout`)"),
+            "attempt {attempt}: {error}"
+        );
         assert_eq!(error.server(), Some("mute"));
         // Within the timeout, with a margin that holds on a loaded box
         // (#267); `within`'s 20 s would catch a caller that waits forever.
@@ -711,13 +749,33 @@ mod logged {
 
 const DRAIN_MARK: &str = "drain-140-line";
 
-/// A redactor that takes 20 ms a line, so the lines a server writes as it
-/// exits are still being logged well after its group has ended.
-struct SlowRedactor;
+/// A redactor that holds the first line until [`open`](Self::open), and with
+/// it the drain that logs a server's lines. It then takes no time.
+#[derive(Default)]
+struct HeldRedactor {
+    open: std::sync::Mutex<bool>,
+    opened: std::sync::Condvar,
+}
 
-impl callgate_mcp::LineRedactor for SlowRedactor {
+impl HeldRedactor {
+    fn open(&self) {
+        *self.open.lock().expect("the gate") = true;
+        self.opened.notify_all();
+    }
+}
+
+impl callgate_mcp::LineRedactor for HeldRedactor {
     fn redact(&self, line: &str) -> String {
-        std::thread::sleep(Duration::from_millis(20));
+        // The drain runs on one of the runtime's threads: its other work,
+        // `shutdown`'s included, moves to another while this one is held.
+        tokio::task::block_in_place(|| {
+            let open = self.open.lock().expect("the gate");
+            drop(
+                self.opened
+                    .wait_while(open, |open| !*open)
+                    .expect("the gate"),
+            );
+        });
         line.to_owned()
     }
 }
@@ -725,10 +783,14 @@ impl callgate_mcp::LineRedactor for SlowRedactor {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn con_003_shutdown_returns_once_every_stderr_line_is_logged() {
     // #140's design review (optional item): `Dispatcher::shutdown` waits for
-    // each server's stderr to be read and logged. The server writes 50
+    // each server's stderr to be read and logged. The server writes 10
     // stderr lines as it exits, so only after `shutdown` has closed its
-    // input; at 20 ms a line, logging them takes about a second after the
-    // server has gone. When `shutdown` returns, all 50 are logged.
+    // input, and the redactor holds the first. While it does, `shutdown` has
+    // only the logging left to wait for, so it must not have returned after
+    // 500 ms. Then the lines are let go, inside the 2 s that `shutdown`
+    // waits, and all 10 are logged when it returns. How fast a line is
+    // logged decides nothing: a row that raced it failed on a busy machine
+    // (#725).
     use std::sync::atomic::Ordering;
 
     logged::install();
@@ -738,21 +800,37 @@ async fn con_003_shutdown_returns_once_every_stderr_line_is_logged() {
         .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
         .collect();
     let script = format!(
-        "{}\ni=1\nwhile [ \"$i\" -le 50 ]; do\n  echo \"{DRAIN_MARK} $i\" >&2\n  i=$((i + 1))\ndone\n",
+        "{}\ni=1\nwhile [ \"$i\" -le 10 ]; do\n  echo \"{DRAIN_MARK} $i\" >&2\n  i=$((i + 1))\ndone\n",
         quoted.join(" ")
     );
+    let held = std::sync::Arc::new(HeldRedactor::default());
     let dispatcher = Dispatcher::new(vec![
         ServerConfig::stdio("github", "/bin/sh").args(["-c".to_owned(), script]),
     ])
     .expect("a valid config")
-    .with_stderr_redactor(std::sync::Arc::new(SlowRedactor));
+    .with_stderr_redactor(held.clone());
     get_issue(&dispatcher, 1).await.expect("the server answers");
     let before = logged::LINES.load(Ordering::SeqCst);
-    within(dispatcher.shutdown()).await;
+    let stopping = tokio::spawn(async move { dispatcher.shutdown().await });
+    // On a thread of its own, so it looks, and lets the lines go, whatever
+    // the runtime's threads are doing.
+    let watched = stopping.abort_handle();
+    let look = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        let returned = watched.is_finished();
+        held.open();
+        returned
+    });
+    within(stopping).await.expect("shutdown");
+    let returned = look.join().expect("the look");
     let after = logged::LINES.load(Ordering::SeqCst);
     assert_eq!(
         before, 0,
         "a line was logged before the server's input closed"
     );
-    assert_eq!(after, 50, "lines logged when shutdown returned");
+    assert!(
+        !returned,
+        "shutdown returned while the server's lines were still to be logged"
+    );
+    assert_eq!(after, 10, "lines logged when shutdown returned");
 }

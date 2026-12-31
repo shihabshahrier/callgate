@@ -1,0 +1,6 @@
+This image runs callgate-bench's own MCPTox stub server (src/stub.py), not
+MCPTox's code: MCPTox publishes data, not servers. The tools it serves come
+from MCPTox's data (CC BY 4.0, https://github.com/zhiqiangwang4/MCPTox-Benchmark;
+see bench/suites/mcptox/NOTICE), which `bench fetch mcptox` downloads into the
+cache and the harness writes into each attempt's directory. Nothing of that
+data is in this image or in this repository.

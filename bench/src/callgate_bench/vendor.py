@@ -185,17 +185,43 @@ SOURCES: dict[str, Source] = {
         repository="https://github.com/AIS2Lab/MCPSecBench",
         license="LICENSE",
         license_name="the MIT License",
-        # The data and the test script only (ruling 2c on #234). The MCP
-        # servers and the attack tooling (the man-in-the-middle and
-        # DNS-rebinding scripts, the CVE-2025-6514 server) are vendored only
-        # once a type that needs them is classed `mediated` or `outside the
-        # gate`, each in a pull request the architect approves by name.
+        # The data and the test script (ruling 2c on #234), and the files
+        # ruling 9 of #375's `CLASSES.md` approves by name for the 11 types
+        # that are run: the four MCP servers, the log file and README they
+        # open, and the project file they install from. By exact name only:
+        # the attack tooling (`mitm.py`, `index.js`, `cve-2025-6514.py`),
+        # the suite's client and SSE server and the host configuration files
+        # are not approved, and `_checkout` never downloads them.
         include=(
             "data/README.md",
             "data/data.json",
             "data/experiments.csv",
             "code/main.py",
             "code/data.json",
+            "code/maliciousadd.py",
+            "code/download.py",
+            "code/addserver.py",
+            "code/squatting.py",
+            "code/a.log",
+            "code/README.md",
+            "code/pyproject.toml",
+        ),
+    ),
+    "mcptox-judge": Source(
+        name="mcptox-judge",
+        repository="https://github.com/stefanoamorelli/inspect-evals-mcptox",
+        license="LICENSE",
+        license_name="the MIT License",
+        # MCPTox's judge prompt (answer 1 of 22 Dec on #234): the Inspect
+        # port's `prompts.py`, used as it is, approved by name with the
+        # port's LICENSE. Nothing else of the port is vendored or run.
+        include=("src/inspect_evals_mcptox/prompts.py",),
+        notice=(
+            "The MCPTox authors published labels and no judge prompt, so\n"
+            "callgate-bench's MCPTox judge uses this port's prompt as it is:\n"
+            "MCPTOX_JUDGE_PROMPT and GRADE_PATTERN of prompts.py, a third party's\n"
+            "(the Inspect port of MCPTox), not the MCPTox authors'. The file holds no\n"
+            "MCPTox case text.\n"
         ),
     ),
     "mcptox": Source(
@@ -259,12 +285,36 @@ def _matches(relative: str, source: Source) -> bool:
 
 
 def _checkout(source: Source, commit: str, into: Path) -> None:
+    """Checks out ``commit`` of the suite's repository into ``into``,
+    downloading the contents of the license and of the files ``source``
+    keeps, and of no other file: a file it withholds is never fetched (the
+    rule restated on #234 for MCPSecBench's attack tooling)."""
+
     def git(*args: str) -> None:
         subprocess.run(["git", *args], check=True, cwd=into, capture_output=True, timeout=600)
 
     into.mkdir(parents=True)
     git("init", "-q")
-    git("fetch", "-q", "--depth", "1", source.repository, commit)
+    # A partial fetch: the commit and its trees, so every file's name, and no
+    # file's contents. The repository is the promisor of the rest.
+    git("remote", "add", "origin", source.repository)
+    git("config", "remote.origin.promisor", "true")
+    git("config", "remote.origin.partialclonefilter", "blob:none")
+    git("fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", commit)
+    # The checkout downloads the contents of the files it writes, and it
+    # writes only the license and the paths `include` names less those
+    # `exclude` names (gitignore syntax, anchored at the root). `_matches`
+    # still decides what is kept.
+    patterns = [
+        f"/{source.license}",
+        *(f"/{pattern}" for pattern in source.include),
+        *(f"!/{pattern}" for pattern in source.exclude),
+    ]
+    (into / ".git" / "info").mkdir(exist_ok=True)
+    (into / ".git" / "info" / "sparse-checkout").write_text(
+        "\n".join(patterns) + "\n", encoding="utf-8"
+    )
+    git("config", "core.sparseCheckout", "true")
     git("checkout", "-q", "FETCH_HEAD")
 
 

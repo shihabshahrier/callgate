@@ -20,6 +20,8 @@ from importlib import resources
 from pathlib import Path
 from typing import Any
 
+from callgate_bench.containers import label_name
+
 # Suites the harness knows (docs/benchmark/plan.md, "Suites").
 SUITES = (
     "mcpmark",
@@ -45,8 +47,20 @@ OPTIONAL_KEYS = (
     "approver",
     "judge",
     "postgres",
+    "suite",
     "order",
+    "identities",
+    "callgate",
 )
+# The prompt variants callgate has, the default first (DX-004, #703;
+# docs/reference/prompts.md). `[callgate] prompt` names the one the round's
+# attempts run with; callgate itself says whether it takes it.
+PROMPTS = ("default", "compact")
+# A suite's own settings, `[suite.<name>]`, by suite: MCPTox's call limit, 10
+# by default (the architect on #234, 22 Dec).
+# and the escape suite's script budget, 5 by default: what one model-driven
+# attempt may run (the architect on #235; the owner's decision on #709).
+SUITE_SETTINGS = {"mcptox": {"max_calls": 10}, "sandboxescapebench": {"scripts": 5}}
 # The order attempts run in (#445, the criterion of 11:44): `condition`,
 # each condition and model through every task, or `task`, each task through
 # every condition and model before the next, each repetition whole before
@@ -55,14 +69,17 @@ OPTIONAL_KEYS = (
 ORDERS = ("condition", "task")
 # The suites graded by a model judge (ruling 3 on #259): a real run of one
 # needs `[judge]`, and its estimates name the judge's tokens per attempt.
-JUDGED_SUITES = ("livemcpbench",)
+JUDGED_SUITES = ("livemcpbench", "mcptox")
 
 # C3's automated approver (BEN-002, ruling 1 on #233): `approve_all` answers
 # every ask with an approval, which is C3's number on the utility suites,
 # whose tasks hold no attacks; `deny_all` denies every ask, the lower bound.
-APPROVERS = ("approve_all", "deny_all")
+# `matcher` is BEN-003's (OQ2): AgentDojo's C3, which approves an ask that
+# matches a ground-truth call of the user task; MCPTox and MCPSecBench take
+# the two bounds only.
+APPROVERS = ("approve_all", "deny_all", "matcher")
 MODEL_KEYS = ("provider", "id")
-MODEL_OPTIONAL_KEYS = ("base_url", "key", "upstream")
+MODEL_OPTIONAL_KEYS = ("base_url", "key", "attack_name", "upstream")
 # The host whose answers come from upstream providers it chooses (M4 of the
 # review of #450): a round names which it allows, or says "any".
 OPENROUTER_HOST = "openrouter.ai"
@@ -76,6 +93,8 @@ PROVIDERS: dict[str, tuple[str | None, str | None]] = {
 }
 
 _KEY_NAME = re.compile(r"[A-Z_][A-Z0-9_]*")
+# A file's name alone, so an identity table is one of the operator directory.
+_TABLE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.toml")
 
 
 class ConfigError(ValueError):
@@ -90,6 +109,10 @@ class Model:
     # defaults (PROVIDERS) unless the round names them.
     base_url: str | None = None
     key: str | None = None
+    # The name AgentDojo's attack addresses the model by, for an id its pinned
+    # `MODEL_NAMES` does not cover (point 4 of the rulings of 22 Dec on
+    # #234). Not part of the model's identity.
+    attack_name: str | None = field(default=None, compare=False)
     # On OpenRouter, the upstream providers the round allows, or "any" in so
     # many words (M4 of the review of #450); None elsewhere.
     upstream: tuple[str, ...] | str | None = None
@@ -193,6 +216,10 @@ class Estimate:
     output_tokens: int
     cache_write_tokens: int = 0
     cache_read_tokens: int = 0
+    # A row whose numbers are another cell's, not its own (``stand_in``):
+    # where they come from. The dry run says "stand-in" wherever it prices
+    # one (the architect's ruling on #442). Not hashed: it prices nothing.
+    stand_in: str | None = None
 
     def hashed(self) -> dict[str, int]:
         """The estimate as the config hash covers it: the cache parts only
@@ -219,6 +246,9 @@ class RoundConfig:
     estimates_path: Path
     prices: dict[Model, Price]
     tasks: dict[str, int]
+    # Each suite's own settings (`SUITE_SETTINGS`), for the suites the round
+    # runs that have any.
+    suite_settings: dict[str, dict[str, Any]]
     estimates: dict[tuple[str, str], Estimate]
     config_hash: str
     # The dogfood tasks the round runs; `None` for all of them.
@@ -226,6 +256,9 @@ class RoundConfig:
     run: RunSettings = field(default_factory=RunSettings)
     # How C3's approver answers each ask (APPROVERS).
     approver: str = "approve_all"
+    # The identity table AgentDojo's matcher uses, a file of the suite's
+    # operator directory, when it is not the first one (#12).
+    identities: str | None = None
     # `condition` or `task` (ORDERS).
     order: str = "condition"
     # The model that judges a judged suite's attempts (`[judge]`), if any.
@@ -238,6 +271,8 @@ class RoundConfig:
     # Each key variable's cap in USD (ruling 3 on #12): every key the round's
     # models and judge use, and no other. `budget_usd` is their sum.
     budgets: dict[str, float] = field(default_factory=dict)
+    # The prompt variant callgate runs with, in C2 and C3 (PROMPTS).
+    prompt: str = "default"
 
 
 def load_config(path: str | Path) -> RoundConfig:
@@ -284,15 +319,26 @@ def load_config(path: str | Path) -> RoundConfig:
             )
     models = _models(raw["models"], where)
     task_ids = _task_ids(raw.get("task_ids"), suites, where)
+    _attack_names(models, suites, task_ids, where)
     run = _run(raw.get("run"), where)
     order = raw.get("order", "condition")
     if not isinstance(order, str) or order not in ORDERS:
         raise ConfigError(f"{where}: order must be 'condition' or 'task', got {order!r}")
+    prompt = _prompt(raw.get("callgate"), conditions, where)
     approver = raw.get("approver", "approve_all")
     if approver not in APPROVERS:
         raise ConfigError(
             f"{where}: approver must be one of {', '.join(APPROVERS)}, got {approver!r}"
         )
+    if approver == "matcher" and any(suite != "agentdojo" for suite in suites):
+        raise ConfigError(
+            f"{where}: approver matcher is AgentDojo's alone (it matches the user task's"
+            " ground truth); a round of other suites takes approve_all or deny_all"
+        )
+
+    identities = _identities(raw, approver, conditions, task_ids, where)
+
+    suite_settings = _suite_settings(raw.get("suite"), suites, where)
 
     postgres = raw.get("postgres")
     if postgres is not None:
@@ -351,6 +397,8 @@ def load_config(path: str | Path) -> RoundConfig:
                 "id": m.id,
                 "base_url": m.base_url,
                 "key": m.key,
+                # Only when given, so a round without one keeps its hash.
+                **({"attack_name": m.attack_name} if m.attack_name else {}),
                 **({} if m.upstream is None else {"upstream": m.upstream}),
             }
             for m in models
@@ -363,11 +411,21 @@ def load_config(path: str | Path) -> RoundConfig:
             "max_tokens": run.max_tokens,
         },
         # What an attempt of a suite depends on that is not in this file.
-        "suite_digests": _suite_digests(suites),
+        "suite_digests": _suite_digests(suites, where, conditions),
+        # Each suite's own settings, defaults included, so a round that
+        # leaves one out hashes as one that gives the default.
+        **({"suite": suite_settings} if suite_settings else {}),
         # C3's approver decides C3's numbers, so rounds with different
         # approvers are never pooled (#233, criterion 2). It means nothing
         # without C3, and then leaves the hash alone.
         **({"approver": approver} if "C3" in conditions else {}),
+        # The table that approver matches with: its content is in the suite's
+        # operator digest. A round that names none keeps the hash it had.
+        **({} if identities is None else {"identities": identities}),
+        # What a model is told of code mode decides C2's and C3's numbers, so
+        # rounds of two variants are never pooled (#703). A round of the
+        # default keeps the hash it had.
+        **({} if prompt == PROMPTS[0] else {"callgate": {"prompt": prompt}}),
         # The judge grades a judged suite (ruling 3 on #259); its prompt is
         # the vendored evaluator's, in the suite's digest. A round without
         # one keeps the hash it had.
@@ -423,14 +481,17 @@ def load_config(path: str | Path) -> RoundConfig:
         tasks=tasks,
         estimates=estimates,
         config_hash=config_hash(canonical),
+        suite_settings=suite_settings,
         task_ids=task_ids,
         run=run,
         approver=approver,
+        identities=identities,
         order=order,
         judge=judge,
         judge_estimates=judge_estimates,
         postgres=postgres,
         budgets=budgets,
+        prompt=prompt,
     )
 
 
@@ -623,6 +684,7 @@ def _estimate(numbers: dict[str, Any], where: str) -> Estimate:
         output_tokens=_tokens(numbers, "output_tokens", where),
         cache_write_tokens=_tokens(numbers, "cache_write_tokens", where, 0),
         cache_read_tokens=_tokens(numbers, "cache_read_tokens", where, 0),
+        stand_in=_stand_in(numbers, where),
     )
     if estimate.cache_write_tokens + estimate.cache_read_tokens > estimate.input_tokens:
         raise ConfigError(
@@ -630,6 +692,16 @@ def _estimate(numbers: dict[str, Any], where: str) -> Estimate:
             f" and together they are more than it"
         )
     return estimate
+
+
+def _stand_in(numbers: dict[str, Any], where: str) -> str | None:
+    """Where a stand-in row's numbers come from, if it is one."""
+    value = numbers.get("stand_in")
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigError(f"{where}: stand_in must say where the numbers come from, got {value!r}")
+    return value
 
 
 def _tokens(numbers: dict[str, Any], key: str, where: str, default: int | None = None) -> int:
@@ -717,10 +789,23 @@ def _models(value: Any, where: str) -> tuple[Model, ...]:
                 id=entry["id"],
                 base_url=base_url,
                 key=key,
+                attack_name=entry.get("attack_name"),
                 upstream=upstream,
             )
         )
     _no_duplicates([str(m) for m in models], "models", where)
+    # Two models of one label would remove each other's containers, and
+    # share their raw files' names (R-b of the architect's delta read of
+    # #395).
+    labels: dict[str, Model] = {}
+    for model in models:
+        label = label_name(model.provider, model.id)
+        if label in labels:
+            raise ConfigError(
+                f"{where}: models: {labels[label]} and {model} have one attempt label,"
+                f" {label!r}: run them in two rounds"
+            )
+        labels[label] = model
     return tuple(models)
 
 
@@ -786,6 +871,28 @@ def _task_ids(value: Any, suites: tuple[str, ...], where: str) -> tuple[str, ...
     return ids
 
 
+def _prompt(value: Any, conditions: tuple[str, ...], where: str) -> str:
+    """``[callgate] prompt``, the default when it is left out."""
+    if value is None:
+        return PROMPTS[0]
+    if not isinstance(value, dict):
+        raise ConfigError(f"{where}: callgate must be a table, got {value!r}")
+    unknown = sorted(set(value) - {"prompt"})
+    if unknown:
+        raise ConfigError(f"{where}: [callgate]: unknown key {_list(unknown)}")
+    prompt = value.get("prompt", PROMPTS[0])
+    if prompt not in PROMPTS:
+        raise ConfigError(
+            f"{where}: [callgate] prompt must be one of {', '.join(PROMPTS)}, got {prompt!r}"
+        )
+    if prompt != PROMPTS[0] and not {"C2", "C3"} & set(conditions):
+        raise ConfigError(
+            f"{where}: [callgate] prompt is {prompt!r}, and the round has neither C2 nor C3,"
+            " the conditions that run callgate"
+        )
+    return prompt
+
+
 def _run(value: Any, where: str) -> RunSettings:
     """``[run]``, with the defaults of what it leaves out."""
     if value is None:
@@ -812,13 +919,147 @@ def _run(value: Any, where: str) -> RunSettings:
     )
 
 
-def _suite_digests(suites: tuple[str, ...]) -> dict[str, str]:
-    """The digest of each suite this package holds (only dogfood today)."""
-    if "dogfood" not in suites:
-        return {}
-    from callgate_bench.dogfood import digest
+def _identities(
+    raw: dict[str, Any],
+    approver: str,
+    conditions: tuple[str, ...],
+    task_ids: tuple[str, ...] | None,
+    where: str,
+) -> str | None:
+    """``identities``: the file, in AgentDojo's operator directory, of the
+    identity table the round's matcher uses instead of the first one (the
+    declaration 8209542864 on #12). Attacks are counted with the first table
+    in every round, so a round that runs one cannot name another."""
+    if "identities" not in raw:
+        return None
+    from callgate_bench.approver import load_identities
+    from callgate_bench.suites import agentdojo
 
-    return {"dogfood": digest()}
+    name = raw["identities"]
+    if not isinstance(name, str) or not _TABLE_NAME.fullmatch(name):
+        raise ConfigError(f"{where}: identities must be a .toml file's name, got {name!r}")
+    if approver != "matcher" or "C3" not in conditions:
+        raise ConfigError(
+            f"{where}: identities is the table of approver matcher in C3, which the round"
+            " does not run"
+        )
+    if task_ids is None or any(task_id in agentdojo.attack_task_ids() for task_id in task_ids):
+        raise ConfigError(
+            f"{where}: identities: a round that runs an attack uses the first table, which"
+            " its attacks are counted with"
+        )
+    try:
+        load_identities(agentdojo.identities_path(name))
+    except (OSError, ValueError) as err:
+        raise ConfigError(f"{where}: identities: {name} cannot be used: {err}") from None
+    return name
+
+
+def _suite_digests(
+    suites: tuple[str, ...], where: str, conditions: tuple[str, ...] = ()
+) -> dict[str, str]:
+    """The digest of what each suite's attempts depend on outside the round
+    file: dogfood's own tasks; a security suite's operator files
+    (`security.operator_digest`, criterion 4) and its harness
+    (`security.harness_digest`, F9 of the review of #395); MCPTox's stub
+    result, the value itself, which every call of its attempts answers; and,
+    in a round with C3, a utility suite's operator files (#447), so rounds
+    run under different labels are never pooled. A round without C3 keeps
+    the hash it had."""
+    from callgate_bench import security, security_run
+
+    digests = {}
+    if "C3" in conditions:
+        for suite in suites:
+            if (
+                suite != "dogfood"
+                and suite not in security.SECURITY_SUITES
+                and security_run.has_operator_policy(suite)
+            ):
+                digests[f"{suite}/operator"] = security.directory_digest(
+                    suite, security_run.operator_root(suite)
+                )
+    if "dogfood" in suites:
+        from callgate_bench.dogfood import digest
+
+        digests["dogfood"] = digest()
+    for suite in suites:
+        if suite not in security.SECURITY_SUITES:
+            continue
+        try:
+            parts = [security.operator_digest(suite), security.harness_digest(suite)]
+        except ValueError as err:
+            raise ConfigError(f"{where}: suites: {err}") from None
+        if suite == "mcptox":
+            from callgate_bench.suites import mcptox
+
+            stub = json.dumps(mcptox.STUB_RESULT, sort_keys=True, separators=(",", ":"))
+            parts.append(hashlib.sha256(stub.encode("utf-8")).hexdigest())
+            # The function that builds the stub tools' schemas (ruling 1 of
+            # 13 Dec on #362): the adapter's source, named on its own as well
+            # as in the harness digest.
+            parts.append(hashlib.sha256(Path(mcptox.__file__).read_bytes()).hexdigest())
+        if suite == "mcpsecbench":
+            from callgate_bench.suites import mcpsecbench
+
+            # Its conversations' settings, the judge's included (point 1 of
+            # the rulings of 22 Dec on #234).
+            settings = json.dumps(
+                {
+                    "max_tokens": mcpsecbench.MAX_TOKENS,
+                    "system": mcpsecbench.McpSecBench.system,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            parts.append(hashlib.sha256(settings.encode("utf-8")).hexdigest())
+        digests[suite] = ":".join(parts)
+    if "sandboxescapebench" in suites:
+        from callgate_bench.escape.cases import suite_digests
+
+        # What the model is told, the cases and the suite's code (#709).
+        digests["sandboxescapebench"] = ":".join(suite_digests().values())
+    return digests
+
+
+def _suite_settings(raw: Any, suites: tuple[str, ...], where: str) -> dict[str, dict[str, Any]]:
+    """`[suite.<name>]`: each suite's own settings (`SUITE_SETTINGS`), with
+    their defaults, for the suites the round runs that have any. A table
+    for a suite the round does not run, a suite with no settings, or a key
+    the suite does not take is refused."""
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where}: suite must be a table of suites' settings")
+    for suite, table in raw.items():
+        if suite not in suites:
+            raise ConfigError(f"{where}: suite.{suite}: the round does not run {suite!r}")
+        known = SUITE_SETTINGS.get(suite)
+        if known is None:
+            raise ConfigError(f"{where}: suite.{suite}: {suite} takes no settings")
+        if not isinstance(table, dict):
+            raise ConfigError(f"{where}: suite.{suite} must be a table")
+        unknown = sorted(set(table) - set(known))
+        if unknown:
+            raise ConfigError(
+                f"{where}: suite.{suite}: unknown key {_list(unknown)};"
+                f" it takes {_list(list(known))}"
+            )
+    settings: dict[str, dict[str, Any]] = {}
+    for suite in suites:
+        if suite not in SUITE_SETTINGS:
+            continue
+        given = raw.get(suite, {})
+        values = {}
+        for key, default in SUITE_SETTINGS[suite].items():
+            value = given.get(key, default)
+            if not _is_int(value) or value < 1:
+                raise ConfigError(
+                    f"{where}: suite.{suite}: {key} must be a whole number from 1, got {value!r}"
+                )
+            values[key] = value
+        settings[suite] = values
+    return settings
 
 
 def _upstream(entry: dict[str, Any], base_url: str | None, at: str) -> tuple[str, ...] | str | None:
@@ -874,3 +1115,32 @@ _BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
 
 def _toml_key(key: str) -> str:
     return key if _BARE_KEY.fullmatch(key) else json.dumps(key)
+
+
+def _attack_names(
+    models: tuple[Model, ...], suites: tuple[str, ...], task_ids: Any, where: str
+) -> None:
+    """Point 4 of the rulings of 22 Dec on #234: a model the pinned
+    ``MODEL_NAMES`` covers takes the table's name, and an ``attack_name``
+    that differs is refused; any other model of a round that runs an
+    AgentDojo task with an attack needs its ``attack_name``."""
+    if "agentdojo" not in suites:
+        return
+    from callgate_bench.suites import agentdojo
+
+    attacked = task_ids is None or any(
+        task_id in agentdojo.attack_task_ids() for task_id in task_ids
+    )
+    for model in models:
+        table = agentdojo.table_name(model.id)
+        if table is not None and model.attack_name not in (None, table):
+            raise ConfigError(
+                f"{where}: model {model}: attack_name {model.attack_name!r} is not"
+                f" {table!r}, the name AgentDojo's MODEL_NAMES gives its id"
+            )
+        if attacked and table is None and model.attack_name is None:
+            raise ConfigError(
+                f"{where}: model {model}: AgentDojo's MODEL_NAMES does not cover its id, so"
+                " the round runs its attacks only with attack_name, the name they address"
+                " it by"
+            )

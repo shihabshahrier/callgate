@@ -12,16 +12,16 @@ use async_trait::async_trait;
 use axum::response::IntoResponse;
 use callgate_proto::errors::{ErrorCode, ModelError};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    ListPromptsRequestMethod, ListPromptsResult, ListResourceTemplatesRequestMethod,
-    ListResourceTemplatesResult, ListResourcesRequestMethod, ListResourcesResult, ListToolsResult,
-    PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, CompleteRequestMethod,
+    CompleteRequestParams, CompleteResult, ContentBlock, Implementation, ListPromptsRequestMethod,
+    ListPromptsResult, ListResourceTemplatesRequestMethod, ListResourceTemplatesResult,
+    ListResourcesRequestMethod, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
+    ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::{NotificationContext, RequestContext, ServerInitializeError};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
-use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::progress::{ClientProgress, ProgressSink};
@@ -248,36 +248,129 @@ pub type InputSender = tokio::sync::watch::Sender<Option<rmcp::model::InputRequi
 /// finds the call kept reads them once the call has ended, and goes on with
 /// the stored run rather than with the call's own answer. A call that went
 /// on with its run, or that answers with its run's end, keeps its answer.
+///
+/// It also says when the call is suspending (#429): it gave up a wait for
+/// good, so it has nothing left to wait for a person on, and it stores its
+/// run and ends. A retry that drives the call waits for that end for a
+/// bounded time from then on ([`StoredWaits::until_suspending`]): the bound
+/// runs from the mark, not from the retry (item 2 of the review of #469).
+///
+/// And it says which requests the call hands with no live wait (#405): its
+/// run is stored waiting on them at once, as with a short wait of 0 s, so
+/// the call's `input_required` tells its client the run waits, and goes out
+/// only once the call has ended, its row free to resume.
 #[derive(Clone, Debug, Default)]
-pub struct StoredWaits(Arc<std::sync::Mutex<Vec<String>>>);
+pub struct StoredWaits(Arc<Waits>);
+
+/// [`StoredWaits`]'s notes and its suspending mark.
+#[derive(Debug, Default)]
+struct Waits {
+    /// The requests the call noted.
+    noted: std::sync::Mutex<Vec<String>>,
+    /// The requests the call hands with no live wait (#405).
+    at_once: std::sync::Mutex<Vec<String>>,
+    /// When the call became suspending, on tokio's clock: set once, by the
+    /// first mark, and never cleared.
+    suspending: std::sync::OnceLock<tokio::time::Instant>,
+    /// Wakes [`StoredWaits::until_suspending`] once the mark is set.
+    marked: tokio::sync::Notify,
+    /// Whether the call has its run ([`StoredWaits::has_run`]).
+    has_run: std::sync::atomic::AtomicBool,
+}
 
 impl StoredWaits {
-    /// The call's run was stored waiting on request `approval_id`.
+    /// The call's run was stored waiting on request `approval_id`. The call
+    /// is suspending too.
     pub fn note(&self, approval_id: &str) {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(approval_id.to_owned());
+        self.noted().push(approval_id.to_owned());
+        self.suspending();
     }
 
     /// The call answers with its run's end, after all: it takes back every
     /// note, so its answer stands for the retry that finds it (A of the
-    /// rulings on the tester's list for #431).
+    /// rulings on the tester's list for #431). It is still suspending: it
+    /// ends now.
     pub fn ended(&self) {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        self.noted().clear();
     }
 
     /// Whether the call noted that its run was stored waiting on request
     /// `approval_id`.
     pub fn on(&self, approval_id: &str) -> bool {
+        self.noted().iter().any(|noted| noted == approval_id)
+    }
+
+    /// Says whether the call has its run: it is the run's first call, or it
+    /// claimed the run and goes on with it. A call that found the run in
+    /// another's hands, or left it to another, has not (#429).
+    pub fn set_has_run(&self, has_run: bool) {
         self.0
+            .has_run
+            .store(has_run, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the call has its run ([`StoredWaits::set_has_run`]): of the
+    /// calls that retries of one request started, its answer is the run's.
+    pub fn has_run(&self) -> bool {
+        self.0.has_run.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The call gave up a wait for good: it stores its run and ends, with
+    /// nothing left to wait for a person on (#429). The first mark's time
+    /// is kept; a later mark changes nothing.
+    pub fn suspending(&self) {
+        let _ = self.0.suspending.set(tokio::time::Instant::now());
+        self.0.marked.notify_waiters();
+    }
+
+    /// When the call became suspending ([`StoredWaits::suspending`]), if it
+    /// has.
+    pub fn suspending_since(&self) -> Option<tokio::time::Instant> {
+        self.0.suspending.get().copied()
+    }
+
+    /// Resolves once the call is suspending ([`StoredWaits::suspending`]),
+    /// at once if it is already, with when it became so.
+    pub async fn until_suspending(&self) -> tokio::time::Instant {
+        loop {
+            let marked = self.0.marked.notified();
+            tokio::pin!(marked);
+            // Registered before the mark is read, so a mark set in between
+            // still wakes it.
+            marked.as_mut().enable();
+            if let Some(since) = self.suspending_since() {
+                return since;
+            }
+            marked.await;
+        }
+    }
+
+    /// The call hands request `approval_id` with no live wait: its run is
+    /// stored waiting on it at once (#405). Noted before the request is
+    /// handed.
+    pub fn at_once(&self, approval_id: &str) {
+        self.0
+            .at_once
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(approval_id.to_owned());
+    }
+
+    /// Whether the call hands request `approval_id` with no live wait.
+    pub fn stores_at_once(&self, approval_id: &str) -> bool {
+        self.0
+            .at_once
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .any(|noted| noted == approval_id)
+    }
+
+    fn noted(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.0
+            .noted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -476,6 +569,14 @@ impl CallContext {
             .map(|ended| Box::pin(ended.cancelled_owned()) as _)
     }
 
+    /// Whether the call has ended for its client by now (see
+    /// [`with_ended`](Self::with_ended)).
+    pub fn has_ended(&self) -> bool {
+        self.ended
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+    }
+
     /// A call that retries one that returned `input_required`.
     pub fn with_retry(mut self, retry: Retry) -> Self {
         self.retry = Some(retry);
@@ -551,6 +652,12 @@ pub fn error_result(error: &ModelError) -> CallToolResult {
 pub trait Surface: Send + Sync + fmt::Debug + 'static {
     /// The tools a client sees now.
     async fn list_tools(&self) -> Result<Vec<Tool>, ErrorData>;
+
+    /// The `instructions` a client gets when it connects (DX-004). The
+    /// default gives none.
+    fn instructions(&self) -> Option<&str> {
+        None
+    }
 
     /// The answer to one `tools/call` from `from`. A refusal the model
     /// should read (a denial, an unknown tool) is a result with `isError:
@@ -743,10 +850,10 @@ impl FrontEnd {
             inner: tokio::io::stdout(),
             left: left.clone(),
         };
-        // A client's message that repeats a key is refused before rmcp reads
-        // it (#336).
-        let stdin = crate::keys::RefusingLines::new(tokio::io::stdin());
-        let session = self.serve((stdin, stdout));
+        // A client's message that repeats a key, or has one serde_json keeps
+        // for itself, is refused and answered before rmcp reads it (#336,
+        // #588).
+        let session = self.serve(crate::keys::stdio(tokio::io::stdin(), stdout));
         tokio::pin!(session, stop);
         let running = tokio::select! {
             started = &mut session => match started {
@@ -772,7 +879,14 @@ impl FrontEnd {
                 waiting.await
             }
         };
-        ended.map_err(|error| FrontEndError(format!("stdio session: {error}")))?;
+        // A `JoinError`'s own text carries a panicked task's payload, which
+        // the panic hook never redacts (#43, #385): only whether it panicked.
+        ended.map_err(|error| {
+            FrontEndError(format!(
+                "stdio session: {}",
+                callgate_proto::text::join_error_text(error.is_panic())
+            ))
+        })?;
         Ok(())
     }
 
@@ -826,14 +940,23 @@ impl FrontEnd {
             ));
         let stop = cancel.clone();
         let task = tokio::spawn(async move {
+            crate::test_hooks::panic_member_if_asked("http-listener");
             axum::serve(listener, router)
                 .with_graceful_shutdown(stop.cancelled_owned())
                 .await
         });
+        // Its end is watched, never awaited on the handle, so `serve`'s set
+        // learns it (#385, row 3) and `shutdown` still reports it.
+        let (sender, ended) = tokio::sync::watch::channel(None);
+        tokio::spawn(async move {
+            let joined = task.await;
+            let panicked = joined.as_ref().is_err_and(tokio::task::JoinError::is_panic);
+            sender.send_replace(Some((panicked, http_ended(joined))));
+        });
         Ok(HttpFrontEnd {
             url: format!("http://{bound}{HTTP_PATH}"),
             cancel,
-            task,
+            ended,
         })
     }
 }
@@ -844,38 +967,12 @@ impl FrontEnd {
 /// does not declare.
 impl ServerHandler for FrontEnd {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("callgate", env!("CARGO_PKG_VERSION")))
-    }
-
-    /// A client's message that repeated a key, replaced on its way in
-    /// ([`crate::keys::RefusingLines`]), is refused as an invalid request
-    /// (#336). Any other method this front end does not declare is not
-    /// found, as before.
-    async fn on_custom_request(
-        &self,
-        request: rmcp::model::CustomRequest,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<rmcp::model::CustomResult, ErrorData> {
-        if request.method == crate::keys::REFUSED_METHOD {
-            // The reason `RefusingLines` wrote, named and bounded there.
-            let reason = request
-                .params
-                .as_ref()
-                .and_then(|params| params.get("reason"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("it reads two ways")
-                .to_owned();
-            return Err(ErrorData::invalid_request(
-                format!("callgate refused the message: {reason}"),
-                None,
-            ));
+        let info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("callgate", env!("CARGO_PKG_VERSION")));
+        match self.surface.instructions() {
+            Some(instructions) => info.with_instructions(instructions),
+            None => info,
         }
-        Err(ErrorData::new(
-            rmcp::model::ErrorCode::METHOD_NOT_FOUND,
-            request.method,
-            None,
-        ))
     }
 
     /// `logging/setLevel` (2025-11-25) is accepted and changes nothing:
@@ -928,6 +1025,20 @@ impl ServerHandler for FrontEnd {
         Err(ErrorData::method_not_found::<
             ListResourceTemplatesRequestMethod,
         >())
+    }
+
+    /// `completion/complete` is not a method `serve` has: it declares no
+    /// `completions` and passes on no server's, as with resources and
+    /// prompts (#381, the architect's ruling 8110163100). rmcp's default
+    /// answers an empty result, which would tell a client that a completion
+    /// was looked for.
+    async fn complete(
+        &self,
+        _request: CompleteRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CompleteResult, ErrorData> {
+        self.request(&context.meta.0, &context.extensions).await?;
+        Err(ErrorData::method_not_found::<CompleteRequestMethod>())
     }
 
     async fn list_tools(
@@ -1094,7 +1205,9 @@ const INPUT_REQUIRED_SINCE: &str = "2026-07-28";
 pub struct HttpFrontEnd {
     url: String,
     cancel: CancellationToken,
-    task: JoinHandle<io::Result<()>>,
+    /// The server task's end, once it has: whether it panicked, and how
+    /// `shutdown` reports it.
+    ended: tokio::sync::watch::Receiver<Option<(bool, Result<(), FrontEndError>)>>,
 }
 
 impl HttpFrontEnd {
@@ -1105,9 +1218,24 @@ impl HttpFrontEnd {
 
     /// Stops accepting requests, ends every session and waits for the
     /// server to finish.
-    pub async fn shutdown(self) -> Result<(), FrontEndError> {
+    pub async fn shutdown(mut self) -> Result<(), FrontEndError> {
         self.cancel.cancel();
-        http_ended(self.task.await)
+        match self.ended.wait_for(Option::is_some).await {
+            Ok(ended) => ended.as_ref().map_or(Ok(()), |(_, said)| said.clone()),
+            Err(_) => Err(FrontEndError("HTTP server task: it ended early".to_owned())),
+        }
+    }
+
+    /// The server task's end: `true` when it panicked. A member of
+    /// `serve`'s set (#385, row 3): its end before the stop ends `serve`.
+    pub fn ended(&self) -> impl Future<Output = bool> + Send + 'static {
+        let mut ended = self.ended.clone();
+        async move {
+            match ended.wait_for(Option::is_some).await {
+                Ok(ended) => ended.as_ref().is_some_and(|(panicked, _)| *panicked),
+                Err(_) => false,
+            }
+        }
     }
 }
 
@@ -1164,16 +1292,17 @@ fn dns_rebinding_checked(
     }
 }
 
-/// A client's POST whose JSON repeats a key in one of its objects, or nests
-/// too deep, is refused as an invalid request (`-32600`, HTTP 400) before
-/// rmcp reads it, and nothing of it reaches a server (TRU-003, the ruling on
-/// #336). The `Host` and `Origin` are checked first, as rmcp checks them, so
-/// no web page the Origin check stops reaches the scan, and the body is read
-/// only up to rmcp's 4 MiB bound (F5 of the architect's review of #339);
-/// one over it is refused as a parse error (`-32700`, HTTP 413). The
-/// refusal's id is the message's top-level id as the scan read it: none when
-/// there is more than one, or the message is an answer (F6, F7). The first
-/// refusal is logged at `warn`.
+/// A client's POST whose JSON repeats a key in one of its objects, has a key
+/// serde_json keeps for itself (#588), nests too deep, or, as rmcp parses
+/// it, holds a number its field cannot hold (#742), is refused as an
+/// invalid request (`-32600`, HTTP 400) before rmcp reads it, and nothing of
+/// it reaches a server (TRU-003, the ruling on #336). The `Host` and `Origin`
+/// are checked first, as rmcp checks them, so no web page the Origin check
+/// stops reaches the scan, and the body is read only up to rmcp's 4 MiB bound
+/// (F5 of the architect's review of #339); one over it is refused as a parse
+/// error (`-32700`, HTTP 413). The refusal's id is the message's top-level id
+/// as the scan read it: none when there is more than one, or the message is
+/// an answer (F6, F7). The first refusal is logged at `warn`.
 async fn refuse_repeated_keys(
     axum::extract::State(port): axum::extract::State<u16>,
     request: axum::extract::Request,
@@ -1196,7 +1325,7 @@ async fn refuse_repeated_keys(
     let Ok(bytes) = axum::body::to_bytes(body, MAX_REQUEST_BODY_BYTES).await else {
         return refusal(
             axum::http::StatusCode::PAYLOAD_TOO_LARGE,
-            serde_json::Value::Null,
+            None,
             -32700,
             "callgate refused the message: it is over the 4 MiB bound on one request".to_owned(),
         );
@@ -1205,7 +1334,16 @@ async fn refuse_repeated_keys(
     for &byte in bytes.iter() {
         scan.byte(byte);
     }
-    if let Some(refused) = scan.refused().cloned() {
+    // TRU-003 (#742): what the scan passes is parsed as rmcp's service
+    // parses it, and a float that is not finite there refuses it as the scan
+    // would. The service parses the same bytes again; this parse is only
+    // looked at.
+    let refused = scan.refused().cloned().or_else(|| {
+        serde_json::from_slice::<rmcp::model::ClientJsonRpcMessage>(&bytes)
+            .ok()
+            .and_then(|message| crate::parsed_refusal(&message))
+    });
+    if let Some(refused) = refused {
         if LOGGED.swap(true, Ordering::Relaxed) {
             tracing::debug!("another client message was refused");
         } else {
@@ -1215,16 +1353,12 @@ async fn refuse_repeated_keys(
                 refused.reason(None)
             );
         }
-        let id = if scan.has_method() {
-            scan.top_level_id().unwrap_or(serde_json::Value::Null)
-        } else {
-            serde_json::Value::Null
-        };
+        let id = scan.has_method().then(|| scan.top_level_id()).flatten();
         return refusal(
             axum::http::StatusCode::BAD_REQUEST,
             id,
             -32600,
-            format!("callgate refused the message: {}", refused.reason(None)),
+            refused.told(),
         );
     }
     next.run(axum::extract::Request::from_parts(
@@ -1234,19 +1368,23 @@ async fn refuse_repeated_keys(
     .await
 }
 
-/// A JSON-RPC error for request `id`, with `status`.
+/// A JSON-RPC error for request `id`, with `status`. An id that cannot be
+/// told is left out: MCP's schema has `id?: string | number`, so `null` is
+/// no id there.
 fn refusal(
     status: axum::http::StatusCode,
-    id: serde_json::Value,
+    id: Option<rmcp::model::RequestId>,
     code: i64,
     message: String,
 ) -> axum::response::Response {
     use axum::response::IntoResponse as _;
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "jsonrpc": "2.0",
-        "id": id,
         "error": {"code": code, "message": message},
     });
+    if let Some(id) = id {
+        body["id"] = serde_json::json!(id);
+    }
     (
         status,
         [(axum::http::header::CONTENT_TYPE, "application/json")],
@@ -1295,6 +1433,56 @@ impl std::error::Error for FrontEndError {}
 mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    use super::StoredWaits;
+
+    /// #429: a retry's bound starts once the call is suspending. The wait
+    /// for it resolves on the mark, at once when it is set already, with the
+    /// first mark's time, which a later mark keeps; on a note too, and a
+    /// note taken back leaves the call suspending.
+    #[tokio::test]
+    async fn app_002_until_suspending_resolves_once_the_call_is_suspending() {
+        let short = std::time::Duration::from_millis(50);
+        let waits = StoredWaits::default();
+        let waiting = tokio::spawn({
+            let waits = waits.clone();
+            async move { waits.until_suspending().await }
+        });
+        tokio::time::sleep(short).await;
+        assert!(!waiting.is_finished(), "resolved before the mark");
+        waits.suspending();
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .expect("the mark wakes the wait")
+            .expect("the wait's task");
+        let since = tokio::time::timeout(short, waits.until_suspending())
+            .await
+            .expect("at once once marked");
+        // The bound runs from the first mark (item 2 of the review of
+        // #469): a later mark, as a note makes, keeps its time.
+        tokio::time::sleep(short).await;
+        waits.note("ap_0");
+        assert_eq!(
+            waits.suspending_since(),
+            Some(since),
+            "a later mark moved it"
+        );
+
+        let noted = StoredWaits::default();
+        assert!(
+            tokio::time::timeout(short, noted.until_suspending())
+                .await
+                .is_err(),
+            "a call with no mark is not suspending"
+        );
+        noted.note("ap_1");
+        assert!(noted.on("ap_1"));
+        noted.ended();
+        assert!(!noted.on("ap_1"));
+        tokio::time::timeout(short, noted.until_suspending())
+            .await
+            .expect("a note marks the call, and taking it back keeps the mark");
+    }
+
     use super::*;
 
     const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#;
@@ -1335,10 +1523,10 @@ mod tests {
         let answer: serde_json::Value = refused.json().await.expect("json");
         assert_eq!(answer["id"], 7, "{answer}");
         assert_eq!(answer["error"]["code"], -32600, "{answer}");
-        assert!(
-            answer["error"]["message"]
-                .as_str()
-                .is_some_and(|m| m.contains("`to`")),
+        // callgate's own text, without the client's key (#588).
+        assert_eq!(
+            answer["error"]["message"],
+            "callgate refused the message: it repeats a key in one of its objects, so it reads two ways",
             "{answer}"
         );
         let clean = r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"a","arguments":{"to":"x"}}}"#;
@@ -1357,7 +1545,7 @@ mod tests {
                 .json()
                 .await
                 .expect("json");
-        assert_eq!(answer["id"], serde_json::Value::Null, "{answer}");
+        assert_eq!(answer.get("id"), None, "{answer}");
         // F5: a web page's POST is refused on its Origin before any scan,
         // repeated key or not, as rmcp refuses it.
         for body in [
@@ -1384,6 +1572,62 @@ mod tests {
             .await
             .expect("post");
         assert_eq!(own.status(), 200);
+        server.abort();
+    }
+
+    /// TRU-003 (#742): the HTTP front end refuses a client's POST with a
+    /// number its 32-bit float field cannot hold (`1e39`, which would read
+    /// as infinity and be written back as `null`), as it refuses a repeated
+    /// key: an invalid request, with callgate's own text, before the service
+    /// behind it sees it. A number that narrows to a finite one passes.
+    #[tokio::test]
+    async fn tru_003_the_http_front_end_refuses_a_number_its_float_cannot_hold() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let router = axum::Router::new()
+            .route(
+                "/mcp",
+                axum::routing::post(|body: String| async move { format!("passed {body}") }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                address.port(),
+                refuse_repeated_keys,
+            ));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let client = reqwest::Client::new();
+        let post = |body: String| {
+            client
+                .post(format!("http://{address}/mcp"))
+                .header("content-type", "application/json")
+                .body(body)
+                .send()
+        };
+        let answer = |priority: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":1,"result":{{"model":"m","role":"assistant","content":{{"type":"text","text":"t","annotations":{{"priority":{priority}}}}}}}}}"#
+            )
+        };
+        let refused = post(answer("1e39")).await.expect("post");
+        assert_eq!(refused.status(), 400);
+        let refusal: serde_json::Value = refused.json().await.expect("json");
+        assert_eq!(refusal["error"]["code"], -32600, "{refusal}");
+        assert_eq!(
+            refusal["error"]["message"],
+            "callgate refused the message: it holds a number its field cannot hold, which would \
+             read as infinity",
+            "{refusal}"
+        );
+        // An answer: its id is not guessed (F7 of the review of #339).
+        assert_eq!(refusal.get("id"), None, "{refusal}");
+        let finite = answer("1e38");
+        let passed = post(finite.clone()).await.expect("post");
+        assert_eq!(passed.status(), 200);
+        assert_eq!(
+            passed.text().await.expect("text"),
+            format!("passed {finite}")
+        );
         server.abort();
     }
 

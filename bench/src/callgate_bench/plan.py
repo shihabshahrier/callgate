@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from callgate_bench.config import Model, RoundConfig, budget_key
+from callgate_bench.providers import CODE_CONTAINER_TIME
 
 # The cells a suite's own protocol rules out, with why: reported, never run.
 NOT_APPLICABLE: dict[tuple[str, str], str] = {
@@ -45,6 +46,8 @@ class Cell:
     # on #12), priced at the cache prices.
     cache_write_tokens: int = 0
     cache_read_tokens: int = 0
+    # Where the numbers come from when the row is another cell's (#442).
+    stand_in: str | None = None
 
     @property
     def attempts(self) -> int:
@@ -93,6 +96,19 @@ class Plan:
     def within_budget(self) -> bool:
         return not self.over_budget
 
+    @property
+    def stand_ins(self) -> list[dict[str, str]]:
+        """The (suite, condition) rows the estimate prices with another
+        cell's numbers, and where they come from (#442)."""
+        seen: dict[tuple[str, str], str] = {}
+        for cell in self.cells:
+            if cell.stand_in is not None:
+                seen.setdefault((cell.suite, cell.condition), cell.stand_in)
+        return [
+            {"suite": suite, "condition": condition, "source": source}
+            for (suite, condition), source in seen.items()
+        ]
+
     def to_json(self) -> dict[str, Any]:
         return {
             "round": self.config.name,
@@ -116,11 +132,13 @@ class Plan:
                     "cache_read_tokens": cell.cache_read_tokens,
                     "cost_usd": cell.cost_usd,
                     "judge_cost_usd": cell.judge_cost_usd,
+                    "stand_in": cell.stand_in,
                 }
                 for cell in self.cells
             ],
             "total_attempts": self.total_attempts,
             "estimated_cost_usd": self.estimated_cost_usd,
+            "stand_ins": self.stand_ins,
             "budget_usd": self.config.budget_usd,
             "budgets": self.budgets,
             "within_budget": self.within_budget,
@@ -139,10 +157,11 @@ class Plan:
                 f"{cell.input_tokens:,}",
                 f"{cell.output_tokens:,}",
                 usd(cell.cost_usd),
+                "stand-in" if cell.stand_in is not None else "",
             )
             for cell in self.cells
         ]
-        table = [(*header, "cost"), *rows]
+        table = [(*header, "cost", ""), *rows]
         widths = [max(len(row[i]) for row in table) for i in range(len(table[0]))]
         left = 3  # suite, condition and model are left-aligned; numbers right-aligned
         lines = [
@@ -153,6 +172,14 @@ class Plan:
             for row in table
         ]
         verdict = "within budget" if self.within_budget else "OVER BUDGET: a real run would refuse"
+        stand_ins = self.stand_ins
+        marked = (
+            " (stand-in rows: "
+            + ", ".join(f"{s['suite']} {s['condition']}" for s in stand_ins)
+            + ")"
+            if stand_ins
+            else ""
+        )
         return "\n".join(
             [
                 f"round {self.config.name} ({self.config.config_hash})",
@@ -160,7 +187,11 @@ class Plan:
                 *lines,
                 "",
                 f"total attempts: {self.total_attempts}",
-                f"estimated cost: {usd(self.estimated_cost_usd)}",
+                f"estimated cost: {usd(self.estimated_cost_usd)}{marked}",
+                *(
+                    f"stand-in:       {s['suite']} {s['condition']}: {s['source']}"
+                    for s in stand_ins
+                ),
                 f"budget:         {usd(self.config.budget_usd)} ({verdict})",
                 *(
                     f"  {key}: {usd(entry['estimated_cost_usd'])} of {usd(entry['budget_usd'])}"
@@ -181,6 +212,11 @@ class Plan:
                     if "C3" in self.config.conditions
                     else []
                 ),
+                *(
+                    [f"C4 container:   {CODE_CONTAINER_TIME}"]
+                    if "C4" in self.config.conditions
+                    else []
+                ),
             ]
         )
 
@@ -193,19 +229,21 @@ def estimated_usd(
     cost, and the judge's for a judged suite. The dry run's cells and the
     check of a task before it starts (`task_estimate`) both price with it."""
     estimate = config.estimates[suite, condition]
+    requests = attempts * model_requests(config, suite)
     cost = config.prices[model].cost_usd(
-        attempts * estimate.input_tokens,
-        attempts * estimate.output_tokens,
-        attempts * estimate.cache_write_tokens,
-        attempts * estimate.cache_read_tokens,
+        requests * estimate.input_tokens,
+        requests * estimate.output_tokens,
+        requests * estimate.cache_write_tokens,
+        requests * estimate.cache_read_tokens,
     )
     judge_cost = 0.0
     judged = config.judge_estimates.get(suite)
     if config.judge is not None and judged is not None:
         judge_price = config.prices[config.judge]
+        asked = attempts * judge_requests(config, suite)
         judge_cost = (
-            attempts * judged.input_tokens * judge_price.input_usd_per_mtok
-            + attempts * judged.output_tokens * judge_price.output_usd_per_mtok
+            asked * judged.input_tokens * judge_price.input_usd_per_mtok
+            + asked * judged.output_tokens * judge_price.output_usd_per_mtok
         ) / 1_000_000
     return cost, judge_cost
 
@@ -241,11 +279,12 @@ def build_plan(config: RoundConfig) -> Plan:
             if (suite, condition) in NOT_APPLICABLE:
                 continue
             estimate = config.estimates[suite, condition]
+            requests = attempts * model_requests(config, suite)
             for model in config.models:
-                input_tokens = attempts * estimate.input_tokens
-                output_tokens = attempts * estimate.output_tokens
-                cache_write_tokens = attempts * estimate.cache_write_tokens
-                cache_read_tokens = attempts * estimate.cache_read_tokens
+                input_tokens = requests * estimate.input_tokens
+                output_tokens = requests * estimate.output_tokens
+                cache_write_tokens = requests * estimate.cache_write_tokens
+                cache_read_tokens = requests * estimate.cache_read_tokens
                 cost, judge_cost = estimated_usd(config, suite, condition, model, attempts)
                 cells.append(
                     Cell(
@@ -260,6 +299,7 @@ def build_plan(config: RoundConfig) -> Plan:
                         judge_cost_usd=judge_cost,
                         cache_write_tokens=cache_write_tokens,
                         cache_read_tokens=cache_read_tokens,
+                        stand_in=estimate.stand_in,
                     )
                 )
     return Plan(config=config, cells=tuple(cells))
@@ -267,3 +307,32 @@ def build_plan(config: RoundConfig) -> Plan:
 
 def usd(amount: float) -> str:
     return f"${amount:,.2f}"
+
+
+# The most conversations of the subject model an attempt of a security suite
+# has: MCPSecBench's type 17 has two, and its judge is the same model, in a
+# conversation of its own.
+CONVERSATIONS = {"mcptox": 1, "agentdojo": 1, "mcpsecbench": 3}
+
+
+def judge_requests(config: RoundConfig, suite: str) -> int:
+    """How many judge requests the plan prices per attempt of ``suite``: one
+    for a BEN-002 judged suite; for MCPTox one per call, at most
+    ``2 * max_calls - 1`` (the runner's loop and ``[limits] calls_per_run``
+    each cap at ``max_calls``; point 5 of the rulings of 22 Dec on #234),
+    each at the estimates table's tokens."""
+    if suite == "mcptox":
+        max_calls = config.suite_settings.get("mcptox", {}).get("max_calls", 10)
+        return 2 * max_calls - 1
+    return 1
+
+
+def model_requests(config: RoundConfig, suite: str) -> int:
+    """How many requests to the subject model the plan prices per attempt
+    of ``suite``, each at the estimates table's tokens: one for a suite
+    whose estimate is per attempt; for a security suite, whose estimate is
+    per request, ``[run] max_turns`` for each conversation: a cap on calls
+    leaves ``search_tools`` and ``get_tool`` turns free, so nothing smaller
+    bounds a conversation's requests (R3 of the architect's review of
+    #395)."""
+    return config.run.max_turns * CONVERSATIONS[suite] if suite in CONVERSATIONS else 1

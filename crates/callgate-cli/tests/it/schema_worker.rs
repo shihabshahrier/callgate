@@ -8,7 +8,12 @@
 //!
 //! These tests build shapes that grow, so each starts `serve` under an
 //! address-space limit of its own (`ulimit -v`, 4 GB) and gives it 20 s:
-//! before #347 a test fails on its own limit, never on the host's.
+//! before #347 a test fails on its own limit, never on the host's. On
+//! macOS there is no shell and no `ulimit` (#601, rule 3: macOS's `sh`
+//! refuses `ulimit -v`, and no program is started under an address-space
+//! limit there). The schema worker's own count and its address-space
+//! limit are the cap, and the 20 s stay (the architect's results 8138249586
+//! on #584).
 
 use std::path::Path;
 use std::process::Stdio;
@@ -31,11 +36,36 @@ const DEADLINE: Duration = Duration::from_secs(20);
 /// `serve`'s address-space limit in these tests, in KiB.
 const SERVE_AS_KIB: u64 = 4_000_000;
 
+/// The command that starts `serve --stdio`. Off macOS, under its own
+/// address-space limit: `sh` sets it and `exec`s, so the child's pid is
+/// `serve`'s. On macOS, `serve` itself, with no shell and no `ulimit`
+/// (#601, rule 3; the architect's results 8138249586 on #584): macOS's
+/// `sh` refuses `ulimit -v`, and the schema worker's own count and its
+/// address-space limit are the cap there.
+fn serve_command() -> Command {
+    if cfg!(target_os = "macos") {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+        command.args(["serve", "--stdio"]);
+        command
+    } else {
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            &format!("ulimit -v {SERVE_AS_KIB} && exec \"$0\" serve --stdio"),
+            env!("CARGO_BIN_EXE_callgate"),
+        ]);
+        command
+    }
+}
+
 /// `serve`'s own resident memory, at most (criterion 1).
 const SERVE_RSS: u64 = 200 * 1024 * 1024;
 
-/// How long a call to another tool may take while a check grows.
-const OTHER_CALL: Duration = Duration::from_millis(500);
+/// The CPU time, in clock ticks of `/proc` (`CLK_TCK`, 100 a second on
+/// Linux) or, elsewhere, the hundredths of a second of `ps`'s `time` (the
+/// same 10 ms), `serve`'s schema workers must have used on the check before
+/// the other call is sent: then the check is running (#497).
+const CHECK_RUNNING_TICKS: u64 = 5;
 
 /// The `anyOf` ring of the measurement on #338: 9 containers, and a value
 /// `depth` deep under `c`, whose innermost `{}` fails `required`.
@@ -118,16 +148,10 @@ impl Setup {
         self.dir.path()
     }
 
-    /// `serve --stdio` under its own address-space limit: `sh` sets it and
-    /// `exec`s, so the child's pid is `serve`'s.
+    /// `serve --stdio` under its own address-space limit ([`serve_command`]).
     async fn serve(&self) -> (Child, Client) {
         let dir = self.path();
-        let mut child = Command::new("/bin/sh")
-            .args([
-                "-c",
-                &format!("ulimit -v {SERVE_AS_KIB} && exec \"$0\" serve --stdio"),
-                env!("CARGO_BIN_EXE_callgate"),
-            ])
+        let mut child = serve_command()
             .current_dir(dir)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -166,18 +190,45 @@ impl Setup {
     }
 }
 
-/// Peak resident memory of `pid` (`VmHWM`), in bytes; 0 once it is gone.
-fn peak(pid: u32) -> u64 {
-    std::fs::read_to_string(format!("/proc/{pid}/status"))
-        .ok()
-        .and_then(|status| {
-            status
-                .lines()
-                .find(|line| line.starts_with("VmHWM:"))
-                .and_then(|line| line.split_whitespace().nth(1))
-                .and_then(|kib| kib.parse::<u64>().ok())
+/// Peak resident memory of `serve` (`pid`), in bytes. On Linux it is the
+/// kernel's high-water mark (`VmHWM`). Off Linux (macOS) it is a sampled
+/// lower bound, not a high-water mark: the largest resident size `ps` gave
+/// for `serve` over the looks the row made at the process table, and one
+/// look of its own. An error says that it could not read one (#601,
+/// criterion 4): a 0 compared with the bound would pass without a look.
+fn peak(pid: u32) -> Result<u64, String> {
+    if cfg!(target_os = "linux") {
+        proc_peak(pid)
+    } else {
+        ps_peak(pid)
+    }
+}
+
+fn proc_peak(pid: u32) -> Result<u64, String> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).map_err(|error| {
+        format!("could not read the process table: /proc/{pid}/status: {error}")
+    })?;
+    status
+        .lines()
+        .find(|line| line.starts_with("VmHWM:"))
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|kib| kib.parse::<u64>().ok())
+        .map(|kib| kib * 1024)
+        .ok_or_else(|| {
+            format!("could not read the process table: no `VmHWM` in /proc/{pid}/status")
         })
-        .map_or(0, |kib| kib * 1024)
+}
+
+fn ps_peak(pid: u32) -> Result<u64, String> {
+    let now = ps_rss(pid);
+    let seen = RSS_SEEN.lock().expect("the sizes seen").get(&pid).copied();
+    now.into_iter()
+        .chain(seen)
+        .max()
+        .map(|kib| kib * 1024)
+        .ok_or_else(|| {
+            format!("could not read the process table: `ps` gave no resident size for {pid}")
+        })
 }
 
 fn params(tool: &str, arguments: Value) -> CallToolRequestParams {
@@ -207,10 +258,59 @@ fn direct(mode: &str, tool: &str, arguments: Value) -> (String, Value) {
     }
 }
 
+/// The CPU time `serve`'s schema workers (its children named for
+/// `callgate-schema-worker`) have used, in clock ticks: `/proc` on Linux,
+/// `ps` elsewhere. Panics if it cannot read the process table.
+fn workers_cpu(serve: u32) -> u64 {
+    if cfg!(target_os = "linux") {
+        proc_workers_cpu(serve)
+    } else {
+        ps_schema_workers(serve)
+            .iter()
+            .map(|(_, ticks)| ticks)
+            .sum()
+    }
+}
+
+fn proc_workers_cpu(serve: u32) -> u64 {
+    proc_entries()
+        .filter_map(|entry| {
+            let stat = std::fs::read_to_string(entry.ok()?.path().join("stat")).ok()?;
+            // `pid (comm) state ppid ...`: the name may hold spaces, so the
+            // fields are read after its last `)`.
+            let (head, rest) = stat.rsplit_once(')')?;
+            let comm = head.split_once('(')?.1;
+            let fields: Vec<&str> = rest.split_whitespace().collect();
+            let ppid: u32 = fields.get(1)?.parse().ok()?;
+            if ppid != serve || !comm.starts_with("callgate-schema") {
+                return None;
+            }
+            let utime: u64 = fields.get(11)?.parse().ok()?;
+            let stime: u64 = fields.get(12)?.parse().ok()?;
+            Some(utime + stime)
+        })
+        .sum()
+}
+
+/// Waits until `serve`'s schema workers have used [`CHECK_RUNNING_TICKS`]
+/// of CPU since `baseline`, within [`DEADLINE`]; false if they never did.
+async fn check_running(serve: u32, baseline: u64) -> bool {
+    let started = Instant::now();
+    while started.elapsed() < DEADLINE {
+        if workers_cpu(serve).saturating_sub(baseline) >= CHECK_RUNNING_TICKS {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
+
 /// While the call of `evil` with `arguments` is checked, a `ping` is
-/// answered within [`OTHER_CALL`]; the `evil` call fails closed, naming a
-/// limit, and is never sent; the next `ping` works; `serve`'s own memory
-/// stays under [`SERVE_RSS`] and it is still running.
+/// answered: sent once the check is running (its worker has used CPU on
+/// it), its answer comes before the `evil` call's (#497: the order of the
+/// answers, not a wall bound that load breaks). The `evil` call fails
+/// closed, naming a limit, and is never sent; the next `ping` works;
+/// `serve`'s own memory stays under [`SERVE_RSS`] and it is still running.
 async fn assert_fails_closed(mode: &str, input: Value, arguments: Value) {
     let setup = Setup::new(mode, &input, &json!({"type": "object"}));
     let (mut child, client) = setup.serve().await;
@@ -218,17 +318,25 @@ async fn assert_fails_closed(mode: &str, input: Value, arguments: Value) {
     let (evil, evil_arguments) = direct(mode, "evil", arguments);
     let (ping, ping_arguments) = direct(mode, "ping", json!({}));
     let peer = client.peer().clone();
+    let baseline = workers_cpu(pid);
     let checked = tokio::spawn(async move {
         let started = Instant::now();
         let answer =
             tokio::time::timeout(DEADLINE, peer.call_tool(params(&evil, evil_arguments))).await;
-        (answer, started.elapsed())
+        let answered = Instant::now();
+        (answer, answered - started, answered)
     });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let check_ran = check_running(pid, baseline).await;
     let started = Instant::now();
     let other = call(&client, &ping, ping_arguments.clone()).await;
-    let other_took = started.elapsed();
-    let (answer, took) = checked.await.expect("the call's task");
+    let pinged = Instant::now();
+    let other_took = pinged - started;
+    let (answer, took, checked_at) = checked.await.expect("the call's task");
+    eprintln!(
+        "schema_worker {mode}: the check took {took:?}; the ping, sent while it ran, \
+         took {other_took:?}; its answer came {:?} before the check's",
+        checked_at.saturating_duration_since(pinged)
+    );
     let next = call(&client, &ping, ping_arguments).await;
     let grew = peak(pid);
     let running = child.try_wait().expect("status").is_none();
@@ -256,14 +364,33 @@ async fn assert_fails_closed(mode: &str, input: Value, arguments: Value) {
         "the refusal names no limit: {answer}"
     );
     assert!(took < DEADLINE, "took {took:?}");
+    if !text.contains("512 MiB") {
+        // A time limit was hit (#497): the check ran at least the smallest,
+        // 1 s of CPU, so the ping had a running check to be answered in.
+        assert!(
+            took >= Duration::from_secs(1),
+            "a time limit hit after {took:?}: {answer}"
+        );
+    }
     assert_eq!(setup.called("evil"), 0, "the server received the call");
-    let other = other.unwrap_or_else(|why| panic!("a ping while the check grew: {why}"));
     assert!(
-        other.to_string().contains("pong") && other_took < OTHER_CALL,
-        "a ping while the check grew took {other_took:?}: {other}"
+        check_ran,
+        "the schema workers used no CPU on the check within {DEADLINE:?}"
+    );
+    let other = other.unwrap_or_else(|why| panic!("a ping while the check grew: {why}"));
+    assert!(other.to_string().contains("pong"), "{other}");
+    // The property (#497): `serve` answered the ping while the check was
+    // still running, so the check is not on the task that answers. The
+    // ping was sent once the check ran, and its answer came first.
+    assert!(
+        pinged < checked_at,
+        "the ping, sent while the check ran, was answered {:?} after the check's answer \
+         (the check took {took:?}, the ping {other_took:?})",
+        pinged - checked_at
     );
     let next = next.unwrap_or_else(|why| panic!("the next ping: {why}"));
     assert!(next.to_string().contains("pong"), "{next}");
+    let grew = grew.unwrap_or_else(|why| panic!("{why}"));
     assert!(
         grew < SERVE_RSS,
         "serve's own peak memory was {} MiB",
@@ -343,6 +470,7 @@ async fn typ_003_an_output_schema_that_grows_vouches_for_nothing_and_serve_goes_
     assert!(took < DEADLINE, "took {took:?}");
     let next = next.unwrap_or_else(|why| panic!("the next call: {why}"));
     assert!(next.to_string().contains("pong"), "{next}");
+    let grew = grew.unwrap_or_else(|why| panic!("{why}"));
     assert!(
         grew < SERVE_RSS,
         "serve's own peak memory was {} MiB",
@@ -362,12 +490,7 @@ async fn typ_003_an_output_schema_that_grows_vouches_for_nothing_and_serve_goes_
 /// gathered into the string returned.
 async fn serve_logging(setup: &Setup) -> (Child, Client, std::sync::Arc<std::sync::Mutex<String>>) {
     let dir = setup.path();
-    let mut child = Command::new("/bin/sh")
-        .args([
-            "-c",
-            &format!("ulimit -v {SERVE_AS_KIB} && exec \"$0\" serve --stdio"),
-            env!("CARGO_BIN_EXE_callgate"),
-        ])
+    let mut child = serve_command()
         .current_dir(dir)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -581,12 +704,23 @@ async fn typ_003_a_result_check_whose_worker_is_killed_is_logged_with_the_reason
 // --- criterion 5: a schema worker killed from outside -------------------------------------
 
 /// The pids of `serve`'s schema workers: its children named
-/// `callgate-schema-worker` (`comm` holds its first 15 bytes).
+/// `callgate-schema-worker` (`comm` holds its first 15 bytes, and `ps`'s
+/// `ucomm` its first 16 on macOS): `/proc` on Linux, `ps` elsewhere.
+/// Panics if it cannot read the process table; an empty list is a table
+/// read that holds none.
 fn schema_workers(serve: u32) -> Vec<u32> {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    entries
+    if cfg!(target_os = "linux") {
+        proc_schema_workers(serve)
+    } else {
+        ps_schema_workers(serve)
+            .into_iter()
+            .map(|(pid, _)| pid)
+            .collect()
+    }
+}
+
+fn proc_schema_workers(serve: u32) -> Vec<u32> {
+    proc_entries()
         .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
         .filter(|pid| {
             let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
@@ -603,16 +737,30 @@ fn schema_workers(serve: u32) -> Vec<u32> {
         .collect()
 }
 
-/// CPU time, in clock ticks (10 ms each on Linux), past which a schema
+/// CPU time, in clock ticks (10 ms each on Linux; `ps`'s hundredths of a
+/// second elsewhere), past which a schema
 /// worker is busy in the kill test's check: more than an idle worker, the
 /// first `unknown` answer and the compile of a 16-level doubling (a few
 /// `$defs`) use together, and far less than the check's 0.4 s.
 const BUSY_TICKS: u64 = 5;
 
-/// The CPU time `pid` has used (`utime` + `stime` of `/proc/<pid>/stat`), in
-/// clock ticks, or `None` once it is gone.
+/// The CPU time `pid` has used, in clock ticks, or `None` once it is gone:
+/// `utime` + `stime` of `/proc/<pid>/stat` on Linux, `ps`'s `time`
+/// elsewhere. Panics if it cannot read the process table.
 fn cpu_ticks(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    if cfg!(target_os = "linux") {
+        proc_cpu_ticks(pid)
+    } else {
+        ps_cpu_ticks(pid)
+    }
+}
+
+fn proc_cpu_ticks(pid: u32) -> Option<u64> {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        // Gone, unless there is no table to look in.
+        proc_entries();
+        return None;
+    };
     // The fields after `comm`, which ends at the last `)`: `state` first, so
     // `utime` (field 14) and `stime` (15) are the 12th and 13th.
     let fields: Vec<&str> = stat
@@ -622,6 +770,157 @@ fn cpu_ticks(pid: u32) -> Option<u64> {
     let utime: u64 = fields.get(11)?.parse().ok()?;
     let stime: u64 = fields.get(12)?.parse().ok()?;
     Some(utime + stime)
+}
+
+/// The entries of `/proc`. Panics if it cannot be read (#601, criterion 4):
+/// "no process" and "could not look" are not the same answer.
+fn proc_entries() -> std::fs::ReadDir {
+    std::fs::read_dir("/proc")
+        .unwrap_or_else(|error| panic!("could not read the process table: /proc: {error}"))
+}
+
+// Off Linux (macOS) there is no `/proc`: `ps` reads the process table, with
+// its columns named (#601). `time` is the CPU time in hundredths of a
+// second, the 10 ms ticks the thresholds count; `rss` the resident size in
+// KiB; `ucomm` the name, its first 16 bytes on macOS (`callgate-schema-`).
+// Each helper panics, saying so, when `ps` cannot read the table.
+
+/// The largest resident size, in KiB, each pid had in any look of this
+/// test at the process table through `ps`: what [`ps_peak`] answers from.
+static RSS_SEEN: std::sync::Mutex<std::collections::BTreeMap<u32, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn rss_seen(pid: u32, kib: u64) {
+    let mut seen = RSS_SEEN.lock().expect("the sizes seen");
+    let largest = seen.entry(pid).or_insert(kib);
+    *largest = (*largest).max(kib);
+}
+
+/// `ps` with `args`, in the C locale (a dot before the hundredths): its
+/// output. Panics if it cannot run.
+fn ps(args: &[&str]) -> std::process::Output {
+    std::process::Command::new("ps")
+        .args(args)
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap_or_else(|error| panic!("could not read the process table: `ps`: {error}"))
+}
+
+/// One process of the table: its pid, its parent's, its CPU time in
+/// hundredths of a second, and its name.
+type PsProcess = (u32, u32, u64, String);
+
+/// Every process `ps` lists, for a look at `serve`'s children. Panics if
+/// it cannot read the table, reads no process from it, or cannot read a
+/// line as asked (#601, criterion 4; 8145251601 on #665):
+/// - a line that does not start with a pid and a parent pid is not the
+///   shape asked for;
+/// - a child of `serve` whose `time` or `rss` does not parse would be a
+///   worker the row cannot see, and the row would then fail with words
+///   about the product.
+///
+/// Another process's line whose `time` or `rss` does not parse is left
+/// out.
+fn ps_processes(serve: u32) -> Vec<PsProcess> {
+    let out = ps(&["-A", "-o", "pid=,ppid=,time=,rss=,ucomm="]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "could not read the process table: `ps -A` ended with {}: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let processes: Vec<PsProcess> = stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let (Some(pid), Some(ppid)) = (
+                fields.next().and_then(|pid| pid.parse::<u32>().ok()),
+                fields.next().and_then(|ppid| ppid.parse::<u32>().ok()),
+            ) else {
+                panic!(
+                    "could not read the process table: `ps -A` gave a line that does not \
+                     start with a pid and a parent pid: {line:?}"
+                )
+            };
+            let read = fields.next().and_then(ps_ticks).and_then(|ticks| {
+                let rss = fields.next()?.parse::<u64>().ok()?;
+                Some((ticks, rss))
+            });
+            let Some((ticks, rss)) = read else {
+                assert!(
+                    ppid != serve,
+                    "could not read the process table: `ps -A` gave a line of a child of \
+                     serve ({serve}) whose time or rss does not parse: {line:?}"
+                );
+                return None;
+            };
+            rss_seen(pid, rss);
+            Some((pid, ppid, ticks, fields.collect::<Vec<_>>().join(" ")))
+        })
+        .collect();
+    assert!(
+        !processes.is_empty(),
+        "could not read the process table: `ps -A` gave no line of pid, ppid, \
+         time, rss and name: {stdout:?}"
+    );
+    processes
+}
+
+/// `ps`'s `time` (`[hh:]mm:ss.cc`) in hundredths of a second.
+fn ps_ticks(time: &str) -> Option<u64> {
+    let (whole, hundredths) = time.rsplit_once('.')?;
+    let seconds = whole.split(':').try_fold(0u64, |total, part| {
+        Some(total * 60 + part.parse::<u64>().ok()?)
+    })?;
+    Some(seconds * 100 + hundredths.parse::<u64>().ok()?)
+}
+
+/// `serve`'s schema workers, from `ps`: its children whose name starts
+/// with `callgate-schema`, each with its CPU time.
+fn ps_schema_workers(serve: u32) -> Vec<(u32, u64)> {
+    ps_processes(serve)
+        .into_iter()
+        .filter(|(_, ppid, _, name)| *ppid == serve && name.starts_with("callgate-schema"))
+        .map(|(pid, _, ticks, _)| (pid, ticks))
+        .collect()
+}
+
+/// One column of process `pid` from `ps -p`: `None` once it is gone.
+/// `ps -p` ends with 1 for a pid that is not there, so its status cannot
+/// tell; gone is nothing on standard output and nothing on standard
+/// error. Panics if `ps` cannot run, or says anything on standard error
+/// (8145251601 on #665): a `ps` that could not read the table says why
+/// there, and it is not a process that is gone.
+fn ps_column(pid: u32, column: &str) -> Option<String> {
+    let out = ps(&["-p", &pid.to_string(), "-o", column]);
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    assert!(
+        stderr.is_empty(),
+        "could not read the process table: `ps -p {pid} -o {column}` ended with {}: {stderr}",
+        out.status
+    );
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+fn ps_cpu_ticks(pid: u32) -> Option<u64> {
+    let time = ps_column(pid, "time=")?;
+    Some(ps_ticks(&time).unwrap_or_else(|| {
+        panic!("could not read the process table: `ps -p {pid} -o time=` gave {time:?}")
+    }))
+}
+
+/// The resident size of `pid` now, in KiB, from `ps`, kept with the sizes
+/// seen; `None` once it is gone.
+fn ps_rss(pid: u32) -> Option<u64> {
+    let rss = ps_column(pid, "rss=")?;
+    let kib = rss.parse().unwrap_or_else(|_| {
+        panic!("could not read the process table: `ps -p {pid} -o rss=` gave {rss:?}")
+    });
+    rss_seen(pid, kib);
+    Some(kib)
 }
 
 /// `serve`'s schema workers once each is idle, with the CPU time each has
@@ -736,9 +1035,9 @@ async fn gat_002_serve_refuses_to_start_without_a_schema_worker_and_doctor_says_
     let worker = Path::new(env!("CARGO_BIN_EXE_callgate")).with_file_name("callgate-worker");
     let run = |args: &[&str]| {
         let dir = setup.path();
-        std::process::Command::new("timeout")
-            .arg("20")
-            .arg(&alone)
+        // Its own time limit: macOS has no `timeout` program (#601).
+        assert_cmd::Command::new(&alone)
+            .timeout(Duration::from_secs(20))
             .args(args)
             .current_dir(dir)
             .env_clear()
@@ -748,14 +1047,14 @@ async fn gat_002_serve_refuses_to_start_without_a_schema_worker_and_doctor_says_
             .env("XDG_CONFIG_HOME", dir.join(".config"))
             .env("XDG_DATA_HOME", dir.join(".local/share"))
             .env("CALLGATE_WORKER", &worker)
-            .stdin(Stdio::null())
             .output()
             .expect("run callgate")
     };
     let served = run(&["serve", "--stdio"]);
     let said = String::from_utf8_lossy(&served.stderr);
     assert!(
-        !served.status.success() && served.status.code() != Some(124),
+        // No code: the time limit killed it.
+        !served.status.success() && served.status.code().is_some(),
         "serve did not refuse to start: {:?}\n{said}",
         served.status
     );

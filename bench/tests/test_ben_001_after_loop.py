@@ -30,9 +30,12 @@ may change them, with the reason):
   ``Runner.grader`` (suites) and ``Runner.journal`` (dogfood); both run after
   the loop on ``main`` and the issue does not move them.
 
-``AFTER_S`` is a few seconds so that the loop itself (two loopback model
-answers and one tool call; the setup is outside the clock since #482) stays
-well below it on a loaded box.
+``AFTER_S`` is 12 s so that the loop itself (two loopback model answers
+and one tool call; the setup is outside the clock since #482) stays 1 s or
+more below it at any load the memory gate admits, where an attempt's
+latency has been measured at up to 5.2 s (load 30-37, #491), and so that a
+partial ``after_ms`` (the after-loop work less its slow step, up to 9.6 s at
+load 66-79) stays below it too (#523, #488).
 """
 
 from __future__ import annotations
@@ -71,8 +74,8 @@ from callgate_bench import runner
 from callgate_bench.suites import SUITES
 
 REPO = Path(__file__).resolve().parents[2]
-# How long the work after the model's loop is made to take.
-AFTER_S = 5.0
+# How long the work after the model's loop is made to take (#523: 12 s).
+AFTER_S = 12.0
 AFTER_MS = int(AFTER_S * 1000)
 # How long the judge's stand-in takes to answer.
 JUDGE_S = 8.0
@@ -150,6 +153,7 @@ def _dogfood_run(run_cli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> di
 # ---- the clock ends with the model's loop ------------------------------------------------
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 @pytest.mark.parametrize("kind", ["suite", "dogfood"])
 def test_ben_001_latency_ends_with_the_models_loop(
     kind: str, run_cli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -171,6 +175,7 @@ def test_ben_001_latency_ends_with_the_models_loop(
         assert after >= AFTER_MS, (condition, efficiency)
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 def test_ben_001_latency_ends_at_the_error_that_ended_the_loop(
     run_cli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -193,6 +198,7 @@ def test_ben_001_latency_ends_at_the_error_that_ended_the_loop(
         assert isinstance(after, int) and after >= AFTER_MS, (condition, efficiency)
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 def test_ben_001_a_judged_attempts_judge_time_is_outside_latency(
     run_cli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -320,6 +326,7 @@ def test_ben_001_plan_md_defines_latency_harness_and_after_ms() -> None:
     assert "`judge_ms` and `harness_ms` add up to its `latency_ms`" not in text
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 def test_ben_001_an_attempt_that_never_got_ready_has_no_after_ms(
     run_cli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -337,7 +344,9 @@ def test_ben_001_an_attempt_that_never_got_ready_has_no_after_ms(
     read = runner.Runner.journal
 
     async def journal(self: Any, directory: Path) -> Any:
-        await asyncio.sleep(1.0)
+        # 2 s, so the latency below is 1 s or more from a latency that
+        # stopped at the failed pin (#523, #488).
+        await asyncio.sleep(2.0)
         return await read(self, directory)
 
     monkeypatch.setattr(runner.Runner, "pin", pin)
@@ -357,6 +366,6 @@ def test_ben_001_an_attempt_that_never_got_ready_has_no_after_ms(
     assert "after_ms" in efficiency and efficiency["after_ms"] is None, efficiency
     assert efficiency["setup_ms"] is None, efficiency
     assert efficiency["catalog_ms"] is None, efficiency
-    assert efficiency["latency_ms"] >= 1000, efficiency
+    assert efficiency["latency_ms"] >= 2000, efficiency
     _adds_up(efficiency)
     assert report._efficiency([record])["after_in_latency"] == 0

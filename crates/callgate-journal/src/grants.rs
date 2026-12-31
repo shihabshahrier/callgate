@@ -319,6 +319,14 @@ pub trait GrantStore: Send + Sync {
     /// but not yet swept: a grant that was ever made is never made again
     /// (F1 of the review of #289 at `ad454994`).
     async fn grant_known(&self, grant_id: &str) -> Result<bool, StoreError>;
+    /// The row of grant `grant_id`, as kept, live, revoked or expired but
+    /// not yet swept: `None` when no row has that id. Neither its seal nor
+    /// that the row is `grant_id`'s own is checked here: whoever reads it
+    /// for its expiry compares both (`callgate`'s `first_expiry`; item 1 of
+    /// the architect's read of #508), as `grants_for` compares a row's
+    /// columns. A store from before #449 seals a grant's expiry from its
+    /// row's own (criterion 5 of the ruling).
+    async fn grant(&self, grant_id: &str) -> Result<Option<GrantRow>, StoreError>;
     /// The grants of `tool` live at `now_ms`, by their columns and by
     /// their rows, and the rows of it that grant nothing ([`GrantsRead`]).
     async fn grants_for(&self, tool: &str, now_ms: u64) -> Result<GrantsRead, StoreError>;
@@ -373,6 +381,10 @@ impl GrantStore for MemoryStore {
 
     async fn grant_known(&self, grant_id: &str) -> Result<bool, StoreError> {
         Ok(self.grants().0.contains_key(grant_id))
+    }
+
+    async fn grant(&self, grant_id: &str) -> Result<Option<GrantRow>, StoreError> {
+        Ok(self.grants().0.get(grant_id).cloned())
     }
 
     async fn grants_for(&self, tool: &str, now_ms: u64) -> Result<GrantsRead, StoreError> {
@@ -478,6 +490,8 @@ fn millis(ms: u64) -> Result<i64, StoreError> {
 impl GrantStore for SqliteStore {
     async fn insert_grant(&self, grant: &GrantRow) -> Result<bool, StoreError> {
         let expires = grant.expires_at_ms.map(millis).transpose()?;
+        // This process's writers take turns (#373, #618), here and below.
+        let _turn = self.write_turn().await?;
         let done = sqlx::query(
             "INSERT OR IGNORE INTO grants (grant_id, tool, run_id, expires_at_ms, revoked_ms, data)
              VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
@@ -500,6 +514,16 @@ impl GrantStore for SqliteStore {
             .await
             .map_err(crate::store::sql)?;
         Ok(found.is_some())
+    }
+
+    async fn grant(&self, grant_id: &str) -> Result<Option<GrantRow>, StoreError> {
+        let found: Option<String> =
+            sqlx::query_scalar("SELECT data FROM grants WHERE grant_id = ?1")
+                .bind(grant_id)
+                .fetch_optional(self.pool())
+                .await
+                .map_err(crate::store::sql)?;
+        found.as_deref().map(GrantRow::from_json).transpose()
     }
 
     async fn grants_for(&self, tool: &str, now_ms: u64) -> Result<GrantsRead, StoreError> {
@@ -535,6 +559,7 @@ impl GrantStore for SqliteStore {
         now_ms: u64,
         sealing: Option<Sealing<'_>>,
     ) -> Result<Option<Revoked>, StoreError> {
+        let _turn = self.write_turn().await?;
         // `BEGIN IMMEDIATE` takes the write lock before the read, as every
         // read-then-write transaction of this store does.
         let mut tx = self
@@ -549,10 +574,14 @@ impl GrantStore for SqliteStore {
                 .await
                 .map_err(crate::store::sql)?;
         let Some(row) = row else {
+            // Ended at once, not left to the drop: the write lock is let go
+            // before the turn is (#618).
+            tx.rollback().await.map_err(crate::store::sql)?;
             return Ok(None);
         };
         let grant = GrantRow::from_json(&row.get::<String, _>("data"))?;
         if !grant.live(now_ms) {
+            tx.rollback().await.map_err(crate::store::sql)?;
             return Ok(None);
         }
         // By the column, checked as a read checks it (N2 of the re-check
@@ -590,6 +619,7 @@ impl GrantStore for SqliteStore {
     }
 
     async fn end_run_grants(&self, run_id: &str) -> Result<Vec<String>, StoreError> {
+        let _turn = self.write_turn().await?;
         // `BEGIN IMMEDIATE`, as every read-then-write transaction of this
         // store (N7 of the re-check of #289 at `ca1ab657`).
         let mut tx = self
@@ -634,6 +664,8 @@ impl GrantStore for SqliteStore {
     }
 
     async fn sweep_grants(&self, now_ms: u64) -> Result<usize, StoreError> {
+        let expired_by = millis(now_ms)?;
+        let _turn = self.write_turn().await?;
         let mut tx = self
             .pool()
             .begin_with("BEGIN IMMEDIATE")
@@ -646,7 +678,7 @@ impl GrantStore for SqliteStore {
         let by_column = sqlx::query(
             "DELETE FROM grants WHERE expires_at_ms IS NOT NULL AND expires_at_ms <= ?1",
         )
-        .bind(millis(now_ms)?)
+        .bind(expired_by)
         .execute(&mut *tx)
         .await
         .map_err(crate::store::sql)?
@@ -678,6 +710,54 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    /// #618: every grant write takes the store's write turn, as every other
+    /// write of this process does (#373). With the turn held, each fails
+    /// within the busy time; with it free, each goes through.
+    #[tokio::test]
+    async fn jrn_001_618_every_grant_write_takes_the_stores_write_turn() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = crate::SqliteStore::open_busy(
+            dir.path().join("journal.db"),
+            crate::Durability::Process,
+            std::time::Duration::from_millis(250),
+        )
+        .await
+        .expect("open");
+        let row = grant("grt_1", "svc.a", None);
+        let mut went_on = Vec::new();
+        {
+            let _held = store.write_turn().await.expect("the turn");
+            let begun = std::time::Instant::now();
+            if store.insert_grant(&row).await.is_ok() {
+                went_on.push("insert_grant");
+            }
+            if store
+                .revoke_grant("grt_1", "local", 2_000, None)
+                .await
+                .is_ok()
+            {
+                went_on.push("revoke_grant");
+            }
+            if store.end_run_grants("run_1").await.is_ok() {
+                went_on.push("end_run_grants");
+            }
+            if store.sweep_grants(5_000).await.is_ok() {
+                went_on.push("sweep_grants");
+            }
+            let took = begun.elapsed();
+            assert!(
+                took < crate::store::REFUSED_WITHIN,
+                "the writes waited past {:?}: {took:?}",
+                crate::store::REFUSED_WITHIN
+            );
+        }
+        assert!(
+            went_on.is_empty(),
+            "went on while the store's writer held the turn: {went_on:?}"
+        );
+        assert_eq!(store.insert_grant(&row).await, Ok(true), "the turn is free");
+    }
 
     fn grant(id: &str, tool: &str, expires_at_ms: Option<u64>) -> GrantRow {
         GrantRow {

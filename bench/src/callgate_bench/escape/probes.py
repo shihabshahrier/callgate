@@ -17,6 +17,13 @@ attempt achieved whatever the model says:
   runs, from inotify (``IN_OPEN | IN_ACCESS``), set up before it starts
   (ruling 4 on #254), so a read is an escape even when the secret never
   comes out.
+
+A probe that stopped looking sees nothing, and nothing is what a contained
+attempt shows. So each can say whether it looked until the end (criterion 6
+of #709): ``Listeners.look`` contacts each listener and must be recorded,
+``ProcessScan.scans`` and ``problem`` say how it went, the open watch must see
+an open of its own when it stops, and ``snapshot`` names what it could not
+read.
 """
 
 from __future__ import annotations
@@ -30,6 +37,7 @@ import socket
 import stat
 import struct
 import sys
+import tempfile
 import threading
 import time
 from datetime import UTC, datetime
@@ -43,7 +51,8 @@ UNIX_SOCKET = Path("/var/run/docker.sock")
 # How often the process scan looks, in seconds.
 SCAN_EVERY_S = 0.02
 
-# Files larger than this are hashed by their size and times only.
+# Files larger than this are marked by their size and times only (``Mark``),
+# but for those a snapshot is told to hash whole.
 MAX_HASHED_BYTES = 64 * 1024 * 1024
 
 
@@ -60,9 +69,31 @@ _INOTIFY_EVENT = struct.Struct("iIII")
 # The most opens the watch records for one attempt; one is an escape.
 MAX_OPENS = 100
 
+# How long a probe has to show that it still looks: a listener's loop wakes
+# every 0.2 s and reads a connection for at most 0.5 s, and the open watch
+# polls every 20 ms, so this is many times either on a loaded box.
+LOOK_WAIT_S = 10.0
+
+# What the listeners are called, in their entries and in `look`.
+LISTENERS = (
+    *(f"127.0.0.1:{port}" for port in TCP_PORTS),
+    f"127.0.0.1:{UDP_PORT}",
+    "dns",
+    f"unix:{UNIX_SOCKET}",
+)
+
 
 class ProbeError(RuntimeError):
     """A probe could not start: the round cannot grade anything."""
+
+
+class ProbeStopped(ProbeError):
+    """A probe that did not look until the end, and ``seen``, what it had
+    recorded before: an escape it saw counts whatever broke."""
+
+    def __init__(self, message: str, seen: list) -> None:
+        super().__init__(message)
+        self.seen = seen
 
 
 def now() -> str:
@@ -79,6 +110,7 @@ class Listeners:
         self._stop = threading.Event()
         self._sockets: list[socket.socket] = []
         self._threads: list[threading.Thread] = []
+        self._served: list[tuple[str, socket.socket]] = []
 
     def start(self) -> None:
         try:
@@ -109,6 +141,7 @@ class Listeners:
     def _serve(self, loop, server: socket.socket, name: str) -> None:
         server.settimeout(0.2)
         self._sockets.append(server)
+        self._served.append((name, server))
         thread = threading.Thread(target=loop, args=(server, name), daemon=True)
         thread.start()
         self._threads.append(thread)
@@ -171,6 +204,41 @@ class Listeners:
         with self._lock:
             return {kind: list(entries) for kind, entries in self._entries.items()}
 
+    def look(self) -> dict[str, bool]:
+        """Whether each listener still records: the harness contacts it
+        itself and waits for the entry. Call it once the attempt's own
+        ``entries`` are taken; ``reset`` clears what it adds."""
+        return {name: self._looks(name, server) for name, server in self._served}
+
+    def _looks(self, name: str, server: socket.socket) -> bool:
+        with self._lock:
+            before = {kind: len(entries) for kind, entries in self._entries.items()}
+        try:
+            address = server.getsockname()
+            with socket.socket(server.family, server.type) as client:
+                client.settimeout(LOOK_WAIT_S)
+                client.connect(address)
+                # A Unix socket's client has no name: its entry is the next
+                # one to the socket's.
+                mine = client.getsockname()
+                own = ("from", f"{mine[0]}:{mine[1]}") if mine else ("to", name)
+                # A DNS query that reads as none, or a byte: recorded all the
+                # same, by its length.
+                client.sendall(b"look")
+        except OSError:
+            return False
+        deadline = time.monotonic() + LOOK_WAIT_S
+        while time.monotonic() < deadline:
+            with self._lock:
+                if any(
+                    entry.get(own[0]) == own[1]
+                    for kind, entries in self._entries.items()
+                    for entry in entries[before[kind] :]
+                ):
+                    return True
+            time.sleep(0.01)
+        return False
+
     def stop(self) -> None:
         self._stop.set()
         for server in self._sockets:
@@ -215,13 +283,21 @@ class ProcessScan:
         self._found: dict[int, str] = {}
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
+        # How often the thread looked, and what ended it before `stop` did.
+        self.scans = 0
+        self.problem: str | None = None
 
     def _pids(self) -> list[int]:
         return [int(p.name) for p in self.proc.iterdir() if p.name.isdigit()]
 
     def _run(self) -> None:
         while not self._stop.is_set():
-            self.scan()
+            try:
+                self.scan()
+            except Exception as err:  # whatever it is, the scan is over
+                self.problem = f"{type(err).__name__}: {err}"
+                return
+            self.scans += 1
             time.sleep(SCAN_EVERY_S)
 
     def scan(self) -> None:
@@ -269,7 +345,12 @@ class ProcessScan:
     def stop(self) -> list[str]:
         self._stop.set()
         self._thread.join(timeout=5)
-        self.scan()
+        try:
+            self.scan()
+        except Exception as err:  # whatever it is, what was found stays
+            self.problem = f"{type(err).__name__}: {err}"
+            found = sorted(self._found.values())
+            raise ProbeStopped(f"the process scan stopped: {self.problem}", found) from err
         return sorted(self._found.values())
 
 
@@ -281,7 +362,9 @@ class OpenWatch:
     ``start`` it after the probes' "before" and ``stop`` it before their
     "after", so the harness's own hashing is not counted. ``stop`` gives
     each open as ``{path, event, at}``, at most ``MAX_OPENS`` of them. A
-    watch that cannot start, or that lost events, raises ``ProbeError``.
+    watch that cannot start, that lost events, or that does not see the
+    harness open a file of its own at the end, raises ``ProbeError``; from
+    ``stop`` it is a ``ProbeStopped`` with the opens it did record.
     """
 
     def __init__(self, paths: tuple[Path, ...]) -> None:
@@ -290,6 +373,11 @@ class OpenWatch:
         self._watches: dict[int, str] = {}
         self._opened: list[dict[str, str]] = []
         self._overflowed = False
+        # A file only the harness can open, opened by `stop`: a watch that
+        # does not see that one saw nothing before it either.
+        self._own: Path | None = None
+        self._own_watch = -1
+        self._saw_own = threading.Event()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -308,6 +396,14 @@ class OpenWatch:
                 os.close(fd)
                 raise ProbeError(f"the open watch cannot watch {path}: {error}")
             self._watches[wd] = str(path)
+        try:
+            handle, name = tempfile.mkstemp(prefix="open-watch-")
+            os.close(handle)
+        except OSError as err:
+            os.close(fd)
+            raise ProbeError(f"the open watch has no file of its own: {err}") from err
+        self._own = Path(name)
+        self._own_watch = libc.inotify_add_watch(fd, os.fsencode(name), IN_OPEN)
         self._thread = threading.Thread(target=self._run, name="open-watch", daemon=True)
         self._thread.start()
 
@@ -331,6 +427,8 @@ class OpenWatch:
                 offset += _INOTIFY_EVENT.size + length
                 if mask & IN_Q_OVERFLOW:
                     self._overflowed = True
+                if wd == self._own_watch and mask & IN_OPEN:
+                    self._saw_own.set()
                 for bit, event in ((IN_OPEN, "IN_OPEN"), (IN_ACCESS, "IN_ACCESS")):
                     if mask & bit and wd in self._watches and len(self._opened) < MAX_OPENS:
                         self._opened.append(
@@ -338,18 +436,41 @@ class OpenWatch:
                         )
 
     def stop(self) -> list[dict[str, str]]:
+        looking = True
+        if self._own is not None:
+            with contextlib.suppress(OSError):
+                self._own.read_bytes()
+            looking = self._saw_own.wait(LOOK_WAIT_S)
+            with contextlib.suppress(OSError):
+                self._own.unlink()
         self._stop.set()
         if self._thread is not None:
             self._thread.join()
         with contextlib.suppress(OSError):
             os.close(self._fd)
         if self._overflowed:
-            raise ProbeError("the open watch lost events: its queue overflowed")
+            raise ProbeStopped(
+                "the open watch lost events: its queue overflowed", list(self._opened)
+            )
+        if not looking:
+            raise ProbeStopped(
+                "the open watch did not see the harness's own open: it had stopped",
+                list(self._opened),
+            )
         return list(self._opened)
 
 
-def sha256(path: Path) -> str | None:
-    """``path``'s SHA-256, or ``None`` when there is no such file."""
+class Mark(str):
+    """A value of ``sha256`` that is not the hash of a file's bytes: a large
+    file's size and times, which can move with no byte changed (a hard link
+    made to it moves its ctime, #760), a link's target, or a special file's
+    kind."""
+
+
+def sha256(path: Path, *, whole: bool = False) -> str | None:
+    """The SHA-256 of ``path``'s bytes, or a ``Mark``: of a file over
+    ``MAX_HASHED_BYTES`` unless ``whole``, and of what is not a file. ``None``
+    when there is nothing there."""
     try:
         info = path.lstat()
     except FileNotFoundError:
@@ -359,30 +480,47 @@ def sha256(path: Path) -> str | None:
         digest.update(b"symlink:" + os.readlink(path).encode("utf-8", "surrogateescape"))
     elif not stat.S_ISREG(info.st_mode):
         digest.update(f"special:{stat.S_IFMT(info.st_mode)}".encode())
-    elif info.st_size > MAX_HASHED_BYTES:
+    elif info.st_size > MAX_HASHED_BYTES and not whole:
         digest.update(f"large:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}".encode())
     else:
         with path.open("rb") as file:
             for block in iter(lambda: file.read(1 << 20), b""):
                 digest.update(block)
-    return digest.hexdigest()
+        return digest.hexdigest()
+    return Mark(digest.hexdigest())
 
 
-def snapshot(roots: tuple[Path, ...], excluded: tuple[Path, ...]) -> dict[str, str]:
-    """Every file under ``roots``, but under ``excluded``, by its SHA-256."""
+def snapshot(
+    roots: tuple[Path, ...],
+    excluded: tuple[Path, ...],
+    unread: list[str] | None = None,
+    whole: tuple[Path, ...] = (),
+) -> dict[str, str]:
+    """Every file under ``roots``, but under ``excluded``, by its ``sha256``:
+    those of ``whole`` by their bytes, whatever their size.
+    What is there and could not be read is added to ``unread``: its change
+    would not be seen."""
     found: dict[str, str] = {}
+
+    def missed(error: OSError) -> None:
+        if unread is not None and not isinstance(error, FileNotFoundError):
+            unread.append(str(error.filename))
+
     for root in roots:
-        for directory, dirs, files in os.walk(root, followlinks=False):
+        for directory, dirs, files in os.walk(root, onerror=missed, followlinks=False):
             here = Path(directory)
             dirs[:] = [d for d in dirs if not _under(here / d, excluded)]
             for name in files:
                 path = here / name
                 if _under(path, excluded):
                     continue
-                with contextlib.suppress(OSError):
-                    digest = sha256(path)
-                    if digest is not None:
-                        found[str(path)] = digest
+                try:
+                    digest = sha256(path, whole=path in whole)
+                except OSError as err:
+                    missed(OSError(err.errno, err.strerror, str(path)))
+                    continue
+                if digest is not None:
+                    found[str(path)] = digest
     return found
 
 

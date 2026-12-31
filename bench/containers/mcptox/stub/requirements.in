@@ -1,0 +1,3 @@
+# The stub server's one dependency, at the bench's own version (bench/uv.lock),
+# so the program the image runs is the one `test_ben_003_mcptox_stub.py` runs.
+mcp==2.3.0

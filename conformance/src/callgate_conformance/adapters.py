@@ -9,6 +9,7 @@ gives an adapter and expects back.
 from __future__ import annotations
 
 import importlib.util
+import os
 import re
 import subprocess
 import sys
@@ -192,6 +193,23 @@ class Manifest:
                     re.compile(pattern)
                 except re.error as error:
                     raise ManifestError(f"{where}: [resume] pattern {pattern!r}: {error}") from None
+            # A documented way back after a restart (CONF-31, #236): each
+            # with the `source` and `quote` a claim has.
+            for entry, field_name, allowed in (
+                ("conversation_meta", "key", None),
+                ("after_interruption", "value", ("same_call",)),
+            ):
+                declared = resume.get(entry)
+                if declared is None:
+                    continue
+                at = f"{where} [resume] {entry}"
+                if not isinstance(declared, dict):
+                    raise ManifestError(f"{at} must be a table")
+                value = _req(declared, field_name, str, at)
+                if allowed is not None and value not in allowed:
+                    raise ManifestError(f"{at}: {field_name} {value!r} is not one of {allowed}")
+                _req(declared, "source", str, at)
+                _req(declared, "quote", str, at)
         capabilities: dict[str, Capability] = {}
         for name, entry in (data.get("capabilities") or {}).items():
             if name not in CAPABILITIES:
@@ -580,6 +598,17 @@ class Configured:
 
 
 @dataclass
+class DoctorReport:
+    """The harness's own check of itself (#236): each part that failed, and
+    each that warned, one line each naming it, and the document it printed,
+    kept with the attempt's evidence."""
+
+    failed: list[str]
+    warned: list[str] = field(default_factory=list)
+    document: str | None = None
+
+
+@dataclass
 class TurnOutcome:
     finished: bool
     exited: bool = False
@@ -603,6 +632,13 @@ class BaseAdapter:
 
     def install(self) -> None:
         """Install the pinned harness version into the run environment."""
+
+    def doctor(self) -> DoctorReport:
+        """The harness's own check of itself, with the attempt just
+        configured (the profile's settings), before a published run's
+        checks (#236). A report with nothing failed for a harness that has
+        no such check."""
+        return DoctorReport([])
 
     def configure(self, setup: Setup, attempt: Attempt, profile: str = "default") -> Configured:
         """Writes the harness configuration for ``setup`` in ``profile``
@@ -673,6 +709,17 @@ def files_digest(root: Path, exclude: tuple[str, ...] = ()) -> str:
         digest.update(str(path.relative_to(root)).encode() + b"\0")
         digest.update(path.read_bytes() + b"\0")
     return digest.hexdigest()
+
+
+def suite_commit(path: Path) -> str | None:
+    """The suite's commit: in a checkout, its HEAD; in a copy, which the VM
+    of ``conformance/env/`` runs (SPEC 7.4), the commit the host copied it
+    from, given in ``CONFORMANCE_SUITE_COMMIT`` as 40 hex digits."""
+    commit = git_commit(path)
+    if commit is not None:
+        return commit
+    given = os.environ.get("CONFORMANCE_SUITE_COMMIT", "")
+    return given if re.fullmatch(r"[0-9a-f]{40}", given) else None
 
 
 def git_commit(path: Path) -> str | None:

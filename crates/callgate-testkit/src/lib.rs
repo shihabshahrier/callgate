@@ -13,6 +13,8 @@
 //!   misbehaves on purpose (a compromised worker).
 //! - [`outside_group`]: a helper that starts a program outside the caller's
 //!   process group, for a server child that escapes it.
+//! - [`refuse_sockets`]: a helper that runs a program where chosen families
+//!   of sockets are refused, as a container's filter refuses them.
 //! - [`home`]: a config a test writes, with the lock and secrets callgate
 //!   needs beside it.
 //! - [`otlp`]: a test OpenTelemetry collector (OTLP/HTTP, protobuf).
@@ -30,12 +32,13 @@ pub mod model;
 pub mod otlp;
 pub mod outside_group;
 mod recorder;
+pub mod refuse_sockets;
 pub mod replay;
 pub mod stdio;
 
 pub use mock::{
     Client, GeneratedTools, Heard, HttpServer, Listener, ListeningClient, MockServer,
     MockServerBuilder, MockTool, Notice, Response, Revision, StderrLine, call_tool_tracked,
-    connect_http, connect_http_listening, connect_http_with_headers,
+    connect_http, connect_http_listening, connect_http_with, connect_http_with_headers,
 };
 pub use recorder::{Call, Channel, Outcome, Recorder, Request};

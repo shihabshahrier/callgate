@@ -41,6 +41,7 @@ from typing import Any
 
 import httpx2
 
+from callgate_bench import redact
 from callgate_bench.config import RoundConfig
 from callgate_bench.keys import Key
 from callgate_bench.ledger import Ledger, attempt_identities, regrade_identity
@@ -220,6 +221,7 @@ async def regrade(
     judge = config.judge
     if judge is None:
         raise RegradeError(f"{config.path.name} has no [judge]: name the model to judge with")
+    redact.hold([key.reveal()])
     price = config.prices[judge]
     # Within the judge key's total across rounds too, each cost in the
     # ledger (#12), when the round has totals.
@@ -248,9 +250,10 @@ async def regrade(
                 identities, attempt.directory.name, _next_old(attempt.directory).name
             )
             try:
-                answer, usage, counted = await ask_judge(
+                judged = await ask_judge(
                     client, attempt.system, attempt.text, budget, price, kind="regrade"
                 )
+                answer, usage, counted = judged.text, judged.usage, judged.counted
             except BudgetStop as stop:
                 return Outcome(regraded=done, stopped=str(stop), left=len(attempts) - done)
             except ProviderError as err:

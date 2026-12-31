@@ -215,6 +215,22 @@ impl Setup {
             .collect()
     }
 
+    /// Where in `shop`'s log each `tools/call` of `tool` with `arguments`
+    /// came, so a test can tell whether a call reached `shop` before
+    /// another (#555).
+    fn positions(&self, tool: &str, arguments: &Value) -> Vec<usize> {
+        self.shop
+            .requests()
+            .into_iter()
+            .filter(|r| {
+                r.method == "tools/call"
+                    && r.tool.as_deref() == Some(tool)
+                    && r.arguments.as_ref() == Some(arguments)
+            })
+            .map(|r| r.index)
+            .collect()
+    }
+
     /// `runs show <run_id> --json`.
     fn shown(&self, run_id: &str) -> Value {
         let run = self.callgate(&["runs", "show", run_id, "--json"]);
@@ -942,6 +958,19 @@ async fn app_002_a_passthrough_ask_raises_a_request_for_that_one_call_on_the_ter
     let approved = send(refund("o-5"));
     let request = next_request(&mut lines).await;
     let before = setup.received("refund");
+    // A refund sent before its approval could still be on its way, so
+    // `before` may be empty without proving it (#555): a marker in shop's
+    // log, before the answer, which the refund must come after.
+    let marker = json!({"page": 555});
+    let Value::Object(arguments) = marker.clone() else {
+        unreachable!()
+    };
+    let marked = send(CallToolRequestParams::new("shop__list_orders").with_arguments(arguments));
+    let marked = marked.await.expect("the marker's task");
+    assert_ne!(marked.is_error, Some(true), "the marker: {marked:?}");
+    let marked = setup.positions("list_orders", &marker);
+    assert_eq!(marked.len(), 1, "the marker reached shop once: {marked:?}");
+    let marked = marked[0];
     setup.answer("approve", &request);
     let approved = serde_json::to_value(approved.await.expect("the call's task")).expect("json");
 
@@ -978,6 +1007,11 @@ async fn app_002_a_passthrough_ask_raises_a_request_for_that_one_call_on_the_ter
         setup.received("refund"),
         [json!({"order": "o-5", "amount": 5})],
         "not the approved refund alone, once"
+    );
+    let refunded = setup.positions("refund", &json!({"order": "o-5", "amount": 5}));
+    assert!(
+        refunded.iter().all(|&at| at > marked),
+        "the refund reached shop before its approval: {refunded:?}, the marker at {marked}"
     );
     let decisions = setup.decisions_for("shop.refund").await;
     assert!(

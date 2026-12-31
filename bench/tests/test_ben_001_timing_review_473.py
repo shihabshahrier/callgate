@@ -3,7 +3,8 @@ tester's read of 0d561d0e) gives builder 2 to pin before the fixes.
 
 - A section-less ELF under ``target/debug/`` reads ``release``: the
   binaries' sections win over their path.
-- ``callgate``, ``callgate-worker`` and ``callgate-schema-worker`` that show
+- ``callgate``, ``callgate-worker``, ``callgate-schema-worker`` and
+  ``callgate-typecheck`` (#661) that show
   different profiles are refused by ``bench run``, for every round, naming
   each binary and what it shows.
 - With no ``--callgate-profile``, the manifest records what the binaries
@@ -33,7 +34,7 @@ from test_ben_001_timing_intervals import _approval, _call, _document
 
 from callgate_bench.binaries import profile_of
 
-BINARIES = ("callgate", "callgate-worker", "callgate-schema-worker")
+BINARIES = ("callgate", "callgate-worker", "callgate-schema-worker", "callgate-typecheck")
 DEBUG = (".text", ".debug_info", ".debug_line")
 RELEASE = (".text", ".rodata")
 

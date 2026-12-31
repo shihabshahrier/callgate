@@ -18,6 +18,13 @@ SYSTEM = (
 )
 
 
+# How the `harness_error` of an attempt the harness ran to its end and could
+# not grade starts. The runner and the grader's child write it, and `bench
+# report` takes a grade given again for such an attempt and for no other
+# harness error (#702, 8169615174).
+GRADING_ERROR = "grading: "
+
+
 class GradeError(RuntimeError):
     """An attempt cannot be graded: its recording is missing or does not
     match. The runner records it as a ``harness_error``, never a pass
@@ -84,10 +91,6 @@ class Suite:
     # Graded by a model judge (ruling 3 on #259): the runner asks the round's
     # `[judge]` once per attempt and records the answer for `grade`.
     judged: bool = False
-    # Whether the suite's tool results may be redistributed: `bench export`
-    # cuts any other to its size and hash (#12, ruling 8010989528, point 3).
-    # A suite says so only when its terms allow it.
-    results_redistributable: bool = False
     # The hosts a server of the suite that needs the internet may reach,
     # by name, through the egress proxy; every other host is refused (#12,
     # ruling 8010989528, point 5). `"public"` (containers.PUBLIC): any public
@@ -159,6 +162,13 @@ class Suite:
 
     def grade(self, task_id: str, attempt_dir: Path) -> bool:
         raise NotImplementedError
+
+    def graded(self, task_id: str, attempt_dir: Path) -> tuple[bool, str | None]:
+        """``grade``, with the cause of a failed grade when the suite names
+        one (#551): a short text of the suite's own, never the model's
+        answer, an exception's text or a value the grader read. None by
+        default."""
+        return self.grade(task_id, attempt_dir), None
 
     def grade_judge_record(self, task_id: str, record: Any, where: Path) -> bool:
         """A judged suite's verdict on ``record``, a judge record not written

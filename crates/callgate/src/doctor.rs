@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use callgate_exec::{
-    Executor, Probe, ProbeResult, RunOutcome, RunRequest, Sandbox, ToolHost, ToolOutcome,
-    WorkerPool,
+    ExecError, Executor, PoolOptions, Probe, ProbeResult, RunOutcome, RunRequest, Sandbox,
+    ToolHost, ToolOutcome, WorkerPool,
 };
 use callgate_mcp::{Dispatcher, ServerConfig};
 use callgate_proto::errors::{ErrorCode, ModelError};
@@ -153,21 +153,23 @@ pub async fn checks(flag: Option<&Path>, cwd: &Path, timeout: Duration) -> Vec<C
         Config::Loaded { loaded, .. } => Some(loaded.secrets.backend.clone()),
         Config::Missing(_) => None,
     };
-    checks.push(sandbox_check(&limits, backend.as_deref()).await);
+    let mut sandbox = sandbox_check(&limits, backend.as_deref()).await;
+    // The type checker, where scripts can run (EXE-005).
+    if sandbox.status != Status::Fail {
+        note_type_checker(&mut sandbox).await;
+    }
+    // A macOS before 15.4 bounds no worker's address space (#584).
+    if let Some(unbounded) = unbounded_address_space() {
+        warn_unbounded_address_space(&mut sandbox, &unbounded);
+    }
+    checks.push(sandbox);
     match config {
         Config::Loaded { loaded } => {
-            // Runs left suspended with nothing to resume them (Q4 on #280).
-            if let Some(stranded) = stranded_runs(&loaded).await {
-                warn_stranded(&mut checks[0], stranded);
-            }
-            // Runs whose replay stopped mid-way (A2 of the review of #280).
-            let now = crate::clock::now_ms(crate::clock::from_env().as_ref());
-            if let Some(interrupted) = interrupted_runs(&loaded, now).await {
-                warn_interrupted(&mut checks[0], interrupted);
-            }
-            // The journal's WAL: its size, and what kept it bounded (#378).
-            if let Some(wal) = wal_state(&loaded).await {
-                note_wal(&mut checks[0], &wal, now);
+            // What the journal's store says; one of a newer format is not
+            // read (#531).
+            match store_newer(&loaded).await {
+                Some(refused) => fail_store_newer(&mut checks[0], &refused),
+                None => note_store(&mut checks, &loaded).await,
             }
             // Each `secret:` reference is read once, within `timeout`
             // (#133): on macOS every keychain read can prompt, and a backend
@@ -195,6 +197,30 @@ pub async fn checks(flag: Option<&Path>, cwd: &Path, timeout: Duration) -> Vec<C
         }
     }
     checks
+}
+
+/// Notes on `checks`, the config and sandbox checks, what the journal's
+/// store says.
+async fn note_store(checks: &mut [Check], loaded: &Loaded) {
+    // `serve`'s type checks paused (C1 of the review of #251; A-7
+    // of its delta read, the ruling 8043458653).
+    if let Some(pause) = type_check_pause(loaded).await {
+        let now = crate::clock::now_ms(crate::clock::from_env().as_ref());
+        warn_type_check_pause(&mut checks[1], &pause, now);
+    }
+    // Runs left suspended with nothing to resume them (Q4 on #280).
+    if let Some(stranded) = stranded_runs(loaded).await {
+        warn_stranded(&mut checks[0], stranded);
+    }
+    // Runs whose replay stopped mid-way (A2 of the review of #280).
+    let now = crate::clock::now_ms(crate::clock::from_env().as_ref());
+    if let Some(interrupted) = interrupted_runs(loaded, now).await {
+        warn_interrupted(&mut checks[0], interrupted);
+    }
+    // The journal's WAL: its size, and what kept it bounded (#378).
+    if let Some(wal) = wal_state(loaded).await {
+        note_wal(&mut checks[0], &wal, now);
+    }
 }
 
 /// Found in DX-001's order, and valid by `callgate check`'s validator.
@@ -232,6 +258,21 @@ fn config_check(flag: Option<&Path>, cwd: &Path) -> (Check, Config) {
                 count(servers, "server"),
                 count(rules, "rule")
             );
+            // What a model is told of code mode (DX-004); `passthrough` lists
+            // none of callgate's own tools.
+            let prompt =
+                (loaded.expose != config::ExposeMode::Passthrough).then_some(loaded.prompt);
+            if let Some(prompt) = prompt {
+                let not = if prompt.measured() {
+                    ""
+                } else {
+                    " (not measured)"
+                };
+                let _ = std::fmt::Write::write_fmt(
+                    &mut message,
+                    format_args!(", prompt `{}`{not}", prompt.as_str()),
+                );
+            }
             let mut check = Check::new("config", Status::Ok, "");
             if !warnings.is_empty() {
                 let _ = std::fmt::Write::write_fmt(
@@ -271,6 +312,9 @@ fn config_check(flag: Option<&Path>, cwd: &Path) -> (Check, Config) {
             check.message = message;
             let check = check.details(json!({
                 "file": name, "servers": servers, "rules": rules, "warnings": warnings,
+                "prompt": prompt.map(|prompt| json!({
+                    "name": prompt.as_str(), "measured": prompt.measured(),
+                })),
             }));
             (
                 check,
@@ -304,6 +348,35 @@ fn config_check(flag: Option<&Path>, cwd: &Path) -> (Check, Config) {
             )
         }
     }
+}
+
+/// Why the journal's store cannot be read by this callgate, when its format
+/// is newer than it reads (#531). `None` for a store it reads, one that does
+/// not exist yet, and one that cannot be opened for another reason, which
+/// the notes that read it say.
+async fn store_newer(loaded: &Loaded) -> Option<callgate_journal::StoreError> {
+    let path = loaded.journal.path.as_deref()?;
+    if !path.exists() {
+        return None;
+    }
+    callgate_journal::JournalReader::open(path)
+        .await
+        .err()
+        .filter(callgate_journal::StoreError::is_newer)
+}
+
+/// Fails `check`, the config check: `serve` refuses to start on the store
+/// that `refused` names (#531).
+fn fail_store_newer(check: &mut Check, refused: &callgate_journal::StoreError) {
+    let _ = write!(check.message, "; {refused}");
+    check.status = Status::Fail;
+    let fix = "use the callgate that wrote the journal's store, or a newer one, or name another \
+               store in `[journal] store`; `serve` and every command that opens the store refuse \
+               it until then";
+    check.fix = Some(match check.fix.take() {
+        Some(earlier) => format!("{earlier}; {fix}"),
+        None => fix.to_owned(),
+    });
 }
 
 /// Why stored script runs are stranded in passthrough with a channel: it
@@ -353,6 +426,7 @@ async fn interrupted_runs(loaded: &Loaded, now_ms: u64) -> Option<u64> {
         return None;
     }
     let reader = callgate_journal::JournalReader::open(path).await.ok()?;
+    let reader = crate::runs::proving_gone(reader, path).await;
     let count = reader.interrupted_runs(now_ms).await.ok()?;
     (count > 0).then_some(count)
 }
@@ -382,6 +456,231 @@ fn warn_interrupted(check: &mut Check, count: u64) {
     if let Value::Object(details) = &mut check.details {
         details.insert("interrupted_runs".into(), json!(count));
     }
+}
+
+/// The newest pause of `serve`'s type checks the journal records, while
+/// no script has been checked since (A-7 of the delta read of #251, the
+/// architect's ruling 8043458653). `None` otherwise, or when the journal
+/// does not exist yet or cannot be read, which `serve` reports itself.
+async fn type_check_pause(loaded: &Loaded) -> Option<callgate_journal::PauseSeen> {
+    let path = loaded.journal.path.as_deref()?;
+    if !path.exists() {
+        return None;
+    }
+    let reader = callgate_journal::JournalReader::open(path).await.ok()?;
+    reader
+        .latest_type_check_pause()
+        .await
+        .ok()?
+        .filter(|pause| !pause.checked_since)
+}
+
+/// A macOS where nothing bounds what a worker holds outside its memory
+/// limit (#584): one before 15.4 (the ruling 8128469216), or a build of
+/// callgate for another architecture than aarch64 (the ruling 8130926689).
+/// What `doctor`'s sandbox check and `callgate check` each say once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnboundedAddressSpace {
+    /// The kernel's release.
+    pub release: String,
+    /// The build's architecture.
+    pub architecture: String,
+    /// Why no limit is set: `release` or `architecture`. When both would
+    /// apply, the architecture is given.
+    pub reason: &'static str,
+    /// What is not bounded there, which macOS or build bounds it, and why
+    /// callgate sets no limit here.
+    pub message: String,
+    /// The fix.
+    pub fix: &'static str,
+}
+
+/// [`UnboundedAddressSpace`] when this kernel is a macOS before 15.4
+/// (Darwin 24.4) or this build is not for aarch64, by the rule the workers
+/// confine themselves by (`callgate_confine::address_space_rule`). An
+/// aarch64 build's release that does not parse gets nothing here: the
+/// workers refuse to start on it, and the sandbox check fails with their
+/// reason. A test-hooks build takes the release from
+/// `CALLGATE_TEST_KERNEL_RELEASE` and the architecture from
+/// `CALLGATE_TEST_ARCH`, on every platform; a normal build reads macOS's
+/// own release and has none elsewhere, and goes by its own architecture.
+#[must_use]
+pub fn unbounded_address_space() -> Option<UnboundedAddressSpace> {
+    use callgate_exec::AddressSpaceRule;
+    let release = kernel_release()?;
+    let architecture = build_architecture();
+    let (reason, message, fix) = match callgate_exec::address_space_rule(&architecture, &release)? {
+        AddressSpaceRule::Bounded => return None,
+        AddressSpaceRule::UnboundedRelease => (
+            "release",
+            format!(
+                "this macOS (kernel release {release}) does not bound what a worker holds \
+                 outside its memory limit, such as the stack of code a script parses while it \
+                 runs; macOS 15.4 or later does (before it, an exec under an address-space \
+                 limit can panic the kernel, so callgate sets none)"
+            ),
+            "update to macOS 15.4 or later to bound each worker's address space",
+        ),
+        AddressSpaceRule::UnboundedArchitecture => (
+            "architecture",
+            format!(
+                "this callgate is a build for {architecture}, which does not bound what a worker \
+                 holds outside its memory limit on macOS (kernel release {release}), such as the \
+                 stack of code a script parses while it runs; an arm64 build does, on macOS \
+                 15.4 or later (under Rosetta 2 the kernel refuses the limit an x86_64 worker \
+                 sets, and none has run on an Intel Mac, so callgate sets none)"
+            ),
+            "on Apple silicon, use the darwin-arm64 build of callgate, on macOS 15.4 or later, \
+             to bound each worker's address space; no build bounds it on an Intel Mac yet",
+        ),
+    };
+    Some(UnboundedAddressSpace {
+        release,
+        architecture,
+        reason,
+        message,
+        fix,
+    })
+}
+
+/// The architecture this build is for, as the workers' rule takes it, or as
+/// `CALLGATE_TEST_ARCH` gives it in a test-hooks build.
+fn build_architecture() -> String {
+    #[cfg(feature = "test-hooks")]
+    if let Ok(architecture) = std::env::var("CALLGATE_TEST_ARCH") {
+        return architecture;
+    }
+    std::env::consts::ARCH.to_owned()
+}
+
+/// The kernel's release, where it decides the workers' address-space
+/// limit: on macOS, or as `CALLGATE_TEST_KERNEL_RELEASE` gives it in a
+/// test-hooks build.
+fn kernel_release() -> Option<String> {
+    #[cfg(feature = "test-hooks")]
+    if let Ok(release) = std::env::var("CALLGATE_TEST_KERNEL_RELEASE") {
+        return Some(release);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        callgate_exec::kernel_release().ok()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// The sandbox check, told that this macOS bounds no worker's address
+/// space: its message and fix say so and why, an `ok` becomes `warn`, and
+/// its details name the release, the architecture and the reason.
+fn warn_unbounded_address_space(check: &mut Check, unbounded: &UnboundedAddressSpace) {
+    let _ = write!(check.message, "; {}", unbounded.message);
+    if check.status == Status::Ok {
+        check.status = Status::Warn;
+    }
+    check.fix = Some(match check.fix.take() {
+        Some(earlier) => format!("{earlier}; {}", unbounded.fix),
+        None => unbounded.fix.to_owned(),
+    });
+    if let Value::Object(details) = &mut check.details {
+        details.insert("kernel_release".into(), json!(unbounded.release));
+        details.insert("architecture".into(), json!(unbounded.architecture));
+        details.insert("address_space".into(), json!("unbounded"));
+        details.insert("reason".into(), json!(unbounded.reason));
+    }
+}
+
+/// Notes `pause` on `check`, the sandbox check, at `now_ms` by the host's
+/// clock: what the record can support and no more (the ruling
+/// 8043458653). A warning, unless it fails already, with the fix, and the
+/// pause in `details`.
+fn warn_type_check_pause(check: &mut Check, pause: &callgate_journal::PauseSeen, now_ms: u64) {
+    let until = pause
+        .until_ms
+        .and_then(|ms| crate::runs::rfc3339(ms).map(|at| (ms, at)));
+    let said = match until {
+        Some((ms, at)) if now_ms < ms => {
+            let mut said = format!("checks are paused until {at}");
+            if let Some(failures) = pause.failures {
+                let _ = write!(said, " after {failures} failures");
+            }
+            if let Some(reason) = &pause.reason {
+                let _ = write!(said, " ({reason})");
+            }
+            said
+        }
+        Some((_, at)) => format!("checks were paused until {at}; no script has been checked since"),
+        None => "checks were paused; no script has been checked since".to_owned(),
+    };
+    let _ = write!(check.message, "; serve's type check: {said}");
+    if check.status == Status::Ok {
+        check.status = Status::Warn;
+    }
+    let fix = "serve's log (its stderr) says why checks were paused: starts of the type checker \
+               that failed, with why, checks that ran out of their budget, or checkers that \
+               stopped mid-check or answered what their request cannot hold; meanwhile scripts run unchecked, and the gate still checks \
+               every call";
+    check.fix = Some(match check.fix.take() {
+        Some(earlier) => format!("{earlier}; {fix}"),
+        None => fix.to_owned(),
+    });
+    if let Value::Object(details) = &mut check.details {
+        details.insert("type_check_backoff_run".into(), json!(pause.run_id));
+        details.insert(
+            "type_check_pause".into(),
+            json!({
+                "failures": pause.failures,
+                "reason": pause.reason,
+                "until_ms": pause.until_ms,
+            }),
+        );
+    }
+}
+
+/// Starts the type checker as `serve` does and checks a trivial script
+/// with it (EXE-005), noting it on `check`, the sandbox check: its path
+/// and time in `details`, or, when it does not start, a warning with why
+/// and the fix. A checker that does not start leaves every script
+/// unchecked, which fails open (the rulings on #228), so it warns and
+/// does not fail.
+async fn note_type_checker(check: &mut Check) {
+    let path = match crate::serve::typecheck_path() {
+        Ok(path) => path,
+        Err(error) => {
+            warn_type_checker(check, &error);
+            return;
+        }
+    };
+    if let Value::Object(details) = &mut check.details {
+        details.insert("type_checker".into(), json!(path.display().to_string()));
+    }
+    let began = Instant::now();
+    let probed = crate::typecheck::TypeChecks::new(&path, 1).probe().await;
+    match probed {
+        Ok(()) => {
+            if let Value::Object(details) = &mut check.details {
+                details.insert("type_check_ms".into(), json!(millis(began.elapsed())));
+            }
+        }
+        Err(error) => warn_type_checker(check, &error),
+    }
+}
+
+fn warn_type_checker(check: &mut Check, error: &str) {
+    let _ = write!(
+        check.message,
+        "; the type checker, callgate-typecheck, did not start: {error}; scripts run unchecked \
+         (the gate still checks every call)"
+    );
+    if check.status == Status::Ok {
+        check.status = Status::Warn;
+    }
+    let fix = "check that callgate-typecheck sits next to callgate (or set CALLGATE_TYPECHECK)";
+    check.fix = Some(match check.fix.take() {
+        Some(earlier) => format!("{earlier}; {fix}"),
+        None => fix.to_owned(),
+    });
 }
 
 /// How long after a Case 1 or Case 2 event of the journal's WAL `doctor`
@@ -661,11 +960,79 @@ fn probes(port: u16) -> Vec<Probe> {
         Probe::Exec,
         Probe::InheritedFd,
         Probe::Connect { port },
+        // The families `connect` does not try (#620). The token is this
+        // process's, so two doctors do not meet on one abstract name.
+        Probe::UnixSocket {
+            token: unix_token(std::process::id()),
+        },
+        Probe::Dns,
+        Probe::RawSocket,
     ];
+    if cfg!(target_os = "linux") {
+        probes.extend([
+            Probe::AfAlg,
+            Probe::PacketSocket,
+            Probe::NetlinkSocket,
+            Probe::VsockSocket,
+        ]);
+    }
     if !cfg!(target_os = "macos") {
         probes.push(Probe::ParentEnv);
     }
     probes
+}
+
+/// `pid` folded into 1 to 65535, the tokens the `unix` probe takes.
+fn unix_token(pid: u32) -> u16 {
+    u16::try_from(pid % 65_535 + 1).unwrap_or(1)
+}
+
+/// What the message says of the families refused by stand-in: nothing when
+/// there is none.
+fn by_stand_in(families: &Map<String, Value>) -> String {
+    if families.is_empty() {
+        return String::new();
+    }
+    let named: Vec<String> = families
+        .iter()
+        .map(|(family, errno)| format!("`{family}` (errno {errno})"))
+        .collect();
+    format!(
+        "; refused by stand-in, because they do not open here without the sandbox either: {}",
+        named.join(", ")
+    )
+}
+
+/// The message and the fix for a probe that gave no verdict. One that could
+/// not look has not passed, so the check fails; but only a worker that did
+/// not start or report is one to look for (ruling 8158447369 on #677).
+fn no_verdict(probe: &str, error: &ExecError) -> (String, &'static str) {
+    match error {
+        ExecError::ProbeInconclusive {
+            confined: false,
+            reason,
+            ..
+        } => (
+            format!(
+                "`{probe}` was not tested on this host: its call failed before the sandbox was \
+                 on, for a reason callgate has no rule for ({reason})"
+            ),
+            "report it, with this line: callgate cannot say whether the sandbox refuses this \
+             family on this host",
+        ),
+        ExecError::ProbeInconclusive { reason, .. } => (
+            format!(
+                "`{probe}` was not tested on this host: its call failed under the sandbox, for \
+                 a reason that does not say whether the sandbox refused it ({reason})"
+            ),
+            "report it, with this line: callgate cannot say whether the sandbox refuses this \
+             operation on this host",
+        ),
+        error => (
+            format!("the probe `{probe}` could not run: {error}"),
+            "check that callgate-worker sits next to callgate (or set CALLGATE_WORKER)",
+        ),
+    }
 }
 
 /// The platform's sandbox works: the host supports it, every probe is
@@ -723,33 +1090,40 @@ async fn sandbox_check(limits: &ScriptLimits, backend: Option<&str>) -> Check {
         .ok()
         .and_then(|l| l.local_addr().ok())
         .map_or(1, |a| a.port());
-    let mut refused = Vec::new();
+    let mut refused: Vec<&str> = Vec::new();
+    // Each family that was refused by its stand-in, never silently (#620).
+    let mut stand_in = Map::new();
     for probe in probes(port) {
-        match sandbox.probe(probe).await {
-            Ok(report) if report.result == ProbeResult::Blocked => refused.push(probe.name()),
-            Ok(_) => {
-                return fail(
-                    format!(
-                        "the sandbox let a worker through: `{}` was allowed",
-                        probe.name()
-                    ),
-                    "report it: the worker's confinement does not hold on this host",
-                    &details,
-                );
+        let (message, fix) = match sandbox.probe(probe).await {
+            Ok(report) if report.result == ProbeResult::Blocked => {
+                refused.push(probe.name());
+                if let Some(errno) = report.stand_in {
+                    stand_in.insert(probe.name().into(), json!(errno));
+                }
+                continue;
             }
-            Err(error) => {
-                return fail(
-                    format!("the probe `{}` could not run: {error}", probe.name()),
-                    "check that callgate-worker sits next to callgate (or set CALLGATE_WORKER)",
-                    &details,
-                );
-            }
-        }
+            Ok(_) => (
+                format!(
+                    "the sandbox let a worker through: `{}` was allowed",
+                    probe.name()
+                ),
+                "report it: the worker's confinement does not hold on this host",
+            ),
+            Err(error) => no_verdict(probe.name(), &error),
+        };
+        // What came before the probe that failed is still shown.
+        details.insert("probes_refused".into(), json!(refused));
+        details.insert("stand_in".into(), Value::Object(stand_in));
+        return fail(message, fix, &details);
     }
     drop(listener);
     details.insert("probes_refused".into(), json!(refused));
+    let by_stand_in = by_stand_in(&stand_in);
+    details.insert("stand_in".into(), Value::Object(stand_in));
     let began = Instant::now();
-    let pool = match WorkerPool::start(Sandbox::new(&worker), 1).await {
+    // A worker for the config's memory limit, as `serve` starts (#584).
+    let options = PoolOptions::new(1).memory_mb(limits.memory_mb);
+    let pool = match WorkerPool::start_with(Sandbox::new(&worker), options).await {
         Ok(pool) => pool,
         Err(error) => {
             return fail(
@@ -833,7 +1207,7 @@ async fn sandbox_check(limits: &ScriptLimits, backend: Option<&str>) -> Check {
         );
     }
     let message = format!(
-        "a worker started in {} and ran a script in {}",
+        "a worker started in {} and ran a script in {}{by_stand_in}",
         took(startup),
         took(run)
     );
@@ -844,8 +1218,9 @@ async fn sandbox_check(limits: &ScriptLimits, backend: Option<&str>) -> Check {
             "sandbox",
             Status::Warn,
             format!(
-                "{message}; on macOS a script that escapes the interpreter can read the \
-                 arguments and environment of your other processes (KERN_PROCARGS2)"
+                "{message}; on macOS a script that escapes the interpreter, or a server's \
+                 schema that takes over the schema worker, can read the arguments and \
+                 environment of your other processes (KERN_PROCARGS2)"
             ),
         )
         .fix(if backend == Some("keychain") {
@@ -1039,6 +1414,52 @@ const SECRET_IN_DEFINITION_FIX: &str = ". A tool whose definition holds a loaded
      definition, so keep the tool quarantined, or deny the server in [servers], and ask its \
      maintainer why";
 
+/// The most servers the `servers` check names as declaring what callgate
+/// does not pass on; past them it gives how many more (#381, the
+/// architect's ruling 8110163100).
+const MOST_NOT_PASSED_ON_NAMED: usize = 5;
+
+/// What the `servers` check says of the servers that declare resources,
+/// prompts or completions, which callgate does not pass on (#381, the
+/// architect's ruling 8110163100): one sentence a server, in `declaring`'s
+/// order, with its name and what it declares; at most
+/// [`MOST_NOT_PASSED_ON_NAMED`] servers named, then how many more. `None`
+/// when no server declares any. The words are callgate's own
+/// ([`callgate_mcp::NOT_PASSED_ON`]), never a server's. The note changes no
+/// status and asks no fix: not passing them on is the design.
+fn not_passed_on_note(declaring: &[(String, Vec<&'static str>)]) -> Option<String> {
+    if declaring.is_empty() {
+        return None;
+    }
+    let listed = |what: &[&str]| match what {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    };
+    let mut sentences: Vec<String> = declaring
+        .iter()
+        .take(MOST_NOT_PASSED_ON_NAMED)
+        .map(|(name, what)| {
+            format!(
+                "`{name}` declares {}, which callgate does not pass on",
+                listed(what)
+            )
+        })
+        .collect();
+    let rest = declaring.len().saturating_sub(MOST_NOT_PASSED_ON_NAMED);
+    if rest > 0 {
+        sentences.push(format!(
+            "{rest} more {} resources, prompts or completions, which callgate does not pass on",
+            if rest == 1 {
+                "server declares"
+            } else {
+                "servers declare"
+            }
+        ));
+    }
+    Some(sentences.join("; "))
+}
+
 /// `listed` gets each server that answered, with the tools of its listing
 /// that `serve` exposes (`listing::usable`).
 async fn servers_check(
@@ -1113,15 +1534,26 @@ async fn servers_check(
     let mut failed = Vec::new();
     let mut quarantined = Vec::new();
     let mut held_secret = false;
+    // #381: the servers that declare what callgate does not pass on.
+    let mut declaring: Vec<(String, Vec<&'static str>)> = Vec::new();
     for name in &names {
         match answers.remove(name) {
             Some(Ok(Ok(answer))) => {
                 let revision = answer.revision.map(|r| r.as_str().to_owned());
+                // #490: `serve` keeps no listing whose `ttlMs` is 0, unless
+                // the server's `listing_ttl_min` says how long.
+                let every_request = answer.ttl == callgate_mcp::TtlHint::Ms(0)
+                    && !loaded.listing_ttl_min.contains_key(name);
                 lines.push(format!(
-                    "{name} ({}, {}, {})",
+                    "{name} ({}, {}, {}{})",
                     revision.as_deref().unwrap_or("?"),
                     count(answer.tools, "tool"),
-                    took(answer.round_trip)
+                    took(answer.round_trip),
+                    if every_request {
+                        "; listed again on every request, `listing_ttl_min` keeps its listing"
+                    } else {
+                        ""
+                    }
                 ));
                 let usable = crate::listing::usable(name, answer.listed.clone());
                 let held: Vec<Value> = lock
@@ -1157,10 +1589,14 @@ async fn servers_check(
                     })
                     .unwrap_or_default();
                 listed.insert(name.clone(), usable);
+                if !answer.not_passed_on.is_empty() {
+                    declaring.push((name.clone(), answer.not_passed_on.clone()));
+                }
                 reports.push(json!({
                     "name": name, "status": "ok", "revision": revision,
                     "tools": answer.tools, "round_trip_ms": millis(answer.round_trip),
-                    "quarantined": held,
+                    "quarantined": held, "listed_on_every_request": every_request,
+                    "not_passed_on": answer.not_passed_on,
                 }));
             }
             Some(Ok(Err(error))) => {
@@ -1179,6 +1615,9 @@ async fn servers_check(
         reports.push(json!({"name": name, "status": "excluded", "reason": reason}));
     }
     let details = json!({"servers": reports, "timeout_ms": millis(timeout)});
+    let note = not_passed_on_note(&declaring)
+        .map(|note| format!("; {note}"))
+        .unwrap_or_default();
     let excluded_text = excluded
         .iter()
         .map(|(name, reason)| format!("`{name}` ({reason})"))
@@ -1189,7 +1628,7 @@ async fn servers_check(
             "servers",
             Status::Ok,
             format!(
-                "{} answered: {}",
+                "{} answered: {}{note}",
                 count(names.len(), "server"),
                 lines.join(", ")
             ),
@@ -1234,7 +1673,7 @@ async fn servers_check(
         };
         // Both, in one row: the quarantined tools (CON-004) and the
         // excluded servers (CON-006), each with its fix.
-        let mut message = answered;
+        let mut message = format!("{answered}{note}");
         let mut fixes = Vec::new();
         if let Some(held) = &held {
             message.push_str(&format!("; {held}"));
@@ -1249,7 +1688,7 @@ async fn servers_check(
             .details(details);
     }
     let mut message = format!(
-        "{} of {} did not answer: {}",
+        "{} of {} did not answer: {}{note}",
         failed.len(),
         count(names.len(), "server"),
         failed.join("; ")
@@ -1783,6 +2222,34 @@ mod tests {
 
     use super::*;
 
+    /// Ruling 8158447369 on #677: three ways a probe gives no verdict, each
+    /// with its own text. Only a worker that is not there is one to look for.
+    #[test]
+    fn exe_002_a_probe_with_no_verdict_says_which_of_three_it_is() {
+        let inconclusive = |confined| ExecError::ProbeInconclusive {
+            probe: "vsock",
+            confined,
+            reason: "Invalid argument (os error 22)".into(),
+        };
+        let (before, before_fix) = no_verdict("vsock", &inconclusive(false));
+        let (under, under_fix) = no_verdict("vsock", &inconclusive(true));
+        let (start, start_fix) = no_verdict("vsock", &ExecError::WorkerStart("gone".into()));
+        for message in [&before, &under] {
+            assert!(message.contains("`vsock`"), "{message}");
+            assert!(message.contains("os error 22"), "{message}");
+            assert!(message.contains("not tested on this host"), "{message}");
+        }
+        assert!(before.contains("before the sandbox was on"), "{before}");
+        assert!(under.contains("under the sandbox"), "{under}");
+        assert!(!under.contains("before the sandbox"), "{under}");
+        assert!(start.contains("could not run"), "{start}");
+        for fix in [before_fix, under_fix] {
+            assert!(fix.starts_with("report it"), "{fix}");
+            assert!(!fix.contains("CALLGATE_WORKER"), "{fix}");
+        }
+        assert!(start_fix.contains("CALLGATE_WORKER"), "{start_fix}");
+    }
+
     /// #346: the warning's words and its `--json` object, by its counts:
     /// one tool, several of one server, several servers, and more than
     /// five unmarked tools.
@@ -1848,6 +2315,7 @@ mod tests {
             claimer: None,
             lease_until_ms: 0,
             live_until_ms: 0,
+            holder: None,
             sealed: vec![1],
             answer: None,
             also: Vec::new(),
@@ -1869,6 +2337,7 @@ mod tests {
         let claim = callgate_journal::Claim {
             claimer: "srv_a".to_owned(),
             now_ms: 10,
+            ..Default::default()
         };
         store
             .take_suspended("run_1", "apr_1", &claim)
@@ -1911,6 +2380,7 @@ mod tests {
         let claim = callgate_journal::Claim {
             claimer: "srv_a".to_owned(),
             now_ms: 10,
+            ..Default::default()
         };
         let row = store
             .take_suspended("run_1", "apr_1", &claim)
@@ -1996,6 +2466,204 @@ mod tests {
                 "`[expose] mode` is passthrough, which offers no `resume_run`"
             ))
         );
+    }
+
+    /// EXE-005 (C1 of the architect's review of #251; A-7 of its delta
+    /// read, the architect's ruling 8043458653): `doctor` reports the pause
+    /// the newest `unavailable` record holds, and no more. While its
+    /// `until_ms` is ahead of `doctor`'s clock, checks are paused until
+    /// then, after its failures, for its reason; once it has passed, they
+    /// were paused until then and no script has been checked since. It
+    /// does not say `serve` waits, nor that checks work. A later script
+    /// that was checked ends the report; one unchecked for another cause
+    /// does not; a one-call run is no script, and does not count.
+    #[tokio::test]
+    async fn exe_005_doctor_says_when_serves_type_check_backs_off() {
+        use callgate_journal::{PauseReason, PauseSeen, TypeCheckPause};
+        let dir = tempfile::tempdir().expect("dir");
+        let loaded = stranded_config(dir.path(), "");
+        // No journal yet: nothing to say.
+        assert_eq!(type_check_pause(&loaded).await, None);
+        started(
+            dir.path(),
+            callgate_journal::RunRecord::new("run_1", "python").mode("code"),
+        )
+        .await;
+        type_check_paused(
+            dir.path(),
+            "run_1",
+            TypeCheckPause {
+                failures: 3,
+                reason: PauseReason::StartFailed,
+                left_ms: 10_000,
+            },
+        )
+        .await;
+        started(
+            dir.path(),
+            callgate_journal::RunRecord::without_script("run_direct").mode("direct"),
+        )
+        .await;
+        let pause = type_check_pause(&loaded).await.expect("the pause is seen");
+        assert_eq!(pause.run_id, "run_1");
+        assert_eq!(pause.failures, Some(3));
+        assert_eq!(pause.reason.as_deref(), Some("start_failed"));
+        assert!(!pause.checked_since);
+        let until = pause.until_ms.expect("until_ms");
+        let until_text = crate::runs::rfc3339(until).expect("a time");
+
+        // Before `until_ms`: paused, with the record's failures and reason.
+        let mut check = Check::new("sandbox", Status::Ok, "a worker started in 5 ms")
+            .details(json!({"worker": "/bin/callgate-worker"}));
+        warn_type_check_pause(&mut check, &pause, until - 1);
+        assert_eq!(check.status, Status::Warn);
+        assert_eq!(
+            check.message,
+            format!(
+                "a worker started in 5 ms; serve's type check: checks are paused until \
+                 {until_text} after 3 failures (start_failed)"
+            )
+        );
+        let fix = check.fix.as_deref().expect("a fix");
+        assert!(fix.contains("serve's log"), "{fix}");
+        assert!(
+            !fix.contains("tries again") && !fix.contains("waits"),
+            "{fix}"
+        );
+        assert_eq!(check.details["type_check_backoff_run"], "run_1");
+        assert_eq!(
+            check.details["type_check_pause"],
+            json!({"failures": 3, "reason": "start_failed", "until_ms": until})
+        );
+
+        // After it: they were paused, and no script has been checked since.
+        let mut later = Check::new("sandbox", Status::Ok, "a worker started in 5 ms");
+        warn_type_check_pause(&mut later, &pause, until + 1);
+        assert_eq!(later.status, Status::Warn);
+        assert_eq!(
+            later.message,
+            format!(
+                "a worker started in 5 ms; serve's type check: checks were paused until \
+                 {until_text}; no script has been checked since"
+            )
+        );
+
+        // A record from before the pause was recorded supports less.
+        let bare = PauseSeen {
+            run_id: "run_0".into(),
+            failures: None,
+            reason: None,
+            until_ms: None,
+            checked_since: false,
+        };
+        let mut old = Check::new("sandbox", Status::Ok, "a worker started in 5 ms");
+        warn_type_check_pause(&mut old, &bare, until);
+        assert_eq!(
+            old.message,
+            "a worker started in 5 ms; serve's type check: checks were paused; no script has \
+             been checked since"
+        );
+
+        // A failure stays one.
+        let mut failed = Check::new("sandbox", Status::Fail, "no Landlock").fix("use Linux 5.13");
+        warn_type_check_pause(&mut failed, &pause, until - 1);
+        assert_eq!(failed.status, Status::Fail);
+        assert!(
+            failed
+                .fix
+                .as_deref()
+                .expect("fix")
+                .starts_with("use Linux 5.13; ")
+        );
+
+        // A script unchecked for another cause ends nothing: none has been
+        // checked since.
+        started(
+            dir.path(),
+            callgate_journal::RunRecord::new("run_2", "python").mode("code"),
+        )
+        .await;
+        type_check_skipped(dir.path(), "run_2", "timeout").await;
+        assert_eq!(
+            type_check_pause(&loaded).await.map(|pause| pause.run_id),
+            Some("run_1".to_owned())
+        );
+        // A script checked after it ends the report.
+        started(
+            dir.path(),
+            callgate_journal::RunRecord::new("run_3", "python").mode("code"),
+        )
+        .await;
+        assert_eq!(type_check_pause(&loaded).await, None);
+    }
+
+    /// D-3 of the delta read of #251: a script checked but for the
+    /// sections the checker left out was checked, so it ends the report of
+    /// a pause before it, though its run has a `type_check` record.
+    #[tokio::test]
+    async fn exe_005_a_partly_checked_script_ends_the_pause_report() {
+        let dir = tempfile::tempdir().expect("dir");
+        let loaded = stranded_config(dir.path(), "");
+        started(
+            dir.path(),
+            callgate_journal::RunRecord::new("run_1", "python").mode("code"),
+        )
+        .await;
+        type_check_paused(
+            dir.path(),
+            "run_1",
+            callgate_journal::TypeCheckPause {
+                failures: 3,
+                reason: callgate_journal::PauseReason::Budget,
+                left_ms: 10_000,
+            },
+        )
+        .await;
+        assert!(type_check_pause(&loaded).await.is_some());
+        started(
+            dir.path(),
+            callgate_journal::RunRecord::new("run_2", "python").mode("code"),
+        )
+        .await;
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("journal");
+        let journal = callgate_journal::Journal::new(
+            std::sync::Arc::new(store),
+            callgate_journal::JournalConfig::default(),
+        );
+        journal
+            .type_check_left_out("run_2", &["json".to_owned()])
+            .await;
+        journal.flush().await.expect("flushed");
+        assert_eq!(type_check_pause(&loaded).await, None);
+    }
+
+    /// Journals that run `run_id`'s script ran unchecked while checks were
+    /// paused, with `pause`.
+    async fn type_check_paused(dir: &Path, run_id: &str, pause: callgate_journal::TypeCheckPause) {
+        let store = SqliteStore::open(dir.join("journal.db"))
+            .await
+            .expect("journal");
+        let journal = callgate_journal::Journal::new(
+            std::sync::Arc::new(store),
+            callgate_journal::JournalConfig::default(),
+        );
+        journal.type_check_paused(run_id, pause).await;
+        journal.flush().await.expect("flushed");
+    }
+
+    /// Journals that run `run_id`'s script ran unchecked, for `cause`.
+    async fn type_check_skipped(dir: &Path, run_id: &str, cause: &'static str) {
+        let store = SqliteStore::open(dir.join("journal.db"))
+            .await
+            .expect("journal");
+        let journal = callgate_journal::Journal::new(
+            std::sync::Arc::new(store),
+            callgate_journal::JournalConfig::default(),
+        );
+        journal.type_check_skipped(run_id, cause).await;
+        journal.flush().await.expect("flushed");
     }
 
     /// Journals run `run`'s start in the journal at `dir`, as `serve` does
@@ -2099,6 +2767,61 @@ mod tests {
         assert_eq!(
             shown(Path::new("/home/u/.config/callgate/callgate.toml"), cwd),
             "/home/u/.config/callgate/callgate.toml"
+        );
+    }
+
+    /// #381 (the architect's ruling 8110163100): the `servers` check's note
+    /// on what servers declare that callgate does not pass on, by its
+    /// counts: no server, one capability, two, all three, five servers
+    /// named, and a sixth and a seventh counted, not named.
+    #[test]
+    fn gat_001_the_note_on_what_is_not_passed_on_names_at_most_five_servers() {
+        let declaring = |names: &[&str], what: &[&'static str]| {
+            names
+                .iter()
+                .map(|name| ((*name).to_owned(), what.to_vec()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(not_passed_on_note(&[]), None);
+        assert_eq!(
+            not_passed_on_note(&declaring(&["docs"], &["prompts"])).as_deref(),
+            Some("`docs` declares prompts, which callgate does not pass on")
+        );
+        assert_eq!(
+            not_passed_on_note(&declaring(&["docs"], &["resources", "prompts"])).as_deref(),
+            Some("`docs` declares resources and prompts, which callgate does not pass on")
+        );
+        assert_eq!(
+            not_passed_on_note(&declaring(&["library"], &callgate_mcp::NOT_PASSED_ON)).as_deref(),
+            Some(
+                "`library` declares resources, prompts and completions, which callgate does \
+                 not pass on"
+            )
+        );
+        let five = ["a", "b", "c", "d", "e"];
+        let named = five
+            .map(|name| format!("`{name}` declares resources, which callgate does not pass on"))
+            .join("; ");
+        assert_eq!(
+            not_passed_on_note(&declaring(&five, &["resources"])),
+            Some(named.clone())
+        );
+        assert_eq!(
+            not_passed_on_note(&declaring(&["a", "b", "c", "d", "e", "f"], &["resources"])),
+            Some(format!(
+                "{named}; 1 more server declares resources, prompts or completions, which \
+                 callgate does not pass on"
+            ))
+        );
+        assert_eq!(
+            not_passed_on_note(&declaring(
+                &["a", "b", "c", "d", "e", "f", "g"],
+                &["resources"]
+            )),
+            Some(format!(
+                "{named}; 2 more servers declare resources, prompts or completions, which \
+                 callgate does not pass on"
+            ))
         );
     }
 

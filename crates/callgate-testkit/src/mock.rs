@@ -792,14 +792,17 @@ impl MockServer {
             .freeze_after_calls(self.inner.freeze_after_calls);
         let recorder = self.inner.recorder.clone();
         let name = self.inner.name.clone();
+        // The start's error first: it is the server's own, not the session
+        // task's, which `waiting()` gives and this drops. The join-errors
+        // guard reads the lines after that call (#385).
         match self.clone().serve(transport).await {
-            Ok(running) => {
-                let _ = running.waiting().await;
-            }
             Err(error) => {
                 let message = format!("mock server {name}: connection failed: {error}");
                 eprintln!("{message}");
                 recorder.record_server_error(message);
+            }
+            Ok(running) => {
+                let _ = running.waiting().await;
             }
         }
     }
@@ -819,18 +822,29 @@ impl MockServer {
     /// outcome. A [`legacy_only`](MockServerBuilder::legacy_only) server
     /// serves sessions only.
     pub async fn serve_http(&self) -> std::io::Result<HttpServer> {
+        self.serve_http_at(std::net::SocketAddr::from(([127, 0, 0, 1], 0)), None)
+            .await
+    }
+
+    /// [`serve_http`](Self::serve_http) at `address`, answering requests for
+    /// `host` only, when one is given, in place of the loopback names.
+    pub(crate) async fn serve_http_at(
+        &self,
+        address: std::net::SocketAddr,
+        host: Option<String>,
+    ) -> std::io::Result<HttpServer> {
         let cancel = CancellationToken::new();
         let server = self.clone();
         let sessions = Arc::new(LocalSessionManager::default());
+        let mut config = StreamableHttpServerConfig::default()
+            .with_json_response(true)
+            .with_stateless_protocol_metadata_required(true)
+            .with_cancellation_token(cancel.child_token());
+        if let Some(host) = host {
+            config = config.with_allowed_hosts([host]);
+        }
         let service: StreamableHttpService<MockServer, LocalSessionManager> =
-            StreamableHttpService::new(
-                move || Ok(server.clone()),
-                sessions.clone(),
-                StreamableHttpServerConfig::default()
-                    .with_json_response(true)
-                    .with_stateless_protocol_metadata_required(true)
-                    .with_cancellation_token(cancel.child_token()),
-            );
+            StreamableHttpService::new(move || Ok(server.clone()), sessions.clone(), config);
         let mut router = axum::Router::new().nest_service("/mcp", service);
         if self.inner.legacy_only {
             router = router.layer(axum::middleware::from_fn(legacy_http));
@@ -839,7 +853,7 @@ impl MockServer {
             self.inner.recorder.clone(),
             record_http,
         ));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let listener = tokio::net::TcpListener::bind(address).await?;
         let url = format!("http://{}/mcp", listener.local_addr()?);
         let stop = cancel.clone();
         let task = tokio::spawn(async move {
@@ -1033,6 +1047,19 @@ pub async fn connect_http_listening(
             .await
             .map_err(Box::new)?;
     Ok((client, listener))
+}
+
+/// [`connect_http`] with `handler` as the client's handler: a client that
+/// answers elicitation, for APP-005's MCP channel over HTTP (#206 H8).
+pub async fn connect_http_with<H: ClientHandler>(
+    url: &str,
+    revision: Revision,
+    handler: H,
+) -> Result<RunningService<RoleClient, H>, Box<ClientInitializeError>> {
+    let transport = StreamableHttpClientTransport::from_uri(url.to_owned());
+    rmcp::serve_client_with_lifecycle(handler, transport, revision.lifecycle())
+        .await
+        .map_err(Box::new)
 }
 
 /// An rmcp client for the Streamable HTTP endpoint at `url`, with `revision`'s lifecycle.

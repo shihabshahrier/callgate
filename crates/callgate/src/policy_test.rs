@@ -36,6 +36,7 @@ use callgate_gate::{
 };
 use callgate_policy::labels::{self, Hints, Kind, LabelUse, Labels, Origin};
 use callgate_policy::{Caller, Verdict};
+use callgate_proto::private_key::{private_key_place, private_name};
 use serde::de::{self, DeserializeSeed, MapAccess, Visitor};
 use serde_json::{Map, Value, json};
 use toml::Spanned;
@@ -695,6 +696,9 @@ impl Reader<'_> {
                 let depth = deeper()?;
                 let mut object = Map::new();
                 for (key, item) in sorted(table) {
+                    if let Some(name) = private_name(key.get_ref()) {
+                        return Err(self.at(key.span(), has_private_key(name)));
+                    }
                     object.insert(key.get_ref().to_string(), self.json(item, depth)?);
                 }
                 Value::Object(object)
@@ -719,6 +723,17 @@ impl FixtureCall {
                 ),
             });
         }
+        // The gate never gets such a call from a client or a script (#588).
+        if let Some(found) = private_key_place(bytes) {
+            return Err(FixtureError {
+                file: file.to_owned(),
+                position: Some(Position {
+                    line: found.line,
+                    column: found.column,
+                }),
+                message: has_private_key(found.name),
+            });
+        }
         let refused = |error: serde_json::Error| json_error(file, &error);
         // A key repeated anywhere, in `arguments` too, would otherwise read
         // as its last value.
@@ -732,6 +747,10 @@ impl FixtureCall {
             message,
         })
     }
+}
+
+fn has_private_key(name: &str) -> String {
+    format!("`{name}` is a key serde_json keeps for itself: a call with it is refused")
 }
 
 /// A serde_json error as a [`FixtureError`]: its line and column, and its
@@ -1826,6 +1845,38 @@ mod tests {
         let error = FixtureCall::parse("c.json", json(MAX_DEPTH).as_bytes()).expect_err("deep");
         assert!(error.message.contains("nest"), "{error}");
         assert!(FixtureCall::parse("c.json", json(100_000).as_bytes()).is_err());
+    }
+
+    /// #588, criterion 3: a fixture's or a call file's arguments with
+    /// serde_json's own key for a number are refused at the line they are
+    /// on, as the gate never sees such a call.
+    #[test]
+    fn gat_008_arguments_with_the_number_key_are_refused() {
+        for arguments in [
+            "{ \"$serde_json::private::Number\" = \"12\" }",
+            "{ a = 1, \"$serde_json::private::Number\" = \"x\" }",
+            "{ a = [{ \"$serde_json::private::Number\" = \"12\" }] }",
+            "{ a = { \"\\u0024serde_json::private::Number\" = \"12\" } }",
+        ] {
+            let text = format!(
+                "[[fixture]]\nname = \"a\"\ntool = \"svc.a\"\narguments = {arguments}\n\
+                 [fixture.expect]\nverdict = \"allow\"\n"
+            );
+            let error = fixtures(&text).expect_err(arguments);
+            assert_eq!(error.position.map(|p| p.line), Some(4), "{error}");
+            assert!(error.message.contains("$serde_json"), "{error}");
+        }
+        for arguments in [
+            r#"{"$serde_json::private::Number": "12"}"#,
+            r#"{"a": 1, "$serde_json::private::Number": "x"}"#,
+            r#"{"a": [{"$serde_json::private::Number": "12"}]}"#,
+            r#"{"a": {"\u0024serde_json::private::Number": "12"}}"#,
+        ] {
+            let text = format!("{{\"tool\": \"svc.a\",\n \"arguments\": {arguments}}}");
+            let error = FixtureCall::parse("c.json", text.as_bytes()).expect_err(arguments);
+            assert_eq!(error.position.map(|p| p.line), Some(2), "{error}");
+            assert!(error.message.contains("$serde_json"), "{error}");
+        }
     }
 
     #[test]

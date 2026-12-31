@@ -39,7 +39,7 @@ pub const MAX_SEARCH_LIMIT: usize = MAX_RESULTS;
 
 /// The longest query [`Tools::search`] takes, in characters, as the
 /// `search_tools` meta-tool.
-pub const MAX_QUERY_CHARS: usize = 500;
+pub const MAX_QUERY_CHARS: usize = callgate_catalog::MAX_QUERY_CHARS;
 
 /// Whether the gate uses tools' labels in its decisions: it does since
 /// GAT-003, so the labels shown are the ones calls are decided with.
@@ -142,11 +142,31 @@ impl fmt::Debug for Tools {
 /// from the config. Secrets are not read there: each server reads its own
 /// when it starts, and fails alone when one cannot be resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OpenError(String);
+pub struct OpenError {
+    message: String,
+    code: &'static str,
+}
+
+impl OpenError {
+    /// A `config_invalid` with `message`.
+    fn config(message: String) -> Self {
+        Self {
+            message,
+            code: "config_invalid",
+        }
+    }
+
+    /// `config_invalid`, or `store_newer` when the journal's store has a
+    /// newer format than this callgate reads (#531; cli.md, "Shared
+    /// conventions").
+    pub fn code(&self) -> &'static str {
+        self.code
+    }
+}
 
 impl fmt::Display for OpenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -372,13 +392,18 @@ impl Tools {
             .collect();
         let pending = match &loaded.journal.path {
             Some(path) => {
-                crate::journal_store::migrate(path).map_err(OpenError)?;
-                serve::journal_dir(path, &loaded.path).map_err(OpenError)?;
+                crate::journal_store::migrate(path).map_err(OpenError::config)?;
+                serve::journal_dir(path, &loaded.path).map_err(OpenError::config)?;
                 PendingTools::open(path).await.map_err(|error| {
-                    OpenError(format!(
-                        "cannot open the journal at {}: {error}",
-                        path.display()
-                    ))
+                    let message = format!("cannot open the journal at {}: {error}", path.display());
+                    if error.is_newer() {
+                        OpenError {
+                            message,
+                            code: "store_newer",
+                        }
+                    } else {
+                        OpenError::config(message)
+                    }
                 })?
             }
             // No store to record in: `callgate tools diff` will have
@@ -387,10 +412,10 @@ impl Tools {
         };
         let pins = Arc::new(
             Pins::load(loaded.lock_path.clone(), lock_bound, Arc::new(pending))
-                .map_err(OpenError)?,
+                .map_err(OpenError::config)?,
         );
         let dispatcher = serve::dispatcher(servers, store, &secrets, loaded.listing)
-            .map_err(|error| OpenError(error.to_string()))?;
+            .map_err(|error| OpenError::config(error.to_string()))?;
         let modes = std::sync::Arc::new(loaded.calling_modes);
         let listings = Listings::new(dispatcher.clone(), names, secrets.clone(), pins);
         listings.set_modes(modes.clone());

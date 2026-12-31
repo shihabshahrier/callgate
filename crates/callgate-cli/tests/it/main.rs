@@ -13,17 +13,24 @@ mod approval_mcp;
 mod approval_processes;
 mod approval_taint;
 mod approval_wall_time;
+mod bench_wrapper;
 mod budgets;
 mod calling_modes;
+mod cancelled_server;
 mod catalog_cache;
 mod catalog_load;
 mod check;
 #[cfg(unix)]
 mod checkpoints;
+// #629: every child the executor starts leads a process group of its
+// own, so a killed `serve` hangs up no process of its client's group.
+#[cfg(unix)]
+mod child_groups;
 mod closed_output;
 mod config_defaults;
 mod conventions;
 mod conversation_taint;
+mod corpus;
 mod decision_ids;
 mod denial_escalation;
 mod direct_waits;
@@ -34,6 +41,9 @@ mod downstream_revisions;
 mod durability;
 mod durable_resume;
 mod failure_report;
+// Servers that start children all the time, at an exit with no stop (#673).
+#[cfg(unix)]
+mod forking_servers;
 mod headers;
 mod idempotency;
 mod init;
@@ -43,27 +53,39 @@ mod kept_output_floor;
 mod kept_result_taint;
 mod label_literals;
 mod labels;
+// The Phase 2 gate's leak scenario (#206, H5).
+mod leak_scenario;
 mod listing_caps;
 mod message_bound;
 mod meta_tools;
 mod model_errors;
 mod numeric_secrets;
 mod observed_types;
+mod open_schemas;
 mod open_world;
 mod output;
 mod parallel_calls;
 mod passthrough;
+mod phase2_matrix;
 mod pinning;
 mod plan_preview;
+mod plan_wait_denials;
+mod plan_wait_held;
 mod policy_test;
+mod position_redaction;
 mod presets;
 mod progress;
 #[cfg(unix)]
+mod prompts;
 mod protected_paths;
 mod protocol_version;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod readme;
+// DX-003 (#693): the recipes and client pages, run as written.
+#[cfg(target_os = "linux")]
+mod recipes;
 mod redteam;
+mod refused_sites;
 mod renamed_parameters;
 mod repeated_key_paths;
 mod repeated_keys;
@@ -73,11 +95,16 @@ mod resume_key;
 mod retry_past_wait;
 mod run_taint;
 mod runs;
+mod runs_show_deciders;
+mod runs_stats;
 mod runtime_ask;
+// Every command ends with a bounded stop of its runtime (#682).
+mod runtime_stop;
 mod schema;
 mod schema_serve;
 mod schema_worker;
 mod scoped_grants;
+mod site_markers;
 // Workers' scratch directories (EXE-003, #422).
 #[cfg(unix)]
 mod scratch_dirs;
@@ -86,12 +113,15 @@ mod script_size;
 mod secrets;
 mod serve;
 mod serve_logs;
+mod serve_panics;
 mod serve_secrets;
 mod server_lists;
 mod server_processes;
 mod size_controls;
 mod smoke;
+mod start_bounds;
 mod stopped_servers;
+mod store_format;
 mod store_modes;
 mod stub_budget;
 mod support;
@@ -99,5 +129,13 @@ mod telemetry;
 mod time_source;
 mod tool_error_cuts;
 mod tools;
+mod typecheck;
+mod typecheck_bound;
+mod typecheck_confined;
+mod typecheck_valid;
+mod unpassed_methods;
+mod unreadable_requests;
 mod version;
+#[cfg(unix)]
+mod worker_memory;
 mod worker_paths;

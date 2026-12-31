@@ -17,6 +17,9 @@ pub struct DispatchError {
     message: String,
     /// For `listing_too_large`, the cap the listing went over.
     limit: Option<&'static str>,
+    /// For a `server_unavailable` whose start passed the server's
+    /// `timeout` (#477), that limit.
+    start_limit: Option<Duration>,
 }
 
 impl DispatchError {
@@ -30,6 +33,24 @@ impl DispatchError {
             server: server.map(str::to_owned),
             message: message.into(),
             limit: None,
+            start_limit: None,
+        }
+    }
+
+    /// A server that did not answer within `limit` of its start (#477):
+    /// it is unavailable, and [`start_timeout`](Self::start_timeout) gives
+    /// the limit, so the model can be told it without the message.
+    pub(crate) fn start_timed_out(server: &str, limit: Duration) -> Self {
+        Self {
+            start_limit: Some(limit),
+            ..Self::new(
+                "server_unavailable",
+                Some(server),
+                format!(
+                    "it did not answer within {} s (`timeout`)",
+                    limit.as_secs_f64()
+                ),
+            )
         }
     }
 
@@ -110,6 +131,12 @@ impl DispatchError {
     /// bound on one message.
     pub fn limit(&self) -> Option<&'static str> {
         self.limit
+    }
+
+    /// For a `server_unavailable` whose start passed the server's
+    /// `timeout` (#477), that limit; `None` for every other error.
+    pub fn start_timeout(&self) -> Option<Duration> {
+        self.start_limit
     }
 
     /// The server the error is about, when there is one.

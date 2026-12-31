@@ -48,6 +48,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fakes import (
     ANTHROPIC,
     CANARY_KEYS,
@@ -143,6 +144,7 @@ def _transcript(directory: Path, record: dict[str, Any]) -> list[dict[str, Any]]
 # ---- item 1: the record ---------------------------------------------------------------------
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 def test_ben_001_catalog_ms_is_outside_tool_time(tmp_path: Path) -> None:
     out, records = _slow_start_run(tmp_path, SLOW_START_S, ("C2",))
     assert (tmp_path / "docker" / "starts.jsonl").exists(), "the slow server never started"
@@ -270,6 +272,7 @@ def test_ben_001_report_shows_cold_and_per_tool_times(tmp_path: Path) -> None:
 # ---- the architect's ruling on the red step (#482, 20:13): setup_ms ----------------------------
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 def test_ben_001_setup_and_catalog_are_outside_the_attempts_latency(tmp_path: Path) -> None:
     # What is done once before the model's first request (the pin, which
     # starts and lists the slow server; serve's start and handshake) is
@@ -295,6 +298,7 @@ def test_ben_001_setup_and_catalog_are_outside_the_attempts_latency(tmp_path: Pa
     assert all(e["name"] != "search_tools" for e in events if e["kind"] == "tool"), events
 
 
+@pytest.mark.serial  # #532: measures time
 def test_ben_001_a_c1_attempt_has_setup_and_no_catalog(tmp_path: Path) -> None:
     # C1 talks to the servers directly: their start and listing are its
     # setup, and there is no callgate catalog.
@@ -416,7 +420,8 @@ def test_ben_001_meta_tool_medians_say_what_they_are_over(tmp_path: Path) -> Non
     part_text = run_bench("report", new)
     _one_line(part_text.out, "call_tool 10 (1 call)", "from 2 of 3 transcripts")
 
-    # No raw/ at all, as a committed results directory: nothing is shown.
+    # No raw/ at all, as a committed results directory: no median is shown,
+    # and C2 says why (8171601082 on #721). C1 has no meta-tool to time.
     shutil.rmtree(new / "raw")
     bare = run_bench("report", "--json", new)
     assert bare.code == 0, bare.err
@@ -424,7 +429,10 @@ def test_ben_001_meta_tool_medians_say_what_they_are_over(tmp_path: Path) -> Non
     assert c2["transcripts_read"] == 0, c2
     assert all(e == {"median": None, "calls": 0} for e in c2["meta_tool_ms"].values()), c2
     bare_text = run_bench("report", new)
-    assert "transcripts" not in bare_text.out and "call_tool" not in bare_text.out, bare_text.out
+    assert "call_tool" not in bare_text.out, bare_text.out
+    _one_line(bare_text.out, "none of its 3 transcripts is here, so no time of a meta-tool")
+    c1, c2_text = bare_text.out.split("  C2  ")
+    assert "transcripts" not in c1 and "transcripts" in c2_text, bare_text.out
 
 
 def test_ben_001_a_catalog_load_that_answers_an_error_is_a_harness_error(
@@ -536,6 +544,7 @@ def test_ben_001_a_transcript_linked_outside_the_directory_is_not_read(tmp_path:
     assert c2["meta_tool_ms"]["call_tool"]["calls"] == 2, c2
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 def test_ben_001_the_catalog_load_has_its_own_time_limit(monkeypatch: Any) -> None:
     # The catalog's load is the harness's call, not the model's: a tool
     # call's limit (`TOOL_TIMEOUT_S`, which a test may lower to cut the
@@ -551,16 +560,19 @@ def test_ben_001_the_catalog_load_has_its_own_time_limit(monkeypatch: Any) -> No
 
     monkeypatch.setattr(runner, "TOOL_TIMEOUT_S", 0.05)
 
+    # A 1.5 s load, so a `catalog_ms` that left the load out (0) is 1 s or
+    # more below the bound (#523, #488).
     class Session:
         async def call_tool(self, name: str, arguments: dict[str, Any]) -> CallToolResult:
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(1.5)
             return CallToolResult(content=[TextContent(type="text", text="catalog.x")])
 
     attempt = runner.Attempt()
     asyncio.run(runner._load_catalog(attempt, Session()))
-    assert isinstance(attempt.catalog_ms, int) and attempt.catalog_ms >= 500, attempt.catalog_ms
+    assert isinstance(attempt.catalog_ms, int) and attempt.catalog_ms >= 1500, attempt.catalog_ms
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 def test_ben_001_a_catalog_load_that_never_answers_is_cut(monkeypatch: Any) -> None:
     # The architect's ruling on #491: the catalog's own limit does bound
     # it. A load that does not answer within `CATALOG_TIMEOUT_S` is cut, and

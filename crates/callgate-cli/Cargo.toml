@@ -25,10 +25,17 @@ name = "callgate-worker"
 path = "src/worker.rs"
 doc = false
 
+[[bin]]
+name = "callgate-typecheck"
+path = "src/typecheck.rs"
+doc = false
+
 [dependencies]
 callgate.workspace = true
 # The worker's code, for the `callgate-worker` binary (#112).
 callgate-worker.workspace = true
+# The type checker's code, for the `callgate-typecheck` binary (EXE-005).
+callgate-typecheck.workspace = true
 clap.workspace = true
 # `secrets set`'s no-echo prompt on a terminal.
 rpassword.workspace = true
@@ -38,6 +45,10 @@ zeroize.workspace = true
 serde_json.workspace = true
 # `init --undo` checks the servers it wrote by their hash.
 sha2.workspace = true
+# `init` reads Codex's `config.toml` (#17), and checks a rewired one reads
+# as it means to. `bench` finds the harness by the project its
+# `pyproject.toml` names (#40).
+toml.workspace = true
 # The runtime for `callgate serve` and its stop signals; the secret stores'
 # async operations run on it too.
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "macros"] }
@@ -56,10 +67,17 @@ callgate-proto.workspace = true
 # hands them over, and its close-on-exec flags, without unsafe code.
 nix = { workspace = true, features = ["fs"] }
 
+[features]
+# A build for a round that measures a prompt variant (DX-004, #703).
+unmeasured-prompts = ["callgate/unmeasured-prompts"]
+
 [dev-dependencies]
 assert_cmd.workspace = true
 # The gate's own canonical hash of a call's arguments (JRN-001, GAT-001).
 callgate-gate.workspace = true
+# APP-001's property test (#403, criterion 5) writes a call by the stub
+# generator's own table of a tool's parameter names.
+callgate-catalog.workspace = true
 # GAT-008: `policy test` and `explain` decide as `Gate::check` over the same
 # policy, built in the test.
 callgate-policy.workspace = true
@@ -70,7 +88,7 @@ base64.workspace = true
 callgate-testkit = { path = "../callgate-testkit" }
 # The binary the tests run has the mock keychain (`CALLGATE_TEST_KEYCHAIN=mock`,
 # #32). Only test builds get it: a release build has no dev-dependencies.
-callgate = { workspace = true, features = ["test-hooks"] }
+callgate = { workspace = true, features = ["test-hooks", "unmeasured-prompts"] }
 insta.workspace = true
 # EXP-002: the meta-tools' schemas are valid JSON Schema.
 jsonschema.workspace = true
@@ -80,11 +98,21 @@ callgate-journal.workspace = true
 sqlx.workspace = true
 rmcp = { workspace = true, features = ["client", "transport-io"] }
 rstest.workspace = true
+# goose's `config.yaml`, read back by CON-002's tests (#17).
+saphyr.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "time"] }
 toml.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+# EXE-003, #584: a worker's peak resident memory (`RUSAGE_CHILDREN`), and
+# the kill of one that outlives its time limit, without unsafe code.
+nix = { workspace = true, features = ["resource", "signal"] }
+# `net`: the I8 family probes' own calls made unconfined, to know which
+# `doctor` must report as refused by stand-in (#620, condition 3).
+rustix = { workspace = true, features = ["net"] }
 
 [lints]
 workspace = true

@@ -61,6 +61,7 @@ macro_rules! errln {
 }
 
 mod approvals;
+mod bench;
 mod codes;
 mod doctor;
 mod escape;
@@ -74,23 +75,35 @@ mod policy;
 mod reexec;
 mod replay;
 mod runs;
+mod runtime;
 mod tools;
 
 const INIT_HELP: &str = "\
-Reads Claude Code (~/.claude.json and ./.mcp.json) and Cursor (~/.cursor/mcp.json
-and ./.cursor/mcp.json). Each literal value in a server's env, and every header
-value, becomes a secret named <server>-<key> in the --secrets store, referenced
-as secret:<name>: a bearer token in Authorization goes to the server's auth, and
-other headers to its headers. Values are never printed. Env values shorter than
-4 characters stay literal and are listed by name; a header value that short
-stops the import. Before a client file changes, it is copied to
-<file>.callgate-<time>.bak, readable only by you because it holds the original's
-tokens.
+Reads Claude Code (~/.claude.json and ./.mcp.json), Cursor (~/.cursor/mcp.json
+and ./.cursor/mcp.json), Claude Desktop (Claude/claude_desktop_config.json in
+the user config directory), Codex ($CODEX_HOME/config.toml, ~/.codex by
+default, and ./.codex/config.toml), VS Code (./.vscode/mcp.json, the
+profile's Code/User/mcp.json, the Copilot file $COPILOT_HOME/mcp-config.json,
+~/.copilot by default, and ./.mcp.json) and goose (config.yaml in
+$GOOSE_PATH_ROOT/config, else in $XDG_CONFIG_HOME/goose, ~/.config/goose by
+default, or %APPDATA%\\Block\\goose\\config on Windows). A file that several
+programs read is read and changed once.
 
-Only the mcpServers sections of a client file change, so what the client writes
-elsewhere in it meanwhile is kept. --undo puts the original servers back from the
-backups and leaves the rest of each file as it is now; if the servers changed
-since init, it changes nothing and names the backup.
+Each literal value in a server's env, and every header value, becomes a secret
+named <server>-<key> in the --secrets store, referenced as secret:<name>: a
+bearer token in Authorization goes to the server's auth, and other headers to
+its headers. Values are never printed. Env values shorter than 4 characters
+stay literal and are listed by name; a header value that short stops the
+import. A VS Code input (${input:<id>}) or a goose env_keys entry becomes a
+secret the store must hold before init goes on. Before a client file changes,
+it is copied to <file>.callgate-<time>.bak, readable only by you because it
+holds the original's tokens.
+
+Only the imported entries of a client file change: one callgate entry takes
+their place, and everything else in the file, comments included, keeps its
+bytes. --undo puts the original entries back from the backups, in their order
+at the callgate entry's place, and leaves the rest of each file as it is now;
+if the servers changed since init, it changes nothing and names the backup.
 
 Exit status:
   0  imported (with --dry-run: nothing changed; with --undo: restored)
@@ -181,8 +194,8 @@ fn cli() -> Command {
         .subcommand(
             Command::new("init")
                 .about(
-                    "Import the MCP servers of Claude Code and Cursor into a new callgate.toml, \
-                     and point the clients at callgate",
+                    "Import the MCP servers of your MCP clients into a new callgate.toml, and \
+                     point the clients at callgate",
                 )
                 .arg(
                     Arg::new("dry-run")
@@ -201,7 +214,7 @@ fn cli() -> Command {
                     Arg::new("client")
                         .long("client")
                         .value_name("CLIENT")
-                        .value_parser(["claude-code", "cursor"])
+                        .value_parser(["claude-code", "cursor", "claude-desktop", "codex", "vscode", "goose"])
                         .help("Import from this client only [default: every client with a config]"),
                 )
                 .arg(
@@ -265,6 +278,7 @@ fn cli() -> Command {
         .subcommand(grants::command())
         .subcommand(tools::command())
         .subcommand(policy::command())
+        .subcommand(bench::command())
         .subcommand(
             Command::new("secrets")
                 .about("Manage secrets in the configured store; values are never printed")
@@ -319,7 +333,14 @@ fn main() -> ExitCode {
     panic::install();
     // Help, `--version` and usage errors go through `output` too, so a
     // closed stdout or stderr exits 141 there as well (#161 review).
-    let matches = match cli().try_get_matches() {
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    // What follows `bench run` or `bench report` is the harness's (#40).
+    if let Some(matches) = bench::passed_on(cli(), &argv)
+        && let Some(args) = matches.subcommand_matches("bench")
+    {
+        return bench::run(args, Output::from(&matches));
+    }
+    let matches = match cli().try_get_matches_from(argv) {
         Ok(matches) => matches,
         Err(error) => {
             let rendered = error.render();
@@ -490,6 +511,17 @@ fn check(path: &Path, default: bool, output: Output) -> ExitCode {
                 .ok()
                 .map(|loaded| callgate::protected::Protected::of(&loaded, &cwd, home.as_deref()));
             let mut warnings = summary.warnings.clone();
+            // #584, the rulings 8128469216 and 8130926689: a macOS before
+            // 15.4, or a build for another architecture than aarch64, bounds
+            // no worker's address space.
+            if let Some(unbounded) = callgate::doctor::unbounded_address_space() {
+                warnings.push(Diagnostic {
+                    file: None,
+                    position: None,
+                    message: unbounded.message,
+                    hint: Some(unbounded.fix.to_owned()),
+                });
+            }
             // Rule 7 of the ruling on #309: a short protected name refuses
             // every call whose text holds its letters and digits.
             for (file, skeleton) in protected.iter().flat_map(|p| p.short_names()) {
@@ -684,10 +716,7 @@ fn serve(
     for warning in &loaded.warnings {
         err!("{}", render(&name, warning, "warning", output));
     }
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    let runtime = match crate::runtime::multi_thread() {
         Ok(runtime) => runtime,
         Err(err) => {
             errln!("callgate serve: {error}: cannot start the async runtime: {err}");
@@ -700,6 +729,9 @@ fn serve(
         .map(|server| server.name().to_owned())
         .collect();
     let surface = loaded.expose.as_str();
+    let prompt = loaded.prompt.as_str();
+    // The early end's line is written inside the runtime's block (#385).
+    let label = error.clone();
     let served = runtime.block_on(async move {
         let service = Service::start_with(loaded, redaction)
             .await
@@ -708,51 +740,111 @@ fn serve(
             config = %name,
             servers = ?servers,
             surface,
+            prompt,
             "callgate serve started",
         );
         let front = service.front_end();
-        let served = match http {
-            // On a signal the session is cancelled (#138, #140): calls in
-            // flight get their answers if they finish within rmcp's 2 s
-            // drain (when the client leaves instead, rmcp gives them up to
-            // 5 s). Then `service.stop` ends the servers, which are in
-            // process groups of their own, and flushes the journal. The
-            // service is told first, so the calls it cancels are not taken
-            // for clients that went away (#350).
-            None => {
-                front
-                    .serve_stdio_until(async {
+        let mut first_end = service.first_end();
+        // A task `serve` keeps for its whole life that ends before the stop
+        // ends `serve` (#385): one line, its stop, and at most
+        // `EARLY_END_DEADLINE` before the process ends with exit 1.
+        let ended = std::sync::Mutex::new(false);
+        // In a block of its own, so the future that borrows the service is
+        // gone before `service.stop` takes it, on every way out.
+        let served = {
+            let stop_or_end = async {
+                // The test hook `CALLGATE_TEST_PANIC=serving` (test-hooks
+                // builds): a panic on the main thread while `serve` serves
+                // (#385).
+                callgate::secrets::test_panic_serving().await;
+                match first_end.as_mut() {
+                    Some(first) => tokio::select! {
+                        _ = stop_signal() => {}
+                        (name, panicked) = first.wait() => {
+                            errln!(
+                                "callgate serve: {label}: {}",
+                                callgate::lifetime::ended_line(name, panicked)
+                            );
+                            *ended.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+                            end_at_deadline();
+                        }
+                    },
+                    None => {
                         stop_signal().await;
-                        service.begin_stop();
-                    })
-                    .await
-            }
-            Some(address) => match front.serve_http(address).await {
-                Ok(server) => {
-                    outln!("listening {}", server.url());
-                    let _ = io::stdout().flush();
-                    stop_signal().await;
-                    service.begin_stop();
-                    server.shutdown().await
+                    }
                 }
-                Err(err) => Err(err),
-            },
+                service.begin_stop();
+            };
+            match http {
+                // On a signal the session is cancelled (#138, #140): calls in
+                // flight get their answers if they finish within rmcp's 2 s
+                // drain (when the client leaves instead, rmcp gives them up to
+                // 5 s). Then `service.stop` ends the servers, which are in
+                // process groups of their own, and flushes the journal. The
+                // service is told first, so the calls it cancels are not taken
+                // for clients that went away (#350).
+                None => front.serve_stdio_until(stop_or_end).await,
+                Some(address) => match front.serve_http(address).await {
+                    Ok(server) => {
+                        outln!("listening {}", server.url());
+                        let _ = io::stdout().flush();
+                        service.lifetime().add("the HTTP listener", server.ended());
+                        stop_or_end.await;
+                        server.shutdown().await
+                    }
+                    Err(err) => Err(err),
+                },
+            }
         };
         // The servers stop and the journal is flushed even when serving failed.
         let stopped = service.stop().await;
+        if *ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            // Its line is written: exit 1, with no second line.
+            return Ok(true);
+        }
         served.map_err(|err| err.to_string())?;
-        stopped.map_err(|err| err.to_string())
+        stopped.map_err(|err| err.to_string())?;
+        Ok::<bool, String>(false)
     });
     // Everything that must finish (the servers' stop, the journal's flush)
     // did. Dropping the runtime would wait for its blocking threads, and
     // after a signal one is still reading stdin.
     runtime.shutdown_background();
     match served {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::SUCCESS,
+        Ok(true) => ExitCode::FAILURE,
         Err(err) => {
             errln!("callgate serve: {error}: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// How long `serve`'s stop may take once a task it cannot go on without
+/// ended early (#385): at this deadline the process ends with exit 1. The
+/// tests hold the end to 2 s, 1 s of room (#488).
+const EARLY_END_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Ends the process with exit 1 at [`EARLY_END_DEADLINE`], from a plain
+/// thread, so a runtime that is stuck (a stop waiting on a task that is
+/// gone, a server's grace, the pool's close) cannot hold it. If the stop
+/// ends first, `serve` returns exit 1 itself. No destructor runs after
+/// `exit`, so the servers' groups are killed first, as on the panic exit
+/// (#385, criterion 4).
+fn end_at_deadline() {
+    let deadline = std::thread::Builder::new()
+        .name("serve-deadline".to_owned())
+        .spawn(|| {
+            std::thread::sleep(EARLY_END_DEADLINE);
+            callgate::kill_children();
+            std::process::exit(1);
+        });
+    if deadline.is_err() {
+        callgate::kill_children();
+        std::process::exit(1);
     }
 }
 
@@ -1060,8 +1152,7 @@ fn refuse_empty(name: &SecretName, value: SecretString) -> Result<SecretString, 
 
 /// Runs a store operation to completion on a small runtime.
 fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
-    tokio::runtime::Builder::new_current_thread()
-        .build()
+    runtime::current_thread_without_drivers()
         .expect("a current-thread runtime starts")
         .block_on(future)
 }

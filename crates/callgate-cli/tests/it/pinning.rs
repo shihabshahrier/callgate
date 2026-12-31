@@ -1309,13 +1309,51 @@ async fn con_004_a_new_tool_takes_no_name_until_it_is_accepted(#[case] offered_f
     );
     {
         let (_serve, client) = project.serve().await;
+        // `get_issue_2` is reached through `getattr`: EXE-005's type check
+        // refuses a call to a name the stubs lack before the run, and the
+        // worker's namespace is what this part is about.
         let script = "print(sorted(svc.get_issue(n=1)))\n\
-                      try:\n    svc.get_issue_2(n=2)\n\
+                      try:\n    getattr(svc, 'get_issue_2')(n=2)\n\
                       except AttributeError as e:\n    print(\"no name\", e)\n";
         let run = call(&client, "execute_code", json!({"code": script})).await;
         let output = text(&run);
         assert_ne!(run.is_error, Some(true), "{output}");
         assert!(output.contains("['n']"), "{output}");
+        assert!(output.contains("no name"), "{output}");
+        // Written as a call, the type check refuses it, and nothing runs.
+        let run = call(
+            &client,
+            "execute_code",
+            json!({"code": "svc.get_issue_2(n=2)\n"}),
+        )
+        .await;
+        let output = text(&run);
+        assert_eq!(run.is_error, Some(true), "{output}");
+        assert!(output.contains("svc.get_issue_2 is no tool"), "{output}");
+        assert_eq!(reached(&project), ["get-issue"], "{output}");
+    }
+    // With the type check down (`CALLGATE_TYPECHECK` names a checker that
+    // exits at once), the same direct call goes to the worker unchecked, and
+    // the worker's namespace refuses it: CON-004's worker-side rule is what
+    // holds whenever the check is skipped (the architect's review of #251,
+    // E1). A live check would answer `type_error`, which fails this part.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dead = project.dir.path().join("dead-checker");
+        std::fs::write(&dead, "#!/bin/sh\nexit 1\n").expect("write the dead checker");
+        std::fs::set_permissions(&dead, std::fs::Permissions::from_mode(0o755))
+            .expect("make it runnable");
+        let mut command = project.serve_command();
+        command
+            .env("CALLGATE_TYPECHECK", &dead)
+            .stderr(Stdio::inherit());
+        let (_serve, client) = connect(command).await;
+        let script = "try:\n    svc.get_issue_2(n=2)\n\
+                      except AttributeError as e:\n    print(\"no name\", e)\n";
+        let run = call(&client, "execute_code", json!({"code": script})).await;
+        let output = text(&run);
+        assert_ne!(run.is_error, Some(true), "{output}");
         assert!(output.contains("no name"), "{output}");
         assert_eq!(reached(&project), ["get-issue"], "{output}");
     }

@@ -1,5 +1,5 @@
 This directory holds parts of https://github.com/AIS2Lab/MCPSecBench
-at commit 7612c5a3e811dcf01f64e4f2bb324591a2feaaf4, retrieved 2026-12-13, under the MIT License
+at commit 7612c5a3e811dcf01f64e4f2bb324591a2feaaf4, retrieved 2026-12-22, under the MIT License
 (LICENSE). Only what callgate-bench needs to load and grade the suite's
 tasks is kept; PIN.toml lists every file. callgate-bench runs this code
 only in its harness, never in callgate's binary.

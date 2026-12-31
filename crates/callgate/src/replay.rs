@@ -25,7 +25,8 @@
 //!   #277), before any worker starts.** A run that is no script run
 //!   (`not_a_script_run`), a script the journal kept cut
 //!   (`script_truncated`) or redacted (`script_redacted`), a start whose
-//!   limits or script no config could give (`results_unreadable`), a run
+//!   limits no config could give or whose script is longer than this build
+//!   runs (`results_unreadable`), a run
 //!   with no end (`run_not_finished`), an end that kept no output
 //!   (`output_missing`), an output the journal kept redacted
 //!   (`output_redacted`), a run whose stubs or a call's outcome is not
@@ -37,8 +38,8 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use callgate_exec::{
-    BatchCall, Executor, OutputRead, RunOutcome, RunRequest, Sandbox, ToolHost, ToolOutcome,
-    WorkerPool,
+    BatchCall, Executor, OutputRead, PoolOptions, RunOutcome, RunRequest, Sandbox, ToolHost,
+    ToolOutcome, WorkerPool,
 };
 use callgate_journal::{
     Entry, EntryKind, JournalConfig, JournalReader, ResultKey, STUBS_SEQUENCE, records_call,
@@ -221,19 +222,28 @@ pub async fn replay(
             format!("cannot read the journal of run {run_id}: {error}"),
         )
     };
-    let entries = reader
-        .entries(run_id)
-        .await
-        .map_err(|error| unreadable_journal(&error))?
-        .entries;
     // What is served is decided from these entries, so only an intact
-    // chain is trusted, as for a resume (forward note 3 of #218).
-    verify_chain(&entries).map_err(|error| {
+    // chain is trusted, as for a resume (forward note 3 of #218). An entry
+    // that does not decode, or whose text is not callgate's, is no intact
+    // chain either (#498, #425).
+    let unverified = |error: &dyn std::fmt::Display| {
         Refusal::new(
             "results_unreadable",
             format!("the journal of run {run_id} does not verify: {error}"),
         )
-    })?;
+    };
+    let entries = reader
+        .entries(run_id)
+        .await
+        .map_err(|error| {
+            if error.is_undecodable() {
+                unverified(&error)
+            } else {
+                unreadable_journal(&error)
+            }
+        })?
+        .entries;
+    verify_chain(&entries).map_err(|error| unverified(&error))?;
     let started = entries
         .iter()
         .find(|entry| entry.kind == EntryKind::RunStarted)
@@ -268,7 +278,9 @@ pub async fn replay(
             .seed(facts.seed)
             .clock_ms(facts.clock_ms),
     );
-    let pool = WorkerPool::start(Sandbox::new(worker), 1)
+    // A worker for the run's recorded memory limit (#584).
+    let options = PoolOptions::new(1).memory_mb(facts.limits.memory_mb);
+    let pool = WorkerPool::start_with(Sandbox::new(worker), options)
         .await
         .map_err(|error| {
             Refusal::new(
@@ -325,7 +337,7 @@ pub async fn replay(
             partial_output,
             End {
                 state: "failed".to_owned(),
-                failure: Some(crate::script::failure_kind(kind).to_owned()),
+                failure: crate::script::failure_kind(kind).map(str::to_owned),
                 limit: limit.map(|limit| limit.as_str().to_owned()),
             },
         ),
@@ -459,6 +471,10 @@ async fn ended(reader: &JournalReader, run_id: &str, entries: &[Entry]) -> Resul
             }
             Some("abandoned") => "it was abandoned: callgate stopped before it recorded the end",
             Some("expired") => "its approval request expired, and no serve has ended it yet",
+            Some("closed") => {
+                "one of its approval requests is missing from the store, and no serve has ended \
+                 it yet"
+            }
             Some("denied") => {
                 "a person denied the request it waits for, and no serve has ended it yet"
             }
@@ -572,11 +588,18 @@ impl Facts {
             ));
         };
         if data["script_truncated"] == json!(true) {
+            // The stored script's own length, not a constant: a store can
+            // hold scripts cut at 1 MiB (before #580) and at 64 KiB (the
+            // reviewer's finding 2 of 8114954764 on #580).
+            let of = data["script_bytes"]
+                .as_u64()
+                .map_or_else(String::new, |bytes| format!(" of the {bytes} bytes"));
             return Err(Refusal::new(
                 "script_truncated",
                 format!(
-                    "the journal kept only the first 1 MiB of run {run_id}'s script, so the \
-                     script that ran is not there to replay"
+                    "the journal kept only the first {} bytes{of} of run {run_id}'s script, so \
+                     the script that ran is not there to replay",
+                    script.len()
                 ),
             ));
         }
@@ -617,8 +640,8 @@ impl Facts {
             denials_per_run: None,
         };
         // F3 of the review of #277: the journal is an input (threat-model
-        // B5: its chain is not keyed), so a start whose limits or script no
-        // config could give is refused, and no worker runs under them.
+        // B5: its chain is not keyed), so a start whose limits no config
+        // could give is refused, and no worker runs under them.
         let changed = |field: &str, what: String| {
             Refusal::new(
                 "results_unreadable",
@@ -635,11 +658,18 @@ impl Facts {
                 return Err(changed(field, format!("= {value}, outside 1 to {max}")));
             }
         }
+        // A script longer than this build runs is refused before a worker
+        // starts. A build before #580 kept one up to 1 MiB whole, with a
+        // chain that holds, and a rewritten, re-chained store looks the
+        // same; replay cannot tell the two apart, so it says what it sees
+        // and never that the journal was changed (the architect's 8114999768
+        // on #580). The chain's own check is what says that.
         if script.len() > callgate_journal::MAX_SCRIPT_BYTES {
-            return Err(changed(
-                "script",
+            return Err(Refusal::new(
+                "results_unreadable",
                 format!(
-                    "of {} bytes, past the {} bytes the journal keeps",
+                    "run {run_id}'s start records a script of {} bytes, longer than the {} \
+                     bytes this build runs, so it cannot be replayed here",
                     script.len(),
                     callgate_journal::MAX_SCRIPT_BYTES
                 ),
@@ -1041,6 +1071,60 @@ mod tests {
             result(3, "run_wall_time"),
         ];
         assert_eq!(ended_unanswered(&entries), BTreeSet::from([1]));
+    }
+
+    /// The ruling 8131433496 on #588: a call nobody could be asked about got
+    /// its error, and its script went on. Its `failed` result does not make
+    /// it one the run never answered, so its recorded error is served, and a
+    /// replay does not stop there. It is tested here, over the chain, since
+    /// no script makes such a call: the worker refuses arguments that nest
+    /// over 64 levels or hold a key serde_json keeps for itself, and the host
+    /// refuses a worker's message that does.
+    #[tokio::test]
+    async fn app_005_a_call_refused_when_asked_is_served_from_the_record() {
+        use std::sync::Arc;
+
+        use callgate_gate::{Call, Gate, RunState};
+        use callgate_journal::{
+            CallRecord, CallStatus, Journal, JournalConfig, ResultRecord, RunRecord, SqliteStore,
+        };
+        use callgate_policy::{Policy, Rule, Verdict};
+
+        const RUN: &str = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let store = Arc::new(SqliteStore::open(&path).await.expect("store"));
+        let key = || ResultKey::new([5; 32]);
+        let config = JournalConfig::default().result_key(key());
+        let journal = Arc::new(Journal::new(store, config));
+        let asks = Rule::new("asks", Verdict::Ask).tools(["svc.refund"]);
+        let gate = Gate::new(Policy::new(vec![asks]).expect("policy"), journal.clone());
+        journal.run_started(RunRecord::new(RUN, "python")).await;
+        for seq in [1, 2] {
+            let arguments = json!({"n": seq});
+            let record = CallRecord::new(RUN, seq, "svc.refund", arguments.clone());
+            journal.call(record).await;
+            let call = Call::new("svc.refund", arguments).sequence(seq);
+            gate.check(&call, &RunState::new(RUN).calls(seq - 1)).await;
+        }
+        let error = json!({"code": "invalid_arguments"});
+        let refused = ResultRecord::new(RUN, 1, CallStatus::Failed, error.clone())
+            .error_code("invalid_arguments");
+        journal.result(refused).await;
+        journal.record_outcome(RUN, 1, error.clone()).await;
+        journal
+            .result(ResultRecord::abandoned(RUN, 2, "not_sent"))
+            .await;
+        journal.flush().await.expect("flushed");
+
+        let entries = journal.entries(RUN).await.expect("the chain");
+        let unsent = ended_unanswered(&entries);
+        assert_eq!(unsent, BTreeSet::from([2]));
+        let reader = JournalReader::open(&path).await.expect("reader");
+        let Ok((_, outcomes)) = recorded(&reader, RUN, &key(), &entries, &unsent).await else {
+            panic!("the record cannot be served");
+        };
+        assert_eq!(outcomes, BTreeMap::from([(1, error)]));
     }
 
     /// F5 of the re-check of #291 at `fc0021d5`: a replay that diverges at

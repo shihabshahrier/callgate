@@ -3,13 +3,24 @@
 directories written here, with a fake gh that records what it is asked to do.
 The run side is untrusted, so most cases are hostile summaries and files.
 
+The report posts only to a private repository (#540). It reads the
+repository's visibility, before its first post, with
+
+    gh repo view <owner>/<name> --json visibility [--jq .visibility]
+
+which the fake answers `PRIVATE` unless a case says otherwise. A `gh` that
+hangs is cut off by the reporter's GH_TIMEOUT_SECONDS, which those cases
+set to 2 seconds (Box.report_with_timeout).
+
 Usage: python3 -I box-nightly-report.test.py
 """
 
 import base64
 import hashlib
+import ast
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -26,13 +37,35 @@ SIGNATURE = "box-nightly-crash-c675a6e958666fed"
 FAKE_GH = textwrap.dedent(
     """\
     #!/usr/bin/env python3
-    import json, os, shutil, sys
+    import json, os, shutil, sys, time
     fake = os.environ["FAKE"]
     args = sys.argv[1:]
     with open(os.path.join(fake, "gh.log"), "a") as log:
         log.write(json.dumps(args) + "\\n")
     def value(flag):
         return args[args.index(flag) + 1] if flag in args else None
+    if args[:2] == ["repo", "view"]:
+        # The repository's visibility (#540): PRIVATE unless the case says.
+        rest = args[2:]
+        flags = {"--json": "visibility", "--jq": ".visibility"}
+        positional = [a for i, a in enumerate(rest) if not a.startswith("-") and (i == 0 or rest[i - 1] not in flags)]
+        known = all(a in flags or a in flags.values() or a in positional for a in rest)
+        if len(positional) != 1 or value("--json") != "visibility" or value("--jq") not in (None, ".visibility") or not known:
+            sys.stderr.write("fake gh: unexpected arguments\\n")
+            sys.exit(3)
+        if os.path.exists(os.path.join(fake, "visibility-fails")):
+            sys.stderr.write("HTTP 502: Bad Gateway\\n")
+            sys.exit(1)
+        if os.path.exists(os.path.join(fake, "visibility-hangs")):
+            time.sleep(30)
+        raw = os.path.join(fake, "visibility-raw")
+        if os.path.exists(raw):
+            sys.stdout.write(open(raw).read())
+            sys.exit(0)
+        path = os.path.join(fake, "visibility")
+        answer = open(path).read().strip() if os.path.exists(path) else "PRIVATE"
+        print(answer if value("--jq") else json.dumps({"visibility": answer}))
+        sys.exit(0)
     if os.path.exists(os.path.join(fake, "fail-" + args[1])):
         sys.stderr.write("HTTP 502: Bad Gateway\\n")
         sys.exit(1)
@@ -145,9 +178,43 @@ class Box:
             "BOX_NIGHTLY_GH": str(self.gh),
         }
         env.update(environment)
+        env = {name: value for name, value in env.items() if value is not None}
         return subprocess.run(
             [sys.executable, "-I", str(REPORTER), *flags], env=env, capture_output=True, text=True, timeout=60
         )
+
+    def report_with_timeout(self, seconds, *flags, **environment):
+        """A report whose GH_TIMEOUT_SECONDS is `seconds`: the reporter is
+        loaded as a module, the constant set, and its main run."""
+        loader = (
+            "import importlib.util, sys\n"
+            "spec = importlib.util.spec_from_file_location('reporter', sys.argv[1])\n"
+            "module = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(module)\n"
+            f"module.GH_TIMEOUT_SECONDS = {seconds}\n"
+            "sys.exit(module.main(sys.argv[2:]))\n"
+        )
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": str(self.root),
+            "FAKE": str(self.fake),
+            "BOX_NIGHTLY_ISSUE": "7",
+            "BOX_NIGHTLY_OUT": str(self.out),
+            "BOX_NIGHTLY_STATE": str(self.state),
+            "BOX_NIGHTLY_GH_REPO": "o/r",
+            "BOX_NIGHTLY_GH": str(self.gh),
+        }
+        env.update(environment)
+        return subprocess.run(
+            [sys.executable, "-I", "-c", loader, str(REPORTER), *flags],
+            env=env, capture_output=True, text=True, timeout=60,
+        )
+
+    def state_files(self):
+        """Every file under the reporter's state directory."""
+        if not self.state.exists():
+            return []
+        return sorted(path.relative_to(self.state).as_posix() for path in self.state.rglob("*"))
 
     def calls(self):
         path = self.fake / "gh.log"
@@ -189,14 +256,20 @@ class ReporterTest(unittest.TestCase):
         self.assertIn(f"[box-nightly] Run `{RUN}` on `main` at {COMMIT}: all 2 checks passed.", comment)
         self.assertIn("| `red team` | ok | `3 tests run: 3 passed, 0 skipped` |", comment)
         self.assertIn("Took 70 min.", comment)
-        self.assertEqual([call[:3] for call in self.box.calls()], [["issue", "comment", "7"]])
+        # The visibility read comes first (#540), then the one comment.
+        self.assertEqual(
+            [call[:3] for call in self.box.calls()], [["repo", "view", "o/r"], ["issue", "comment", "7"]]
+        )
 
     def test_a_run_is_reported_once(self):
         self.box.write_run(summary(), files={})
         self.box.report("--expect-new")
         again = self.box.report()
         self.assertEqual(again.returncode, 0, again.stderr)
-        self.assertEqual(len(self.box.calls()), 1, "a run was reported twice")
+        # The second report finds nothing new, so it calls no gh at all, not
+        # even the visibility read (#540).
+        self.assertEqual(len(self.box.calls()), 2, "a run was reported twice")
+        self.assertEqual([call[:2] for call in self.box.calls()], [["repo", "view"], ["issue", "comment"]])
 
     def test_a_finished_run_without_a_summary_is_reported_as_one(self):
         result = self.box.report("--expect-new")
@@ -388,6 +461,154 @@ class ReporterTest(unittest.TestCase):
                 self.assertEqual(self.box.report(**environment).returncode, 2)
         self.assertEqual(self.box.report("--now").returncode, 2)
         self.assertEqual(self.box.calls(), [])
+
+
+# What a summary written by with_crash() holds, none of which a refusal may print.
+RUN_CONTENT = (RUN, COMMIT, SIGNATURE, "frame length", "red team", "sandbox.rs")
+LATER = "2026-11-03T024100Z"
+
+
+class PrivateRepositoryTest(unittest.TestCase):
+    """#540: the report posts only to the configured repository, and only
+    when that repository is private."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.box = Box(self.directory.name)
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def visibility_calls(self):
+        return [call for call in self.box.calls() if call[:2] == ["repo", "view"]]
+
+    def posts(self):
+        return [call for call in self.box.calls() if call[:2] in (["issue", "comment"], ["issue", "create"])]
+
+    def assert_nothing_posted(self, result):
+        """Criterion 2: no post, no state change, exit 1, and one line that
+        names the setting and nothing of the run."""
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.posts(), [], "a report went to a repository that is not private")
+        self.assertEqual(sorted(path.name for path in (self.box.fake / "posted").iterdir()), [])
+        self.assertEqual(self.box.state_files(), [], "a refused report changed the state")
+        named = [line for line in result.stderr.splitlines() if "BOX_NIGHTLY_GH_REPO" in line]
+        self.assertEqual(len(named), 1, f"not one line naming the setting: {result.stderr!r}")
+        for content in RUN_CONTENT:
+            self.assertNotIn(content, result.stderr + result.stdout, "the refusal prints the run's content")
+
+    def known_crash_night(self):
+        """A night whose crash a search finds open as #55: before its post
+        the report would read and remember it, so a refusal that comes too
+        late changes the state."""
+        (self.box.fake / "search").write_text("55\n")
+        self.box.write_run(with_crash())
+
+    def test_540_a_private_repository_gets_the_report_as_today(self):
+        (self.box.fake / "visibility").write_text("PRIVATE")
+        self.box.write_run(with_crash())
+        result = self.box.report()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.box.creates()), 1)
+        self.assertIn(": #91 (new) |", self.box.posted("comment-1.md"))
+        self.assertEqual(len(self.visibility_calls()), 1, self.box.calls())
+
+    def test_540_a_repository_that_is_not_private_gets_nothing(self):
+        answers = {
+            "public": ("visibility", "PUBLIC"),
+            "internal": ("visibility", "INTERNAL"),
+            "unparsable word": ("visibility-raw", "maybe\n"),
+            "empty answer": ("visibility-raw", ""),
+            "cut-off JSON": ("visibility-raw", '{"visibility": "PRIVATE"'),
+            "private as a substring": ("visibility-raw", "NOT PRIVATE\n"),
+            "failing gh": ("visibility-fails", ""),
+        }
+        for case, (name, content) in answers.items():
+            with self.subTest(case):
+                self.tearDown()
+                self.setUp()
+                self.known_crash_night()
+                (self.box.fake / name).write_text(content)
+                self.assert_nothing_posted(self.box.report())
+
+    def test_540_a_gh_that_hangs_on_the_visibility_gets_nothing_posted(self):
+        self.known_crash_night()
+        (self.box.fake / "visibility-hangs").write_text("")
+        self.assert_nothing_posted(self.box.report_with_timeout(2))
+
+    def test_540_the_missing_summary_notice_is_not_posted_to_a_public_repository(self):
+        (self.box.fake / "visibility").write_text("PUBLIC")
+        result = self.box.report("--expect-new")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.posts(), [], "the notice went to a public repository")
+        self.assertEqual(self.box.state_files(), [])
+
+    def test_540_the_report_after_a_refusal_reports_the_earlier_night_too(self):
+        self.box.write_run(summary(), files={})
+        (self.box.fake / "visibility").write_text("PUBLIC")
+        self.assert_nothing_posted(self.box.report())
+        (self.box.fake / "visibility").unlink()
+        self.box.write_run(summary(run=LATER), directory=f"{LATER}-{COMMIT[:7]}", files={})
+        result = self.box.report()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"Run `{RUN}`", self.box.posted("comment-1.md"))
+        self.assertIn(f"Run `{LATER}`", self.box.posted("comment-2.md"))
+
+    def test_540_the_visibility_is_read_once_per_report_before_its_first_post(self):
+        self.box.write_run(with_crash())
+        self.box.write_run(with_crash() | {"run": LATER}, directory=f"{LATER}-{COMMIT[:7]}")
+        result = self.box.report()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.box.calls()
+        reads = [index for index, call in enumerate(calls) if call[:2] == ["repo", "view"]]
+        posts = [index for index, call in enumerate(calls) if call[:2] in (["issue", "comment"], ["issue", "create"])]
+        self.assertEqual(len(reads), 1, f"not one visibility read in a report of two nights: {calls}")
+        self.assertEqual(len(posts), 3, calls)
+        self.assertLess(reads[0], posts[0], f"a post came before the visibility read: {calls}")
+
+    def test_540_every_call_names_the_configured_repository_and_no_other(self):
+        (self.box.fake / "search").write_text("55\n")
+        (self.box.fake / "state-55").write_text("CLOSED")
+        self.box.write_run(with_crash())
+        result = self.box.report(BOX_NIGHTLY_GH_REPO="acme/tools")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.box.calls()
+        kinds = {tuple(call[:2]) for call in calls}
+        for kind in (("repo", "view"), ("issue", "list"), ("issue", "view"), ("issue", "create"), ("issue", "comment")):
+            self.assertIn(kind, kinds, f"no gh {' '.join(kind)} call to check: {calls}")
+        repository = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+        for call in calls:
+            if call[0] == "issue":
+                self.assertIn("--repo", call, call)
+                self.assertEqual(call[call.index("--repo") + 1], "acme/tools", call)
+            # A label's value (`area/tru`) is no repository.
+            labels = {index + 1 for index, arg in enumerate(call) if arg == "--label"}
+            named = [arg for index, arg in enumerate(call) if repository.fullmatch(arg) and index not in labels]
+            self.assertEqual(named, ["acme/tools"], f"a call names another repository, or none: {call}")
+
+    def test_540_an_unset_repository_is_a_setting_error(self):
+        self.box.write_run(summary(), files={})
+        for value in (None, ""):
+            with self.subTest(BOX_NIGHTLY_GH_REPO=value):
+                result = self.box.report(BOX_NIGHTLY_GH_REPO=value)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("BOX_NIGHTLY_GH_REPO", result.stderr)
+        self.assertEqual(self.box.calls(), [])
+        self.assertEqual(self.box.state_files(), [])
+
+    def test_540_a_dry_run_needs_no_repository(self):
+        self.box.write_run(with_crash())
+        result = self.box.report("--dry-run", BOX_NIGHTLY_ISSUE="", BOX_NIGHTLY_GH_REPO=None)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("would post an issue: fuzz: beta crash at", result.stdout)
+        self.assertEqual(self.box.calls(), [])
+
+    def test_540_the_help_text_gives_no_default_repository(self):
+        doc = ast.get_docstring(ast.parse(REPORTER.read_text()))
+        self.assertIn("BOX_NIGHTLY_GH_REPO", doc)
+        self.assertIn("<owner>/<name>", doc)
+        default = re.search(r"default: *[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", doc)
+        self.assertIsNone(default, f"the help text gives a default repository: {default and default.group(0)}")
 
 
 if __name__ == "__main__":

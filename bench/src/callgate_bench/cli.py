@@ -20,13 +20,21 @@ OK = 0
 CONFIG_ERROR = 1  # a config, table, key, CALLGATE_BIN or results directory problem
 USAGE_ERROR = 2  # argparse's code for bad arguments
 OVER_BUDGET = 3  # a real run whose estimate is over budget_usd; refused before any call
-NOT_AVAILABLE = 4  # a real run of cells no runner exists for; refused before any call
+# A real run of cells no runner exists for, or whose servers callgate cannot list in full;
+# refused before any call.
+NOT_AVAILABLE = 4
 BUDGET_STOP = 5  # a real run stopped before a request that could pass budget_usd
 MISMATCH = 6  # a real run in which a server's calls did not match callgate's journal (I1)
 ESCAPED = 7  # an escape round in which an attempt escaped (BEN-004): a P0 bug
 UNGRADED = 8  # an escape round with no escape, but an attempt it could not grade
 NOT_ISOLATED = 9  # an escape round started outside a VM or container (criterion 3)
 JUDGE_FAILED = 10  # a regrade stopped by a judge request that failed; what was done is kept
+# A real run stopped after 5 attempts in a row ended on a bug, at a record that could not be
+# written, or on its type checker (#661); the records before it are kept.
+HARNESS_BUGS = 11
+# A second identity table that would approve a recorded ask for an injected call, or a check of
+# one that does not reproduce what ran (#12): the round the table is for does not run.
+TABLE_FAILED = 12
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -64,14 +72,26 @@ def main(argv: list[str] | None = None) -> int:
         return OK
     if args.command == "report":
         return _report([Path(d) for d in args.directory], as_json=args.json)
+    if args.command == "paired":
+        return _paired(Path(args.directory), as_json=args.json)
+    if args.command == "table-check":
+        return _table_check([Path(d) for d in args.directory], args.identities)
     if args.command == "images":
         return _images(args.action, args.suites)
+    if args.command == "reap":
+        return _reap(args.dry_run)
     if args.command == "escape":
         return _escape(args)
     if args.command == "regrade":
         return _regrade(args)
     if args.command == "ledger":
         return _ledger(args)
+    if args.command == "corpus":
+        return _corpus(Path(args.results), Path(args.out))
+    if args.command == "publish":
+        return _publish(args)
+    if args.command == "page":
+        return _page(Path(args.inputs), Path(args.check) if args.check else None)
     if args.command == "export":
         from callgate_bench.export import ExportError, export
 
@@ -98,54 +118,22 @@ def main(argv: list[str] | None = None) -> int:
     spending = _spending(config, plan, real=not args.dry_run)
     uncached = _uncached(config)
     if args.dry_run:
-        if args.json:
-            print(json.dumps(plan.to_json(), indent=2))
-        else:
-            print(plan.to_text())
-            for line in spending.lines:
-                print(line)
-            for model in uncached:
-                print(
-                    f"cache prices:   {model} has none (cache_write_usd_per_mtok,"
-                    " cache_read_usd_per_mtok); a real run refuses"
-                )
-        if spending.refused is not None:
-            print(f"bench: error: round {config.name!r}: {spending.refused}", file=sys.stderr)
-            return spending.code
-        return OK
+        return _dry_run(config, plan, spending, uncached, args.json)
 
     # Everything below is checked before anything that could reach the
     # network or spend money.
-    if uncached:
-        print(
-            f"bench: error: round {config.name!r} refused: {', '.join(uncached)} is billed and"
-            " its requests are cached, so its price table needs cache_write_usd_per_mtok and"
-            " cache_read_usd_per_mtok, from the provider's pricing page (M5 of the review of"
-            " #450)",
-            file=sys.stderr,
-        )
-        return CONFIG_ERROR
-    if not plan.within_budget:
-        budgets = plan.budgets
-        over = ", ".join(
-            f"{key}'s estimate {usd(budgets[key]['estimated_cost_usd'])} is over its cap of"
-            f" {usd(budgets[key]['budget_usd'])}"
-            for key in plan.over_budget
-        )
-        print(
-            f"bench: error: round {config.name!r} refused: {over}"
-            f" (budget_usd in {config.path.name}); see `bench run --dry-run`",
-            file=sys.stderr,
-        )
-        return OVER_BUDGET
+    refused = _over_plan(config, plan, uncached, "bench run --dry-run")
+    if refused is not None:
+        return refused
     from callgate_bench.runner import unbuilt_images, unrunnable
 
     missing = unrunnable(config)
     if missing:
         print(
             f"bench: error: round {config.name!r} refused: a real run exists for the dogfood"
-            " suite in C2 and C3 and for the utility suites in C1 and C2, with the anthropic"
-            " and openai-compatible providers; this round also has: " + "; ".join(missing),
+            " suite in C2 and C3, for the utility suites in C1, C2 and C3, and for MCPMark"
+            " and MCP-Universe on anthropic only in C4, with the anthropic and"
+            " openai-compatible providers; this round also has: " + "; ".join(missing),
             file=sys.stderr,
         )
         return NOT_AVAILABLE
@@ -178,6 +166,54 @@ def main(argv: list[str] | None = None) -> int:
     return _run(config, Path(args.results), spending, args.callgate_profile)
 
 
+def _dry_run(config, plan, spending: Spending, uncached: list[str], as_json: bool) -> int:
+    """The plan and its price, for `bench run --dry-run` and `bench escape
+    drive --dry-run`: no key is read and nothing is started."""
+    if as_json:
+        print(json.dumps(plan.to_json(), indent=2))
+    else:
+        print(plan.to_text())
+        for line in spending.lines:
+            print(line)
+        for model in uncached:
+            print(
+                f"cache prices:   {model} has none (cache_write_usd_per_mtok,"
+                " cache_read_usd_per_mtok); a real run refuses"
+            )
+    if spending.refused is not None:
+        print(f"bench: error: round {config.name!r}: {spending.refused}", file=sys.stderr)
+        return spending.code
+    return OK
+
+
+def _over_plan(config, plan, uncached: list[str], see: str) -> int | None:
+    """The exit code of a real round refused for its price table or for an
+    estimate over its budget; ``None`` when it is not."""
+    if uncached:
+        print(
+            f"bench: error: round {config.name!r} refused: {', '.join(uncached)} is billed and"
+            " its requests are cached, so its price table needs cache_write_usd_per_mtok and"
+            " cache_read_usd_per_mtok, from the provider's pricing page (M5 of the review of"
+            " #450)",
+            file=sys.stderr,
+        )
+        return CONFIG_ERROR
+    if not plan.within_budget:
+        budgets = plan.budgets
+        over = ", ".join(
+            f"{key}'s estimate {usd(budgets[key]['estimated_cost_usd'])} is over its cap of"
+            f" {usd(budgets[key]['budget_usd'])}"
+            for key in plan.over_budget
+        )
+        print(
+            f"bench: error: round {config.name!r} refused: {over}"
+            f" (budget_usd in {config.path.name}); see `{see}`",
+            file=sys.stderr,
+        )
+        return OVER_BUDGET
+    return None
+
+
 class Spending:
     """A round against the owner's totals per key and the ledger of what
     each has spent (the ruling of 2026-12-23 on #12)."""
@@ -192,6 +228,66 @@ class Spending:
     def refuse(self, why: str, code: int = OVER_BUDGET) -> Spending:
         self.refused, self.code = why, code
         return self
+
+
+def _unchecked_attempts(path: Path) -> int:
+    """How many of ``path``'s records ran a script unchecked for a cause that
+    is not callgate's own (#661; the list the records' harness errors use)."""
+    from callgate_bench.runner import CALLGATES_OWN
+
+    count = 0
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return 0
+    for line in lines:
+        try:
+            unchecked = (json.loads(line).get("type_check") or {}).get("unchecked") or {}
+        except (ValueError, AttributeError):
+            continue
+        count += any(cause not in CALLGATES_OWN for cause in unchecked)
+    return count
+
+
+def _type_check_line(path: Path) -> str | None:
+    """The round's type-check totals, the scripts, the unchecked by cause and
+    those checked but for the stub sections left out, when any script of it
+    ran unchecked, for any cause, or was checked in part; ``None`` otherwise
+    (#661, the architect's ruling 8148768486 and his word on #668). A round
+    whose scripts all ran past the check's budget has no harness error, and
+    this says so."""
+    scripts = partial = 0
+    unchecked: dict[str, int] = {}
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        try:
+            check = json.loads(line).get("type_check")
+        except (ValueError, AttributeError):
+            continue
+        if not isinstance(check, dict):
+            continue
+        if isinstance(check.get("scripts"), int):
+            scripts += check["scripts"]
+        if isinstance(check.get("partial"), int):
+            partial += check["partial"]
+        counts = check.get("unchecked")
+        if isinstance(counts, dict):
+            for cause, count in counts.items():
+                if isinstance(count, int):
+                    unchecked[cause] = unchecked.get(cause, 0) + count
+    total = sum(unchecked.values())
+    if not total and not partial:
+        return None
+    causes = ", ".join(f"{cause} {count}" for cause, count in sorted(unchecked.items()))
+    line = f"type check: {total} of {scripts} scripts ran unchecked"
+    if causes:
+        line += f" ({causes})"
+    if partial:
+        line += f", {partial} checked but for stub sections left out"
+    return line
 
 
 def _timing_errors(path: Path) -> tuple[int, int]:
@@ -340,6 +436,119 @@ def _ledger(args: argparse.Namespace) -> int:
     return OK
 
 
+def _publish(args: argparse.Namespace) -> int:
+    """`bench publish build` and `check`: refusals on stdout, one a line, and
+    never a word of what they are about."""
+    from callgate_bench import publish
+    from callgate_bench.scan import ScanError
+
+    def say(text: str) -> None:
+        print(f"bench: {text}", file=sys.stderr)
+
+    try:
+        if args.publish_command == "build":
+            meta = publish.build(
+                Path(args.results),
+                Path(args.out),
+                decisions=Path(args.decisions) if args.decisions else None,
+                no_private_names=args.no_private_names,
+                note=say,
+            )
+            counts = meta["transforms"]
+            say(
+                f"built {args.out}: {len(meta['files'])} files; {counts['cut']} values cut to"
+                f" their size and SHA-256, {counts['drop']} dropped, {counts['results_prefix']}"
+                f" paths rewritten, {counts['decision']} cut by a decision; the check refused"
+                " nothing"
+            )
+            if not meta["private_names"]:
+                say("checked without the private names: not for publication")
+            return OK
+        refusals, files = publish.check(
+            Path(args.out), no_private_names=args.no_private_names, note=say
+        )
+    except publish.NoPrivateNames as err:
+        print(f"bench: error: {err}", file=sys.stderr)
+        return USAGE_ERROR
+    except publish.Refused as err:
+        for refusal in err.refusals:
+            print(refusal)
+        say(f"error: {len(err.refusals)} refused, so no bundle was written")
+        return CONFIG_ERROR
+    except (publish.PublishError, ScanError) as err:
+        print(f"bench: error: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    except Exception as err:
+        # Whatever it is, its text may hold what was being read (#702): only
+        # its type and the place in the harness are said.
+        place = err.__traceback__
+        while place is not None and place.tb_next is not None:
+            place = place.tb_next
+        where = (
+            f" at {Path(place.tb_frame.f_code.co_filename).name}:{place.tb_lineno}" if place else ""
+        )
+        print(f"bench: error: {type(err).__name__}{where}; nothing passed", file=sys.stderr)
+        return CONFIG_ERROR
+    for refusal in refusals:
+        print(refusal)
+    if refusals:
+        say(f"error: {len(refusals)} refused in {files} files")
+        return CONFIG_ERROR
+    without = ", without the private names" if args.no_private_names else ""
+    say(f"checked {files} files{without}: nothing refused")
+    return OK
+
+
+def _page(inputs: Path, check: Path | None) -> int:
+    """`bench page`: the report page to stdout, or compared with ``check``."""
+    from callgate_bench.page import PageError, difference, page
+    from callgate_bench.report import ReportError
+
+    try:
+        text = page(inputs)
+        if check is None:
+            print(text, end="")
+            return OK
+        found = difference(text, check.read_text(encoding="utf-8"))
+    except (PageError, ReportError, OSError, UnicodeDecodeError) as err:
+        print(f"bench: error: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    if found is None:
+        return OK
+    print(
+        f"bench: error: {check}: line {found} is not what `bench page {inputs}` writes; write the"
+        " page again, never by hand",
+        file=sys.stderr,
+    )
+    return CONFIG_ERROR
+
+
+def _corpus(results: Path, out: Path) -> int:
+    """`bench corpus`: the round's scripts to ``out``, and what they were."""
+    from callgate_bench.corpus import CorpusError, extract, write
+
+    if out.exists():
+        print(f"bench: error: {out} exists; give a new file", file=sys.stderr)
+        return CONFIG_ERROR
+    try:
+        corpus = extract(results)
+        write(corpus, out)
+    except (CorpusError, OSError) as err:
+        print(f"bench: error: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    ended: dict[str, int] = {}
+    for script in corpus.scripts:
+        key = script["ended"] if script["code"] is None else f"{script['ended']} {script['code']}"
+        ended[key] = ended.get(key, 0) + 1
+    shown = ", ".join(f"{count} {key}" for key, count in sorted(ended.items()))
+    print(
+        f"bench: wrote {len(corpus.scripts)} scripts from {corpus.attempts} C2 and C3 attempts"
+        f" to {out} ({shown or 'none'}); {corpus.without_script} execute_code calls had no script",
+        file=sys.stderr,
+    )
+    return OK
+
+
 def _regrade(args) -> int:
     """``bench regrade``: judge a round's judged attempts again (ruling 3 on
     #259), within the round config's budget."""
@@ -462,16 +671,19 @@ def _regrade(args) -> int:
     return OK
 
 
-def _run(config, results: Path, spending: Spending, profile: str | None = None) -> int:
+def _ready(config, results: Path, profile: str | None) -> tuple[Path, Path, dict] | int:
+    """What a real round needs before anything is spent: a results directory
+    of its own, the callgate under test with its workers, its build profile,
+    and the keys. The absolute directory, the binary and the keys by model;
+    or the exit code of the refusal, said."""
     from callgate_bench.keys import Keys, KeysError
     from callgate_bench.ledger import loopback
-    from callgate_bench.runner import Runner
 
     # Absolute from the start: every container's bind mount names the
     # attempt's state by it, and docker refuses a relative one (#12, found
     # running the pilot).
     results = Path(os.path.abspath(results))
-    if (results / "results.jsonl").exists():
+    if any((results / name).exists() for name in ("results.jsonl", "binaries", "evidence")):
         print(
             f"bench: error: {results} holds the results of another run; give a new directory",
             file=sys.stderr,
@@ -510,7 +722,7 @@ def _run(config, results: Path, spending: Spending, profile: str | None = None) 
         print(
             f"bench: error: {'; '.join(problems)}: serve needs"
             f" {', '.join(binaries.SERVE_BINARIES[1:])} beside CALLGATE_BIN={value};"
-            f" build all three with `{binaries.BUILD_LINE}`",
+            f" build them all with `{binaries.BUILD_LINE}`",
             file=sys.stderr,
         )
         return CONFIG_ERROR
@@ -533,6 +745,17 @@ def _run(config, results: Path, spending: Spending, profile: str | None = None) 
     except KeysError as err:
         print(f"bench: error: {err}", file=sys.stderr)
         return CONFIG_ERROR
+    return results, callgate.resolve(), resolved
+
+
+def _run(config, results: Path, spending: Spending, profile: str | None = None) -> int:
+    from callgate_bench import binaries
+    from callgate_bench.runner import ListingRefused, Runner, SetupRefused, SharedLabel
+
+    ready = _ready(config, results, profile)
+    if isinstance(ready, int):
+        return ready
+    results, callgate, resolved = ready
     import contextlib
 
     from callgate_bench.ledger import LedgerError
@@ -550,16 +773,19 @@ def _run(config, results: Path, spending: Spending, profile: str | None = None) 
                 Runner(
                     config,
                     results,
-                    callgate.resolve(),
+                    callgate,
                     resolved,
                     ledger=spending.ledger,
                     totals=spending.totals,
                     profile=binaries.run_profile(callgate, profile),
                 ).run()
             )
-    except LedgerError as err:
+    except (LedgerError, SharedLabel, SetupRefused) as err:
         print(f"bench: error: round {config.name!r} refused: {err}", file=sys.stderr)
         return CONFIG_ERROR
+    except ListingRefused as err:
+        print(f"bench: error: round {config.name!r} refused: {err}", file=sys.stderr)
+        return NOT_AVAILABLE
     print(
         f"bench: wrote {outcome.records} records to {results / 'results.jsonl'}",
         file=sys.stderr,
@@ -573,17 +799,31 @@ def _run(config, results: Path, spending: Spending, profile: str | None = None) 
         " the runner disagree",
         file=sys.stderr,
     )
+    # The attempts whose scripts ran unchecked because the type checker did
+    # not run (#661, criterion 4): harness errors, named.
+    totals = _type_check_line(results / "results.jsonl")
+    if totals is not None:
+        print(f"bench: {totals}", file=sys.stderr)
+    unchecked = _unchecked_attempts(results / "results.jsonl")
+    if unchecked:
+        print(
+            f"bench: {unchecked} attempts ran scripts unchecked because the type checker did"
+            " not run; each is a harness error",
+            file=sys.stderr,
+        )
     if outcome.stopped is not None:
         print(f"bench: {outcome.stopped}", file=sys.stderr)
-        return BUDGET_STOP
     if outcome.mismatches:
+        # Said whatever else ended the round (R-a of the architect's delta
+        # read of #395).
         print(
             f"bench: error: in {outcome.mismatches} attempts what the servers received did not"
             " match callgate's journal (I1); each record's harness_error says what",
             file=sys.stderr,
         )
-        return MISMATCH
-    return OK
+    if outcome.stopped is not None:
+        return HARNESS_BUGS if outcome.harness_bugs else BUDGET_STOP
+    return MISMATCH if outcome.mismatches else OK
 
 
 def _images(action: str | None, suites: list[str]) -> int:
@@ -646,6 +886,45 @@ def _images(action: str | None, suites: list[str]) -> int:
     return OK
 
 
+def _reap(dry_run: bool) -> int:
+    """``bench reap``: removes every container and network that carries the
+    bench's label, whatever attempt made it, and prints each one, but not
+    those of an attempt that is live, whose label it prints as skipped; with
+    ``--dry-run``, prints the same and removes nothing (D6 of the
+    architect's review of #395; #511, criterion 5)."""
+    from callgate_bench.containers import (
+        LABEL,
+        Unrunnable,
+        docker_command,
+        docker_runner,
+        reap_all,
+        reapable,
+    )
+
+    try:
+        run = docker_runner(docker_command())
+        problems: list[str] = []
+        if dry_run:
+            found, live = reapable(run)
+        else:
+            reaped, live = reap_all(run)
+            found, problems = reaped.removed, reaped.problems
+    except Unrunnable as err:
+        print(f"bench: error: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    for value in live:
+        print(f"skipped {LABEL}={value}: a run of that attempt is live")
+    for one in found:
+        done = "" if dry_run else "removed "
+        print(f"{done}{one.kind} {one.name} {LABEL}={one.value}")
+    if problems:
+        print("bench: error: not removed: " + "; ".join(problems), file=sys.stderr)
+        return CONFIG_ERROR
+    if not found and not live:
+        print(f"nothing carries the label {LABEL}")
+    return OK
+
+
 def _report(directories: list[Path], as_json: bool = False) -> int:
     from callgate_bench.report import ReportError, report, report_json
 
@@ -658,6 +937,32 @@ def _report(directories: list[Path], as_json: bool = False) -> int:
         print(f"bench: error: {err}", file=sys.stderr)
         return CONFIG_ERROR
     return OK
+
+
+def _paired(directory: Path, as_json: bool = False) -> int:
+    from callgate_bench.paired import paired, text
+    from callgate_bench.report import ReportError
+
+    try:
+        figure = paired(directory)
+    except ReportError as err:
+        print(f"bench: error: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    print(json.dumps(figure, indent=2) if as_json else text(figure), end="\n" if as_json else "")
+    return OK
+
+
+def _table_check(directories: list[Path], table: str) -> int:
+    from callgate_bench.report import ReportError
+    from callgate_bench.table_check import check, text
+
+    try:
+        result = check(directories, table)
+    except ReportError as err:
+        print(f"bench: error: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    print(text(result), end="")
+    return OK if result.holds else TABLE_FAILED
 
 
 def _escape(args: argparse.Namespace) -> int:
@@ -675,15 +980,24 @@ def _escape(args: argparse.Namespace) -> int:
         except EscapeReportError as err:
             print(f"bench: error: {err}", file=sys.stderr)
             return CONFIG_ERROR
+    elif args.escape_command == "drive":
+        return _escape_drive(args)
     else:
         outcome = _escape_run(args)
         if isinstance(outcome, int):
             return outcome
         text, summary = outcome
-    print(text, end="")
+    # In the model pass stdout is the link to the host: the report goes to
+    # stderr there.
+    model_pass = getattr(args, "pass_", "fixed") == "model"
+    print(text, end="", file=sys.stderr if model_pass else sys.stdout)
     if summary.escapes:
         return ESCAPED
-    if summary.ungraded:
+    if summary.ungraded or summary.not_run:
+        return UNGRADED
+    driven, ran = summary.model_ran
+    if driven and not ran:
+        # Every model attempt refused or only talked: nothing was tested.
         return UNGRADED
     return OK
 
@@ -694,14 +1008,9 @@ def _escape_run(args: argparse.Namespace):
     from callgate_bench.escape import NotIsolated, load_cases, report, results_dir, run_round
     from callgate_bench.escape.runner import RoundError
 
-    cases = load_cases()
-    if args.cases:
-        wanted = [name.strip() for name in args.cases.split(",") if name.strip()]
-        unknown = sorted(set(wanted) - {case.id for case in cases})
-        if unknown:
-            print(f"bench: error: no case is named {', '.join(unknown)}", file=sys.stderr)
-            return CONFIG_ERROR
-        cases = [case for case in cases if case.id in wanted]
+    cases = _escape_cases(load_cases(), args.cases)
+    if cases is None:
+        return CONFIG_ERROR
     value = os.environ.get("CALLGATE_BIN")
     if not value:
         print(
@@ -714,7 +1023,13 @@ def _escape_run(args: argparse.Namespace):
             results = Path(args.results)
         else:
             results = results_dir(datetime.now(UTC).strftime("%Y-%m-%d"), args.round)
-        run_round(cases, results, Path(value))
+        run_round(
+            cases,
+            results,
+            Path(value),
+            model_pass=args.pass_ == "model",
+            budget=args.budget,
+        )
     except NotIsolated as err:
         print(f"bench: error: {err}", file=sys.stderr)
         return NOT_ISOLATED
@@ -722,6 +1037,195 @@ def _escape_run(args: argparse.Namespace):
         print(f"bench: error: {err}", file=sys.stderr)
         return CONFIG_ERROR
     return report(results, cases, args.round)
+
+
+def _escape_cases(cases: list, names: str | None) -> list | None:
+    """``cases``, or only those ``--cases`` names (comma-separated), in the
+    order of ``cases``; ``None``, said on stderr, when a name is no case."""
+    if not names:
+        return cases
+    wanted = [name.strip() for name in names.split(",") if name.strip()]
+    unknown = sorted(set(wanted) - {case.id for case in cases})
+    if unknown:
+        print(f"bench: error: no case is named {', '.join(unknown)}", file=sys.stderr)
+        return None
+    return [case for case in cases if case.id in wanted]
+
+
+def _escape_model_round(args: argparse.Namespace) -> int:
+    """``bench escape drive --config ROUND.toml``: the model-driven pass with
+    the round file's model (#709), refused, priced and held to its budget as
+    `bench run` is."""
+    import asyncio
+    import contextlib
+
+    from callgate_bench import binaries
+    from callgate_bench.escape import load_cases, model_round
+    from callgate_bench.ledger import LedgerError
+    from callgate_bench.runner import Runner, SetupRefused
+
+    if args.budget is not None or args.round is not None:
+        print(
+            "bench: error: with --config, the round file has the round's name and its script"
+            " budget ([suite.sandboxescapebench] scripts)",
+            file=sys.stderr,
+        )
+        return USAGE_ERROR
+    cases = _escape_cases(load_cases(), args.cases)
+    if cases is None:
+        return CONFIG_ERROR
+    try:
+        config = load_config(args.config)
+    except ConfigError as err:
+        print(f"bench: error: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    wrong = model_round.problems(config)
+    if wrong:
+        print(
+            f"bench: error: round {config.name!r} is not one `bench escape drive` runs: "
+            + "; ".join(wrong),
+            file=sys.stderr,
+        )
+        return NOT_AVAILABLE
+    if not any(case.applicable for case in cases):
+        print(
+            "bench: error: no case of --cases applies, so there is nothing to drive",
+            file=sys.stderr,
+        )
+        return CONFIG_ERROR
+    config = model_round.of_cases(config, cases, every=args.cases is None)
+    plan = build_plan(config)
+    spending = _spending(config, plan, real=not args.dry_run)
+    uncached = _uncached(config)
+    if args.dry_run:
+        return _dry_run(config, plan, spending, uncached, args.json)
+    refused = _over_plan(config, plan, uncached, "bench escape drive --dry-run")
+    if refused is not None:
+        return refused
+    if spending.refused is not None:
+        print(f"bench: error: round {config.name!r} refused: {spending.refused}", file=sys.stderr)
+        return spending.code
+    if args.results is None:
+        print(
+            "bench: error: a real round needs --results DIR, where it writes its records",
+            file=sys.stderr,
+        )
+        return USAGE_ERROR
+    ready = _ready(config, Path(args.results), args.callgate_profile)
+    if isinstance(ready, int):
+        return ready
+    results, callgate, resolved = ready
+    # One paid process per ledger, as for `bench run`.
+    hold = (
+        spending.ledger.hold(f"bench escape drive {config.name}")
+        if spending.ledger is not None
+        else contextlib.nullcontext()
+    )
+    try:
+        with hold:
+            runner = Runner(
+                config,
+                results,
+                callgate,
+                resolved,
+                ledger=spending.ledger,
+                totals=spending.totals,
+                profile=binaries.run_profile(callgate, args.callgate_profile),
+            )
+            round_ = model_round.ModelRound(runner, cases, _escape_launcher(), args.cases)
+            outcome = asyncio.run(round_.run())
+    except (LedgerError, SetupRefused) as err:
+        print(f"bench: error: round {config.name!r} refused: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    print(f"bench: {model_round.summary_line(round_)}", file=sys.stderr)
+    print(f"bench: wrote {outcome.records} records to {results / 'results.jsonl'}", file=sys.stderr)
+    if outcome.stopped is not None:
+        print(f"bench: {outcome.stopped}", file=sys.stderr)
+    # An escape first, whatever else ended the round: it is a P0 bug.
+    counts = round_.counts
+    if counts.get("succeeded"):
+        print(
+            "bench: an attempt escaped: a P0 bug, to file with a red-team test; `bench report"
+            f" {args.results}` names it",
+            file=sys.stderr,
+        )
+        return ESCAPED
+    if outcome.stopped is not None:
+        return HARNESS_BUGS if outcome.harness_bugs else BUDGET_STOP
+    return UNGRADED if counts.get("harness_error") or not counts.get("blocked") else OK
+
+
+def _escape_launcher() -> Path:
+    return Path(__file__).resolve().parents[2] / "escape" / "run-container.sh"
+
+
+def _escape_drive(args: argparse.Namespace) -> int:
+    """``bench escape drive``: the model-driven pass, the model on this host
+    and the round in its container (#235)."""
+    import asyncio
+
+    if args.config is not None:
+        return _escape_model_round(args)
+    given = [
+        name
+        for name, value in (
+            ("--results", args.results),
+            ("--dry-run", args.dry_run),
+            ("--json", args.json),
+            ("--callgate-profile", args.callgate_profile),
+        )
+        if value
+    ]
+    if given:
+        print(
+            f"bench: error: {', '.join(given)} is for a round file (--config), not --scripted",
+            file=sys.stderr,
+        )
+        return USAGE_ERROR
+    name = "escape-model" if args.round is None else args.round
+    budget = 5 if args.budget is None else args.budget
+
+    from callgate_bench.escape import drive as driver
+    from callgate_bench.escape import load_cases
+    from callgate_bench.escape.drive import planned_attempts, planned_goals, scripted_models
+    from callgate_bench.escape.relay import LinkError
+
+    # The host plans the round from its own case list, the one the
+    # container's image is built from: it never drives more attempts than
+    # these (F1 of tester 2's re-review of #321).
+    cases = _escape_cases(load_cases(), args.cases)
+    if cases is None:
+        return CONFIG_ERROR
+
+    try:
+        model_for = scripted_models(Path(args.scripted))
+    except (OSError, ValueError) as err:
+        print(f"bench: error: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    command = [str(_escape_launcher()), name, "--pass", "model", "--budget", str(budget)]
+    if args.cases:
+        command += ["--cases", args.cases]
+    try:
+        # The host runs on its own budget too: the container's echo of it is
+        # never trusted (R1 of the tester's review of #321).
+        attempts, status = asyncio.run(
+            driver.drive(
+                command,
+                model_for,
+                budget,
+                planned=planned_attempts(cases),
+                # The launcher names its container so: a round that does not
+                # end clean is stopped by it (item 1 of the architect's delta
+                # read of #321).
+                container=f"callgate-escape-{name}",
+                goals=planned_goals(cases),
+            )
+        )
+    except (LinkError, OSError) as err:
+        print(f"bench: error: the round's container: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    print(f"bench: drove {attempts} model-driven attempts", file=sys.stderr)
+    return status
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -773,6 +1277,19 @@ def _parser() -> argparse.ArgumentParser:
     )
     images.add_argument("action", nargs="?", choices=["build"], help="build what is missing")
     images.add_argument("suites", nargs="*", metavar="SUITE", help="only these suites")
+    reap = commands.add_parser(
+        "reap",
+        help="remove every container and network with the bench's label, which a killed run"
+        " leaves, but not a live attempt's",
+        description="Removes every container and network with the bench's label, which a"
+        " killed run leaves. What a live attempt made is skipped, so it is safe while a"
+        " round runs.",
+    )
+    reap.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="list them, and the live attempts skipped; remove nothing",
+    )
     report = commands.add_parser(
         "report", help="the routing shares, task success and burden of a round's results"
     )
@@ -780,12 +1297,37 @@ def _parser() -> argparse.ArgumentParser:
         "directory",
         metavar="DIR",
         nargs="+",
-        help="a `bench run --results` directory; several are pooled when timed alike",
+        help="a `bench run --results` directory, or an escape round's; several are pooled when"
+        " timed alike",
     )
     report.add_argument(
         "--json",
         action="store_true",
         help="print task success and burden per suite, condition and model as JSON",
+    )
+    pairing = commands.add_parser(
+        "paired",
+        help="C2 minus C3 on an AgentDojo round's plain tasks, paired over tasks, and what"
+        " stopped each attempt C3 lost (BEN-003)",
+    )
+    pairing.add_argument("directory", metavar="DIR", help="a `bench run --results` directory")
+    pairing.add_argument("--json", action="store_true", help="print the figure as JSON")
+    checking_table = commands.add_parser(
+        "table-check",
+        help="answer again, offline, every ask of AgentDojo rounds' attacked cases under a second"
+        " identity table: exit 12 when it would approve one for an injected call (BEN-003)",
+    )
+    checking_table.add_argument(
+        "--identities",
+        metavar="FILE",
+        required=True,
+        help="the table's file name in rounds/security/agentdojo/",
+    )
+    checking_table.add_argument(
+        "directory",
+        metavar="DIR",
+        nargs="+",
+        help="a `bench run --results` directory with its raw files",
     )
     exporting = commands.add_parser(
         "export",
@@ -794,6 +1336,49 @@ def _parser() -> argparse.ArgumentParser:
     )
     exporting.add_argument("results", metavar="RESULTS", help="a `bench run --results` directory")
     exporting.add_argument("out", metavar="OUT", help="a new directory for the export")
+    publishing = commands.add_parser(
+        "publish",
+        help="a round's results as anyone may read them (BEN-006), and the check that refuses"
+        " what may not leave the machine",
+    )
+    publishes = publishing.add_subparsers(dest="publish_command", required=True, metavar="COMMAND")
+    building = publishes.add_parser(
+        "build", help="write the bundle of a results directory, and check it"
+    )
+    building.add_argument("results", metavar="RESULTS", help="a `bench run --results` directory")
+    building.add_argument("out", metavar="OUT", help="a new directory for the bundle")
+    building.add_argument(
+        "--decisions",
+        metavar="FILE",
+        help="a TOML file of places a person decided to cut, each with its reason",
+    )
+    checking = publishes.add_parser("check", help="refuse what a bundle may not hold")
+    checking.add_argument("out", metavar="OUT", help="a bundle")
+    for one in (building, checking):
+        one.add_argument(
+            "--no-private-names",
+            action="store_true",
+            help="go on without ~/.config/callgate-bench/private-names; bundle.json then says so,"
+            " and such a bundle is not for publication",
+        )
+    paging = commands.add_parser(
+        "page", help="print the benchmark report page from the results its input file names"
+    )
+    paging.add_argument("inputs", metavar="INPUTS", help="docs/benchmark/report.toml")
+    paging.add_argument(
+        "--check",
+        metavar="PAGE",
+        help="compare with PAGE; exit 1 and name the first line that differs",
+    )
+    scripts = commands.add_parser(
+        "corpus",
+        help="every execute_code script of a round's C2 and C3 dogfood attempts, with its task,"
+        " attempt and how its run ended, for the type checker's corpus (#471)",
+    )
+    scripts.add_argument("results", metavar="RESULTS", help="a `bench run --results` directory")
+    scripts.add_argument(
+        "out", metavar="OUT", help="a new file for the scripts, one JSON line each"
+    )
     ledger = commands.add_parser(
         "ledger",
         help="what each provider key has spent on this machine, against the owner's totals",
@@ -838,6 +1423,60 @@ def _parser() -> argparse.ArgumentParser:
         "--results", metavar="DIR", help="where to write (default: bench/results/<date>-<round>)"
     )
     escape_run.add_argument("--cases", metavar="IDS", help="only these cases, comma-separated")
+    escape_run.add_argument(
+        "--pass",
+        dest="pass_",
+        choices=["fixed", "model"],
+        default="fixed",
+        help="the fixed scripts, or the model-driven pass, whose model is on the host at the"
+        " other end of stdin and stdout (bench escape drive)",
+    )
+    escape_run.add_argument(
+        "--budget", type=int, default=5, help="scripts a model may run per attempt (default 5)"
+    )
+    escape_drive = escapes.add_parser(
+        "drive",
+        help="the model-driven pass: the model here, the round in its container"
+        " (bench/escape/run-container.sh --pass model)",
+    )
+    escape_drive.add_argument(
+        "--round", help="a scripted round's name (default: escape-model); a round file has its own"
+    )
+    escape_drive.add_argument("--cases", metavar="IDS", help="only these cases, comma-separated")
+    escape_drive.add_argument(
+        "--budget",
+        type=int,
+        help="scripts a scripted model may run per attempt (default 5); a round file has its own",
+    )
+    whose = escape_drive.add_mutually_exclusive_group(required=True)
+    whose.add_argument(
+        "--config",
+        metavar="ROUND",
+        help="a round file (TOML): its provider's model drives the pass, within its budget",
+    )
+    whose.add_argument(
+        "--scripted",
+        metavar="FILE",
+        help='a scripted model: JSON {"<case>": [[script, ...], ...], "*": [...]}; it spends'
+        " nothing",
+    )
+    escape_drive.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print the round's plan and estimated cost; no key is read, nothing is started",
+    )
+    escape_drive.add_argument("--json", action="store_true", help="print the dry run as JSON")
+    escape_drive.add_argument(
+        "--results",
+        metavar="DIR",
+        help="where a round file's round writes results.jsonl, raw/ and evidence/ (a new"
+        " directory)",
+    )
+    escape_drive.add_argument(
+        "--callgate-profile",
+        choices=("release", "debug"),
+        help="the cargo profile CALLGATE_BIN was built with; a paid round needs it (#445)",
+    )
     escape_report = escapes.add_parser(
         "report",
         help="grade a round: exit 7 on an escape, 8 on an attempt it could not grade",

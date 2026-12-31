@@ -62,7 +62,7 @@ def test_ben_001_a_binary_that_is_not_elf_is_read_by_its_path(
 ) -> None:
     directory = tmp_path.joinpath(*parts)
     directory.mkdir(parents=True)
-    for name in ("callgate", "callgate-worker", "callgate-schema-worker"):
+    for name in ("callgate", "callgate-worker", "callgate-schema-worker", "callgate-typecheck"):
         (directory / name).write_text("#!/bin/sh\n")
         (directory / name).chmod(0o755)
     assert profile_of(directory / "callgate") == profile

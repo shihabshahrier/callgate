@@ -246,8 +246,9 @@ fn run(root: &Path) -> Result<bool, String> {
     }
     cargo(
         root,
-        // The worker binary ships with `callgate-cli` (#112), the schema
-        // worker's with `callgate-schema` (#347).
+        // The worker binary ships with `callgate-cli` (#112), as the type
+        // checker does (EXE-005), the schema worker's with `callgate-schema`
+        // (#347): the four `serve` runs (#661).
         &[
             "build",
             "--release",
@@ -260,6 +261,8 @@ fn run(root: &Path) -> Result<bool, String> {
             "callgate-worker",
             "--bin",
             "callgate-schema-worker",
+            "--bin",
+            "callgate-typecheck",
         ],
         &[],
     )?;
@@ -269,6 +272,10 @@ fn run(root: &Path) -> Result<bool, String> {
         .join(format!("callgate-worker{}", std::env::consts::EXE_SUFFIX));
     let schema_worker = target.join("release").join(format!(
         "callgate-schema-worker{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    let typecheck = target.join("release").join(format!(
+        "callgate-typecheck{}",
         std::env::consts::EXE_SUFFIX
     ));
     let mut args = vec!["bench", "--locked", "-p", PACKAGE];
@@ -281,6 +288,7 @@ fn run(root: &Path) -> Result<bool, String> {
         &[
             ("CALLGATE_WORKER", worker.as_os_str()),
             ("CALLGATE_SCHEMA_WORKER", schema_worker.as_os_str()),
+            ("CALLGATE_TYPECHECK", typecheck.as_os_str()),
             ("CALLGATE_BENCH_OUT", samples.as_os_str()),
         ],
     )?;

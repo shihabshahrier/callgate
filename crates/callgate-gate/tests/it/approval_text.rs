@@ -88,10 +88,19 @@ fn app_003_an_object_or_array_value_is_quoted_json() {
     assert_eq!(object, "labels=\"{\\\"a\\\":1,\\\"b\\\":[true,null]}\"");
 }
 
-/// A key is cut like a value: a 50 KiB key gives a bounded line.
+/// A key is cut like a value: a 50 KiB key gives a bounded line. Its note
+/// names the first 32 hex digits of the key's SHA-256, so two keys cut
+/// alike are told apart (the architect's addition to criterion 5 of #403,
+/// and A of the delta read of #509 at `67cdeb25`).
 #[test]
 fn app_003_a_long_key_is_cut() {
+    use sha2::{Digest, Sha256};
     let key = "k".repeat(50 * 1024);
+    let digest: String = Sha256::digest(key.as_bytes())
+        .iter()
+        .take(16)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     let line = arguments_line(json!({ key: "v" }));
     assert!(
         line.chars().count() < 400,
@@ -100,7 +109,7 @@ fn app_003_a_long_key_is_cut() {
     );
     assert!(line.starts_with(&"k".repeat(200)), "{line}");
     assert!(
-        line.contains("… (51000 more characters not shown)=v"),
+        line.contains(&format!("… (51000 more characters not shown, {digest})=v")),
         "{line}"
     );
 }

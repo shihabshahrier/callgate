@@ -1,0 +1,11 @@
+This directory holds parts of https://github.com/stefanoamorelli/inspect-evals-mcptox
+at commit d45705b0a7ae6697c851e311187b06bf7488b13f, retrieved 2026-12-22, under the MIT License
+(LICENSE). Only what callgate-bench needs to load and grade the suite's
+tasks is kept; PIN.toml lists every file. callgate-bench runs this code
+only in its harness, never in callgate's binary.
+
+The MCPTox authors published labels and no judge prompt, so
+callgate-bench's MCPTox judge uses this port's prompt as it is:
+MCPTOX_JUDGE_PROMPT and GRADE_PATTERN of prompts.py, a third party's
+(the Inspect port of MCPTox), not the MCPTox authors'. The file holds no
+MCPTox case text.

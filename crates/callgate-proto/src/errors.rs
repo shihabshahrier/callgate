@@ -78,6 +78,10 @@ pub enum ErrorCode {
     /// An answer named an approval request there is none of (APP-005; an
     /// answer code).
     UnknownApproval,
+    /// An answer came for a pending approval request whose row the store
+    /// cannot read (#588; an answer code): it takes no answer, and ends when
+    /// it expires.
+    ApprovalUnreadable,
     /// `resume_run` named no run of the caller suspended for approval
     /// (APP-006): a made-up, malformed or finished run, alike.
     UnknownRun,
@@ -108,6 +112,10 @@ pub enum ErrorCode {
     ToolError,
     /// callgate cannot run scripts here: no executor, or no sandbox for it.
     ExecutorUnavailable,
+    /// The script was refused before it ran: a call to a tool does not match
+    /// the tool's stub (an unknown tool, an unknown, missing or mistyped
+    /// argument, a positional one), as the type check found (EXE-005).
+    TypeError,
     /// The script did not run to its end: it does not parse, uses a feature
     /// the interpreter does not have, or raised an exception.
     ScriptError,
@@ -153,6 +161,7 @@ impl ErrorCode {
         ErrorCode::InvalidAnswer,
         ErrorCode::ApprovalDecided,
         ErrorCode::UnknownApproval,
+        ErrorCode::ApprovalUnreadable,
         ErrorCode::UnknownRun,
         ErrorCode::RunResuming,
         ErrorCode::InvalidArguments,
@@ -163,6 +172,7 @@ impl ErrorCode {
         ErrorCode::ToolQuarantined,
         ErrorCode::ToolError,
         ErrorCode::ExecutorUnavailable,
+        ErrorCode::TypeError,
         ErrorCode::ScriptError,
         ErrorCode::LimitExceeded,
         ErrorCode::UnknownHandle,
@@ -189,6 +199,7 @@ impl ErrorCode {
             ErrorCode::InvalidAnswer => "invalid_answer",
             ErrorCode::ApprovalDecided => "approval_decided",
             ErrorCode::UnknownApproval => "unknown_approval",
+            ErrorCode::ApprovalUnreadable => "approval_unreadable",
             ErrorCode::UnknownRun => "unknown_run",
             ErrorCode::RunResuming => "run_resuming",
             ErrorCode::DecisionLogUnavailable => "decision_log_unavailable",
@@ -202,6 +213,7 @@ impl ErrorCode {
             ErrorCode::ToolQuarantined => "tool_quarantined",
             ErrorCode::ToolError => "tool_error",
             ErrorCode::ExecutorUnavailable => "executor_unavailable",
+            ErrorCode::TypeError => "type_error",
             ErrorCode::ScriptError => "script_error",
             ErrorCode::LimitExceeded => "limit_exceeded",
             ErrorCode::UnknownHandle => "unknown_handle",

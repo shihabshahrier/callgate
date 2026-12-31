@@ -19,6 +19,7 @@ use std::time::Duration;
 use callgate_mcp::ServerConfig;
 
 use crate::passthrough::SEPARATOR as PASSTHROUGH_SEPARATOR;
+use crate::prompts::Prompt;
 use callgate_policy::budgets::{self, Budget, BudgetLimit, BudgetScope};
 use callgate_policy::labels::{self, LabelRule, Labels};
 use callgate_policy::presets;
@@ -31,6 +32,11 @@ use toml::de::{DeTable, DeValue};
 
 /// Largest config file accepted, in bytes (1 MiB).
 pub const MAX_CONFIG_BYTES: usize = 1024 * 1024;
+
+/// Most characters of a `[server.<name>]` name, all ASCII. It is in every
+/// tool name of the server, which a plan request repeats for each of its
+/// sites (#407).
+const MAX_SERVER_NAME: usize = 64;
 
 /// Most files a config may include.
 pub const MAX_INCLUDES: usize = 32;
@@ -76,6 +82,7 @@ const SERVER_KEYS: &[&str] = &[
     "trust_annotations",
     "timeout",
     "concurrency",
+    "listing_ttl_min",
 ];
 /// Bounds of `[server.<name>] concurrency` (CON-003, #18).
 const SERVER_CONCURRENCY_RANGE: (i64, i64) = (1, 256);
@@ -92,7 +99,7 @@ const RESERVED_HEADERS: &[&str] = &[
 /// case: the protobuf's `content-type`, and the HTTP client's framing.
 const TELEMETRY_RESERVED_HEADERS: &[&str] =
     &["content-type", "host", "content-length", "connection"];
-const EXPOSE_KEYS: &[&str] = &["mode", "direct", "code_only", "direct_only"];
+const EXPOSE_KEYS: &[&str] = &["mode", "direct", "code_only", "direct_only", "prompt"];
 /// `[expose] mode` (interface.md, "Modes"); `code` is the default.
 const EXPOSE_MODES: &[&str] = &["code", "passthrough", "hybrid"];
 const EXECUTE_KEYS: &[&str] = &["language", "tier", "limits", "output_store_mb", "pool_size"];
@@ -114,11 +121,21 @@ const OUTPUT_STORE_MB_MAX: i64 = 4096;
 pub(crate) const EXECUTE_LIMITS: &[(&str, i64)] = &[
     ("wall_ms", 600_000),
     ("cpu_ms", 600_000),
-    ("memory_mb", 4096),
+    // The script worker reads the same bound (#584).
+    ("memory_mb", callgate_proto::MAX_MEMORY_MB as i64),
     ("output_kb", 1024),
     ("recursion", 10_000),
 ];
 const EXECUTE_LIMITS_KEYS: &[&str] = &["wall_ms", "cpu_ms", "memory_mb", "output_kb", "recursion"];
+
+/// What a config that sets `cpu_ms` is told where nothing `holds` it (#601):
+/// CPU time is limited on Linux only (EXE-003; #603).
+fn cpu_limit_unheld(holds: bool) -> Option<&'static str> {
+    (!holds).then_some(
+        "`cpu_ms` in [execute.limits] has no effect on this platform: CPU time is limited on \
+         Linux only, and `wall_ms` is what stops a run here",
+    )
+}
 /// Keys that live elsewhere: where they are reported, the key, and where it
 /// belongs. Each setting has one home, so two copies cannot disagree.
 const MOVED_KEYS: &[(&str, &str, &str)] = &[(
@@ -231,6 +248,17 @@ const LISTING_TTL_MAX: DurationRule = DurationRule {
     max_ms: 7 * 24 * 60 * 60 * 1000,
     range: "1m to 7d",
     example: "listing_ttl_max = \"24h\"",
+};
+
+/// `[server.<name>] listing_ttl_min`: 1 second to 7 days, no `ms`, and at
+/// most `[limits] listing_ttl_max` (CON-005; the ruling on #490): the
+/// shortest a server's listing is kept, whatever its `ttlMs` says.
+const LISTING_TTL_MIN: DurationRule = DurationRule {
+    millis: false,
+    min_ms: 1000,
+    max_ms: 7 * 24 * 60 * 60 * 1000,
+    range: "1s to 7d",
+    example: "listing_ttl_min = \"10m\"",
 };
 
 /// `[limits] listing_ttl_max` when it is not set.
@@ -400,13 +428,22 @@ pub enum ConfigSource {
 ///
 /// A path given by the flag or the variable is used as given, whether or not
 /// it exists, so a typo is reported rather than skipped. `Err` lists the
-/// places looked at when no config was found.
+/// places looked at when no config was found. A place that cannot be looked
+/// at (a directory this user may not enter) is taken as the config's, so
+/// that reading it names the file and the system's error, rather than
+/// skipped as if nothing were there (#692).
 pub fn discover(flag: Option<&Path>) -> Result<(PathBuf, ConfigSource), Vec<PathBuf>> {
     discover_with(
         flag,
         &|name| std::env::var_os(name),
         Path::new("."),
-        &|path| path.is_file(),
+        &|path| match fs::metadata(path) {
+            Ok(found) => found.is_file(),
+            Err(error) => !matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ),
+        },
     )
 }
 
@@ -446,8 +483,11 @@ pub fn own_config_dir() -> Option<PathBuf> {
     user_config_dir(&|name| std::env::var_os(name)).map(|dir| dir.join("callgate"))
 }
 
-/// The user's config directory, as the platform defines it.
-fn user_config_dir(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+/// The user's config directory, as the platform defines it, with the
+/// environment `env`. Public for the tests of the `callgate` command, which
+/// place files where it looks (#601).
+#[doc(hidden)]
+pub fn user_config_dir(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
     let set = |name: &str| {
         env(name)
             .filter(|value| !value.is_empty())
@@ -607,8 +647,10 @@ pub fn parse_duration(text: &str) -> Option<Duration> {
 
 /// The user data directory: `%APPDATA%` (or the roaming profile under the
 /// home directory) on Windows, `~/Library/Application Support` on macOS, and
-/// `$XDG_DATA_HOME` or `~/.local/share` elsewhere.
-fn user_data_dir(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+/// `$XDG_DATA_HOME` or `~/.local/share` elsewhere. Public for the tests of
+/// the `callgate` command, as [`user_config_dir`] is.
+#[doc(hidden)]
+pub fn user_data_dir(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
     let set = |name: &str| {
         env(name)
             .filter(|value| !value.is_empty())
@@ -825,6 +867,8 @@ pub struct Loaded {
     pub trusted_servers: BTreeSet<String>,
     /// `[expose] mode`.
     pub expose: ExposeMode,
+    /// `[expose] prompt` (DX-004): what the model is told of code mode.
+    pub prompt: Prompt,
     /// `[journal]`.
     pub journal: JournalSettings,
     /// `[execute.limits]`: what is not set keeps the executor's default.
@@ -856,6 +900,9 @@ pub struct Loaded {
     /// `listing_ttl_max` in `[limits]`: the longest a server's listing is
     /// kept, `ttlMs` or not (CON-005).
     pub listing_ttl_max: Duration,
+    /// `listing_ttl_min` of each server that sets it, by name: its listing
+    /// is kept at least that long, whatever its `ttlMs` (CON-005, #490).
+    pub listing_ttl_min: BTreeMap<String, Duration>,
     /// `result_kb` in `[limits]`: most KiB of one direct or passthrough
     /// result the client gets (DAT-002); `None` keeps the default, 64.
     pub result_kb: Option<u64>,
@@ -1086,6 +1133,7 @@ pub fn effective(loaded: &Loaded) -> BTreeMap<String, String> {
         toml_array(&loaded.labels.declared(labels::Kind::Sink)),
     );
     map.insert("expose.mode".into(), toml_text(loaded.expose.as_str()));
+    map.insert("expose.prompt".into(), toml_text(loaded.prompt.as_str()));
     map.insert("policy.presets".into(), toml_array(&loaded.presets));
     map.insert("execute.language".into(), toml_text(&loaded.language));
     map.insert("execute.tier".into(), toml_text(&loaded.tier));
@@ -1326,6 +1374,7 @@ pub fn load_with(
     let mut uses_secrets = false;
     let mut servers = Vec::new();
     let mut trusted_servers = BTreeSet::new();
+    let mut listing_ttl_min = BTreeMap::new();
     if let Some(entries) = table(root, "server") {
         // A table iterates by key; the file's order is the order of the spans.
         let mut entries: Vec<_> = entries.iter().collect();
@@ -1375,6 +1424,9 @@ pub fn load_with(
             if let Some(timeout) = duration(entry, "timeout") {
                 server = server.timeout(timeout);
             }
+            if let Some(shortest) = duration(entry, "listing_ttl_min") {
+                listing_ttl_min.insert(name.clone(), shortest);
+            }
             if let Some(limit) = number(entry, "concurrency").and_then(|n| usize::try_from(n).ok())
             {
                 server = server.concurrency(limit);
@@ -1391,6 +1443,10 @@ pub fn load_with(
         Some("hybrid") => ExposeMode::Hybrid,
         _ => ExposeMode::Code,
     };
+    let prompt = table(root, "expose")
+        .and_then(|t| text(t, "prompt"))
+        .and_then(|name| Prompt::named(&name))
+        .unwrap_or_default();
     let calling_modes = {
         let expose = table(root, "expose");
         let patterns = |key: &str| expose.map(|t| strings(t, key)).unwrap_or_default();
@@ -1496,6 +1552,7 @@ pub fn load_with(
         labels,
         trusted_servers,
         expose,
+        prompt,
         journal,
         execute_limits,
         output_store_mb,
@@ -1513,6 +1570,7 @@ pub fn load_with(
         listing_ttl_max: table(root, "limits")
             .and_then(|t| duration(t, "listing_ttl_max"))
             .unwrap_or(DEFAULT_LISTING_TTL_MAX),
+        listing_ttl_min,
         result_kb: size_limit("result_kb"),
         run_results_mb: size_limit("run_results_mb"),
         secrets: secrets_settings(bytes),
@@ -1979,7 +2037,7 @@ impl Checker {
             included: Vec::new(),
         };
         if let Some(servers) = root.get("server") {
-            summary.servers = self.servers(servers);
+            summary.servers = self.servers(servers, Self::listing_ttl_max(root));
         }
         if let Some(value) = root.get("expose")
             && let Some(table) = self.table(value, "`expose`")
@@ -1993,6 +2051,12 @@ impl Checker {
                     Some(mode.span()),
                     format!("unknown mode `{text}` in [expose]"),
                     Some(format!("`mode` is {}", either(EXPOSE_MODES))),
+                );
+            }
+            if let Some(prompt) = table.get("prompt") {
+                self.prompt(
+                    prompt,
+                    table.get("mode").and_then(|mode| mode.get_ref().as_str()),
                 );
             }
             for key in ["direct", "code_only", "direct_only"] {
@@ -2303,29 +2367,127 @@ impl Checker {
         }
     }
 
+    /// `[expose] prompt` (DX-004): a variant this build takes. One that is
+    /// not measured is refused, except by a build for prompt rounds, which
+    /// warns; so does the key in a mode that lists no meta-tool.
+    fn prompt(&mut self, value: &Value<'_>, mode: Option<&str>) {
+        let Some(name) = self.string(value, "`prompt` in [expose]") else {
+            return;
+        };
+        let names = Prompt::ALL.map(Prompt::as_str);
+        let Some(prompt) = Prompt::named(name) else {
+            self.error(
+                Some(value.span()),
+                format!("unknown prompt `{name}` in [expose]"),
+                Some(format!("`prompt` is {}", either(&names))),
+            );
+            return;
+        };
+        let mut notes = Vec::new();
+        match prompt.taken(crate::prompts::TAKES_UNMEASURED) {
+            Ok(note) => notes.extend(note),
+            Err((message, hint)) => self.error(Some(value.span()), message, Some(hint)),
+        }
+        if mode == Some(ExposeMode::Passthrough.as_str()) {
+            notes.push(
+                "`prompt` in [expose] does nothing in `passthrough` mode, which lists none of \
+                 callgate's own tools"
+                    .to_owned(),
+            );
+        }
+        for message in notes {
+            let diagnostic = Diagnostic {
+                file: self.file.clone(),
+                position: Some(position(self.source.as_bytes(), value.span().start)),
+                message,
+                hint: None,
+            };
+            self.warnings.push((self.order, diagnostic));
+        }
+    }
+
     // --- sections ------------------------------------------------------------------
 
-    fn servers(&mut self, value: &Value<'_>) -> usize {
+    /// `[server.<name>] listing_ttl_min`: in its range, and not above
+    /// `[limits] listing_ttl_max`, the default when not set (`None`: that
+    /// one is not valid, and is reported where it is).
+    fn listing_ttl_min(&mut self, value: &Value<'_>, ctx: &str, listing_ttl_max: Option<u64>) {
+        self.bounded_duration(
+            value,
+            &format!("`listing_ttl_min` in {ctx}"),
+            &LISTING_TTL_MIN,
+        );
+        let shortest = value
+            .get_ref()
+            .as_str()
+            .and_then(|text| zero_or_duration_ms(text, &LISTING_TTL_MIN))
+            .filter(|ms| (LISTING_TTL_MIN.min_ms..=LISTING_TTL_MIN.max_ms).contains(ms));
+        if let (Some(shortest), Some(longest)) = (shortest, listing_ttl_max)
+            && shortest > longest
+        {
+            self.error(
+                Some(value.span()),
+                format!(
+                    "`listing_ttl_min` in {ctx} is longer than `listing_ttl_max` in [limits], \
+                     which is {}",
+                    toml_duration(Duration::from_millis(longest))
+                ),
+                Some("lower `listing_ttl_min`, or raise `listing_ttl_max`".into()),
+            );
+        }
+    }
+
+    /// `[limits] listing_ttl_max` of `root` in milliseconds, or its default;
+    /// `None` when it is set and not valid.
+    fn listing_ttl_max(root: &DeTable<'_>) -> Option<u64> {
+        let limits = root
+            .get("limits")
+            .and_then(|limits| limits.get_ref().as_table());
+        let Some(value) = limits.and_then(|limits| limits.get("listing_ttl_max")) else {
+            return u64::try_from(DEFAULT_LISTING_TTL_MAX.as_millis()).ok();
+        };
+        value
+            .get_ref()
+            .as_str()
+            .and_then(|text| zero_or_duration_ms(text, &LISTING_TTL_MAX))
+            .filter(|ms| (LISTING_TTL_MAX.min_ms..=LISTING_TTL_MAX.max_ms).contains(ms))
+    }
+
+    fn servers(&mut self, value: &Value<'_>, listing_ttl_max: Option<u64>) -> usize {
         let Some(servers) = self.table(value, "`server`") else {
             return 0;
         };
-        self.script_names(servers);
+        let refusals = self.script_names(servers);
         for (name, server) in servers.iter() {
             if is_name(name.get_ref()) {
                 self.server_names.push(name.get_ref().to_string());
             }
             let ctx = format!("[server.{}]", name.get_ref());
-            if !is_name(name.get_ref()) {
-                self.error(
+            let own = refusals
+                .get(name.get_ref() as &str)
+                .and_then(|refused| {
+                    refused
+                        .iter()
+                        .find(|r| !matches!(r, ServerNameRefusal::SameIdentifier { .. }))
+                })
+                .cloned();
+            match own {
+                Some(ServerNameRefusal::Characters) => self.error(
                     Some(name.span()),
                     format!("invalid server name `{}`", name.get_ref()),
                     Some("server names use letters, digits, `_` and `-`".into()),
-                );
-            } else if name.get_ref().contains(PASSTHROUGH_SEPARATOR) {
+                ),
+                Some(ServerNameRefusal::TooLong) => self.error(
+                    Some(name.span()),
+                    format!(
+                        "server name `{}` is longer than {MAX_SERVER_NAME} characters",
+                        name.get_ref()
+                    ),
+                    Some("rename the server: its name is in every tool name it has".into()),
+                ),
                 // Passthrough names tools `<server>__<tool>` and splits at the
-                // first `__`; refused in every mode, so that switching the
-                // mode never changes what a config means (#74).
-                self.error(
+                // first `__`.
+                Some(ServerNameRefusal::Separator) => self.error(
                     Some(name.span()),
                     format!(
                         "server name `{}` contains `{PASSTHROUGH_SEPARATOR}`, which passthrough \
@@ -2333,19 +2495,16 @@ impl Checker {
                         name.get_ref()
                     ),
                     Some("rename the server, for example with a single `_` or a `-`".into()),
-                );
-            } else if let Some((module, what)) = RESERVED_MODULES
-                .iter()
-                .find(|(module, _)| callgate_proto::python::identifier(name.get_ref()) == *module)
-            {
-                self.error(
+                ),
+                Some(ServerNameRefusal::Reserved { module, what }) => self.error(
                     Some(name.span()),
                     format!(
                         "server name `{}` is reserved: in scripts, `{module}` is {what}",
                         name.get_ref()
                     ),
                     Some("rename the server".into()),
-                );
+                ),
+                Some(ServerNameRefusal::SameIdentifier { .. }) | None => {}
             }
             let Some(table) = self.table(server, &format!("`server.{}`", name.get_ref())) else {
                 continue;
@@ -2395,6 +2554,9 @@ impl Checker {
             }
             if let Some(timeout) = table.get("timeout") {
                 self.bounded_duration(timeout, &format!("`timeout` in {ctx}"), &SERVER_TIMEOUT);
+            }
+            if let Some(shortest) = table.get("listing_ttl_min") {
+                self.listing_ttl_min(shortest, &ctx, listing_ttl_max);
             }
             if let Some(concurrency) = table.get("concurrency") {
                 let (min, max) = SERVER_CONCURRENCY_RANGE;
@@ -2871,38 +3033,52 @@ impl Checker {
                     self.bounded(v, &format!("`{key}` in [execute.limits]"), 1, *max);
                 }
             }
+            if let Some(v) = limits.get("cpu_ms")
+                && let Some(message) = cpu_limit_unheld(cfg!(target_os = "linux"))
+            {
+                let diagnostic = Diagnostic {
+                    file: self.file.clone(),
+                    position: Some(position(self.source.as_bytes(), v.span().start)),
+                    message: message.into(),
+                    hint: Some("set `wall_ms`, which bounds a run on every platform".into()),
+                };
+                self.warnings.push((self.order, diagnostic));
+            }
         }
     }
 
-    /// Scripts name each server by its Python identifier (interface.md,
-    /// "Naming"), so two servers with the same identifier (`a-b` and `a_b`)
-    /// are refused in every mode, as `__` is: one could not be called. The
-    /// later one, in file order, is reported, naming both.
-    fn script_names(&mut self, servers: &DeTable<'_>) {
-        let mut names: Vec<_> = servers
-            .iter()
-            .map(|(name, _)| name)
-            .filter(|name| is_name(name.get_ref()))
-            .collect();
+    /// The servers' names checked by [`server_name_refusals`], in file
+    /// order, and each name's refusals. Scripts name each server by its
+    /// Python identifier (interface.md, "Naming"), so two servers with the
+    /// same identifier (`a-b` and `a_b`) are refused in every mode, as `__`
+    /// is: one could not be called. The later one, in file order, is
+    /// reported here, naming both; a name's own fault is reported by
+    /// [`Checker::servers`].
+    fn script_names(&mut self, servers: &DeTable<'_>) -> HashMap<String, Vec<ServerNameRefusal>> {
+        let mut names: Vec<_> = servers.iter().map(|(name, _)| name).collect();
         names.sort_by_key(|name| name.span().start);
-        let mut seen: HashMap<String, String> = HashMap::new();
-        for name in names {
-            let identifier = callgate_proto::python::identifier(name.get_ref());
-            match seen.get(&identifier) {
-                Some(first) => self.error(
-                    Some(name.span()),
-                    format!(
-                        "servers `{first}` and `{}` are both `{identifier}` in scripts, so one \
-                         of them could not be called",
-                        name.get_ref()
-                    ),
-                    Some("rename one of them".into()),
-                ),
-                None => {
-                    seen.insert(identifier, name.get_ref().to_string());
+        let texts: Vec<&str> = names.iter().map(|name| name.get_ref() as &str).collect();
+        let refusals = server_name_refusals(&texts);
+        for (name, refused) in names.iter().zip(&refusals) {
+            for refusal in refused {
+                if let ServerNameRefusal::SameIdentifier { first, identifier } = refusal {
+                    self.error(
+                        Some(name.span()),
+                        format!(
+                            "servers `{first}` and `{}` are both `{identifier}` in scripts, so \
+                             one of them could not be called",
+                            name.get_ref()
+                        ),
+                        Some("rename one of them".into()),
+                    );
                 }
             }
         }
+        texts
+            .into_iter()
+            .map(str::to_string)
+            .zip(refusals)
+            .collect()
     }
 
     /// `[[label]]` entries (gate.md, "Where labels come from"): `tools` and `add`
@@ -4247,6 +4423,81 @@ fn is_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
 }
 
+/// Why the config refuses a server's name (interface.md, "Naming").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerNameRefusal {
+    /// Empty, or a character other than a letter, a digit, `_` or `-`.
+    Characters,
+    /// Longer than 64 characters (`MAX_SERVER_NAME`).
+    TooLong,
+    /// It holds `__`, which passthrough puts between a server and its tool:
+    /// refused in every mode, so that switching the mode never changes what
+    /// a config means (#74).
+    Separator,
+    /// Its identifier in scripts is one of callgate's own modules.
+    Reserved {
+        /// The module.
+        module: &'static str,
+        /// What the module is, as the message says it.
+        what: &'static str,
+    },
+    /// An earlier server has the same identifier in scripts (`a-b` and
+    /// `a_b`), so one of them could not be called.
+    SameIdentifier {
+        /// The earlier server's name.
+        first: String,
+        /// The identifier both have.
+        identifier: String,
+    },
+}
+
+/// What the config refuses of `names`, the servers' names in file order:
+/// for each name, why, in the order the config reports it (an earlier
+/// server with the same identifier, then the name's own fault, the first of
+/// [`ServerNameRefusal::Characters`], [`ServerNameRefusal::TooLong`],
+/// [`ServerNameRefusal::Separator`] and [`ServerNameRefusal::Reserved`]);
+/// empty for a name it takes. The config's check of server names, and the
+/// one `fuzz/fuzz_targets/stub_sections.rs` uses to leave out what `serve`
+/// refuses, so the two cannot differ (H11 of the Phase 2 gate, 8179914587
+/// on #206).
+pub fn server_name_refusals(names: &[&str]) -> Vec<Vec<ServerNameRefusal>> {
+    let mut seen: HashMap<String, &str> = HashMap::new();
+    names
+        .iter()
+        .map(|&name| {
+            let mut refused = Vec::new();
+            // Scripts name each server by its Python identifier: two with
+            // the same one are refused in every mode, as `__` is.
+            if is_name(name) {
+                let identifier = callgate_proto::python::identifier(name);
+                match seen.get(&identifier) {
+                    Some(first) => refused.push(ServerNameRefusal::SameIdentifier {
+                        first: (*first).to_string(),
+                        identifier,
+                    }),
+                    None => {
+                        seen.insert(identifier, name);
+                    }
+                }
+            }
+            let own = if !is_name(name) {
+                Some(ServerNameRefusal::Characters)
+            } else if name.len() > MAX_SERVER_NAME {
+                Some(ServerNameRefusal::TooLong)
+            } else if name.contains(PASSTHROUGH_SEPARATOR) {
+                Some(ServerNameRefusal::Separator)
+            } else {
+                RESERVED_MODULES
+                    .iter()
+                    .find(|(module, _)| callgate_proto::python::identifier(name) == *module)
+                    .map(|&(module, what)| ServerNameRefusal::Reserved { module, what })
+            };
+            refused.extend(own);
+            refused
+        })
+        .collect()
+}
+
 /// An HTTP header name: a non-empty token (RFC 9110, section 5.6.2).
 fn is_http_token(name: &str) -> bool {
     !name.is_empty()
@@ -4956,6 +5207,32 @@ mod tests {
         }
     }
 
+    /// #601: a limit that a config sets and that does nothing on this platform
+    /// is said once, at its line; on Linux it holds, and nothing is said.
+    #[test]
+    fn exe_003_check_warns_for_a_cpu_limit_that_nothing_holds() {
+        let warnings = |limits: &str| {
+            let text = format!("version = 1\n\n[execute.limits]\n{limits}\n");
+            check(Path::new("callgate.toml"), text.as_bytes())
+                .expect("valid")
+                .warnings
+        };
+        assert_eq!(warnings("wall_ms = 1000"), []);
+        let found = warnings("cpu_ms = 1000");
+        if cfg!(target_os = "linux") {
+            assert_eq!(found, []);
+        } else {
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert_eq!(found[0].position.map(|p| p.line), Some(4), "{found:?}");
+        }
+        assert_eq!(cpu_limit_unheld(true), None);
+        let said = cpu_limit_unheld(false).expect("a warning");
+        assert!(
+            said.contains("cpu_ms") && said.contains("wall_ms"),
+            "{said}"
+        );
+    }
+
     /// R2 on #207: no default gives a custom label, so `check` warns when an
     /// allow rule reads one negated. A built-in label (which the pessimistic
     /// default covers), a deny rule, or a label read as present gives no
@@ -5343,6 +5620,123 @@ verdict = "allow"
         }
         let single = "version = 1\n\n[server.a_b]\ncommand = \"x\"\n";
         assert!(check(Path::new("callgate.toml"), single.as_bytes()).is_ok());
+    }
+
+    /// `server_name_refusals` is the config's check of server names, name by
+    /// name: what the `stub_sections` fuzz target leaves out is exactly what
+    /// `check` refuses, for each of the refusals (`__`, a reserved module,
+    /// one identifier for two servers, and the name's characters and
+    /// length), in the order of the names in the file, and of a name's
+    /// refusals (`a__b`, after `a--b`, has two). The first three names are
+    /// the target's seed `one_identifier_two_servers` (H11 of the Phase 2
+    /// gate, 8179914587 on #206; 8182336143 on #744).
+    #[test]
+    fn tru_003_server_name_refusals_are_the_configs_refusals_name_by_name() {
+        use ServerNameRefusal as R;
+        let long = "x".repeat(MAX_SERVER_NAME + 1);
+        let cases: Vec<(&str, Vec<R>, Vec<&str>)> = vec![
+            (
+                "2epobug__",
+                vec![R::Separator],
+                vec!["`2epobug__` contains `__`"],
+            ),
+            ("from", vec![], vec![]),
+            (
+                "from_",
+                vec![R::SameIdentifier {
+                    first: "from".into(),
+                    identifier: "from_".into(),
+                }],
+                vec!["servers `from` and `from_` are both `from_`"],
+            ),
+            (
+                "tools",
+                vec![R::Reserved {
+                    module: "tools",
+                    what: RESERVED_MODULES[1].1,
+                }],
+                vec!["server name `tools` is reserved"],
+            ),
+            (
+                "callgate",
+                vec![R::Reserved {
+                    module: "callgate",
+                    what: RESERVED_MODULES[0].1,
+                }],
+                vec!["server name `callgate` is reserved"],
+            ),
+            ("a-b", vec![], vec![]),
+            (
+                "a_b",
+                vec![R::SameIdentifier {
+                    first: "a-b".into(),
+                    identifier: "a_b".into(),
+                }],
+                vec!["servers `a-b` and `a_b` are both `a_b`"],
+            ),
+            ("a--b", vec![], vec![]),
+            (
+                "a__b",
+                vec![
+                    R::SameIdentifier {
+                        first: "a--b".into(),
+                        identifier: "a__b".into(),
+                    },
+                    R::Separator,
+                ],
+                vec![
+                    "servers `a--b` and `a__b` are both `a__b`",
+                    "`a__b` contains `__`",
+                ],
+            ),
+            (
+                &long,
+                vec![R::TooLong],
+                vec!["is longer than 64 characters"],
+            ),
+            (
+                "bad.name",
+                vec![R::Characters],
+                vec!["invalid server name `bad.name`"],
+            ),
+            ("ok", vec![], vec![]),
+        ];
+        let names: Vec<&str> = cases.iter().map(|(name, _, _)| *name).collect();
+        let expected: Vec<Vec<R>> = cases
+            .iter()
+            .map(|(_, refused, _)| refused.clone())
+            .collect();
+        assert_eq!(server_name_refusals(&names), expected);
+        // The config, its servers in the same order, refuses those names
+        // with those reasons, in that order, and nothing else.
+        let mut text = String::from("version = 1\n");
+        for name in &names {
+            text.push_str(&format!("\n[server.{name:?}]\ncommand = \"x\"\n"));
+        }
+        let found = problems(&text);
+        let messages: Vec<&str> = cases
+            .iter()
+            .flat_map(|(_, _, messages)| messages.iter().copied())
+            .collect();
+        assert_eq!(found.len(), messages.len(), "{found:?}");
+        for (found, message) in found.iter().zip(&messages) {
+            assert!(found.contains(message), "{message}: {found}");
+        }
+        // Each name the check takes loads.
+        let taken: Vec<&str> = names
+            .iter()
+            .zip(&expected)
+            .filter(|(_, refused)| refused.is_empty())
+            .map(|(name, _)| *name)
+            .collect();
+        let mut text = String::from("version = 1\n");
+        for name in &taken {
+            text.push_str(&format!("\n[server.{name:?}]\ncommand = \"x\"\n"));
+        }
+        assert!(
+            check(Path::new("callgate.toml"), text.as_bytes()).is_ok(),
+            "{taken:?}"
+        );
     }
 
     #[test]

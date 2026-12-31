@@ -27,7 +27,7 @@ use crate::dispatcher::invalid_config;
 use crate::error::{DispatchError, bounded, init_error, quoted, unavailable};
 use crate::group::ProcessGroup;
 use crate::line::Oversized;
-use crate::probe::{Probe, patience};
+use crate::probe::Probe;
 use crate::progress::{Routes, Watched};
 use crate::server::{ServerConfig, Transport};
 use crate::stderr::LineRedactor;
@@ -270,13 +270,11 @@ impl Server {
             Arc::clone(&oversized),
             Arc::clone(&self.epoch),
         );
+        // Past it, the server is unavailable (#477): it did not answer within
+        // its `timeout`. The code `timeout` is a call's.
         let started = match tokio::time::timeout(limit, connecting).await {
             Ok(started) => started,
-            Err(_) => Err(DispatchError::new(
-                "timeout",
-                Some(self.name()),
-                format!("it did not finish starting within {} ms", limit.as_millis()),
-            )),
+            Err(_) => Err(DispatchError::start_timed_out(self.name(), limit)),
         };
         match started {
             Ok((client, group)) => {
@@ -349,6 +347,22 @@ impl Server {
         };
         self.stop_if(generation, &reason).await;
         Health::Unhealthy { reason }
+    }
+
+    /// A health check that did not end with an answer (it panicked, #385
+    /// row 10b) counts as failed: the current connection stops, and the
+    /// next lease starts the server again.
+    pub(crate) async fn check_failed(&self, reason: &str) {
+        let generation = {
+            let state = self.state.lock().await;
+            state
+                .connection
+                .as_ref()
+                .map(|connection| connection.generation)
+        };
+        if let Some(generation) = generation {
+            self.stop_if(generation, reason).await;
+        }
     }
 
     /// Closes connection `generation`, if it is still the current one.
@@ -521,19 +535,13 @@ async fn connect(
             // not lost to it. The patience leaves a server that ignores the
             // probe its fallback within the timeout, which bounds the whole
             // start (#300).
-            let config_for_client = client_config();
-            let mut probe = Probe::new(transport);
-            probe
-                .warm(&config_for_client, patience(config.timeout))
-                .await;
-            let transport = Watched {
+            crate::probe::start(transport, config.timeout, |probe| Watched {
                 inner: probe,
-                routes,
-                epoch,
-            };
-            config_for_client
-                .serve_with_lifecycle(transport, lifecycle())
-                .await
+                routes: Arc::clone(&routes),
+                epoch: Arc::clone(&epoch),
+            })
+            .await
+            .map_err(|error| *error)
         }
         Transport::Http { url, auth, headers } => {
             let mut transport_config = StreamableHttpClientTransportConfig::with_uri(url.as_str());
@@ -559,7 +567,7 @@ async fn connect(
             let refused = Arc::new(crate::http::Refused::default());
             let client = crate::http::BoundedHttp::new(
                 name,
-                oversized,
+                Arc::clone(&oversized),
                 config.lists.clone(),
                 Arc::clone(&refused),
             )
@@ -567,6 +575,9 @@ async fn connect(
                 unavailable(name, format!("could not set up the HTTP client: {error}"))
             })?;
             let transport = StreamableHttpClientTransport::with_client(client, transport_config);
+            // TRU-003 (#742): each message is checked once rmcp has parsed
+            // it, the JSON bodies and the SSE events alike.
+            let transport = crate::line::CheckedAfterParse::new(transport, name, oversized);
             // A slow server's late answer to the `server/discover` probe
             // is dropped once rmcp falls back to `initialize` (#295).
             // A late answer to a given-up probe is dropped (#295).

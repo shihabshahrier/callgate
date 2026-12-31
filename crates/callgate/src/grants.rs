@@ -24,7 +24,7 @@ use crate::config::Loaded;
 /// and what to say.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrantsError {
-    /// `journal_missing`, `unknown_grant` or `io_error`.
+    /// `journal_missing`, `unknown_grant`, `store_newer` or `io_error`.
     pub code: &'static str,
     /// What is wrong.
     pub message: String,
@@ -75,7 +75,7 @@ async fn store(loaded: &Loaded) -> Result<Arc<SqliteStore>, GrantsError> {
         .map(Arc::new)
         .map_err(|error| {
             GrantsError::new(
-                "io_error",
+                crate::runs::open_code(&error),
                 format!("cannot open the journal at {}: {error}", path.display()),
             )
         })
@@ -200,6 +200,7 @@ pub async fn revoke(loaded: &Loaded, grant_id: &str) -> Result<Revoked, GrantsEr
             at_ms: now,
         })
         .await;
+    // This command's own journal holds this one record.
     journal.flush().await.map_err(|error| {
         GrantsError::new(
             "io_error",

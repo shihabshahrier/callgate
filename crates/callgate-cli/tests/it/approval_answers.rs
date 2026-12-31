@@ -57,6 +57,10 @@ async fn app_005_a_grant_constrains_by_key_whatever_value_it_echoes() {
         "a key not offered: {body}"
     );
     assert_eq!(setup.received("refund"), 0);
+    // A refund the refused answer let go could still be on its way, so the
+    // count above may pass without proving it (#555): the refund must come
+    // after a marker made before the next answer, checked once it answered.
+    let marked = setup.marker(&client).await;
 
     let other_value = json!({"id": id, "answer": "grant", "item": 1, "scope": "conversation",
                              "constraints": {"order": "o-2"}});
@@ -64,6 +68,11 @@ async fn app_005_a_grant_constrains_by_key_whatever_value_it_echoes() {
     assert_eq!(status, 204, "an offered key with another value: {body}");
     assert_eq!(text(&call.await.expect("task")), "refunded");
     assert_eq!(setup.received("refund"), 1);
+    assert!(
+        setup.positions("refund").iter().all(|&at| at > marked),
+        "the refund reached svc on the refused answer: {:?}, the marker at {marked}",
+        setup.positions("refund")
+    );
     stop(child, client).await;
 }
 
@@ -197,6 +206,9 @@ async fn app_005_an_answer_with_a_repeated_key_is_refused() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_005_a_redacted_argument_never_reaches_an_approver() {
+    // A word, never digits: the watch line and the journal hold clock values
+    // and ids, which can hold any six digits by chance (#710).
+    const ORDER: &str = "order-kept-out-of-sight";
     // `[journal] redact` names `args.order`. The approver sees `[redacted]`
     // in the MCP message and in `watch --json`'s line, which binds the item
     // by `args_mac`, never by a plain hash of the value; the call is still
@@ -216,7 +228,7 @@ async fn app_005_a_redacted_argument_never_reaches_an_approver() {
     let mut watch = setup.watch(&["--json"]);
     let mut lines = tokio::io::BufReader::new(watch.stdout.take().expect("stdout")).lines();
     let call = CallToolRequestParams::new("call_tool").with_arguments(object(
-        json!({"tool": "svc.refund", "arguments": {"order": "492817"}}),
+        json!({"tool": "svc.refund", "arguments": {"order": ORDER}}),
     ));
     let asked = input_required(once(&client, call.clone()).await);
     let shown = serde_json::to_string(&asked).expect("json");
@@ -225,8 +237,8 @@ async fn app_005_a_redacted_argument_never_reaches_an_approver() {
         .expect("a request in time")
         .expect("read")
         .expect("watch printed a line");
-    assert!(!shown.contains("492817"), "the MCP request: {shown}");
-    assert!(!line.contains("492817"), "watch --json: {line}");
+    assert!(!shown.contains(ORDER), "the MCP request: {shown}");
+    assert!(!line.contains(ORDER), "watch --json: {line}");
     assert!(
         line.contains("args_mac") && !line.contains("args_hash"),
         "{line}"
@@ -238,7 +250,10 @@ async fn app_005_a_redacted_argument_never_reaches_an_approver() {
     let _ = watch.wait().await;
     stop(child, client).await;
     assert!(
-        !setup.journal_bytes().windows(6).any(|w| w == b"492817"),
+        !setup
+            .journal_bytes()
+            .windows(ORDER.len())
+            .any(|w| w == ORDER.as_bytes()),
         "the redacted value is in the store"
     );
 }

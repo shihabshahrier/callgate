@@ -6,6 +6,8 @@ mod dispatch;
 mod headers;
 mod listing_hints;
 mod manager;
+mod number_key;
+mod parsed_refusal;
 mod reaping;
 mod repeated_keys;
 mod support;

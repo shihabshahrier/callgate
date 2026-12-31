@@ -69,6 +69,10 @@ const WITHIN: Duration = Duration::from_secs(60);
 /// The WAL's bound B (data.md, #378).
 const WAL_BOUND: u64 = 64 << 20;
 
+/// B for a test that takes the WAL past it and is not about its size
+/// ([`Setup::small_bound`], #488): 4 blobs, not 16.
+const SMALL_BOUND: u64 = WAL_BOUND / 4;
+
 /// What `svc.blob` answers: 4 MiB of text.
 const BLOB: u64 = 4 << 20;
 
@@ -83,6 +87,8 @@ const MAC_KEY: &str = "anJuLTAwNC1qb3VybmFsLW1hYy1rZXktZm9yLXRlc3Q=";
 struct Setup {
     dir: tempfile::TempDir,
     _svc: StdioMock,
+    /// B as its `serve` has it, when not the product's.
+    bound: Option<u64>,
 }
 
 /// A running `serve --stdio --json`, its log in a file of its own.
@@ -128,7 +134,23 @@ impl Setup {
             svc.args(),
         );
         callgate_testkit::home::write_config(&dir.path().join("callgate.toml"), &config);
-        Setup { dir, _svc: svc }
+        Setup {
+            dir,
+            _svc: svc,
+            bound: None,
+        }
+    }
+
+    /// A project whose `serve` has B at [`SMALL_BOUND`], and R and the
+    /// `-wal` file's limit a quarter of the product's too
+    /// (`CALLGATE_TEST_WAL_BOUND`, test-hooks builds only): its WAL passes
+    /// B after a few writes, so the test does not wait for 64 MiB of them
+    /// on a loaded machine (#488).
+    fn small_bound() -> Setup {
+        Setup {
+            bound: Some(SMALL_BOUND),
+            ..Setup::new()
+        }
     }
 
     fn path(&self) -> &Path {
@@ -166,6 +188,9 @@ impl Setup {
         if !stages.is_empty() {
             let hook = format!("hold:{}:{}", stages.join(","), self.holds().display());
             command.env("CALLGATE_TEST_STORE", hook);
+        }
+        if let Some(bound) = self.bound {
+            command.env("CALLGATE_TEST_WAL_BOUND", bound.to_string());
         }
         let mut child = command.spawn().expect("start callgate serve");
         let transport =
@@ -1027,7 +1052,7 @@ async fn jrn_001_a_close_whose_restart_a_reader_blocks_counts_the_close_and_no_r
 /// checkpoint is counted; no restart is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jrn_001_a_case_2_restart_a_reader_blocks_counts_the_checkpoint_and_no_restart() {
-    let setup = Setup::new();
+    let setup = Setup::small_bound();
     let serve = setup.serve("serve", &["trigger", "bound_checkpoint"]).await;
     note(&serve.client).await;
     setup.held("trigger").await;
@@ -1038,7 +1063,7 @@ async fn jrn_001_a_case_2_restart_a_reader_blocks_counts_the_checkpoint_and_no_r
     let mut writes = Box::pin(async {
         let mut scripts = 0;
         loop {
-            if wal_in_use(&setup.wal()) <= WAL_BOUND {
+            if wal_in_use(&setup.wal()) <= SMALL_BOUND {
                 script(&serve.client, "blob", 1).await;
                 scripts += 1;
                 assert!(scripts < 64, "the WAL never passed B");
@@ -1259,7 +1284,7 @@ async fn jrn_001_a_close_with_no_reader_counts_the_close_and_its_restart() {
 /// connections, so the checkpoint sequence reads 1 after each.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jrn_001_a_case_2_with_no_reader_counts_the_checkpoint_and_its_restart() {
-    let setup = Setup::new();
+    let setup = Setup::small_bound();
     let serve = setup.serve("serve", &["trigger", "bound_job"]).await;
     note(&serve.client).await;
     setup.held("trigger").await;
@@ -1268,7 +1293,7 @@ async fn jrn_001_a_case_2_with_no_reader_counts_the_checkpoint_and_its_restart()
     let mut writes = Box::pin(async {
         let mut scripts = 0;
         while !stop_writing.load(std::sync::atomic::Ordering::SeqCst) {
-            if wal_in_use(&setup.wal()) <= WAL_BOUND {
+            if wal_in_use(&setup.wal()) <= SMALL_BOUND {
                 script(&serve.client, "blob", 1).await;
                 scripts += 1;
                 assert!(scripts < 64, "the WAL never passed B");
@@ -1973,7 +1998,7 @@ async fn jrn_001_a_close_a_reader_keeps_from_finishing_waits_a_quiet_interval_to
 /// armed again: a reader that holds it past B again is warned about again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jrn_001_a_reader_holding_the_wal_past_b_is_warned_about_once_until_it_restarts() {
-    let setup = Setup::new();
+    let setup = Setup::small_bound();
     let serve = setup.serve("serve", &[]).await;
     note(&serve.client).await;
 
@@ -1985,8 +2010,8 @@ async fn jrn_001_a_reader_holding_the_wal_past_b_is_warned_about_once_until_it_r
             .await
             .expect("a snapshot");
         let mut scripts = 0;
-        while wal_in_use(&setup.wal()) <= WAL_BOUND + 4 * BLOB {
-            script(&serve.client, "blob", 2).await;
+        while wal_in_use(&setup.wal()) <= SMALL_BOUND + 4 * BLOB {
+            script(&serve.client, "blob", 1).await;
             scripts += 1;
             assert!(scripts < 64, "round {round}: the WAL never passed B");
         }
@@ -1996,13 +2021,13 @@ async fn jrn_001_a_reader_holding_the_wal_past_b_is_warned_about_once_until_it_r
         let warned = reader_warnings(&serve, round, &format!("round {round}")).await;
         let bytes = field(&warned[round - 1], "wal_bytes").and_then(Value::as_u64);
         assert!(
-            bytes.is_some_and(|b| b > WAL_BOUND),
+            bytes.is_some_and(|b| b > SMALL_BOUND),
             "round {round}: the warning names the WAL's size past B: {warned:?}"
         );
         // More writes past B, and two quiet intervals of the task's
         // checkpoints after them, warn no more. (A negative window: it can
         // only pass falsely.)
-        script(&serve.client, "blob", 2).await;
+        script(&serve.client, "blob", 1).await;
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert_eq!(
             serve.warnings("reader").len(),
@@ -2015,7 +2040,7 @@ async fn jrn_001_a_reader_holding_the_wal_past_b_is_warned_about_once_until_it_r
         pool.close().await;
         restarted(&setup, before, Some(&serve.client), "the reader let go").await;
         let deadline = Instant::now() + WITHIN;
-        while wal_in_use(&setup.wal()) >= WAL_BOUND {
+        while wal_in_use(&setup.wal()) >= SMALL_BOUND {
             assert!(
                 Instant::now() < deadline,
                 "round {round}: the WAL stays past B"
@@ -2365,8 +2390,9 @@ async fn jrn_001_a_serve_killed_around_a_checkpoint_loses_no_record(#[case] kill
         Kill::InsideACheckpoint => 4,
         _ => 0,
     };
-    if blobs > 0 {
-        script(&serve.client, "blob", blobs).await;
+    // One script a blob: each is a call of its own under `LIMIT` (#488).
+    for _ in 0..blobs {
+        script(&serve.client, "blob", 1).await;
     }
     for _ in 0..3 {
         note(&serve.client).await;
@@ -2394,7 +2420,7 @@ async fn jrn_001_a_serve_killed_around_a_checkpoint_loses_no_record(#[case] kill
     assert_eq!(decisions(&setup.journal(), "note").await, 3, "{after}");
     assert_eq!(
         decisions(&setup.journal(), "blob").await,
-        i64::try_from(blobs).expect("a count"),
+        i64::from(blobs),
         "{after}"
     );
 
@@ -3216,13 +3242,13 @@ async fn jrn_001_calls_are_answered_while_the_task_is_held_right_after_its_passi
 /// (#461). The test is about who restarts the WAL, not about the 2 s.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jrn_001_a_reader_that_lets_go_past_b_leaves_the_checkpoint_to_the_live_task() {
-    let setup = Setup::new();
+    let setup = Setup::small_bound();
     let serve = setup.serve("serve", &["task_late"]).await;
     note(&serve.client).await;
     let (pool, snapshot) = snapshot(&setup.journal()).await;
     let mut scripts = 0;
-    while wal_in_use(&setup.wal()) <= WAL_BOUND + 4 * BLOB {
-        script(&serve.client, "blob", 2).await;
+    while wal_in_use(&setup.wal()) <= SMALL_BOUND + 4 * BLOB {
+        script(&serve.client, "blob", 1).await;
         scripts += 1;
         assert!(scripts < 64, "the WAL never passed B");
     }

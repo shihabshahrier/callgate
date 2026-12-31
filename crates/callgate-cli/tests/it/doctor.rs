@@ -25,7 +25,7 @@ use callgate_testkit::stdio::{Scenario, StdioMock};
 use callgate_testkit::{HttpServer, MockServer, MockTool, Response};
 use serde_json::{Value, json};
 
-use crate::support::{Run, callgate_with_env};
+use crate::support::{Run, callgate_with_env, own_config_dir};
 
 const TOKEN: &str = "tok-CANARY-doctor-58a2";
 /// The journal MAC key, 32 bytes as base64, which `serve` needs with the
@@ -130,7 +130,7 @@ impl Setup {
     /// project shares its directory, which `doctor` warns of (the ruling
     /// on #309).
     fn healthy_default(&self) {
-        let path = self.home.path().join(".config/callgate/callgate.toml");
+        let path = own_config_dir(self.home.path()).join("callgate.toml");
         std::fs::create_dir_all(path.parent().expect("a directory")).expect("the directory");
         self.config_at(
             &path,
@@ -315,9 +315,12 @@ fn without_the_sandbox_line(text: &str) -> String {
     out
 }
 
-/// `text` with timings, the mock's port and the test's directories replaced.
+/// `text` with timings, the mock's port and the test's directories replaced;
+/// callgate's own config directory is written as Linux has it.
 fn normalize(text: &str, setup: &Setup) -> String {
+    let own_config = own_config_dir(setup.home.path()).display().to_string();
     let mut out = text
+        .replace(&own_config, "[HOME]/.config/callgate")
         .replace(&setup.home.path().display().to_string(), "[HOME]")
         .replace(setup.http.url(), "[WEB]")
         .replace(&setup.stdio.program().display().to_string(), "[SVC]");
@@ -1688,7 +1691,7 @@ async fn dx_005_a_secrets_backend_that_hangs_stops_at_the_timeout() {
     }
     let started = Instant::now();
     let run = crate::support::run_with_env(
-        assert_cmd::Command::new(env!("CARGO_BIN_EXE_callgate")).args([
+        std::process::Command::new(env!("CARGO_BIN_EXE_callgate")).args([
             "doctor",
             "--json",
             "--timeout",
@@ -1842,7 +1845,7 @@ async fn dx_005_each_keychain_secret_is_read_once() {
         })
     };
     let run = crate::support::run_with_env(
-        assert_cmd::Command::new(env!("CARGO_BIN_EXE_callgate")).args([
+        std::process::Command::new(env!("CARGO_BIN_EXE_callgate")).args([
             "doctor",
             "--json",
             "--timeout",
@@ -2193,7 +2196,7 @@ async fn gat_006_doctor_takes_a_preset_without_a_warning() {
     // Where `callgate init` puts it, callgate's own config directory: one
     // beside the project shares its directory, which `doctor` warns of
     // (the ruling on #309), as `healthy_default` does.
-    let path = setup.home.path().join(".config/callgate/callgate.toml");
+    let path = own_config_dir(setup.home.path()).join("callgate.toml");
     std::fs::create_dir_all(path.parent().expect("a directory")).expect("the directory");
     setup.config_at(
         &path,
@@ -2217,4 +2220,721 @@ async fn gat_006_doctor_takes_a_preset_without_a_warning() {
             .is_some_and(|m| m.contains("no-trifecta")),
         "the preset is not named: {policy}"
     );
+}
+
+/// EXE-005 (C1 of the architect's review of #251): `doctor` starts the
+/// type checker as `serve` starts it and checks a trivial script with it,
+/// in the sandbox check. Its path and the time it took are in the
+/// details. One that does not start leaves every script unchecked (they
+/// still run, and the gate still checks every call), so the sandbox check
+/// warns, naming why, with the fix.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_005_doctor_starts_the_type_checker_as_serve_does() {
+    let setup = Setup::new().await;
+    setup.healthy();
+    setup.wired();
+    let (run, checks) = setup.report(&[]);
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    let sandbox = check(&checks, "sandbox");
+    assert_eq!(sandbox["status"], "ok", "{sandbox}");
+    assert!(
+        sandbox["details"]["type_checker"]
+            .as_str()
+            .is_some_and(|path| path.ends_with("callgate-typecheck")),
+        "the type checker's path is not in the details: {sandbox}"
+    );
+    assert!(
+        sandbox["details"]["type_check_ms"].is_u64(),
+        "the type check's time is not in the details: {sandbox}"
+    );
+
+    // One that exits at once: a warning, with why and the fix.
+    let broken = setup.project.path().join("broken-typecheck");
+    std::fs::write(&broken, "#!/bin/sh\nexit 1\n").expect("script");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let (run, checks) = setup.report(&[("CALLGATE_TYPECHECK", &broken.display().to_string())]);
+    assert_eq!(run.code, Some(0), "a warning fails nothing: {}", run.stderr);
+    let sandbox = check(&checks, "sandbox");
+    assert_eq!(sandbox["status"], "warn", "{sandbox}");
+    let message = sandbox["message"].as_str().expect("message");
+    assert!(
+        message.contains("the type checker, callgate-typecheck, did not start")
+            && message.contains("scripts run unchecked"),
+        "{message}"
+    );
+    assert!(
+        sandbox["fix"]
+            .as_str()
+            .is_some_and(|fix| fix.contains("CALLGATE_TYPECHECK")),
+        "{sandbox}"
+    );
+}
+
+/// #490 (the ruling's `doctor` line): a stdio mock named `name` with one
+/// tool, `ping`, and `extra` scenario fields (`list_result`, `revision`).
+fn listed_mock(name: &str, extra: Value) -> StdioMock {
+    let mut definition = json!({
+        "name": name,
+        "tools": [{"name": "ping", "description": "Answers pong.",
+                   "inputSchema": {"type": "object"}}],
+        "responses": {"ping": {"text": "pong"}}
+    });
+    if let (Some(base), Value::Object(more)) = (definition.as_object_mut(), extra) {
+        base.extend(more);
+    }
+    StdioMock::new(&Scenario::from_json(&definition.to_string()).expect("a scenario"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_doctor_notes_a_server_listed_on_every_request() {
+    // The ruling on #490: in the `servers` check, a server whose listing
+    // came with `ttlMs: 0`, sent (`zeroed`) or filled by rmcp on 2026-07-28
+    // (`filled`), and that has no `listing_ttl_min`, gets a note on its
+    // line: it is listed again on every request, and `listing_ttl_min`
+    // keeps its listing. The check's status is unchanged. No note for a
+    // server with the key (`keyed`), with a `ttlMs` above 0 (`hinted`), or
+    // with none on 2025-11-25, which is kept to the cap (`legacy`).
+    //
+    // In `--json` the note is a field of the server's entry; the proposed
+    // name is `listed_on_every_request`, `true` on a noted entry. The test
+    // takes a missing field or `false` as no note.
+    let setup = Setup::new().await;
+    let servers = [
+        (
+            "zeroed",
+            listed_mock("zeroed", json!({"list_result": {"ttlMs": 0}})),
+            "",
+        ),
+        ("filled", listed_mock("filled", json!({})), ""),
+        (
+            "keyed",
+            listed_mock("keyed", json!({"list_result": {"ttlMs": 0}})),
+            "listing_ttl_min = \"10m\"\n",
+        ),
+        (
+            "hinted",
+            listed_mock("hinted", json!({"list_result": {"ttlMs": 600_000}})),
+            "",
+        ),
+        (
+            "legacy",
+            listed_mock("legacy", json!({"revision": "2025-11-25"})),
+            "",
+        ),
+    ];
+    let entries: String = servers
+        .iter()
+        .map(|(name, mock, keys)| {
+            let args: Vec<String> = mock.args().iter().map(|a| format!("{a:?}")).collect();
+            format!(
+                "[server.{name}]\ncommand = {:?}\nargs    = [{}]\n{keys}\n",
+                mock.program().display().to_string(),
+                args.join(", ")
+            )
+        })
+        .collect();
+    let tools: Vec<String> = servers
+        .iter()
+        .map(|(name, _, _)| format!("\"{name}.ping\""))
+        .collect();
+    let path = own_config_dir(setup.home.path()).join("callgate.toml");
+    std::fs::create_dir_all(path.parent().expect("a directory")).expect("the directory");
+    setup.config_at(
+        &path,
+        &entries,
+        &format!(
+            "[[rule]]\nid      = \"reads\"\ntools   = [{}]\nverdict = \"allow\"\n",
+            tools.join(", ")
+        ),
+    );
+    let noted = ["zeroed", "filled"];
+
+    // `--json`: the field on each answering server's entry.
+    let (_run, checks) = setup.report(&[]);
+    let check = check(&checks, "servers").clone();
+    assert_eq!(
+        check["status"], "ok",
+        "the note changed the status: {check:#}"
+    );
+    for (name, _, _) in &servers {
+        let entry = check["details"]["servers"]
+            .as_array()
+            .and_then(|all| all.iter().find(|e| e["name"] == *name))
+            .unwrap_or_else(|| panic!("no entry for {name}: {check:#}"));
+        assert_eq!(entry["status"], "ok", "{name}: {entry}");
+        let field = &entry["listed_on_every_request"];
+        if noted.contains(name) {
+            assert_eq!(field, &json!(true), "{name} is not noted: {entry}");
+        } else {
+            assert!(
+                field.is_null() || field == &json!(false),
+                "{name} is noted: {entry}"
+            );
+        }
+    }
+
+    // Text: the note is on the server's part of the `servers` line, the
+    // part from its name to the next server's.
+    let run = setup.doctor(&["--timeout", "2s"], &[]);
+    let line = run
+        .stdout
+        .lines()
+        .find(|line| line.split_whitespace().nth(1) == Some("servers"))
+        .unwrap_or_else(|| panic!("no servers line: {}", run.stdout))
+        .to_owned();
+    assert!(line.starts_with("ok "), "{line}");
+    let mut starts: Vec<(usize, &str)> = servers
+        .iter()
+        .map(|(name, _, _)| {
+            let at = line
+                .find(&format!("{name} ("))
+                .unwrap_or_else(|| panic!("{name} is not on the servers line: {line}"));
+            (at, *name)
+        })
+        .collect();
+    starts.sort_unstable();
+    for (index, (at, name)) in starts.iter().enumerate() {
+        let end = starts.get(index + 1).map_or(line.len(), |(next, _)| *next);
+        let part = &line[*at..end];
+        if noted.contains(name) {
+            assert!(
+                part.contains("listing_ttl_min") && part.contains("every request"),
+                "{name} has no note: {part:?}\n{line}"
+            );
+        } else {
+            assert!(
+                !part.contains("listing_ttl_min") && !part.contains("every request"),
+                "{name} is noted: {part:?}\n{line}"
+            );
+        }
+    }
+}
+
+// --- #584: a macOS that cannot bound a worker ----------------------------------------
+
+/// #584, item 3 of the ruling 8128469216: the warning on a macOS before
+/// 15.4 (a Darwin release below 24.4), for the release `24.3.0`. Its
+/// golden, to the byte: it says that nothing bounds what a worker holds
+/// outside its memory limit there, that macOS 15.4 or later does, and why.
+const UNBOUNDED_MACOS: &str = "this macOS (kernel release 24.3.0) does not bound what a worker \
+                               holds outside its memory limit, such as the stack of code a \
+                               script parses while it runs; macOS 15.4 or later does (before \
+                               it, an exec under an address-space limit can panic the kernel, \
+                               so callgate sets none)";
+/// Its fix, to the byte.
+const UNBOUNDED_MACOS_FIX: &str =
+    "update to macOS 15.4 or later to bound each worker's address space";
+
+/// The ruling 8130926689 on #584: the warning for a macOS build of callgate
+/// for x86_64, which sets no limit on any release, for the release
+/// `24.4.0`. Its golden, to the byte: which build it is, what is not
+/// bounded, which build bounds it, and why this one does not.
+const UNBOUNDED_X86_64: &str = "this callgate is a build for x86_64, which does not bound what \
+                                a worker holds outside its memory limit on macOS (kernel \
+                                release 24.4.0), such as the stack of code a script parses \
+                                while it runs; an arm64 build does, on macOS 15.4 or later \
+                                (under Rosetta 2 the kernel refuses the limit an x86_64 worker \
+                                sets, and none has run on an Intel Mac, so callgate sets none)";
+/// Its fix, to the byte.
+const UNBOUNDED_X86_64_FIX: &str = "on Apple silicon, use the darwin-arm64 build of callgate, on \
+                                    macOS 15.4 or later, to bound each worker's address space; \
+                                    no build bounds it on an Intel Mac yet";
+
+/// #584, item 3 of the ruling 8128469216: on a macOS before 15.4,
+/// `doctor`'s sandbox check says once that nothing bounds what a worker
+/// holds outside its memory limit, with why and the fix, and its details
+/// name the reason (the ruling 8130926689). A warning alone does not fail
+/// doctor. From 15.4 it says nothing of it. A test-hooks build takes the
+/// release from `CALLGATE_TEST_KERNEL_RELEASE` and the build's architecture
+/// from `CALLGATE_TEST_ARCH`, on every platform, so the text is held where
+/// the tests run; a normal build reads only the kernel's and its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_doctor_warns_once_on_a_macos_that_cannot_bound_a_worker() {
+    let setup = Setup::new().await;
+    setup.healthy();
+    setup.wired();
+    let (run, checks) = setup.report(&[
+        ("CALLGATE_TEST_KERNEL_RELEASE", "24.3.0"),
+        ("CALLGATE_TEST_ARCH", "aarch64"),
+    ]);
+    assert_eq!(
+        run.code,
+        Some(0),
+        "a warning alone is exit 0: {}",
+        run.stderr
+    );
+    let sandbox = check(&checks, "sandbox");
+    assert_eq!(sandbox["status"], "warn", "{sandbox}");
+    let message = sandbox["message"].as_str().unwrap_or_default();
+    assert_eq!(message.matches(UNBOUNDED_MACOS).count(), 1, "{sandbox}");
+    let fix = sandbox["fix"].as_str().unwrap_or_default();
+    assert_eq!(fix.matches(UNBOUNDED_MACOS_FIX).count(), 1, "{sandbox}");
+    assert!(!message.contains("x86_64"), "one reason: {sandbox}");
+    let details = &sandbox["details"];
+    assert_eq!(details["address_space"], "unbounded", "{sandbox}");
+    assert_eq!(details["reason"], "release", "{sandbox}");
+    assert_eq!(details["kernel_release"], "24.3.0", "{sandbox}");
+    assert_eq!(details["architecture"], "aarch64", "{sandbox}");
+    for other in checks.iter().filter(|c| c["name"] != "sandbox") {
+        assert!(
+            !other.to_string().contains("15.4"),
+            "only the sandbox check says it: {other}"
+        );
+    }
+
+    let (_, checks) = setup.report(&[
+        ("CALLGATE_TEST_KERNEL_RELEASE", "24.4.0"),
+        ("CALLGATE_TEST_ARCH", "aarch64"),
+    ]);
+    for each in &checks {
+        assert!(
+            !each.to_string().contains("15.4"),
+            "a macOS that bounds its workers is not warned of: {each}"
+        );
+    }
+}
+
+/// The ruling 8130926689 on #584: a macOS build of callgate for x86_64 sets
+/// no address-space limit on any release, so `doctor`'s sandbox check
+/// warns once with that reason, its fix, and `"reason": "architecture"` in
+/// its details: on 24.4.0, and on 24.3.0, where the release would be a
+/// reason too and only the build's is given. With the architecture alone
+/// set, the release is the host's: on macOS it warns with that release,
+/// and off macOS (no kernel release) it says nothing of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_doctor_warns_once_on_an_x86_64_macos_build() {
+    let setup = Setup::new().await;
+    setup.healthy();
+    setup.wired();
+    for release in ["24.4.0", "24.3.0"] {
+        let (run, checks) = setup.report(&[
+            ("CALLGATE_TEST_KERNEL_RELEASE", release),
+            ("CALLGATE_TEST_ARCH", "x86_64"),
+        ]);
+        assert_eq!(run.code, Some(0), "{release}: {}", run.stderr);
+        let sandbox = check(&checks, "sandbox");
+        assert_eq!(sandbox["status"], "warn", "{release}: {sandbox}");
+        let golden = UNBOUNDED_X86_64.replace("24.4.0", release);
+        let message = sandbox["message"].as_str().unwrap_or_default();
+        assert_eq!(message.matches(&golden).count(), 1, "{sandbox}");
+        assert!(
+            !message.contains("this macOS (kernel"),
+            "one reason: {sandbox}"
+        );
+        let fix = sandbox["fix"].as_str().unwrap_or_default();
+        assert_eq!(fix.matches(UNBOUNDED_X86_64_FIX).count(), 1, "{sandbox}");
+        assert!(!fix.contains(UNBOUNDED_MACOS_FIX), "one fix: {sandbox}");
+        let details = &sandbox["details"];
+        assert_eq!(details["address_space"], "unbounded", "{sandbox}");
+        assert_eq!(details["reason"], "architecture", "{sandbox}");
+        assert_eq!(details["kernel_release"], release, "{sandbox}");
+        assert_eq!(details["architecture"], "x86_64", "{sandbox}");
+        for other in checks.iter().filter(|c| c["name"] != "sandbox") {
+            assert!(
+                !other.to_string().contains("x86_64"),
+                "only the sandbox check says it: {other}"
+            );
+        }
+    }
+
+    // With only the architecture set, the kernel release is the host's. On
+    // macOS that is a real one, so the x86_64 build is warned of with it
+    // (the architect's results 8138249586 on #584). Off macOS there is
+    // none: no macOS, no warning.
+    let (_, checks) = setup.report(&[("CALLGATE_TEST_ARCH", "x86_64")]);
+    let sandbox = check(&checks, "sandbox");
+    if cfg!(target_os = "macos") {
+        let details = &sandbox["details"];
+        let release = details["kernel_release"].as_str().unwrap_or_default();
+        assert!(!release.is_empty(), "the host's release: {sandbox}");
+        assert_eq!(sandbox["status"], "warn", "{sandbox}");
+        assert_eq!(details["address_space"], "unbounded", "{sandbox}");
+        assert_eq!(details["reason"], "architecture", "{sandbox}");
+        assert_eq!(details["architecture"], "x86_64", "{sandbox}");
+        let golden = UNBOUNDED_X86_64.replace("24.4.0", release);
+        let message = sandbox["message"].as_str().unwrap_or_default();
+        assert_eq!(message.matches(&golden).count(), 1, "{sandbox}");
+    } else {
+        assert!(sandbox["details"]["address_space"].is_null(), "{sandbox}");
+        for each in &checks {
+            assert!(
+                !each.to_string().contains("Rosetta"),
+                "no macOS, no warning: {each}"
+            );
+        }
+    }
+}
+
+/// #584, the reviewer's finding 2 (8130507018): `doctor` starts its
+/// worker for the config's `memory_mb` and runs its script with that limit.
+/// At 512 MiB, above the default 256, the sandbox check must not fail: a
+/// worker started for the default would refuse the script's run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_doctor_starts_its_worker_for_the_configs_memory_limit() {
+    let setup = Setup::new().await;
+    setup.config(
+        &format!("{}\n{}", setup.svc(), setup.web()),
+        "[execute.limits]\nmemory_mb = 512\n\n[[rule]]\nid      = \"reads\"\ntools   = [\"svc.ping\", \"web.fetch\"]\nverdict = \"allow\"\n",
+    );
+    setup.wired();
+    let (run, checks) = setup.report(&[]);
+    let sandbox = check(&checks, "sandbox");
+    assert_ne!(sandbox["status"], "fail", "{sandbox}\n{}", run.stderr);
+    let message = sandbox["message"].as_str().unwrap_or_default();
+    assert!(message.contains("ran a script"), "{sandbox}");
+}
+
+/// #584, item 3 of the ruling 8128469216: `callgate check` says it once too,
+/// as a warning with the fix as its hint, on stderr and in `--json`; a
+/// warning alone leaves the config valid. From 15.4 it says nothing of it.
+#[test]
+fn exe_003_check_warns_once_on_a_macos_that_cannot_bound_a_worker() {
+    let project = tempfile::tempdir().expect("project");
+    let home = tempfile::tempdir().expect("home");
+    std::fs::write(project.path().join("callgate.toml"), "version = 1\n").expect("config");
+    let checked = |release: &str| {
+        callgate_with_env(
+            project.path(),
+            home.path(),
+            &[
+                ("CALLGATE_TEST_KERNEL_RELEASE", release),
+                ("CALLGATE_TEST_ARCH", "aarch64"),
+            ],
+            &["check", "--json", "callgate.toml"],
+        )
+    };
+
+    let run = checked("24.3.0");
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let document: Value = serde_json::from_str(&run.stdout).expect("one JSON document");
+    assert_eq!(document["valid"], true, "{document}");
+    let warnings: Vec<&Value> = document["warnings"]
+        .as_array()
+        .map(|all| {
+            all.iter()
+                .filter(|w| w.to_string().contains("15.4"))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(warnings.len(), 1, "{document}");
+    assert_eq!(warnings[0]["message"], UNBOUNDED_MACOS, "{document}");
+    assert_eq!(warnings[0]["hint"], UNBOUNDED_MACOS_FIX, "{document}");
+    assert_eq!(
+        run.stderr.matches(UNBOUNDED_MACOS).count(),
+        1,
+        "{}",
+        run.stderr
+    );
+
+    let run = checked("24.4.0");
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(
+        !run.stdout.contains("15.4") && !run.stderr.contains("15.4"),
+        "{}\n{}",
+        run.stdout,
+        run.stderr
+    );
+}
+
+/// The ruling 8130926689 on #584: `callgate check` says once that an x86_64
+/// macOS build bounds no worker, with its fix as the hint, on stderr and in
+/// `--json`, on a release that would otherwise get the limit.
+#[test]
+fn exe_003_check_warns_once_on_an_x86_64_macos_build() {
+    let project = tempfile::tempdir().expect("project");
+    let home = tempfile::tempdir().expect("home");
+    std::fs::write(project.path().join("callgate.toml"), "version = 1\n").expect("config");
+    let run = callgate_with_env(
+        project.path(),
+        home.path(),
+        &[
+            ("CALLGATE_TEST_KERNEL_RELEASE", "24.4.0"),
+            ("CALLGATE_TEST_ARCH", "x86_64"),
+        ],
+        &["check", "--json", "callgate.toml"],
+    );
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let document: Value = serde_json::from_str(&run.stdout).expect("one JSON document");
+    assert_eq!(document["valid"], true, "{document}");
+    let warnings: Vec<&Value> = document["warnings"]
+        .as_array()
+        .map(|all| {
+            all.iter()
+                .filter(|w| w.to_string().contains("x86_64"))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(warnings.len(), 1, "{document}");
+    assert_eq!(warnings[0]["message"], UNBOUNDED_X86_64, "{document}");
+    assert_eq!(warnings[0]["hint"], UNBOUNDED_X86_64_FIX, "{document}");
+    assert_eq!(
+        run.stderr.matches(UNBOUNDED_X86_64).count(),
+        1,
+        "{}",
+        run.stderr
+    );
+}
+
+/// What the I8 family probes' own calls give this user with no sandbox (#620,
+/// condition 3): `None` when the socket opens, else the errno that sends
+/// the probe to its stand-in. By the names `doctor` reports.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn families_unconfined() -> Vec<(&'static str, Option<i32>)> {
+    use rustix::net::{AddressFamily, Protocol, SocketType, ipproto};
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut families: Vec<(&str, AddressFamily, SocketType, Option<Protocol>)> = vec![(
+        "raw",
+        AddressFamily::INET,
+        SocketType::RAW,
+        Some(ipproto::ICMP),
+    )];
+    #[cfg(target_os = "linux")]
+    families.extend([
+        // rustix names AF_ALG on Fuchsia only: Linux's number,
+        // include/linux/socket.h.
+        (
+            "af_alg",
+            AddressFamily::from_raw(38),
+            SocketType::SEQPACKET,
+            None,
+        ),
+        (
+            "packet",
+            AddressFamily::PACKET,
+            SocketType::RAW,
+            Some(rustix::net::eth::ALL),
+        ),
+        // NETLINK_ROUTE is protocol 0.
+        ("netlink", AddressFamily::NETLINK, SocketType::RAW, None),
+        ("vsock", AddressFamily::VSOCK, SocketType::STREAM, None),
+    ]);
+    families
+        .into_iter()
+        .map(|(name, family, kind, protocol)| {
+            let before = rustix::net::socket(family, kind, protocol)
+                .err()
+                .map(|errno| errno.raw_os_error());
+            (name, before)
+        })
+        .collect()
+}
+
+/// #620, condition 3 (8139973856), and builder 3's design (8139714623):
+/// `doctor` runs the I8 network probes (`unix`, `dns` and `raw` on both
+/// platforms; `af_alg`, `packet`, `netlink` and `vsock` on Linux) and
+/// counts them in `probes_refused`, and a stand-in is never silent: the
+/// sandbox check's `stand_in` names each family refused by stand-in with
+/// the errno its own call gave before confinement, and the text prints the
+/// family as refused by stand-in.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_002_doctor_runs_the_network_probes_and_names_each_stand_in() {
+    let setup = Setup::new().await;
+    setup.healthy_default();
+    setup.wired();
+    let (run, checks) = setup.report(&[]);
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    let sandbox = check(&checks, "sandbox");
+    assert_eq!(sandbox["status"], sandbox_when_working(), "{sandbox}");
+    let refused: Vec<&str> = sandbox["details"]["probes_refused"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no probes_refused: {sandbox}"))
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut names = vec!["unix", "dns", "raw"];
+    if cfg!(target_os = "linux") {
+        names.extend(["af_alg", "packet", "netlink", "vsock"]);
+    }
+    for name in &names {
+        assert!(
+            refused.contains(name),
+            "doctor did not run `{name}`: {refused:?}"
+        );
+    }
+
+    // Condition 3 as corrected by 8158447369: not built in, or refused to
+    // this process.
+    let reasons = [
+        rustix::io::Errno::AFNOSUPPORT,
+        rustix::io::Errno::PROTONOSUPPORT,
+        rustix::io::Errno::PERM,
+        rustix::io::Errno::ACCESS,
+    ]
+    .map(rustix::io::Errno::raw_os_error);
+    let mut want = serde_json::Map::new();
+    for (name, before) in families_unconfined() {
+        let Some(errno) = before else { continue };
+        assert!(
+            reasons.contains(&errno),
+            "`{name}`'s own call gives errno {errno} here, no reason for a stand-in: its probe \
+             is inconclusive on this host (redteam/sandbox.rs holds that case)"
+        );
+        want.insert(name.to_owned(), json!(errno));
+    }
+    assert_eq!(
+        sandbox["details"]["stand_in"],
+        Value::Object(want.clone()),
+        "the families refused by stand-in, each with its errno: {sandbox}"
+    );
+
+    let text = setup.doctor(&["--timeout", "2s"], &[]);
+    assert_eq!(text.code, Some(0), "{}", text.stderr);
+    for name in want.keys() {
+        assert!(
+            text.stdout
+                .lines()
+                .any(|line| line.contains(name.as_str()) && line.contains("stand-in")),
+            "the text does not print `{name}` as refused by stand-in:\n{}",
+            text.stdout
+        );
+    }
+}
+
+/// `callgate doctor --json` where `socket` for each family in `refused`
+/// answers its errno, as under a container's filter, and everything else is
+/// as it was: the exit code and the sandbox check.
+#[cfg(target_os = "linux")]
+fn sandbox_where_refused(setup: &Setup, refused: &[(&str, i32)]) -> (Run, Value) {
+    let mut command =
+        std::process::Command::new(callgate_testkit::refuse_sockets::refuse_sockets_path());
+    command
+        .args(
+            refused
+                .iter()
+                .map(|(family, errno)| format!("{family}={errno}")),
+        )
+        .args(["--", env!("CARGO_BIN_EXE_callgate"), "doctor", "--json"])
+        .args(["--timeout", "2s"]);
+    let run = crate::support::run_with_env(
+        &mut command,
+        setup.project.path(),
+        setup.home.path(),
+        &[
+            ("CALLGATE_SECRET_SVC_TOKEN", TOKEN),
+            ("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", MAC_KEY),
+        ],
+        Duration::from_secs(60),
+    );
+    let document: Value = serde_json::from_str(&run.stdout)
+        .unwrap_or_else(|e| panic!("not JSON ({e}): {}\n{}", run.stdout, run.stderr));
+    let checks = document["checks"].as_array().expect("checks").clone();
+    let sandbox = check(&checks, "sandbox").clone();
+    (run, sandbox)
+}
+
+/// 8158447369, finding 1: a container's filter or a security module refuses
+/// a family before the worker confines itself. The sandbox works all the
+/// same, so the check passes, and says the family was refused by stand-in.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_002_doctor_passes_where_a_filter_outside_refuses_a_family() {
+    let (eperm, eacces) = (
+        rustix::io::Errno::PERM.raw_os_error(),
+        rustix::io::Errno::ACCESS.raw_os_error(),
+    );
+    let setup = Setup::new().await;
+    setup.healthy_default();
+    setup.wired();
+    let (run, sandbox) = sandbox_where_refused(&setup, &[("af_alg", eperm), ("vsock", eacces)]);
+    assert_eq!(run.code, Some(0), "{sandbox}\n{}", run.stderr);
+    assert_eq!(sandbox["status"], sandbox_when_working(), "{sandbox}");
+    let message = sandbox["message"].as_str().expect("a message");
+    assert!(message.contains("stand-in"), "{message}");
+    for (family, errno) in [("af_alg", eperm), ("vsock", eacces)] {
+        assert_eq!(sandbox["details"]["stand_in"][family], errno, "{sandbox}");
+        assert!(message.contains(family), "{family}: {message}");
+    }
+}
+
+/// The same with an errno callgate has no rule for: the family was not
+/// tested, so the check fails, and it says that and not that the worker is
+/// missing. What was refused before it is still shown.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_002_doctor_fails_on_a_family_it_could_not_test_and_says_so() {
+    let (eperm, einval) = (
+        rustix::io::Errno::PERM.raw_os_error(),
+        rustix::io::Errno::INVAL.raw_os_error(),
+    );
+    let setup = Setup::new().await;
+    setup.healthy_default();
+    setup.wired();
+    let refused = [("af_alg", eperm), ("netlink", einval)];
+    let (run, sandbox) = sandbox_where_refused(&setup, &refused);
+    assert_eq!(run.code, Some(1), "{sandbox}\n{}", run.stderr);
+    assert_eq!(sandbox["status"], "fail", "{sandbox}");
+    let message = sandbox["message"].as_str().expect("a message");
+    for said in [
+        "`netlink`",
+        &format!("os error {einval}"),
+        "before the sandbox was on",
+        "not tested on this host",
+    ] {
+        assert!(message.contains(said), "{said}: {message}");
+    }
+    let fix = sandbox["fix"].as_str().expect("a fix");
+    assert!(fix.starts_with("report it"), "{fix}");
+    assert!(!fix.contains("CALLGATE_WORKER"), "{fix}");
+    let before: Vec<&str> = sandbox["details"]["probes_refused"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no probes_refused: {sandbox}"))
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        before.contains(&"unix") && before.contains(&"af_alg"),
+        "{before:?}"
+    );
+    assert!(!before.contains(&"netlink"), "{before:?}");
+    assert_eq!(sandbox["details"]["stand_in"]["af_alg"], eperm, "{sandbox}");
+}
+
+/// #692: a config that is there and cannot be looked at, here because its
+/// directory is another's, is not a missing one: every command names the
+/// file and the system's error, and does not go on without it.
+#[cfg(target_os = "linux")]
+#[test]
+fn dx_001_a_config_that_cannot_be_read_is_not_a_missing_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = tempfile::tempdir().expect("project");
+    let home = tempfile::tempdir().expect("home");
+    let config = tempfile::tempdir().expect("config");
+    let own = config.path().join("callgate");
+    std::fs::create_dir(&own).expect("the config directory");
+    let file = own.join("callgate.toml");
+    std::fs::write(&file, "version = 1\n").expect("the config");
+    let mode = |mode| {
+        std::fs::set_permissions(&own, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    };
+    mode(0o000);
+    let shut = std::fs::metadata(&file).is_err();
+    let env = [("XDG_CONFIG_HOME", config.path().to_str().expect("UTF-8"))];
+    let runs = [
+        &["doctor"][..],
+        &["serve", "--stdio"],
+        &["tools", "list"],
+        &["approvals", "list"],
+    ]
+    .map(|args| {
+        (
+            args,
+            callgate_with_env(project.path(), home.path(), &env, args),
+        )
+    });
+    mode(0o700);
+    assert!(shut, "this user can read a directory of mode 000");
+    for (args, run) in runs {
+        let said = format!("{}{}", run.stdout, run.stderr);
+        assert_eq!(run.code, Some(1), "{args:?}: {said}");
+        assert!(
+            said.contains("callgate.toml") && said.contains("Permission denied"),
+            "{args:?}: {said}"
+        );
+        assert!(!said.contains("no config found"), "{args:?}: {said}");
+    }
 }

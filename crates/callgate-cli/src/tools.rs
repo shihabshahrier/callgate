@@ -177,10 +177,7 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
         Ok(loaded) => loaded,
         Err(failure) => return fail(&what, &failure, output),
     };
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    let runtime = match crate::runtime::multi_thread() {
         Ok(runtime) => runtime,
         Err(error) => {
             return fail(
@@ -314,9 +311,13 @@ impl Printed {
 
 /// `loaded`'s servers, ready to list.
 async fn open(loaded: config::Loaded) -> Result<Tools, Failure> {
-    Tools::open(loaded)
-        .await
-        .map_err(|error| Failure::new(code::CONFIG_INVALID, error.to_string()))
+    Tools::open(loaded).await.map_err(|error| {
+        let code = match error.code() {
+            "store_newer" => code::STORE_NEWER,
+            _ => code::CONFIG_INVALID,
+        };
+        Failure::new(code, error.to_string())
+    })
 }
 
 /// The command `name`, on `tools`: what it prints, and how it ended.
@@ -695,6 +696,7 @@ fn review_failure(error: ReviewError) -> Failure {
     let code = match error {
         ReviewError::Lock(_) => code::LOCK_INVALID,
         ReviewError::Io(_) => code::IO_ERROR,
+        ReviewError::StoreNewer(_) => code::STORE_NEWER,
         ReviewError::NoSuchTool(_) => code::NO_SUCH_TOOL,
         ReviewError::NotQuarantined(_) => code::NOT_QUARANTINED,
         ReviewError::StaleHash(_) => code::STALE_PIN,

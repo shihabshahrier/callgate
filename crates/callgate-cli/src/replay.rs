@@ -76,11 +76,7 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
     if let Err(message) = crate::reexec::without_env_secrets() {
         return fail(&Refusal::io(message), output);
     }
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-    {
+    let runtime = match crate::runtime::multi_thread_of(2) {
         Ok(runtime) => runtime,
         Err(error) => {
             return fail(
@@ -89,10 +85,49 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
             );
         }
     };
-    match runtime.block_on(replay(args, output)) {
-        Ok(replayed) => report(&replayed, output),
-        Err(refusal) => fail(&refusal, output),
+    // Ctrl-C or SIGTERM ends the replay (#629; the architect's ruling
+    // 8139799145 on #651), as it ends doctor: the worker leads a process
+    // group of its own, so a terminal's Ctrl-C reaches replay only, and
+    // replay ends it. Dropping the replay drops its worker
+    // (`kill_on_drop`); replay has written nothing, and writes no result
+    // for the replay it did not finish.
+    let replayed = runtime.block_on(async {
+        tokio::select! {
+            replayed = replay(args, output) => Ok(replayed),
+            stop = crate::stop_signal() => Err(stop),
+        }
+    });
+    // The answer first: each write of it is flushed. Then `runtime`'s drop
+    // stops it without a wait for its threads (`crate::runtime`, #682).
+    // What can still run there then has nothing left to do for the replay,
+    // which writes nothing: the wait for its worker, already killed, and
+    // the read of the worker's stderr.
+    match replayed {
+        Ok(Ok(replayed)) => report(&replayed, output),
+        Ok(Err(refusal)) => fail(&refusal, output),
+        Err(stop) => {
+            // A blocking task (the journal's reader) must not hold the
+            // exit.
+            runtime.shutdown_background();
+            stopped(stop, output)
+        }
     }
+}
+
+/// Ctrl-C or SIGTERM stopped the replay: the shared `interrupted` error,
+/// on stderr and, with `--json`, as the document, and exit 130 (143 on
+/// SIGTERM), as doctor exits.
+fn stopped(stop: crate::Stop, output: Output) -> ExitCode {
+    let message = format!(
+        "stopped by {}; the worker it started was stopped",
+        stop.name()
+    );
+    errln!("callgate replay: {}: {message}", output.label("error"));
+    if output.json {
+        let document = json!({"error": {"code": code::INTERRUPTED, "message": message}});
+        outln!("{}", escape::json(&document.to_string()));
+    }
+    ExitCode::from(stop.status())
 }
 
 async fn replay(args: &ArgMatches, output: Output) -> Result<Replayed, Refusal> {
@@ -131,7 +166,7 @@ async fn replay(args: &ArgMatches, output: Output) -> Result<Replayed, Refusal> 
     }
     let reader = runs::open(&journal, Some(&path))
         .await
-        .map_err(|error| Refusal::io(error.to_string()))?;
+        .map_err(|error| Refusal::coded(error.code(), error.to_string()))?;
     let prefix = args.get_one::<String>("run").expect("clap requires RUN");
     let run_id = match runs::find(&reader, prefix)
         .await
@@ -324,6 +359,7 @@ fn code_of(refusal: &Refusal) -> &'static str {
         "journal_missing" => code::JOURNAL_MISSING,
         "run_not_found" => code::RUN_NOT_FOUND,
         "ambiguous_run" => code::AMBIGUOUS_RUN,
+        "store_newer" => code::STORE_NEWER,
         _ => code::IO_ERROR,
     }
 }

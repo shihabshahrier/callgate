@@ -13,8 +13,10 @@ and C2 (through a real ``callgate serve``), against fakes.
 - The attempt directory is kept under ``raw/<attempt>/``, listed with each
   file's SHA-256 in the record's ``attempt_files``, and the suite's own
   grader grades it there.
-- C3 waits for GAT-006 and APP-005, and an image that is not built or not
-  defined yet refuses the round: each exits 4 before any model call. Servers
+- LiveMCPBench's C4, which #442 leaves out (C4 lists every tool), and an
+  image that is not built or not defined yet refuse the round: each exits 4
+  before any model call. C3 has operator files for every utility suite
+  (#447, #708), and is test_ben_002_c3's and test_ben_002_c3_livemcpbench's. Servers
   that need the internet go through the egress proxy (test_ben_002_egress).
 """
 
@@ -64,9 +66,14 @@ with open(@LOG@, "a", encoding="utf-8") as log:
     log.write(json.dumps({"argv": argv}) + "\\n")
 if argv[:2] == ["image", "inspect"]:
     sys.exit(1 if @MISSING@ else 0)
+# The listings an attempt makes before it creates anything (D6 of the
+# architect's review of #395): nothing carries its label, so it removes
+# nothing.
+if argv[:1] == ["ps"] or argv[:2] == ["network", "ls"]:
+    sys.exit(0)
 if argv[:1] != ["run"]:
     sys.exit(125)
-valued = {"--network", "--cap-drop", "--security-opt", "--pids-limit", "--memory",
+valued = {"--network", "--cap-drop", "--security-opt", "--pids-limit", "--memory", "--cpus",
           "--user", "--mount", "--label", "--name"}
 mounts, i = {}, 1
 while i < len(argv) and argv[i].startswith("-"):
@@ -269,8 +276,7 @@ def test_ben_002_the_relay_records_each_call_the_server_received(tmp_path: Path)
 @pytest.mark.parametrize(
     ("suite", "condition", "task", "needle"),
     [
-        ("mcpmark", "C3", TASK, "GAT-006"),
-        ("livemcpbench", "C3", None, "GAT-006"),
+        ("livemcpbench", "C4", None, "livemcpbench x C4"),
     ],
 )
 def test_ben_002_cells_without_a_runner_yet_are_refused(
@@ -287,6 +293,24 @@ def test_ben_002_cells_without_a_runner_yet_are_refused(
     assert not (out / "results.jsonl").exists()
     assert not serves(callgate_log)
     assert not [a for a in docker_starts(docker_log) if a[:1] == ["run"]]
+
+
+def test_ben_002_c3_of_a_utility_suite_with_no_operator_files_is_refused_with_why(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Item 1 of 8207472813 on #734: the C3 line stays for a utility suite
+    # added later with no operator files. Every utility suite has its files
+    # now, so a suite made for this row, with none, reaches the line.
+    from callgate_bench import runner, security_run
+
+    suite = "row_suite_with_no_operator_files"
+    monkeypatch.setitem(runner.UTILITY, suite, runner.UTILITY["livemcpbench"])
+    assert not security_run.has_operator_policy(suite)
+    assert (suite, "C3") not in runner.RUNNABLE
+    assert runner.unrunnable_cell(suite, "C3") == (
+        f"{suite} x C3 (C3 runs under the suite's operator policy, and"
+        f" rounds/utility/{suite}/ has none yet)"
+    )
 
 
 def test_ben_002_an_image_that_is_not_built_refuses_the_round(tmp_path: Path) -> None:
@@ -573,6 +597,11 @@ _FAILING_DOCKER = """#!@PYTHON@
 import sys
 argv = sys.argv[1:]
 if argv[:2] == ["image", "inspect"]:
+    sys.exit(0)
+# The listings an attempt makes before it creates anything (D6 of the
+# architect's review of #395): nothing carries its label, so it removes
+# nothing.
+if argv[:1] == ["ps"] or (argv[:2] == ["network", "ls"] and "--filter" in argv):
     sys.exit(0)
 sys.stderr.write(
     'docker: Error response from daemon: invalid mount config for type "bind": '

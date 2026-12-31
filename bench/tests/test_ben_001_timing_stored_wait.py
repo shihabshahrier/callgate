@@ -26,6 +26,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fakes import real_callgate
 
 from callgate_bench.runner import (
@@ -36,8 +37,11 @@ from callgate_bench.runner import (
 )
 
 # Outside the tool windows: the model's turn before the approval, and
-# after it.
-AWAY_S = 0.4
+# after it. 2 s, so the part of the wait outside the windows, read from
+# three stamps each cut to whole milliseconds, is about 2,000 ms: 1 s or more
+# above the bound of 1,000 ms below, as an approval answered inside a window
+# (about 0 ms) is 1 s or more under it (#565, #488).
+AWAY_S = 2.0
 SECRET_NAMES = (
     "CALLGATE_APPROVAL_KEY",
     "CALLGATE_JOURNAL_MAC",
@@ -151,6 +155,7 @@ async def _session(callgate: Path, work: Path, config: Path, env: dict[str, str]
     return answers, windows
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 def test_ben_001_timing_a_real_stored_wait_counts_only_its_part_inside_the_tool_windows(
     tmp_path: Path,
 ) -> None:
@@ -181,7 +186,7 @@ def test_ben_001_timing_a_real_stored_wait_counts_only_its_part_inside_the_tool_
     assert first[1] < answered, (approval, windows)
     inside = sum(max(0, min(answered, end) - max(asked, start)) for start, end in windows)
     outside = (answered - asked) - inside
-    assert outside >= 100, (approval, windows)
+    assert outside >= 1000, (approval, windows)
 
     tool_ms = sum(end - start for start, end in windows)
     own, waited = callgate_time(tool_ms, "C3", documents, windows)

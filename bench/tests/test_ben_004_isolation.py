@@ -45,7 +45,7 @@ def test_ben_004_the_suites_vm_is_recognized_by_its_marker(tmp_path: Path) -> No
 
 
 def test_ben_004_a_cloud_vm_host_is_not_isolation(tmp_path: Path) -> None:
-    # The box: an EC2 guest, with a hypervisor flag and a DMI vendor.
+    # The box: a cloud VM, with a hypervisor flag and a DMI vendor.
     root = tree(
         tmp_path,
         ("proc/cpuinfo", "flags\t\t: fpu vme hypervisor\n"),

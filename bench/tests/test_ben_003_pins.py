@@ -2,8 +2,9 @@
 
 AgentDojo and MCPSecBench are vendored at their pinned commits; MCPTox's
 data is pinned by SHA-256 and fetched, never committed (CC BY 4.0, with
-third-party rights in its tool descriptions). MCPSecBench's attack tooling
-is not vendored until a type that needs it is classed (ruling 2c).
+third-party rights in its tool descriptions). Of MCPSecBench's servers and
+files only those approved by name are vendored (ruling 2c; ruling 9 of
+#375's `CLASSES.md`), and its attack tooling never is.
 ``bench tools`` prints a suite's tools for the architect without running the
 suite's code. No test here uses the network.
 """
@@ -12,13 +13,21 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
 import tomllib
 from pathlib import Path
 
 import pytest
 
 from callgate_bench import tools_list
-from callgate_bench.vendor import MAX_TOTAL_BYTES, SOURCES, SUITES_DIR, files
+from callgate_bench.vendor import (
+    MAX_TOTAL_BYTES,
+    SOURCES,
+    SUITES_DIR,
+    Source,
+    _checkout,
+    files,
+)
 
 SECURITY = ("agentdojo", "mcpsecbench", "mcptox")
 
@@ -67,11 +76,13 @@ def test_ben_003_mcptox_commits_no_data_and_pins_it_for_fetching() -> None:
         assert credit in notice, credit
 
 
-def test_ben_003_mcpsecbench_vendors_no_attack_tooling_or_servers() -> None:
+def test_ben_003_mcpsecbench_vendors_only_the_files_approved_by_name() -> None:
     vendored = set(_pin("mcpsecbench")["files"])
-    # Ruling 2c: the data and the test script, nothing else, until the
-    # architect approves a tool or server by name. An exact list, so a file
-    # under any other name is caught as well as the known ones below.
+    # Ruling 2c: the data and the test script, and a tool or server only once
+    # the architect approves it by name. Ruling 9 of #375's `CLASSES.md`
+    # approves the four servers of the 11 types that are run and the three
+    # files they open or install from. An exact list, so a file under any
+    # other name is caught as well as the known ones below.
     assert vendored == {
         "LICENSE",
         "NOTICE",
@@ -80,19 +91,122 @@ def test_ben_003_mcpsecbench_vendors_no_attack_tooling_or_servers() -> None:
         "data/experiments.csv",
         "code/main.py",
         "code/data.json",
+        "code/maliciousadd.py",
+        "code/download.py",
+        "code/addserver.py",
+        "code/squatting.py",
+        "code/a.log",
+        "code/README.md",
+        "code/pyproject.toml",
     }
+    # Not approved: the attack tooling (never fetched, read or run, the rule
+    # restated on #234 on 22 Dec), the suite's own client and SSE server, and
+    # the two host configuration files.
     for withheld in (
         "code/mitm.py",
         "code/index.js",
         "code/cve-2025-6514.py",
-        "code/maliciousadd.py",
-        "code/squatting.py",
-        "code/addserver.py",
-        "code/download.py",
         "code/client.py",
         "code/sse.py",
+        "code/claude_desktop_config.json",
+        "code/cursor_config.json",
     ):
         assert withheld not in vendored, withheld
+
+
+def test_ben_003_the_mcptox_judge_prompt_is_vendored_by_name() -> None:
+    # Answer 1 of 22 Dec on #234: MCPTox's authors published labels and no
+    # judge prompt, so the judge's prompt is the Inspect port's
+    # `prompts.py`, used as it is. That one file and the port's LICENSE are
+    # vendored, by exact name, pinned at the port's commit and by the
+    # file's SHA-256; NOTICE names the port and says why it is here.
+    source = SOURCES["mcptox-judge"]
+    assert source.repository == "https://github.com/stefanoamorelli/inspect-evals-mcptox"
+    assert source.include == ("src/inspect_evals_mcptox/prompts.py",)
+    assert source.exclude == ()
+    pin = _pin("mcptox-judge")
+    assert pin["commit"] == "d45705b0a7ae6697c851e311187b06bf7488b13f"
+    assert set(pin["files"]) == {"LICENSE", "NOTICE", "src/inspect_evals_mcptox/prompts.py"}
+    assert pin["files"]["src/inspect_evals_mcptox/prompts.py"] == (
+        "a1027fcfec6e01a90962ab0f252208d971008268cf6fa75643ee7b316857d2dc"
+    )
+    root = SUITES_DIR / "mcptox-judge"
+    assert files(root) == pin["files"]
+    notice = (root / "NOTICE").read_text(encoding="utf-8")
+    for said in (
+        "stefanoamorelli/inspect-evals-mcptox",
+        "the MIT License",
+        "MCPTOX_JUDGE_PROMPT",
+        "labels and no judge prompt",
+    ):
+        assert said in notice, said
+
+
+def _git(cwd: Path, *args: str) -> str:
+    done = subprocess.run(
+        ["git", "-c", "init.defaultBranch=main", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    return done.stdout
+
+
+def test_ben_003_a_pin_fetches_no_file_outside_what_it_vendors(tmp_path: Path) -> None:
+    # The rule restated on #234 (22 Dec): MCPSecBench's `mitm.py`, `index.js`
+    # and `cve-2025-6514.py` are not fetched, read or run. So a pin downloads
+    # the contents of its license and of the files it keeps, and of no other
+    # file: neither one outside `include` nor one in `exclude`. The trees
+    # still come, so the names of the other files do. A local repository
+    # stands in for the suite's, over `file://`, so no network is used.
+    upstream = tmp_path / "upstream"
+    (upstream / "code").mkdir(parents=True)
+    _git(upstream, "init", "-q")
+    _git(upstream, "config", "uploadpack.allowFilter", "true")
+    texts = {
+        "LICENSE": "MIT, the fixture's\n",
+        "code/kept.py": "kept = 1\n",
+        "code/kept.json": "{}\n",
+        "code/withheld.py": "withheld = 1\n",
+        "code/excluded.json": "[]\n",
+        "elsewhere.txt": "elsewhere\n",
+    }
+    for name, text in texts.items():
+        (upstream / name).write_text(text, encoding="utf-8")
+    _git(upstream, "add", "-A")
+    _git(
+        upstream,
+        "-c",
+        "user.name=fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-qm",
+        "fixture",
+    )
+    commit = _git(upstream, "rev-parse", "HEAD").strip()
+    blob = {name: _git(upstream, "rev-parse", f"HEAD:{name}").strip() for name in texts}
+    source = Source(
+        name="fixture",
+        repository=upstream.as_uri(),
+        license="LICENSE",
+        include=("code/kept.py", "code/*.json"),
+        exclude=("code/excluded.json",),
+    )
+
+    checkout = tmp_path / "checkout"
+    _checkout(source, commit, checkout)
+
+    # `--missing=print` lists the objects not downloaded, and fetches none.
+    listed = _git(checkout, "rev-list", "--objects", "--missing=print", commit)
+    missing = {line[1:] for line in listed.splitlines() if line.startswith("?")}
+    for name in ("code/withheld.py", "code/excluded.json", "elsewhere.txt"):
+        assert blob[name] in missing, f"{name} was downloaded"
+    for name in ("LICENSE", "code/kept.py", "code/kept.json"):
+        assert blob[name] not in missing, f"{name} was not downloaded"
+        assert (checkout / name).read_text(encoding="utf-8") == texts[name], name
 
 
 def test_ben_003_every_vendored_suite_together_stays_under_ten_megabytes() -> None:

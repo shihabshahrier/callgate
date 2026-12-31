@@ -20,6 +20,7 @@ use std::fmt;
 use std::time::Duration;
 
 use callgate_journal::ApprovalRow;
+use callgate_proto::private_key::private_key;
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
@@ -138,6 +139,12 @@ impl AnswerForm {
             )));
         }
         let not_json = || AnswerRefused::new("the answer is not a JSON object");
+        // It can read as another value, or not at all (#588).
+        if let Some(name) = private_key(bytes) {
+            return Err(AnswerRefused::new(format!(
+                "the answer has a key serde_json keeps for itself, `{name}`"
+            )));
+        }
         // A repeated key would otherwise read as its last value.
         serde_json::from_slice::<NoRepeatedKey>(bytes).map_err(|error| {
             if error.is_data() {
@@ -404,20 +411,39 @@ pub fn offer(detail: &Value) -> Option<Map<String, Value>> {
     if scopes(detail).is_empty() || detail["offer_left_out"] == Value::Bool(true) {
         return None;
     }
+    // A plan's item from before #403 has no `positional`: its `arguments`
+    // may key a position `#1` or a mapping `**`, which cannot be told from a
+    // property of that name, so it offers no grant (refused closed). Its
+    // plan is still answered, and approving it binds as before.
+    if detail["plan"].is_object() && detail.get("positional").is_none() {
+        return None;
+    }
     let redacted: HashSet<&str> = ["redacted", "dynamic"]
         .iter()
         .filter_map(|key| detail[*key].as_array())
         .flatten()
         .filter_map(Value::as_str)
         .collect();
-    let offered = callgate_gate::approvals::offer_constraints(&detail["arguments"], &redacted)?;
+    // A plan site's line shows its positions ahead of its keywords, out of
+    // one budget: only keywords the line shows are offered (item 2 of the
+    // architect's source read of #509).
+    let positions = detail["positional"].as_array().map_or(0, Vec::len);
+    let offered = callgate_gate::approvals::offer_constraints_after(
+        &detail["arguments"],
+        &redacted,
+        positions,
+    )?;
     // A plan's site offers a grant only when its offer is shown whole (G2
     // and G3 of the review of `8d148ea7`), a literal the line would cut
     // included (the architect's answer 1 on #289, 15:30): the text, the
     // body and this check all read this one answer.
     if detail["plan"].is_object()
         && (!callgate_gate::approvals::offer_shown_whole(&offered)
-            || callgate_gate::approvals::offer_leaves_cut(&detail["arguments"], &redacted))
+            || callgate_gate::approvals::offer_leaves_cut_after(
+                &detail["arguments"],
+                &redacted,
+                positions,
+            ))
     {
         return None;
     }
@@ -596,6 +622,7 @@ mod tests {
                 seal: String::new(),
                 detail: json!({"verdict": "ask", "scopes": ["run", "conversation"], "redacted": ["token"], "arguments": {
                     "order": "o-1", "n": 2, "token": "[REDACTED:tok]", "nested": {"a": 1}}}),
+                grant_expiry: None,
             }],
             state: ApprovalState::Pending,
             tokens: Default::default(),
@@ -831,5 +858,64 @@ mod tests {
                 String::from_utf8_lossy(bytes)
             );
         }
+    }
+
+    /// #588, criterion 3: an answer whose constraints hold serde_json's own
+    /// key for a number is refused, wherever the key is and however it is
+    /// escaped, never read as a number.
+    #[test]
+    fn app_005_an_answer_with_the_number_key_is_refused() {
+        for constraints in [
+            r#"{"$serde_json::private::Number":"12"}"#,
+            r#"{"order":"o-1","$serde_json::private::Number":"x"}"#,
+            r#"{"order":{"$serde_json::private::Number":"12"}}"#,
+            r#"{"order":{"\u0024serde_json::private::Number":"12"}}"#,
+        ] {
+            let bytes = format!(
+                r#"{{"id":"apr_1","answer":"grant","item":1,"scope":"run","constraints":{constraints}}}"#
+            );
+            let refused = AnswerForm::parse(bytes.as_bytes()).expect_err(constraints);
+            // Its own reason, and nothing of the answer.
+            assert!(refused.to_string().contains("a key"), "{refused}");
+            assert!(!refused.to_string().contains("o-1"), "{refused}");
+        }
+        let fine = br#"{"id":"apr_1","answer":"grant","item":1,"scope":"run","constraints":{"order":"$serde_json::private::Number","amount":12}}"#;
+        AnswerForm::parse(fine).expect("a value is no key");
+    }
+
+    /// #403, criterion 4: a plan's item from before #403 has no
+    /// `positional` in its sealed detail, and its `arguments` may key a
+    /// position `#1`, which cannot be told from a property of that name.
+    /// It offers no grant: refused closed. The same item made since, with
+    /// its positions apart, offers every keyword, `#1` included.
+    #[test]
+    fn app_001_a_plan_item_from_before_kinds_offers_no_grant() {
+        let detail = |kinds: bool| {
+            let mut detail = json!({
+                "arguments": {"#1": "o-1", "amount": 5},
+                "verdict": "ask",
+                "scopes": ["run"],
+                "dynamic": [],
+                "site": {"line": 1, "column": 1},
+                "context": "once",
+                "bound": false,
+                "literal": false,
+                "plan": {"sites_total": 1, "sites_shown": 1, "unresolved": 0},
+            });
+            if kinds {
+                detail["positional"] = json!([]);
+                detail["mapping"] = json!([]);
+            }
+            detail
+        };
+        assert_eq!(
+            offer(&detail(false)),
+            None,
+            "an item from before #403 offers"
+        );
+        assert_eq!(
+            offer(&detail(true)).map(Value::Object),
+            Some(json!({"#1": "o-1", "amount": 5}))
+        );
     }
 }
