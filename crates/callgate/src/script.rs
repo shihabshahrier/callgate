@@ -495,11 +495,14 @@ impl Scripts {
                 Ok(pool) => pool,
                 Err(no_pool) => return error_result(&no_pool.answer(Stopped::Script)),
             };
-            return self
-                .run_planned(calls, pool, &run_id, &approval_id, code, from)
-                .await;
+            return crate::stack::boxed(|| {
+                self.run_planned(calls, pool, &run_id, &approval_id, code, from)
+            })
+            .await;
         }
-        if let Some(answer) = self.join(&task, calls, code, from, shaper).await {
+        if let Some(answer) =
+            crate::stack::boxed(|| self.join(&task, calls, code, from, shaper)).await
+        {
             return answer;
         }
         let tools = calls.script_tools_named().await;
@@ -584,8 +587,8 @@ impl Scripts {
             // It runs here while its plan waits too (#630), so no sweep or
             // resume of this process takes it, however late its wait ends.
             let running = self.suspensions.as_deref().map(|s| s.running_here(run_id));
-            match self
-                .preview(
+            match crate::stack::boxed(|| {
+                self.preview(
                     calls,
                     run_id,
                     code,
@@ -594,7 +597,8 @@ impl Scripts {
                     snapshot.as_ref(),
                     &stored,
                 )
-                .await
+            })
+            .await
             {
                 // Its plan's row, when it has one, is claimed: the claim's
                 // lease keeps the others off it from here.
@@ -633,8 +637,7 @@ impl Scripts {
             listing,
             stored,
         };
-        self.execute_prepared(calls, pool, run_id, prepared, from)
-            .await
+        crate::stack::boxed(|| self.execute_prepared(calls, pool, run_id, prepared, from)).await
     }
 
     /// The request that runs script `code` as run `run_id` with `tools`
@@ -719,8 +722,7 @@ impl Scripts {
             listing,
             stored,
         };
-        self.execute_prepared(calls, pool, run_id, prepared, from)
-            .await
+        crate::stack::boxed(|| self.execute_prepared(calls, pool, run_id, prepared, from)).await
     }
 
     /// Runs `prepared`, run `run_id`, started and past its plan preview,
@@ -811,7 +813,8 @@ impl Scripts {
             }
             None => pool.run(request, &host).await,
         };
-        let answer = self.conclude(calls, &run_id, host, outcome, &held).await;
+        let answer =
+            crate::stack::boxed(|| self.conclude(calls, &run_id, host, outcome, &held)).await;
         self.stopped_running(calls, &run_id, &stored, running).await;
         answer
     }
@@ -927,7 +930,7 @@ impl Scripts {
             "a script sent again in its conversation joined its waiting run"
         );
         task.named(&run_id);
-        let answer = self.resume_here(calls, &run_id, from, shaper).await;
+        let answer = crate::stack::boxed(|| self.resume_here(calls, &run_id, from, shaper)).await;
         // Recorded once it answered as the run, with the run's own answer
         // (F7 of the review of #368 and its re-check; [`joined`]).
         joined(suspensions, &run_id, &conversation, &answer).await;
@@ -1119,7 +1122,7 @@ impl Scripts {
         let claim = Some(token);
         // The same script, analyzed again with the catalog and policy now,
         // must give the plan the person answered.
-        let same = match self.analyze(calls, run_id, code).await {
+        let same = match crate::stack::boxed(|| self.analyze(calls, run_id, code)).await {
             Ok(Decided::Ask { items, summary }) => engine.plan_matches(&row, &items, &summary),
             // Not read now (#567): nothing changes, and the same retry can
             // run the script under its plan at once (the architect's ruling
@@ -1194,15 +1197,17 @@ impl Scripts {
         // asked; this one runs it with the tools and clock it has now.
         let tools = calls.script_tools_named().await;
         let facts = self.limits.replay_facts(SEED, calls.now_ms(), &tools.stubs);
-        self.execute(
-            calls,
-            pool,
-            (run_id, token),
-            code,
-            (tools, facts),
-            Some(approval_id.to_owned()),
-            from,
-        )
+        crate::stack::boxed(|| {
+            self.execute(
+                calls,
+                pool,
+                (run_id, token),
+                code,
+                (tools, facts),
+                Some(approval_id.to_owned()),
+                from,
+            )
+        })
         .await
     }
 
@@ -1343,7 +1348,7 @@ impl Scripts {
             Err::<Option<String>, CallToolResult>(ended.answer)
         };
         let mut approved = None;
-        match self.analyze(calls, run_id, code).await {
+        match crate::stack::boxed(|| self.analyze(calls, run_id, code)).await {
             Err(NoPlan::Script(error)) => {
                 return refuse(crate::plan::script_error(run_id, &error), RunEnd::Failed).await;
             }
@@ -1582,7 +1587,7 @@ impl Scripts {
         let Some(_task) = self.begin_task(run_id) else {
             return error_result(&stopping(Stopped::Resume));
         };
-        self.resume_here(calls, run_id, from, shaper).await
+        crate::stack::boxed(|| self.resume_here(calls, run_id, from, shaper)).await
     }
 
     /// [`resume`](Self::resume), within a run task already under way: a
@@ -1605,9 +1610,10 @@ impl Scripts {
         if one_call {
             return match take(calls, suspensions, &row, from).await {
                 Ok(taken) => {
-                    calls
-                        .send_claimed(suspensions, taken, from, None, shaper)
-                        .await
+                    crate::stack::boxed(|| {
+                        calls.send_claimed(suspensions, taken, from, None, shaper)
+                    })
+                    .await
                 }
                 Err(answer) => answer,
             };
@@ -1627,7 +1633,7 @@ impl Scripts {
             Ok(taken) => taken,
             Err(answer) => return answer,
         };
-        self.replay(calls, Claimed::Script { taken, pool }, from, shaper)
+        crate::stack::boxed(|| self.replay(calls, Claimed::Script { taken, pool }, from, shaper))
             .await
     }
 
@@ -1823,9 +1829,10 @@ impl Scripts {
             // A one-call run (#390), claimed by a `requestState` retry: its
             // call is decided again and sent, with no worker.
             Claimed::Call(taken) => {
-                return calls
-                    .send_claimed(suspensions, taken, from, None, shaper)
-                    .await;
+                return crate::stack::boxed(|| {
+                    calls.send_claimed(suspensions, taken, from, None, shaper)
+                })
+                .await;
             }
             Claimed::Script { taken, pool } => (taken, pool),
         };
@@ -1956,8 +1963,8 @@ impl Scripts {
         // A run stored while it waited for its plan starts under it, once
         // the plan still holds (#397).
         if stored.plan {
-            return self
-                .continue_plan(
+            return crate::stack::boxed(|| {
+                self.continue_plan(
                     calls,
                     suspensions,
                     (&row, token),
@@ -1967,7 +1974,8 @@ impl Scripts {
                     again,
                     from,
                 )
-                .await;
+            })
+            .await;
         }
         // What was sent is decided from the verified chain (forward note 3).
         let recorded = Recorded::of(run_id, chain);
@@ -2072,13 +2080,15 @@ impl Scripts {
         // #396 at `d3c445c1`). Stored again, its row is cleared of
         // `live_until_ms` once it stops.
         let duration_ms = snapshot.limits.duration_ms;
-        self.run_claimed(
-            calls,
-            suspensions,
-            (&row, &resumed),
-            (&pool, request, duration_ms),
-            host,
-        )
+        crate::stack::boxed(|| {
+            self.run_claimed(
+                calls,
+                suspensions,
+                (&row, &resumed),
+                (&pool, request, duration_ms),
+                host,
+            )
+        })
         .await
     }
 
@@ -2127,7 +2137,8 @@ impl Scripts {
             }
             Err(error) => Err(error),
         };
-        let answer = self.conclude(calls, run_id, host, outcome, &held).await;
+        let answer =
+            crate::stack::boxed(|| self.conclude(calls, run_id, host, outcome, &held)).await;
         self.stopped_running(calls, run_id, resumed, None).await;
         answer
     }
@@ -2328,7 +2339,7 @@ impl Scripts {
         }
         // The same script, analyzed again with the catalog, policy and
         // taint now, must give the plan the person answered.
-        let same = match self.analyze(calls, run_id, &snapshot.code).await {
+        let same = match crate::stack::boxed(|| self.analyze(calls, run_id, &snapshot.code)).await {
             Ok(Decided::Ask { items, summary }) => engine.plan_matches(&request, &items, &summary),
             // Not read now (#567): nothing ends, and the next continuation
             // may claim the run at once (the architect's ruling 8102432248).
@@ -2396,13 +2407,15 @@ impl Scripts {
         // (C of the architect's review of #396 at `d3c445c1`), and started
         // only within its pre-run window (L of the review at `721a8899`).
         let duration_ms = snapshot.limits.duration_ms;
-        self.run_claimed(
-            calls,
-            suspensions,
-            (row, &resumed),
-            (&pool, request, duration_ms),
-            host,
-        )
+        crate::stack::boxed(|| {
+            self.run_claimed(
+                calls,
+                suspensions,
+                (row, &resumed),
+                (&pool, request, duration_ms),
+                host,
+            )
+        })
         .await
     }
 
@@ -7657,12 +7670,15 @@ impl ToolHost for Host<'_> {
         let mut looked = Vec::with_capacity(calls.len());
         for call in &calls {
             let arguments = Value::Object(call.arguments.clone());
-            looked.push(self.lookup(call.seq, &call.tool, &arguments).await);
+            looked
+                .push(crate::stack::boxed(|| self.lookup(call.seq, &call.tool, &arguments)).await);
         }
         let mut begun = Vec::new();
         for (call, looked) in calls.iter().zip(&looked) {
             let prepared = match looked {
-                Ok((server, found, listed_at)) => self.begin(call, server, found, *listed_at).await,
+                Ok((server, found, listed_at)) => {
+                    crate::stack::boxed(|| self.begin(call, server, found, *listed_at)).await
+                }
                 Err(outcome) => Prepared::Ended(outcome.clone()),
             };
             match prepared {
@@ -7725,7 +7741,7 @@ impl ToolHost for Host<'_> {
                     // never answered it (F4 of the design review of #291; R5
                     // of its re-check), and the report lists it so, once
                     // (F6 of the review of the race fixes on #291).
-                    let _ = self.calls.resolve(started.begun, None).await;
+                    let _ = crate::stack::boxed(|| self.calls.resolve(started.begun, None)).await;
                     self.cut_off(call.seq, &call.tool).await;
                 } else {
                     self.journal_unacted(&started.begun).await;
@@ -7762,46 +7778,49 @@ impl ToolHost for Host<'_> {
                 },
             )
             .collect::<Vec<_>>();
-        let asked =
-            async {
-                // A resumed run's calls that waited answer from the requests they
-                // asked, each its own (APP-006), and one asking call alone asks
-                // as a single call does: its run can be stored and suspended
-                // while it waits. Two or more others ask together, each its own
-                // request (F6).
-                let (resumed, fresh): (Vec<_>, Vec<_>) = asking
-                    .into_iter()
-                    .partition(|(_, started, _)| started.begun.resumes());
-                let (alone, together) = if fresh.len() >= 2 {
-                    (resumed, fresh)
-                } else {
-                    (resumed.into_iter().chain(fresh).collect(), Vec::new())
-                };
-                let waited = {
-                    let begun: Vec<&Begun<'_>> = together
-                        .iter()
-                        .map(|(_, started, _)| &started.begun)
-                        .collect();
-                    self.ask_together(&begun).await
-                };
-                let mut answering: Vec<_> =
-                    alone
-                        .into_iter()
-                        .map(|(call, started, out)| (call, started, None, out))
-                        .chain(together.into_iter().zip(waited).map(
-                            |((call, started, out), waited)| (call, started, Some(waited), out),
-                        ))
-                        .collect();
-                // A batch's answers are acted on in `seq` order (rule 4).
-                answering.sort_by_key(|(call, ..)| call.seq);
-                let mut sending: Vec<Pin<Box<dyn Future<Output = ()> + Send + '_>>> = Vec::new();
-                for (call, started, waited, out) in answering {
-                    if let Some(send) = self.answered(call, *started, waited, out, ends).await {
-                        sending.push(send);
-                    }
-                }
-                join_all(sending).await;
+        let asked = async {
+            // A resumed run's calls that waited answer from the requests they
+            // asked, each its own (APP-006), and one asking call alone asks
+            // as a single call does: its run can be stored and suspended
+            // while it waits. Two or more others ask together, each its own
+            // request (F6).
+            let (resumed, fresh): (Vec<_>, Vec<_>) = asking
+                .into_iter()
+                .partition(|(_, started, _)| started.begun.resumes());
+            let (alone, together) = if fresh.len() >= 2 {
+                (resumed, fresh)
+            } else {
+                (resumed.into_iter().chain(fresh).collect(), Vec::new())
             };
+            let waited = {
+                let begun: Vec<&Begun<'_>> = together
+                    .iter()
+                    .map(|(_, started, _)| &started.begun)
+                    .collect();
+                self.ask_together(&begun).await
+            };
+            let mut answering: Vec<_> = alone
+                .into_iter()
+                .map(|(call, started, out)| (call, started, None, out))
+                .chain(
+                    together
+                        .into_iter()
+                        .zip(waited)
+                        .map(|((call, started, out), waited)| (call, started, Some(waited), out)),
+                )
+                .collect();
+            // A batch's answers are acted on in `seq` order (rule 4).
+            answering.sort_by_key(|(call, ..)| call.seq);
+            let mut sending: Vec<Pin<Box<dyn Future<Output = ()> + Send + '_>>> = Vec::new();
+            for (call, started, waited, out) in answering {
+                if let Some(send) =
+                    crate::stack::boxed(|| self.answered(call, *started, waited, out, ends)).await
+                {
+                    sending.push(send);
+                }
+            }
+            join_all(sending).await;
+        };
         // What sends nothing reaches the script once every call the batch
         // sends is out (F1).
         let deliver = async {
@@ -8147,7 +8166,7 @@ impl Host<'_> {
                 .map(String::as_str),
             recorded: Some(self),
         };
-        match self.calls.begin(dispatch, arguments).await {
+        match crate::stack::boxed(|| self.calls.begin(dispatch, arguments)).await {
             Started::Ended(end) => Prepared::Ended(self.outcome(seq, tool, end)),
             Started::Begun(begun) => Prepared::Begun(Box::new(Begin { begun: *begun })),
         }

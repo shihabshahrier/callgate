@@ -283,6 +283,7 @@ impl Dispatcher {
             .map_err(|ended| match ended {
                 Ended::TooLarge => too_large(Over::Message),
                 Ended::NotAllowed(url) => DispatchError::not_allowed(server.name(), &url),
+                Ended::Redirected(status) => DispatchError::redirected(server.name(), status),
                 Ended::Refused(refusal) => {
                     refused_answer(server.name(), &refusal, redactor.as_deref())
                 }
@@ -481,6 +482,7 @@ impl Dispatcher {
                 ),
             ),
             Ended::NotAllowed(url) => DispatchError::not_allowed(server_name, &url),
+            Ended::Redirected(status) => DispatchError::redirected(server_name, status),
             Ended::Refused(refusal) => refused_answer(server_name, &refusal, redactor.as_deref()),
         };
         // A resumed one-call run's send is bounded by the timeout its claim's
@@ -514,9 +516,11 @@ impl Dispatcher {
                     redactor.as_deref(),
                     sent,
                 );
-                let (response, dropped) = request(server, timeout, redactor.as_deref(), followed)
-                    .await?
-                    .map_err(ended)?;
+                // Boxed (#783): every call's future holds it otherwise.
+                let (response, dropped) =
+                    crate::boxed(|| request(server, timeout, redactor.as_deref(), followed))
+                        .await?
+                        .map_err(ended)?;
                 if dropped > 0 {
                     self.inner
                         .progress_dropped

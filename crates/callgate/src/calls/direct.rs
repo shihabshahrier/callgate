@@ -261,9 +261,8 @@ impl Calls {
             .then(|| self.run_tasks.begin(None))
             .flatten();
         let stopping = self.suspensions.is_some() && task.is_none();
-        if let Some(answer) = self
-            .join_call(&call, from, progress, shaper, stopping)
-            .await
+        if let Some(answer) =
+            crate::stack::boxed(|| self.join_call(&call, from, progress, shaper, stopping)).await
         {
             return answer;
         }
@@ -345,11 +344,12 @@ impl Calls {
                 .suspensions
                 .as_deref()
                 .map(|suspensions| suspensions.running_here(run_id));
-            let end = self
-                .call(dispatch, call.arguments.clone(), |result| {
+            let end = crate::stack::boxed(|| {
+                self.call(dispatch, call.arguments.clone(), |result| {
                     shaper.shape(self, run_id, name, tool, result, from)
                 })
-                .await;
+            })
+            .await;
             // The live run that claimed its own row, its answer within the
             // short wait, is a claimer too (item 2 of the architect's read of
             // #396 at `0507dcb3`): refused with `stopping` before its send, it
@@ -474,7 +474,9 @@ impl Calls {
             run_id,
             "the same call in its conversation joined its waiting run"
         );
-        let answer = match before_claim(self, suspensions, &run_id, from, shaper).await {
+        let before =
+            crate::stack::boxed(|| before_claim(self, suspensions, &run_id, from, shaper)).await;
+        let answer = match before {
             BeforeClaim::Answer(answer) => answer,
             // Nothing is claimed once the stop began, and the call is not
             // joined to the run: the answer is about the call, not the run.
@@ -490,8 +492,10 @@ impl Calls {
             }
             BeforeClaim::Claim { row, .. } => match take(self, suspensions, &row, from).await {
                 Ok(taken) => {
-                    self.send_claimed(suspensions, taken, from, progress, shaper)
-                        .await
+                    crate::stack::boxed(|| {
+                        self.send_claimed(suspensions, taken, from, progress, shaper)
+                    })
+                    .await
                 }
                 Err(answer) => answer,
             },
@@ -690,7 +694,7 @@ impl Calls {
         crate::approvals::terminal::hold_if_asked("call_claimed").await;
         // The tool as its server lists it now: the listing the call was
         // decided with went with the process that stored it (Q2 on #275).
-        let looked_up = match self.lookup(&call.server, &call.tool).await {
+        let looked_up = match crate::stack::boxed(|| self.lookup(&call.server, &call.tool)).await {
             Ok(Lookup::Offered(found, epoch)) => Ok((found, epoch)),
             Ok(Lookup::Quarantined(changed)) => {
                 Err(quarantined_tool(&call.server, &call.tool, &changed))
@@ -765,11 +769,12 @@ impl Calls {
         // passed, the next claimer takes it and this one ends nothing (W of
         // the architect's review of #396 at `d3c445c1`). Stored again, its
         // row is cleared of `live_until_ms` once it stops.
-        let end = self
-            .call(dispatch, call.arguments.clone(), |result| {
+        let end = crate::stack::boxed(|| {
+            self.call(dispatch, call.arguments.clone(), |result| {
                 shaper.shape(self, run_id, &call.name, &found, result, from)
             })
-            .await;
+        })
+        .await;
         // Not sent because callgate is stopping, found before its decision
         // or refused by the dispatcher (whose `stopping` writes nothing):
         // nothing ends, and the next claimer sends it (item 2 of the

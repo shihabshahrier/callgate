@@ -2948,9 +2948,11 @@ impl Calls {
         arguments: Value,
         shape: impl FnOnce(CallToolResult) -> Shaped + Send,
     ) -> CallEnd {
-        match self.begin(call, arguments).await {
+        match crate::stack::boxed(|| self.begin(call, arguments)).await {
             Started::Ended(end) => end,
-            Started::Begun(begun) => self.complete_shaped(*begun, None, shape).await,
+            Started::Begun(begun) => {
+                crate::stack::boxed(|| self.complete_shaped(*begun, None, shape)).await
+            }
         }
     }
 
@@ -3414,9 +3416,11 @@ impl Calls {
         answered: Option<Waited>,
         shape: impl FnOnce(CallToolResult) -> Shaped + Send,
     ) -> CallEnd {
-        match self.resolve(begun, answered).await {
+        match crate::stack::boxed(|| self.resolve(begun, answered)).await {
             Resolved::Ended(end) => end,
-            Resolved::Ready(ready) => self.send_shaped(*ready, shape, None).await,
+            Resolved::Ready(ready) => {
+                crate::stack::boxed(|| self.send_shaped(*ready, shape, None)).await
+            }
         }
     }
 
@@ -4160,15 +4164,15 @@ impl Calls {
         tool_name: &str,
         listed_at: u64,
     ) -> Result<(Option<Tool>, u64), ModelError> {
-        let now = self
-            .dispatcher
-            .connected_epoch(server)
+        // Boxed, as the listing below (#783): connecting may start the
+        // server, and this runs inside a run's call, at its deepest.
+        let now = crate::stack::boxed(|| self.dispatcher.connected_epoch(server))
             .await
             .map_err(|error| dispatch_error(name, &error))?;
         if now == listed_at {
             return Ok((None, now));
         }
-        match self.listings.relisted(server, tool_name).await {
+        match crate::stack::boxed(|| self.listings.relisted(server, tool_name)).await {
             Ok(Lookup::Offered(tool, epoch)) => Ok((Some(tool), epoch)),
             Ok(Lookup::Quarantined(changed)) => Err(quarantined_tool(server, tool_name, &changed)),
             Ok(Lookup::NotListed) => Err(unknown_tool(
@@ -5577,7 +5581,35 @@ pub(crate) fn dispatch_error(name: &str, error: &DispatchError) -> ModelError {
     {
         return start_timed_out(name, error.server().unwrap_or("?"), limit);
     }
+    if error.code() == "server_unavailable"
+        && let Some(status) = error.redirect()
+    {
+        return redirected(name, error.server().unwrap_or("?"), status);
+    }
     shown_error(name, error.code(), error.server(), error.message())
+}
+
+/// A call whose request the server answered with a redirect that callgate
+/// does not follow (#792): a 301, 302 or 303 wherever it leads, or a 307 or
+/// a 308 to an admitted URL on another origin. The reason says so, with the
+/// status, a number callgate read, and not the URL, which is the server's.
+/// A 301, 302 or 303 says nothing of whether the server ran the call, and a
+/// 307 or a 308 that is not followed is reported as unknown, so it may have
+/// taken effect: never "not made", which only a 307 or a 308 to a URL the
+/// lists refuse is ([`not_allowed`]).
+fn redirected(name: &str, server: &str, status: u16) -> ModelError {
+    ModelError::new(
+        ErrorCode::ServerUnavailable,
+        format!(
+            "{} failed: server `{server}` is unavailable.",
+            the_call(name)
+        ),
+        format!(
+            "The server answered with a redirect (HTTP {status}) that callgate does not \
+             follow."
+        ),
+        "The call may or may not have taken effect; check before you repeat it.",
+    )
 }
 
 /// A call whose server did not answer within `limit` of its start (#477,
@@ -5970,9 +6002,9 @@ mod tests {
     }
 
     /// #477 (the architect's delta read of #612): a start past its
-    /// `timeout`, as errors.md's last `server_unavailable` example shows it,
-    /// the golden file's text. That block is the section's seventh, and the
-    /// last: no eighth follows it.
+    /// `timeout`, as errors.md's seventh `server_unavailable` example shows
+    /// it, the golden file's text. Which example is the section's last is
+    /// checked by the row of its last example (#792).
     #[test]
     fn con_001_a_start_past_its_timeout_is_errors_md_golden() {
         let error = start_timed_out("mute.ping", "mute", Duration::from_secs(1));
@@ -5980,11 +6012,25 @@ mod tests {
             error.text(),
             crate::suspend::errors_md_example("server_unavailable", 7)
         );
+    }
+
+    /// #792: a call whose request the server answered with a redirect that
+    /// callgate does not follow, as errors.md's eighth and last
+    /// `server_unavailable` example shows it: the redirect and its status
+    /// named, never "not made", and no cause. No ninth example follows it.
+    #[test]
+    fn con_006_792_a_redirect_not_followed_is_errors_md_golden() {
+        let error = redirected("web__ping", "web", 303);
+        assert_eq!(
+            error.text(),
+            crate::suspend::errors_md_example("server_unavailable", 8)
+        );
+        assert_eq!(error.details_value(), None);
         let last =
-            std::panic::catch_unwind(|| crate::suspend::errors_md_example("server_unavailable", 8));
+            std::panic::catch_unwind(|| crate::suspend::errors_md_example("server_unavailable", 9));
         assert!(
             last.is_err(),
-            "errors.md's server_unavailable has an eighth example"
+            "errors.md's server_unavailable has a ninth example"
         );
     }
 

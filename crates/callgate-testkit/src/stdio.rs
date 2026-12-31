@@ -417,6 +417,9 @@ fn hex(bytes: &[u8]) -> String {
 /// `params = {"pid": <pid>, "env": {"NAME": <sha256 or null>}}`.
 pub const START_METHOD: &str = "process/start";
 
+/// How long [`StdioMock::kill`] waits for a killed process to exit.
+pub const KILL_PATIENCE: Duration = Duration::from_secs(10);
+
 /// Runs the mock server process: `args` are the command-line arguments
 /// after the program name. Returns 0 when the client closes the connection,
 /// 2 for a usage or scenario error, or the scenario's crash code.
@@ -852,10 +855,14 @@ impl StdioMock {
     }
 
     /// Kills process `pid` of this mock at once (SIGKILL; `taskkill /F` on
-    /// Windows), as an operator or the OOM killer would. Panics, killing
-    /// nothing, unless `pid` is one of [`pids`](Self::pids) and still runs
-    /// this mock: the pid of a process that has exited may already belong to
-    /// another program. Panics if the kill command fails.
+    /// Windows), as an operator or the OOM killer would, and returns once
+    /// it has exited (a zombie counts): the kill command returns when the
+    /// signal is sent, and the process ends when it is next scheduled, so a
+    /// caller's next step could otherwise meet it still running (#783).
+    /// Panics, killing nothing, unless `pid` is one of [`pids`](Self::pids)
+    /// and still runs this mock: the pid of a process that has exited may
+    /// already belong to another program. Panics if the kill command fails,
+    /// or if the process still runs [`KILL_PATIENCE`] after it.
     pub fn kill(&self, pid: u32) {
         let pids = self.pids();
         assert!(
@@ -880,6 +887,14 @@ impl StdioMock {
             .status();
         let status = status.expect("run the kill command");
         assert!(status.success(), "killing process {pid} failed: {status}");
+        let deadline = std::time::Instant::now() + KILL_PATIENCE;
+        while process_command_line(pid).is_some_and(|line| self.runs_this_mock(&line)) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "process {pid} of this mock still runs {KILL_PATIENCE:?} after it was killed"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Whether `command_line`, from [`process_command_line`], is this mock.
