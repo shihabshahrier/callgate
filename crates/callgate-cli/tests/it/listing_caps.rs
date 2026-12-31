@@ -642,7 +642,19 @@ fn con_003_a_huge_listing_keeps_memory_bounded() {
     // No lock: one pinning every tool of the flood would be 1.6 GB, which
     // `serve` refuses as over what the listing caps allow a lock (#243
     // review). The tools are still listed, and quarantined.
-    let project = Project::without_lock("passthrough", "", &[server_entry("flood", &flood)]);
+    //
+    // `load = "first_use"` (CON-001, #485): this row measures one listing,
+    // the request's, against `serve`'s idle peak; with the default the load
+    // lists the flood before that peak is read. The same bound at the load
+    // is `con_003_the_load_stops_a_huge_listing_at_its_second_page`.
+    let project = Project::without_lock(
+        "passthrough",
+        "",
+        &[
+            "[servers]\nload = \"first_use\"\n".to_owned(),
+            server_entry("flood", &flood),
+        ],
+    );
     let mut serve = std::process::Command::new(env!("CARGO_BIN_EXE_callgate"))
         .args(["serve", "--stdio"])
         .current_dir(project.dir.path())
