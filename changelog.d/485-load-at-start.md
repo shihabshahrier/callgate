@@ -1,7 +1,7 @@
 ### Changed
 
-- `serve` begins loading its servers as it starts (CON-001, #485): every server the config allows is
-  started and listed at once, in the background, so the first call that needs the catalog waits
+- `serve` begins loading its servers once its start is done (CON-001, #485): every server the config
+  allows is started and listed at once, in the background, so the first call that needs the catalog waits
   only for what is still loading, and nothing when the load finished before it. `initialize` and
   code mode's `tools/list` do not wait for it; passthrough's `tools/list` waits for what is still
   loading. A server that fails at the load is logged at `debug` and

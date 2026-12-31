@@ -75,6 +75,10 @@ impl Bench {
         // script pays the checker's start.
         let checks = Arc::new(crate::typecheck::TypeChecks::new(typecheck, 1));
         checks.warm().await;
+        // The bench loads its catalog as `serve` does (CON-001, #485), as its
+        // own open ends, so no timed call pays the servers' cold start; its
+        // `close` stops the load before the servers.
+        parts.begin_load();
         Ok(Self {
             passthrough: Passthrough::new(calls.clone()),
             code: CodeMode::new(
@@ -216,7 +220,13 @@ impl Bench {
     /// servers, as `serve`'s stop does (CON-001); sends the spans queued
     /// (with telemetry on), and waits for the journal.
     pub async fn close(self) -> Result<(), String> {
-        if let Some(load) = &self.parts.load {
+        if let Some(load) = self
+            .parts
+            .load
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
             load.abort();
         }
         self.parts.dispatcher.shutdown().await;

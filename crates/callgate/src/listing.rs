@@ -960,7 +960,7 @@ impl Listings {
         self.catalog_quietly(false).await
     }
 
-    /// Begins `serve`'s catalog as it starts (CON-001, #485): every server
+    /// Begins `serve`'s catalog once its start is done (CON-001, #485): every server
     /// listed at once and kept, and the catalog built, so the first call
     /// that needs it waits only for what is still loading. A server that
     /// fails here is logged at `debug` only, and is tried again by the first

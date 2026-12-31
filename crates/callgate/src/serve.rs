@@ -261,10 +261,13 @@ pub(crate) struct Parts {
     /// stopped when these parts are dropped (R3 of the architect's read of
     /// #562): a start that fails after it listens leaves nothing listening.
     pub(crate) listener: Option<Aborting>,
-    /// The load of the catalog begun as `serve` starts (CON-001, #485),
-    /// when `[servers] load = "start"`: stopped before the servers, and when
-    /// these parts are dropped.
-    pub(crate) load: Option<Aborting>,
+    /// The calls whose catalog is loaded once the start is done (CON-001,
+    /// #485), when `[servers] load = "start"`; taken by
+    /// [`begin_load`](Self::begin_load). `open` starts nothing.
+    pub(crate) to_load: std::sync::Mutex<Option<Arc<Calls>>>,
+    /// The load, once begun: stopped before the servers, and when these
+    /// parts are dropped.
+    pub(crate) load: std::sync::Mutex<Option<Aborting>>,
     /// The span exporter, stopped after the servers (JRN-006).
     pub(crate) telemetry: Telemetry,
     /// Observed types (TYP-004): every sample queued is stored before the
@@ -328,6 +331,26 @@ impl Redaction {
     /// replaced by `[REDACTED:<name>]`.
     pub fn redact(&self, text: &str) -> String {
         self.0.text(text)
+    }
+}
+
+impl Parts {
+    /// Begins the load of the catalog, when `[servers] load = "start"` and
+    /// it has not begun yet (CON-001; [`Service::begin_load`]).
+    pub(crate) fn begin_load(&self) {
+        let Some(calls) = self
+            .to_load
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        else {
+            return;
+        };
+        let task = Aborting::new(tokio::spawn(async move { calls.load().await }));
+        *self
+            .load
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(task);
     }
 }
 
@@ -477,6 +500,17 @@ impl Service {
         self.front.clone()
     }
 
+    /// Begins loading the catalog, with `[servers] load = "start"` (CON-001,
+    /// #485): every server the config allows started and listed at once, in
+    /// the background. The caller calls it once the start is done and its
+    /// stop paths are in place, a signal's handler among them, so any stop
+    /// from then on stops the load before the servers (8250601740).
+    pub fn begin_load(&self) {
+        if let Some(parts) = &self.parts {
+            parts.begin_load();
+        }
+    }
+
     /// Says that `serve` is beginning its own shutdown, before it stops
     /// serving: the calls it then cancels are not clients going away, so
     /// an approval request one of them asked records no failure (#350).
@@ -526,7 +560,12 @@ impl Service {
         }
         // The load stops before the servers do: nothing it started is left,
         // since the dispatcher stops every server it has (#469, #441).
-        if let Some(load) = &parts.load {
+        if let Some(load) = parts
+            .load
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
             load.abort();
         }
         parts.dispatcher.shutdown().await;
@@ -969,21 +1008,18 @@ pub(crate) async fn open(
     // passthrough's included.
     let run_tasks = Some(calls.run_tasks());
     let calls = Arc::new(calls);
-    // CON-001 (#485): every server the config allows is started and listed
-    // now, at once, in the background; `initialize` and `tools/list` do not
-    // wait for it, and the first call that needs the catalog waits only for
-    // what is still loading.
-    let load = (loaded.server_load == crate::config::ServerLoad::Start).then(|| {
-        let calls = calls.clone();
-        Aborting::new(tokio::spawn(async move { calls.load().await }))
-    });
+    // CON-001 (#485): the load begins only once the start's last step is
+    // done and the stop paths are in place ([`Parts::begin_load`]); `open`
+    // starts nothing (8250601740).
+    let to_load = (loaded.server_load == crate::config::ServerLoad::Start).then(|| calls.clone());
     Ok((
         calls,
         Parts {
             dispatcher,
             journal,
             listener,
-            load,
+            to_load: std::sync::Mutex::new(to_load),
+            load: std::sync::Mutex::new(None),
             telemetry,
             observations,
             pending,
