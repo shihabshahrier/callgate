@@ -3830,6 +3830,28 @@ mod tests {
         }
     }
 
+    /// APP-005, #676 (8245363604, 8246220483): an expiry past its scope's cap,
+    /// sent as a form's content and refused by `form.check` in `judge`, has
+    /// its own reason, which names `expires` and not the value sent.
+    ///
+    /// The mutant: `past_cap` given the shared reason.
+    #[tokio::test]
+    async fn app_005_an_expiry_past_its_scopes_cap_has_its_own_reason() {
+        use callgate_journal::ApprovalStore as _;
+
+        let (approver, store) = approver(60_000);
+        store.insert_approval(&row()).await.expect("stored");
+        let response = json!({"action": "accept", "content": {
+            "answer": "grant", "scope": "conversation", "expires": "2d"}});
+        let Err(refused) = approver.taken("apr_1", Some(&response)).await else {
+            panic!("taken");
+        };
+        let (_, reason) = *refused;
+        assert_eq!(reason, Some(Reason::PastCap));
+        let line = again_line(Reason::PastCap);
+        assert!(line.contains("`expires`") && !line.contains("2d"), "{line}");
+    }
+
     /// APP-005, #676 (8244500013): the decision to ask a 2025-era client
     /// once more. Only an answer from the form that callgate read and
     /// refused, at most once, while the call waits and the request is
