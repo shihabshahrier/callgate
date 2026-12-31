@@ -2838,9 +2838,11 @@ impl Calls {
         arguments: Value,
         shape: impl FnOnce(CallToolResult) -> Shaped + Send,
     ) -> CallEnd {
-        match self.begin(call, arguments).await {
+        match crate::stack::boxed(|| self.begin(call, arguments)).await {
             Started::Ended(end) => end,
-            Started::Begun(begun) => self.complete_shaped(*begun, None, shape).await,
+            Started::Begun(begun) => {
+                crate::stack::boxed(|| self.complete_shaped(*begun, None, shape)).await
+            }
         }
     }
 
@@ -3279,9 +3281,11 @@ impl Calls {
         answered: Option<Waited>,
         shape: impl FnOnce(CallToolResult) -> Shaped + Send,
     ) -> CallEnd {
-        match self.resolve(begun, answered).await {
+        match crate::stack::boxed(|| self.resolve(begun, answered)).await {
             Resolved::Ended(end) => end,
-            Resolved::Ready(ready) => self.send_shaped(*ready, shape, None).await,
+            Resolved::Ready(ready) => {
+                crate::stack::boxed(|| self.send_shaped(*ready, shape, None)).await
+            }
         }
     }
 

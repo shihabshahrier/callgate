@@ -244,7 +244,7 @@ impl CodeMode {
             );
             return calls.reject(MODE, name, call_arguments, &error, from).await;
         };
-        let (found, listed_at) = match calls.lookup(server, tool).await {
+        let (found, listed_at) = match crate::stack::boxed(|| calls.lookup(server, tool)).await {
             Ok(Lookup::Offered(found, epoch)) => (found, epoch),
             Ok(Lookup::Quarantined(changed)) => {
                 let error = quarantined_tool(server, tool, &changed);
@@ -264,8 +264,8 @@ impl CodeMode {
         // there, so a name made up under a code-only pattern stays
         // `unknown_tool`.
         // Code mode forwards no server's progress (decision on #19).
-        calls
-            .run(
+        crate::stack::boxed(|| {
+            calls.run(
                 MODE,
                 name,
                 server,
@@ -275,7 +275,8 @@ impl CodeMode {
                 None,
                 self,
             )
-            .await
+        })
+        .await
     }
 
     /// A script's run belongs to its request's conversation, which the
@@ -335,18 +336,23 @@ impl Surface for CodeMode {
                 };
                 let mode = self.clone();
                 let retried = from.retry().map(|_| request.clone());
-                approver
-                    .respond(
+                crate::stack::boxed(|| {
+                    approver.respond(
                         from,
                         script.as_deref(),
                         retried.as_ref(),
                         Some(self),
                         &*self.calls,
-                        move |from| async move { Ok(mode.answer(request, &from).await) },
+                        move |from| async move {
+                            Ok(crate::stack::boxed(|| mode.answer(request, &from)).await)
+                        },
                     )
-                    .await
+                })
+                .await
             }
-            None => Ok(self.answer(request, from).await.into()),
+            None => Ok(crate::stack::boxed(|| self.answer(request, from))
+                .await
+                .into()),
         };
         crate::approvals::terminal::write_held_if_asked(&self.calls).await;
         answer
