@@ -132,7 +132,7 @@ Each decision records the context, the choice, the alternatives considered, and 
 
 **Status:** Accepted
 
-- `hmac` 0.13 and `sha2` 0.11 (same as rmcp), `chacha20poly1305` 0.11, `ed25519-dalek` 3.0. `aws-lc-rs` arrives through rustls for TLS; we do not use it directly.
+- `hmac` 0.13 and `sha2` 0.11 (same as rmcp), `chacha20poly1305` 0.11, `ed25519-dalek` 3.0. `aws-lc-rs` arrives through rustls for TLS; we do not use it directly outside the test kit. `rustls-native-certs` 0.8, also in the tree through reqwest, tells a machine with no CA roots from a client that cannot be made for another reason (#475).
 
 ## ADR-017: benchmark and conformance harnesses in Python
 
