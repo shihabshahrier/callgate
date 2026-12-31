@@ -14924,62 +14924,90 @@ mod tests {
         assert_eq!(again, first, "the second call started the pool again");
     }
 
-    /// #135: a worker that sends a `call` after its `done` spoils no later
-    /// run. Each stray is caught after the run's end (`after_end`, in the
-    /// run that just ended) or before the next run's start (`before_start`,
-    /// in the run whose checkout found it). Either way the worker is killed
-    /// and journaled, and every run keeps the answer its own `done` gave.
+    /// #135: a worker that sends a `call` outside a run spoils no run. The
+    /// host looks for one after a run's end and before the next `start`, and
+    /// neither look waits, so each stray here is in the channel by then,
+    /// however slow the machine (#784):
+    ///
+    /// - `after_end`: the `call` comes in one write with its run's `done`. It
+    ///   is caught in the run that just ended, every time.
+    /// - `before_start`: the `call` comes in one write with the worker's
+    ///   `ready`, which the pool reads before any run. It is caught in the
+    ///   run whose checkout finds it, which takes another worker.
+    ///
+    /// Either way the worker is killed and journaled, and every run keeps
+    /// the answer its own `done` gave.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn exe_002_a_message_after_done_is_a_violation_and_spoils_no_run() {
-        let dir = tempfile::tempdir().expect("dir");
-        let worker = callgate_testkit::fake_worker::install_scripted(
-            dir.path(),
-            &[
-                json!({"type": "done", "output": "finished\n", "value": null,
-                       "stats": {"duration_ms": 0, "calls": 0, "peak_memory_bytes": 0}}),
-                json!({"type": "call", "seq": 1, "tool": "svc.ping", "arguments": {},
-                       "position": {"line": 1, "column": 1}}),
-            ],
-        );
-        let scripts = Scripts::new(worker, 1, ScriptLimits::default(), Outputs::default());
-        let (calls, journal) = calls();
-        let mut ids = Vec::new();
-        for n in 0..4 {
-            let answer = scripts
-                .run(&calls, &format!("run {n}"), &CallContext::new(), &Unshaped)
-                .await;
-            let shown = serde_json::to_value(&answer).expect("json");
-            assert_eq!(
-                shown["structuredContent"]["output"], "finished\n",
-                "run {n} was spoiled: {shown}"
+        use callgate_testkit::fake_worker::{install_scripted, install_scripted_start};
+
+        let done = json!({"type": "done", "output": "finished\n", "value": null,
+                          "stats": {"duration_ms": 0, "calls": 0, "peak_memory_bytes": 0}});
+        let stray = json!({"type": "call", "seq": 1, "tool": "svc.ping", "arguments": {},
+                           "position": {"line": 1, "column": 1}});
+        let ready = json!({"type": "ready", "protocol": callgate_proto::PROTOCOL_VERSION,
+                           "engines": ["python"]});
+        let end = json!({"end": true});
+        for (when, reasons) in [
+            ("after_end", ["after_end"; 4].as_slice()),
+            ("before_start", &["before_start"]),
+        ] {
+            let dir = tempfile::tempdir().expect("dir");
+            let worker = if when == "after_end" {
+                let together = json!({"together": [&done, &stray]});
+                install_scripted(dir.path(), &[together, end.clone()])
+            } else {
+                install_scripted_start(dir.path(), &[json!({"together": [&ready, &stray]})], &[])
+            };
+            let scripts = Scripts::new(
+                worker.clone(),
+                1,
+                ScriptLimits::default(),
+                Outputs::default(),
             );
-            assert_eq!(shown["structuredContent"]["calls"], json!([]), "{shown}");
-            ids.push(
-                shown["structuredContent"]["run_id"]
-                    .as_str()
-                    .expect("id")
-                    .to_owned(),
-            );
-        }
-        journal.flush().await.expect("flush");
-        let mut caught = Vec::new();
-        for id in &ids {
-            for entry in journal.entries(id).await.expect("entries") {
-                if entry.data["code"] == "protocol_violation" {
-                    assert_eq!(entry.data["violation"], "malformed", "{}", entry.data);
-                    caught.push(entry.data["reason"].as_str().unwrap_or("").to_owned());
+            if when == "before_start" {
+                // The pool's one worker is ready, its stray read with that.
+                // Those that follow it send nothing outside a run.
+                assert!(scripts.pool().await.is_ok(), "the pool starts");
+                let clean =
+                    install_scripted(&dir.path().join("clean"), &[done.clone(), end.clone()]);
+                std::fs::rename(clean, &worker).expect("the next workers' binary");
+            }
+            let (calls, journal) = calls();
+            let mut ids = Vec::new();
+            for n in 0..4 {
+                let answer = scripts
+                    .run(&calls, &format!("run {n}"), &CallContext::new(), &Unshaped)
+                    .await;
+                let shown = serde_json::to_value(&answer).expect("json");
+                assert_eq!(
+                    shown["structuredContent"]["output"], "finished\n",
+                    "{when}: run {n} was spoiled: {shown}"
+                );
+                assert_eq!(shown["structuredContent"]["calls"], json!([]), "{shown}");
+                ids.push(
+                    shown["structuredContent"]["run_id"]
+                        .as_str()
+                        .expect("id")
+                        .to_owned(),
+                );
+            }
+            journal.flush().await.expect("flush");
+            let mut caught = Vec::new();
+            for id in &ids {
+                for entry in journal.entries(id).await.expect("entries") {
+                    if entry.data["code"] == "protocol_violation" {
+                        assert_eq!(entry.data["violation"], "malformed", "{}", entry.data);
+                        caught.push(entry.data["reason"].as_str().unwrap_or("").to_owned());
+                    }
                 }
             }
+            assert_eq!(
+                caught, reasons,
+                "{when}: each stray, by the check it is for"
+            );
         }
-        // Every run's stray but perhaps the last one's is caught.
-        assert!(caught.len() >= ids.len() - 1, "{caught:?}");
-        assert!(
-            caught
-                .iter()
-                .all(|r| r == "after_end" || r == "before_start"),
-            "{caught:?}"
-        );
     }
 
     /// A worker that breaks the protocol is killed, and the attempt is
