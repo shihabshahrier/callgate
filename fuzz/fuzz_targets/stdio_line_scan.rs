@@ -18,11 +18,13 @@
 //! or as a line to count, and never also as an answer over the bound or a
 //! refusal. A whole line within the bound that is not refused is given so
 //! exactly when serde_json does not read it as JSON and it is not white
-//! space alone. The `id` it is given with is one the line holds, written as
-//! the line writes it.
+//! space alone. The `id` it is given with is one some token of the line
+//! reads as, read as the scan reads it, with rmcp's `RequestId`.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
+use rmcp::model::RequestId;
+use serde::Deserialize as _;
 
 // Ruling 3 on #232: what one input may make the parser allocate.
 #[global_allocator]
@@ -78,16 +80,27 @@ fuzz_target!(|data: &[u8]| {
             reports.iter().all(|(at, _)| at != line) && refused.iter().all(|(at, _)| at != line),
             "line {line} was given as one callgate cannot read and as an answer or a refusal"
         );
-        // Where serde writes the id back as the line wrote it (no
-        // backslash), the line holds it.
-        if let Some(id) = id
-            && !lines[*line].contains(&b'\\')
-        {
-            let written = serde_json::to_vec(id).expect("an id");
-            assert!(
-                lines[*line].windows(written.len()).any(|w| w == written),
-                "line {line} was given with an id it does not hold"
-            );
+        // The line holds the id, by value (8250258155 on #782): some token
+        // of it reads as the id, the way the scan reads one, with
+        // `RequestId`. A number in any form that reads as the same id is
+        // taken: `788e5` is read as 78800000, by the scan and by rmcp
+        // alike, so the bytes serde writes back need not be in the line. A
+        // string is read from each `"`, escapes and all, so a line with a
+        // `\` is checked too. What this does not catch, as the check by
+        // bytes did not: which token was the `id`'s value, since a token
+        // elsewhere in the line with the same value passes.
+        if let Some(id) = id {
+            let text = lines[*line];
+            let number = text
+                .split(|b| !matches!(b, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'))
+                .any(|token| {
+                    serde_json::from_slice::<RequestId>(token).is_ok_and(|read| read == *id)
+                });
+            let string = text.iter().enumerate().filter(|(_, b)| **b == b'"').any(|(at, _)| {
+                RequestId::deserialize(&mut serde_json::Deserializer::from_slice(&text[at..]))
+                    .is_ok_and(|read| read == *id)
+            });
+            assert!(number || string, "line {line} was given with an id it does not hold");
         }
     }
     for (index, line) in lines.iter().enumerate() {
