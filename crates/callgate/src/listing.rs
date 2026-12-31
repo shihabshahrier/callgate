@@ -1968,6 +1968,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn con_005_795_a_catalog_is_not_served_past_a_pins_reload() {
         let servers = Servers::new(&["svc"], r#"{"ttlMs": 600000}"#, SetClock::at(NOW));
+        // The first catalog lists svc, so it is not stored (its own keep
+        // moved the count); the second is built from what is kept, and
+        // stored.
+        let _ = servers.listings.catalog().await;
         let before = servers.listings.catalog().await;
         assert!(before.tool("svc.t").is_none(), "svc.t has no pin yet");
         servers.write_lock(&[("svc.t", &kept_t(&servers))]);
