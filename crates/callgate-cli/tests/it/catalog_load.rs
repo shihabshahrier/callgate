@@ -850,6 +850,81 @@ async fn con_001_a_stop_during_a_hung_start_at_the_load_does_not_wait_it_out(#[c
     assert!(left.is_empty(), "left after serve stopped: {left:?}");
 }
 
+#[rstest::rstest]
+#[case::a_lookup("lookup_looked")]
+#[case::the_catalog("catalog_looked")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_001_a_listing_the_load_keeps_while_a_request_looks_is_taken(#[case] stage: &str) {
+    // The hosted run at 12e3e3c3 on #786: a request that looked for `s1`'s
+    // listing, found none and then waited, listed `s1` again when the
+    // load kept its listing between the request's look and its wait. The
+    // request counts as kept while it waited every listing kept after its
+    // look began, so it takes the load's: `s1` is listed once.
+    //
+    // `s1` holds its listing `HOLD_MS`. The request is held after its look
+    // (`CALLGATE_TEST_STORE=hold:<stage>:<dir>`) until 3 s after the load's
+    // listing could first be answered, so the load keeps it meanwhile.
+    // `lookup_looked`: a direct call in passthrough, which looks `s1.lookup`
+    // up; `catalog_looked`: `search_tools`, which reads the catalog.
+    const HOLD_MS: u64 = 5_000;
+    let mode = if stage == "lookup_looked" {
+        "passthrough"
+    } else {
+        "code"
+    };
+    let setup = Setup::new(mode, vec![server("s1", Some(HOLD_MS))], "", "");
+    let hold = setup.path().join("hold");
+    std::fs::create_dir(&hold).expect("the hold's directory");
+    let hook = format!("hold:{stage}:{}", hold.display());
+    let (child, client, _) = setup.serve(&[("CALLGATE_TEST_STORE", &hook)]).await;
+    assert!(
+        setup.wait_listing(&["s1"], LOAD_LIMIT).await,
+        "the load did not list s1: {}",
+        setup.stderr()
+    );
+    let arrived = setup.listing_arrivals("s1")[0];
+    let lookup = stage == "lookup_looked";
+    let request = tokio::spawn(async move {
+        let answer = if lookup {
+            call(&client, "s1__lookup", json!({})).await
+        } else {
+            call(&client, "search_tools", json!({"query": "lookup"})).await
+        };
+        (client, answer)
+    });
+    let held = hold.join(format!("{stage}-held"));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !held.exists() && !request.is_finished() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        held.exists(),
+        "the request was not held after its look ({stage}): {}",
+        setup.stderr()
+    );
+    loop {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after 1970")
+            .as_millis();
+        if u64::try_from(now).expect("ms") >= arrived + HOLD_MS + 3_000 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    std::fs::write(hold.join(format!("{stage}-release")), "").expect("release");
+    let (client, answer) = request.await.expect("the request");
+    let listed = setup.listings("s1");
+    stop(child, client).await;
+    assert_ne!(answer["isError"], json!(true), "{stage}: {answer}");
+    assert!(answer.to_string().contains("s1"), "{stage}: {answer}");
+    assert_eq!(
+        listed, 1,
+        "{stage}: the request listed s1 again: it missed the listing the load kept while it \
+         looked"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn con_001_initialize_and_tools_list_do_not_wait_for_the_load() {
     // Item 1: `initialize` and `tools/list` are answered without waiting

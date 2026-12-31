@@ -913,6 +913,100 @@ fn output(answer: &Value) -> String {
         .to_owned()
 }
 
+/// Waits up to 20 s for the file `path`, or for `done` to say so first;
+/// whether the file is there.
+async fn appeared(path: &Path, done: impl Fn() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !path.exists() && !done() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    path.exists()
+}
+
+/// alpha (`alpha_ttl`) and beta, which holds its listing 3 s, so the load
+/// keeps alpha's first; `serve` with the test holds `stages`, in their
+/// directory. The setup, `serve`, its client and the holds' directory.
+async fn held_load(alpha_ttl: Value, stages: &str) -> (Setup, Child, Client, std::path::PathBuf) {
+    let setup = Setup::new(
+        "code",
+        hinted("alpha", alpha_ttl),
+        scenario("beta", json!({"list_delay_ms": 3_000})),
+        "",
+    );
+    let hold = setup.path().join("hold");
+    std::fs::create_dir(&hold).expect("the holds' directory");
+    let hook = format!("hold:{stages}:{}", hold.display());
+    let (child, client) = setup
+        .serve_with_env(&[("CALLGATE_TEST_STORE", &hook)])
+        .await;
+    assert!(
+        appeared(&hold.join("load_kept-held"), || false).await,
+        "the load kept no listing: {}",
+        setup.stderr()
+    );
+    assert_eq!(
+        setup.listings(),
+        (1, 1),
+        "the load is held after keeping alpha's listing, with beta's still out"
+    );
+    (setup, child, client, hold)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_001_a_lookup_while_the_load_keeps_takes_its_listing() {
+    // The hosted run at 12e3e3c3 on #786 (8255664912): the load's listing
+    // is the load's, once, from the moment a request can see it. alpha
+    // says `ttlMs: 0`. The load is held right after it has kept alpha's
+    // listing; a lookup of `alpha.echo` then takes that listing, and alpha
+    // is listed once. Were the listing seen before it is marked as the
+    // load's, it would not be fresh and not the load's, and the lookup
+    // would list alpha itself. The lookup is held after its look, if it
+    // gets there, until the load has gone on.
+    let (setup, child, client, hold) = held_load(json!(0), "load_kept,lookup_looked").await;
+    let request = tokio::spawn(async move {
+        let found = call(&client, "get_tool", json!({"name": "alpha.echo"})).await;
+        (client, found)
+    });
+    let looked = appeared(&hold.join("lookup_looked-held"), || request.is_finished()).await;
+    std::fs::write(hold.join("load_kept-release"), "").expect("release the load");
+    std::fs::write(hold.join("lookup_looked-release"), "").expect("release the lookup");
+    let (client, found) = request.await.expect("the lookup");
+    let listed = setup.listings().0;
+    stop(child, client).await;
+    assert_ne!(found["isError"], json!(true), "{found}");
+    assert_eq!(
+        listed, 1,
+        "the lookup listed alpha again (held after its look: {looked}): it saw the load's \
+         listing before it was marked as the load's"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_001_the_loads_listing_taken_while_the_load_keeps_is_spent() {
+    // The hosted run at 12e3e3c3 on #786 (8255664912): the load's one use
+    // is spent by the request that takes it, even while the load is still
+    // keeping. alpha says `ttlMs: 60000`. The load is held right after it
+    // has kept alpha's listing, and `get_tool` takes it. Once that listing
+    // has expired, the next `get_tool` lists alpha again. Were the load's
+    // mark set after the first request took the listing, the use would be
+    // left, and the expired listing served once more with no listing.
+    let (setup, child, client, hold) = held_load(json!(60_000), "load_kept").await;
+    get_tool(&client, "alpha.echo").await;
+    std::fs::write(hold.join("load_kept-release"), "").expect("release the load");
+    // The load goes on; whatever it does to alpha's listing after its keep
+    // is done well within this.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    setup.clock(T0_61S);
+    get_tool(&client, "alpha.echo").await;
+    let listed = setup.listings().0;
+    stop(child, client).await;
+    assert_eq!(
+        listed, 2,
+        "alpha's expired listing was served once more with no listing: the load's one use, \
+         spent by the first get_tool, was marked after it"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn con_005_a_failed_relist_is_never_served_to_get_tool_or_call_tool() {
     // Criterion 7 on the lookup path (M4b): alpha's `echo` silently grows
