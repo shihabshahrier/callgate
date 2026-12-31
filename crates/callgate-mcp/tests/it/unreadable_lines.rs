@@ -191,3 +191,217 @@ async fn tru_002_a_start_that_ends_at_its_timeout_says_how_many_lines_came() {
     );
     within(dispatcher.shutdown()).await;
 }
+
+/// What [`cut_sse_server`] does when rmcp asks for its events again.
+#[derive(Debug, Clone, Copy)]
+enum Again {
+    /// It gives the cut event whole.
+    Comes,
+    /// It refuses the GET: 405.
+    Refused,
+    /// It answers the GET with an SSE response that ends with nothing.
+    Nothing,
+}
+
+/// An MCP server over HTTP with one tool, `echo`, whose answer to a call is
+/// the reviewer's case on #782 (8246601120): an SSE response with no length,
+/// ended by its connection, that ends in the answer cut part way, after a
+/// priming event `e1` with `retry: 50`. A GET with `Last-Event-ID` gets
+/// `again`; one without it is refused (no standalone stream). Returns its
+/// URL and the `Last-Event-ID`s of the GETs it was sent.
+async fn cut_sse_server(again: Again) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let url = format!("http://{}/mcp", listener.local_addr().expect("address"));
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let call_id = Arc::new(std::sync::Mutex::new(serde_json::Value::Null));
+    let heard = Arc::clone(&asked);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let asked = Arc::clone(&heard);
+            let call_id = Arc::clone(&call_id);
+            tokio::spawn(async move {
+                let _ = answer_cut(stream, again, &asked, &call_id).await;
+            });
+        }
+    });
+    (url, asked)
+}
+
+/// One HTTP exchange of [`cut_sse_server`].
+async fn answer_cut(
+    mut stream: tokio::net::TcpStream,
+    again: Again,
+    asked: &std::sync::Mutex<Vec<String>>,
+    call_id: &std::sync::Mutex<serde_json::Value>,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let mut data = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        if let Some(at) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+            break at + 4;
+        }
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            return Ok(());
+        }
+        data.extend_from_slice(&chunk[..read]);
+    };
+    let head = String::from_utf8_lossy(&data[..head_end]).to_ascii_lowercase();
+    let header = |name: &str| {
+        head.lines()
+            .find_map(|line| line.strip_prefix(&format!("{name}:")))
+            .map(|value| value.trim().to_owned())
+    };
+    let length: usize = header("content-length")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    while data.len() < head_end + length {
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            break;
+        }
+        data.extend_from_slice(&chunk[..read]);
+    }
+    let body = &data[head_end..(head_end + length).min(data.len())];
+    let json = |value: serde_json::Value| {
+        let body = value.to_string();
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let refused =
+        "HTTP/1.1 405 Method Not Allowed\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+    let events = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+    let reply = if head.starts_with("post ") {
+        let message: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+        match (message["method"].as_str(), message.get("id").cloned()) {
+            (_, None) => {
+                "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_owned()
+            }
+            (Some("initialize"), Some(id)) => json(json!({"jsonrpc": "2.0", "id": id, "result": {
+                "protocolVersion": message["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "cut", "version": "1"}}})),
+            (Some("tools/list"), Some(id)) => json(json!({"jsonrpc": "2.0", "id": id, "result": {
+                "tools": [{"name": "echo", "inputSchema": {"type": "object"}}]}})),
+            (Some("tools/call"), Some(id)) => {
+                let cut = format!(
+                    "{events}id: e1\nretry: 50\ndata:\n\nid: e2\ndata: \
+                     {{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"content\":[{{\"type\":\"text\",\"te"
+                );
+                *call_id.lock().expect("lock") = id;
+                cut
+            }
+            (_, Some(id)) => json(json!({"jsonrpc": "2.0", "id": id,
+                "error": {"code": -32601, "message": "Method not found"}})),
+        }
+    } else if head.starts_with("get ") {
+        match header("last-event-id") {
+            None => refused.to_owned(),
+            Some(from) => {
+                asked.lock().expect("lock").push(from);
+                match again {
+                    Again::Comes => {
+                        let id = call_id.lock().expect("lock").clone();
+                        let answer = json!({"jsonrpc": "2.0", "id": id,
+                            "result": {"content": [{"type": "text", "text": "pong"}]}});
+                        format!("{events}id: e2\ndata: {answer}\n\n")
+                    }
+                    Again::Refused => refused.to_owned(),
+                    Again::Nothing => events.to_owned(),
+                }
+            }
+        }
+    } else {
+        refused.to_owned()
+    };
+    stream.write_all(reply.as_bytes()).await?;
+    stream.shutdown().await
+}
+
+/// #453, point 1 of the architect's 8246628320 on #782 (the reviewer's
+/// 8246601120): an SSE answer its response ends in, cut part way after an
+/// event with an id, is no event by SSE's rules. rmcp asks for it again
+/// with `Last-Event-ID`, once, and the call returns the whole answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tru_002_an_sse_answer_its_response_ends_in_comes_when_asked_for_again() {
+    let (url, asked) = cut_sse_server(Again::Comes).await;
+    let server = ServerConfig::http("cut", url).timeout(Duration::from_secs(10));
+    let dispatcher = Dispatcher::new(vec![server]).expect("a valid config");
+    let call = call("cut.echo", json!({}));
+    let permit = permit(&call).await;
+    let answer = within(dispatcher.call(permit, call))
+        .await
+        .expect("the whole answer");
+    let answer = serde_json::to_value(&answer).expect("JSON");
+    assert_eq!(answer["content"][0]["text"], "pong", "{answer}");
+    assert_eq!(*asked.lock().expect("lock"), ["e1"]);
+    within(dispatcher.shutdown()).await;
+}
+
+/// #453, point 3 of the architect's 8246628320 on #782: the same cut
+/// answer, and asking again brings no answer. Each ending accounts for the
+/// event once:
+///
+/// - the GET is refused (405): rmcp gives up asking and tells the request
+///   its response closed before its answer, which callgate knows; the call
+///   fails then, as an answer callgate could not read, and nothing is
+///   counted;
+/// - the GET's stream ends with nothing, each time rmcp asks: callgate
+///   cannot know the answer will not come, so the call ends at its
+///   `timeout`, with the event in its `unreadable_lines`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tru_002_an_sse_answer_asked_for_again_that_does_not_come_is_accounted_once() {
+    let limit = Duration::from_secs(10);
+    let (url, asked) = cut_sse_server(Again::Refused).await;
+    let dispatcher = Dispatcher::new(vec![ServerConfig::http("cut", url).timeout(limit)])
+        .expect("a valid config");
+    let call_refused = call("cut.echo", json!({}));
+    let permit_refused = permit(&call_refused).await;
+    let began = std::time::Instant::now();
+    let refused = within(dispatcher.call(permit_refused, call_refused))
+        .await
+        .expect_err("no answer");
+    assert!(
+        began.elapsed() < limit / 2,
+        "it waited {:?}",
+        began.elapsed()
+    );
+    assert_eq!(
+        (
+            refused.code(),
+            refused.unreadable_answer(),
+            refused.unreadable_lines()
+        ),
+        ("protocol_error", true, 0),
+        "{refused}"
+    );
+    assert_eq!(*asked.lock().expect("lock"), ["e1"]);
+    within(dispatcher.shutdown()).await;
+
+    let limit = Duration::from_secs(3);
+    let (url, asked) = cut_sse_server(Again::Nothing).await;
+    let dispatcher = Dispatcher::new(vec![ServerConfig::http("cut", url).timeout(limit)])
+        .expect("a valid config");
+    let call_nothing = call("cut.echo", json!({}));
+    let permit_nothing = permit(&call_nothing).await;
+    let nothing = within(dispatcher.call(permit_nothing, call_nothing))
+        .await
+        .expect_err("no answer");
+    assert_eq!(
+        (nothing.code(), nothing.unreadable_lines()),
+        ("timeout", 1),
+        "{nothing}"
+    );
+    let asked = asked.lock().expect("lock").clone();
+    assert!(
+        !asked.is_empty() && asked.iter().all(|from| from == "e1"),
+        "{asked:?}"
+    );
+    within(dispatcher.shutdown()).await;
+}

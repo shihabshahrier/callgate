@@ -830,4 +830,275 @@ mod tests {
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
+
+    /// rmcp's retry policy for SSE responses, as callgate's HTTP transport
+    /// has it.
+    fn policy() -> Arc<dyn SseRetryPolicy> {
+        rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(
+            "http://127.0.0.1:1/mcp",
+        )
+        .retry_config
+    }
+
+    /// Request `id`, a `tools/call`, sent: open on `oversized`.
+    fn sent(oversized: &Oversized, id: i64) {
+        let request: rmcp::model::ClientJsonRpcMessage =
+            serde_json::from_value(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                   "params": {"name": "x", "arguments": {}}}))
+            .expect("a request");
+        oversized.sending(&request);
+    }
+
+    /// The bytes `events` passes on of `stream`, read to its end.
+    fn read(mut events: Events, stream: &[u8]) -> Vec<u8> {
+        let mut out = VecDeque::new();
+        events.chunk(stream, &mut out);
+        events.finish(&mut out);
+        out.into_iter().flat_map(|bytes| bytes.to_vec()).collect()
+    }
+
+    /// The reviewer's case on #782 (8246601120): a priming event with an
+    /// id and a `retry`.
+    const PRIMING: &[u8] = b"id: e1\nretry: 50\ndata:\n\n";
+
+    /// Event `e2`, request `id`'s answer, cut part way by the response's
+    /// end.
+    fn cut(id: i64) -> Vec<u8> {
+        format!(
+            "id: e2\ndata: {{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"content\":[{{\"type\":\"text\",\"te"
+        )
+        .into_bytes()
+    }
+
+    /// Event `e2` whole.
+    fn whole(id: i64) -> Vec<u8> {
+        format!(
+            "id: e2\ndata: {{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"pong\"}}]}}}}\n\n"
+        )
+        .into_bytes()
+    }
+
+    /// What `oversized` ended, and what it counted.
+    fn accounted(oversized: &Oversized) -> (Vec<RequestId>, u64) {
+        (oversized.recorded(), oversized.unreadable_lines())
+    }
+
+    /// A connection whose response to request 5, a POST's, ended in its
+    /// answer cut after event `e1`: held, neither ended nor counted.
+    fn holding() -> Arc<Oversized> {
+        let oversized = Arc::new(Oversized::default());
+        sent(&oversized, 5);
+        let events = Events::new("web", Arc::clone(&oversized)).resuming(
+            policy(),
+            Some(RequestId::Number(5)),
+            None,
+        );
+        assert_eq!(read(events, &[PRIMING, &cut(5)].concat()), PRIMING);
+        assert_eq!(accounted(&oversized), (vec![], 0));
+        oversized
+    }
+
+    /// The response rmcp asks for again from event id `from`.
+    fn resumed(oversized: &Arc<Oversized>, from: &str) -> Events {
+        Events::new("web", Arc::clone(oversized)).resuming(policy(), None, Some(from.to_owned()))
+    }
+
+    /// #453, points 1 and 2 of the architect's 8246628320 on #782 (the
+    /// reviewer's 8246601120): an SSE event its response ends in, whose data
+    /// callgate cannot read, ends no request and is not counted when rmcp
+    /// will ask for it again, which is rmcp 3.9.0's own condition: it has an
+    /// event id from before the event, and an interval to wait (the server's
+    /// `retry`, or its policy's first). When the event comes again whole, it
+    /// passes: the call gets its answer, and nothing is counted. With no
+    /// event id before it, or no interval, or no retry policy (the fuzz
+    /// targets), it is accounted for at once, as before.
+    #[test]
+    fn tru_002_an_sse_event_rmcp_asks_for_again_ends_nothing_and_is_not_counted() {
+        let oversized = holding();
+        let again = read(resumed(&oversized, "e1"), &whole(5));
+        assert_eq!(again, whole(5), "the answer passes when it comes again");
+        let answer: ServerJsonRpcMessage =
+            serde_json::from_slice(&again[b"id: e2\ndata: ".len()..]).expect("an answer");
+        oversized.received(&answer);
+        oversized.connection_ended("web");
+        assert_eq!(
+            accounted(&oversized),
+            (vec![], 0),
+            "answered, never counted"
+        );
+
+        /// A policy that gives no interval, as rmcp's `NeverRetry`
+        /// (which only rmcp can make).
+        #[derive(Debug)]
+        struct NoInterval;
+        impl SseRetryPolicy for NoInterval {
+            fn retry(&self, _: usize) -> Option<std::time::Duration> {
+                None
+            }
+        }
+        let never: Arc<dyn SseRetryPolicy> = Arc::new(NoInterval);
+        for (what, stream, retry, held) in [
+            (
+                "an id and a retry",
+                [PRIMING, &cut(5)].concat(),
+                Some(policy()),
+                true,
+            ),
+            (
+                "an id, no retry, the policy's interval",
+                [&b"id: e1\ndata:\n\n"[..], &cut(5)].concat(),
+                Some(policy()),
+                true,
+            ),
+            (
+                "an id and a retry, a policy with no interval",
+                [PRIMING, &cut(5)].concat(),
+                Some(Arc::clone(&never)),
+                true,
+            ),
+            (
+                "an id, no retry, a policy with no interval",
+                [&b"id: e1\ndata:\n\n"[..], &cut(5)].concat(),
+                Some(Arc::clone(&never)),
+                false,
+            ),
+            (
+                "no event id before it",
+                [&b"retry: 50\ndata:\n\n"[..], &cut(5)[b"id: e2\n".len()..]].concat(),
+                Some(policy()),
+                false,
+            ),
+            ("no retry policy", [PRIMING, &cut(5)].concat(), None, false),
+        ] {
+            let oversized = Arc::new(Oversized::default());
+            sent(&oversized, 5);
+            let events = Events::new("web", Arc::clone(&oversized));
+            let events = match retry {
+                Some(retry) => events.resuming(retry, Some(RequestId::Number(5)), None),
+                None => events,
+            };
+            let passed = read(events, &stream);
+            let error = serde_json::to_string(&unreadable(RequestId::Number(5))).expect("JSON");
+            if held {
+                assert_eq!(accounted(&oversized), (vec![], 0), "{what}");
+                assert!(!passed.ends_with(error.as_bytes()), "{what}");
+            } else {
+                assert_eq!(
+                    accounted(&oversized),
+                    (vec![RequestId::Number(5)], 0),
+                    "{what}: ended at once"
+                );
+                assert!(
+                    passed.ends_with(format!("data: {error}\n\n").as_bytes()),
+                    "{what}"
+                );
+            }
+        }
+    }
+
+    /// #453, points 3 and 4 of the architect's 8246628320 on #782: an SSE
+    /// event held while rmcp asks for it again is accounted for exactly
+    /// once in every ending, and never both counted and answered:
+    ///
+    /// - it comes again whole: it passes, nothing counted, nothing ended;
+    /// - it comes again whole and unreadable: it ends its request, once;
+    /// - it comes again cut again, or not at all: it stays held, from
+    ///   rmcp's last event id (a priming event moves it);
+    /// - rmcp gives up asking (the GET refused, or no more retries) and
+    ///   tells the request its response closed before its answer: the event
+    ///   ends the request it answers, as an answer callgate could not read;
+    /// - the request's wait ends (its `timeout`), the connection ends, or an
+    ///   answer for the request comes some other way: it is counted;
+    /// - past 64 held, the oldest is counted.
+    #[tokio::test]
+    async fn tru_002_an_sse_event_held_is_accounted_for_once_in_every_ending() {
+        let five = || vec![RequestId::Number(5)];
+        let gave_up = || {
+            ServerJsonRpcMessage::error(
+                ErrorData::internal_error(
+                    "streamable HTTP response stream closed before its final response",
+                    None,
+                ),
+                Some(RequestId::Number(5)),
+            )
+        };
+
+        let oversized = holding();
+        let bad = b"id: e2\ndata: {\"jsonrpc\":\"2.0\",\"id\":5,\"result\":x}\n\n";
+        let passed = read(resumed(&oversized, "e1"), bad);
+        let error = serde_json::to_string(&unreadable(RequestId::Number(5))).expect("JSON");
+        assert_eq!(passed, format!("data: {error}\n\n").into_bytes());
+        oversized.received(&gave_up());
+        oversized.connection_ended("web");
+        assert_eq!(accounted(&oversized), (five(), 0), "whole and unreadable");
+
+        let oversized = holding();
+        assert!(read(resumed(&oversized, "e1"), &cut(5)).is_empty());
+        assert!(read(resumed(&oversized, "e1"), b"").is_empty());
+        assert_eq!(
+            accounted(&oversized),
+            (vec![], 0),
+            "cut again, then nothing"
+        );
+        assert_eq!(read(resumed(&oversized, "e1"), &whole(5)), whole(5));
+        oversized.connection_ended("web");
+        assert_eq!(accounted(&oversized), (vec![], 0), "then whole");
+
+        let oversized = holding();
+        let priming = b"id: e3\nretry: 50\ndata:\n\n";
+        assert_eq!(read(resumed(&oversized, "e1"), priming), priming);
+        assert_eq!(read(resumed(&oversized, "e3"), &whole(5)), whole(5));
+        oversized.connection_ended("web");
+        assert_eq!(
+            accounted(&oversized),
+            (vec![], 0),
+            "moved by a priming event"
+        );
+
+        let oversized = holding();
+        assert!(read(resumed(&oversized, "e1"), b"").is_empty());
+        oversized.received(&gave_up());
+        oversized.connection_ended("web");
+        assert_eq!(accounted(&oversized), (five(), 0), "rmcp gave up");
+
+        let oversized = holding();
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_millis(10),
+            oversized.answered(&RequestId::Number(5)),
+        )
+        .await;
+        assert!(waited.is_err());
+        assert_eq!(accounted(&oversized), (vec![], 1), "its wait ended");
+        oversized.received(&gave_up());
+        oversized.connection_ended("web");
+        assert_eq!(accounted(&oversized), (vec![], 1), "counted once");
+
+        let oversized = holding();
+        oversized.connection_ended("web");
+        assert_eq!(accounted(&oversized), (vec![], 1), "the connection ended");
+
+        let oversized = holding();
+        let answer: ServerJsonRpcMessage =
+            serde_json::from_slice(&whole(5)[b"id: e2\ndata: ".len()..]).expect("an answer");
+        oversized.received(&answer);
+        oversized.connection_ended("web");
+        assert_eq!(
+            accounted(&oversized),
+            (vec![], 1),
+            "answered some other way"
+        );
+
+        let oversized = Arc::new(Oversized::default());
+        for id in 0..65 {
+            sent(&oversized, id);
+            let events = Events::new("web", Arc::clone(&oversized)).resuming(
+                policy(),
+                Some(RequestId::Number(id)),
+                None,
+            );
+            let primed = format!("id: p{id}\ndata:\n\n");
+            read(events, &[primed.as_bytes(), &cut(id)].concat());
+        }
+        assert_eq!(accounted(&oversized), (vec![], 1), "past 64 held");
+    }
 }
