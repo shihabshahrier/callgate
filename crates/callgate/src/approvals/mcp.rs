@@ -2018,6 +2018,21 @@ pub(super) enum Reason {
 }
 
 impl Reason {
+    /// Every reason, in the order of the list.
+    #[cfg(test)]
+    pub(super) const ALL: [Reason; 10] = [
+        Reason::UnknownKey,
+        Reason::KeepNotBoolean,
+        Reason::NotAnAnswer,
+        Reason::NoGrant,
+        Reason::ScopeNotOffered,
+        Reason::ForAGrant,
+        Reason::ItemsNeeded,
+        Reason::ItemsNotOffered,
+        Reason::NotADuration,
+        Reason::NotOffered,
+    ];
+
     /// Its text.
     pub(super) fn text(self) -> &'static str {
         match self {
@@ -3647,6 +3662,57 @@ mod tests {
                 let refused = read_form(&plan, &content(sent.clone())).expect_err("taken");
                 assert_eq!(refused.reason, Reason::UnknownKey, "{sent}");
             }
+        }
+    }
+
+    /// APP-005, #676 (8244500013; bound 1 of 8242063261): the second ask's
+    /// message, the first one's with the reason line before it, stays inside
+    /// APP-003's bound, the callback's 1 MiB the largest request is built to
+    /// (ruling 9 of the review of #288; `largest_plans`). Held at the largest
+    /// message, a plan stored with its run, of each of the largest plans,
+    /// with the longest reason, for the whole elicitation as it is sent.
+    ///
+    /// The mutant: the second message holding the first one's text twice,
+    /// which the shape of the message turns red; the bound itself has room
+    /// for that, so no message a mutant of one line makes passes it.
+    #[tokio::test]
+    async fn app_005_a_second_ask_stays_inside_the_requests_bound() {
+        let (approver, _) = approver(60_000);
+        let longest = Reason::ALL
+            .into_iter()
+            .max_by_key(|reason| again_line(*reason).len())
+            .expect("a reason");
+        for (shape, items) in crate::approvals::tests::largest_plans().await {
+            let total = items.len();
+            let summary = callgate_gate::approvals::PlanSummary {
+                sites_total: total,
+                sites_shown: total,
+                unresolved: 3,
+            };
+            let stored = approver
+                .engine()
+                .prepare_plan(
+                    "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8",
+                    items,
+                    summary,
+                    "code",
+                    1_793_982_600_000,
+                    true,
+                )
+                .expect("prepared");
+            let again = elicitation_again(&stored.row, longest);
+            let sent = again.to_string().len();
+            assert!(
+                sent <= crate::approvals::callback::MAX_REQUEST_BYTES,
+                "{shape}: the second ask is {sent} bytes, its request's text {}",
+                stored.row.text.len()
+            );
+            let message = again["message"].as_str().expect("a message");
+            assert_eq!(
+                message,
+                format!("{}\n\n{}", again_line(longest), stored.row.text),
+                "{shape}"
+            );
         }
     }
 
