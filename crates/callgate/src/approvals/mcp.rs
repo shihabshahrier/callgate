@@ -3830,6 +3830,58 @@ mod tests {
         }
     }
 
+    /// APP-005, #676 (8246764231): a key the form has, sent as a value of
+    /// another type, is refused through `judge` with a line true of it, which
+    /// names the keys that take text and no value sent; a key the form does
+    /// not have keeps its own line.
+    ///
+    /// The mutant: a known key of another type given the line of a key the
+    /// form does not have.
+    #[tokio::test]
+    async fn app_005_a_known_key_of_another_type_has_a_line_true_of_it() {
+        use callgate_journal::ApprovalStore as _;
+
+        let (approver, store) = approver(60_000);
+        store.insert_approval(&row()).await.expect("stored");
+        let line =
+            |reason: &str| format!("callgate could not take the answer: {reason}. Answer again.");
+        let cases = [
+            (
+                json!({"answer": 1}),
+                "the value of `answer`, `scope`, `expires` or `items` is not text",
+            ),
+            (
+                json!({"answer": "approve", "scope": null}),
+                "the value of `answer`, `scope`, `expires` or `items` is not text",
+            ),
+            (
+                json!({"answer": "deny", "scope": false}),
+                "the value of `answer`, `scope`, `expires` or `items` is not text",
+            ),
+            (
+                json!({"answer": "grant", "expires": 5}),
+                "the value of `answer`, `scope`, `expires` or `items` is not text",
+            ),
+            (
+                json!({"answer": "approve", "items": ["1"]}),
+                "the value of `answer`, `scope`, `expires` or `items` is not text",
+            ),
+            (
+                json!({"answer": "approve", "note": "x"}),
+                "the answer has a key the form does not have",
+            ),
+        ];
+        for (content, reason) in cases {
+            let response = json!({"action": "accept", "content": content});
+            let Err(refused) = approver.taken("apr_1", Some(&response)).await else {
+                panic!("{content} was taken");
+            };
+            let (_, given) = *refused;
+            let given = given.unwrap_or_else(|| panic!("{content}: no reason"));
+            assert_eq!(again_line(given), line(reason), "{content}");
+        }
+    }
+
     /// APP-005, #676 (8245363604, 8246220483): an expiry past its scope's cap,
     /// sent as a form's content and refused by `form.check` in `judge`, has
     /// its own reason, which names `expires` and not the value sent.
