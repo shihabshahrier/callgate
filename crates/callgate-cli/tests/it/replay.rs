@@ -420,6 +420,7 @@ async fn jrn_005_a_call_the_record_lacks_exits_1_naming_it() {
     // and arguments hash.
     let setup = Setup::new("code", true, "", "");
     let (run_id, _) = record(&setup, "print(svc.fetch(q='one'))\n").await;
+    let before = setup.svc_requests();
     let arguments = json!({"n": 1});
     let fake = worker(
         setup.path(),
@@ -446,7 +447,12 @@ async fn jrn_005_a_call_the_record_lacks_exits_1_naming_it() {
     for part in ["1", "svc.ping", hash.as_str()] {
         assert!(printed.contains(part), "{part}: {printed}");
     }
-    assert_eq!(setup.svc_requests(), setup.svc.requests().len());
+    // The call the record lacks reaches no server: replay starts none.
+    assert_eq!(
+        setup.svc_requests(),
+        before,
+        "a server was started or called"
+    );
 }
 
 // --- criterion 4: runs that cannot be replayed --------------------------------------------------

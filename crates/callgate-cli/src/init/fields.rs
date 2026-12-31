@@ -14,8 +14,8 @@ use callgate::secrets::{ExposeSecret, MIN_SECRET_CHARS, SecretName, SecretString
 use serde_json::{Map, Value};
 
 use super::{
-    Failure, Names, RESERVED_HEADERS, Setting, Transport, Unfilled, bearer_token, expand_with,
-    is_env_name, is_http_token, secret_base, string, string_map,
+    Failure, Names, RESERVED_HEADERS, Setting, Transport, Unfilled, bearer_token, expand_into,
+    expand_within, is_env_name, is_http_token, secret_base, string, string_map,
 };
 
 /// A text value of an entry, its variables expanded.
@@ -32,11 +32,78 @@ pub(super) enum Text {
     },
 }
 
+/// The text the variables of one client file expand to, counted as it is
+/// built: a field at most 64 KiB (`MAX_TEXT`), the file in all at most a
+/// client file's bound, 64 MiB, so the text never grows past either before
+/// `init` refuses it. A refusal names the file, when it is known, and the
+/// field, never the value.
+pub(super) struct Expansion<'a> {
+    file: Option<&'a Path>,
+    bytes: std::cell::Cell<u64>,
+}
+
+impl<'a> Expansion<'a> {
+    pub(super) fn new(file: Option<&'a Path>) -> Self {
+        Expansion {
+            file,
+            bytes: std::cell::Cell::new(0),
+        }
+    }
+
+    /// `piece` added to `out`, the expanded `what` of server `server`; or,
+    /// when `out` would pass the field's bound or the file's text its own,
+    /// the refusal, before anything is added.
+    pub(super) fn push(
+        &self,
+        out: &mut String,
+        piece: &str,
+        server: &str,
+        what: &str,
+    ) -> Result<(), Failure> {
+        // The file's path is written only into a refusal: a piece that is
+        // added costs no allocation for it.
+        let file = || {
+            self.file
+                .map(|file| format!(" in {}", file.display()))
+                .unwrap_or_default()
+        };
+        if out.len().saturating_add(piece.len()) > super::MAX_TEXT {
+            let file = file();
+            return Err(Failure::server(format!(
+                "`{what}` of server `{server}`{file} comes to more than 64 KiB once its variables \
+                 are expanded, so callgate init left the file as it is"
+            )));
+        }
+        let total = self
+            .bytes
+            .get()
+            .saturating_add(u64::try_from(piece.len()).unwrap_or(u64::MAX));
+        if total > super::MAX_CLIENT_FILE {
+            let file = file();
+            return Err(Failure::client_file(format!(
+                "the text the variables of the servers{file} expand to comes to more than 64 MiB, \
+                 the bound of a client file, so callgate init left the file as it is"
+            )));
+        }
+        self.bytes.set(total);
+        out.push_str(piece);
+        Ok(())
+    }
+}
+
 /// How a client's text values are expanded.
 pub(super) trait Variables {
-    /// `text`, the `what` of server `server`, expanded. `whole` is set for
-    /// an env or header value, where a VS Code input may be the whole value.
-    fn expand(&self, text: &str, server: &str, what: &str, whole: bool) -> Result<Text, Failure>;
+    /// `text`, the `what` of server `server`, expanded, its text counted
+    /// against `expansion`. `whole` is set for an env or header value, where
+    /// a VS Code input may be the whole value.
+    fn expand_in(
+        &self,
+        text: &str,
+        server: &str,
+        what: &str,
+        whole: bool,
+        expansion: &Expansion<'_>,
+    ) -> Result<Text, Failure>;
 
     /// Whether `url` refers to a variable, which `callgate.toml` cannot
     /// keep in a URL.
@@ -53,8 +120,43 @@ pub(super) type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
 pub(super) struct Claude<'a>(pub(super) Lookup<'a>);
 
 impl Variables for Claude<'_> {
-    fn expand(&self, text: &str, server: &str, what: &str, _whole: bool) -> Result<Text, Failure> {
-        expand_with(text, server, what, self.0).map(Text::Plain)
+    fn expand_in(
+        &self,
+        text: &str,
+        server: &str,
+        what: &str,
+        _whole: bool,
+        expansion: &Expansion<'_>,
+    ) -> Result<Text, Failure> {
+        expand_within(text, server, what, self.0, expansion).map(Text::Plain)
+    }
+}
+
+/// A client's variables with the [`Expansion`] of the file being read:
+/// every field of the file is counted against it.
+pub(super) struct InFile<'a> {
+    pub(super) variables: &'a dyn Variables,
+    pub(super) expansion: &'a Expansion<'a>,
+}
+
+impl InFile<'_> {
+    /// `text`, the `what` of server `server`, expanded, counted against
+    /// the file's [`Expansion`]: the only way a field of a file is expanded
+    /// (the architect's 6562002589), so none goes around the file's count.
+    pub(super) fn expand(
+        &self,
+        text: &str,
+        server: &str,
+        what: &str,
+        whole: bool,
+    ) -> Result<Text, Failure> {
+        self.variables
+            .expand_in(text, server, what, whole, self.expansion)
+    }
+
+    /// Whether `url` refers to a variable, by the client's rule.
+    pub(super) fn in_url(&self, url: &str) -> bool {
+        self.variables.in_url(url)
     }
 }
 
@@ -71,14 +173,21 @@ pub(super) struct Vscode<'a> {
 }
 
 impl Variables for Vscode<'_> {
-    fn expand(&self, text: &str, server: &str, what: &str, whole: bool) -> Result<Text, Failure> {
+    fn expand_in(
+        &self,
+        text: &str,
+        server: &str,
+        what: &str,
+        whole: bool,
+        expansion: &Expansion<'_>,
+    ) -> Result<Text, Failure> {
         let mut out = String::new();
         let mut rest = text;
         while let Some(start) = rest.find("${") {
-            out.push_str(&rest[..start]);
+            expansion.push(&mut out, &rest[..start], server, what)?;
             let after = &rest[start + 2..];
             let Some(end) = after.find('}') else {
-                out.push_str(&rest[start..]);
+                expansion.push(&mut out, &rest[start..], server, what)?;
                 return Ok(Text::Plain(out));
             };
             let inner = &after[..end];
@@ -99,12 +208,12 @@ impl Variables for Vscode<'_> {
                          value only in a workspace's .vscode/mcp.json"
                     )));
                 };
-                out.push_str(&workspace.display().to_string());
+                expansion.push(&mut out, &workspace.display().to_string(), server, what)?;
             } else if inner == "userHome" {
-                out.push_str(&self.home.display().to_string());
+                expansion.push(&mut out, &self.home.display().to_string(), server, what)?;
             } else if let Some(variable) = inner.strip_prefix("env:") {
                 match (self.lookup)(variable).filter(|value| !value.is_empty()) {
-                    Some(value) => out.push_str(&value),
+                    Some(value) => expansion.push(&mut out, &value, server, what)?,
                     None => {
                         return Err(Failure::server(format!(
                             "server `{server}` refers to the variable `{variable}` in its {what} \
@@ -121,7 +230,7 @@ impl Variables for Vscode<'_> {
             }
             rest = &after[end + 1..];
         }
-        out.push_str(rest);
+        expansion.push(&mut out, rest, server, what)?;
         Ok(Text::Plain(out))
     }
 }
@@ -136,18 +245,25 @@ pub(super) struct Copilot<'a>(pub(super) Lookup<'a>);
 const COPILOT_PREFIX: &str = "COPILOT_MCP_";
 
 impl Variables for Copilot<'_> {
-    fn expand(&self, text: &str, server: &str, what: &str, _whole: bool) -> Result<Text, Failure> {
+    fn expand_in(
+        &self,
+        text: &str,
+        server: &str,
+        what: &str,
+        _whole: bool,
+        expansion: &Expansion<'_>,
+    ) -> Result<Text, Failure> {
         let mut out = String::new();
         let mut rest = text;
         while let Some(at) = rest.find('$') {
-            out.push_str(&rest[..at]);
+            expansion.push(&mut out, &rest[..at], server, what)?;
             let after = &rest[at..];
             if after.starts_with("${") {
                 let Some(end) = after.find('}') else {
-                    out.push_str(after);
+                    expansion.push(&mut out, after, server, what)?;
                     return Ok(Text::Plain(out));
                 };
-                out.push_str(&expand_with(&after[..=end], server, what, self.0)?);
+                expand_into(&mut out, &after[..=end], server, what, self.0, expansion)?;
                 rest = &after[end + 1..];
                 continue;
             }
@@ -162,14 +278,14 @@ impl Variables for Copilot<'_> {
                          is not set; set it and run `callgate init` again"
                     )));
                 };
-                out.push_str(&value);
+                expansion.push(&mut out, &value, server, what)?;
                 rest = &after[1 + name_len..];
             } else {
-                out.push('$');
+                expansion.push(&mut out, "$", server, what)?;
                 rest = &after[1..];
             }
         }
-        out.push_str(rest);
+        expansion.push(&mut out, rest, server, what)?;
         Ok(Text::Plain(out))
     }
 
@@ -199,7 +315,7 @@ pub(super) fn transport_with(
     name: &str,
     entry: &Value,
     secrets: &mut Names,
-    variables: &dyn Variables,
+    variables: &InFile<'_>,
     types: Types,
 ) -> Result<Transport, Failure> {
     let shown = original;
@@ -342,6 +458,7 @@ fn setting(
         }
         Text::Plain(value) => {
             let name = secret_name(name, key, secrets, shown)?;
+            secrets.hold(&value)?;
             let value = SecretString::from(value);
             // Held while the command runs, so a panic's message is redacted
             // of it (#43).
@@ -487,7 +604,7 @@ pub(super) fn vscode(
     name: &str,
     entry: &Value,
     secrets: &mut Names,
-    variables: &Vscode<'_>,
+    variables: &InFile<'_>,
 ) -> Result<Read, Failure> {
     let shown = original;
     if let Some(map) = entry.as_object() {
@@ -553,7 +670,7 @@ pub(super) fn copilot(
     name: &str,
     entry: &Value,
     secrets: &mut Names,
-    variables: &Copilot<'_>,
+    variables: &InFile<'_>,
 ) -> Result<Read, Failure> {
     let shown = original;
     let mut warnings = Vec::new();
@@ -615,6 +732,7 @@ pub(super) fn codex(
     entry: &Value,
     secrets: &mut Names,
     lookup: Lookup<'_>,
+    expansion: &Expansion<'_>,
 ) -> Result<Read, Failure> {
     let shown = original;
     let Some(entry) = entry.as_object() else {
@@ -659,13 +777,23 @@ pub(super) fn codex(
     .filter(|field| has(entry, field))
     .map(|field| tool_limit(shown, field))
     .collect();
+    // A value read from the environment has the bound of any value, 64 KiB,
+    // checked as it is read; the refusal names the variable, never its
+    // value (CON-002).
     let variable = |variable: &str, field: &str| -> Result<String, Failure> {
-        lookup(variable).filter(|value| !value.is_empty()).ok_or_else(|| {
+        let value = lookup(variable).filter(|value| !value.is_empty()).ok_or_else(|| {
             Failure::server(format!(
                 "server `{shown}` refers to the variable `{variable}` in `{field}`, which is not \
                  set; set it and run `callgate init` again"
             ))
-        })
+        })?;
+        if value.len() > super::MAX_TEXT {
+            return Err(Failure::server(format!(
+                "the variable `{variable}`, which server `{shown}` reads in `{field}`, is longer \
+                 than 64 KiB"
+            )));
+        }
+        Ok(value)
     };
     if let Some(url) = string(entry, "url", shown)? {
         if url.contains("${") {
@@ -733,7 +861,10 @@ pub(super) fn codex(
         name,
         &literal,
         secrets,
-        &Literal,
+        &InFile {
+            variables: &Literal,
+            expansion,
+        },
         Types { local: false },
     )?
     else {
@@ -755,12 +886,13 @@ pub(super) fn codex(
 struct Literal;
 
 impl Variables for Literal {
-    fn expand(
+    fn expand_in(
         &self,
         text: &str,
         _server: &str,
         _what: &str,
         _whole: bool,
+        _expansion: &Expansion<'_>,
     ) -> Result<Text, Failure> {
         Ok(Text::Plain(text.to_owned()))
     }
@@ -1449,6 +1581,169 @@ mod tests {
         None
     }
 
+    /// A lookup whose `LONG` and `COPILOT_MCP_LONG` are 1 KiB, counting the
+    /// bytes it hands out.
+    fn counting(built: &std::cell::Cell<usize>) -> impl Fn(&str) -> Option<String> + '_ {
+        move |name: &str| {
+            (name == "LONG" || name == "COPILOT_MCP_LONG").then(|| {
+                built.set(built.get() + 1024);
+                "v".repeat(1024)
+            })
+        }
+    }
+
+    /// CON-002: VS Code's `${env:VAR}` and the Copilot file's references
+    /// are expanded within the field's bound, checked while the text is
+    /// built: thousands of references to a long variable stop at 64 KiB,
+    /// having taken no more than the bound and one value.
+    #[test]
+    fn con_002_vscode_and_copilot_variables_stop_at_the_fields_bound_while_they_expand() {
+        let built = std::cell::Cell::new(0usize);
+        let lookup = counting(&built);
+        let vars = Vscode {
+            workspace: None,
+            home: PathBuf::from("/h"),
+            lookup: &lookup,
+        };
+        let Err(failure) = vars.expand_in(
+            &"${env:LONG}".repeat(5000),
+            "s",
+            "args",
+            false,
+            &Expansion::new(None),
+        ) else {
+            panic!("VS Code: past the bound, and not refused");
+        };
+        assert!(
+            built.get() <= super::super::MAX_TEXT + 1024,
+            "VS Code built {}",
+            built.get()
+        );
+        assert!(failure.message.contains("`args`"), "{}", failure.message);
+        for text in ["${LONG}".repeat(5000), "$COPILOT_MCP_LONG ".repeat(5000)] {
+            built.set(0);
+            let vars = Copilot(&lookup);
+            let Err(failure) = vars.expand_in(&text, "s", "args", false, &Expansion::new(None))
+            else {
+                panic!("Copilot: past the bound, and not refused");
+            };
+            assert!(
+                built.get() <= super::super::MAX_TEXT + 1024,
+                "Copilot built {}",
+                built.get()
+            );
+            assert!(failure.message.contains("`args`"), "{}", failure.message);
+        }
+    }
+
+    /// CON-002: every byte the expanders build for one client file counts
+    /// toward the file's bound, 64 MiB: fields of 63,000 bytes each, within
+    /// their own bound, expanded through one file's `InFile`, are refused
+    /// once their text passes it, for Claude Code's `${VAR}`, VS Code's
+    /// `${env:VAR}` and the Copilot file's `${VAR}` and `$COPILOT_MCP_VAR`.
+    #[test]
+    fn con_002_each_expander_counts_its_text_toward_the_files_bound() {
+        let value = "v".repeat(7000);
+        let lookup =
+            |name: &str| (name == "LONG" || name == "COPILOT_MCP_LONG").then(|| value.clone());
+        let vscode = Vscode {
+            workspace: None,
+            home: PathBuf::from("/h"),
+            lookup: &lookup,
+        };
+        let claude = Claude(&lookup);
+        let copilot = Copilot(&lookup);
+        let cases: [(&str, &dyn Variables, String); 4] = [
+            ("Claude Code", &claude, "${LONG}".repeat(9)),
+            ("VS Code", &vscode, "${env:LONG}".repeat(9)),
+            ("Copilot ${…}", &copilot, "${LONG}".repeat(9)),
+            ("Copilot $…", &copilot, "$COPILOT_MCP_LONG ".repeat(9)),
+        ];
+        for (client, variables, field) in cases {
+            let expansion = Expansion::new(None);
+            let file = InFile {
+                variables,
+                expansion: &expansion,
+            };
+            let refused = (0..1200).find_map(|_| {
+                file.expand(&field, "s", "args", false)
+                    .err()
+                    .map(|failure| failure.message)
+            });
+            let Some(message) = refused else {
+                panic!("{client}: 1,200 fields of 63,000 bytes were not refused");
+            };
+            assert!(message.contains("64 MiB"), "{client}: {message}");
+        }
+    }
+
+    /// CON-002: VS Code's `${workspaceFolder}` and `${userHome}` count
+    /// toward both bounds, as `${env:VAR}` does: a path may have 4,096
+    /// bytes for a reference of 18 (the reviewer's second read,
+    /// 6561234771, finding 4).
+    #[test]
+    fn con_002_vscode_paths_count_toward_the_fields_and_the_files_bound() {
+        let long = PathBuf::from(format!("/{}", "p".repeat(3999)));
+        let vars = Vscode {
+            workspace: Some(long.clone()),
+            home: long,
+            lookup: &none,
+        };
+        for reference in ["${workspaceFolder}", "${userHome}"] {
+            let Err(failure) = vars.expand_in(
+                &reference.repeat(20),
+                "s",
+                "args",
+                false,
+                &Expansion::new(None),
+            ) else {
+                panic!("{reference}: 80,000 bytes in one field, and not refused");
+            };
+            assert!(
+                failure.message.contains("64 KiB"),
+                "{reference}: {}",
+                failure.message
+            );
+            let expansion = Expansion::new(None);
+            let file = InFile {
+                variables: &vars,
+                expansion: &expansion,
+            };
+            let field = reference.repeat(15);
+            let refused = (0..1200).find_map(|_| {
+                file.expand(&field, "s", "args", false)
+                    .err()
+                    .map(|failure| failure.message)
+            });
+            assert!(
+                refused
+                    .as_deref()
+                    .is_some_and(|message| message.contains("64 MiB")),
+                "{reference}: fields of 60,000 bytes over 64 MiB: {refused:?}"
+            );
+        }
+    }
+
+    /// CON-002: a piece that would take a field past its bound is refused
+    /// before it is added: `out` at 64 KiB, one byte more is an `Err`, and
+    /// `out` is as it was (the tester's 6561581788, point 3).
+    #[test]
+    fn con_002_a_piece_past_the_fields_bound_is_refused_before_it_is_added() {
+        let expansion = Expansion::new(None);
+        let mut out = "v".repeat(super::super::MAX_TEXT);
+        let Err(failure) = expansion.push(&mut out, "w", "s", "args") else {
+            panic!("one byte past the bound, and not refused");
+        };
+        assert_eq!(out.len(), super::super::MAX_TEXT, "{}", failure.message);
+        assert!(
+            out.bytes().all(|b| b == b'v'),
+            "a byte was added before the refusal"
+        );
+        let mut within = String::new();
+        assert!(expansion.push(&mut within, "w", "s", "args").is_ok());
+        assert_eq!(within, "w");
+    }
+
     #[test]
     fn con_002_vscode_variables_expand_or_stop_the_import() {
         let lookup = |name: &str| (name == "REGION").then(|| "bd".to_owned());
@@ -1457,19 +1752,20 @@ mod tests {
             home: PathBuf::from("/h"),
             lookup: &lookup,
         };
-        let plain = |text: &str| match vars.expand(text, "s", "args", false) {
-            Ok(Text::Plain(text)) => text,
-            Ok(Text::Input(_)) => panic!("an input"),
-            Ok(Text::Keys { .. }) => panic!("goose keys"),
-            Err(failure) => panic!("{}", failure.message),
-        };
+        let plain =
+            |text: &str| match vars.expand_in(text, "s", "args", false, &Expansion::new(None)) {
+                Ok(Text::Plain(text)) => text,
+                Ok(Text::Input(_)) => panic!("an input"),
+                Ok(Text::Keys { .. }) => panic!("goose keys"),
+                Err(failure) => panic!("{}", failure.message),
+            };
         assert_eq!(
             plain("${workspaceFolder}/d:${userHome}:${env:REGION}"),
             "/w/d:/h:bd"
         );
         assert_eq!(plain("${unclosed"), "${unclosed");
         assert!(matches!(
-            vars.expand("${input:tok}", "s", "env", true),
+            vars.expand_in("${input:tok}", "s", "env", true, &Expansion::new(None)),
             Ok(Text::Input(id)) if id == "tok"
         ));
         for (text, named) in [
@@ -1478,7 +1774,8 @@ mod tests {
             ("${env:UNSET}", "UNSET"),
             ("${workspaceFolderBasename}", "workspaceFolderBasename"),
         ] {
-            let Err(failure) = vars.expand(text, "s", "args", false) else {
+            let Err(failure) = vars.expand_in(text, "s", "args", false, &Expansion::new(None))
+            else {
                 panic!("{text} expanded");
             };
             assert!(failure.message.contains(named), "{}", failure.message);
@@ -1489,8 +1786,14 @@ mod tests {
             lookup: &none,
         };
         assert!(
-            user.expand("${workspaceFolder}", "s", "args", false)
-                .is_err()
+            user.expand_in(
+                "${workspaceFolder}",
+                "s",
+                "args",
+                false,
+                &Expansion::new(None)
+            )
+            .is_err()
         );
     }
 
@@ -1503,16 +1806,23 @@ mod tests {
                 .map(|(_, value)| (*value).to_owned())
         };
         let vars = Copilot(&lookup);
-        let Ok(Text::Plain(text)) = vars.expand(
+        let Ok(Text::Plain(text)) = vars.expand_in(
             "$COPILOT_MCP_MODE/$HOME/${ZONE}/${UNSET:-d}/$",
             "s",
             "args",
             false,
+            &Expansion::new(None),
         ) else {
             panic!("refused");
         };
         assert_eq!(text, "ro/$HOME/sth/d/$");
-        let Err(failure) = vars.expand("$COPILOT_MCP_OTHER", "s", "args", false) else {
+        let Err(failure) = vars.expand_in(
+            "$COPILOT_MCP_OTHER",
+            "s",
+            "args",
+            false,
+            &Expansion::new(None),
+        ) else {
             panic!("an unset name expanded");
         };
         assert!(

@@ -19,7 +19,8 @@
 //!   (`install_scripted`, `install_scripted_start`, `SCRIPT_MARKER`), read
 //!   from its own executable, which a sandbox lets a worker read; it opens
 //!   no other file. A step is a protocol message, sent; `{"stderr": line}`,
-//!   written to stderr with a `\n`; or `{"exit": code}`, which ends the
+//!   written to stderr with a `\n`; `{"together": [messages]}`, sent in one
+//!   write of at most 512 bytes, waiting for no `result`; or `{"exit": code}`, which ends the
 //!   process. The `startup` steps run before `ready`. Then, for each
 //!   script, it takes the `messages` steps in order, whatever the script's
 //!   code says. After each
@@ -155,8 +156,8 @@ struct Script {
     messages: Vec<Value>,
 }
 
-/// One step that is not a `call`: a protocol message is sent, a `stderr`
-/// line written, an `exit` taken.
+/// One step that is not a `call`: a protocol message is sent, or several
+/// `together`, a `stderr` line written, an `exit` taken.
 fn take(step: &Value, out: &mut impl Write) -> io::Result<()> {
     if let Some(line) = step.get("stderr").and_then(Value::as_str) {
         let mut err = io::stderr().lock();
@@ -167,6 +168,9 @@ fn take(step: &Value, out: &mut impl Write) -> io::Result<()> {
     if let Some(code) = step.get("exit").and_then(Value::as_i64) {
         out.flush()?;
         std::process::exit(i32::try_from(code).unwrap_or(1));
+    }
+    if let Some(messages) = step.get("together").and_then(Value::as_array) {
+        return send_together(out, messages);
     }
     send(out, step)
 }
@@ -263,11 +267,37 @@ fn violate(out: &mut impl Write, mode: &str) -> io::Result<()> {
 }
 
 fn send(out: &mut impl Write, message: &Value) -> io::Result<()> {
+    out.write_all(&frame(message)?)?;
+    out.flush()
+}
+
+/// The most bytes a `together` step may send, its frames' lengths among
+/// them: what every system writes to a pipe whole, `PIPE_BUF` on macOS (512;
+/// 4,096 on Linux). A reader can find a longer write in parts.
+const MAX_TOGETHER_BYTES: usize = 512;
+
+/// Sends `messages` in one write to the host, so a read that finds the first
+/// finds them all. More than [`MAX_TOGETHER_BYTES`] in all is refused. Standard output is written line by line, so a `\n` among
+/// the bytes, which only a frame's length can hold, would make two writes:
+/// refused, so that a test with such a length never passes by luck.
+fn send_together(out: &mut impl Write, messages: &[Value]) -> io::Result<()> {
+    let frames: Vec<u8> = messages
+        .iter()
+        .map(frame)
+        .collect::<io::Result<Vec<_>>>()?
+        .concat();
+    if frames.len() > MAX_TOGETHER_BYTES || frames.contains(&b'\n') {
+        return Err(io::Error::other("these messages do not go in one write"));
+    }
+    out.write_all(&frames)?;
+    out.flush()
+}
+
+/// `message` as the protocol frames it.
+fn frame(message: &Value) -> io::Result<Vec<u8>> {
     let payload = serde_json::to_vec(message).map_err(io::Error::other)?;
     let length = u32::try_from(payload.len()).map_err(io::Error::other)?;
-    out.write_all(&length.to_be_bytes())?;
-    out.write_all(&payload)?;
-    out.flush()
+    Ok([&length.to_be_bytes()[..], &payload].concat())
 }
 
 /// The next message, or `None` when the host closed stdin.
@@ -287,4 +317,25 @@ fn receive(input: &mut impl Read) -> io::Result<Option<Value>> {
     serde_json::from_slice(&payload)
         .map(Some)
         .map_err(io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #784: `together` sends what a pipe hands over whole, on every system,
+    /// and refuses anything longer, or that would go out in two writes.
+    #[test]
+    fn exe_002_messages_sent_together_fit_one_write() {
+        // Two frames of a JSON string: 4 bytes of length and 2 quotes each.
+        let of = |first: usize, second: usize| {
+            let mut out = Vec::new();
+            let messages = [json!("x".repeat(first)), json!("y".repeat(second))];
+            let sent = send_together(&mut out, &messages);
+            (sent.is_ok(), out.len())
+        };
+        assert_eq!(of(250, 250), (true, 512), "at the bound");
+        assert_eq!(of(250, 251), (false, 0), "one byte over it");
+        assert_eq!(of(8, 100), (false, 0), "a length that is a newline");
+    }
 }

@@ -1022,6 +1022,86 @@ async fn dx_001_serve_logs_escape_control_characters_from_servers() {
     );
 }
 
+/// #772: what a server says in an error is on a text log line by the rule
+/// the rest of the CLI prints by, so it can neither draw a part of the line
+/// in another order (U+202E) nor look like another line (U+2028).
+#[tokio::test]
+async fn dx_001_a_text_log_line_escapes_a_servers_error_text() {
+    // A server that sets up a session and answers any other request with an
+    // error. Its text is written as JSON escapes, so the script is ASCII.
+    let script = r#"while read -r line; do
+  id=$(printf '%s' "$line" | sed -nE 's/^\{"jsonrpc":"2\.0","id":("[^"]*"|[0-9]+).*/\1/p')
+  [ -z "$id" ] && continue
+  case "$line" in
+    *'"method":"server/discover"'*) answer='"error":{"code":-32601,"message":"Method not found"}' ;;
+    *'"method":"initialize"'*) answer='"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"broken","version":"1"}}' ;;
+    *) answer='"error":{"code":-32603,"message":"RULE-PROBE \u202eDESREVER\u2028WARN forged end"}' ;;
+  esac
+  printf '%s\n' '{"jsonrpc":"2.0","id":'"$id,$answer}"
+done
+"#;
+    let setup = setup(vec![]);
+    let path = setup.dir.path().join("failing-server.sh");
+    std::fs::write(&path, script).expect("write the server");
+    let config = setup.dir.path().join("callgate.toml");
+    let mut text = std::fs::read_to_string(&config).expect("config");
+    text.push_str(&format!(
+        "\n[server.broken]\ncommand = \"/bin/sh\"\nargs = [{:?}]\n",
+        path.display().to_string()
+    ));
+    std::fs::write(&config, text).expect("write the config");
+
+    let session = setup.serve(&["--color", "never"], &[]).await;
+    session.list_tools().await;
+    let (_, stderr) = session.stop().await;
+
+    let said: Vec<&str> = stderr
+        .split('\n')
+        .filter(|line| line.contains("RULE-PROBE"))
+        .collect();
+    assert!(
+        !said.is_empty(),
+        "the server's error is not logged:\n{stderr}"
+    );
+    for line in said {
+        assert!(
+            !line.contains(['\u{202e}', '\u{2028}']),
+            "a raw character of the server's: {line:?}"
+        );
+        assert!(
+            line.contains("RULE-PROBE \\u{202e}DESREVER\\u{2028}WARN forged end"),
+            "the text is not there as its escapes: {line:?}"
+        );
+    }
+}
+
+/// #772, criterion 3: a text line is redacted before it is escaped. The
+/// secret holds a `"` and an ESC, so what the escape writes for it is none
+/// of the forms the line's second redaction knows.
+#[tokio::test]
+async fn crd_003_a_text_log_line_is_redacted_before_it_is_escaped() {
+    const HOOK: &str = "CALLGATE_TEST_LOG after_secrets";
+    let setup = setup(vec![]);
+    let env = [
+        ("CALLGATE_SECRET_ECHO_TOKEN", "q\"\u{1b}CANARY-quote-esc"),
+        ("CALLGATE_TEST_LOG", "after_secrets"),
+    ];
+    let session = setup.serve(&["--color", "never"], &env).await;
+    let (_, stderr) = session.stop().await;
+
+    let lines: Vec<&str> = stderr.lines().filter(|l| l.contains(HOOK)).collect();
+    let [line] = lines.as_slice() else {
+        panic!("{} lines from the test hook, not 1:\n{stderr}", lines.len());
+    };
+    assert!(line.contains(&format!("shown={REDACTED}")), "{line:?}");
+    // The message, the `%` field and the `?` field.
+    assert_eq!(line.matches(REDACTED).count(), 3, "{line:?}");
+    assert!(
+        !stderr.contains("CANARY"),
+        "the secret is logged:\n{stderr:?}"
+    );
+}
+
 #[tokio::test]
 async fn con_003_serve_logs_every_stderr_line_before_its_servers_end() {
     // A server writes 90 long lines on its stderr (4,000 characters each,

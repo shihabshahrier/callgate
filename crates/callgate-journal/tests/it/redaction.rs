@@ -217,11 +217,12 @@ fn hex(bytes: &[u8]) -> String {
 #[tokio::test]
 async fn jrn_001_no_plain_hash_of_a_redacted_call_even_when_the_decision_comes_first() {
     let journal = memory_journal(redacting(KEY_A));
-    let gate = crate::support::allow_all_gate(&journal);
+    let (gate, in_force) = crate::support::allow_all_gate(&journal);
 
     journal.run_started(RunRecord::new("run_1", "python")).await;
     let outcome = gate
         .check(
+            &in_force,
             &callgate_gate::Call::new("admin.login", login_args()).sequence(1),
             &callgate_gate::RunState::new("run_1"),
         )

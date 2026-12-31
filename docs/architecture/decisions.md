@@ -46,7 +46,7 @@ Each decision records the context, the choice, the alternatives considered, and 
 
 - **Decision:** Monty 1.7 (`monty`, `monty-type-checking`; MIT, and Python-2.0.1 for the three CPython stdlib modules `monty` 1.7 embeds; 1.4 until #228, 1.7 by the ruling of 2026-11-25 on #228, see ADR-013) as the Tier 0 Python interpreter, inside our OS-sandboxed worker.
 - **Why:** pauses at every host call, serializable state, resource limits, type checking against our stubs via `ty`, microsecond-to-millisecond start, active development.
-- **Risks:** a Python subset (no inheritance, generators, several stdlib modules); a garbage-collector escape was found in its first bounty; snapshots are unauthenticated. Mitigations: OS sandbox, sealed snapshots, Tier 1 escalation, decision D2.
+- **Risks:** a Python subset (no `super()`, subclasses of built-in classes, generator functions, several stdlib modules); a garbage-collector escape was found in its first bounty; snapshots are unauthenticated. Mitigations: OS sandbox, sealed snapshots, Tier 1 escalation, decision D2.
 
 ## ADR-006: our own worker binary instead of `monty-pool`
 
@@ -132,7 +132,7 @@ Each decision records the context, the choice, the alternatives considered, and 
 
 **Status:** Accepted
 
-- `hmac` 0.13 and `sha2` 0.11 (same as rmcp), `chacha20poly1305` 0.11, `ed25519-dalek` 3.0. `aws-lc-rs` arrives through rustls for TLS; we do not use it directly.
+- `hmac` 0.13 and `sha2` 0.11 (same as rmcp), `chacha20poly1305` 0.11, `ed25519-dalek` 3.0. `aws-lc-rs` arrives through rustls for TLS; we do not use it directly outside the test kit. `rustls-native-certs` 0.8, also in the tree through reqwest, tells a machine with no CA roots from a client that cannot be made for another reason (#475).
 
 ## ADR-017: benchmark and conformance harnesses in Python
 
