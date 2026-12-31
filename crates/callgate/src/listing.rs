@@ -1710,6 +1710,48 @@ mod tests {
         }
     }
 
+    /// CON-001 (point 1 of 8250185462): a request that waited while another
+    /// listing of its server was kept takes only a listing kept for its own
+    /// principal since it began to wait (OQ1 on #225: listings are kept per
+    /// principal). `alice`'s listing lacks `u`; while `bob`'s listing of the
+    /// same server is in flight, `alice` looks `u` up: she waits for `bob`'s
+    /// listing, and then lists the server herself, rather than take her own
+    /// older listing, which lacks the tool.
+    ///
+    /// The mutant: any listing of the server kept meanwhile taken as hers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn con_001_a_listing_kept_meanwhile_for_another_principal_is_not_taken() {
+        let servers = Arc::new(Servers::new(
+            &["svc"],
+            r#"{"ttlMs": 600000}, "list_delay_ms": 500"#,
+            SetClock::at(NOW),
+        ));
+        servers
+            .listings
+            .lookup_as("alice", "svc", "t")
+            .await
+            .expect("t");
+        assert_eq!(servers.listed(0), 1);
+        let bob = {
+            let listings = servers.listings.clone();
+            tokio::spawn(async move { listings.lookup_as("bob", "svc", "t").await })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while servers.listed(0) < 2 {
+            assert!(std::time::Instant::now() < deadline, "bob did not list");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let looked = servers.listings.lookup_as("alice", "svc", "u").await;
+        bob.await.expect("bob").expect("t");
+        let listed = servers.listed(0);
+        servers.dispatcher.shutdown().await;
+        assert!(matches!(looked, Ok(Lookup::NotListed)), "{looked:?}");
+        assert_eq!(
+            listed, 3,
+            "alice took her own older listing, kept before she waited, for a tool it lacks"
+        );
+    }
+
     /// CON-001 (8249259727, rule 2): after the load at `serve`'s start, the
     /// first request that needs a server uses the load's listing of it,
     /// whatever its `ttlMs`, 0 included, once; the second is under ruling 5
