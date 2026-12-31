@@ -1802,9 +1802,15 @@ impl Shared {
     /// With none named, a record of a run that this process knows to have a
     /// row is refused, and the run fails: it could be of a runner that lost
     /// the row. So is any record inside two scopes at once, and one of a
-    /// runner that let go of a row the store still has. So a runner writes
-    /// under no condition only while its run never had a row, or once it
-    /// removed the row itself.
+    /// runner that let go of a row the store still has.
+    ///
+    /// So a runner that had a row writes under no condition only once it
+    /// removed the row itself. One that never stored or claimed a row does
+    /// too, and the store is not asked: whether the run has a row, or another
+    /// claim has it, is not known here, also after the store refused this
+    /// runner its claim. That is a rule for the callers: a runner claims
+    /// before its first record of a run that may be stored, and journals
+    /// nothing once its claim was refused.
     fn queue_claimed(self: &Arc<Self>, run_id: String, at_ms: u64, body: Body, holds_slot: bool) {
         let scope = SCOPE.try_with(Clone::clone).ok();
         let mut claims = lock(&self.claims);
@@ -2921,33 +2927,44 @@ impl Journal {
     }
 
     /// Queues `items`, what a runner of run `run_id` journaled while the
-    /// store had not answered it, or drops them, as the answer was `how`.
+    /// store had not answered it, or drops or refuses them, as the answer was
+    /// `how`. Only its records: whatever else waits with them is queued.
     /// The caller holds the claims' lock, so nothing comes between.
     fn settle(&self, run_id: &str, items: Vec<(Item, bool)>, how: &Settled) {
         let mut freed = 0;
-        if matches!(how, Settled::Refused) {
-            for (item, holds_slot) in items {
-                if let Item::Record { body, .. } = item {
+        for (item, holds_slot) in items {
+            // What waits beside the records, a flush or a `forget`, goes on in
+            // order whatever becomes of them: a flush may be another run's.
+            let item = match (item, how) {
+                (Item::Record { body, .. }, Settled::Refused) => {
                     self.shared.refuse(run_id, body, holds_slot, LEFT);
+                    continue;
                 }
-            }
-            return;
-        }
-        for (mut item, holds_slot) in items {
-            if let Item::Record { own, body, .. } = &mut item {
-                match how {
-                    Settled::Under(row) => *own = row.clone().map(Box::new),
-                    Settled::Dropped | Settled::Refused => {
-                        if let Body::Decision(_, done) = body {
-                            let (unsent, _) = oneshot::channel();
-                            let done = std::mem::replace(done, unsent);
-                            let _ = done.send(Err(format!("another claim took run {run_id}")));
-                        }
-                        freed += usize::from(holds_slot);
-                        continue;
+                (Item::Record { body, .. }, Settled::Dropped) => {
+                    if let Body::Decision(_, done) = body {
+                        let _ = done.send(Err(format!("another claim took run {run_id}")));
                     }
+                    freed += usize::from(holds_slot);
+                    continue;
                 }
-            }
+                (
+                    Item::Record {
+                        run_id,
+                        at_ms,
+                        body,
+                        runner,
+                        ..
+                    },
+                    Settled::Under(own),
+                ) => Item::Record {
+                    run_id,
+                    at_ms,
+                    body,
+                    runner,
+                    own: own.clone().map(Box::new),
+                },
+                (item, _) => item,
+            };
             self.shared.push(item, holds_slot);
         }
         self.shared.slots.add_permits(freed);
