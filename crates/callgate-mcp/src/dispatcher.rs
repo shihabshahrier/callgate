@@ -516,9 +516,11 @@ impl Dispatcher {
                     redactor.as_deref(),
                     sent,
                 );
-                let (response, dropped) = request(server, timeout, redactor.as_deref(), followed)
-                    .await?
-                    .map_err(ended)?;
+                // Boxed (#783): every call's future holds it otherwise.
+                let (response, dropped) =
+                    crate::boxed(|| request(server, timeout, redactor.as_deref(), followed))
+                        .await?
+                        .map_err(ended)?;
                 if dropped > 0 {
                     self.inner
                         .progress_dropped

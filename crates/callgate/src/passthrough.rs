@@ -117,26 +117,28 @@ impl Surface for Passthrough {
             Some(approver) => {
                 let direct = self.clone();
                 let retried = from.retry().map(|_| request.clone());
-                approver
-                    // No call here is a script: a plan's `requestState`
-                    // on it is refused (criterion 8b of #397), and so is a
-                    // script's. A retry resumes the call's own stored run
-                    // (A of the review of #396), and only that (N7).
-                    .respond(
+                // No call here is a script: a plan's `requestState` on it
+                // is refused (criterion 8b of #397), and so is a script's.
+                // A retry resumes the call's own stored run (A of the
+                // review of #396), and only that (N7).
+                crate::stack::boxed(|| {
+                    approver.respond(
                         from,
                         None,
                         retried.as_ref(),
                         Some(self),
                         &*self.calls,
                         move |from| async move {
-                            let answer = direct.answer(request, &from).await;
+                            let answer =
+                                crate::stack::boxed(|| direct.answer(request, &from)).await;
                             Ok(direct.calls.secrets().result(answer))
                         },
                     )
-                    .await
+                })
+                .await
             }
             None => {
-                let answer = self.answer(request, from).await;
+                let answer = crate::stack::boxed(|| self.answer(request, from)).await;
                 Ok(self.calls.secrets().result(answer).into())
             }
         };
@@ -205,10 +207,12 @@ impl Resume for Passthrough {
                         if let Some(waits) = from.stored_waits() {
                             waits.set_has_run(true);
                         }
-                        let answer = direct
-                            .calls
-                            .send_claimed(&suspensions, row, &from, None, &direct)
-                            .await;
+                        let answer = crate::stack::boxed(|| {
+                            direct
+                                .calls
+                                .send_claimed(&suspensions, row, &from, None, &direct)
+                        })
+                        .await;
                         drop(claimer);
                         answer
                     }
@@ -321,7 +325,7 @@ impl Passthrough {
             );
             return calls.reject(MODE, name, arguments, &error, from).await;
         }
-        let (found, listed_at) = match calls.lookup(server, tool).await {
+        let (found, listed_at) = match crate::stack::boxed(|| calls.lookup(server, tool)).await {
             Ok(Lookup::Offered(found, epoch)) => (found, epoch),
             Ok(Lookup::Quarantined(changed)) => {
                 let error = quarantined_tool(server, tool, &changed);
@@ -345,8 +349,8 @@ impl Passthrough {
         // server's progress, when the client asked for it (decision on #19).
         // Past it, the result is redacted, then cut block by block; only
         // `hybrid`, which offers scripts, keeps the whole (DAT-002).
-        calls
-            .run(
+        crate::stack::boxed(|| {
+            calls.run(
                 MODE,
                 name,
                 server,
@@ -356,7 +360,8 @@ impl Passthrough {
                 from.progress(),
                 self,
             )
-            .await
+        })
+        .await
     }
 }
 

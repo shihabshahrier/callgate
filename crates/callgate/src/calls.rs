@@ -2948,9 +2948,11 @@ impl Calls {
         arguments: Value,
         shape: impl FnOnce(CallToolResult) -> Shaped + Send,
     ) -> CallEnd {
-        match self.begin(call, arguments).await {
+        match crate::stack::boxed(|| self.begin(call, arguments)).await {
             Started::Ended(end) => end,
-            Started::Begun(begun) => self.complete_shaped(*begun, None, shape).await,
+            Started::Begun(begun) => {
+                crate::stack::boxed(|| self.complete_shaped(*begun, None, shape)).await
+            }
         }
     }
 
@@ -3414,9 +3416,11 @@ impl Calls {
         answered: Option<Waited>,
         shape: impl FnOnce(CallToolResult) -> Shaped + Send,
     ) -> CallEnd {
-        match self.resolve(begun, answered).await {
+        match crate::stack::boxed(|| self.resolve(begun, answered)).await {
             Resolved::Ended(end) => end,
-            Resolved::Ready(ready) => self.send_shaped(*ready, shape, None).await,
+            Resolved::Ready(ready) => {
+                crate::stack::boxed(|| self.send_shaped(*ready, shape, None)).await
+            }
         }
     }
 
@@ -4160,15 +4164,15 @@ impl Calls {
         tool_name: &str,
         listed_at: u64,
     ) -> Result<(Option<Tool>, u64), ModelError> {
-        let now = self
-            .dispatcher
-            .connected_epoch(server)
+        // Boxed, as the listing below (#783): connecting may start the
+        // server, and this runs inside a run's call, at its deepest.
+        let now = crate::stack::boxed(|| self.dispatcher.connected_epoch(server))
             .await
             .map_err(|error| dispatch_error(name, &error))?;
         if now == listed_at {
             return Ok((None, now));
         }
-        match self.listings.relisted(server, tool_name).await {
+        match crate::stack::boxed(|| self.listings.relisted(server, tool_name)).await {
             Ok(Lookup::Offered(tool, epoch)) => Ok((Some(tool), epoch)),
             Ok(Lookup::Quarantined(changed)) => Err(quarantined_tool(server, tool_name, &changed)),
             Ok(Lookup::NotListed) => Err(unknown_tool(

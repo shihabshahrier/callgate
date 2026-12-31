@@ -101,6 +101,7 @@ mod redaction;
 mod reload;
 mod script;
 mod sizes;
+mod stack;
 mod start;
 mod suspend;
 mod telemetry;
