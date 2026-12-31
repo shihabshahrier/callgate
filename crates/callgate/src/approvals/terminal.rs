@@ -428,6 +428,10 @@ fn unknown(id: &str) -> Refusal {
 /// - `grant_sealed`: the same maker once the expiry is sealed, before the
 ///   grant's record and its row. So a test can kill it there and leave a
 ///   seal with no row (criterion 2 of the ruling on #449).
+/// - `ask_requesting`: a live call the gate decided `ask`, right before its
+///   request is made (GAT-009; 8208998803). So a test can put a new policy
+///   in force between the decision and its request, which shows the
+///   decision's rules and its policy's hash all the same.
 ///
 /// It is the same protocol as the stages of #291's runs. Without the
 /// `test-hooks` feature it does nothing, and the variable's name is not in

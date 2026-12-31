@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use callgate_gate::{
-    BudgetLedger, BudgetUse, Charge, Gate, LedgerError, MemoryDecisionLog, Outcome, PolicyHash,
+    BudgetLedger, BudgetUse, Charge, Gate, InForce, LedgerError, MemoryDecisionLog, Outcome,
+    PolicyHash,
 };
 use callgate_policy::budgets::{Budget, BudgetLimit, BudgetScope};
 use callgate_policy::{Policy, Verdict};
@@ -68,11 +69,14 @@ impl BudgetLedger for Failing {
 /// came with a permit.
 async fn decide(
     gate: &Gate,
+    in_force: &InForce,
     log: &MemoryDecisionLog,
     tool: &str,
 ) -> (bool, Verdict, Option<String>) {
     let before = log.records().len();
-    let outcome = gate.check(&call(tool, json!({})), &run("run_1")).await;
+    let outcome = gate
+        .check(in_force, &call(tool, json!({})), &run("run_1"))
+        .await;
     let records = log.records();
     assert_eq!(records.len(), before + 1, "one decision record per check");
     let record = records.last().expect("a record");
@@ -85,14 +89,14 @@ async fn decide(
 
 #[tokio::test]
 async fn gat_007_a_gate_without_a_ledger_refuses_a_budgeted_call() {
-    let (gate, log) = gate(budgeted(5));
-    let (permitted, verdict, code) = decide(&gate, &log, "svc.echo").await;
+    let (gate, in_force, log) = gate(budgeted(5));
+    let (permitted, verdict, code) = decide(&gate, &in_force, &log, "svc.echo").await;
     assert!(!permitted, "an uncounted budget let the call through");
     assert_eq!(verdict, Verdict::Deny);
     assert_eq!(code.as_deref(), Some("decision_log_unavailable"));
 
     // A tool no budget names is decided by the rules alone.
-    let (permitted, verdict, code) = decide(&gate, &log, "other.echo").await;
+    let (permitted, verdict, code) = decide(&gate, &in_force, &log, "other.echo").await;
     assert!(permitted);
     assert_eq!((verdict, code), (Verdict::Allow, None));
 }
@@ -100,8 +104,9 @@ async fn gat_007_a_gate_without_a_ledger_refuses_a_budgeted_call() {
 #[tokio::test]
 async fn gat_007_a_ledger_that_fails_refuses_a_budgeted_call() {
     let log = Arc::new(MemoryDecisionLog::new());
-    let gate = Gate::new(budgeted(5), log.clone()).with_ledger(Arc::new(Failing));
-    let (permitted, verdict, code) = decide(&gate, &log, "svc.echo").await;
+    let in_force = InForce::of(budgeted(5));
+    let gate = Gate::new(log.clone()).with_ledger(Arc::new(Failing));
+    let (permitted, verdict, code) = decide(&gate, &in_force, &log, "svc.echo").await;
     assert!(
         !permitted,
         "a budget whose counters failed let the call through"
@@ -131,13 +136,14 @@ async fn gat_007_only_an_allowed_call_takes_from_the_ledger() {
         .expect("unique budget ids");
     let ledger = Arc::new(Counting::default());
     let log = Arc::new(MemoryDecisionLog::new());
-    let gate = Gate::new(policy, log.clone()).with_ledger(ledger.clone());
+    let in_force = InForce::of(policy);
+    let gate = Gate::new(log.clone()).with_ledger(ledger.clone());
 
     let _ = gate
-        .check(&call("svc.echo", json!({})), &run("run_1"))
+        .check(&in_force, &call("svc.echo", json!({})), &run("run_1"))
         .await;
     let _ = gate
-        .check(&call("svc.danger", json!({})), &run("run_1"))
+        .check(&in_force, &call("svc.danger", json!({})), &run("run_1"))
         .await;
     assert_eq!(*ledger.takes.lock().expect("lock"), [true, false]);
 }
@@ -147,9 +153,10 @@ async fn gat_007_budgets_are_part_of_the_policy_hash() {
     // The hash a decision under `policy` records.
     async fn hash(policy: Policy) -> PolicyHash {
         let log = Arc::new(MemoryDecisionLog::new());
-        let gate = Gate::new(policy, log.clone()).with_ledger(Arc::new(Counting::default()));
+        let in_force = InForce::of(policy);
+        let gate = Gate::new(log.clone()).with_ledger(Arc::new(Counting::default()));
         let _ = gate
-            .check(&call("svc.echo", json!({})), &run("run_1"))
+            .check(&in_force, &call("svc.echo", json!({})), &run("run_1"))
             .await;
         log.records().last().expect("a record").policy_hash
     }

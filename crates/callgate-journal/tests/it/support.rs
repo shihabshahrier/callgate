@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use callgate_gate::{Call, Gate, Outcome, RunState};
+use callgate_gate::{Call, Gate, InForce, Outcome, RunState};
 use callgate_journal::{
     CallRecord, CallStatus, Entry, EntryKind, Journal, JournalConfig, MemoryStore, ResultRecord,
     RunEnd, RunFinished, RunRecord,
@@ -14,14 +14,14 @@ pub fn memory_journal(config: JournalConfig) -> Arc<Journal> {
     Arc::new(Journal::new(Arc::new(MemoryStore::new()), config))
 }
 
-pub fn allow_all_gate(journal: &Arc<Journal>) -> Gate {
+pub fn allow_all_gate(journal: &Arc<Journal>) -> (Gate, InForce) {
     let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
-    Gate::new(policy, journal.clone())
+    (Gate::new(journal.clone()), InForce::of(policy))
 }
 
 /// One complete run: started, one call, its decision, its result, finished.
 pub async fn sample_run(journal: &Arc<Journal>, run_id: &str) {
-    let gate = allow_all_gate(journal);
+    let (gate, in_force) = allow_all_gate(journal);
     let args = json!({"owner": "acme", "issue_number": 7});
     journal
         .run_started(RunRecord::new(run_id, "python").user("u_1"))
@@ -31,6 +31,7 @@ pub async fn sample_run(journal: &Arc<Journal>, run_id: &str) {
         .await;
     let outcome = gate
         .check(
+            &in_force,
             &Call::new("github.get_issue", args).sequence(1),
             &RunState::new(run_id),
         )

@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use callgate_gate::{Call, Gate, MemoryDecisionLog, Outcome, Permit, RunState};
+use callgate_gate::{Call, Gate, InForce, MemoryDecisionLog, Outcome, Permit, RunState};
 use callgate_mcp::ServerConfig;
 use callgate_policy::{Policy, Rule, Verdict};
 use callgate_testkit::stdio::{Scenario, StdioMock};
@@ -76,8 +76,12 @@ pub fn call(tool: &str, args: Value) -> Call {
 /// A permit for `call` from a gate whose policy allows everything.
 pub async fn permit(call: &Call) -> Permit {
     let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("a valid policy");
-    let gate = Gate::new(policy, Arc::new(MemoryDecisionLog::new()));
-    match gate.check(call, &RunState::new("run_dispatch_test")).await {
+    let in_force = InForce::of(policy);
+    let gate = Gate::new(Arc::new(MemoryDecisionLog::new()));
+    match gate
+        .check(&in_force, call, &RunState::new("run_dispatch_test"))
+        .await
+    {
         Outcome::Allowed(permit) => permit,
         other => panic!("an allow-all gate did not allow {}: {other:?}", call.tool()),
     }
