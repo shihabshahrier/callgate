@@ -96,9 +96,10 @@ The rows that name a benchmark are measured on the dev box by criterion, which `
 
 | Path | Budget |
 |---|---|
-| `Gate::check`, 200-rule policy, every rule applying to the tool and reading its arguments and labels, with an in-memory log, [`gate_check`](../../crates/callgate/benches/gate_check.rs) (GAT-003) | p99 < 100 µs |
+| `Gate::check`, 200-rule policy, every rule applying to the tool and reading its arguments and labels, with an in-memory log and no protected paths set, [`gate_check`](../../crates/callgate/benches/gate_check.rs) (GAT-003) | p99 < 100 µs |
+| The same with the protected paths `serve` sets for a default home (GAT-002), on the same call and on a call with just under 1 MiB of text in three shapes, [`gate_check`](../../crates/callgate/benches/gate_check.rs)'s `_protected` and `_large` cases (#801) | reported only |
 | A call's labels resolved, 100 operator entries and 10 `when` entries, [`gate_check`](../../crates/callgate/benches/gate_check.rs)'s `labels` (`label_resolution`) | p99 < 50 µs |
-| Gate overhead per call end to end (excluding downstream time; journal `durability = "process"`, the default), [`gate_overhead`](../../crates/callgate/benches/gate_overhead.rs) | p50 < 1 ms, p99 < 5 ms; with `fsync`, reported only |
+| Gate overhead per call end to end (excluding downstream time; journal `durability = "process"`, the default; the protected paths set as `serve` sets them), [`gate_overhead`](../../crates/callgate/benches/gate_overhead.rs) | p50 < 1 ms, p99 < 5 ms; with `fsync`, reported only |
 | `search_tools` over 5,000 tools | p99 < 5 ms |
 | Worker checkout from a warm pool | p50 < 5 ms |
 | Tier 0 `execute_code` added latency (trivial script), [`tier0_latency`](../../crates/callgate/benches/tier0_latency.rs) | p50 < 50 ms |
