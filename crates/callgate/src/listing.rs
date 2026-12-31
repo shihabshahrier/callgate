@@ -2068,6 +2068,145 @@ mod tests {
         );
     }
 
+    /// Rule 2 as corrected in 8257895581 on #786: a build stores its
+    /// catalog when nothing but its own listings changed what is kept since
+    /// its look. A catalog that listed `svc` is stored, and the next request
+    /// is served that same catalog, with no second build and no listing.
+    ///
+    /// The mutant: a build that listed stores nothing (rule 2 as first
+    /// written, at `bd2139f1`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn con_005_795_a_catalog_whose_build_listed_is_stored() {
+        let servers = Servers::new(&["svc"], r#"{"ttlMs": 600000}"#, SetClock::at(NOW));
+        let first = servers.listings.catalog().await;
+        let next = servers.listings.catalog().await;
+        let listed = servers.listed(0);
+        servers.dispatcher.shutdown().await;
+        assert_eq!(listed, 1, "svc was listed other than once");
+        assert!(
+            Arc::ptr_eq(&first, &next),
+            "the next request built the catalog again: the first, which listed svc, was not \
+             stored"
+        );
+    }
+
+    /// The same at `serve`'s start (8257895581 on #786): the load's catalog
+    /// is stored, and the first request is served it, with no build of its
+    /// own and no listing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn con_001_the_first_request_is_served_the_loads_catalog() {
+        let servers = Servers::new(&["svc"], r#"{"ttlMs": 600000}"#, SetClock::at(NOW));
+        servers.listings.load().await;
+        let stored = lock(&servers.listings.catalog)
+            .clone()
+            .map(|(_, _, catalog)| catalog);
+        let first = servers.listings.catalog().await;
+        let listed = servers.listed(0);
+        servers.dispatcher.shutdown().await;
+        assert_eq!(listed, 1, "svc was listed other than once");
+        let stored = stored.expect("the load's catalog was not stored");
+        assert!(
+            Arc::ptr_eq(&stored, &first),
+            "the first request built the catalog again instead of the load's"
+        );
+    }
+
+    /// The reviewer's row of 8257999589 on #786, as written: a listing
+    /// dropped changes what `listed_catalog` is built from, and it checks
+    /// the stored catalog by the counts alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn con_005_795_a_catalog_is_not_served_past_a_listing_dropped() {
+        let servers = Servers::new(&["svc"], r#"{"ttlMs": 600000}"#, SetClock::at(NOW));
+        let _ = servers.listings.catalog().await;
+        servers.write_lock(&[("svc.t", &kept_t(&servers))]);
+        let _ = servers.listings.catalog().await;
+        let before = servers.listings.listed_catalog();
+        servers.listings.forget(LOCAL_USER, "svc");
+        let after = servers.listings.listed_catalog();
+        servers.dispatcher.shutdown().await;
+        assert!(before.tool("svc.t").is_some(), "svc.t was not offered");
+        assert!(
+            after.tool("svc.t").is_none(),
+            "the catalog stored before svc was dropped was served"
+        );
+    }
+
+    /// 8257895581 on #786: the same, with the drop made by a listing that
+    /// fails. `svc` says `ttlMs: 0`, so each catalog lists it; it starts
+    /// only while the file `up` exists. Once its tool is pinned, the stored
+    /// catalog offers `svc.t`. Then `svc` is stopped and cannot start
+    /// again: the next catalog's listing of it fails and drops it, and
+    /// `listed_catalog` no longer has its tools.
+    ///
+    /// The mutant: `forget` without moving the count.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn con_005_795_a_listing_that_fails_drops_its_tools_from_the_catalog() {
+        let dir = tempfile::tempdir().expect("dir");
+        let up = dir.path().join("up");
+        std::fs::write(&up, "").expect("up");
+        let scenario = callgate_testkit::stdio::Scenario::from_json(
+            r#"{"name": "svc", "tools": [{"name": "t", "inputSchema": {"type": "object"}}],
+                "list_result": {"ttlMs": 0}}"#,
+        )
+        .expect("a scenario");
+        let mock = callgate_testkit::stdio::StdioMock::new(&scenario);
+        let quoted: Vec<String> = std::iter::once(mock.program().display().to_string())
+            .chain(mock.args().iter().cloned())
+            .map(|arg| format!("'{}'", arg.replace('\'', "'\\''")))
+            .collect();
+        let script = format!(
+            "[ -f '{}' ] || exit 3; exec {}",
+            up.display(),
+            quoted.join(" ")
+        );
+        let dispatcher = Arc::new(
+            Dispatcher::new(vec![
+                callgate_mcp::ServerConfig::stdio("svc", "/bin/sh").args(["-c".to_owned(), script]),
+            ])
+            .expect("dispatcher"),
+        );
+        let lock_path = dir.path().join("callgate.lock");
+        let pins =
+            Pins::load(lock_path.clone(), 1 << 20, Arc::new(PendingTools::memory())).expect("pins");
+        let listings = Listings::new(
+            dispatcher.clone(),
+            vec!["svc".to_owned()],
+            Arc::new(LoadedSecrets::default()),
+            Arc::new(pins),
+        )
+        .expiring(SetClock::at(NOW), DEFAULT_LISTING_TTL_MAX);
+        let _ = listings.catalog().await;
+        let listed_t =
+            lock(&listings.kept)[&(LOCAL_USER.to_owned(), "svc".to_owned())].tools[0].clone();
+        let mut pinned = callgate_catalog::lock::Lock::new();
+        pinned.insert("svc.t", definition(&listed_t));
+        let next = dir.path().join("callgate.lock.new");
+        std::fs::write(&next, pinned.text()).expect("write the lock");
+        std::fs::rename(&next, &lock_path).expect("replace the lock");
+        let _ = listings.catalog().await;
+        let before = listings.listed_catalog();
+        std::fs::remove_file(&up).expect("down");
+        for pid in mock.pids() {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &pid.to_string()])
+                .status();
+        }
+        let failed = listings.catalog().await;
+        let after = listings.listed_catalog();
+        let kept = lock(&listings.kept).contains_key(&(LOCAL_USER.to_owned(), "svc".to_owned()));
+        dispatcher.shutdown().await;
+        assert!(before.tool("svc.t").is_some(), "svc.t was not offered");
+        assert!(!kept, "svc's listing failed, and it is still kept");
+        assert!(
+            failed.tool("svc.t").is_none(),
+            "the failed listing's catalog offers svc.t"
+        );
+        assert!(
+            after.tool("svc.t").is_none(),
+            "listed_catalog offers svc.t from the catalog stored before svc was dropped"
+        );
+    }
+
     /// CON-001 (8249259727, rule 2): after the load at `serve`'s start, the
     /// first request that needs a server uses the load's listing of it,
     /// whatever its `ttlMs`, 0 included, once; the second is under ruling 5
