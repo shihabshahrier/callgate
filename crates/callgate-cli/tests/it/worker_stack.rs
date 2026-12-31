@@ -6,7 +6,9 @@
 //! before any listing, a run's call after its server said its tools
 //! changed, a resumed run's call to a tool its listing lacks), and so does
 //! a call whose connection is gone with the listing still kept; rmcp runs
-//! the handshake in the task that asks for the connection. Each row here
+//! the handshake in the task that asks for the connection. A call whose
+//! server ended its HTTP session, or restarted after the call was decided,
+//! is checked and sent from there too (#787). Each row here
 //! starts `serve` with the test hook `CALLGATE_TEST_WORKER_STACK` at half
 //! of the stack `serve` sets ([`HALF_WORKER_STACK`]), so a path that grows
 //! past half turns its row red, here, rather than aborting `serve` for a
@@ -19,8 +21,9 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+use callgate_journal::EntryKind;
 use callgate_testkit::stdio::{Scenario, StdioMock};
-use callgate_testkit::{HttpServer, MockServer, Response, Revision};
+use callgate_testkit::{HttpServer, MockServer, Outcome, Response, Revision};
 use rmcp::RoleClient;
 use rmcp::model::{CallToolRequestParams, CallToolResponse, MetaObject, RequestMetaObject};
 use rmcp::transport::IntoTransport;
@@ -116,6 +119,29 @@ impl Svc {
         Svc::Http(server, http)
     }
 
+    /// An HTTP `svc` of 2025-11-25, which gives sessions.
+    async fn http_with_sessions() -> Svc {
+        let server = MockServer::builder("svc")
+            .revision(rmcp::model::ProtocolVersion::V_2025_11_25)
+            .tools_from_json(tools())
+            .expect("tools")
+            .respond("ping", Response::text("pong"))
+            .respond("refund", Response::text("refunded"))
+            .build();
+        let http = server.serve_http().await.expect("serve");
+        Svc::Http(server, http)
+    }
+
+    /// Ends the one session of an HTTP `svc`: the next request in it is
+    /// answered 404. That there is one says callgate has connected since
+    /// the last was ended.
+    async fn end_session(&self) {
+        let Svc::Http(_, http) = self else {
+            unreachable!("an HTTP svc")
+        };
+        assert_eq!(http.expire_sessions().await, 1, "svc's sessions");
+    }
+
     /// The `[server.svc]` table.
     fn table(&self) -> String {
         match self {
@@ -145,6 +171,20 @@ impl Svc {
         requests
             .iter()
             .filter(|r| r.method == "tools/call" && r.tool.as_deref() == Some(tool))
+            .count()
+    }
+
+    /// How many of an HTTP `svc`'s calls of `tool` it answered. The rest it
+    /// refused with 404, their session ended: it did not run them.
+    fn ran(&self, tool: &str) -> usize {
+        let Svc::Http(server, _) = self else {
+            unreachable!("an HTTP svc")
+        };
+        let requests = server.recorder().requests();
+        requests
+            .iter()
+            .filter(|r| r.method == "tools/call" && r.tool.as_deref() == Some(tool))
+            .filter(|r| r.outcome == Some(Outcome::Result))
             .count()
     }
 
@@ -661,6 +701,138 @@ async fn con_003_783_a_direct_calls_lookup_makes_the_first_http_connection_on_ha
         let Setup { svc, .. } = setup;
         svc.stop().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_005_787_a_joined_runs_call_that_meets_an_ended_session_on_half_the_worker_stack() {
+    // A joined run's first call is answered 404 for its session (#787), so
+    // its tool is checked on a new connection and it is sent again, all
+    // inside the joined request. Its argument is nested as deep as a run
+    // takes it; the listing is kept, so the call meets the 404 itself.
+    let deepest = callgate_proto::MAX_NESTING_DEPTH - 2;
+    let setup = Setup::listing_kept(Svc::http_with_sessions().await, TERMINAL);
+    let script = format!(
+        "x = 1\nfor _ in range({deepest}):\n    x = [x]\nsvc.ping(order=x)\n\
+         svc.refund(order='o-1')\nprint('done')\n"
+    );
+    let (child, client) = setup.serve(&on_half_the_stack()).await;
+    let (run, requests) = pending_run(&send(&client, Some("c1"), &script).await);
+    setup.svc.end_session().await;
+    setup.approve(&requests[0]).await;
+    let joined = send(&client, Some("c1"), &script).await;
+    // The run connected anew.
+    setup.svc.end_session().await;
+    stop(child, client).await;
+    ran(&joined, &run);
+    // The ping has two POSTs, one refused, and ran once.
+    assert_eq!(setup.made(), (2, 1));
+    assert_eq!((setup.svc.ran("ping"), setup.svc.ran("refund")), (1, 1));
+    let Setup { svc, .. } = setup;
+    svc.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_005_787_direct_calls_at_their_caps_that_meet_an_ended_session_on_half_the_worker_stack()
+ {
+    // The same of a direct call, by code mode's `call_tool` and by
+    // passthrough: `svc.ping`, allowed and sent at once; and `svc.refund`,
+    // asked about, stored, approved and sent again. Each argument is at its
+    // cap, and each call meets the 404 itself.
+    let cases = [
+        ("code", MESSAGE_NESTING - 4),
+        ("passthrough", MESSAGE_NESTING - 3),
+    ];
+    for (mode, deepest) in cases {
+        let kept = "listing_ttl_min = \"1h\"\n";
+        let setup = Setup::with(Svc::http_with_sessions().await, mode, TERMINAL, kept);
+        let (child, client) = setup.serve(&on_half_the_stack()).await;
+        let to = async |tool: &str, order: Value| {
+            let arguments = json!({"order": order});
+            let (tool, arguments) = match mode {
+                "code" => (
+                    "call_tool".to_owned(),
+                    json!({"tool": format!("svc.{tool}"), "arguments": arguments}),
+                ),
+                _ => (format!("svc__{tool}"), arguments),
+            };
+            call(&client, Some("c1"), &tool, arguments).await
+        };
+        answered(&to("ping", json!(1)).await, "pong");
+        setup.svc.end_session().await;
+        let pinged = to("ping", nested(deepest)).await;
+        let first = to("refund", nested(ASKED_NESTING - 1)).await;
+        let (_, requests) = pending_run(&first);
+        setup.approve(&requests[0]).await;
+        setup.svc.end_session().await;
+        let again = to("refund", nested(ASKED_NESTING - 1)).await;
+        setup.svc.end_session().await;
+        stop(child, client).await;
+        answered(&pinged, "pong");
+        answered(&again, "refunded");
+        // One POST of each call at its cap was refused.
+        assert_eq!(setup.made(), (3, 2), "{mode}");
+        let ran = (setup.svc.ran("ping"), setup.svc.ran("refund"));
+        assert_eq!(ran, (2, 1), "{mode}");
+        let Setup { svc, .. } = setup;
+        svc.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_005_787_a_joined_runs_send_starts_its_stopped_stdio_server_on_half_the_worker_stack() {
+    // A stdio server that stops after a joined run's call was decided and
+    // before it is sent (8253056035 on #791): the send starts it, on the
+    // run's stack, and the call's tool is checked before it goes out. `svc`
+    // takes one request at a time and crashes on its third call. The third
+    // call and the refund are of one batch, decided together, so the refund
+    // waits for the slot while `svc` crashes. The last call waits for it in
+    // turn, so the refund is made before the run ends.
+    let deepest = callgate_proto::MAX_NESTING_DEPTH - 2;
+    let scenario = Scenario::from_json(
+        &json!({
+            "name": "svc",
+            "tools": tools(),
+            "responses": {"ping": {"text": "pong"}, "refund": {"text": "refunded"}},
+            "crash": {"after_calls": 2, "exit_code": 3}
+        })
+        .to_string(),
+    )
+    .expect("a valid scenario");
+    let keys = "listing_ttl_min = \"1h\"\nconcurrency = 1\n";
+    let svc = Svc::Stdio(StdioMock::new(&scenario));
+    let setup = Setup::with(svc, "code", TERMINAL, keys);
+    let script = format!(
+        "import asyncio\nx = 1\nfor _ in range({deepest}):\n    x = [x]\n\
+         svc.ping(order=x)\nsvc.ping()\n\
+         try:\n    await asyncio.gather(svc.ping(), svc.refund(order='o-1'))\n\
+         except Exception:\n    print('gone')\nsvc.ping()\nprint('done')\n"
+    );
+    let (child, client) = setup.serve(&on_half_the_stack()).await;
+    let (run, requests) = pending_run(&send(&client, Some("c1"), &script).await);
+    setup.approve(&requests[0]).await;
+    let joined = send(&client, Some("c1"), &script).await;
+    stop(child, client).await;
+    ran(&joined, &run);
+    assert!(joined.to_string().contains("gone"), "{joined}");
+    assert_eq!(setup.made(), (4, 1));
+    let Svc::Stdio(mock) = &setup.svc else {
+        unreachable!("a stdio svc")
+    };
+    assert_eq!(mock.pids().len(), 2, "svc was not started again");
+    // The refund was decided before `svc` crashed: its start and the
+    // listing after it are the send's and its check's.
+    let entries = crate::support::journal_entries(setup.path()).await;
+    let at = |kind: EntryKind, sequence: u64| {
+        entries
+            .iter()
+            .position(|e| e.run_id == run && e.kind == kind && e.data["sequence"] == sequence)
+            .unwrap_or_else(|| panic!("no {kind:?} of call {sequence}: {entries:?}"))
+    };
+    let (crashed, refund) = (3, 4);
+    assert!(
+        at(EntryKind::Decision, refund) < at(EntryKind::Result, crashed),
+        "the refund was decided after svc crashed: {entries:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

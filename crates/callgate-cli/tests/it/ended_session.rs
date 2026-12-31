@@ -42,7 +42,8 @@ enum Fate {
     Answers,
     /// Ends the session: HTTP 404, and the request is not taken.
     Ends,
-    /// Another status, and nothing said of whether the call ran.
+    /// Another status, and nothing said of whether the call ran. A redirect
+    /// leads to another origin, which callgate does not follow.
     Status(u16),
     /// Takes it and never answers.
     Hangs,
@@ -185,8 +186,13 @@ async fn one_request(stream: tokio::net::TcpStream, state: Arc<Mutex<State>>) {
         return;
     }
     let session = session.map_or(String::new(), |id| format!("Mcp-Session-Id: s{id}\r\n"));
+    let location = if (300..400).contains(&status) {
+        "Location: http://127.0.0.1:9/mcp\r\n"
+    } else {
+        ""
+    };
     let answer = format!(
-        "HTTP/1.1 {status} Said\r\n{session}Content-Type: {kind}\r\nContent-Length: {}\r\n\
+        "HTTP/1.1 {status} Said\r\n{session}{location}Content-Type: {kind}\r\nContent-Length: {}\r\n\
          Connection: close\r\n\r\n{body}",
         body.len()
     );
@@ -895,6 +901,8 @@ async fn con_005_a_server_of_one_slot_is_checked_and_called_again() {
 #[case::broken(Fate::Cuts, false)]
 #[case::another_status(Fate::Status(500), false)]
 #[case::gone(Fate::Status(410), false)]
+#[case::redirect_303(Fate::Status(303), false)]
+#[case::redirect_307(Fate::Status(307), false)]
 #[case::no_session_id(Fate::Status(404), true)]
 #[case::event_stream(Fate::Stream, false)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
