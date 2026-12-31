@@ -1007,6 +1007,149 @@ async fn con_001_the_loads_listing_taken_while_the_load_keeps_is_spent() {
     );
 }
 
+/// alpha, whose `echo` changes at its first call, after which it says its
+/// list changed, and beta, which holds each listing 5 s; both keep a
+/// listing ten minutes. The new `echo` is not the pinned one, so a listing
+/// of alpha taken after the change quarantines it.
+fn changing_alpha_slow_beta() -> Setup {
+    Setup::new(
+        "code",
+        scenario(
+            "alpha",
+            json!({"list_result": {"ttlMs": 600_000},
+                   "tool_changes": echo_changes("The echo tool, rewritten.", false)}),
+        ),
+        scenario(
+            "beta",
+            json!({"list_result": {"ttlMs": 600_000}, "list_delay_ms": 5_000}),
+        ),
+        "",
+    )
+}
+
+/// Changes alpha's `echo` by a call, then lists alpha again by `get_tool`
+/// (its list changed), and checks that alpha was listed twice.
+async fn change_and_relist_alpha(setup: &Setup, client: &Client) {
+    let called = call(
+        client,
+        "call_tool",
+        json!({"tool": "alpha.echo", "arguments": {}}),
+    )
+    .await;
+    assert_ne!(called["isError"], json!(true), "{called}");
+    let _ = call(client, "get_tool", json!({"name": "alpha.echo"})).await;
+    assert_eq!(
+        setup.listings().0,
+        2,
+        "alpha was not listed again after its list changed"
+    );
+}
+
+/// Waits until `at_ms` (milliseconds since 1970).
+async fn until_unix_ms(at_ms: u64) {
+    loop {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after 1970")
+            .as_millis();
+        if u64::try_from(now).expect("ms") >= at_ms {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// When beta received its first `tools/list`, in milliseconds since 1970.
+fn beta_listing_arrived(setup: &Setup) -> u64 {
+    setup
+        .beta
+        .requests()
+        .iter()
+        .find(|r| r.method == "tools/list")
+        .and_then(|r| r.received_unix_ms)
+        .expect("beta's listing arrived")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_005_795_the_load_stores_no_catalog_older_than_the_listings_kept() {
+    // The reviewer's order (8255744082 on #786; rule 2 of 8255847934): the
+    // load lists alpha and beta at once, and beta holds its listing 5 s.
+    // Meanwhile alpha's `echo` changes, and alpha is listed again and kept
+    // with `echo` quarantined. The load then ends with a catalog built from
+    // its older listing of alpha, which offered `echo`. A search for "echo"
+    // must not offer `alpha.echo`, and lists nothing to find that out
+    // (criterion 4 of #795): alpha is listed twice, beta once.
+    let setup = changing_alpha_slow_beta();
+    let (child, client) = setup.serve().await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while setup.listings() != (1, 1) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(setup.listings(), (1, 1), "the load did not list both");
+    change_and_relist_alpha(&setup, &client).await;
+    // beta's listing is answered 5 s after it arrived; the load builds its
+    // catalog right after it keeps it.
+    until_unix_ms(beta_listing_arrived(&setup) + 7_000).await;
+    let found = call(&client, "search_tools", json!({"query": "echo"})).await;
+    let listed = setup.listings();
+    stop(child, client).await;
+    assert!(
+        !found.to_string().contains("alpha.echo"),
+        "a search offers alpha.echo from the load's catalog, built from alpha's listing \
+         before its echo changed: {found}"
+    );
+    assert_eq!(listed, (2, 1), "a server was listed one more time");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_005_795_a_search_stores_no_catalog_older_than_the_listings_kept() {
+    // #795's order: a search holds alpha's kept listing and waits for
+    // beta's, which takes 5 s; meanwhile alpha's `echo` changes, and alpha
+    // is listed again and kept with `echo` quarantined. The search's
+    // catalog, built from the older listing of alpha, is not stored: a
+    // later search for "echo" does not offer `alpha.echo`, and nothing is
+    // listed one more time to find that out (criterion 4). No `load` key:
+    // on `main` the search lists beta itself, and with the load it waits
+    // for the load's listing of beta; the search is in flight either way.
+    let setup = changing_alpha_slow_beta();
+    let (child, client) = setup.serve().await;
+    get_tool(&client, "alpha.echo").await;
+    let search = {
+        let peer = client.peer().clone();
+        tokio::spawn(async move {
+            let Value::Object(arguments) = json!({"query": "poke"}) else {
+                unreachable!()
+            };
+            let answer = tokio::time::timeout(
+                LIMIT,
+                peer.call_tool(
+                    CallToolRequestParams::new("search_tools").with_arguments(arguments),
+                ),
+            )
+            .await
+            .expect("the first search in time")
+            .expect("the first search");
+            serde_json::to_value(answer).expect("json")
+        })
+    };
+    // The search looks at what is kept at once; give it that, then list
+    // alpha again while it waits for beta.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!search.is_finished(), "the search did not wait for beta");
+    change_and_relist_alpha(&setup, &client).await;
+    let first = search.await.expect("the first search");
+    assert_ne!(first["isError"], json!(true), "{first}");
+    let found = call(&client, "search_tools", json!({"query": "echo"})).await;
+    let listed = setup.listings();
+    stop(child, client).await;
+    assert!(
+        !found.to_string().contains("alpha.echo"),
+        "a search offers alpha.echo from the catalog an earlier search built from alpha's \
+         listing before its echo changed: {found}"
+    );
+    assert_eq!(listed, (2, 1), "a server was listed one more time");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn con_005_a_failed_relist_is_never_served_to_get_tool_or_call_tool() {
     // Criterion 7 on the lookup path (M4b): alpha's `echo` silently grows
