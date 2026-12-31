@@ -438,6 +438,9 @@ pub struct ResultRecord {
     /// How the result was cut for the client (DAT-002): `{"handle",
     /// "total_bytes", "returned_bytes"}`, never the cut content.
     truncated: Option<Value>,
+    /// What stands for a result a script could not be given (EXE-001,
+    /// #788): `{"depth", "limit"}`.
+    too_deep: Option<Value>,
 }
 
 impl ResultRecord {
@@ -460,6 +463,7 @@ impl ResultRecord {
             cause: None,
             canonical: None,
             truncated: None,
+            too_deep: None,
         }
     }
 
@@ -533,6 +537,16 @@ impl ResultRecord {
     /// the handle only: the record never holds the cut content.
     pub fn truncated(mut self, truncated: Value) -> Self {
         self.truncated = Some(truncated);
+        self
+    }
+
+    /// What stands for a result a script could not be given, though its
+    /// call was made (EXE-001, #788; data.md, "Phase 2 records"): `{"depth",
+    /// "limit"}`, how deep the value it would have been nests and the
+    /// deepest a script is given. Numbers only: the record never holds the
+    /// value.
+    pub fn too_deep(mut self, too_deep: Value) -> Self {
+        self.too_deep = Some(too_deep);
         self
     }
 }
@@ -4155,6 +4169,9 @@ impl Writer {
                     }
                     if let Some(truncated) = result.truncated.take() {
                         fields.insert("truncated".into(), truncated);
+                    }
+                    if let Some(too_deep) = result.too_deep.take() {
+                        fields.insert("too_deep".into(), too_deep);
                     }
                     if redacted {
                         // A plain hash of a result with a secret in it could be

@@ -48,7 +48,9 @@ use callgate_policy::Caller;
 use callgate_proto::errors::{ErrorCode, ModelError};
 use callgate_proto::text::{redact_and_cut_bytes, redact_and_cut_chars};
 use callgate_proto::typecheck::CheckRequest;
-use callgate_proto::{FailureKind, Language, Limits, MAX_SCRIPT_BYTES, Position, Stream};
+use callgate_proto::{
+    FailureKind, Language, Limits, MAX_SCRIPT_BYTES, MAX_VALUE_DEPTH, Position, Stream, value_depth,
+};
 use rmcp::model::{CallToolResult, ContentBlock, Tool};
 use serde_json::{Map, Value, json};
 
@@ -57,8 +59,8 @@ use crate::approvals::{
 };
 use crate::calls::{
     Begun, CallEnd, Calls, ClaimToken, Dispatch, Failing, LOCAL_USER, NOT_SENT, OnRecord, Printed,
-    Ready, Resolved, Shaper, Started, counts_as_denial, dispatch_error, quarantined_tool,
-    too_many_denials, unknown_tool,
+    Ready, Resolved, Shaper, Started, counts_as_denial, dispatch_error, is_result_too_deep,
+    quarantined_tool, result_too_deep, too_many_denials, unknown_tool,
 };
 use crate::config::ExecuteLimits;
 use crate::given_once::{Rebuilt, WaitedFor};
@@ -7430,14 +7432,26 @@ impl Host<'_> {
         ToolOutcome::Halt
     }
 
-    /// A call served from its recorded outcome, in the answer's calls:
-    /// with the status its outcome had the first time, and, for a call its
-    /// server answered, the size of what the script got (JRN-003): the
-    /// recorded outcome is that, so a resumed run's report lists the call
-    /// as the uninterrupted run's does.
-    fn record_served(&self, seq: u64, tool: &str, outcome: &ToolOutcome) {
+    /// A call served from its recorded outcome: what the script is given,
+    /// and its line in the answer's calls, with the status its outcome had
+    /// the first time and, for a call its server answered, the size of what
+    /// the script got (JRN-003). The recorded outcome is that, so a resumed
+    /// run's report lists the call as the uninterrupted run's does. A
+    /// recorded value is given through [`given`](Self::given), as a live one
+    /// is, so one past the limit is the error a live one is (#788: a build
+    /// before it recorded such values as they were).
+    fn served_outcome(&self, seq: u64, tool: &str, outcome: ToolOutcome) -> ToolOutcome {
+        if let ToolOutcome::Result(value) = outcome {
+            // As the script got it the first time: redacted then.
+            return self.given(seq, tool, value, None, None);
+        }
         let bytes = |len: usize| u64::try_from(len).unwrap_or(u64::MAX);
-        match outcome {
+        match &outcome {
+            // Told by its cause: `unsupported_response` alone is also a call
+            // that failed (finding 1 of the reviewer's 8257433707).
+            ToolOutcome::Error(error) if is_result_too_deep(error) => {
+                self.record_too_deep(seq, tool, error);
+            }
             ToolOutcome::Error(error) => {
                 let status = match error.code() {
                     ErrorCode::Denied
@@ -7456,13 +7470,59 @@ impl Host<'_> {
                 let size = (status == "tool_error").then(|| bytes(error.text().len()));
                 self.record_sized(seq, tool, status, Some(error), size);
             }
-            ToolOutcome::Result(value) => {
-                self.record_sized(seq, tool, "ok", None, Some(bytes(json_len(value))));
-            }
             // The denial that ended the run (APP-008).
             ToolOutcome::End(error) => self.record(seq, tool, "denied", Some(error)),
             _ => self.record(seq, tool, "ok", None),
         }
+        outcome
+    }
+
+    /// What the script is given of call `seq`'s answer, `value`, and the
+    /// call's line in the run's `calls` (EXE-001, #788): the value, redacted
+    /// with `redact` when given, listed `ok` with its size; or, nested deeper
+    /// than a script is given ([`MAX_VALUE_DEPTH`]), [`result_too_deep`] in
+    /// its place, listed `ok` with that code and the error's size, since the
+    /// call was made and answered. A value past the limit is refused before
+    /// it is redacted. Every value the host gives the worker for a call in a
+    /// run, live or resumed, passes here: a live answer
+    /// ([`outcome_given`](Self::outcome_given)) and one served from the
+    /// run's record ([`served_outcome`](Self::served_outcome)). It is the one
+    /// check of a value's depth, at the one limit. `callgate replay` is the
+    /// one path that gives a recorded value unmeasured (`ReplayHost` in
+    /// `replay.rs`; the architect's ruling 8258338033): a replay's promise is
+    /// what the script had the first time. `depth` is the value's, when its
+    /// path measured it already.
+    fn given(
+        &self,
+        seq: u64,
+        tool: &str,
+        value: Value,
+        depth: Option<usize>,
+        redact: Option<&LoadedSecrets>,
+    ) -> ToolOutcome {
+        let depth = depth.unwrap_or_else(|| value_depth(&value));
+        if depth > MAX_VALUE_DEPTH {
+            let error = self.redacted(&result_too_deep(tool, depth));
+            self.record_too_deep(seq, tool, &error);
+            return ToolOutcome::Error(error);
+        }
+        // The script never holds a loaded secret (CRD-003). Redaction does
+        // not deepen a value.
+        let value = match redact {
+            Some(secrets) => secrets.redact(&value),
+            None => value,
+        };
+        let size = u64::try_from(json_len(&value)).unwrap_or(u64::MAX);
+        self.record_sized(seq, tool, "ok", None, Some(size));
+        ToolOutcome::Result(value)
+    }
+
+    /// Lists call `seq`, whose result was too deep for its script and which
+    /// got `error` in its place ([`given`](Self::given)): `ok`, since it was
+    /// made and answered, with the error's code and the size of its text.
+    fn record_too_deep(&self, seq: u64, tool: &str, error: &ModelError) {
+        let size = u64::try_from(error.text().len()).unwrap_or(u64::MAX);
+        self.record_sized(seq, tool, "ok", Some(error), Some(size));
     }
 
     fn record(&self, seq: u64, tool: &str, status: &'static str, error: Option<&ModelError>) {
@@ -7994,8 +8054,7 @@ impl Host<'_> {
                     self.record(call.seq, &call.tool, "ok", None);
                     return Some(ToolOutcome::Stop(stop));
                 }
-                self.record_served(call.seq, &call.tool, &outcome);
-                Some(outcome)
+                Some(self.served_outcome(call.seq, &call.tool, outcome))
             }
             Served::Stop(error) => Some(self.stop_with(Stop::Failed(error))),
             Served::Send => None,
@@ -8261,9 +8320,20 @@ impl Host<'_> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(seq);
-        let end = self.calls.send(*ready, out).await;
+        // Normalized once, as it comes: the journal's record says whether
+        // the script can be given it (#788), and the script gets it.
+        let mut given = None;
+        let secrets = self.calls.secrets();
+        let end = self
+            .calls
+            .send_shaped(
+                *ready,
+                |result| for_a_script(result, secrets, &mut given),
+                Some(out),
+            )
+            .await;
         result_entry_stored(self.calls, self.run_id).await;
-        let outcome = self.outcome(seq, tool, end);
+        let outcome = self.outcome_given(seq, tool, end, given);
         self.settled_outcome(seq, outcome, ends.done).await;
     }
 
@@ -8316,6 +8386,18 @@ impl Host<'_> {
     /// What the script gets of call `seq`'s end: the tool's result
     /// normalized and redacted, or an error, and the call's summary line.
     fn outcome(&self, seq: u64, tool: &str, end: CallEnd) -> ToolOutcome {
+        self.outcome_given(seq, tool, end, None)
+    }
+
+    /// [`outcome`](Self::outcome), with `given` the result of an answered
+    /// call as [`for_a_script`] normalized it, and how deep it nests.
+    fn outcome_given(
+        &self,
+        seq: u64,
+        tool: &str,
+        end: CallEnd,
+        given: Option<(Normalized, usize)>,
+    ) -> ToolOutcome {
         let calls = self.calls;
         // Another claim took the run, as a refused record of it said (#435,
         // part 3): the run stops at this call, whatever it ended with.
@@ -8345,13 +8427,11 @@ impl Host<'_> {
                 // secret's length (the tester's review of #292).
                 // Its `structuredContent` was vetted against the tool's
                 // output schema as it came back (`Calls::vetted`, #347).
-                match normalize_redacted(&result, Some(calls.secrets())) {
+                let (given, depth) =
+                    given.unwrap_or_else(|| normalized_for_a_script(&result, calls.secrets()));
+                match given {
                     Normalized::Value(value) => {
-                        // The script never holds a loaded secret (CRD-003).
-                        let value = calls.secrets().redact(&value);
-                        let size = u64::try_from(json_len(&value)).unwrap_or(u64::MAX);
-                        self.record_sized(seq, tool, "ok", None, Some(size));
-                        ToolOutcome::Result(value)
+                        self.given(seq, tool, value, Some(depth), Some(calls.secrets()))
                     }
                     Normalized::ToolError { message } => {
                         let error = ModelError::with_outside_reason(
@@ -9389,6 +9469,39 @@ fn outcome_unknown(status: &str, error: Option<&ModelError>) -> bool {
         "failed" => !error.is_some_and(known_not_sent),
         _ => true,
     }
+}
+
+/// `result`, answered to a script's call, as [`Calls::send_shaped`] takes
+/// it (#788): normalized and redacted into `given`, for
+/// [`Host::outcome_given`], and marked for the journal when its value nests
+/// deeper than a script is given ([`MAX_VALUE_DEPTH`]).
+fn for_a_script(
+    result: CallToolResult,
+    secrets: &LoadedSecrets,
+    given: &mut Option<(Normalized, usize)>,
+) -> crate::sizes::Shaped {
+    let (normalized, depth) = normalized_for_a_script(&result, secrets);
+    *given = Some((normalized, depth));
+    if depth > MAX_VALUE_DEPTH {
+        crate::sizes::Shaped::too_deep(result, depth)
+    } else {
+        crate::sizes::Shaped::whole(result)
+    }
+}
+
+/// `result` normalized as a script gets it, a tool error's message
+/// redacted (the value is redacted whole after), and how deep its value
+/// nests ([`value_depth`]; `0` for a tool error).
+fn normalized_for_a_script(
+    result: &CallToolResult,
+    secrets: &LoadedSecrets,
+) -> (Normalized, usize) {
+    let normalized = normalize_redacted(result, Some(secrets));
+    let depth = match &normalized {
+        Normalized::Value(value) => value_depth(value),
+        Normalized::ToolError { .. } => 0,
+    };
+    (normalized, depth)
 }
 
 /// Whether a call that `failed` with `error` is known not to have been
@@ -11668,6 +11781,105 @@ mod tests {
         assert!(
             matches!(&stop, Some(Stop::Failed(error)) if *error == crate::calls::stale_claim(RUN)),
             "{stop:?}"
+        );
+    }
+
+    /// #788, finding 2 of the reviewer's 8257433707 (ruled in 8257472661):
+    /// a record that holds a result nested 63 levels, as a build before
+    /// #788 could record one, served in the reviewer's gather. `refund`
+    /// waited for its request, and `deep` was answered meanwhile; on the
+    /// resume, `deep`'s recorded value is past the one limit, so the script
+    /// gets the error a live result past it gets, and the call is listed
+    /// `ok` with that code and the error's size. Before, the value went to
+    /// the worker, which refuses the message and exits. A unit test: no
+    /// build records such a value now.
+    #[tokio::test]
+    async fn exe_001_a_served_result_past_the_limit_is_the_error_a_live_one_is() {
+        use std::sync::Arc;
+
+        use callgate_journal::{CallRecord, CallStatus, MemoryStore, ResultRecord, RunRecord};
+
+        const RUN: &str = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R9";
+        let depth = callgate_proto::MAX_VALUE_DEPTH + 3;
+        let deep = (0..depth).fold(json!(0), |inner, _| json!([inner]));
+        let store = Arc::new(MemoryStore::new());
+        let key = callgate_journal::ResultKey::new([5; 32]);
+        let config = callgate_journal::JournalConfig::default().result_key(key);
+        let (calls, journal) = calls_journaling(store, config);
+        let refund = json!({"order": "o-1"});
+        journal.run_started(RunRecord::new(RUN, "python")).await;
+        journal
+            .call(CallRecord::new(RUN, 1, "svc.refund", refund.clone()))
+            .await;
+        journal
+            .call(CallRecord::new(RUN, 2, "svc.deep", json!({})))
+            .await;
+        journal
+            .result(ResultRecord::new(RUN, 2, CallStatus::Ok, json!({})))
+            .await;
+        journal
+            .record_outcome(RUN, 2, json!({"result": deep}))
+            .await;
+        journal.flush().await.expect("stored");
+
+        let outputs = Outputs::default();
+        let from = CallContext::new();
+        let scope = Scope::of(&from);
+        let host = Host {
+            calls: &calls,
+            run_id: RUN,
+            listing: calls.script_tools_named().await.listing,
+            summary: Mutex::new(Vec::new()),
+            in_flight: Mutex::new(BTreeMap::new()),
+            sent: Mutex::new(BTreeSet::new()),
+            outputs: &outputs,
+            scope: &scope,
+            pause: PauseClock::default(),
+            client: &from,
+            denials: Denials::new(None),
+            settled: Mutex::new(BTreeSet::new()),
+            settling: tokio::sync::Notify::new(),
+            suspend: None,
+            replay: Some(Replay {
+                recorded: Recorded::read(&journal, RUN).await.expect("read"),
+                pending: BTreeMap::from([(1, "apr_1".to_owned())]),
+                reached: AtomicBool::new(false),
+                later: Mutex::new(Vec::new()),
+            }),
+            stop: Mutex::new(None),
+            results: Results::new(8),
+        };
+        let position = callgate_proto::Position { line: 1, column: 1 };
+        let gather = vec![
+            BatchCall::new(
+                1,
+                "svc.refund".to_owned(),
+                refund.as_object().expect("an object").clone(),
+                position,
+            ),
+            BatchCall::new(2, "svc.deep".to_owned(), Map::new(), position),
+        ];
+        let (done, mut outcomes) = tokio::sync::mpsc::unbounded_channel();
+        host.calls(gather, done).await;
+        let mut deep_outcome = None;
+        while let Ok((seq, outcome)) = outcomes.try_recv() {
+            if seq == 2 {
+                deep_outcome = Some(outcome);
+            }
+        }
+        let Some(ToolOutcome::Error(error)) = deep_outcome else {
+            panic!("the served result was given as it was recorded: {deep_outcome:?}");
+        };
+        assert_eq!(error, host.redacted(&result_too_deep("svc.deep", depth)));
+        let summary = host.summary.lock().expect("the summary");
+        let line = summary
+            .iter()
+            .find(|call| call.seq == 2)
+            .expect("call #2 is listed");
+        assert_eq!(
+            line.report_json(),
+            json!({"seq": 2, "tool": "svc.deep", "status": "ok",
+                   "error_code": "unsupported_response", "size": error.text().len()})
         );
     }
 
