@@ -35,6 +35,12 @@ pub(crate) enum Ended {
     /// The request's POST was redirected to this URL, which `[servers]` does
     /// not admit (CON-006): nothing was sent there.
     NotAllowed(String),
+    /// The request's POST was answered with a redirect that callgate does
+    /// not follow (#792), of this status: a 301, 302 or 303 wherever it
+    /// leads, or a 307 or a 308 to an admitted URL on another origin.
+    /// Nothing was sent to its target, and the request is not told as one
+    /// that was not made.
+    Redirected(u16),
     /// The answer was refused before rmcp read it, for this: a repeated
     /// key, raw and bounded, or nesting too deep (TRU-003, the ruling on
     /// #336; F4 of the review of #339). Named only where the redactor is.
@@ -42,8 +48,9 @@ pub(crate) enum Ended {
 }
 
 /// The ids of requests the transport ended on one connection (answers over
-/// the bound, and POSTs whose redirect `[servers]` refused), each with why,
-/// and the requests waiting for theirs.
+/// the bound, POSTs whose redirect `[servers]` refused, and POSTs answered
+/// with a redirect that is not followed), each with why, and the requests
+/// waiting for theirs.
 #[derive(Debug, Default)]
 pub(crate) struct Oversized {
     ids: Mutex<VecDeque<(RequestId, Ended)>>,
@@ -96,6 +103,13 @@ impl Oversized {
         if let Some(redactor) = redactor {
             let _ = self.redactor.0.set(redactor.clone());
         }
+    }
+
+    /// Records that request `id`'s POST was answered with a redirect of
+    /// `status` that callgate does not follow (#792). Returns whether a
+    /// request is waiting for it.
+    pub(crate) fn redirected(&self, id: RequestId, status: u16) -> bool {
+        self.end(id, Ended::Redirected(status))
     }
 
     /// Records that the answer to `id` was refused for `refusal`. Returns
