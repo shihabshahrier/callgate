@@ -472,6 +472,7 @@ pub struct MockServerBuilder {
     revision: Option<ProtocolVersion>,
     freeze_after_calls: Option<u64>,
     page_size: Option<usize>,
+    list_ttl_ms: Option<u64>,
     generated: Option<GeneratedTools>,
 }
 
@@ -588,6 +589,13 @@ impl MockServerBuilder {
         self
     }
 
+    /// Each `tools/list` result says it may be kept for `ttl_ms`
+    /// milliseconds (`ttlMs`, CON-005).
+    pub fn list_ttl_ms(mut self, ttl_ms: u64) -> Self {
+        self.list_ttl_ms = Some(ttl_ms);
+        self
+    }
+
     /// Answers `tools/list` in pages of `size` tools, each but the last with a
     /// `nextCursor` (#162). Without it, one page holds every tool.
     pub fn tools_page_size(mut self, size: usize) -> Self {
@@ -613,6 +621,7 @@ impl MockServerBuilder {
                 revision: self.revision,
                 freeze_after_calls: self.freeze_after_calls,
                 page_size: self.page_size,
+                list_ttl_ms: self.list_ttl_ms,
                 generated: self.generated,
                 in_flight: AtomicUsize::new(0),
                 peak_in_flight: AtomicUsize::new(0),
@@ -655,6 +664,7 @@ struct Inner {
     revision: Option<ProtocolVersion>,
     freeze_after_calls: Option<u64>,
     page_size: Option<usize>,
+    list_ttl_ms: Option<u64>,
     generated: Option<GeneratedTools>,
     /// [`Response::InFlight`] calls held now, and the most at once.
     in_flight: AtomicUsize,
@@ -691,6 +701,7 @@ impl MockServer {
             revision: None,
             freeze_after_calls: None,
             page_size: None,
+            list_ttl_ms: None,
             generated: None,
         }
     }
@@ -1134,7 +1145,9 @@ impl ServerHandler for MockServer {
             .page_size
             .or((generated.is_some()).then_some(total.max(1)))
         else {
-            return Ok(ListToolsResult::with_all_items(own));
+            let mut listing = ListToolsResult::with_all_items(own);
+            listing.ttl_ms = self.inner.list_ttl_ms;
+            return Ok(listing);
         };
         // The cursor is the index of the page's first tool.
         let start = match request.and_then(|r| r.cursor) {
@@ -1157,6 +1170,7 @@ impl ServerHandler for MockServer {
             })
             .collect();
         let mut page = ListToolsResult::with_all_items(tools);
+        page.ttl_ms = self.inner.list_ttl_ms;
         page.next_cursor = (end < total).then(|| end.to_string());
         Ok(page)
     }
