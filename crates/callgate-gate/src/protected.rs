@@ -38,23 +38,64 @@
 //!    follows a link when it reaches it, so `/dev/x/../fd/..` passes
 //!    `/dev/fd` before its last `..`. No link is followed, and every check
 //!    is linear.
-//! 5. **Directories, best effort:** a reading, folded and without control
-//!    characters, that holds a protected directory's absolute path anywhere
-//!    (followed by `/`, a quote, `#`, `?`, a space or its end), or that,
-//!    with a leading `scheme:` and `//host` removed and `~` read both as the
-//!    home and literally, resolves lexically to a protected directory or
-//!    under one (as the kernel resolves `..`, and as a URL reader does
-//!    before it decodes), is refused. A new file with a
-//!    name that is not protected, written into a protected directory by a
-//!    spelling this does not resolve, is a documented residual (callgate
-//!    never reads it), as are relocations at run time (#313).
+//! 5. **Directories:** a string is read in every way the modelled readers
+//!    read it (the oracle of the `protected_paths` fuzz target, kept in the
+//!    gate crate's `tests/it/protected_readers/readers.rs`), from any
+//!    working directory. A reading, NFKC-folded or only lower-cased, with
+//!    control characters removed or kept as the characters they are, and
+//!    with `\` as it is or read as `/`, is refused when it holds a protected
+//!    directory's absolute path anywhere (followed by `/`, a quote, `#`,
+//!    `?`, a space or its end), or when it or a token of it resolves
+//!    lexically to a protected directory or under one: as the kernel
+//!    resolves `..`, and as a URL reader does before it decodes; a relative
+//!    path from the working directory; `~` both as the home and literally.
+//!    Tokens are cut at whitespace that is not a control character (a tab
+//!    or a newline stays in its token, to be trimmed at its ends) and
+//!    separators, at separators only, both again but not at `:` (so a URL
+//!    keeps its scheme), at quotes and
+//!    brackets only (as rule 4 cuts), and at each quote mark alone (as a
+//!    JSON or shell reader takes a string out). Each reading and token is
+//!    read as it is; with what a trimming reader drops at either end taken
+//!    off (Unicode spaces, controls, U+FEFF; a U+FFFD that was in the text
+//!    is a character and stays); with only what a WHATWG URL reader drops
+//!    there taken off (C0 controls and U+0020); without the quotes around
+//!    it; each of those up to its first `?` or `#`; and as a URL, without
+//!    what a trimming reader drops at its start, its `scheme:` and `//host`
+//!    removed (with no scheme, a leading `//host`), its rest as it is and
+//!    as an absolute path (`file:p/state` is `/p/state`), whole and up to
+//!    its first `?` or `#`. So ` file:p/state/x`, `file:p/state `,
+//!    `"/p/a=b/../state"`, `file:///p/a,b/../state?q` and `//h/p/state` are
+//!    refused from any working directory.
+//!
+//!    **Words:** a string that is refused is also refused in every longer
+//!    string in which it stands as a word, because each word is also read
+//!    as a string of its own, by every rule. A word is what lies between
+//!    two delimiters, or a delimiter and an end, in the string as it is
+//!    given, before any reading decodes it. Both kinds are read: with
+//!    every Unicode whitespace character a delimiter
+//!    (`char::is_whitespace`), and with only space, tab, LF, VT, FF and CR
+//!    (C's `isspace`), so U+00A0, U+0085 and the other Unicode spaces stay
+//!    inside a word of that kind. So in `rm -r /p/a=b/../state`, with a space or a
+//!    tab between its words, the path is read whole.
+//!
+//!    A new file with a name that is not protected, written into a
+//!    protected directory by a spelling no modelled reader reads, is a
+//!    documented residual (callgate never reads it), as are relocations at
+//!    run time (#313). Rule 5 reads the words these two splittings give; a
+//!    word that only another splitting gives is not read as a word
+//!    (Python's `split()`, JavaScript's `\s` and a shell each split at a
+//!    slightly different set). Rule 5 models word splitting, not a shell:
+//!    in a command line it does not read a path behind a delimiter other
+//!    than whitespace that also stands inside the path, nor a shell's
+//!    escapes, joined quotes, globs or expansions.
 //!
 //! 6. **NUL, `?` and `#`:** each reading is also read up to its first NUL,
 //!    as a C reader reads it, and, for rule 5, up to its first `?` or `#`,
 //!    as a URL reader reads it.
 //!
 //! 7. **Bounds:** the work is linear, at most [`MAX_READINGS`] readings of
-//!    each string, so there is no work budget and no refusal for size. A
+//!    each string and of each of its words, so there is no work budget and
+//!    no refusal for size. A
 //!    call whose strings and keys hold over [`OFFLOAD_BYTES`] is checked
 //!    through the host's [`Offload`](crate::Offload), on a thread that may
 //!    block, so it cannot stall the async gate.
@@ -63,6 +104,7 @@
 //! mentions a protected name, such as a note saying "edit callgate.toml",
 //! is refused too.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use serde_json::Value;
@@ -78,6 +120,10 @@ const DIR_SEPARATORS: &[char] = &[
 /// 4): JSON, shell and URL quoting, but none of the punctuation a path
 /// component may hold.
 const QUOTES: &[char] = &['"', '\'', '`', '{', '}', '[', ']', '(', ')', '<', '>'];
+
+/// The delimiters of the second kind of word (rule 5): space, tab, LF, VT,
+/// FF and CR (C's `isspace`).
+const ASCII_WHITESPACE: [char; 6] = [' ', '\t', '\n', '\u{b}', '\u{c}', '\r'];
 
 /// Rounds of each decoder (rule 1).
 const DECODE_ROUNDS: usize = 3;
@@ -108,6 +154,12 @@ pub struct ProtectedPaths {
     /// (rule 4).
     work_dirs: BTreeSet<String>,
     home: Option<String>,
+    /// The last component of each protected directory, when neither `cwd`
+    /// nor `home` lies in one (nor is one `/`): then text resolves into a
+    /// protected directory only if it holds that directory's last
+    /// component, or a `%` that decodes into it (rule 5). `None` when one
+    /// does, so every text is read.
+    dir_names: Option<BTreeSet<String>>,
 }
 
 // Every string of a call's arguments, which the model wrote, is read as a
@@ -134,14 +186,33 @@ impl ProtectedPaths {
             .filter(|name| !name.is_empty())
             .collect();
         let cwd = lexical(&fold(&cwd));
+        let dirs: BTreeSet<String> = dirs.iter().map(|dir| lexical(&fold(dir))).collect();
+        let home = home.map(|home| lexical(&fold(&home)));
+        let inside = |path: &str| dirs.iter().any(|dir| path == dir || under(path, dir));
+        let dir_names = (!inside(&cwd) && !home.as_deref().is_some_and(inside)).then(|| {
+            dirs.iter()
+                .filter_map(|dir| dir.rsplit('/').next())
+                .map(str::to_owned)
+                .collect()
+        });
         ProtectedPaths {
             given,
             skeletons,
-            dirs: dirs.iter().map(|dir| lexical(&fold(dir))).collect(),
+            dirs,
             work_dirs: BTreeSet::from([cwd.clone()]),
             cwd,
-            home: home.map(|home| lexical(&fold(&home))),
+            home,
+            dir_names,
         }
+    }
+
+    /// Whether `text` cannot resolve into a protected directory, by
+    /// [`Self::dir_names`]: it holds no protected directory's last
+    /// component and no `%`.
+    fn names_no_dir(&self, text: &str) -> bool {
+        self.dir_names.as_ref().is_some_and(|names| {
+            !text.contains('%') && !names.iter().any(|name| text.contains(name.as_str()))
+        })
     }
 
     /// The same, with `dirs` also working directories callgate knows (such
@@ -193,26 +264,42 @@ impl ProtectedPaths {
         None
     }
 
-    /// Whether any reading of `text` (module docs) names a protected path.
+    /// Whether any reading of `text` (module docs) names a protected path:
+    /// `text` read as one string, or a word of it read as a string of its
+    /// own (rule 5, `words`).
     pub fn names(&self, text: &str) -> bool {
         if self.is_empty() || text.is_empty() {
             return false;
         }
-        readings(text).iter().any(|reading| {
-            // A C reader stops at the first NUL (rule 6); without one, the
-            // cut is the reading itself.
-            let cut = reading.split('\0').next().unwrap_or("");
-            let forms = if cut.len() == reading.len() {
-                vec![cut]
-            } else {
-                vec![reading.as_str(), cut]
-            };
-            forms.into_iter().any(|form| {
-                let folded = fold(&without_controls(form));
-                self.links(&folded)
-                    || self.contains_a_name(form)
-                    || self.reaches_any_dir(form, &folded)
-            })
+        self.names_as_one(text) || words(text).any(|word| self.names_as_one(word))
+    }
+
+    /// Whether any reading of `text`, read as one string, names a protected
+    /// path (rules 1 to 6).
+    fn names_as_one(&self, text: &str) -> bool {
+        // Without these, `text` is its only reading.
+        if !text.contains(['%', '\\', '\t', '\n', '\r']) {
+            return self.reading_names(text);
+        }
+        readings(text)
+            .iter()
+            .any(|reading| self.reading_names(reading))
+    }
+
+    /// Whether one reading names a protected path (rules 3 to 6).
+    fn reading_names(&self, reading: &str) -> bool {
+        // A C reader stops at the first NUL (rule 6); without one, the cut
+        // is the reading itself.
+        let cut = reading.split('\0').next().unwrap_or("");
+        let forms: &[&str] = if cut.len() == reading.len() {
+            &[cut]
+        } else {
+            &[reading, cut]
+        };
+        forms.iter().any(|&form| {
+            let removed = without_controls_cow(form);
+            let folded = fold_cow(&removed);
+            self.links(&folded) || self.contains_a_name(form) || self.reaches_any_dir(form, &folded)
         })
     }
 
@@ -235,7 +322,11 @@ impl ProtectedPaths {
         std::iter::once(folded)
             .chain(slashed.as_deref())
             .any(|text| {
-                holds_link(text) || holds_link(&collapsed(text)) || self.resolves_to_link(text)
+                // Collapsing changes only text with `//` or `/./`.
+                holds_link(text)
+                    || ((text.contains("//") || text.contains("/./"))
+                        && holds_link(&collapsed(text)))
+                    || self.resolves_to_link(text)
             })
     }
 
@@ -252,9 +343,10 @@ impl ProtectedPaths {
         if !mentions(text) && !self.work_dirs.iter().any(|dir| mentions(dir)) {
             return false;
         }
-        // Cut as rule 5 cuts, but not at `:`, so a URL keeps its scheme;
-        // and at quotes and brackets only, as a reader that strips them
-        // cuts, keeping `=` or `,` inside a path (`'/dev/=/../fd`).
+        // Cut at every whitespace character and at rule 5's separators, but
+        // not at `:`, so a URL keeps its scheme; and at quotes and brackets
+        // only, as a reader that strips them cuts, keeping `=` or `,` inside
+        // a path (`'/dev/=/../fd`).
         let separator = |c: char| c != ':' && DIR_SEPARATORS.contains(&c);
         let mut distinct = BTreeSet::new();
         let tokens = text
@@ -285,29 +377,38 @@ impl ProtectedPaths {
     }
 
     /// Rule 5 over the forms of `form` readers may see: controls removed,
-    /// or kept as characters (removing them could make `.` `\x01` `.` a
-    /// `..` no reader sees); NFKC-folded, or only lower-cased (NFKC makes
-    /// fullwidth dots a `..`); and with `\` read as `/` (WHATWG URLs).
-    /// `folded` is `form` without controls, NFKC-folded, as `names` made it.
+    /// or kept as the characters they are (removing them could make `.`
+    /// `\x01` `.` a `..` no reader sees), so one at either end of the
+    /// reading or of a token is taken off as a trimming reader takes it
+    /// off, and one inside stays part of its component; NFKC-folded, or
+    /// only lower-cased (NFKC makes fullwidth dots a `..`); and with `\`
+    /// read as `/` (WHATWG URLs). `folded` is `form` without controls,
+    /// NFKC-folded, as `names` made it.
     fn reaches_any_dir(&self, form: &str, folded: &str) -> bool {
         if self.dirs.is_empty() {
             return false;
         }
-        let mut seen: Vec<String> = Vec::new();
-        let replaced = controls_replaced(form);
-        for (controls, folded) in [
-            (without_controls(form), folded.to_owned()),
-            (replaced.clone(), fold(&replaced)),
+        // Each form once, and no copy of one a step leaves as it is.
+        let mut seen: Vec<Cow<'_, str>> = Vec::new();
+        let removed = without_controls_cow(form);
+        let lowered_removed = lower_cow(&removed);
+        let lowered_kept = lower_cow(form);
+        let folded_kept = fold_cow(form);
+        for case in [
+            Cow::Borrowed(folded),
+            lowered_removed,
+            folded_kept,
+            lowered_kept,
         ] {
-            for case in [folded, controls.to_lowercase()] {
-                let slashed = case.replace('\\', "/");
-                for variant in [case, slashed] {
-                    if !seen.contains(&variant) {
-                        if self.reaches_a_dir(&variant) {
-                            return true;
-                        }
-                        seen.push(variant);
+            let slashed = case
+                .contains('\\')
+                .then(|| Cow::Owned(case.replace('\\', "/")));
+            for variant in std::iter::once(case).chain(slashed) {
+                if !seen.contains(&variant) {
+                    if self.reaches_a_dir(&variant) {
+                        return true;
                     }
+                    seen.push(variant);
                 }
             }
         }
@@ -315,9 +416,10 @@ impl ProtectedPaths {
     }
 
     /// Rule 5: the folded reading holds a protected directory's absolute
-    /// path anywhere (in a URL, JSON or a shell string), or, its scheme and
-    /// host removed, resolves lexically to a protected directory or under
-    /// one.
+    /// path anywhere (in a URL, JSON or a shell string), or the reading or a
+    /// token of it, read as each modelled reader reads it
+    /// ([`Self::source_reaches_a_dir`]), resolves lexically to a protected
+    /// directory or under one.
     fn reaches_a_dir(&self, folded: &str) -> bool {
         if self.dirs.is_empty() {
             return false;
@@ -333,37 +435,135 @@ impl ProtectedPaths {
         if self.dirs.iter().any(|dir| dir != "/" && holds(dir)) {
             return true;
         }
-        // The reading whole, without a scheme and host, and each token of
-        // it, as URL, quote-stripping and JSON readers cut it: a URL reader
-        // stops at `?` or `#`.
-        // Tokens two ways: at spaces and separators, and at separators only
-        // (a JSON string may start with a space a reader keeps).
-        // Each distinct token once: a long string of one repeated token
-        // costs one check.
+        if self.names_no_dir(folded) {
+            return false;
+        }
+        // The reading whole and each token of it, as URL, quote-stripping,
+        // JSON and shell readers cut it: at spaces (a control character
+        // that is also a space stays in its token, to be trimmed at its
+        // ends, as when it is no separator) and separators; at
+        // separators only (a JSON string may start with a space a reader
+        // keeps); both again but not at `:`, so a URL keeps its scheme; and
+        // at quotes and brackets only, as rule 4 cuts, so `=`, `,`, `;`,
+        // `|`, `:`, `?` and `#` stay inside a quoted path; and at each quote
+        // mark alone, as a JSON or shell reader takes a string out, so
+        // brackets and the other quote marks stay inside it. A cut that can
+        // give nothing new is skipped: not at `:` when there is no `:`, at
+        // quotes and brackets only when no other separator is there, at one
+        // quote mark when no other quote or bracket is there. Each distinct
+        // source once: a long string of one repeated token costs one check.
+        // One `char` at a time: a search for one `char` is a byte search.
+        let holds_any = |chars: &[char]| chars.iter().any(|&c| folded.contains(c));
+        let colon = folded.contains(':');
+        let inner = holds_any(&[',', ';', '=', '|', ':', '?', '#']);
+        let alone = |mark: char| {
+            folded.contains(mark) && QUOTES.iter().any(|&c| c != mark && folded.contains(c))
+        };
+        let [double, single, back] = ['"', '\'', '`'].map(alone);
+        let no_colon = |c: char| c != ':' && DIR_SEPARATORS.contains(&c);
+        let space = |c: char| c.is_whitespace() && !c.is_control();
         let mut distinct = BTreeSet::new();
-        let tokens = folded
-            .split(|c: char| c.is_whitespace() || DIR_SEPARATORS.contains(&c))
-            .chain(folded.split(|c: char| DIR_SEPARATORS.contains(&c)))
-            .filter(move |token| !token.is_empty() && distinct.insert(*token));
-        // A scheme's rest, as it is and as an absolute path (WHATWG reads
-        // `file:p/state` as `/p/state`).
-        let rest = without_scheme(folded);
-        let rooted = rest
-            .filter(|rest| !rest.starts_with('/'))
-            .map(|rest| format!("/{rest}"));
         std::iter::once(folded)
-            .chain(rest)
-            .chain(rooted.as_deref())
-            .chain(tokens)
-            .any(|form| {
-                self.starts(form).into_iter().any(|start| {
-                    // As the kernel resolves it, and as a URL reader does
-                    // before it decodes.
-                    [lexical(&start), lexical(&url_lexical(&start))]
-                        .iter()
-                        .any(|path| self.dirs.iter().any(|dir| path == dir || under(path, dir)))
-                })
+            .chain(folded.split(move |c: char| space(c) || DIR_SEPARATORS.contains(&c)))
+            .chain(folded.split(|c: char| DIR_SEPARATORS.contains(&c)))
+            .chain(
+                colon
+                    .then(|| folded.split(move |c: char| space(c) || no_colon(c)))
+                    .into_iter()
+                    .flatten(),
+            )
+            .chain(colon.then(|| folded.split(no_colon)).into_iter().flatten())
+            .chain(inner.then(|| folded.split(QUOTES)).into_iter().flatten())
+            .chain(double.then(|| folded.split('"')).into_iter().flatten())
+            .chain(single.then(|| folded.split('\'')).into_iter().flatten())
+            .chain(back.then(|| folded.split('`')).into_iter().flatten())
+            .filter(move |source| !source.is_empty() && distinct.insert(*source))
+            .any(|source| self.source_reaches_a_dir(source))
+    }
+
+    /// Rule 5 for one source, the reading or a token of it, read as each
+    /// modelled reader reads it: as it is; with what a trimming reader
+    /// drops at either end taken off ([`trimmed_off`]); and that without
+    /// the quotes around it. Each is read whole and up to its first `?` or
+    /// `#`, as a URL reader stops there; and, with what a trimming reader
+    /// drops at its start taken off, as a URL: its scheme and host removed,
+    /// its rest as it is and as an absolute path (WHATWG reads
+    /// `file:p/state` as `/p/state`), whole and up to its first `?` or `#`.
+    fn source_reaches_a_dir(&self, source: &str) -> bool {
+        if self.names_no_dir(source) {
+            return false;
+        }
+        let trimmed = source.trim_matches(trimmed_off);
+        let unquoted = trimmed.trim_matches(['"', '\'', '`']);
+        let quoted = unquoted.len() != trimmed.len();
+        // As it is and trimmed both ways ([`Self::resolves`]), and without
+        // its quotes.
+        self.resolves(source)
+            || (quoted && self.resolves(unquoted))
+            || [source, trimmed, unquoted].into_iter().any(|form| {
+                let cut = up_to_query(form);
+                cut.len() != form.len() && self.resolves(cut)
             })
+            // `source` and `trimmed` start the same once trimmed.
+            || self.rest_reaches_a_dir(source)
+            || (quoted && self.rest_reaches_a_dir(unquoted))
+    }
+
+    /// Rule 5 for a URL: `form` without what a trimming reader drops at
+    /// its start, its scheme and host removed, or with no scheme its
+    /// leading `//host` (a URL reader reads it against a base URL), its
+    /// rest read as it is and as an absolute path, whole and up to its
+    /// first `?` or `#`. Only text with a `:` has a scheme.
+    fn rest_reaches_a_dir(&self, form: &str) -> bool {
+        let start = form.trim_start_matches(trimmed_off);
+        if !start.contains(':') && !start.starts_with("//") {
+            return false;
+        }
+        let rest =
+            without_scheme(start).or_else(|| start.starts_with("//").then(|| without_host(start)));
+        rest.is_some_and(|rest| {
+            let cut = up_to_query(rest);
+            let rests: &[&str] = if cut.len() == rest.len() {
+                &[rest]
+            } else {
+                &[rest, cut]
+            };
+            rests.iter().any(|rest| {
+                self.resolves(rest)
+                    || (!rest.starts_with('/') && self.resolves(&format!("/{rest}")))
+            })
+        })
+    }
+
+    /// Whether `form`, as it is, with what a trimming reader drops at
+    /// either end taken off, or with only what a WHATWG URL reader drops
+    /// there taken off (C0 controls and U+0020), resolves to a protected
+    /// directory or under one ([`Self::resolves_as_written`]).
+    fn resolves(&self, form: &str) -> bool {
+        if self.names_no_dir(form) {
+            return false;
+        }
+        let trimmed = form.trim_matches(trimmed_off);
+        let url_trimmed = form.trim_matches(|c: char| c <= ' ');
+        self.resolves_as_written(form)
+            || (trimmed.len() != form.len() && self.resolves_as_written(trimmed))
+            || (url_trimmed.len() != form.len()
+                && url_trimmed.len() != trimmed.len()
+                && self.resolves_as_written(url_trimmed))
+    }
+
+    /// Whether `form`, from each place it may start ([`Self::starts`]),
+    /// resolves lexically to a protected directory or under one: as the
+    /// kernel resolves it, and as a URL reader does before it decodes. The
+    /// two differ only for text with a `%`, or with `..` after an empty
+    /// segment, so the second is read only then.
+    fn resolves_as_written(&self, form: &str) -> bool {
+        let inside = |path: &str| self.dirs.iter().any(|dir| path == dir || under(path, dir));
+        self.starts(form).into_iter().any(|start| {
+            inside(&lexical(&start))
+                || ((start.contains('%') || (start.contains("//") && start.contains("..")))
+                    && inside(&lexical(&url_lexical(&start))))
+        })
     }
 
     /// Where `form` may start: absolute as it is; under the working
@@ -409,6 +609,33 @@ pub fn text_over(args: &Value, limit: usize) -> bool {
         }
     }
     false
+}
+
+/// The words of `text` (rule 5), each distinct one once and none the whole
+/// of `text`: what lies between two delimiters, or between a delimiter and
+/// an end, in `text` as it is given, before any reading decodes it. Both
+/// kinds of word: with every Unicode whitespace character a delimiter
+/// (`char::is_whitespace`), and with only the six [`ASCII_WHITESPACE`]
+/// (C's `isspace`), so U+00A0, U+0085 and the other Unicode spaces stay
+/// inside a word of the second kind. Without
+/// whitespace, `text` is its only word; without whitespace outside the
+/// six, the second kind gives the words of the first.
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    let delimited = text.contains(char::is_whitespace);
+    let unicode =
+        delimited && text.contains(|c: char| c.is_whitespace() && !ASCII_WHITESPACE.contains(&c));
+    let mut seen = BTreeSet::from([text]);
+    delimited
+        .then(|| text.split(char::is_whitespace))
+        .into_iter()
+        .flatten()
+        .chain(
+            unicode
+                .then(|| text.split(ASCII_WHITESPACE))
+                .into_iter()
+                .flatten(),
+        )
+        .filter(move |word| !word.is_empty() && seen.insert(*word))
 }
 
 /// `text` and its decoded forms (rule 1): lossy percent-decoding and
@@ -466,6 +693,35 @@ fn fold(text: &str) -> String {
         return text.to_ascii_lowercase();
     }
     text.nfkc().collect::<String>().to_lowercase()
+}
+
+/// [`without_controls`], with no copy when `text` holds none.
+fn without_controls_cow(text: &str) -> Cow<'_, str> {
+    if text.contains(|c: char| c.is_control() || c == '\u{feff}') {
+        Cow::Owned(without_controls(text))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// [`fold`], with no copy when it leaves `text` as it is (ASCII with no
+/// capital letter).
+fn fold_cow(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() && !text.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(fold(text))
+    }
+}
+
+/// `text` lower-cased, with no copy when that leaves it as it is (ASCII
+/// with no capital letter).
+fn lower_cow(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() && !text.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(text.to_lowercase())
+    }
 }
 
 /// `text` without control characters (C0, C1, DEL) or U+FEFF, which
@@ -537,18 +793,21 @@ fn collapsed(text: &str) -> String {
     out
 }
 
-/// `text` with each control character (and U+FEFF) replaced by U+FFFD, so
-/// it stays a character of its path component.
-fn controls_replaced(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            if c.is_control() || c == '\u{feff}' {
-                '\u{fffd}'
-            } else {
-                c
-            }
-        })
-        .collect()
+/// `text` up to its first `?` or `#`, as a URL reader reads its path.
+fn up_to_query(text: &str) -> &str {
+    // Two searches for one `char` each: each is a byte search.
+    match (text.find('?'), text.find('#')) {
+        (Some(a), Some(b)) => &text[..a.min(b)],
+        (Some(at), None) | (None, Some(at)) => &text[..at],
+        (None, None) => text,
+    }
+}
+
+/// What a trimming reader drops at either end of a string (rule 5): Unicode
+/// spaces (JavaScript's `trim()`, Python's `strip()`), controls (a WHATWG URL
+/// reader drops C0 controls and spaces) and U+FEFF.
+fn trimmed_off(c: char) -> bool {
+    c.is_whitespace() || c.is_control() || c == '\u{feff}'
 }
 
 /// `text` without a leading URL scheme (`file:`, `e:`) and, after it, a
@@ -563,11 +822,15 @@ fn without_scheme(text: &str) -> Option<&str> {
     {
         return None;
     }
-    let rest = &text[colon + 1..];
-    Some(match rest.strip_prefix("//") {
+    Some(without_host(&text[colon + 1..]))
+}
+
+/// `rest` without a leading `//host` authority (`//localhost`, or empty).
+fn without_host(rest: &str) -> &str {
+    match rest.strip_prefix("//") {
         Some(authority) => authority.find('/').map_or("", |at| &authority[at..]),
         None => rest,
-    })
+    }
 }
 
 /// Whether `path` lies under the directory `dir` (both absolute, normal).
@@ -1217,6 +1480,184 @@ mod tests {
                 "/p/state",
             ],
             &["/p/notes/new.db", "/p/stately/x", "/p"],
+        );
+    }
+
+    /// Rule 5: a URL is read as the URL it is when spaces or controls come
+    /// before its scheme, as a WHATWG reader drops them and `trim()` does:
+    /// its rest is an absolute path (` file:p/state/x` is `/p/state/x`).
+    #[test]
+    fn gat_002_rule_5_a_url_with_spaces_before_its_scheme_is_read_as_the_url_it_is() {
+        judged(
+            &paths(),
+            &[
+                " file:p/state/x",
+                " file:p/state",
+                " FILE:p/secrets/k",
+                " file:p\\state\\x",
+                "  e:p/state",
+                "\u{a0}file:p/state/x",
+                "\u{2028}file:p/state/x",
+                "\u{2028}e:p/state/x",
+                "\u{feff} file:p/secrets",
+                "\u{1} file:p/state/x",
+            ],
+            &[
+                " file:p/notes/x",
+                " file:p",
+                " file:elsewhere/x",
+                " file:p/stately/x",
+                "\u{2028}e:p/notes/x",
+            ],
+        );
+    }
+
+    /// Rule 5: what a trimming reader drops after a URL (spaces, Unicode
+    /// spaces, controls) is taken off before its rest is read as an
+    /// absolute path: `file:p/state ` is `/p/state`.
+    #[test]
+    fn gat_002_rule_5_a_url_with_spaces_after_its_path_is_read_as_the_url_it_is() {
+        judged(
+            &paths(),
+            &[
+                "file:p/state ",
+                "file:p/secrets ",
+                "x:p/state\u{3000}",
+                "c:p/state\u{2028}",
+                "file:p/state\u{a0}",
+            ],
+            &["file:p/notes ", "file:p ", "file:p/stately "],
+        );
+    }
+
+    /// Rule 5: a URL with a host, followed by a Unicode space a trimming
+    /// reader drops, names the absolute path it holds.
+    #[test]
+    fn gat_002_rule_5_a_url_with_a_host_and_a_unicode_space_after_it_is_read_as_the_url_it_is() {
+        judged(
+            &paths(),
+            &[
+                "file://localhost/p/state\u{2028}",
+                "file://h/p/secrets\u{3000}",
+                "http://h/p/state\u{2028}",
+            ],
+            &[
+                "file://localhost/p/notes\u{2028}",
+                "file://h/p/stately\u{3000}",
+            ],
+        );
+    }
+
+    /// The protected paths of [`paths`], read from the working directory
+    /// `cwd`: `/p` is the protected directories' parent, `/w` is not.
+    fn from(cwd: &str) -> ProtectedPaths {
+        ProtectedPaths::new(
+            [
+                "/p/callgate.toml".to_owned(),
+                "/p/callgate.lock".to_owned(),
+                "/p/state/journal.db".to_owned(),
+            ],
+            ["/p/state".to_owned(), "/p/secrets".to_owned()],
+            cwd.to_owned(),
+            Some("/home/u".to_owned()),
+        )
+    }
+
+    /// Rule 5: a scheme's rest is read as it is, and trimmed only as well:
+    /// `..` followed by a Unicode space is a name, so `file:p/state/..`
+    /// and U+00A0 is a file under `/p/state`, as a WHATWG reader keeps it.
+    #[test]
+    fn gat_002_rule_5_a_schemes_rest_is_read_as_it_is_and_trimmed() {
+        for cwd in ["/p", "/w"] {
+            judged(
+                &from(cwd),
+                &[
+                    "file:p/state/..\u{a0}",
+                    "file:p/state/..\u{2028}",
+                    "x:p/secrets/..\u{3000}",
+                ],
+                &["file:p/state/..", "file:p/notes/..\u{a0}"],
+            );
+        }
+    }
+
+    /// Rule 5: where control characters are kept as characters, one at
+    /// either end of the reading or of a token is taken off as a trimming
+    /// reader takes it off; one inside stays part of its component, so
+    /// `.` U+0001 `.` is no parent step.
+    #[test]
+    fn gat_002_rule_5_a_control_at_either_end_is_taken_off_where_controls_are_kept() {
+        for cwd in ["/p", "/w"] {
+            judged(
+                &from(cwd),
+                &[
+                    "\u{1}file:p/state/a/.\u{1}./../x",
+                    " \u{1}file:p/state/a/.\u{1}./../x",
+                    "file:p/a/.\u{1}./../../state\u{1}",
+                    "'\u{1}file:p/state/a/.\u{1}./../x'",
+                ],
+                &["\u{1}file:p/notes/a/.\u{1}./../x"],
+            );
+        }
+    }
+
+    /// Rule 5: the reading whole, not only its tokens, is read up to its
+    /// first `?` or `#`, as a URL reader reads it, from any working
+    /// directory.
+    #[test]
+    fn gat_002_rule_5_a_reading_is_read_up_to_its_first_question_mark_or_hash() {
+        judged(
+            &from("/w"),
+            &[
+                "file:///p/a=b/../state?q",
+                "/p/a=b/../state#f",
+                "file:///p/a,b/../secrets?x",
+            ],
+            &["file:///p/a=b/../notes?q", "/p/a=b/../stately#f"],
+        );
+        judged(
+            &from("/p"),
+            &["\"../../state#f", "'c:../../state#'"],
+            &["\"../../notes#f"],
+        );
+    }
+
+    /// Rule 5: a string is also cut at quotes and brackets alone, as rule 4
+    /// cuts it, and read without the quotes around it once trimmed, so `=`,
+    /// `,`, `;` or `:` inside a quoted path stay in it.
+    #[test]
+    fn gat_002_rule_5_a_string_is_cut_at_quotes_and_brackets_alone() {
+        judged(
+            &from("/w"),
+            &["\"/p/a=b/../state\"", "('/p/a;b/../secrets')"],
+            &["\"/p/a=b/../notes\""],
+        );
+        judged(
+            &from("/p"),
+            &["'c://../state\"", " \"STATE/..;"],
+            &["'c://../notes\""],
+        );
+    }
+
+    /// Rule 5: a URL inside a quoted, JSON or shell string keeps its
+    /// scheme, as rule 4 cuts its tokens, so its rest is read as an
+    /// absolute path too.
+    #[test]
+    fn gat_002_rule_5_a_url_inside_a_longer_string_is_read_as_the_url_it_is() {
+        judged(
+            &paths(),
+            &[
+                r#"{"u":"file:p/state/x"}"#,
+                "'file:p/secrets/k'",
+                "see file:p/state/x",
+                "x=file:p/state",
+                r#"[" file:p/state/x"]"#,
+            ],
+            &[
+                r#"{"u":"file:p/notes/x"}"#,
+                "'file:elsewhere/x'",
+                "see file:p/stately/x",
+            ],
         );
     }
 
