@@ -2290,8 +2290,8 @@ impl Checker {
                     Some(v.span()),
                     format!("unknown load `{text}` in [servers]"),
                     Some(format!(
-                        "`load` is {}: `start` starts and lists every server as `serve` starts, \
-                         `first_use` only when a call first needs it",
+                        "`load` is {}: `start` starts and lists every server once `serve`'s \
+                         start is done, `first_use` only when a call first needs it",
                         either(&names)
                     )),
                 );

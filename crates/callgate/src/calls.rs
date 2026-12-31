@@ -2470,7 +2470,8 @@ impl Calls {
         self.listings.catalog().await
     }
 
-    /// Begins the catalog as `serve` starts ([`Listings::load`]; CON-001).
+    /// Loads the catalog once `serve`'s start is done ([`Listings::load`];
+    /// CON-001).
     pub(crate) async fn load(&self) {
         self.listings.load().await;
     }
