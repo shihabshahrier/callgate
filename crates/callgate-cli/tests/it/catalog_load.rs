@@ -753,6 +753,72 @@ async fn con_001_initialize_and_tools_list_do_not_wait_for_the_load() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_001_passthrough_tools_list_during_the_load_answers_with_every_server() {
+    // Point 2 of 8250185462 on #786: in passthrough, `tools/list` needs
+    // every server, so one sent during the load waits for what is still
+    // loading and answers with all three servers' tools. Three servers that
+    // hold each listing `HOLD`; `tools/list` is sent once all three have
+    // received the load's request, and before any of them can have
+    // answered it: shown by order, the send against the first arrival plus
+    // `HOLD` (#488's rule on #485). Each server is listed once: the request
+    // takes the load's listings, which it waited for.
+    const HOLD: Duration = Duration::from_secs(5);
+    let hold_ms = u64::try_from(HOLD.as_millis()).expect("ms");
+    let setup = Setup::new(
+        "passthrough",
+        vec![
+            server("s1", Some(hold_ms)),
+            server("s2", Some(hold_ms)),
+            server("s3", Some(hold_ms)),
+        ],
+        "",
+        "",
+    );
+    let (child, client, _) = setup.serve(&[]).await;
+    assert!(
+        setup.wait_listing(&["s1", "s2", "s3"], LOAD_LIMIT).await,
+        "the load did not list every server: {}",
+        setup.stderr()
+    );
+    let sent = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after 1970")
+        .as_millis();
+    let sent = u64::try_from(sent).expect("ms");
+    let tools = tokio::time::timeout(LIMIT, client.list_all_tools())
+        .await
+        .expect("tools/list in time")
+        .expect("tools/list");
+    let arrived: Vec<Vec<u64>> = ["s1", "s2", "s3"]
+        .iter()
+        .map(|n| setup.listing_arrivals(n))
+        .collect();
+    stop(child, client).await;
+    let first = arrived
+        .iter()
+        .filter_map(|one| one.first().copied())
+        .min()
+        .expect("three");
+    assert!(
+        sent < first + hold_ms,
+        "tools/list was sent {} ms after the first listing arrived, past `HOLD`: \
+         not during the load",
+        sent.saturating_sub(first)
+    );
+    let names: Vec<String> = tools.iter().map(|t| t.name.to_string()).collect();
+    for name in ["s1__lookup", "s2__lookup", "s3__lookup"] {
+        assert!(
+            names.contains(&name.to_owned()),
+            "{name} is not in the answer: {names:?}"
+        );
+    }
+    assert!(
+        arrived.iter().all(|one| one.len() == 1),
+        "each server listed once, by the load: {arrived:?}"
+    );
+}
+
 #[test]
 fn con_001_check_takes_servers_load_start_or_first_use() {
     // Item 5: `[servers] load` is `"start"` (the default) or `"first_use"`;
