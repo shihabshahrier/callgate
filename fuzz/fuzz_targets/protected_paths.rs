@@ -8,7 +8,13 @@
 //! row there runs over generated spellings too, read from the working
 //! directory `/p`. Any text must be judged without a panic, the same way
 //! twice; whenever a reader reaches a protected file, a protected
-//! directory or a process file, the gate refuses. A string `names` refuses
+//! directory or a process file, the gate refuses. The second oracle is the
+//! readers that cut a path out of a longer string at any place where a
+//! name cannot go on (`crates/callgate-gate/src/protected/cut_readers.rs`,
+//! which rule 5's walk is held to in a unit row of the gate crate): whenever one of them opens a
+//! protected directory in a form the text has before it is cut (as it is,
+//! percent-decoded by `readers.rs`, with tab, CR and LF dropped, with `\`
+//! as `/`, lower-cased), the gate refuses. A string `names` refuses
 //! is refused where it stands as a word: each of the text's first 16 words
 //! of each kind (split at every whitespace character, and at the six ASCII
 //! ones alone) that `names` refuses means the text is refused, with no
@@ -31,7 +37,18 @@ const WORDS: usize = 16;
 #[path = "../../crates/callgate-gate/tests/it/protected_readers/readers.rs"]
 mod readers;
 
+#[path = "../../crates/callgate-gate/src/protected/cut_readers.rs"]
+mod cut_readers;
+
 use readers::{DIRS, FILES, HOME};
+
+/// Where the readers that cut read a text: from `/p`, with the readers'
+/// home and protected directories.
+const PLACE: cut_readers::Place<'static> = cut_readers::Place {
+    cwd: CWD,
+    home: Some(HOME),
+    dirs: &DIRS,
+};
 
 fn paths() -> ProtectedPaths {
     ProtectedPaths::new(
@@ -52,6 +69,12 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(named, paths.names(text), "{text:?}");
     if readers::oracle(text, CWD) {
         assert!(named, "a reader opens a protected path with {text:?}");
+    }
+    if PLACE.any_cut_opens(text, readers::lossy) {
+        assert!(
+            named,
+            "a reader that cuts opens a protected directory with {text:?}"
+        );
     }
     let unicode = text.split(char::is_whitespace);
     let ascii = text.split(ASCII_WHITESPACE);
