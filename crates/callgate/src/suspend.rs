@@ -457,6 +457,20 @@ impl Drop for Leaving<'_> {
     }
 }
 
+/// A live run that claims the row it stored ([`Suspensions::claiming`]):
+/// dropped before the claim, the row is still as it stored it.
+struct Claiming<'a> {
+    journal: &'a Journal,
+    runner: &'a Claimer,
+    lost: bool,
+}
+
+impl Drop for Claiming<'_> {
+    fn drop(&mut self) {
+        self.journal.settle_row(self.runner, self.lost);
+    }
+}
+
 /// A row as its storer stored it: what names it among the rows its run was
 /// stored in ([`SuspendedStore::not_running`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1091,6 +1105,18 @@ impl Suspensions {
         crate::clock::now_ms(self.clock.as_ref())
     }
 
+    /// A runner of run `run_id` for a test's own claim.
+    #[cfg(test)]
+    pub(crate) fn runner(&self, run_id: &str) -> Claimer {
+        self.journal.runner(run_id)
+    }
+
+    /// What this process's claims name as their claimer.
+    #[cfg(test)]
+    pub(crate) fn claimer_name(&self) -> &str {
+        &self.claimer
+    }
+
     /// How long a waiting run keeps its worker.
     pub(crate) fn short_wait(&self) -> Duration {
         self.short_wait
@@ -1116,6 +1142,22 @@ impl Suspensions {
             run_id,
             held,
             how: LetGo::Kept,
+        }
+    }
+
+    /// `runner` is about to claim its run's row. A live run that stored the
+    /// row writes its records under the row as it stored it (#544): what it
+    /// queued so far is stored first, since no record of it is once the row
+    /// is claimed, and what it journals from here waits for the store's
+    /// answer. Any other claimer has no row yet, and this does nothing.
+    async fn claiming<'a>(&'a self, runner: &'a Claimer) -> Claiming<'a> {
+        if self.journal.leave_row(runner) {
+            self.journal.wait_leaving().await;
+        }
+        Claiming {
+            journal: &self.journal,
+            runner,
+            lost: false,
         }
     }
 
@@ -1208,7 +1250,8 @@ impl Suspensions {
         run_id: &str,
         approval_id: &str,
     ) -> Result<Option<(SuspendedRow, Claimer)>, StoreError> {
-        self.take_as(run_id, approval_id, None).await
+        self.take_as(self.journal.runner(run_id), approval_id, None)
+            .await
     }
 
     /// [`take`](Self::take), for the live run's own claim of the row it
@@ -1217,23 +1260,24 @@ impl Suspensions {
     /// (#589; 8117966185, point 3).
     pub(crate) async fn take_own(
         &self,
-        run_id: &str,
+        runner: Claimer,
         approval_id: &str,
         live_until_ms: u64,
     ) -> Result<Option<(SuspendedRow, Claimer)>, StoreError> {
-        self.take_as(run_id, approval_id, Some(live_until_ms)).await
+        self.take_as(runner, approval_id, Some(live_until_ms)).await
     }
 
     async fn take_as(
         &self,
-        run_id: &str,
+        claimer: Claimer,
         approval_id: &str,
         own_live: Option<u64>,
     ) -> Result<Option<(SuspendedRow, Claimer)>, StoreError> {
-        let claimer = self.journal.claimer(run_id);
+        let run_id = claimer.run_id();
         let Some(proven) = self.proven(run_id, own_live).await else {
             return Ok(None);
         };
+        let mut claiming = self.claiming(&claimer).await;
         let claim = Claim {
             claimer: self.claimer.clone(),
             now_ms: self.now_ms(),
@@ -1244,9 +1288,11 @@ impl Suspensions {
             .store
             .take_suspended(run_id, approval_id, &claim)
             .await?;
-        if let Some(row) = &taken {
-            self.journal.under_claim(&claimer, &row.held());
+        match &taken {
+            Some(row) => self.journal.under_claim(&claimer, &row.held()),
+            None => claiming.lost = true,
         }
+        drop(claiming);
         Ok(taken.map(|row| (row, claimer)))
     }
 
@@ -1259,7 +1305,7 @@ impl Suspensions {
         run_id: &str,
         approval_id: &str,
     ) -> Result<Option<Taken>, StoreError> {
-        let claimer = self.journal.claimer(run_id);
+        let claimer = self.journal.runner(run_id);
         let Some(proven) = self.proven(run_id, None).await else {
             return Ok(None);
         };
@@ -1371,10 +1417,10 @@ impl Suspensions {
     /// that says.
     pub(crate) async fn claim_to_end(
         &self,
-        run_id: &str,
+        claimer: Claimer,
         unless_live: bool,
     ) -> Result<Option<(Held, Claimer)>, StoreError> {
-        let claimer = self.journal.claimer(run_id);
+        let run_id = claimer.run_id();
         // The guard is `take`'s; an end claims as before, its store
         // statement comparing what it must.
         let proven = self.proven(run_id, None).await.unwrap_or_default();
@@ -1384,19 +1430,22 @@ impl Suspensions {
             proven,
             own_live: None,
         };
+        let mut claiming = self.claiming(&claimer).await;
         let claimed = if unless_live {
             self.store.claim_to_end_unless_live(run_id, &claim).await?
         } else {
             self.store.claim_to_end(run_id, &claim).await?
         };
-        Ok(claimed.then(|| {
-            let held = Held {
-                claimer: claim.claimer,
-                lease_until_ms: claim.now_ms.saturating_add(LEASE_GRACE_MS),
-            };
-            self.journal.under_claim(&claimer, &held);
-            (held, claimer)
-        }))
+        let held = claimed.then(|| Held {
+            claimer: claim.claimer,
+            lease_until_ms: claim.now_ms.saturating_add(LEASE_GRACE_MS),
+        });
+        match &held {
+            Some(held) => self.journal.under_claim(&claimer, held),
+            None => claiming.lost = true,
+        }
+        drop(claiming);
+        Ok(held.map(|held| (held, claimer)))
     }
 
     /// Gives run `run_id`'s row back from the claim `held`, untaken, while
@@ -1627,13 +1676,15 @@ impl Suspensions {
     /// already is stored again only under `held`, the claim its storer took
     /// its row with (#435, part 1): `None`, and nothing stored, when that
     /// claim no longer holds the row, else the row as it is stored.
+    /// `runner`, whose run it is, writes its records under that row from
+    /// then on (#544).
     async fn put(
         &self,
         snapshot: &Snapshot,
         waits: &[Waits],
         requests: &[ApprovalRow],
         plan: bool,
-        held: Option<&Held>,
+        (runner, held): (&Claimer, Option<&Held>),
     ) -> Result<Option<StoredAs>, StoreError> {
         let failed = |error: &dyn std::fmt::Display| StoreError::new(error.to_string());
         let Some((first, also)) = waits.split_first() else {
@@ -1726,6 +1777,9 @@ impl Suspensions {
             .store
             .store_waiting(&row, script.as_ref(), requests)
             .await?;
+        if stored {
+            self.journal.row_stored(runner, &row);
+        }
         if let Some(leaving) = leaving {
             leaving.answered(stored);
         }
@@ -1818,9 +1872,9 @@ pub(crate) struct RowHold {
     /// re-check of #291; #435, criterion 12).
     stored_here: std::sync::Mutex<Option<StoredAs>>,
     held: std::sync::Mutex<Option<Held>>,
-    /// The run's claimer, once it claimed the row: kept until the run is
-    /// done, also once it was stored again, since its batch's other calls
-    /// may be answered after that.
+    /// The run's runner, once it stored the row or claimed it: kept until
+    /// the run is done, since its batch's other calls may be answered after
+    /// that.
     claimer: std::sync::Mutex<Option<Claimer>>,
     /// The requests whose answer its claimer journaled, or found journaled,
     /// once each (E of the architect's review of #396; #446 and the ruling
@@ -1958,6 +2012,15 @@ impl RowHold {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
+    /// Run `run_id`'s runner, kept from here ([`Journal::runner`]).
+    fn runner(&self, journal: &Journal, run_id: &str) -> Claimer {
+        self.claimer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert_with(|| journal.runner(run_id))
+            .clone()
+    }
+
     fn hold(&self, held: Held, claimer: Claimer) {
         *self
             .claimer
@@ -1989,9 +2052,10 @@ impl RowHold {
         if !self.is_stored() {
             return true;
         }
+        let runner = self.runner(&suspensions.journal, run_id);
         let holds = match self.held() {
             Some(held) => suspensions.still_holds(run_id, &held).await,
-            None => match suspensions.claim_to_end(run_id, false).await {
+            None => match suspensions.claim_to_end(runner, false).await {
                 Ok(Some((held, claimer))) => {
                     self.hold(held, claimer);
                     true
@@ -2045,9 +2109,10 @@ impl RowHold {
             (EndWritten::NotStored, None) => return true,
             (EndWritten::Stored(stored), _) => stored,
         };
+        let runner = self.runner(&suspensions.journal, run_id);
         let held = match self.held() {
             Some(held) => held,
-            None => match suspensions.claim_to_end(run_id, false).await {
+            None => match suspensions.claim_to_end(runner, false).await {
                 Ok(Some((held, claimer))) => {
                     self.hold(held.clone(), claimer);
                     held
@@ -2226,9 +2291,13 @@ impl<'a> Suspend<'a> {
         let mut snapshot = self.snapshot.clone();
         snapshot.floor = self.floor.to_vec();
         let held = self.stored.held();
+        let runner = self
+            .stored
+            .runner(&self.suspensions.journal, &snapshot.run_id);
+        let by = (&runner, held.as_ref());
         let stored = self
             .suspensions
-            .put(&snapshot, waits, requests, plan, held.as_ref())
+            .put(&snapshot, waits, requests, plan, by)
             .await
             .map_err(|error| {
                 tracing::warn!(run_id = %self.snapshot.run_id, error = %error, "a run waiting for approval could not be stored");
@@ -2290,9 +2359,9 @@ impl<'a> Suspend<'a> {
         let own_live = self.stored.stored_here().map(|stored| stored.live_until_ms);
         let taken = match own_live {
             Some(live) => {
-                self.suspensions
-                    .take_own(&self.snapshot.run_id, approval_id, live)
-                    .await
+                let journal = &self.suspensions.journal;
+                let runner = self.stored.runner(journal, &self.snapshot.run_id);
+                self.suspensions.take_own(runner, approval_id, live).await
             }
             None => {
                 self.suspensions

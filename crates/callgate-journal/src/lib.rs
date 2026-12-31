@@ -1541,6 +1541,11 @@ impl Working {
 }
 
 impl Claimer {
+    /// The run it runs.
+    pub fn run_id(&self) -> &str {
+        &self.0.run_id
+    }
+
     /// Whether the two are one runner.
     fn is(&self, other: &Claimer) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
@@ -2590,13 +2595,23 @@ impl Journal {
     /// Inside the same runner's scope this does nothing more. Inside another
     /// runner's it is a mistake in the code, and no record made there is
     /// written.
-    pub async fn as_runner<T>(&self, runner: &Claimer, work: impl Future<Output = T>) -> T {
-        let scope = match SCOPE.try_with(Clone::clone) {
-            Err(_) => Scope::Runner(runner.clone()),
-            Ok(Scope::Runner(at)) if at.is(runner) => Scope::Runner(at),
-            Ok(_) => Scope::Nested,
-        };
-        SCOPE.scope(scope, work).await
+    ///
+    /// `work` is a whole run, so it is boxed: held in place, each scope
+    /// would hold it twice over on its caller's stack.
+    pub fn as_runner<T>(
+        &self,
+        runner: &Claimer,
+        work: impl Future<Output = T>,
+    ) -> impl Future<Output = T> {
+        let work = Box::pin(work);
+        async move {
+            let scope = match SCOPE.try_with(Clone::clone) {
+                Err(_) => Scope::Runner(runner.clone()),
+                Ok(Scope::Runner(at)) if at.is(runner) => Scope::Runner(at),
+                Ok(_) => Scope::Nested,
+            };
+            SCOPE.scope(scope, work).await
+        }
     }
 
     /// The runner in whose scope this is called, if it is run `run_id`'s.
@@ -2659,19 +2674,14 @@ impl Journal {
     }
 
     /// From here each record that `runner` journals is written only while
-    /// its run's row is still as `runner` stored it, waiting for request
-    /// `approval_id` with nonce `mark` ([`SuspendedRow::mark`]), and claimed
-    /// by nobody (#544). A record it queued before carries what it carried
-    /// then: nothing, for a run that had no row. What it journaled while it
-    /// let go of the claim it stored the run again under
+    /// its run's row is still `row`, as `runner` just stored it, claimed by
+    /// nobody since (#544). A record it queued before carries what it
+    /// carried then: nothing, for a run that had no row. What it journaled
+    /// while it let go of the claim it stored the run again under
     /// ([`leave_claim`](Self::leave_claim)) is written now, under this row.
-    pub fn row_stored(&self, runner: &Claimer, approval_id: &str, mark: &[u8]) {
-        let own = OwnRow::Untaken {
-            approval_id: approval_id.to_owned(),
-            mark: mark.to_vec(),
-        };
+    pub fn row_stored(&self, runner: &Claimer, row: &SuspendedRow) {
         let mut claims = lock(&self.shared.claims);
-        self.own_row(&mut claims, runner, own);
+        self.own_row(&mut claims, runner, row.untaken());
     }
 
     /// `runner`'s own row is `own` now: the store said so. Any other's of the

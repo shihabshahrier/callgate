@@ -182,7 +182,8 @@ const KEEP_UNDER_CLAIM: &str = "UPDATE suspended SET answer = ?1
 /// it, while the row keeps no answer (N4 of the architect's review of
 /// #396): the row untaken, as if never claimed. A script's claimer gives
 /// its row back with [`END_LEASE`] instead.
-const GIVE_BACK: &str = "UPDATE suspended SET taken = 0, claimer = NULL, lease_until_ms = 0
+const GIVE_BACK: &str = "UPDATE suspended SET taken = 0, claimer = NULL, lease_until_ms = 0,
+         live_until_ms = 0
      WHERE run_id = ?1 AND taken = 1 AND claimer = ?2 AND lease_until_ms = ?3
        AND answer IS NULL";
 
@@ -300,7 +301,7 @@ pub struct SuspendedRow {
     /// Until when the process that stored it may still be running its run,
     /// in milliseconds since 1970: the run's wall-time deadline plus
     /// [`LEASE_GRACE_MS`] for its own end, set when it is stored, and 0
-    /// once the run suspended or ended. No sweep ends a
+    /// once the run suspended or ended, or a claimer gave the row back. No sweep ends a
     /// run before it (N2 of the re-check of #291), so a process that died
     /// running one frees it by then.
     pub live_until_ms: u64,
@@ -331,6 +332,16 @@ impl SuspendedRow {
         Held {
             claimer: self.claimer.clone().unwrap_or_default(),
             lease_until_ms: self.lease_until_ms,
+        }
+    }
+
+    /// The row as a live run that just stored it writes its records under
+    /// it (#544).
+    pub fn untaken(&self) -> OwnRow {
+        OwnRow::Untaken {
+            approval_id: self.approval_id.clone(),
+            mark: self.mark().to_vec(),
+            live_until_ms: self.live_until_ms,
         }
     }
 
@@ -375,12 +386,17 @@ pub enum OwnRow {
     Held(Held),
     /// A live run's that stored its row and has not claimed it: untaken, as
     /// the run stored it. Any claim of it, by this process or another, and
-    /// any later store of the run, makes it another's.
+    /// any later store of the run, makes it another's, also once that claim
+    /// gave it back: a claim is a handover. So does the end of its live
+    /// hold, which the run asks for once it writes nothing more.
     Untaken {
         /// The request it was stored waiting for.
         approval_id: String,
         /// The row's [`SuspendedRow::mark`].
         mark: Vec<u8>,
+        /// The [`SuspendedRow::live_until_ms`] it was stored with, above 0.
+        /// A give-back ends it, and nothing but a store of the run sets it.
+        live_until_ms: u64,
     },
 }
 
@@ -389,8 +405,16 @@ impl OwnRow {
     pub(crate) fn is(&self, row: &SuspendedRow) -> bool {
         match self {
             Self::Held(held) => holds(row, held),
-            Self::Untaken { approval_id, mark } => {
-                !row.taken && row.approval_id == *approval_id && row.mark() == mark
+            Self::Untaken {
+                approval_id,
+                mark,
+                live_until_ms,
+            } => {
+                !row.taken
+                    && row.approval_id == *approval_id
+                    && row.mark() == mark
+                    && *live_until_ms > 0
+                    && row.live_until_ms == *live_until_ms
             }
         }
     }
@@ -517,6 +541,10 @@ pub trait SuspendedStore: Send + Sync {
     /// stops with nothing journaled for its call and nothing kept (its time
     /// to send ran out) gives its row back, so the next claimer need not
     /// wait out its lease (N4 of the architect's review of #396).
+    ///
+    /// Its live hold ends with it (`live_until_ms` 0): the row is the next
+    /// claimer's, never again the live run's that stored it, which writes
+    /// nothing under it any more ([`OwnRow::Untaken`], #544).
     async fn give_back(&self, run_id: &str, held: &Held) -> Result<bool, StoreError>;
 
     /// Ends the claim `held` on run `run_id`'s row at once, by
@@ -809,6 +837,7 @@ impl SuspendedStore for MemoryStore {
                 row.taken = false;
                 row.claimer = None;
                 row.lease_until_ms = 0;
+                row.live_until_ms = 0;
                 true
             }
             _ => false,
@@ -1220,15 +1249,20 @@ pub(crate) async fn still_own_on(
         .bind(run_id)
         .bind(&held.claimer)
         .bind(int(held.lease_until_ms)),
-        OwnRow::Untaken { approval_id, mark } => sqlx::query_scalar(
+        OwnRow::Untaken {
+            approval_id,
+            mark,
+            live_until_ms,
+        } => sqlx::query_scalar(
             "SELECT 1 FROM suspended
              WHERE run_id = ?1 AND taken = 0 AND approval_id = ?2
-               AND substr(sealed, 1, ?4) = ?3",
+               AND substr(sealed, 1, ?4) = ?3 AND live_until_ms = ?5 AND ?5 > 0",
         )
         .bind(run_id)
         .bind(approval_id)
         .bind(mark)
-        .bind(i64::try_from(MARK_BYTES).unwrap_or(i64::MAX)),
+        .bind(i64::try_from(MARK_BYTES).unwrap_or(i64::MAX))
+        .bind(int(*live_until_ms)),
     };
     let found: Option<i64> = query.fetch_optional(&mut *connection).await.map_err(sql)?;
     Ok(found.is_some())
