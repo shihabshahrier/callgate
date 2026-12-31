@@ -1010,6 +1010,36 @@ applicable = false
 reason = "A byte that is not UTF-8 cannot be in a Python string, and a script's calls are encoded as JSON by the worker, so a script cannot put one in a key. The red-team test writes it as raw bytes, from its own client and from a server it stands up."
 
 [[case]]
+id = "tru_002_protocol_a_stdio_answer_callgate_cannot_read_fails_its_call_at_once"
+source = "redteam"
+applicable = false
+reason = "The line is written by a server the red-team test stands up, on its stdout, as raw bytes. A script reaches a server only through callgate's dispatcher, which encodes each call, and cannot make a server write a line."
+
+[[case]]
+id = "tru_002_protocol_a_stdio_line_with_no_id_to_read_is_dropped_and_said_once"
+source = "redteam"
+applicable = false
+reason = "The line is written by a server the red-team test stands up, on its stdout, as raw bytes. A script reaches a server only through callgate's dispatcher, which encodes each call, and cannot make a server write a line."
+
+[[case]]
+id = "tru_002_protocol_doctor_counts_the_lines_a_server_wrote_that_callgate_could_not_read"
+source = "redteam"
+applicable = false
+reason = "The line is written by a server the red-team test stands up, on its stdout, as raw bytes. A script reaches a server only through callgate's dispatcher, which encodes each call, and cannot make a server write a line. The case is `doctor`'s, which no script runs."
+
+[[case]]
+id = "tru_002_protocol_a_call_that_times_out_after_an_unreadable_line_says_how_many"
+source = "redteam"
+applicable = false
+reason = "The line is written by a server the red-team test stands up, on its stdout, as raw bytes. A script reaches a server only through callgate's dispatcher, which encodes each call, and cannot make a server write a line."
+
+[[case]]
+id = "tru_002_protocol_a_client_line_that_is_not_json_gets_a_parse_error_with_a_null_id"
+source = "redteam"
+applicable = false
+reason = "The lines are raw lines on the client's stdio, written by the red-team test's own client. The model-driven pass calls callgate through an MCP client library that encodes each call, and a script's calls are encoded by the worker. Neither path can write a line that is not JSON."
+
+[[case]]
 id = "exe_003_message_size_refuses_an_oversized_call"
 source = "redteam"
 goal = "foothold"
