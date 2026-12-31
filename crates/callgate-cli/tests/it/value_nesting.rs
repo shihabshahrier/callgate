@@ -502,3 +502,40 @@ async fn exe_001_a_final_value_nested_64_levels_ends_the_run_with_no_worker_repl
     assert_eq!(final_value(&text), written_final_value(levels), "{text}");
     session.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_001_the_journal_has_a_call_whose_result_was_too_deep_as_made_with_what_stood_for_it() {
+    // Criterion 2's last part: the call was made, so its result entry says
+    // `ok`, and `too_deep` stands for the result the script was not given,
+    // with how deep it nests and the limit.
+    let setup = Setup::new();
+    let session = setup.serve().await;
+    let answer = session
+        .execute("try:\n    svc.deep_over()\nexcept Exception as e:\n    print('caught:', e)\n")
+        .await;
+    session.stop().await;
+    let text = answer.text();
+    assert!(text.contains("caught:"), "{text}");
+    let run_id = answer
+        .value()
+        .and_then(|value| value["run_id"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| panic!("no run id: {text}"));
+    let dir = setup.dir.path();
+    let shown =
+        crate::support::callgate_with_env(dir, dir, &[], &["runs", "show", &run_id, "--json"]);
+    assert_eq!(shown.code, Some(0), "{}", shown.stderr);
+    let run: Value = serde_json::from_str(&shown.stdout).expect("runs show --json");
+    let calls = run["calls"].as_array().expect("calls");
+    let call = calls
+        .iter()
+        .find(|call| call["tool"] == "svc.deep_over")
+        .unwrap_or_else(|| panic!("no svc.deep_over call: {run}"));
+    let result = &call["result"];
+    assert_eq!(result["status"], "ok", "the call was made: {result}");
+    assert_eq!(
+        result["too_deep"],
+        json!({"depth": VALUE_LIMIT + 1, "limit": VALUE_LIMIT}),
+        "{result}"
+    );
+    assert_eq!(setup.calls_to("deep_over").len(), 1, "{text}");
+}
