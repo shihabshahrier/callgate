@@ -181,10 +181,10 @@ pub(crate) struct Listings {
     /// Each server's last listing with its quarantine, kept together, by
     /// principal and server: a reader never sees a listing without the
     /// quarantine computed for it.
-    kept: Mutex<BTreeMap<Key, Kept>>,
+    kept: Arc<Mutex<BTreeMap<Key, Kept>>>,
     /// One listing of a server at a time: a listing and its keeping go
     /// together, so two cannot cross (#243 review).
-    listing: HashMap<String, One>,
+    listing: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
     /// Pending tools are written one at a time, each with the state kept
     /// when it runs, so the store ends as the last listing left it.
     recording: tokio::sync::Mutex<()>,
@@ -220,26 +220,60 @@ pub(crate) struct Listings {
     keeps: std::sync::atomic::AtomicU64,
 }
 
-/// A server's listing lock, and how many of its listings were kept
-/// (CON-001, #485): a request that waited while another listing of the
-/// server was kept, the load at `serve`'s start or another request's, uses
-/// that one while it is fresh, instead of listing the server again.
-#[derive(Clone)]
-struct One {
-    lock: Arc<tokio::sync::Mutex<()>>,
-    kept: Arc<std::sync::atomic::AtomicU64>,
+/// `clock`'s time, in milliseconds since 1970, when it can be read.
+fn ms_now(clock: &dyn Clock) -> Option<u64> {
+    clock
+        .now()
+        .ok()
+        .and_then(|at| at.duration_since(std::time::SystemTime::UNIX_EPOCH).ok())
+        .map(|since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
 }
 
-impl One {
-    /// How many listings of the server were kept so far.
-    fn keeps(&self) -> u64 {
-        self.kept.load(std::sync::atomic::Ordering::SeqCst)
-    }
+/// Whether `kept`, `server`'s listing, may still be served at `now_ms`:
+/// a clock that could be read, no earlier than the listing was taken (C6),
+/// before its expiry, and the server's epoch unchanged since.
+fn fresh_at(dispatcher: &Dispatcher, server: &str, kept: &Kept, now_ms: Option<u64>) -> bool {
+    let Taken {
+        epoch,
+        taken_at_ms,
+        expires_at_ms,
+        ..
+    } = kept.taken;
+    now_ms.is_some_and(|now| taken_at_ms <= now && now < expires_at_ms)
+        && dispatcher.list_epoch(server).ok() == Some(epoch)
+}
 
-    /// One more listing of the server was kept.
-    fn kept_one(&self) {
-        self.kept.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+/// Whether `kept` may serve a request now: fresh, or the load's listing
+/// that no request has used yet, still current (CON-001; ruling
+/// 8249259727): nothing made it out of date (no
+/// `notifications/tools/list_changed` and no new connection since it was
+/// taken) and it is not older than `cap` (`[limits] listing_ttl_max`),
+/// whatever its `ttlMs`. A request that takes it spends that one use.
+fn usable_at(
+    dispatcher: &Dispatcher,
+    cap: Duration,
+    server: &str,
+    kept: &Kept,
+    now_ms: Option<u64>,
+) -> bool {
+    if fresh_at(dispatcher, server, kept, now_ms) {
+        return true;
     }
+    let cap_ms = u64::try_from(cap.as_millis()).unwrap_or(u64::MAX);
+    kept.from_load
+        && now_ms.is_some_and(|now| {
+            kept.taken.taken_at_ms <= now && now < kept.taken.taken_at_ms.saturating_add(cap_ms)
+        })
+        && dispatcher.list_epoch(server).ok() == Some(kept.taken.epoch)
+}
+
+/// What a listing task of [`Listings::listed_as`] got for its server.
+enum Got {
+    /// A listing kept for the principal while the task waited for the
+    /// server's guard (CON-001), which a request may use.
+    Kept(Kept),
+    /// A listing it took itself.
+    Listed(Result<callgate_mcp::Listed, DispatchError>),
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -257,18 +291,12 @@ impl Listings {
     ) -> Self {
         let listing = servers
             .iter()
-            .map(|server| {
-                let one = One {
-                    lock: Arc::new(tokio::sync::Mutex::new(())),
-                    kept: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                };
-                (server.clone(), one)
-            })
+            .map(|server| (server.clone(), Arc::new(tokio::sync::Mutex::new(()))))
             .collect();
         Self {
             dispatcher,
             servers,
-            kept: Mutex::new(BTreeMap::new()),
+            kept: Arc::new(Mutex::new(BTreeMap::new())),
             listing,
             recording: tokio::sync::Mutex::new(()),
             recorded: Mutex::new(BTreeMap::new()),
@@ -305,43 +333,12 @@ impl Listings {
     /// it cannot be read, so nothing kept passes for fresh (C5 of the
     /// review of #275).
     fn now_ms(&self) -> Option<u64> {
-        self.clock
-            .now()
-            .ok()
-            .and_then(|at| at.duration_since(std::time::SystemTime::UNIX_EPOCH).ok())
-            .map(|since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
+        ms_now(self.clock.as_ref())
     }
 
-    /// Whether `kept`, `server`'s listing, may still be served at `now_ms`:
-    /// a clock that could be read, no earlier than the listing was taken
-    /// (C6), before its expiry, and the server's epoch unchanged since.
-    /// Whether `kept` may serve a request now: fresh, or the load's
-    /// listing that no request has used yet, still current (CON-001;
-    /// ruling 8249259727): nothing made it out of date (no
-    /// `notifications/tools/list_changed` and no new connection since it was
-    /// taken) and it is not older than `[limits] listing_ttl_max`, whatever
-    /// its `ttlMs`. A request that takes it spends that one use.
+    /// [`usable_at`], with this listing's dispatcher and cap.
     fn usable(&self, server: &str, kept: &Kept, now_ms: Option<u64>) -> bool {
-        if self.fresh(server, kept, now_ms) {
-            return true;
-        }
-        let cap_ms = u64::try_from(self.cap.as_millis()).unwrap_or(u64::MAX);
-        kept.from_load
-            && now_ms.is_some_and(|now| {
-                kept.taken.taken_at_ms <= now && now < kept.taken.taken_at_ms.saturating_add(cap_ms)
-            })
-            && self.dispatcher.list_epoch(server).ok() == Some(kept.taken.epoch)
-    }
-
-    fn fresh(&self, server: &str, kept: &Kept, now_ms: Option<u64>) -> bool {
-        let Taken {
-            epoch,
-            taken_at_ms,
-            expires_at_ms,
-            ..
-        } = kept.taken;
-        now_ms.is_some_and(|now| taken_at_ms <= now && now < expires_at_ms)
-            && self.dispatcher.list_epoch(server).ok() == Some(epoch)
+        usable_at(&self.dispatcher, self.cap, server, kept, now_ms)
     }
 
     /// Sets each tool's calling mode, which stubs and the catalog state.
@@ -588,27 +585,19 @@ impl Listings {
     /// kept: it is not served (criterion 7 on #225).
     async fn relist(&self, principal: &str, server: &str) -> Result<Kept, DispatchError> {
         let one = self.listing.get(server).cloned();
-        let before = one.as_ref().map(One::keeps);
+        let before = self.keeps_so_far();
         let _held = match &one {
-            Some(one) => Some(one.lock.lock().await),
+            Some(one) => Some(one.lock().await),
             None => None,
         };
-        // Kept while this request waited (CON-001): used while fresh.
-        if let (Some(one), Some(before)) = (&one, before)
-            && one.keeps() != before
-            && let Some(kept) = self.fresh_kept(principal, server)
-        {
+        // Kept for this principal while this request waited (CON-001):
+        // used while a request may use it.
+        if let Some(kept) = self.kept_since(principal, server, before) {
             return Ok(kept);
         }
         let started = self.now_ms().unwrap_or(0);
         match self.dispatcher.listing(server).await {
-            Ok(listed) => {
-                let kept = self.kept_listing(principal, server, listed, started).await;
-                if let Some(one) = &one {
-                    one.kept_one();
-                }
-                Ok(kept)
-            }
+            Ok(listed) => Ok(self.kept_listing(principal, server, listed, started).await),
             Err(error) => {
                 self.forget(principal, server);
                 Err(error)
@@ -616,13 +605,22 @@ impl Listings {
         }
     }
 
-    /// `server`'s listing kept for `principal`, while a request may use it
-    /// ([`usable`](Self::usable)); taking it spends the load's one use.
-    fn fresh_kept(&self, principal: &str, server: &str) -> Option<Kept> {
+    /// How many listings were kept so far, of every server: what a request
+    /// reads before it waits for a server's listing guard.
+    fn keeps_so_far(&self) -> u64 {
+        self.keeps.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// `server`'s listing kept for `principal` after `before` keeps, the
+    /// count read when the request began to wait (CON-001; point 1 of
+    /// 8250185462: listings are kept per principal), while a request may use
+    /// it ([`usable`](Self::usable)); taking it spends the load's one use.
+    fn kept_since(&self, principal: &str, server: &str, before: u64) -> Option<Kept> {
         let now = self.now_ms();
         let mut kept = lock(&self.kept);
         let entry = kept
             .get_mut(&(principal.to_owned(), server.to_owned()))
+            .filter(|entry| entry.taken.generation > before)
             .filter(|entry| self.usable(server, entry, now))?;
         entry.from_load = false;
         Some(entry.clone())
@@ -765,20 +763,36 @@ impl Listings {
             let dispatcher = self.dispatcher.clone();
             let server = server.clone();
             let one = self.listing.get(&server).cloned();
-            let before = one.as_ref().map(One::keeps);
             let clock = self.clock.clone();
+            let kept = Arc::clone(&self.kept);
+            let owner = principal.to_owned();
+            let cap = self.cap;
+            let before = self.keeps_so_far();
             listing.spawn(async move {
                 // Held until this listing is kept: one listing of a server
                 // at a time.
-                let held = match &one {
-                    Some(one) => Some(one.lock.clone().lock_owned().await),
+                let held = match one {
+                    Some(one) => Some(one.lock_owned().await),
                     None => None,
                 };
-                // Kept while this waited: taken below, while fresh.
-                if let (Some(one), Some(before)) = (&one, before)
-                    && one.keeps() != before
-                {
-                    return (server, None, 0, held);
+                // Kept for this principal while this waited (CON-001; point
+                // 1 of 8250185462), while a request may use it; the load's
+                // own pass spends no use.
+                let since = {
+                    let now = ms_now(clock.as_ref());
+                    let mut kept = lock(&kept);
+                    kept.get_mut(&(owner, server.clone()))
+                        .filter(|entry| entry.taken.generation > before)
+                        .filter(|entry| usable_at(&dispatcher, cap, &server, entry, now))
+                        .map(|entry| {
+                            if !quiet {
+                                entry.from_load = false;
+                            }
+                            entry.clone()
+                        })
+                };
+                if let Some(since) = since {
+                    return (server, Got::Kept(since), 0, held);
                 }
                 let started = crate::clock::unix_ms(clock.now().unwrap_or(std::time::UNIX_EPOCH));
                 let tools = if quiet {
@@ -788,7 +802,7 @@ impl Listings {
                 };
                 (
                     server,
-                    Some(tools),
+                    Got::Listed(tools),
                     u64::try_from(started).unwrap_or(0),
                     held,
                 )
@@ -806,25 +820,16 @@ impl Listings {
         // servers cannot deadlock (C1 of the review of #275).
         let mut outcomes: HashMap<String, Result<Kept, DispatchError>> = HashMap::new();
         while let Some(joined) = listing.join_next().await {
-            let Ok((server, tools, started, held)) = joined else {
+            let Ok((server, got, started, held)) = joined else {
                 continue;
             };
-            let one = self.listing.get(&server);
-            let (tools, started) = match tools {
-                Some(tools) => (tools, started),
-                None => match self.fresh_kept(principal, &server) {
-                    Some(kept) => {
-                        drop(held);
-                        outcomes.insert(server, Ok(kept));
-                        continue;
-                    }
-                    // Kept meanwhile, but not fresh any more (`ttlMs: 0`, or
-                    // it expired): listed now, still under the guard.
-                    None => {
-                        let started = self.now_ms().unwrap_or(0);
-                        (self.dispatcher.listing(&server).await, started)
-                    }
-                },
+            let tools = match got {
+                Got::Kept(kept) => {
+                    drop(held);
+                    outcomes.insert(server, Ok(kept));
+                    continue;
+                }
+                Got::Listed(tools) => tools,
             };
             let outcome = match tools {
                 Ok(listed) => {
@@ -837,9 +842,6 @@ impl Listings {
                     {
                         entry.from_load = true;
                         kept.from_load = true;
-                    }
-                    if let Some(one) = one {
-                        one.kept_one();
                     }
                     Ok(kept)
                 }
