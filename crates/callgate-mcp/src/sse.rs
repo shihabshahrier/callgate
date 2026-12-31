@@ -128,9 +128,9 @@ fn unreadable_data(data: &[u8]) -> Option<(usize, Option<RequestId>)> {
 
 /// The longest event id callgate keeps for asking again (#453; point 1 of
 /// the architect's 8247433731 on #782): a server's event id is untrusted,
-/// up to the bound on one event, and what is kept for an event held is
-/// fixed in size. A longer id is not kept, only the fact that it was longer,
-/// and nothing is held from it.
+/// up to the bound on one event, and what is kept for a request rmcp asks
+/// for again is fixed in size. A longer id is not kept, only the fact that
+/// it was longer, and nothing is kept from it.
 pub(crate) const ID_BYTES: usize = HEAD_BYTES;
 
 /// rmcp's last event id, as callgate keeps it ([`ID_BYTES`]).
@@ -369,10 +369,11 @@ impl Events {
 
     /// For a response rmcp may ask for again (#453), with its retry policy
     /// `retry`: the response to the POST of `request`, or the response
-    /// rmcp asked for from event id `from`, which is the request's whose
-    /// event is held from it, if one is (point 6 of the architect's
-    /// 8247677679 on #782: the one use of an event id). An id over
-    /// [`ID_BYTES`] is not kept, and nothing is held from it.
+    /// rmcp asked for from event id `from`, which is the request's kept with
+    /// that id, with an event held or none, if one is
+    /// ([`Oversized::held_request`]; point 6 of the architect's 8247677679
+    /// and B of 8248077471 on #782: the one use of an event id). An id over
+    /// [`ID_BYTES`] is not kept, and nothing is kept from it.
     pub(crate) fn resuming(
         mut self,
         retry: Arc<dyn SseRetryPolicy>,
