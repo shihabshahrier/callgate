@@ -596,7 +596,22 @@ impl Listings {
             return Ok(kept);
         }
         let started = self.now_ms().unwrap_or(0);
-        match self.dispatcher.listing(server).await {
+        // In a task of its own, as `listed_as` lists (#783; 8250768936 on
+        // #786): the server's start and listing do not run on the stack of
+        // the call that asked, which can be deep in a resumed run.
+        let listing = {
+            let dispatcher = Arc::clone(&self.dispatcher);
+            let server = server.to_owned();
+            tokio::spawn(async move { dispatcher.listing(&server).await })
+        };
+        // A panic in it is this call's, as if it had run here; a task
+        // cancelled is the runtime stopping.
+        let listed = match listing.await {
+            Ok(listed) => listed,
+            Err(ended) if ended.is_panic() => std::panic::resume_unwind(ended.into_panic()),
+            Err(_) => Err(DispatchError::stopping(server)),
+        };
+        match listed {
             Ok(listed) => Ok(self.kept_listing(principal, server, listed, started).await),
             Err(error) => {
                 self.forget(principal, server);
