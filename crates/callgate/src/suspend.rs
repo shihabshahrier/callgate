@@ -440,14 +440,10 @@ struct Leaving<'a> {
 }
 
 impl Leaving<'_> {
-    /// The store answered: it let go of the claim, or another claim has the
-    /// row.
-    fn answered(mut self, released: bool) {
-        self.how = if released {
-            LetGo::Released
-        } else {
-            LetGo::Lost
-        };
+    /// The store answered: it did what was asked, which let go of the row as
+    /// `how` says, or another claim has the row.
+    fn answered(mut self, done: bool, how: LetGo) {
+        self.how = if done { how } else { LetGo::Lost };
     }
 }
 
@@ -1131,8 +1127,10 @@ impl Suspensions {
     /// run again, gives its row back, ends its lease or removes the row.
     /// What the run journaled before is stored first, under `held`
     /// ([`Journal::flush_leaving`]). What it journals from here waits for
-    /// the store's answer: written under no claim once the claim is let go
-    /// of, and dropped, the claim lost, when another claim has the row
+    /// the store's answer: written under no claim once the row is removed,
+    /// under the row once the run is stored again, refused once the claim is
+    /// let go of with the row still stored ([`LetGo::Left`]), and dropped,
+    /// the claim lost, when another claim has the row
     /// (condition 1 of the architect's 8075889508 on #435, and item 1 of
     /// 8083933200 on #519).
     fn leaving<'a>(&'a self, run_id: &'a str, held: &'a Held) -> Leaving<'a> {
@@ -1172,7 +1170,7 @@ impl Suspensions {
         self.journal.wait_leaving().await;
         match self.store.delete_suspended(run_id, held).await {
             Ok(removed) => {
-                leaving.answered(removed);
+                leaving.answered(removed, LetGo::Removed);
                 if !removed {
                     tracing::warn!(
                         run_id,
@@ -1460,7 +1458,7 @@ impl Suspensions {
         self.journal.wait_leaving().await;
         match self.store.give_back(run_id, held).await {
             Ok(given) => {
-                leaving.answered(given);
+                leaving.answered(given, LetGo::Left);
                 given
             }
             Err(error) => {
@@ -1483,7 +1481,7 @@ impl Suspensions {
         self.journal.wait_leaving().await;
         match self.store.end_lease(run_id, held).await {
             Ok(ended) => {
-                leaving.answered(ended);
+                leaving.answered(ended, LetGo::Left);
                 ended
             }
             Err(error) => {
@@ -1781,7 +1779,8 @@ impl Suspensions {
             self.journal.row_stored(runner, &row);
         }
         if let Some(leaving) = leaving {
-            leaving.answered(stored);
+            // The store has the row, now the runner's own untaken one.
+            leaving.answered(stored, LetGo::Left);
         }
         if !stored {
             return Ok(None);
