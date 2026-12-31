@@ -20,6 +20,9 @@ pub struct DispatchError {
     /// For a `server_unavailable` whose start passed the server's
     /// `timeout` (#477), that limit.
     start_limit: Option<Duration>,
+    /// For a `server_unavailable` whose request the server answered with a
+    /// redirect that callgate does not follow (#792), its status.
+    redirect: Option<u16>,
 }
 
 impl DispatchError {
@@ -34,6 +37,7 @@ impl DispatchError {
             message: message.into(),
             limit: None,
             start_limit: None,
+            redirect: None,
         }
     }
 
@@ -67,6 +71,28 @@ impl DispatchError {
 
     /// `server` redirected to `url`, which its `[servers]` lists do not admit
     /// (CON-006).
+    /// `server` answered a request with a redirect of `status` that
+    /// callgate does not follow (#792): a 301, 302 or 303 wherever it leads,
+    /// or a 307 or a 308 to another origin. Nothing was sent to its target.
+    /// Unlike a 307 or a 308 that the lists refuse ([`not_allowed`]), the
+    /// status says nothing of whether the server handled the request, so the
+    /// error has no cause, and [`redirect`](Self::redirect) gives the status.
+    ///
+    /// [`not_allowed`]: Self::not_allowed
+    pub(crate) fn redirected(server: &str, status: u16) -> Self {
+        Self {
+            redirect: Some(status),
+            ..Self::new(
+                "server_unavailable",
+                Some(server),
+                format!(
+                    "it answered with a redirect (HTTP {status}) that callgate does not \
+                     follow, so nothing was sent to its target"
+                ),
+            )
+        }
+    }
+
     pub(crate) fn not_allowed(server: &str, url: &str) -> Self {
         Self::new(
             "not_allowed",
@@ -137,6 +163,13 @@ impl DispatchError {
     /// `timeout` (#477), that limit; `None` for every other error.
     pub fn start_timeout(&self) -> Option<Duration> {
         self.start_limit
+    }
+
+    /// For a `server_unavailable` whose request the server answered with a
+    /// redirect that callgate does not follow (#792), its status; `None` for
+    /// every other error.
+    pub fn redirect(&self) -> Option<u16> {
+        self.redirect
     }
 
     /// The server the error is about, when there is one.

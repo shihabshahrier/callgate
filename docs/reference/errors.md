@@ -621,6 +621,12 @@ A server that does not finish starting within its `timeout` is one of these too 
 server_unavailable: The call to `mute.ping` failed: server `mute` is unavailable. The server did not answer within 1 s when callgate started or connected to it (`timeout` in its config). The call may or may not have taken effect; check before you repeat it.
 ```
 
+A call whose request an HTTP server redirects (CON-006) is one of these too, and nothing is sent to the redirect's target. A 307 or a 308 to a URL the lists refuse is the `not_allowed` above: those statuses say the server did not handle the request, so the call was not made. Any other redirect is not followed: a 301, 302 or 303 wherever it leads, or a 307 or a 308 to another origin. Such a status says nothing of whether the server ran the call, so it has no cause, and the call may have taken effect (#792). The reason names the redirect and its status, not its URL, which is the server's:
+
+```text
+server_unavailable: The call to `web__ping` failed: server `web` is unavailable. The server answered with a redirect (HTTP 303) that callgate does not follow. The call may or may not have taken effect; check before you repeat it.
+```
+
 ### timeout
 
 The tool's server did not answer the call within its `timeout`. (A server that does not finish starting within it is `server_unavailable`, #477.) For a stored call that a resume sends (#390), that is the smaller of the `timeout` stored when the call asked and the one configured now (N9 of the architect's review of #396).
