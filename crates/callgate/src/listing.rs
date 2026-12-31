@@ -1658,6 +1658,100 @@ mod tests {
         }
     }
 
+    /// CON-001 (8249259727, rule 2): after the load at `serve`'s start, the
+    /// first request that needs a server uses the load's listing of it,
+    /// whatever its `ttlMs`, 0 included, once; the second is under ruling 5
+    /// on #225 again, and lists. Through a lookup and through the catalog.
+    ///
+    /// The mutant: the exception taken out, so the first request lists.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn con_001_the_loads_listing_serves_the_first_request_once() {
+        for first in ["a lookup", "the catalog"] {
+            let servers = Servers::new(&["svc"], r#"{"ttlMs": 0}"#, SetClock::at(NOW));
+            servers.listings.load().await;
+            assert_eq!(servers.listed(0), 1, "{first}: the load listed");
+            for _ in 0..2 {
+                if first == "a lookup" {
+                    servers.listings.lookup("svc", "t").await.expect("t");
+                } else {
+                    let _ = servers.listings.catalog().await;
+                }
+            }
+            let listed = servers.listed(0);
+            servers.dispatcher.shutdown().await;
+            assert_eq!(
+                listed, 2,
+                "{first}: the first request after the load listed, or the second did not"
+            );
+        }
+    }
+
+    /// CON-001 (8249259727, rule 2): two requests at once after the load:
+    /// one takes the load's listing, the other lists. One listing is made,
+    /// not none and not two.
+    ///
+    /// The mutant: the one use never spent, so both take it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn con_001_two_requests_at_once_after_the_load_make_one_listing() {
+        let servers = Servers::new(&["svc"], r#"{"ttlMs": 0}"#, SetClock::at(NOW));
+        servers.listings.load().await;
+        let (one, two) = tokio::join!(
+            servers.listings.lookup("svc", "t"),
+            servers.listings.lookup("svc", "t")
+        );
+        one.expect("t");
+        two.expect("t");
+        let listed = servers.listed(0);
+        servers.dispatcher.shutdown().await;
+        assert_eq!(listed, 2, "the load's, and one more");
+    }
+
+    /// CON-001 (8249259727, rule 3): the load's listing serves no request
+    /// once something else made it out of date: a `list_changed` since it
+    /// was taken (here sent with it), its age past `listing_ttl_max` (by the
+    /// clock), or a tool it lacks. The request lists again, as today.
+    ///
+    /// The mutant: the exception that does not ask whether the listing is
+    /// still current.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn con_001_the_loads_listing_serves_nothing_once_out_of_date() {
+        for case in ["list_changed", "past listing_ttl_max", "a tool it lacks"] {
+            let clock = SetClock::at(NOW);
+            let hints = if case == "list_changed" {
+                r#"{"ttlMs": 0}, "list_changed_with_each_listing": true"#
+            } else {
+                r#"{"ttlMs": 0}"#
+            };
+            let servers = Servers::new(&["svc"], hints, clock.clone());
+            servers.listings.load().await;
+            let tool = match case {
+                "past listing_ttl_max" => {
+                    let past = DEFAULT_LISTING_TTL_MAX.as_secs() + 1;
+                    clock.set(Ok(since_1970(NOW + past)));
+                    "t"
+                }
+                "a tool it lacks" => "u",
+                _ => "t",
+            };
+            let _ = servers.listings.lookup("svc", tool).await;
+            let listed = servers.listed(0);
+            servers.dispatcher.shutdown().await;
+            assert_eq!(listed, 2, "{case}: the first request did not list again");
+        }
+    }
+
+    /// CON-001 (8249259727, rule 5): with no load (`load = "first_use"`), a
+    /// `ttlMs: 0` server is listed on every request, as today.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn con_001_with_no_load_a_ttl_0_server_is_listed_on_every_request() {
+        let servers = Servers::new(&["svc"], r#"{"ttlMs": 0}"#, SetClock::at(NOW));
+        servers.listings.lookup("svc", "t").await.expect("t");
+        servers.listings.lookup("svc", "t").await.expect("t");
+        let listed = servers.listed(0);
+        servers.dispatcher.shutdown().await;
+        assert_eq!(listed, 2);
+    }
+
     /// C1 on #275: two requests that list the same stale servers at once
     /// (two passthrough `tools/list`, or `search_tools` beside
     /// `execute_code`'s stubs) both end. One server's listing guard is never
