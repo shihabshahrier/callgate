@@ -4987,6 +4987,10 @@ mod tests {
                 };
                 let stored = suspend.store("apr_1", 1, &request("apr_1", RUN)).await;
                 assert_eq!(stored, Ok(true), "{what}: the live run stores its row");
+                // Until its live hold passes, no other claim takes the row of
+                // a run that is not proved gone (#589): C2 comes after it,
+                // while the run still works.
+                clock.at(hold.stored_here().expect("stored").live_until_ms);
             }
 
             // The runner's next call, made when C2 is as far as `newer`.
