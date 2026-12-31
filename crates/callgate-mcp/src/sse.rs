@@ -335,7 +335,9 @@ impl Events {
                     self.passed = true;
                     out.push_back(Bytes::from(format!("data: {error}\n\n")));
                 }
-                None => handle(&self.server, &self.oversized, Seen::Dropped(self.retained)),
+                None => {
+                    handle(&self.server, &self.oversized, Seen::Dropped(self.retained));
+                }
             }
         } else if !self.event.is_empty() {
             // Recorded before rmcp reads the answer (C4 (d) of the review

@@ -18,7 +18,7 @@
 use std::collections::{HashSet, VecDeque};
 
 use crate::LineRedactor;
-use crate::error::quoted;
+use crate::error::quoted_start;
 use callgate_proto::private_key::{PREFIX, private_name};
 use rmcp::RoleServer;
 use rmcp::model::{ErrorData, RequestId};
@@ -65,27 +65,7 @@ impl Refusal {
     /// (F3); or the nesting.
     pub fn named(&self, redactor: Option<&dyn LineRedactor>) -> String {
         match self {
-            Self::RepeatedKey { key, cut } => {
-                // A key cut before it was redacted may end in the start of
-                // a secret the redactor cannot match: that start is dropped
-                // as `quoted` drops one at its own cut (F1 of the re-review
-                // of #339), and the cut is marked.
-                match redactor {
-                    Some(redactor) if *cut => {
-                        let mut redacted = redactor.redact(key);
-                        let mut end = redacted
-                            .len()
-                            .saturating_sub(redactor.partial_suffix(&redacted));
-                        while !redacted.is_char_boundary(end) {
-                            end -= 1;
-                        }
-                        redacted.truncate(end);
-                        redacted.push('…');
-                        quoted(&redacted, Some(redactor))
-                    }
-                    _ => quoted(key, redactor),
-                }
-            }
+            Self::RepeatedKey { key, cut } => quoted_start(key, *cut, redactor),
             Self::PrivateKey(name) => (*name).to_owned(),
             Self::TooDeep => format!("nesting deeper than {MAX_NESTING}"),
             Self::NotFinite => "a number its field cannot hold".to_owned(),
@@ -512,9 +492,15 @@ pub fn is_refused_answer(error: &rmcp::service::ServiceError) -> bool {
     matches!(error, rmcp::service::ServiceError::McpError(data) if data.message == REFUSED_ANSWER)
 }
 
-/// The answers to a client's refused requests, for [`Answering`] to send:
-/// each request's id, when it can be told, and what the client is told.
-type Answers = std::sync::Arc<std::sync::Mutex<VecDeque<(Option<RequestId>, String)>>>;
+/// The answers to a client's refused requests and lines that are not JSON,
+/// for [`Answering`] to send: each request's id, when it can be told, and
+/// the error the client is told.
+type Answers = std::sync::Arc<std::sync::Mutex<VecDeque<(Option<RequestId>, ErrorData)>>>;
+
+/// What a client's line that is not JSON is told (#453): JSON-RPC 2.0's
+/// parse error, with `id: null`.
+pub(crate) const NOT_JSON: &str = "callgate could not read the line: it is not JSON, it is cut \
+                                   short, or it has a byte that is not UTF-8";
 
 /// A client's stdio input, read a line at a time before rmcp: a line that
 /// repeats a key, has one serde_json keeps for itself, or nests too deep, is
@@ -523,8 +509,11 @@ type Answers = std::sync::Arc<std::sync::Mutex<VecDeque<(Option<RequestId>, Stri
 /// `-32600` by [`Answering`], and nothing of it reaches rmcp (#588); an
 /// answer to one of callgate's own requests becomes a JSON-RPC error for
 /// that request ([`REFUSED_ANSWER`]), so it fails at once; and a
-/// notification is dropped. A line longer than the bound on one message
-/// passes as it is, for rmcp to refuse.
+/// notification is dropped. A line that is not JSON is answered `-32700`
+/// with `id: null`, one answer for each, and nothing of it reaches rmcp,
+/// which would drop it unanswered (#453); a line of white space alone is no
+/// message, and passes. A line longer than the bound on one message passes
+/// as it is, for rmcp to refuse.
 pub(crate) struct RefusingLines<R> {
     inner: R,
     line: Vec<u8>,
@@ -565,10 +554,16 @@ impl<R> RefusingLines<R> {
                     self.pending.push_back(b'\n');
                 }
             }
-            Some((refusal, becomes)) => {
+            Some((None, Becomes::Answered(None))) => {
+                tracing::debug!("a client line that is not JSON was answered with a parse error");
+                waiting(&self.answers).push_back((None, ErrorData::parse_error(NOT_JSON, None)));
+            }
+            Some((None, _)) => {}
+            Some((Some(refusal), becomes)) => {
                 log_refused(&self.logged, &refusal);
                 match becomes {
-                    Becomes::Answered(id) => waiting(&self.answers).push_back((id, refusal.told())),
+                    Becomes::Answered(id) => waiting(&self.answers)
+                        .push_back((id, ErrorData::invalid_request(refusal.told(), None))),
                     Becomes::Line(instead) => {
                         self.pending.extend(instead);
                         self.pending.push_back(b'\n');
@@ -596,8 +591,12 @@ enum Becomes {
 }
 
 /// `None` when a client's `line` is not refused; else why, and what becomes
-/// of it (#336; F6 and F7 of the architect's review of #339; #588). The
-/// whole line is read first, so its top-level `id`s are counted to its end:
+/// of it (#336; F6 and F7 of the architect's review of #339; #588). A line
+/// that is not JSON (#453) has no refusal of the key scan's, and is answered
+/// without an `id` with a parse error: JSON-RPC 2.0 reads no id from it.
+/// Nesting too deep is the key scan's refusal, though serde_json refuses it
+/// too. Otherwise the whole line is read first, so its top-level `id`s are
+/// counted to its end:
 /// - a request (a top-level `method` and an `id`): answered with its one
 ///   `id`, or without one when that cannot be told
 ///   ([`KeyScan::top_level_id`]);
@@ -609,7 +608,10 @@ enum Becomes {
 ///   (`-32600`), so callgate's request fails at once and nothing of the
 ///   answer is read: an approval it answered is not approved, and expires.
 ///   With none, it is dropped (F7, as ruled on #339).
-fn refused_line(line: &[u8]) -> Option<(Refusal, Becomes)> {
+fn refused_line(line: &[u8]) -> Option<(Option<Refusal>, Becomes)> {
+    if crate::syntax::read_line(line) == (crate::syntax::Read::NotJson { too_deep: false }) {
+        return Some((None, Becomes::Answered(None)));
+    }
     let mut scan = KeyScan::new();
     for &byte in line {
         scan.byte(byte);
@@ -633,13 +635,13 @@ fn refused_line(line: &[u8]) -> Option<(Refusal, Becomes)> {
     } else {
         Becomes::Answered(scan.top_level_id())
     };
-    Some((refusal, becomes))
+    Some((Some(refusal), becomes))
 }
 
 /// What [`RefusingLines`] passes on for `input`, a client's stdio input,
-/// read whole: each refused line taken out, or replaced when it is an answer
-/// ([`refused_line`]), every other line as it is. For the `repeated_keys`
-/// fuzz target.
+/// read whole: each refused line, and each line that is not JSON (#453),
+/// taken out, or replaced when it is a refused answer ([`refused_line`]),
+/// every other line as it is. For the `repeated_keys` fuzz target.
 pub fn refuse_lines(input: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(input.len());
     let mut lines = input.split(|b| *b == b'\n').peekable();
@@ -727,7 +729,9 @@ fn log_refused(logged: &std::sync::atomic::AtomicBool, refusal: &Refusal) {
     }
 }
 
-fn waiting(answers: &Answers) -> std::sync::MutexGuard<'_, VecDeque<(Option<RequestId>, String)>> {
+fn waiting(
+    answers: &Answers,
+) -> std::sync::MutexGuard<'_, VecDeque<(Option<RequestId>, ErrorData)>> {
     answers
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -755,11 +759,113 @@ where
     let answers = Answers::default();
     let logged = std::sync::Arc::default();
     let lines = RefusingLines::new(input, answers.clone(), std::sync::Arc::clone(&logged));
+    let output = NullParseErrorIds::new(output);
     Answering {
         inner: rmcp::transport::async_rw::AsyncRwTransport::new(lines, output),
         answers,
         logged,
         sending: None,
+    }
+}
+
+/// The start of a parse error with no `id` as rmcp's codec writes it: one
+/// line of compact JSON, its fields in this order.
+const PARSE_ERROR_START: &[u8] = br#"{"jsonrpc":"2.0","error":{"code":-32700,"#;
+/// The same, with JSON-RPC 2.0's `"id":null`.
+const NULL_ID_START: &[u8] = br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"#;
+
+/// A client's stdio output under rmcp's codec, which writes each message as
+/// one line of compact JSON. rmcp leaves an error's `id` out when it has
+/// none; JSON-RPC 2.0 has a parse error's `id` `null`, as answer 3 on #453
+/// does, so a `-32700` with no `id` (callgate's answer to a line that is not
+/// JSON, [`NOT_JSON`]) is written with `"id":null`. Every other line passes
+/// as it is: a refused request's `-32600` keeps no `id` key (#588). It holds
+/// at most what rmcp wrote since the last time the client took it, plus the
+/// start of one line.
+pub(crate) struct NullParseErrorIds<W> {
+    inner: W,
+    /// Bytes for `inner`, as they are to be written.
+    out: VecDeque<u8>,
+    /// The start of the line being written, while it may be a parse error's.
+    start: Vec<u8>,
+    /// Whether the line being written is known not to start so, or was
+    /// rewritten already.
+    decided: bool,
+}
+
+impl<W> NullParseErrorIds<W> {
+    pub(crate) fn new(inner: W) -> Self {
+        Self {
+            inner,
+            out: VecDeque::new(),
+            start: Vec::new(),
+            decided: false,
+        }
+    }
+
+    fn push(&mut self, byte: u8) {
+        if self.decided {
+            self.out.push_back(byte);
+            self.decided = byte != b'\n';
+            return;
+        }
+        self.start.push(byte);
+        if byte == b'\n' || !PARSE_ERROR_START.starts_with(&self.start) {
+            self.out.extend(self.start.drain(..));
+            self.decided = byte != b'\n';
+        } else if self.start.len() == PARSE_ERROR_START.len() {
+            self.start.clear();
+            self.out.extend(NULL_ID_START);
+            self.decided = true;
+        }
+    }
+}
+
+impl<W: tokio::io::AsyncWrite + Unpin> NullParseErrorIds<W> {
+    /// Writes out what is ready for `inner`.
+    fn drain(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        use std::task::{Poll, ready};
+        while !self.out.is_empty() {
+            let (ready_bytes, _) = self.out.as_slices();
+            let written = ready!(std::pin::Pin::new(&mut self.inner).poll_write(cx, ready_bytes))?;
+            if written == 0 {
+                return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
+            }
+            self.out.drain(..written);
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for NullParseErrorIds<W> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::ready!(self.drain(cx))?;
+        for &byte in buf {
+            self.push(byte);
+        }
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::ready!(self.drain(cx))?;
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = &mut *self;
+        this.out.extend(this.start.drain(..));
+        std::task::ready!(this.drain(cx))?;
+        std::pin::Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
 
@@ -781,8 +887,7 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for Answering<T> {
                 self.sending = None;
             }
             let next = waiting(&self.answers).pop_front();
-            if let Some((id, told)) = next {
-                let error = ErrorData::invalid_request(told, None);
+            if let Some((id, error)) = next {
                 let sending = self
                     .inner
                     .send(TxJsonRpcMessage::<RoleServer>::error(error, id));
@@ -815,7 +920,10 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for Answering<T> {
             log_refused(&self.logged, &refusal);
             match message {
                 rmcp::model::JsonRpcMessage::Request(request) => {
-                    waiting(&self.answers).push_back((Some(request.id), refusal.told()));
+                    waiting(&self.answers).push_back((
+                        Some(request.id),
+                        ErrorData::invalid_request(refusal.told(), None),
+                    ));
                 }
                 rmcp::model::JsonRpcMessage::Response(response) => {
                     return Some(RxJsonRpcMessage::<RoleServer>::error(

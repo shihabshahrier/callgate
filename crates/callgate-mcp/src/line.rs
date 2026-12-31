@@ -11,10 +11,22 @@
 //! finds it and fails at once; any other message over the bound is logged
 //! at `warn`, naming the server and the size. The HTTP transport does the
 //! same for a body or an SSE event (`http.rs`, `sse.rs`).
+//!
+//! A line that is not one JSON text serde_json reads (a byte that is not
+//! UTF-8, JSON cut short, anything else that is not JSON) is one rmcp drops
+//! with nothing but a `debug` line (its issue #938). The scan checks each
+//! line as it streams ([`crate::syntax::Syntax`]) and accounts for each such
+//! line exactly once (#453): it ends the request that waits for the `id`
+//! read whole before the break, when no `method` came before it, or it is
+//! counted for the connection; the first counted line is logged at `warn`,
+//! and the count again when the connection ends. A line that breaks part
+//! way is cut just after the byte that breaks it, so rmcp still reads no
+//! JSON in it. A line of white space alone is no message, and not counted.
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 
@@ -39,7 +51,16 @@ pub(crate) enum Ended {
     /// key, raw and bounded, or nesting too deep (TRU-003, the ruling on
     /// #336; F4 of the review of #339). Named only where the redactor is.
     Refused(crate::keys::Refusal),
+    /// The answer was a line callgate could not read (#453): not JSON, cut
+    /// short, or a byte that is not UTF-8. rmcp drops such a line.
+    Unreadable,
 }
+
+/// Most bytes of a line callgate keeps, as the line streams, to name the
+/// first line it could not read in the log (#453): enough that a secret
+/// starting inside the 64 characters the log shows is whole when it is
+/// redacted, as for a refused key.
+pub(crate) const HEAD_BYTES: usize = 1_024;
 
 /// The ids of requests the transport ended on one connection (answers over
 /// the bound, and POSTs whose redirect `[servers]` refused), each with why,
@@ -55,10 +76,17 @@ pub(crate) struct Oversized {
     waiting: Mutex<HashMap<RequestId, usize>>,
     /// Whether a refused message was logged for this connection already:
     /// it is logged once (#336).
-    logged_repeat: std::sync::atomic::AtomicBool,
+    logged_repeat: AtomicBool,
     /// What redacts a refused key before the log names it (F3 of the
     /// architect's review of #339): the connection's, once it starts.
     redactor: LogRedactor,
+    /// The lines of this connection that callgate could not read and that
+    /// ended no request (#453), saturating at `u64::MAX`.
+    unreadable: AtomicU64,
+    /// Whether the first of them was logged: once for the connection.
+    warned_unreadable: AtomicBool,
+    /// Whether their count was logged as the connection ended.
+    totalled: AtomicBool,
     seen: Notify,
 }
 
@@ -119,6 +147,63 @@ impl Oversized {
         }
         self.seen.notify_waiters();
         waited
+    }
+
+    /// Ends request `id` for `why` only when a request waits for it, and
+    /// says whether one did (#453): a line that is ended for no request is
+    /// counted instead, never both. The wait's count is held while the end
+    /// is recorded, so a request that stops waiting in between still finds
+    /// it, or no request does and the line is counted.
+    fn end_if_waiting(&self, id: RequestId, why: Ended) -> bool {
+        {
+            let waiting = self.waiting.lock().unwrap_or_else(|p| p.into_inner());
+            if !waiting.contains_key(&id) {
+                return false;
+            }
+            let mut ids = self.ids.lock().unwrap_or_else(|p| p.into_inner());
+            if ids.len() == KEPT {
+                ids.pop_front();
+            }
+            ids.push_back((id, why));
+        }
+        self.seen.notify_waiters();
+        true
+    }
+
+    /// The lines of this connection callgate could not read that ended no
+    /// request (#453).
+    pub(crate) fn unreadable_lines(&self) -> u64 {
+        self.unreadable.load(Ordering::Relaxed)
+    }
+
+    /// Counts one more such line; returns whether it is the first.
+    fn count_unreadable(&self) -> bool {
+        let _ = self
+            .unreadable
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                Some(count.saturating_add(1))
+            });
+        !self.warned_unreadable.swap(true, Ordering::Relaxed)
+    }
+
+    /// Whether the first unreadable line of the connection was logged, so
+    /// no line's first bytes need be kept for it any more.
+    fn warned_unreadable(&self) -> bool {
+        self.warned_unreadable.load(Ordering::Relaxed)
+    }
+
+    /// The connection to `server` ended: how many lines it could not read
+    /// is logged at `warn`, once, when that is not 0 (#453).
+    pub(crate) fn connection_ended(&self, server: &str) {
+        let unreadable_lines = self.unreadable_lines();
+        if unreadable_lines > 0 && !self.totalled.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                server,
+                unreadable_lines,
+                "the connection ended; the server wrote {unreadable_lines} line(s) on it that \
+                 callgate could not read and that were tied to no request"
+            );
+        }
     }
 
     /// Records that the answer to `id` had `cacheScope: ""` in its
@@ -230,10 +315,28 @@ pub(crate) enum Seen {
         id: Option<RequestId>,
         refusal: crate::keys::Refusal,
     },
+    /// A line callgate could not read (#453), seen at the byte that broke
+    /// it: its `id` was read whole before that byte, with no `method`
+    /// before it, so it is the answer to the request with that id if one
+    /// waits.
+    UnreadableAnswer(RequestId),
+    /// A line callgate could not read (#453), seen at its end, that ended
+    /// no request at the byte that broke it: `id` as for
+    /// [`Seen::UnreadableAnswer`] when it broke only at its end (cut short),
+    /// its length without its `\n`, and its first bytes, at most
+    /// [`HEAD_BYTES`] (none once the connection logged its first such line).
+    Unreadable {
+        id: Option<RequestId>,
+        bytes: usize,
+        head: Vec<u8>,
+    },
 }
 
-/// Records or logs what an oversized message was, for `server`.
-pub(crate) fn handle(server: &str, oversized: &Oversized, seen: Seen) {
+/// Records or logs what an oversized, refused or unreadable message was, for
+/// `server`. Returns `false` only for a [`Seen::UnreadableAnswer`] no request
+/// waits for: the scan then reports its line again at its end, to be
+/// counted ([`LineScan::unclaimed`]).
+pub(crate) fn handle(server: &str, oversized: &Oversized, seen: Seen) -> bool {
     let bound = MAX_MESSAGE_BYTES / 1_048_576;
     match seen {
         Seen::Answer(id) => {
@@ -262,9 +365,7 @@ pub(crate) fn handle(server: &str, oversized: &Oversized, seen: Seen) {
         // review of #339); an answer fails its request at once.
         Seen::Refused { id, refusal } => {
             let answer = id.is_some();
-            let first = !oversized
-                .logged_repeat
-                .swap(true, std::sync::atomic::Ordering::Relaxed);
+            let first = !oversized.logged_repeat.swap(true, Ordering::Relaxed);
             if first {
                 let redactor = oversized.redactor.0.get().map(|r| &**r);
                 tracing::warn!(
@@ -281,7 +382,54 @@ pub(crate) fn handle(server: &str, oversized: &Oversized, seen: Seen) {
                 oversized.refused(id, refusal);
             }
         }
+        Seen::UnreadableAnswer(id) => return unreadable_answer(server, oversized, id),
+        Seen::Unreadable { id, bytes, head } => {
+            if id.is_some_and(|id| unreadable_answer(server, oversized, id)) {
+                return true;
+            }
+            if oversized.count_unreadable() {
+                let redactor = oversized.redactor.0.get().map(|r| &**r);
+                let line = named_head(&head, bytes, redactor);
+                tracing::warn!(
+                    server,
+                    bytes,
+                    line = %line,
+                    "the server wrote a line of {bytes} bytes that callgate could not read \
+                     (not JSON, cut short, or a byte that is not UTF-8) and could tie to no \
+                     request; it was dropped, and later ones on this connection are only counted"
+                );
+            } else {
+                tracing::debug!(
+                    server,
+                    bytes,
+                    "another line callgate could not read was dropped and counted"
+                );
+            }
+        }
     }
+    true
+}
+
+/// How the log names `head`, the first bytes of a line of `bytes` bytes
+/// callgate could not read (#453): as a refused key is named, redacted with
+/// `redactor`, then escaped, then cut at 64 characters with no part of a
+/// secret at that cut or where the kept bytes end. A byte that is not UTF-8
+/// is shown as U+FFFD.
+fn named_head(head: &[u8], bytes: usize, redactor: Option<&dyn crate::LineRedactor>) -> String {
+    crate::error::quoted_start(&String::from_utf8_lossy(head), bytes > head.len(), redactor)
+}
+
+/// Ends the request that waits for `id`, the answer callgate could not
+/// read (#453); `false` when none waits.
+fn unreadable_answer(server: &str, oversized: &Oversized, id: RequestId) -> bool {
+    let ended = oversized.end_if_waiting(id, Ended::Unreadable);
+    if ended {
+        tracing::debug!(
+            server,
+            "an answer callgate could not read ended its request"
+        );
+    }
+    ended
 }
 
 /// TRU-003 (#742): whether `message`, as rmcp parsed it from `server`, is
@@ -327,6 +475,14 @@ impl<T> CheckedAfterParse<T> {
     }
 }
 
+/// The transport goes when the connection ends: the lines of its SSE
+/// streams callgate could not read are counted in the log (#453).
+impl<T> Drop for CheckedAfterParse<T> {
+    fn drop(&mut self) {
+        self.oversized.connection_ended(&self.server);
+    }
+}
+
 impl<T: rmcp::transport::Transport<rmcp::RoleClient>> rmcp::transport::Transport<rmcp::RoleClient>
     for CheckedAfterParse<T>
 {
@@ -357,7 +513,9 @@ impl<T: rmcp::transport::Transport<rmcp::RoleClient>> rmcp::transport::Transport
 /// line that reaches the bound is cut there: the byte that would pass the
 /// bound becomes the line's `\n`, and the rest of the line, up to its own
 /// `\n`, is dropped. So no line rmcp reads is longer than the bound, its
-/// `\n` included.
+/// `\n` included. A line that stops being JSON part way is cut just after
+/// the byte that breaks it, so the part rmcp reads is no JSON either
+/// (#453).
 #[derive(Debug)]
 pub(crate) struct LineScan {
     /// The longest line within the bound, its `\n` included.
@@ -372,14 +530,34 @@ pub(crate) struct LineScan {
     /// How many bytes of a UTF-8 BOM start the line: rmcp's codec drops
     /// one before it parses a line, so the id is read after it (F9).
     bom: usize,
-    /// Whether the line was cut.
+    /// Whether the line was cut, at the bound or for a refusal.
     cut: bool,
     /// Whether this line's answer was reported.
     reported: bool,
+    /// Whether the line is one JSON text so far (#453).
+    syntax: crate::syntax::Syntax,
+    /// Once a byte broke the line: the id of the answer it is, read whole
+    /// before that byte with no `method` before it, if any.
+    broken: Option<Option<RequestId>>,
+    /// The byte before broke the line: this one ends it for rmcp.
+    end_next: bool,
+    /// The line was ended for rmcp just after the byte that broke it: the
+    /// rest of it is dropped.
+    ended: bool,
+    /// No request waited for the id of the broken line: it is counted at
+    /// its end.
+    unclaimed: bool,
+    /// The line's first bytes, at most [`HEAD_BYTES`], kept while
+    /// `keep_head` for the log to name a line it could not read.
+    head: Vec<u8>,
+    keep_head: bool,
 }
 
 /// What a stdio server writes: every line is scanned before rmcp reads it.
 impl callgate_proto::UntrustedParser for LineScan {}
+
+/// UTF-8's byte order mark.
+const BOM: [u8; 3] = [0xef, 0xbb, 0xbf];
 
 impl LineScan {
     pub(crate) fn new(bound: usize) -> Self {
@@ -392,58 +570,85 @@ impl LineScan {
             bom: 0,
             cut: false,
             reported: false,
+            syntax: crate::syntax::Syntax::new(),
+            broken: None,
+            end_next: false,
+            ended: false,
+            unclaimed: false,
+            head: Vec::new(),
+            keep_head: true,
         }
     }
 
+    /// The next line starts: what is kept across lines stays.
+    fn reset(&mut self) {
+        let mut head = std::mem::take(&mut self.head);
+        head.clear();
+        let keep_head = self.keep_head;
+        *self = Self::new(self.bound);
+        self.head = head;
+        self.keep_head = keep_head;
+    }
+
+    /// No request waited for the id of the line that broke: its end reports
+    /// it as a line to count (#453).
+    pub(crate) fn unclaimed(&mut self) {
+        self.unclaimed = true;
+    }
+
+    /// The connection logged its first unreadable line: no line's first
+    /// bytes are kept from the next line on.
+    pub(crate) fn stop_keeping_heads(&mut self) {
+        self.keep_head = false;
+    }
+
     /// Takes one byte of the stream: returns the byte to pass on, if any,
-    /// and what an oversized line was, once that is known. Its answer is
-    /// known as soon as the line passes the bound when its id and a
-    /// `result` or `error` came first, otherwise at the line's end. Each
-    /// line is reported at most once.
+    /// and what an oversized, refused or unreadable line was, once that is
+    /// known. Its answer is known as soon as the line passes the bound when
+    /// its id and a `result` or `error` came first, otherwise at the line's
+    /// end. A line that breaks is reported at the byte that breaks it when
+    /// it is an answer by then, otherwise at its end. Each line is reported
+    /// at most once, but for an unreadable answer no request claimed
+    /// ([`LineScan::unclaimed`]), reported again at its end.
     pub(crate) fn byte(&mut self, byte: u8) -> (Option<u8>, Option<Seen>) {
         if byte == b'\n' {
-            // rmcp ends a message at every `\n`, inside a string or not.
-            let seen = (self.cut && !self.reported)
-                .then(|| match (self.refused.take(), self.message.answer()) {
-                    (Some(refusal), id) => Seen::Refused {
-                        id: id.cloned(),
-                        refusal,
-                    },
-                    (None, Some(id)) => Seen::Answer(id.clone()),
-                    (None, None) => Seen::Dropped(self.length.saturating_add(1)),
-                })
-                .or_else(|| {
-                    (!self.cut)
-                        .then(|| self.message.empty_cache_scope_answer().cloned())
-                        .flatten()
-                        .map(Seen::EmptyCacheScope)
-                });
-            // A cut line had its `\n` already.
-            let pass = (!self.cut).then_some(b'\n');
-            *self = Self::new(self.bound);
-            return (pass, seen);
+            return self.end_line();
         }
         // A UTF-8 BOM at the line's start is dropped by rmcp's codec before
         // it parses the line, so the id is read after it (F9).
-        const BOM: [u8; 3] = [0xef, 0xbb, 0xbf];
         let in_bom = self.length == self.bom && self.bom < BOM.len() && byte == BOM[self.bom];
         self.length = self.length.saturating_add(1);
+        if self.keep_head && self.head.len() < HEAD_BYTES {
+            self.head.push(byte);
+        }
+        let end_here = std::mem::take(&mut self.end_next);
+        // The JSON check reads the byte before the id scan does, so the
+        // answer the line is before its break is known as it was (#453).
+        let breaks = !self.cut && self.broken.is_none() && !self.check(byte, in_bom);
+        let answer_before = breaks.then(|| self.message.answer().cloned()).flatten();
         if in_bom {
             self.bom += 1;
         } else {
             self.message.byte(byte);
         }
         // A refused message ends the line for rmcp where it is found, as the
-        // bound does (#336).
+        // bound does (#336). A refusal at the byte that breaks the line (its
+        // nesting, which breaks both) is the refusal.
         if !self.cut
+            && self.broken.is_none()
             && let Some(refusal) = self.keys.byte(byte)
         {
             self.refused = Some(refusal.clone());
             self.cut = true;
             return (Some(b'\n'), None);
         }
-        let pass = if self.cut {
+        let pass = if self.cut || self.ended {
             None
+        } else if end_here {
+            // Just after the byte that broke it: what rmcp reads of the
+            // line is no JSON, and is within the bound, since that byte was.
+            self.ended = true;
+            Some(b'\n')
         } else if self.length.saturating_add(1) > self.bound {
             // With its `\n`, the line would pass the bound: it ends here for
             // rmcp.
@@ -452,6 +657,13 @@ impl LineScan {
         } else {
             Some(byte)
         };
+        if breaks && !self.cut {
+            self.broken = Some(answer_before.clone());
+            self.end_next = true;
+            if let Some(id) = answer_before {
+                return (pass, Some(Seen::UnreadableAnswer(id)));
+            }
+        }
         let seen = if self.cut && !self.reported && self.refused.is_none() {
             self.message.answer_so_far().cloned().map(|id| {
                 self.reported = true;
@@ -460,6 +672,63 @@ impl LineScan {
         } else {
             None
         };
+        (pass, seen)
+    }
+
+    /// Whether the line is still one JSON text, or the start of one, with
+    /// `byte`, which is part of a BOM when `in_bom`.
+    fn check(&mut self, byte: u8, in_bom: bool) -> bool {
+        if in_bom {
+            return true;
+        }
+        // A BOM begun and not ended: rmcp drops only a whole one, and
+        // serde_json reads no part of one.
+        if (1..BOM.len()).contains(&self.bom) {
+            return false;
+        }
+        self.syntax.byte(byte)
+    }
+
+    /// The line's `\n`: what passes on, and what the line was.
+    fn end_line(&mut self) -> (Option<u8>, Option<Seen>) {
+        // rmcp ends a message at every `\n`, inside a string or not.
+        let unreadable = |scan: &Self, id: Option<RequestId>| Seen::Unreadable {
+            id,
+            bytes: scan.length,
+            head: scan.head.clone(),
+        };
+        let seen = if self.cut {
+            (!self.reported).then(|| match (self.refused.take(), self.message.answer()) {
+                (Some(refusal), id) => Seen::Refused {
+                    id: id.cloned(),
+                    refusal,
+                },
+                (None, Some(id)) => Seen::Answer(id.clone()),
+                (None, None) => Seen::Dropped(self.length.saturating_add(1)),
+            })
+        } else if let Some(answer) = self.broken.take() {
+            // An answer's request was ended at the byte that broke it,
+            // unless none waited for it.
+            (answer.is_none() || self.unclaimed).then(|| unreadable(self, None))
+        } else if (1..BOM.len()).contains(&self.bom) {
+            // Part of a BOM and nothing else.
+            Some(unreadable(self, None))
+        } else if self.syntax.whole() {
+            self.message
+                .empty_cache_scope_answer()
+                .cloned()
+                .map(Seen::EmptyCacheScope)
+        } else if self.syntax.blank() {
+            // White space alone, or nothing: no message.
+            None
+        } else {
+            // Cut short: the line ended inside a value.
+            let id = self.message.answer().cloned();
+            Some(unreadable(self, id))
+        };
+        // A cut line had its `\n` already.
+        let pass = (!self.cut && !self.ended).then_some(b'\n');
+        self.reset();
         (pass, seen)
     }
 }
@@ -509,8 +778,13 @@ impl<R: AsyncRead + Unpin> AsyncRead for Lines<R> {
                     filled[kept] = byte;
                     kept += 1;
                 }
-                if let Some(seen) = seen {
-                    handle(&this.server, &this.oversized, seen);
+                if let Some(seen) = seen
+                    && !handle(&this.server, &this.oversized, seen)
+                {
+                    this.scan.unclaimed();
+                }
+                if this.oversized.warned_unreadable() {
+                    this.scan.stop_keeping_heads();
                 }
             }
             buf.set_filled(start + kept);
@@ -523,13 +797,24 @@ impl<R: AsyncRead + Unpin> AsyncRead for Lines<R> {
     }
 }
 
+/// The reader goes when the connection ends: its server exited, or the
+/// connection was closed. The lines it could not read are counted in the
+/// log (#453).
+impl<R> Drop for Lines<R> {
+    fn drop(&mut self) {
+        self.oversized.connection_ended(&self.server);
+    }
+}
+
 /// What the reader does with `bytes`, its lines bounded at `bound` bytes
 /// with their `\n`: the bytes it passes on, each answer over the bound with
 /// the index of its line, and each refused line (a repeated key, or nesting
 /// too deep: #336, F4 of the review of #339) with the index of its line and
 /// its id when it is an answer, which fails its request as an answer over
 /// the bound does. A line is reported at most once, as an answer or as a
-/// refusal. For the fuzz target (`fuzz/fuzz_targets/stdio_line_scan.rs`).
+/// refusal. Each line that is not JSON (#453) is given once too, with the
+/// id of the request it ends when one waits for it: as if one waits for
+/// every id. For the fuzz target (`fuzz/fuzz_targets/stdio_line_scan.rs`).
 pub fn scan_lines(bytes: &[u8], bound: usize) -> ScannedLines {
     let mut scan = LineScan::new(bound);
     let mut line = 0;
@@ -537,6 +822,7 @@ pub fn scan_lines(bytes: &[u8], bound: usize) -> ScannedLines {
         passed: Vec::with_capacity(bytes.len()),
         answers: Vec::new(),
         refused: Vec::new(),
+        unreadable: Vec::new(),
     };
     for &byte in bytes {
         let (pass, seen) = scan.byte(byte);
@@ -544,6 +830,8 @@ pub fn scan_lines(bytes: &[u8], bound: usize) -> ScannedLines {
         match seen {
             Some(Seen::Answer(id)) => scanned.answers.push((line, id)),
             Some(Seen::Refused { id, .. }) => scanned.refused.push((line, id)),
+            Some(Seen::UnreadableAnswer(id)) => scanned.unreadable.push((line, Some(id))),
+            Some(Seen::Unreadable { id, .. }) => scanned.unreadable.push((line, id)),
             _ => {}
         }
         if byte == b'\n' {
@@ -562,6 +850,10 @@ pub struct ScannedLines {
     pub answers: Vec<(usize, RequestId)>,
     /// Each refused line: its index, and its id when it is an answer.
     pub refused: Vec<(usize, Option<RequestId>)>,
+    /// Each line that is not JSON (#453): its index, and the id of the
+    /// request it ends, read whole before the byte that broke it with no
+    /// `method` before it; `None` for a line that is counted.
+    pub unreadable: Vec<(usize, Option<RequestId>)>,
 }
 
 /// Longest key, in its JSON form, read at the top of a message: enough for
@@ -1106,6 +1398,7 @@ mod tests {
             passed,
             answers,
             refused,
+            ..
         } = scan_lines(&stream, BOUND);
         assert!(answers.is_empty(), "{answers:?}");
         assert!(refused.is_empty(), "{refused:?}");

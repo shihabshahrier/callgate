@@ -1427,6 +1427,41 @@ const MOST_NOT_PASSED_ON_NAMED: usize = 5;
 /// when no server declares any. The words are callgate's own
 /// ([`callgate_mcp::NOT_PASSED_ON`]), never a server's. The note changes no
 /// status and asks no fix: not passing them on is the design.
+/// The note on the servers that wrote lines callgate could not read, with
+/// how many each, while `doctor` started and listed them (#453, the
+/// architect's ruling 8244720795): such a line is dropped, so the server
+/// still works and its status stays `ok`. At most
+/// [`MOST_NOT_PASSED_ON_NAMED`] are named, then how many more.
+fn unreadable_note(unreadable: &[(String, u64)]) -> Option<String> {
+    if unreadable.is_empty() {
+        return None;
+    }
+    let mut named: Vec<String> = unreadable
+        .iter()
+        .take(MOST_NOT_PASSED_ON_NAMED)
+        .map(|(name, lines)| {
+            let lines = usize::try_from(*lines).unwrap_or(usize::MAX);
+            format!("`{name}` wrote {}", count(lines, "line"))
+        })
+        .collect();
+    let rest = unreadable.len().saturating_sub(MOST_NOT_PASSED_ON_NAMED);
+    if rest > 0 {
+        named.push(format!(
+            "{rest} more {} such lines",
+            if rest == 1 {
+                "server wrote"
+            } else {
+                "servers wrote"
+            }
+        ));
+    }
+    Some(format!(
+        "{} callgate could not read (not JSON, cut short, or a byte that is not UTF-8), and \
+         dropped",
+        named.join(", ")
+    ))
+}
+
 fn not_passed_on_note(declaring: &[(String, Vec<&'static str>)]) -> Option<String> {
     if declaring.is_empty() {
         return None;
@@ -1536,6 +1571,9 @@ async fn servers_check(
     let mut held_secret = false;
     // #381: the servers that declare what callgate does not pass on.
     let mut declaring: Vec<(String, Vec<&'static str>)> = Vec::new();
+    // #453: the servers that wrote lines callgate could not read, with how
+    // many.
+    let mut unreadable: Vec<(String, u64)> = Vec::new();
     for name in &names {
         match answers.remove(name) {
             Some(Ok(Ok(answer))) => {
@@ -1592,11 +1630,15 @@ async fn servers_check(
                 if !answer.not_passed_on.is_empty() {
                     declaring.push((name.clone(), answer.not_passed_on.clone()));
                 }
+                if answer.unreadable_lines > 0 {
+                    unreadable.push((name.clone(), answer.unreadable_lines));
+                }
                 reports.push(json!({
                     "name": name, "status": "ok", "revision": revision,
                     "tools": answer.tools, "round_trip_ms": millis(answer.round_trip),
                     "quarantined": held, "listed_on_every_request": every_request,
                     "not_passed_on": answer.not_passed_on,
+                    "unreadable_lines": answer.unreadable_lines,
                 }));
             }
             Some(Ok(Err(error))) => {
@@ -1615,9 +1657,11 @@ async fn servers_check(
         reports.push(json!({"name": name, "status": "excluded", "reason": reason}));
     }
     let details = json!({"servers": reports, "timeout_ms": millis(timeout)});
-    let note = not_passed_on_note(&declaring)
+    let note = [not_passed_on_note(&declaring), unreadable_note(&unreadable)]
+        .into_iter()
+        .flatten()
         .map(|note| format!("; {note}"))
-        .unwrap_or_default();
+        .collect::<String>();
     let excluded_text = excluded
         .iter()
         .map(|(name, reason)| format!("`{name}` ({reason})"))

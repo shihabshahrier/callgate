@@ -5317,7 +5317,66 @@ pub(crate) fn dispatch_error(name: &str, error: &DispatchError) -> ModelError {
     {
         return start_timed_out(name, error.server().unwrap_or("?"), limit);
     }
+    if error.unreadable_answer() {
+        return unreadable_answer(name, error.server().unwrap_or("?"));
+    }
+    if error.code() == "timeout" && error.unreadable_lines() > 0 {
+        return timed_out_after_unreadable_lines(
+            name,
+            error.server().unwrap_or("?"),
+            error.unreadable_lines(),
+        );
+    }
     shown_error(name, error.code(), error.server(), error.message())
+}
+
+/// A call whose answer was a line callgate could not read (#453; answer 1
+/// and the rules of 8244720795): callgate's own words, with nothing of the
+/// line. The server answered, so it ran: the text says it may have acted
+/// and to check before the call is repeated, never `protocol_error`'s
+/// advice to try again, and never `timeout`'s words that it may not have
+/// happened.
+fn unreadable_answer(name: &str, server: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::ProtocolError,
+        format!("{} failed with a protocol error.", the_call(name)),
+        format!(
+            "Server `{server}` answered with a line callgate could not read (not JSON, cut \
+             short, or a byte that is not UTF-8), so its answer was dropped."
+        ),
+        "The server answered, so it ran and may have acted; check before you repeat the call.",
+    )
+    .details(json!({"server": server, "cause": "unreadable_answer"}))
+}
+
+/// A call that timed out while its server wrote `lines` lines callgate
+/// could not read and tied to no request (#453, answer 2): its answer may
+/// have been one of them. A `timeout` with no such line is [`shown_error`]'s,
+/// as it was.
+fn timed_out_after_unreadable_lines(name: &str, server: &str, lines: u64) -> ModelError {
+    let wrote = if lines == 1 {
+        "a line callgate could not read (not JSON, cut short, or a byte that is not UTF-8), \
+         which may have been its answer"
+            .to_owned()
+    } else {
+        format!(
+            "{lines} lines callgate could not read (not JSON, cut short, or a byte that is not \
+             UTF-8); its answer may have been one of them"
+        )
+    };
+    ModelError::new(
+        ErrorCode::Timeout,
+        format!(
+            "{} failed: server `{server}` did not answer in time.",
+            the_call(name)
+        ),
+        format!(
+            "Each request to a server has a time limit (`timeout` in its config). While the call \
+             waited, the server wrote {wrote}."
+        ),
+        "The call may or may not have taken effect; check before you repeat it.",
+    )
+    .details(json!({"server": server, "unreadable_lines": lines}))
 }
 
 /// A call whose server did not answer within `limit` of its start (#477,
