@@ -8643,6 +8643,83 @@ mod tests {
         assert_eq!((held.unmatched_calls, held.asked), (0, 0), "{held:?}");
     }
 
+    /// #544 with GAT-009 (8265781738 on #781): an answer decided again that
+    /// asks again leaves its call open under the runner whose decision it is,
+    /// not under the one that asked first. `srv_a`'s call asks; `srv_b`
+    /// claims the run and decides the answer, under a policy that asks. Then
+    /// one of them writes a record on a row that is no longer its own, and
+    /// what the writer keeps of its calls is dropped.
+    /// - `srv_a`: the answer to the second ask, `srv_b`'s, takes the call.
+    /// - `srv_b`, once `srv_c` has claimed the run: the second ask is gone,
+    ///   and an answer to it takes nothing.
+    ///
+    /// The mutant: the second ask kept with the runner of the first.
+    #[tokio::test]
+    async fn app_006_a_second_ask_is_kept_with_the_runner_that_decided_the_answer() {
+        for dropped in ["srv_a", "srv_b"] {
+            let store = Arc::new(MemoryStore::new());
+            let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
+            let run = "run_1";
+            let args = json!({"n": 1});
+            let record = |sequence| CallRecord::new(run, sequence, "svc.fetch", args.clone());
+            let call = || Call::new("svc.fetch", args.clone()).sequence(1);
+            let state = RunState::new(run);
+            let under = |verdict| {
+                InForce::of(Policy::new(vec![Rule::new("rule", verdict)]).expect("policy"))
+            };
+            let (asking, allowing) = (under(Verdict::Ask), under(Verdict::Allow));
+            let gate = Gate::new(journal.clone()).approvals(true);
+            assert!(store.put_suspended(&free_row(run)).await.expect("put"));
+            let claims = async |claimer: &str, now_ms| {
+                let runner = journal.claimer(run);
+                let claim = Claim {
+                    claimer: claimer.to_owned(),
+                    now_ms,
+                    ..Default::default()
+                };
+                let taken = store.take_suspended(run, "apr_1", &claim).await;
+                let held = taken.expect("claim").expect("the row").held();
+                journal.under_claim(&runner, &held);
+                runner
+            };
+            let asks = async |runner: &Claimer, call: Call| {
+                let decided = gate.check(&asking, &call, &state);
+                match journal.as_runner(runner, decided).await {
+                    Outcome::NeedsApproval(ticket) => ticket.decision().id.clone(),
+                    other => panic!("{dropped}: no ask: {other:?}"),
+                }
+            };
+
+            let a = claims("srv_a", 0).await;
+            let start = journal.run_started(RunRecord::new(run, "python"));
+            journal.as_runner(&a, start).await;
+            journal.as_runner(&a, journal.call(record(1))).await;
+            let first = asks(&a, call()).await;
+            journal.flush_run(run).await.expect("its own row");
+            let b = claims("srv_b", 1_000_000_000).await;
+            let second = asks(&b, call().answering(first)).await;
+            assert_eq!(journal.held_runs().await.asked, 1, "{dropped}");
+
+            let (loses, decides) = if dropped == "srv_a" {
+                (a.clone(), b.clone())
+            } else {
+                (b.clone(), claims("srv_c", 2_000_000_000).await)
+            };
+            journal.as_runner(&loses, journal.call(record(2))).await;
+            let kept = usize::from(dropped == "srv_a");
+            assert_eq!(journal.held_runs().await.asked, kept, "{dropped}");
+
+            let answer = call().answering(second);
+            let answer = gate.check(&allowing, &answer, &state);
+            let answered = journal.as_runner(&decides, answer).await;
+            assert_eq!(
+                matches!(answered, Outcome::Allowed(_)),
+                dropped == "srv_a",
+                "{dropped}: {answered:?}"
+            );
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn jrn_001_the_writer_keeps_no_state_for_a_run_that_ended_or_suspended() {
         // #393, criterion 4, with the architect's answers on #393: a
