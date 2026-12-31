@@ -82,6 +82,11 @@ pub(crate) enum Lookup {
 /// One server's last listing, and what it is against the lock in force.
 #[derive(Debug, Clone)]
 struct Kept {
+    /// Taken by the load at `serve`'s start and not used by a request yet
+    /// (CON-001; ruling 8249259727): it serves the first request that needs
+    /// its server, once, whatever its `ttlMs`, while still current
+    /// ([`Listings::usable`]).
+    from_load: bool,
     /// The tools listed, quarantined ones included.
     tools: Vec<Tool>,
     /// The quarantined tools, by name.
@@ -310,6 +315,24 @@ impl Listings {
     /// Whether `kept`, `server`'s listing, may still be served at `now_ms`:
     /// a clock that could be read, no earlier than the listing was taken
     /// (C6), before its expiry, and the server's epoch unchanged since.
+    /// Whether `kept` may serve a request now: fresh, or the load's
+    /// listing that no request has used yet, still current (CON-001;
+    /// ruling 8249259727): nothing made it out of date (no
+    /// `notifications/tools/list_changed` and no new connection since it was
+    /// taken) and it is not older than `[limits] listing_ttl_max`, whatever
+    /// its `ttlMs`. A request that takes it spends that one use.
+    fn usable(&self, server: &str, kept: &Kept, now_ms: Option<u64>) -> bool {
+        if self.fresh(server, kept, now_ms) {
+            return true;
+        }
+        let cap_ms = u64::try_from(self.cap.as_millis()).unwrap_or(u64::MAX);
+        kept.from_load
+            && now_ms.is_some_and(|now| {
+                kept.taken.taken_at_ms <= now && now < kept.taken.taken_at_ms.saturating_add(cap_ms)
+            })
+            && self.dispatcher.list_epoch(server).ok() == Some(kept.taken.epoch)
+    }
+
     fn fresh(&self, server: &str, kept: &Kept, now_ms: Option<u64>) -> bool {
         let Taken {
             epoch,
@@ -386,9 +409,10 @@ impl Listings {
             let mut kept = lock(&self.kept);
             let pinned = self.pins.lock();
             for ((_, server), entry) in kept.iter_mut() {
-                let taken = entry.taken;
+                let (taken, from_load) = (entry.taken, entry.from_load);
                 *entry = self.assess(server, std::mem::take(&mut entry.tools), &pinned);
                 entry.taken = taken;
+                entry.from_load = from_load;
             }
             kept.keys().cloned().collect()
         };
@@ -429,6 +453,7 @@ impl Listings {
         }
         pending.sort_by(|a, b| a.tool.cmp(&b.tool));
         Kept {
+            from_load: false,
             tools,
             quarantined,
             pending,
@@ -591,13 +616,16 @@ impl Listings {
         }
     }
 
-    /// `server`'s listing kept for `principal`, while it is fresh.
+    /// `server`'s listing kept for `principal`, while a request may use it
+    /// ([`usable`](Self::usable)); taking it spends the load's one use.
     fn fresh_kept(&self, principal: &str, server: &str) -> Option<Kept> {
         let now = self.now_ms();
-        lock(&self.kept)
-            .get(&(principal.to_owned(), server.to_owned()))
-            .filter(|entry| self.fresh(server, entry, now))
-            .cloned()
+        let mut kept = lock(&self.kept);
+        let entry = kept
+            .get_mut(&(principal.to_owned(), server.to_owned()))
+            .filter(|entry| self.usable(server, entry, now))?;
+        entry.from_load = false;
+        Some(entry.clone())
     }
 
     /// Keeps `listed`, listed for `principal` at `started`, with the
@@ -681,10 +709,14 @@ impl Listings {
         let mut fresh = BTreeMap::new();
         let mut stale = Vec::new();
         {
-            let kept = lock(&self.kept);
+            let mut kept = lock(&self.kept);
             for server in &self.servers {
-                match kept.get(&(principal.to_owned(), server.clone())) {
-                    Some(entry) if self.fresh(server, entry, now) => {
+                match kept.get_mut(&(principal.to_owned(), server.clone())) {
+                    Some(entry) if self.usable(server, entry, now) => {
+                        // The load's own pass spends no use (CON-001).
+                        if !quiet {
+                            entry.from_load = false;
+                        }
                         fresh.insert(server.clone(), entry.clone());
                     }
                     _ => stale.push(server.clone()),
@@ -796,7 +828,16 @@ impl Listings {
             };
             let outcome = match tools {
                 Ok(listed) => {
-                    let kept = self.kept_listing(principal, &server, listed, started).await;
+                    let mut kept = self.kept_listing(principal, &server, listed, started).await;
+                    // The load's listing serves the first request that needs
+                    // the server, once (CON-001; ruling 8249259727).
+                    if quiet
+                        && let Some(entry) =
+                            lock(&self.kept).get_mut(&(principal.to_owned(), server.clone()))
+                    {
+                        entry.from_load = true;
+                        kept.from_load = true;
+                    }
                     if let Some(one) = one {
                         one.kept_one();
                     }
@@ -895,12 +936,13 @@ impl Listings {
         self.refresh().await;
         {
             let now = self.now_ms();
-            let kept = lock(&self.kept);
+            let mut kept = lock(&self.kept);
             if let Some(entry) = kept
-                .get(&(principal.to_owned(), server.to_owned()))
-                .filter(|entry| self.fresh(server, entry, now))
+                .get_mut(&(principal.to_owned(), server.to_owned()))
+                .filter(|entry| self.usable(server, entry, now))
                 .filter(|entry| entry.tools.iter().any(|t| t.name == tool))
             {
+                entry.from_load = false;
                 return Ok(take(entry));
             }
         }
@@ -930,18 +972,28 @@ impl Listings {
         self.refresh().await;
         let generation = self.secrets.generation();
         let now = self.now_ms();
-        let all_fresh = {
-            let kept = lock(&self.kept);
-            self.servers.iter().all(|server| {
+        let cached = lock(&self.catalog)
+            .clone()
+            .filter(|(built, _)| *built == generation);
+        if let Some((_, catalog)) = cached {
+            let mut kept = lock(&self.kept);
+            let all_usable = self.servers.iter().all(|server| {
                 kept.get(&(LOCAL_USER.to_owned(), server.clone()))
-                    .is_some_and(|entry| self.fresh(server, entry, now))
-            })
-        };
-        if all_fresh
-            && let Some((built, catalog)) = lock(&self.catalog).clone()
-            && built == generation
-        {
-            return catalog;
+                    .is_some_and(|entry| self.usable(server, entry, now))
+            });
+            if all_usable {
+                // Each server's use of the load's listing is spent by the
+                // request that takes it, not by the load (CON-001).
+                if !quiet {
+                    for server in &self.servers {
+                        if let Some(entry) = kept.get_mut(&(LOCAL_USER.to_owned(), server.clone()))
+                        {
+                            entry.from_load = false;
+                        }
+                    }
+                }
+                return catalog;
+            }
         }
         let listed: Vec<(String, Kept)> = self
             .snapshot(LOCAL_USER, quiet)
