@@ -424,12 +424,6 @@ mod tests {
         (bench, http)
     }
 
-    /// #661, criterion 6: a script through [`Bench::execute_code`] is
-    /// type-checked before it runs, as `serve` checks it, so each
-    /// `execute_code` row of the benches times the check. A mistake at a
-    /// call site is refused with the checker's diagnostic before the script
-    /// runs (unchecked, it would run, and `svc` would answer), and
-    /// [`Bench::type_check_runs`] says that the checker answers.
     /// The `callgate-schema-worker` the nextest setup script `worker` built
     /// beside this test.
     fn built_schema_worker() -> std::path::PathBuf {
@@ -513,6 +507,12 @@ mod tests {
         );
     }
 
+    /// #661, criterion 6: a script through [`Bench::execute_code`] is
+    /// type-checked before it runs, as `serve` checks it, so each
+    /// `execute_code` row of the benches times the check. A mistake at a
+    /// call site is refused with the checker's diagnostic before the script
+    /// runs (unchecked, it would run, and `svc` would answer), and
+    /// [`Bench::type_check_runs`] says that the checker answers.
     #[tokio::test(flavor = "multi_thread")]
     async fn ben_001_661_a_bench_script_is_type_checked_before_it_runs() {
         let dir = tempfile::tempdir().expect("a directory");
