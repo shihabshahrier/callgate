@@ -1710,6 +1710,34 @@ mod tests {
         }
     }
 
+    /// CON-001, finding 1 of the reviewer's read 8250569205 (its row, as
+    /// written): two requests at once, each listing four servers that hold
+    /// their listing 2 s with `ttlMs: 0`, wait for the slowest, not the sum:
+    /// a server is listed only in its own task (8250601740).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn con_001_two_requests_at_once_wait_for_the_slowest_not_the_sum() {
+        let servers = Servers::new(
+            &["a", "b", "c", "d"],
+            r#"{"ttlMs": 0}, "list_delay_ms": 2000"#,
+            SetClock::at(NOW),
+        );
+        // Every server is running, so only its listing is timed.
+        let _ = servers.listings.list_all().await;
+        let at = std::time::Instant::now();
+        let one = async {
+            servers.listings.current().await;
+            at.elapsed()
+        };
+        let two = async {
+            servers.listings.current().await;
+            at.elapsed()
+        };
+        let (one, two) = tokio::join!(one, two);
+        servers.dispatcher.shutdown().await;
+        // One after another is 10 s; two rounds, all at once, are 4 s.
+        assert!(one.max(two) < Duration::from_secs(7), "{one:?} {two:?}");
+    }
+
     /// CON-001 (point 1 of 8250185462): a request that waited while another
     /// listing of its server was kept takes only a listing kept for its own
     /// principal since it began to wait (OQ1 on #225: listings are kept per
