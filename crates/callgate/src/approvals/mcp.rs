@@ -76,7 +76,8 @@ use tokio::task::JoinHandle;
 #[cfg(test)]
 use super::answer::CONVERSATION_TTL;
 use super::answer::{
-    AnswerForm, MAX_ANSWER_BYTES, Scope, Verdict, item_numbers, offer, offered_scopes,
+    AnswerForm, AnswerRefused, CheckRefusal, MAX_ANSWER_BYTES, Scope, Verdict, item_numbers, offer,
+    offered_scopes,
 };
 use super::ask::Approver;
 use super::{Answer, AnswerError, Found};
@@ -1490,13 +1491,9 @@ impl Approver {
                     .get("content")
                     .and_then(Value::as_object)
                     .ok_or_else(|| refused(refusal("an accepted answer has no content"), false))?;
-                let form = read_form(&row, content).map_err(refused_form)?;
-                form.check(&row, engine.grant_cap()).map_err(|why| {
-                    refused_form(FormRefused {
-                        reason: Reason::NotOffered,
-                        message: why.message().to_owned(),
-                    })
-                })?;
+                let form = read_form(&row, content).map_err(|why| refused_form(id, why))?;
+                form.check(&row, engine.grant_cap())
+                    .map_err(|why| refused_form(id, FormRefused::of_check(&why)))?;
                 match form.verdict {
                     Verdict::Approve(grants) => (Answer::Approve, grants),
                     Verdict::Deny => (Answer::Deny, Vec::new()),
@@ -2013,14 +2010,18 @@ pub(super) enum Reason {
     ItemsNotOffered,
     /// A grant's `expires` that is not a duration.
     NotADuration,
-    /// A grant the request's offer does not allow.
-    NotOffered,
+    /// A grant's `expires` longer than its scope allows (`form.check`).
+    PastCap,
+    /// Every other refusal: shared, and names no cause (8245363604). Each
+    /// is one a form's content is not known to reach; when one is given, a
+    /// `warn` line names its kind.
+    NotTaken,
 }
 
 impl Reason {
     /// Every reason, in the order of the list.
     #[cfg(test)]
-    pub(super) const ALL: [Reason; 10] = [
+    pub(super) const ALL: [Reason; 11] = [
         Reason::UnknownKey,
         Reason::KeepNotBoolean,
         Reason::NotAnAnswer,
@@ -2030,7 +2031,8 @@ impl Reason {
         Reason::ItemsNeeded,
         Reason::ItemsNotOffered,
         Reason::NotADuration,
-        Reason::NotOffered,
+        Reason::PastCap,
+        Reason::NotTaken,
     ];
 
     /// Its text.
@@ -2053,7 +2055,24 @@ impl Reason {
                  them, such as 2,5"
             }
             Reason::NotADuration => "a grant's `expires` is not a duration, such as 30m or 2h",
-            Reason::NotOffered => "the grant is not one the request offers",
+            Reason::PastCap => "`expires` is longer than the grant's `scope` allows",
+            Reason::NotTaken => "callgate cannot take this answer",
+        }
+    }
+
+    /// The reason for a refusal of `form.check`, by its kind: its own for a
+    /// kind a form's content reaches through `judge` (a row holds each), the
+    /// shared one for every other.
+    fn of_check(kind: CheckRefusal) -> Reason {
+        match kind {
+            CheckRefusal::PastCap => Reason::PastCap,
+            CheckRefusal::NotTheRequest
+            | CheckRefusal::ItemTwice
+            | CheckRefusal::NoSuchItem
+            | CheckRefusal::DidNotAsk
+            | CheckRefusal::OffersNoGrant
+            | CheckRefusal::ScopeNotOffered
+            | CheckRefusal::ConstraintsNotOffered => Reason::NotTaken,
         }
     }
 }
@@ -2064,6 +2083,8 @@ impl Reason {
 pub(super) struct FormRefused {
     pub(super) reason: Reason,
     pub(super) message: String,
+    /// For the shared reason, the fixed name of the refusal it covers.
+    pub(super) shared: Option<&'static str>,
 }
 
 impl From<Reason> for FormRefused {
@@ -2071,6 +2092,25 @@ impl From<Reason> for FormRefused {
         FormRefused {
             reason,
             message: reason.text().to_owned(),
+            shared: None,
+        }
+    }
+}
+
+impl FormRefused {
+    /// A refusal of `form.check`, as its kind says.
+    fn of_check(refused: &AnswerRefused) -> FormRefused {
+        let (reason, shared) = match refused.check_refusal() {
+            Some(kind) => match Reason::of_check(kind) {
+                Reason::NotTaken => (Reason::NotTaken, Some(kind.name())),
+                own => (own, None),
+            },
+            None => (Reason::NotTaken, Some("unnamed")),
+        };
+        FormRefused {
+            reason,
+            message: refused.message().to_owned(),
+            shared,
         }
     }
 }
@@ -2134,6 +2174,7 @@ fn read_form(row: &ApprovalRow, content: &Map<String, Value>) -> Result<AnswerFo
     let not_offered = || FormRefused {
         reason: Reason::ScopeNotOffered,
         message: format!("`scope` is not one the form offers: {}", scopes.join(", ")),
+        shared: None,
     };
     let answer = content.get("answer").and_then(Value::as_str);
     let mut value = match answer {
@@ -2195,8 +2236,9 @@ fn read_form(row: &ApprovalRow, content: &Map<String, Value>) -> Result<AnswerFo
         }
     }
     AnswerForm::from_value(&value).map_err(|refused| FormRefused {
-        reason: Reason::NotOffered,
+        reason: Reason::NotTaken,
         message: refused.message().to_owned(),
+        shared: Some("answer_form"),
     })
 }
 
@@ -2323,9 +2365,18 @@ fn refused(result: CallToolResult, invalid: bool) -> Refused {
     Refused(Box::new((result, invalid, None)))
 }
 
-/// An answer from the form that callgate read and refused, for `form`'s
-/// reason: the only refusal a 2025-era client is asked again after.
-fn refused_form(form: FormRefused) -> Refused {
+/// An answer from the form that callgate read and refused, for request
+/// `approval_id`, for `form`'s reason: the only refusal a 2025-era client is
+/// asked again after. The shared reason is given with one `warn` line that
+/// names the refusal it covers, and no value of the answer (8246220483).
+fn refused_form(approval_id: &str, form: FormRefused) -> Refused {
+    if let Some(kind) = form.shared {
+        tracing::warn!(
+            approval_id,
+            kind,
+            "an answer from the form was refused for a cause no form was expected to reach"
+        );
+    }
     Refused(Box::new((refusal(&form.message), false, Some(form.reason))))
 }
 
