@@ -194,6 +194,9 @@ webpki-root-certs = "1.0.11"
 # A TLS listener with a self-signed certificate, made in the test (`tls` of the
 # test kit; CON-001, #475). Both already in the lock through reqwest.
 aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys"] }
+# The system's CA roots, counted when an HTTP client cannot be made (CON-001,
+# #475). Already in the lock through reqwest.
+rustls-native-certs = "0.8.5"
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
 # OpenAI's o200k_base, only to check that 20 `signature` lines fit in 1,000
 # tokens (DIS-002, #23); the product never depends on a tokenizer.

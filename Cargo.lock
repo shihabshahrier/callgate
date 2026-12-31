@@ -831,6 +831,7 @@ dependencies = [
  "rmcp",
  "rstest",
  "rustix",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "sse-stream",

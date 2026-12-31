@@ -585,3 +585,60 @@ async fn con_001_without_ca_roots_an_https_proxy_is_not_trusted() {
     wrong.extend(served.no_builder_error());
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// 3c of 8242040958: the server's warning, the callback's, the exporter's
+/// and `doctor` say one and the same text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_001_without_ca_roots_every_place_says_the_same_text() {
+    const TEXT: &str = "no CA roots were found, so no `https://` host's certificate can be \
+                        checked: `SSL_CERT_FILE` is not set, `SSL_CERT_DIR` is set. Install the \
+                        system's CA certificates, or set `SSL_CERT_FILE` to a PEM file of them";
+    let listen = free_address();
+    let setup = approval_flows::Setup::new(
+        "channels = [\"callback\"]\ntimeout = \"60s\"",
+        &format!(
+            "[approvals.callback]\nurl = \"{HTTPS}/approvals\"\nlisten = \"{listen}\"\n\
+             secret = \"secret:approvals-callback\"\n\n[telemetry]\notlp_endpoint = \"{HTTPS}\"\n\n\
+             [server.far]\nurl = \"{HTTPS}/mcp\"\n"
+        ),
+    );
+    let mut env = no_roots(setup.path());
+    env.extend(
+        approval_flows::Setup::env()
+            .into_iter()
+            .map(|(name, value)| (name, value.to_owned())),
+    );
+    let mut wrong = Vec::new();
+    let served = serve(setup.path(), &env).await;
+    // In code mode the servers are listed when their tools are asked for.
+    served.call("search_tools", json!({"query": "ping"})).await;
+    for place in ["callback", "telemetry", "far"] {
+        if let Err(none) = served.line_with(&["WARN", place, TEXT]).await {
+            wrong.push(none);
+        }
+    }
+    drop(served);
+
+    let env: Vec<(&str, &str)> = env.iter().map(|(name, v)| (*name, v.as_str())).collect();
+    let run = callgate_with_env(
+        setup.path(),
+        setup.path(),
+        &env,
+        &["doctor", "--json", "--timeout", "10s"],
+    );
+    let document: Value = serde_json::from_str(&run.stdout)
+        .unwrap_or_else(|e| panic!("not JSON ({e}): {}\n{}", run.stdout, run.stderr));
+    for (check, times) in [("config", 2), ("servers", 1)] {
+        let message = document["checks"]
+            .as_array()
+            .and_then(|checks| checks.iter().find(|found| found["name"] == check))
+            .and_then(|found| found["message"].as_str())
+            .unwrap_or_default();
+        if message.matches(TEXT).count() != times {
+            wrong.push(format!(
+                "doctor's {check} check does not say it {times} times: {message:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

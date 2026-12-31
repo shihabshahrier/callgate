@@ -22,6 +22,7 @@ mod line;
 mod listing;
 mod probe;
 mod progress;
+mod roots;
 mod server;
 mod server_lists;
 mod sse;
@@ -65,6 +66,7 @@ pub use listing::{ListingLimits, MAX_MESSAGE_BYTES};
 #[doc(hidden)]
 pub use listing::{Over as ListingOver, Tally};
 pub use progress::{MAX_MESSAGE_CHARS, MAX_PER_SECOND, ProgressSink, Update};
+pub use roots::HttpClient;
 pub use server::{Configured, DEFAULT_CONCURRENCY, DEFAULT_TIMEOUT, ServerConfig};
 pub use server_lists::{Admission, Entry as ServerEntry, ServerLists, UrlEntry};
 #[doc(hidden)]
