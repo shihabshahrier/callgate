@@ -12,6 +12,14 @@
 //! id serde reads: never dropped (H11 of the Phase 2 gate, 8179914587 on
 //! #206), unless the id is longer than the scan keeps, which no id callgate
 //! sends is (`stdio_scan_keeps_id`, 8182336143 on #744).
+//!
+//! #453 (rule 1 of the architect's 8244720795): each line that does not
+//! parse is given exactly once, as the answer to the request its `id` names
+//! or as a line to count, and never also as an answer over the bound or a
+//! refusal. A whole line within the bound that is not refused is given so
+//! exactly when serde_json does not read it as JSON and it is not white
+//! space alone. The `id` it is given with is one the line holds, written as
+//! the line writes it.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -33,6 +41,7 @@ fuzz_target!(|data: &[u8]| {
         passed,
         answers: reports,
         refused,
+        unreadable,
     } = scanned;
     // What it passes on is at most the input, and each report an id.
     assert!(
@@ -61,7 +70,40 @@ fuzz_target!(|data: &[u8]| {
             "line {line} was reported as an answer and refused"
         );
     }
+    let mut last = None;
+    for (line, id) in &unreadable {
+        assert!(last < Some(*line), "line {line} was given twice as one callgate cannot read");
+        last = Some(*line);
+        assert!(
+            reports.iter().all(|(at, _)| at != line) && refused.iter().all(|(at, _)| at != line),
+            "line {line} was given as one callgate cannot read and as an answer or a refusal"
+        );
+        // Where serde writes the id back as the line wrote it (no
+        // backslash), the line holds it.
+        if let Some(id) = id
+            && !lines[*line].contains(&b'\\')
+        {
+            let written = serde_json::to_vec(id).expect("an id");
+            assert!(
+                lines[*line].windows(written.len()).any(|w| w == written),
+                "line {line} was given with an id it does not hold"
+            );
+        }
+    }
     for (index, line) in lines.iter().enumerate() {
+        // A whole line within the bound, not refused: given as one callgate
+        // cannot read exactly when serde reads no JSON in it (after one BOM,
+        // which rmcp drops) and it is not white space alone.
+        if index + 1 < lines.len()
+            && line.len() < bound
+            && refused.iter().all(|(at, _)| *at != index)
+        {
+            let read = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
+            let blank = read.iter().all(|b| matches!(b, b' ' | b'\t' | b'\r'));
+            let json = serde_json::from_slice::<Value>(read).is_ok();
+            let given = unreadable.iter().any(|(at, _)| *at == index);
+            assert_eq!(given, !blank && !json, "line {index}");
+        }
         // Whole lines only, and only where no key could be read twice or
         // differently: serde keeps the last of a repeated key, the scan the
         // first.

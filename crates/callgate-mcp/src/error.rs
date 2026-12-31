@@ -390,4 +390,33 @@ mod tests {
             format!("{}…", "2".repeat(50))
         );
     }
+
+    /// #453: an answer callgate could not read is a `protocol_error` that
+    /// says so in callgate's own words. A timeout counts the lines callgate
+    /// could not read only when there were some, and is otherwise as it was.
+    #[test]
+    fn tru_002_an_unreadable_answer_and_a_timeout_after_unreadable_lines() {
+        let error = DispatchError::unreadable("svc");
+        assert_eq!(error.code(), "protocol_error");
+        assert!(error.unreadable_answer());
+        assert_eq!(error.unreadable_lines(), 0);
+        assert!(
+            error.message().contains("a line callgate could not read"),
+            "{error}"
+        );
+        let limit = Duration::from_secs(2);
+        let plain = timed_out("svc", limit);
+        assert_eq!(
+            (plain.code(), plain.message(), plain.unreadable_lines()),
+            ("timeout", "no answer within 2000 ms", 0)
+        );
+        assert!(!plain.unreadable_answer());
+        assert_eq!(timed_out_after("svc", limit, 0), plain);
+        let counted = timed_out_after("svc", limit, 3);
+        assert_eq!(counted.unreadable_lines(), 3);
+        assert_eq!(
+            counted.message(),
+            "no answer within 2000 ms; it wrote 3 line(s) callgate could not read in that time"
+        );
+    }
 }

@@ -993,4 +993,115 @@ mod tests {
             "the finite value is kept: {written}"
         );
     }
+
+    /// #453, answer 3 of the architect's 8013890575 and rules 2 and 7 of
+    /// 8244720795: a client's line that is not JSON (text, a byte that is
+    /// not UTF-8 after a readable `id`, JSON cut short, a BOM begun and not
+    /// ended, a repeated key in a line cut short) is answered with a parse
+    /// error and no `id`, and nothing of it passes on. A line of white space
+    /// alone is no message: it passes as it came, unanswered. Nesting too
+    /// deep stays the key scan's refusal.
+    #[test]
+    fn tru_002_a_client_line_that_is_not_json_is_answered_with_a_parse_error() {
+        let not_json: [&[u8]; 5] = [
+            b"hello, callgate",
+            b"{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"ping\",\"x\":\"\xff\"}",
+            br#"{"jsonrpc":"2.0","id":12,"method":"tools/li"#,
+            b"\xef\xbb{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"ping\"}",
+            br#"{"jsonrpc":"2.0","id":14,"method":"ping","a":1,"a":2"#,
+        ];
+        for line in not_json {
+            let shown = String::from_utf8_lossy(line);
+            assert_eq!(
+                refused_line(line),
+                Some((None, Becomes::Answered(None))),
+                "{shown}"
+            );
+            assert_eq!(refuse_lines(&[line, b"\n"].concat()), b"", "{shown}");
+        }
+        for line in [&b""[..], b"   ", b"\t\r", b"\xef\xbb\xbf \t"] {
+            assert_eq!(refused_line(line), None, "{line:?}");
+            let input = [line, b"\n"].concat();
+            assert_eq!(refuse_lines(&input), input);
+        }
+        let deep = [&b"[".repeat(200)[..], &b"]".repeat(200)].concat();
+        assert!(
+            matches!(refused_line(&deep), Some((Some(Refusal::TooDeep), _))),
+            "{:?}",
+            refused_line(&deep)
+        );
+    }
+
+    /// #453, answer 3: rmcp leaves an error's `id` out when it has none, and
+    /// JSON-RPC 2.0 has a parse error's `id` `null`. The client's stdio
+    /// writer gives a `-32700` with no `id` its `"id":null`, however rmcp's
+    /// codec splits its writes; every other line, a refused request's
+    /// `-32600` with no `id` among them (#588), passes as it is.
+    #[tokio::test]
+    async fn tru_002_a_parse_error_is_written_with_a_null_id() {
+        use tokio::io::AsyncWriteExt as _;
+        let lines = concat!(
+            r#"{"jsonrpc":"2.0","error":{"code":-32700,"message":"not JSON"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","error":{"code":-32600,"message":"refused"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32700,"message":"has an id"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":4,"result":{}}"#,
+            "\n",
+        );
+        for chunk in [1, 7, 40, lines.len()] {
+            let mut writer = NullParseErrorIds::new(Vec::new());
+            for piece in lines.as_bytes().chunks(chunk) {
+                writer.write_all(piece).await.expect("write");
+            }
+            writer.flush().await.expect("flush");
+            let written = String::from_utf8(writer.inner).expect("UTF-8");
+            let expected = lines.replacen(
+                r#"{"jsonrpc":"2.0","error":{"code":-32700,"#,
+                r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"#,
+                1,
+            );
+            assert_eq!(written, expected, "chunks of {chunk}");
+        }
+    }
+
+    /// #453, rule 7 of 8244720795: a client's first line, before
+    /// `initialize`, that is not JSON gets its `-32700` with `id: null` too,
+    /// and the session goes on: the `initialize` after it reaches rmcp. The
+    /// answer is written when rmcp next asks for a message, as rmcp does
+    /// at once after each one.
+    #[tokio::test]
+    async fn tru_002_a_first_client_line_that_is_not_json_is_answered_and_the_session_goes_on() {
+        use tokio::io::AsyncReadExt as _;
+        let input: &'static [u8] = b"hello, callgate\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"c\",\"version\":\"1\"}}}\n";
+        let (output, mut written) = tokio::io::duplex(64 * 1024);
+        let mut transport = stdio(input, output);
+        let first = tokio::time::timeout(std::time::Duration::from_secs(10), transport.receive())
+            .await
+            .expect("in time")
+            .expect("a message");
+        assert!(
+            matches!(&first, rmcp::model::JsonRpcMessage::Request(request) if request.id == RequestId::Number(1)),
+            "{first:?}"
+        );
+        let end = tokio::time::timeout(std::time::Duration::from_secs(10), transport.receive())
+            .await
+            .expect("in time");
+        assert!(end.is_none(), "{end:?}");
+        drop(transport);
+        let mut out = String::new();
+        written.read_to_string(&mut out).await.expect("read");
+        let answers: Vec<serde_json::Value> = out
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("JSON"))
+            .collect();
+        assert_eq!(answers.len(), 1, "{out}");
+        assert_eq!(answers[0]["error"]["code"], -32700, "{out}");
+        assert_eq!(
+            answers[0].get("id"),
+            Some(&serde_json::Value::Null),
+            "{out}"
+        );
+    }
 }

@@ -2836,4 +2836,37 @@ mod tests {
         assert_eq!(warn["fix"], "narrow it");
         assert_eq!(Status::Skip.as_str(), "skip");
     }
+
+    /// #453, rule 8 of the architect's 8244720795: `doctor`'s `servers` line
+    /// names each server that wrote lines callgate could not read, with its
+    /// count, as a note: at most five, then how many more. None when no
+    /// server did.
+    #[test]
+    fn tru_002_doctor_notes_the_servers_that_wrote_unreadable_lines() {
+        assert_eq!(unreadable_note(&[]), None);
+        assert_eq!(
+            unreadable_note(&[("svc".into(), 1)]).as_deref(),
+            Some(
+                "`svc` wrote 1 line callgate could not read (not JSON, cut short, or a byte that \
+                 is not UTF-8), and dropped"
+            )
+        );
+        assert_eq!(
+            unreadable_note(&[("a".into(), 2), ("b".into(), 30)]).as_deref(),
+            Some(
+                "`a` wrote 2 lines, `b` wrote 30 lines callgate could not read (not JSON, cut \
+                 short, or a byte that is not UTF-8), and dropped"
+            )
+        );
+        let six: Vec<(String, u64)> = ["a", "b", "c", "d", "e", "f"]
+            .iter()
+            .map(|name| ((*name).to_owned(), 1))
+            .collect();
+        let note = unreadable_note(&six).expect("a note");
+        assert!(
+            note.contains("`e` wrote 1 line, 1 more server wrote such lines"),
+            "{note}"
+        );
+        assert!(!note.contains("`f`"), "{note}");
+    }
 }

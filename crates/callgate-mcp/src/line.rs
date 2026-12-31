@@ -1312,4 +1312,323 @@ mod tests {
             }
         }
     }
+
+    // --- a line callgate cannot read (#453) -------------------------------
+
+    /// Replaces one secret, and reports a cut-short start of it.
+    struct One(&'static str);
+
+    impl crate::LineRedactor for One {
+        fn redact(&self, line: &str) -> String {
+            line.replace(self.0, "[REDACTED:tok]")
+        }
+
+        fn partial_suffix(&self, text: &str) -> usize {
+            (1..self.0.len())
+                .rev()
+                .find(|n| text.ends_with(&self.0[..*n]))
+                .unwrap_or(0)
+        }
+    }
+
+    /// Waits until a request waits for `id` on `oversized`, for at most 10
+    /// seconds.
+    async fn waits(oversized: &Oversized, id: &RequestId) {
+        for _ in 0..10_000 {
+            if oversized
+                .waiting
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains_key(id)
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        panic!("no request waits for {id:?}");
+    }
+
+    /// What [`Lines`] passes on of `stream`, its connection's `oversized`.
+    async fn read_through(stream: &[u8], oversized: &Arc<Oversized>) -> Vec<u8> {
+        use tokio::io::AsyncReadExt as _;
+        let mut lines = Lines::new(stream, "svc", Arc::clone(oversized));
+        let mut passed = Vec::new();
+        lines.read_to_end(&mut passed).await.expect("read");
+        passed
+    }
+
+    /// #453, rule 1 of the architect's 8244720795: each line that does not
+    /// parse is accounted for exactly once. It ends the request that waits
+    /// for the `id` read whole before the byte that broke it, when no
+    /// `method` came before that byte; otherwise it is counted: a line with a
+    /// `method` before the break, one whose `id` comes after it or is not
+    /// read whole, one whose `id` nothing waits for, and one with no `id`.
+    /// What rmcp reads of each is no JSON. Rule 9: a server's own request
+    /// that breaks after its `id` and before its `method`, while a call with
+    /// the same `id` waits, ends that call.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tru_002_a_line_that_does_not_parse_ends_a_waiting_request_or_is_counted() {
+        // What, the line, the id a request waits for, and whether the line
+        // ends that request.
+        let cases: [(&str, &[u8], Option<i64>, bool); 10] = [
+            (
+                "a byte that is not UTF-8",
+                b"{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"a\":\"\xff\"}}",
+                Some(5),
+                true,
+            ),
+            (
+                "JSON cut short",
+                b"{\"jsonrpc\":\"2.0\",\"id\":6,\"result\":{\"content\":[",
+                Some(6),
+                true,
+            ),
+            (
+                "UTF-8 that is not JSON",
+                "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":pong «more»".as_bytes(),
+                Some(7),
+                true,
+            ),
+            (
+                "an error answer",
+                b"{\"jsonrpc\":\"2.0\",\"id\":8,\"error\":{\"code\":1,\"message\":\"\xc0\"}}",
+                Some(8),
+                true,
+            ),
+            (
+                "an id nothing waits for",
+                b"{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"a\":\"\xff\"}}",
+                None,
+                false,
+            ),
+            (
+                "a method before the break",
+                b"{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"x\",\"params\":{\"a\":\"\xff\"}}",
+                Some(10),
+                false,
+            ),
+            (
+                "the id after the break",
+                b"{\"jsonrpc\":\"2.0\",\"result\":{\"a\":\"\xff\"},\"id\":11}",
+                Some(11),
+                false,
+            ),
+            (
+                "an id not read whole",
+                b"{\"jsonrpc\":\"2.0\",\"result\":{},\"id\":1x}",
+                Some(1),
+                false,
+            ),
+            ("no id", b"svc: starting", None, false),
+            (
+                "a request that breaks before its method (rule 9)",
+                b"{\"jsonrpc\":\"2.0\",\"id\":12,\"params\":{\"a\":\"\xff\"},\"method\":\"m\"}",
+                Some(12),
+                true,
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (what, line, waits_for, ends) in cases {
+            let oversized = Arc::new(Oversized::default());
+            let waiter = waits_for.map(|id| {
+                let oversized = Arc::clone(&oversized);
+                tokio::spawn(async move { oversized.answered(&RequestId::Number(id)).await })
+            });
+            if let Some(id) = waits_for {
+                waits(&oversized, &RequestId::Number(id)).await;
+            }
+            let passed = read_through(&[line, b"\n"].concat(), &oversized).await;
+            let read = passed.strip_suffix(b"\n").unwrap_or(&passed);
+            if serde_json::from_slice::<Value>(read).is_ok() {
+                wrong.push(format!(
+                    "{what}: rmcp reads {:?}",
+                    String::from_utf8_lossy(read)
+                ));
+            }
+            let ended = match waiter {
+                Some(mut waiter) => {
+                    let wait = std::time::Duration::from_millis(if ends { 5_000 } else { 200 });
+                    let ended = tokio::time::timeout(wait, &mut waiter).await;
+                    waiter.abort();
+                    ended.ok().map(|joined| joined.expect("joined"))
+                }
+                None => None,
+            };
+            let counted = oversized.unreadable_lines();
+            let expected = (ends.then_some(Ended::Unreadable), u64::from(!ends));
+            if (ended.clone(), counted) != expected {
+                wrong.push(format!(
+                    "{what}: ended {ended:?} and counted {counted}, not {expected:?}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// #453: `scan_lines` gives each line that does not parse once, with the
+    /// id of the request it ends or as a line to count, never as an answer
+    /// over the bound or a refusal too. What it passes on of a line that
+    /// breaks part way ends just after the byte that broke it, so rmcp reads
+    /// no JSON in it, never a whole message with the rest cut off; every
+    /// other line passes as it came.
+    #[test]
+    fn tru_002_scan_lines_gives_each_line_that_does_not_parse_once() {
+        let lines: [&[u8]; 8] = [
+            br#"{"jsonrpc":"2.0","id":1,"result":{}}"#,
+            b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"a\":\"\xff\"}}",
+            b"log line",
+            br#"{"jsonrpc":"2.0","id":3,"result":["#,
+            b"   ",
+            br#"{"jsonrpc":"2.0","id":4,"result":{}}{"jsonrpc":"2.0","id":5,"result":{}}"#,
+            br#"{"jsonrpc":"2.0","id":6,"method":"m","params":["#,
+            br#"{"jsonrpc":"2.0","id":7,"result":{}} x"#,
+        ];
+        let mut stream = lines.join(&b'\n');
+        stream.push(b'\n');
+        let ScannedLines {
+            passed,
+            answers,
+            refused,
+            unreadable,
+        } = scan_lines(&stream, BOUND);
+        assert!(answers.is_empty(), "{answers:?}");
+        assert!(refused.is_empty(), "{refused:?}");
+        let id = RequestId::Number;
+        assert_eq!(
+            unreadable,
+            [
+                (1, Some(id(2))),
+                (2, None),
+                (3, Some(id(3))),
+                (5, Some(id(4))),
+                (6, None),
+                (7, Some(id(7))),
+            ]
+        );
+        let out: Vec<&[u8]> = passed.split(|b| *b == b'\n').collect();
+        let expected: [&[u8]; 9] = [
+            lines[0],
+            b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"a\":\"\xff",
+            b"l",
+            lines[3],
+            lines[4],
+            br#"{"jsonrpc":"2.0","id":4,"result":{}}{"#,
+            lines[6],
+            lines[7],
+            b"",
+        ];
+        assert_eq!(out, expected);
+        for (index, line) in out.iter().enumerate().take(8) {
+            let is_json = serde_json::from_slice::<Value>(line).is_ok();
+            assert_eq!(is_json, index == 0, "line {index}: {line:?}");
+        }
+    }
+
+    /// #453, rule 2 of 8244720795: a line that is empty, or white space
+    /// alone (with a BOM rmcp drops, too), is no message: nothing is
+    /// reported, so nothing is counted or logged, and it passes as it came,
+    /// for rmcp to skip.
+    #[tokio::test]
+    async fn tru_002_a_blank_line_is_no_message() {
+        let stream = b"\n   \n\t \r\n\r\n\xef\xbb\xbf\n\xef\xbb\xbf \t\n{\"jsonrpc\":\"2.0\",\"method\":\"m\"}\n";
+        let ScannedLines {
+            passed, unreadable, ..
+        } = scan_lines(stream, BOUND);
+        assert!(unreadable.is_empty(), "{unreadable:?}");
+        assert_eq!(passed, stream);
+        let oversized = Arc::new(Oversized::default());
+        assert_eq!(read_through(stream, &oversized).await, stream);
+        assert_eq!(oversized.unreadable_lines(), 0);
+        assert!(!oversized.warned_unreadable());
+    }
+
+    /// #453, rule 5 of 8244720795: fixed memory. The count saturates. A
+    /// line's first bytes are kept as it streams, at most [`HEAD_BYTES`] of
+    /// them, never the line whole; and none once its connection logged the
+    /// first line it could not read.
+    #[tokio::test]
+    async fn tru_002_the_count_saturates_and_a_line_is_never_held_whole() {
+        let oversized = Oversized::default();
+        oversized.unreadable.store(u64::MAX - 1, Ordering::Relaxed);
+        for _ in 0..2 {
+            let seen = Seen::Unreadable {
+                id: None,
+                bytes: 1,
+                head: b"x".to_vec(),
+            };
+            assert!(handle("svc", &oversized, seen));
+        }
+        assert_eq!(oversized.unreadable_lines(), u64::MAX);
+        // A long line: its report has the first bytes, and the scan never
+        // kept more of it than that.
+        let mut long = b"log ".to_vec();
+        long.extend(std::iter::repeat_n(b'.', 100_000));
+        let mut scan = LineScan::new(MAX_MESSAGE_BYTES);
+        let mut seen = Vec::new();
+        for &byte in &long {
+            seen.extend(scan.byte(byte).1);
+            assert!(
+                scan.head.capacity() <= HEAD_BYTES,
+                "{}",
+                scan.head.capacity()
+            );
+        }
+        seen.extend(scan.byte(b'\n').1);
+        match &seen[..] {
+            [
+                Seen::Unreadable {
+                    id: None,
+                    bytes,
+                    head,
+                },
+            ] => {
+                assert_eq!(*bytes, long.len());
+                assert_eq!(head[..], long[..HEAD_BYTES]);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Once its connection logged its first such line, the reader keeps
+        // no line's first bytes.
+        let oversized = Arc::new(Oversized::default());
+        let stream = b"first log\nsecond log\n";
+        let mut lines = Lines::new(&stream[..], "svc", Arc::clone(&oversized));
+        let mut passed = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut lines, &mut passed)
+            .await
+            .expect("read");
+        assert_eq!(oversized.unreadable_lines(), 2);
+        assert!(!lines.scan.keep_head);
+        assert!(lines.scan.head.is_empty());
+    }
+
+    /// #453, rule 6 of 8244720795: the first bytes of a line callgate could
+    /// not read are named as a refused key's name is: redacted with the
+    /// connection's redactor, then escaped, then cut at 64 characters with
+    /// no part of a secret at the cut, or at the bytes kept.
+    #[test]
+    fn tru_002_a_lines_first_bytes_are_named_redacted_escaped_and_cut() {
+        const SECRET: &str = "tok-CANARY-straddle-0123456789abcdef";
+        let redactor = One(SECRET);
+        let head = format!("boot token={SECRET} \x1b]0;t\x07 {}", ".".repeat(2_000));
+        let named = named_head(head.as_bytes(), 5_000, Some(&redactor));
+        assert!(!named.contains("CANARY"), "{named}");
+        assert!(named.contains("[REDACTED:tok]"), "{named}");
+        assert!(!named.contains(['\x1b', '\x07']), "{named:?}");
+        assert!(named.contains("\\u{1b}"), "{named}");
+        assert!(
+            named.ends_with('…') && named.chars().count() <= 65,
+            "{named}"
+        );
+        // A secret the 64 characters cut: no part of it is shown.
+        let at_cut = format!("{} {SECRET}", "0".repeat(50));
+        let named = named_head(at_cut.as_bytes(), at_cut.len(), Some(&redactor));
+        assert!(!named.contains("tok-"), "{named}");
+        // One the kept bytes cut, the line being longer: none of it either.
+        let kept_cut = format!("{} {}", "0".repeat(40), &SECRET[..10]);
+        let named = named_head(kept_cut.as_bytes(), 10_000, Some(&redactor));
+        assert!(!named.contains("tok-"), "{named}");
+        // A byte that is not UTF-8 is shown as U+FFFD, never raw.
+        let named = named_head(b"log \xff\xfe end", 12, None);
+        assert_eq!(named, "log \u{fffd}\u{fffd} end");
+    }
 }

@@ -8709,4 +8709,43 @@ mod tests {
             assert_eq!(calls.grant_scopes(&run), scopes, "a request naming {case}");
         }
     }
+
+    /// #453, rule 3 of the architect's 8244720795: an answer callgate could
+    /// not read is told as such, with nothing of the line; the text says the
+    /// server may have acted and to check before the call is repeated, and
+    /// never to try again, nor in `timeout`'s words that the call may not
+    /// have happened. A timeout during which such lines came says its answer
+    /// may have been one of them, and counts them in `details`.
+    #[test]
+    fn tru_002_an_unreadable_answer_says_the_server_may_have_acted() {
+        let error = unreadable_answer("svc__bomb", "svc");
+        let text = error.text();
+        assert_eq!(error.code(), ErrorCode::ProtocolError);
+        assert!(text.contains("a line callgate could not read"), "{text}");
+        assert!(
+            text.contains("may have acted") && text.contains("check before you repeat"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("try again") && !text.contains("may or may not have taken effect"),
+            "{text}"
+        );
+        assert_eq!(
+            error.details_value(),
+            Some(&json!({"server": "svc", "cause": "unreadable_answer"}))
+        );
+        for (lines, says) in [
+            (1, "a line callgate could not read"),
+            (3, "3 lines callgate could not read"),
+        ] {
+            let error = timed_out_after_unreadable_lines("svc__bomb", "svc", lines);
+            assert_eq!(error.code(), ErrorCode::Timeout);
+            assert!(error.text().contains(says), "{}", error.text());
+            assert!(error.text().contains("may have been"), "{}", error.text());
+            assert_eq!(
+                error.details_value(),
+                Some(&json!({"server": "svc", "unreadable_lines": lines}))
+            );
+        }
+    }
 }

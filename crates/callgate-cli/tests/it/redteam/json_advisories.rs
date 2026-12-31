@@ -929,3 +929,42 @@ async fn tru_002_protocol_a_client_line_that_is_not_json_gets_a_parse_error_with
         .collect();
     assert_eq!(sent, [json!({})], "svc got a call it should not have");
 }
+
+#[test]
+fn tru_002_protocol_doctors_text_names_a_server_that_wrote_unreadable_lines() {
+    // #453, rule 8 of the architect's 8244720795 (builder 3's row, since the
+    // wording is): `doctor`'s `servers` line names a server that wrote lines
+    // callgate could not read, with its count, as a note, and nothing of the
+    // lines. The check stays `ok`: the server works.
+    let (project, _scripts) = raw_project_with(
+        &Writes {
+            before_initialize: b"boot-log: svc starting\nsecond-log: svc ready\n".to_vec(),
+            ..Writes::default()
+        },
+        "10s",
+    );
+    let run = crate::support::callgate_with_env(
+        project.dir(),
+        project.dir(),
+        &[],
+        &["doctor", "--json", "--timeout", "10s"],
+    );
+    let document: Value = serde_json::from_str(&run.stdout)
+        .unwrap_or_else(|e| panic!("not JSON ({e}): {}\n{}", run.stdout, run.stderr));
+    let check = document["checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|check| check["name"] == "servers")
+        .unwrap_or_else(|| panic!("no `servers` check: {document}"));
+    assert_eq!(check["status"], "ok", "{check}");
+    let message = check["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("`svc` wrote 2 lines callgate could not read"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("boot-log") && !message.contains("svc ready"),
+        "{message}"
+    );
+}
