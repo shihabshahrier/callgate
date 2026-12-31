@@ -58,6 +58,10 @@ mod listing_caps;
 mod message_bound;
 mod meta_tools;
 mod model_errors;
+// A machine with no CA roots (CON-001, #475). macOS keeps its roots in the
+// system, where no variable takes them away.
+#[cfg(target_os = "linux")]
+mod no_ca_roots;
 mod numeric_secrets;
 mod observed_types;
 mod open_schemas;
