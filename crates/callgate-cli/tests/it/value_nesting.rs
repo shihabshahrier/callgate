@@ -12,6 +12,9 @@
 //! "nested `n` levels" here is `n` arrays and objects, one inside the
 //! other, around a scalar: `[[0]]` is nested 2 levels.
 //!
+//! The same holds for arguments in an `asyncio.gather`, whose `calls`
+//! message wraps each in 4 levels.
+//!
 //! A result at the limit reaches the script whole, and one level over is an
 //! error of that call that the script catches, after which the run makes
 //! its later calls and finishes. Arguments at the limit reach the server,
@@ -380,6 +383,59 @@ async fn exe_001_arguments_one_level_over_are_caught_by_the_script() {
     assert!(
         text.contains("caught:"),
         "the script caught no TypeError: {text}"
+    );
+    assert!(!text.contains("MARK-SENT"), "{text}");
+    assert!(
+        text.contains("pong") && text.contains("finished"),
+        "the run did not go on after the error: {text}"
+    );
+    assert!(setup.calls_to("take").is_empty(), "the server got the call");
+    assert_eq!(setup.calls_to("ping").len(), 1, "{text}");
+    session.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_001_in_a_gather_arguments_at_the_limit_are_sent() {
+    // A batch (`calls`) wraps each argument in 4 levels, the deepest
+    // wrapping: at the limit its message is at the protocol's 64.
+    let setup = Setup::new();
+    let session = setup.serve().await;
+    let code = format!(
+        "import asyncio\n{}print(await asyncio.gather(svc.take(v=v), svc.ping()))\n",
+        build(VALUE_LIMIT)
+    );
+    let text = session.runs_on_the_same_worker(&code).await;
+    assert!(text.contains("taken") && text.contains("pong"), "{text}");
+    let calls = setup.calls_to("take");
+    assert_eq!(calls.len(), 1, "{text}");
+    let sent = calls[0].arguments.as_ref().expect("arguments");
+    assert_eq!(
+        depth(&sent["v"]),
+        VALUE_LIMIT,
+        "the server did not get the whole value"
+    );
+    assert_eq!(setup.calls_to("ping").len(), 1, "{text}");
+    session.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_001_in_a_gather_arguments_one_level_over_are_caught_by_the_script() {
+    let setup = Setup::new();
+    let session = setup.serve().await;
+    let code = format!(
+        "import asyncio\n{}try:\n    await asyncio.gather(svc.take(v=v), svc.take(v=v))\n    \
+         print('MARK-SENT')\nexcept TypeError as e:\n    print('caught:', e)\n\
+         print(svc.ping())\nprint('finished')\n",
+        build(VALUE_LIMIT + 1)
+    );
+    let text = session.runs_on_the_same_worker(&code).await;
+    let caught = text
+        .lines()
+        .find(|line| line.contains("caught:"))
+        .unwrap_or_else(|| panic!("the script caught no TypeError: {text}"));
+    assert!(
+        caught.contains(&VALUE_LIMIT.to_string()),
+        "the error does not give the limit, {VALUE_LIMIT}: {caught}"
     );
     assert!(!text.contains("MARK-SENT"), "{text}");
     assert!(
