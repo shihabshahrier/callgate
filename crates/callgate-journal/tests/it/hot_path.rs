@@ -37,6 +37,19 @@ impl HeldStore {
 
 #[async_trait]
 impl Store for HeldStore {
+    /// It keeps no suspended runs.
+    async fn append_held(
+        &self,
+        _run_id: &str,
+        _entries: &[callgate_journal::Entry],
+        _results: &[callgate_journal::SealedResult],
+        _own: &callgate_journal::OwnRow,
+    ) -> Result<bool, callgate_journal::StoreError> {
+        Err(callgate_journal::StoreError::new(
+            "this store keeps no suspended runs",
+        ))
+    }
+
     async fn append(&self, entries: &[Entry]) -> Result<(), StoreError> {
         self.entered.notify_one();
         let _permit = self.gate.acquire().await.expect("semaphore");
@@ -222,6 +235,19 @@ struct SlowStore {
 
 #[async_trait]
 impl Store for SlowStore {
+    /// It keeps no suspended runs.
+    async fn append_held(
+        &self,
+        _run_id: &str,
+        _entries: &[callgate_journal::Entry],
+        _results: &[callgate_journal::SealedResult],
+        _own: &callgate_journal::OwnRow,
+    ) -> Result<bool, callgate_journal::StoreError> {
+        Err(callgate_journal::StoreError::new(
+            "this store keeps no suspended runs",
+        ))
+    }
+
     async fn append(&self, entries: &[Entry]) -> Result<(), StoreError> {
         tokio::time::sleep(Duration::from_millis(1)).await;
         self.inner.append(entries).await

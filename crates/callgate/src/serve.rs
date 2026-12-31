@@ -1562,9 +1562,9 @@ impl callgate_journal::Store for ReadsFail {
         run_id: &str,
         entries: &[callgate_journal::Entry],
         results: &[callgate_journal::SealedResult],
-        held: &callgate_journal::Held,
+        own: &callgate_journal::OwnRow,
     ) -> Result<bool, callgate_journal::StoreError> {
-        self.inner.append_held(run_id, entries, results, held).await
+        self.inner.append_held(run_id, entries, results, own).await
     }
 
     async fn sealed_result(
@@ -1624,10 +1624,10 @@ impl callgate_journal::Store for SlowJournal {
         run_id: &str,
         entries: &[callgate_journal::Entry],
         results: &[callgate_journal::SealedResult],
-        held: &callgate_journal::Held,
+        own: &callgate_journal::OwnRow,
     ) -> Result<bool, callgate_journal::StoreError> {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        self.0.append_held(run_id, entries, results, held).await
+        self.0.append_held(run_id, entries, results, own).await
     }
 
     async fn sealed_result(
