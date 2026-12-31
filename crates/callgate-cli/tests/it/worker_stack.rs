@@ -108,6 +108,22 @@ impl Svc {
         Svc::Stdio(StdioMock::new(&scenario))
     }
 
+    /// A stdio `svc` that holds each listing `ms` before it answers it
+    /// (CON-001, #485).
+    fn stdio_holding_listings(ms: u64) -> Svc {
+        let scenario = Scenario::from_json(
+            &json!({
+                "name": "svc",
+                "tools": tools(),
+                "responses": {"ping": {"text": "pong"}, "refund": {"text": "refunded"}},
+                "list_delay_ms": ms
+            })
+            .to_string(),
+        )
+        .expect("a valid scenario");
+        Svc::Stdio(StdioMock::new(&scenario))
+    }
+
     async fn http() -> Svc {
         let server = MockServer::builder("svc")
             .tools_from_json(tools())
@@ -533,6 +549,57 @@ async fn app_006_783_a_resume_by_replay_runs_on_half_the_worker_stack() {
     stop(child, client).await;
     ran(&resumed, &run);
     assert_eq!(setup.made(), (1, 1), "the ping was sent again");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_001_786_a_resume_that_meets_the_load_in_flight_runs_on_half_the_worker_stack() {
+    // CON-001 (#485): the row above, with the load at `serve`'s start in
+    // flight when the resume comes. `svc` holds each listing 3 s; the
+    // resume is sent once `svc` has the second `serve`'s first listing
+    // request, the load's, and before it could answer it (by order: the
+    // send against that arrival plus the hold). The resumed run's call
+    // waits for the load's listing of `svc` and takes it, from the deepest
+    // point of that path, on half the worker stack: `svc` is listed once by
+    // the second `serve`.
+    const HOLD_MS: u64 = 3_000;
+    let setup = Setup::new(Svc::stdio_holding_listings(HOLD_MS), TERMINAL);
+    let run = approved_after_a_restart(&setup, SCRIPT).await;
+    let Svc::Stdio(mock) = &setup.svc else {
+        unreachable!("a stdio svc")
+    };
+    let arrivals = || -> Vec<u64> {
+        mock.requests()
+            .iter()
+            .filter(|r| r.method == "tools/list")
+            .map(|r| r.received_unix_ms.expect("its arrival"))
+            .collect()
+    };
+    let before = arrivals().len();
+    let (child, client) = setup.serve(&on_half_the_stack()).await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while arrivals().len() == before && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let sent = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after 1970")
+        .as_millis();
+    let resumed = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    let listed = arrivals();
+    stop(child, client).await;
+    let load = *listed.get(before).expect("the load did not list svc");
+    assert!(
+        u64::try_from(sent).expect("ms") < load + HOLD_MS,
+        "the resume was sent after the load's listing could be answered"
+    );
+    ran(&resumed, &run);
+    assert_eq!(setup.made(), (1, 1), "the ping was sent again");
+    assert_eq!(
+        listed.len() - before,
+        1,
+        "the second serve listed svc other than once: the resumed call did not take the \
+         load's listing"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
