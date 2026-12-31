@@ -1115,12 +1115,13 @@ impl Listings {
             let kept = self.relist(LOCAL_USER, server).await?;
             return Ok(found_in(&kept, tool).unwrap_or(Lookup::NotListed));
         };
-        let mut last = ends.last.subscribe();
-        let came = ends.begun.load(std::sync::atomic::Ordering::SeqCst);
         self.refresh().await;
+        let (mut last, came, mut found) = self.look(ends, server, tool);
         loop {
-            if let Some(epoch) = self.dispatcher.live_epoch(server).await
-                && let Some(found) = self.kept_tool(server, tool, Some(epoch))
+            // It is current while the next request would use the connection it
+            // was listed on.
+            if let Some((epoch, found)) = found.take()
+                && self.dispatcher.live_epoch(server).await == Some(epoch)
             {
                 return Ok(found);
             }
@@ -1129,10 +1130,11 @@ impl Listings {
                 _ = last.changed() => {
                     let end = last.borrow_and_update().clone();
                     let after = end.number > came;
+                    found = self.kept_tool(server, tool);
                     match end.error {
                         Some(error) if after || end.for_check => return Err(error),
                         None if after => {
-                            if let Some(found) = self.kept_tool(server, tool, None) {
+                            if let Some((_, found)) = found {
                                 return Ok(found);
                             }
                         }
@@ -1142,23 +1144,49 @@ impl Listings {
                 }
                 turn = turn.lock() => turn,
             };
-            // A listing that ended just before its guard was let go.
+            // A listing that ended just before its guard was let go: told, or
+            // kept by a call that was dropped before it could tell.
             if last.has_changed().unwrap_or(false) {
                 continue;
+            }
+            if let Some((epoch, found)) = self.kept_tool(server, tool)
+                && self.dispatcher.live_epoch(server).await == Some(epoch)
+            {
+                return Ok(found);
             }
             let kept = crate::stack::boxed(|| self.list_held(LOCAL_USER, server, true)).await?;
             return Ok(found_in(&kept, tool).unwrap_or(Lookup::NotListed));
         }
     }
 
-    /// Tool `tool` in the listing kept of `server`, if one is, and, with
-    /// `epoch`, if it began at that epoch.
-    fn kept_tool(&self, server: &str, tool: &str, epoch: Option<u64>) -> Option<Lookup> {
+    /// What a check of `server`'s tool `tool` finds as it comes, all read
+    /// under `kept`'s lock, so that no listing can end between the look and
+    /// the wait after it unseen (rule 1 of 8255847934 on #786): the ends told
+    /// from now on, how many listings had begun, and the tool as kept.
+    fn look(
+        &self,
+        ends: &Ends,
+        server: &str,
+        tool: &str,
+    ) -> (
+        tokio::sync::watch::Receiver<End>,
+        u64,
+        Option<(u64, Lookup)>,
+    ) {
         let kept = lock(&self.kept);
-        let entry = kept
-            .get(&(LOCAL_USER.to_owned(), server.to_owned()))
-            .filter(|entry| epoch.is_none_or(|epoch| entry.taken.epoch == epoch))?;
-        Some(found_in(entry, tool).unwrap_or(Lookup::NotListed))
+        let begun = ends.begun.load(std::sync::atomic::Ordering::SeqCst);
+        (
+            ends.last.subscribe(),
+            begun,
+            kept_tool_in(&kept, server, tool),
+        )
+    }
+
+    /// Tool `tool` in the listing kept of `server`, if one is, and the epoch
+    /// that listing began at. A wait that began at a [`look`](Self::look)
+    /// goes on: what is told since then is still to be read.
+    fn kept_tool(&self, server: &str, tool: &str) -> Option<(u64, Lookup)> {
+        kept_tool_in(&lock(&self.kept), server, tool)
     }
 
     /// Gives `run` the listing of `server` kept since its own, if there is
@@ -1214,6 +1242,14 @@ impl Listings {
         lock(&run.servers).insert(server.to_owned(), kept);
         Ok(found)
     }
+}
+
+/// Tool `tool` in the listing `kept` has of `server`, and the epoch that
+/// listing began at.
+fn kept_tool_in(kept: &BTreeMap<Key, Kept>, server: &str, tool: &str) -> Option<(u64, Lookup)> {
+    let entry = kept.get(&(LOCAL_USER.to_owned(), server.to_owned()))?;
+    let found = found_in(entry, tool).unwrap_or(Lookup::NotListed);
+    Some((entry.taken.epoch, found))
 }
 
 /// Tool `tool` in `kept`, with its quarantine as kept with it.
@@ -1716,6 +1752,141 @@ mod tests {
         servers.dispatcher.shutdown().await;
         assert!(lookup.is_err(), "{lookup:?}");
         check.expect("the check");
+    }
+
+    /// Pins the mocks' tool `t` as server `svc` lists it, so it is offered.
+    fn pin_t(servers: &Servers) {
+        let t = serde_json::json!({"name": "t", "inputSchema": {"type": "object"}});
+        let t: Tool = serde_json::from_value(t).expect("a tool");
+        servers.write_lock(&[("svc.t", &t)]);
+    }
+
+    /// The epoch of the listing a check found its tool in.
+    fn epoch_of(found: Result<Lookup, DispatchError>) -> u64 {
+        match found {
+            Ok(Lookup::Offered(_, epoch)) => epoch,
+            Ok(Lookup::Quarantined(_) | Lookup::NotListed) => panic!("not offered: {found:?}"),
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    /// CON-005 (the ruling 8254491410 on #791): a check that comes once a
+    /// listing was made at the epoch now uses it, though its `ttlMs` is 0.
+    /// Once that connection is gone the epoch is the same, and the check
+    /// lists the server on a new one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn con_005_a_late_check_uses_the_listing_of_its_connection_only() {
+        let servers = Servers::new(&["svc"], r#"{"ttlMs": 0}"#, SetClock::at(NOW));
+        pin_t(&servers);
+        let looked = epoch_of(servers.listings.lookup("svc", "t").await);
+        let late = epoch_of(servers.listings.relisted("svc", "t").await);
+        let listed = servers.listed(0);
+        servers.mocks[0].kill(servers.mocks[0].pids()[0]);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while servers.dispatcher.live_epoch("svc").await.is_some() {
+            assert!(std::time::Instant::now() < deadline, "still connected");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let anew = epoch_of(servers.listings.relisted("svc", "t").await);
+        let now = servers.dispatcher.live_epoch("svc").await;
+        let after = servers.listed(0);
+        servers.dispatcher.shutdown().await;
+        assert_eq!((late, listed), (looked, 1), "the check listed the server");
+        assert_eq!((Some(anew), after), (now, 2));
+    }
+
+    /// CON-005 (rule 1 of 8255847934 on #786, on the check of #791): one
+    /// check through each gap between a look and a wait. It has looked and
+    /// waits for its turn; then a listing ends in one of these ways, all of
+    /// it before the check runs again. None of them makes it list the server.
+    #[tokio::test]
+    async fn con_005_a_check_misses_no_listing_between_its_look_and_its_turn() {
+        for ended in ["kept and told", "kept by a call then dropped", "failed"] {
+            let servers = Servers::new(&["svc"], r#"{"ttlMs": 0}"#, SetClock::at(NOW));
+            pin_t(&servers);
+            let listings = &servers.listings;
+            // Connected, with nothing kept.
+            servers.dispatcher.connected_epoch("svc").await.expect("up");
+            let turn = listings.listing["svc"].lock().await;
+            let mut check = Box::pin(listings.relisted("svc", "t"));
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(check.as_mut().poll(&mut context).is_pending(), "{ended}");
+
+            let number = listings.ends["svc"].begin();
+            let failure = DispatchError::stopping("svc");
+            if ended == "failed" {
+                listings.ends["svc"].tell(number, true, Some(failure.clone()));
+            } else {
+                let listed = servers.dispatcher.listing("svc").await.expect("listed");
+                listings.kept_listing(LOCAL_USER, "svc", listed, 0).await;
+                if ended == "kept and told" {
+                    listings.ends["svc"].tell(number, true, None);
+                }
+            }
+            let before = servers.listed(0);
+            drop(turn);
+            let found = check.await;
+            let after = servers.listed(0);
+            servers.dispatcher.shutdown().await;
+            assert_eq!(after, before, "{ended}: the check listed the server");
+            if ended == "failed" {
+                assert_eq!(found.err(), Some(failure));
+            } else {
+                epoch_of(found);
+            }
+        }
+    }
+
+    /// CON-005 (the same rule): the third gap. A check finds a listing of a
+    /// connection that is gone, and waits to learn so while another check
+    /// starts the server. That start fails: it is this check's failure too,
+    /// and the server is not started once more for it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn con_005_a_check_that_waited_on_a_failed_start_shares_the_failure() {
+        let mut servers = Servers::new(&["svc"], r#"{"ttlMs": 0}"#, SetClock::at(NOW));
+        pin_t(&servers);
+        let starts = servers.dir.path().join("starts");
+        let started = || std::fs::read_to_string(&starts).map_or(0, |text| text.lines().count());
+        // The first start serves; each later one ends after a second.
+        let script =
+            r#"f=$0; echo x >> "$f"; [ "$(wc -l < "$f")" -eq 1 ] && exec "$@"; sleep 1; exit 1"#;
+        let mut args = vec![
+            "-c".to_owned(),
+            script.to_owned(),
+            starts.display().to_string(),
+            servers.mocks[0].program().display().to_string(),
+        ];
+        args.extend(servers.mocks[0].args());
+        servers.dispatcher = Arc::new(
+            Dispatcher::new(vec![
+                callgate_mcp::ServerConfig::stdio("svc", "/bin/sh").args(args),
+            ])
+            .expect("dispatcher"),
+        );
+        Arc::get_mut(&mut servers.listings)
+            .expect("one owner")
+            .dispatcher = servers.dispatcher.clone();
+        epoch_of(servers.listings.lookup("svc", "t").await);
+        servers.mocks[0].kill(servers.mocks[0].pids()[0]);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while servers.dispatcher.live_epoch("svc").await.is_some() {
+            assert!(std::time::Instant::now() < deadline, "still connected");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let first = servers.listings.relisted("svc", "t");
+        let second = async {
+            while started() < 2 {
+                assert!(std::time::Instant::now() < deadline, "not started again");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            servers.listings.relisted("svc", "t").await
+        };
+        let (first, second) = tokio::join!(first, second);
+        servers.dispatcher.shutdown().await;
+        assert!(first.is_err(), "{first:?}");
+        assert_eq!(second.err(), first.err());
+        assert_eq!(started(), 2, "the second check started the server again");
     }
 
     /// C1 on #275: two requests that list the same stale servers at once
