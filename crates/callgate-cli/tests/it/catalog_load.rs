@@ -45,6 +45,9 @@ enum Start {
     /// A shell wrapper that leaves `sleep <marker>` behind, then becomes
     /// the mock.
     LeavesSleep(String),
+    /// The same, with SIGTERM ignored by the wrapper and what it leaves
+    /// (#485, finding 2 of 8250569205): only a SIGKILL ends them.
+    LeavesSleepIgnoringTerm(String),
     /// A shell wrapper that fails (exit 3) until the file of that name
     /// exists in the setup's directory, then becomes the mock: a server
     /// that cannot start until it is fixed.
@@ -114,6 +117,9 @@ impl Setup {
                 Start::LeavesSleep(marker) => {
                     Some(format!("sleep {marker} < /dev/null > /dev/null 2>&1 &"))
                 }
+                Start::LeavesSleepIgnoringTerm(marker) => Some(format!(
+                    "trap '' TERM\nsleep {marker} < /dev/null > /dev/null 2>&1 &"
+                )),
                 Start::NeedsFile(file) => Some(format!(
                     "[ -f '{}' ] || exit 3",
                     dir.path().join(file).display()
@@ -777,4 +783,109 @@ fn con_001_check_takes_servers_load_start_or_first_use() {
         assert_invalid(&result, "callgate.toml", Some(4));
         assert_mentions(&result.stderr, &["load"]);
     }
+}
+
+/// `serve --stdio` with `env`, spawned with no handshake: a start held
+/// before it answers anything. Its stderr goes to `serve.stderr`.
+fn spawn_serve(setup: &Setup, env: &[(&str, &str)]) -> Child {
+    let dir = setup.path();
+    Command::new(env!("CARGO_BIN_EXE_callgate"))
+        .args(["serve", "--stdio"])
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", dir)
+        .env("TMPDIR", dir)
+        .env("XDG_CONFIG_HOME", dir.join(".config"))
+        .env("XDG_DATA_HOME", dir.join(".local/share"))
+        .envs(env.iter().copied())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(std::fs::File::create(dir.join("serve.stderr")).expect("stderr file"))
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start callgate serve")
+}
+
+#[rstest::rstest]
+#[case::the_sweeps_limit("the_sweeps_limit", false)]
+#[case::the_sweeps_limit_with_term_ignored("the_sweeps_limit", true)]
+#[case::sigterm("sigterm", false)]
+#[case::sigterm_with_term_ignored("sigterm", true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_001_a_start_that_ends_at_the_sweep_leaves_no_server(
+    #[case] how: &str,
+    #[case] ignores_term: bool,
+) {
+    // Finding 2 of the reviewer's read 8250569205, ruled in 8250601740:
+    // criterion 6, no orphan, for a start that ends early. `load = "start"`
+    // and the start held at its last step, the sweep; it ends there by the
+    // sweep's limit (exit 1) or by SIGTERM. One server, behind a wrapper
+    // that leaves `sleep <marker>` behind (and, in two cases, ignores
+    // SIGTERM with it), holding its listing a minute. If anything started
+    // it, it is given 5 s to show; then the start ends, and 6 s after
+    // `serve` has ended nothing of the server is left.
+    let mark = marker(40 + u32::from(how == "sigterm") * 2 + u32::from(ignores_term));
+    let start = if ignores_term {
+        Start::LeavesSleepIgnoringTerm(mark.clone())
+    } else {
+        Start::LeavesSleep(mark.clone())
+    };
+    let setup = Setup::new(
+        "code",
+        vec![Spec {
+            name: "s1",
+            list_delay_ms: Some(60_000),
+            start,
+        }],
+        "",
+        "",
+    );
+    let held = setup.path().join("held");
+    let held_text = held.display().to_string();
+    let mut env = vec![
+        ("CALLGATE_TEST_START_HOLD", "sweep"),
+        ("CALLGATE_TEST_START_HELD", held_text.as_str()),
+    ];
+    if how == "the_sweeps_limit" {
+        env.push(("CALLGATE_TEST_START_HOLD_MS", "60000"));
+        env.push(("CALLGATE_TEST_START_LIMIT_MS", "8000"));
+    }
+    let mut child = spawn_serve(&setup, &env);
+    let deadline = Instant::now() + LOAD_LIMIT;
+    while !held.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the start was not held at the sweep: {}",
+            setup.stderr()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let seen = Instant::now() + Duration::from_secs(5);
+    while !running(&format!("sleep {mark}")) && Instant::now() < seen {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if how == "sigterm" {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &child.id().expect("pid").to_string()])
+            .status();
+    }
+    let status = tokio::time::timeout(Duration::from_secs(60), child.wait())
+        .await
+        .map(|waited| waited.expect("wait"));
+    let mut left = left_after(&format!("sleep {mark}"), Duration::from_secs(6));
+    for (name, mock) in &setup.mocks {
+        let pattern = mock.scenario_path().display().to_string();
+        let pids = left_after(&pattern, Duration::from_secs(3));
+        left.extend(pids.into_iter().map(|pid| format!("{name}: {pid}")));
+    }
+    assert!(
+        status.is_ok(),
+        "serve did not end ({how}): {}",
+        setup.stderr()
+    );
+    assert!(
+        left.is_empty(),
+        "left after a start ended at the sweep ({how}, ignoring SIGTERM: {ignores_term}): {left:?}"
+    );
 }
