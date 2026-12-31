@@ -244,9 +244,21 @@ impl LoadedSecrets {
     /// has loaded its secrets: one `warn` event that holds the first of them
     /// in its message, in a `%` field and in a `?` field, which the log
     /// writer must redact whatever it escapes.
+    ///
+    /// With `CALLGATE_TEST_LOG=numbers` (#774), one for each way a number
+    /// reaches a field: the first secret, all digits, as an unsigned, a
+    /// signed and a floating-point number, in an array and an object that a
+    /// `?` and a `%` field print, and as a string field and a `%` field that
+    /// are wholly a number. Each stands beside a value of its kind that
+    /// holds no secret, and a boolean.
     pub(crate) fn test_log_after_loading(&self) {
         #[cfg(feature = "test-hooks")]
-        if std::env::var_os("CALLGATE_TEST_LOG").is_some_and(|hook| hook == "after_secrets") {
+        let hook = std::env::var_os("CALLGATE_TEST_LOG");
+        #[cfg(feature = "test-hooks")]
+        if hook
+            .as_ref()
+            .is_some_and(|hook| hook == "after_secrets" || hook == "numbers")
+        {
             let first = {
                 let inner = self.lock();
                 inner
@@ -256,6 +268,45 @@ impl LoadedSecrets {
                     .map(|(_, value)| value.expose_secret().to_owned())
             };
             if let Some(value) = first {
+                if hook.is_some_and(|hook| hook == "numbers") {
+                    const WHAT: &str = "CALLGATE_TEST_LOG numbers:";
+                    let unsigned: u64 = value.parse().expect("an all-digit secret");
+                    let signed: i64 = format!("-{value}").parse().expect("in range");
+                    let floating: f64 = value.parse().expect("an all-digit secret");
+                    tracing::warn!(
+                        held = unsigned,
+                        other = 7_u64,
+                        flag = true,
+                        "{WHAT} unsigned"
+                    );
+                    tracing::warn!(held = signed, other = -7_i64, flag = true, "{WHAT} signed");
+                    tracing::warn!(
+                        held = floating,
+                        other = 1.5_f64,
+                        flag = true,
+                        "{WHAT} floating"
+                    );
+                    tracing::warn!(
+                        held = ?[unsigned],
+                        other = ?[7_u64],
+                        flag = true,
+                        "{WHAT} array"
+                    );
+                    tracing::warn!(
+                        held = %format!("{{\"n\":{unsigned}}}"),
+                        other = %"{\"n\":7}",
+                        flag = true,
+                        "{WHAT} object"
+                    );
+                    tracing::warn!(
+                        held = unsigned.to_string().as_str(),
+                        other = "7",
+                        flag = true,
+                        "{WHAT} string"
+                    );
+                    tracing::warn!(held = %unsigned, other = %7, flag = true, "{WHAT} shown");
+                    return;
+                }
                 tracing::warn!(
                     shown = %value,
                     debugged = ?value,
