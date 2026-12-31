@@ -3,9 +3,10 @@
 //! replay, a plan's retry) polls the whole run on the request's worker
 //! thread, and so does a direct call. A server can start from there: a
 //! lookup that lists it lists it on the request's stack (a direct call
-//! before any listing, a run's call to a tool its listing lacks), and so
-//! does a call whose connection is gone with the listing still kept; rmcp
-//! runs the handshake in the task that asks for the connection. Each row here
+//! before any listing, a run's call after its server said its tools
+//! changed, a resumed run's call to a tool its listing lacks), and so does
+//! a call whose connection is gone with the listing still kept; rmcp runs
+//! the handshake in the task that asks for the connection. Each row here
 //! starts `serve` with the test hook `CALLGATE_TEST_WORKER_STACK` at half
 //! of the stack `serve` sets ([`HALF_WORKER_STACK`]), so a path that grows
 //! past half turns its row red, here, rather than aborting `serve` for a
@@ -228,7 +229,7 @@ impl Setup {
             .env("XDG_DATA_HOME", dir.join(".local/share"))
             .envs(crate::approval_flows::Setup::env())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .kill_on_drop(true);
         command
     }
@@ -557,6 +558,74 @@ async fn con_003_783_a_joined_runs_first_call_starts_a_stdio_server_on_half_the_
     ran(&joined, &run);
     assert_eq!(setup.made(), (1, 1));
     assert_eq!(mock.pids().len(), 2, "svc was not started again");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_003_783_a_joined_runs_lookup_starts_its_stopped_stdio_server_on_half_the_worker_stack()
+{
+    // A joined run's own lookup starts a server (8254778523 on #789). `svc`
+    // says its tools changed, with the same tools, as it answers each
+    // listing, so each call's lookup finds the epoch moved and lists `svc`
+    // again, on the run's stack. The run's second call crashes `svc` before
+    // it is answered; its failure reaches the run only once `serve` has seen
+    // the connection end, and the script catches it. The refund's lookup
+    // then lists `svc`, and that listing starts it. The first call's
+    // argument is nested as deep as a run takes it (a call message wraps
+    // arguments in two levels).
+    let deepest = callgate_proto::MAX_NESTING_DEPTH - 2;
+    let scenario = Scenario::from_json(
+        &json!({
+            "name": "svc",
+            "tools": tools(),
+            "revision": "2025-11-25",
+            "responses": {"ping": {"text": "pong"}, "refund": {"text": "refunded"}},
+            "list_changed_with_each_listing": true,
+            "crash": {"after_calls": 1, "exit_code": 3}
+        })
+        .to_string(),
+    )
+    .expect("a valid scenario");
+    let setup = Setup::new(Svc::Stdio(StdioMock::new(&scenario)), TERMINAL);
+    // The refund's argument is written out, so the approved plan binds it
+    // and the refund is not asked about again; a debug build's script
+    // parser refuses a written-out value nested past 30 levels, so the
+    // nesting is on the first call, as in the guard row below.
+    let script = format!(
+        "x = 1\nfor _ in range({deepest}):\n    x = [x]\nsvc.ping(order=x)\n\
+         try:\n    svc.ping()\nexcept Exception:\n    print('gone')\n\
+         svc.refund(order='o-1')\nprint('done')\n"
+    );
+    let (child, client) = setup.serve(&on_half_the_stack()).await;
+    let (run, requests) = pending_run(&send(&client, Some("c1"), &script).await);
+    setup.approve(&requests[0]).await;
+    let joined = send(&client, Some("c1"), &script).await;
+    stop(child, client).await;
+    ran(&joined, &run);
+    assert!(joined.to_string().contains("gone"), "{joined}");
+    assert_eq!(setup.made(), (2, 1));
+    let Svc::Stdio(mock) = &setup.svc else {
+        unreachable!("a stdio svc")
+    };
+    assert_eq!(mock.pids().len(), 2, "svc was not started again");
+    // The second process was listed after the crash and before the refund:
+    // its start came from the refund's lookup, not from its connection.
+    let methods: Vec<String> = mock
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "tools/list" || r.method == "tools/call")
+        .map(|r| format!("{} {}", r.method, r.tool.unwrap_or_default()))
+        .collect();
+    let crashed = methods.iter().rposition(|m| m == "tools/call ping");
+    let refund = methods.iter().position(|m| m == "tools/call refund");
+    let (Some(crashed), Some(refund)) = (crashed, refund) else {
+        panic!("all three calls were made: {methods:?}")
+    };
+    assert!(
+        methods[crashed..refund]
+            .iter()
+            .any(|m| m.starts_with("tools/list")),
+        "svc was not listed between the crash and the refund: {methods:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
