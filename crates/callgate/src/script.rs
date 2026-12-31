@@ -7349,7 +7349,8 @@ impl Host<'_> {
     /// before it recorded such values as they were).
     fn served_outcome(&self, seq: u64, tool: &str, outcome: ToolOutcome) -> ToolOutcome {
         if let ToolOutcome::Result(value) = outcome {
-            return self.given(seq, tool, value, None);
+            // As the script got it the first time: redacted then.
+            return self.given(seq, tool, value, None, None);
         }
         let bytes = |len: usize| u64::try_from(len).unwrap_or(u64::MAX);
         match &outcome {
@@ -7383,23 +7384,41 @@ impl Host<'_> {
         outcome
     }
 
-    /// What the script is given of call `seq`'s answer, `value` (redacted),
-    /// and the call's line in the run's `calls` (EXE-001, #788): the value,
-    /// listed `ok` with its size; or, nested deeper than a script is given
-    /// ([`MAX_VALUE_DEPTH`]), [`result_too_deep`] in its place, listed `ok`
-    /// with that code and the error's size, since the call was made and
-    /// answered. Every value the host gives the worker for a call passes
-    /// here, live ([`outcome_given`](Self::outcome_given)) or served from the
-    /// record ([`served_outcome`](Self::served_outcome)): it is the one check
-    /// of a value's depth, at the one limit. `depth` is the value's, when
-    /// its path measured it already.
-    fn given(&self, seq: u64, tool: &str, value: Value, depth: Option<usize>) -> ToolOutcome {
+    /// What the script is given of call `seq`'s answer, `value`, and the
+    /// call's line in the run's `calls` (EXE-001, #788): the value, redacted
+    /// with `redact` when given, listed `ok` with its size; or, nested deeper
+    /// than a script is given ([`MAX_VALUE_DEPTH`]), [`result_too_deep`] in
+    /// its place, listed `ok` with that code and the error's size, since the
+    /// call was made and answered. A value past the limit is refused before
+    /// it is redacted. Every value the host gives the worker for a call in a
+    /// run, live or resumed, passes here: a live answer
+    /// ([`outcome_given`](Self::outcome_given)) and one served from the
+    /// run's record ([`served_outcome`](Self::served_outcome)). It is the one
+    /// check of a value's depth, at the one limit. `callgate replay` is the
+    /// one path that gives a recorded value unmeasured (`ReplayHost` in
+    /// `replay.rs`; the architect's ruling 8258338033): a replay's promise is
+    /// what the script had the first time. `depth` is the value's, when its
+    /// path measured it already.
+    fn given(
+        &self,
+        seq: u64,
+        tool: &str,
+        value: Value,
+        depth: Option<usize>,
+        redact: Option<&LoadedSecrets>,
+    ) -> ToolOutcome {
         let depth = depth.unwrap_or_else(|| value_depth(&value));
         if depth > MAX_VALUE_DEPTH {
             let error = self.redacted(&result_too_deep(tool, depth));
             self.record_too_deep(seq, tool, &error);
             return ToolOutcome::Error(error);
         }
+        // The script never holds a loaded secret (CRD-003). Redaction does
+        // not deepen a value.
+        let value = match redact {
+            Some(secrets) => secrets.redact(&value),
+            None => value,
+        };
         let size = u64::try_from(json_len(&value)).unwrap_or(u64::MAX);
         self.record_sized(seq, tool, "ok", None, Some(size));
         ToolOutcome::Result(value)
@@ -8319,10 +8338,7 @@ impl Host<'_> {
                     given.unwrap_or_else(|| normalized_for_a_script(&result, calls.secrets()));
                 match given {
                     Normalized::Value(value) => {
-                        // The script never holds a loaded secret (CRD-003).
-                        // Redaction does not deepen it.
-                        let value = calls.secrets().redact(&value);
-                        self.given(seq, tool, value, Some(depth))
+                        self.given(seq, tool, value, Some(depth), Some(calls.secrets()))
                     }
                     Normalized::ToolError { message } => {
                         let error = ModelError::with_outside_reason(

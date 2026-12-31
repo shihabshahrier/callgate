@@ -853,7 +853,12 @@ struct ReplayHost<'a> {
 
 impl ReplayHost<'_> {
     /// The recorded outcome of `seq`, when `matches` says its entry records
-    /// this call; otherwise the replay stops, naming it.
+    /// this call; otherwise the replay stops, naming it. A recorded value is
+    /// given as it is, unmeasured (the architect's ruling 8258338033 on
+    /// #788): a replay's promise is what the script had the first time. A
+    /// value past `MAX_VALUE_DEPTH`, which only a build before #788
+    /// recorded, makes the worker refuse the message, and the replay is
+    /// refused as `io_error`.
     fn answer(
         &self,
         seq: u64,
