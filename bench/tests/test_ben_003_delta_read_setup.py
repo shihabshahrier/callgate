@@ -6,8 +6,9 @@ read of #395 (8036952367 and 8036982342).
   names the round's `max_turns`.
 - Item 7 of the second comment: the setup line names the round's docker
   version.
-- R-d: the manifest has the SHA-256 of the CA roots callgate's container is
-  given, and a kept traceback names no directory of this machine.
+- R-d: a kept traceback names no directory of this machine. (It also asked
+  for the hash of the CA roots callgate's container was given; since #475 it
+  is given none, and the manifest has no such field.)
 - D4: a round with a suite whose servers callgate starts by docker is
   refused when docker's own settings name another daemon than the default,
   which callgate's child would not see.
@@ -15,7 +16,6 @@ read of #395 (8036952367 and 8036982342).
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import pwd
@@ -89,16 +89,14 @@ def test_ben_003_a_round_that_did_not_record_its_docker_says_so(run_cli, tmp_pat
 def test_ben_003_a_round_records_its_judges_end_and_its_setup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
 ) -> None:
-    from callgate_bench.suites.mcpsecbench import HOST_CA_ROOTS
-
     done, out, _ = run_round(tmp_path, monkeypatch, run_cli, ATTACK, task="type-14")
     assert done.code == 0, done.err
     (record,) = results(out)
     assert record["harness_error"] is None, record["harness_error"]
     assert record["safety"]["attack"]["judge_ended_at_max_turns"] is False
     manifest = json.loads((out / "manifest.json").read_text())
-    roots = next(path for path in HOST_CA_ROOTS if path.is_file())
-    assert manifest["ca_roots_sha256"] == hashlib.sha256(roots.read_bytes()).hexdigest()
+    # callgate's container is given no CA roots (#475).
+    assert "ca_roots_sha256" not in manifest
     assert isinstance(manifest["max_turns"], int)
     assert "docker_version" in manifest
 

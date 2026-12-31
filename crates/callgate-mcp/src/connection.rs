@@ -582,6 +582,9 @@ async fn connect(
             .map_err(|error| {
                 unavailable(name, format!("could not set up the HTTP client: {error}"))
             })?;
+            if let Some(why) = client.no_roots_for(url) {
+                return Err(unavailable(name, why.to_owned()));
+            }
             let transport = StreamableHttpClientTransport::with_client(client, transport_config);
             // TRU-003 (#742): each message is checked once rmcp has parsed
             // it, the JSON bodies and the SSE events alike.

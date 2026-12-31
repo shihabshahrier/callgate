@@ -283,6 +283,7 @@ impl Dispatcher {
             .map_err(|ended| match ended {
                 Ended::TooLarge => too_large(Over::Message),
                 Ended::NotAllowed(url) => DispatchError::not_allowed(server.name(), &url),
+                Ended::Redirected(status) => DispatchError::redirected(server.name(), status),
                 Ended::Refused(refusal) => {
                     refused_answer(server.name(), &refusal, redactor.as_deref())
                 }
@@ -481,6 +482,7 @@ impl Dispatcher {
                 ),
             ),
             Ended::NotAllowed(url) => DispatchError::not_allowed(server_name, &url),
+            Ended::Redirected(status) => DispatchError::redirected(server_name, status),
             Ended::Refused(refusal) => refused_answer(server_name, &refusal, redactor.as_deref()),
         };
         // A resumed one-call run's send is bounded by the timeout its claim's
@@ -1719,10 +1721,14 @@ mod tests {
             callgate_policy::Verdict::Allow,
         )])
         .expect("a valid policy");
-        let gate =
-            callgate_gate::Gate::new(policy, Arc::new(callgate_gate::MemoryDecisionLog::new()));
+        let in_force = callgate_gate::InForce::of(policy);
+        let gate = callgate_gate::Gate::new(Arc::new(callgate_gate::MemoryDecisionLog::new()));
         match gate
-            .check(call, &callgate_gate::RunState::new("run_progress"))
+            .check(
+                &in_force,
+                call,
+                &callgate_gate::RunState::new("run_progress"),
+            )
             .await
         {
             callgate_gate::Outcome::Allowed(permit) => permit,

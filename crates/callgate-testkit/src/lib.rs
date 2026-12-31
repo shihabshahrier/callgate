@@ -35,6 +35,7 @@ mod recorder;
 pub mod refuse_sockets;
 pub mod replay;
 pub mod stdio;
+pub mod tls;
 
 pub use mock::{
     Client, GeneratedTools, Heard, HttpServer, Listener, ListeningClient, MockServer,

@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use callgate_catalog::{
@@ -22,7 +22,7 @@ use callgate_catalog::{
 use callgate_exec::ToolOutcome;
 use callgate_gate::approvals::{Approval, Taint};
 use callgate_gate::{
-    Answered, Call, Decision, Gate, LiveGrant, Outcome, Permit, PlanUnanswered, Previewed,
+    Answered, Call, Decision, Gate, InForce, LiveGrant, Outcome, Permit, PlanUnanswered, Previewed,
     RunState, args_hash,
 };
 use callgate_journal::{
@@ -35,7 +35,7 @@ use callgate_mcp::{
     Dispatcher, ProgressSink, error_result,
 };
 use callgate_policy::labels::LabelUse;
-use callgate_policy::{Caller, Unknowns};
+use callgate_policy::{Caller, Policy, Unknowns};
 use callgate_proto::errors::{ErrorCode, ModelError};
 use rmcp::model::{CallToolResult, Tool};
 use serde_json::{Map, Value, json};
@@ -50,7 +50,6 @@ use crate::redaction::LoadedSecrets;
 use crate::sizes::{Shaped, SizeLimits};
 use crate::suspend::{Kept, RowHold, Suspend, Suspensions};
 use crate::telemetry::{CallEnd as SpanEnd, OpenCall, Telemetry};
-use crate::tool_labels::ToolLabels;
 
 /// A direct or passthrough call is the only call of its run.
 const SEQUENCE: u64 = 1;
@@ -125,8 +124,17 @@ pub(crate) struct Calls {
     /// Whether the surface offers scripts (`execute_code`): not in
     /// passthrough. A refusal's next step depends on it.
     scripts: bool,
-    /// What gives each call its labels (GAT-003).
-    labels: ToolLabels,
+    /// The policy in force (GAT-009): the rules, the labels that give each
+    /// call its labels (GAT-003), the trusted servers and the protected
+    /// paths, as one value. The lock is held only to clone the `Arc`: each
+    /// call, and each plan's analysis, takes one value and reads all of it
+    /// from that value, and a reload puts a new one in its place.
+    policy: RwLock<Arc<InForce>>,
+    /// Tests only: a value each read of [`policy`](Self::policy) puts in
+    /// force in place of the one it returns, so two reads in a row return
+    /// two values (GAT-009, one value per decision).
+    #[cfg(test)]
+    swap_on_read: Mutex<Option<Arc<InForce>>>,
     /// Who an ask goes to when approvals are in use (APP-005).
     approver: Option<Arc<Approver>>,
     /// Whether scripts' outcomes are recorded, sealed (JRN-004).
@@ -147,6 +155,9 @@ pub(crate) struct Calls {
     /// (APP-001): the request whose bound sites its calls are spent from,
     /// until the run ends or is stored.
     plans: Mutex<HashMap<String, String>>,
+    /// The hash of the policy each plan in `plans` was analysed under, read
+    /// once (GAT-009).
+    plan_hashes: Mutex<HashMap<String, String>>,
     /// Conversation taint (GAT-005), in the journal's store, so it outlives
     /// a restart and every replica on the store shares it.
     conversations: Arc<dyn Conversations>,
@@ -399,13 +410,16 @@ impl Calls {
             excluded: BTreeMap::new(),
             modes: Arc::new(CallingModes::default()),
             scripts: true,
-            labels: ToolLabels::default(),
+            policy: RwLock::new(Arc::new(InForce::of(Policy::default()))),
+            #[cfg(test)]
+            swap_on_read: Mutex::default(),
             approver: None,
             recording: false,
             observations: None,
             sizes: SizeLimits::default(),
             taints: Mutex::default(),
             plans: Mutex::default(),
+            plan_hashes: Mutex::default(),
             conversations: Arc::new(MemoryStore::new()),
             grants: Arc::new(MemoryStore::new()),
             invalid_grants: Mutex::default(),
@@ -772,8 +786,16 @@ impl Calls {
     /// them (F3 of the review of #289), given under the policy in force and the tool's
     /// definition as it is pinned now (F4), and for the run, or for the
     /// run's own conversation alone (F1). A store that cannot be read gives
-    /// none, so the call asks as it would without them.
-    async fn live_grants(&self, run_id: &str, tool: &str, tool_hash: &str) -> Vec<LiveGrant> {
+    /// none, so the call asks as it would without them. "The policy in
+    /// force" is `policy_hash`, the hash of the value the call is decided
+    /// under (GAT-009).
+    async fn live_grants(
+        &self,
+        run_id: &str,
+        tool: &str,
+        tool_hash: &str,
+        policy_hash: &str,
+    ) -> Vec<LiveGrant> {
         let own = lock(&self.run_conversations)
             .get(run_id)
             .and_then(|conversation| conversation.grant_own.clone());
@@ -785,7 +807,6 @@ impl Calls {
                 return Vec::new();
             }
         };
-        let policy_hash = self.gate.policy_hash().to_string();
         // Rows copied under another key or that do not parse (N2, N3 of the
         // re-check of #289 at `ca1ab657`): said, as a forged row is.
         for id in &found.invalid {
@@ -853,6 +874,9 @@ impl Calls {
         if !self.holds(run_id, claim) {
             return;
         }
+        // The grants are made under the policy in force now, and only if
+        // the plan was asked under it (GAT-009).
+        let policy_hash = self.policy().hash().to_string();
         let row = match approver.engine().approved(approval_id, self.now_ms()).await {
             Ok(Some(row)) => row,
             Ok(None) => return,
@@ -882,6 +906,7 @@ impl Calls {
                 approval_id,
                 &tool,
                 &tool_hash,
+                &policy_hash,
                 Making::Claim(claim, held.clone()),
             )
             .await;
@@ -932,6 +957,7 @@ impl Calls {
         approval_id: &str,
         tool: &str,
         tool_hash: &str,
+        policy_hash: &str,
         making: Making,
     ) {
         let Some(approver) = &self.approver else {
@@ -960,7 +986,6 @@ impl Calls {
         let own = lock(&self.run_conversations)
             .get(run_id)
             .and_then(|conversation| conversation.grant_own.clone());
-        let policy_hash = self.gate.policy_hash().to_string();
         for item in &row.items {
             let granted = &item.detail["granted"];
             if granted.is_null() || item.tool != tool {
@@ -980,7 +1005,7 @@ impl Calls {
             // (R2 of the re-check of #289): a run resumed after the policy
             // or the pin changed gets no grant no approver saw. The approval
             // still answers its one call.
-            if item.detail["policy_hash"].as_str() != Some(policy_hash.as_str())
+            if item.detail["policy_hash"].as_str() != Some(policy_hash)
                 || item.detail["tool_hash"].as_str() != Some(tool_hash)
             {
                 tracing::warn!(run_id = %run_id, "an approved request was made under another policy or tool definition; its grant is not made");
@@ -1118,7 +1143,7 @@ impl Calls {
                 created_ms: given,
                 revoked_ms: None,
                 revoker: None,
-                policy_hash: policy_hash.clone(),
+                policy_hash: policy_hash.to_owned(),
                 tool_hash: tool_hash.to_owned(),
                 mac: String::new(),
             };
@@ -1807,7 +1832,9 @@ impl Calls {
                 let resumed = lock(&self.resumed).remove(run_id);
                 let run_taint = self.run_taint(run_id);
                 lock(&self.taints).remove(run_id);
-                lock(&self.plans).remove(run_id);
+                if let Some(plan) = lock(&self.plans).remove(run_id) {
+                    lock(&self.plan_hashes).remove(&plan);
+                }
                 Some((conversation, resumed, run_taint))
             }
         };
@@ -2144,11 +2171,34 @@ impl Calls {
         self.excluded.get(server).map(String::as_str)
     }
 
-    /// Calls whose labels come from `labels`; without, every tool has the
-    /// pessimistic default.
-    pub(crate) fn labels(mut self, labels: ToolLabels) -> Self {
-        self.labels = labels;
+    /// Calls decided under `in_force`; without, under an empty policy, and
+    /// every tool has the pessimistic default labels.
+    pub(crate) fn in_force(self, in_force: InForce) -> Self {
+        self.put_in_force(in_force);
         self
+    }
+
+    /// The policy in force now: the value a call, or a plan's analysis,
+    /// takes once and reads all of (GAT-009; A1 of the ruling on #697).
+    pub(crate) fn policy(&self) -> Arc<InForce> {
+        // Taken in a statement of its own, so its guard is gone before the
+        // block locks it again.
+        #[cfg(test)]
+        let swap = lock(&self.swap_on_read).take();
+        #[cfg(test)]
+        if let Some(next) = swap {
+            let mut held = self.policy.write().unwrap_or_else(PoisonError::into_inner);
+            let read = std::mem::replace(&mut *held, next);
+            *lock(&self.swap_on_read) = Some(Arc::clone(&read));
+            return read;
+        }
+        Arc::clone(&self.policy.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Puts `in_force` in force for every call decided from now on. A call
+    /// that took the value before keeps it to its end.
+    pub(crate) fn put_in_force(&self, in_force: InForce) {
+        *self.policy.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(in_force);
     }
 
     /// Calls whose asks go to `approver` (APP-005); without, an ask the
@@ -2696,26 +2746,17 @@ impl Calls {
         labels
     }
 
-    /// The ids of `decision`'s matching rules whose verdict is `ask`: the
-    /// rules a grant answers (APP-004, ruling 4 on #216).
-    fn asking_rules(&self, decision: &Decision) -> Vec<String> {
-        self.asking_of(&decision.rules)
-    }
-
-    /// Those of `rules` whose verdict is `ask` in the policy in force.
-    pub(crate) fn asking_of(&self, rules: &[String]) -> Vec<String> {
+    /// Those of `rules` whose verdict is `ask` in `in_force`, the value the
+    /// rules were matched under (GAT-009): the rules a grant answers
+    /// (APP-004, ruling 4 on #216).
+    pub(crate) fn asking_of(in_force: &InForce, rules: &[String]) -> Vec<String> {
         rules
             .iter()
             .filter(|rule| {
-                self.gate.policy().verdict_of(rule) == Some(callgate_policy::Verdict::Ask)
+                in_force.policy().verdict_of(rule) == Some(callgate_policy::Verdict::Ask)
             })
             .cloned()
             .collect()
-    }
-
-    /// The hash of the policy in force.
-    pub(crate) fn policy_hash(&self) -> String {
-        self.gate.policy_hash().to_string()
     }
 
     /// Each label of run `run_id`'s taint with the call that first added
@@ -2792,35 +2833,104 @@ impl Calls {
         lock(&self.plans).get(run_id).cloned()
     }
 
+    /// The hash of the policy plan `approval_id` was analysed under, as its
+    /// sites' sealed details name it (GAT-009): read from the store once
+    /// per plan, then kept while a run has the plan.
+    async fn plan_hash(&self, approver: &Approver, approval_id: &str) -> Option<String> {
+        if let Some(hash) = lock(&self.plan_hashes).get(approval_id) {
+            return Some(hash.clone());
+        }
+        let hash = approver.engine().asked_with(approval_id).await?.policy_hash;
+        lock(&self.plan_hashes).insert(approval_id.to_owned(), hash.clone());
+        Some(hash)
+    }
+
+    /// The run's state a call of run `run_id`, its `seq`th, is decided with
+    /// now, under the policy with hash `policy_hash`, and the conversation's
+    /// taint in it: the run's floor, which a run stored at the call keeps
+    /// (GAT-005, J2).
+    #[allow(clippy::too_many_arguments)]
+    async fn decision_state(
+        &self,
+        run_id: &str,
+        seq: u64,
+        caller: Caller,
+        claim: Option<ClaimToken>,
+        namespaced: &str,
+        tool_hash: &str,
+        policy_hash: &str,
+    ) -> (RunState, Vec<String>) {
+        let state = RunState::new(run_id)
+            .calls(seq.saturating_sub(1))
+            .taint(self.run_taint(run_id));
+        // GAT-005: the conversation's taint. A script's call reads it now,
+        // so it decides with what other runs of the conversation added
+        // since the script began; a direct run's one call is decided with
+        // the read at its start (#373). One the store cannot return fails
+        // the call closed.
+        let (state, floor) = match self.decision_taint(run_id, caller, claim).await {
+            Ok(labels) => (state.conversation_taint(labels.clone()), labels),
+            Err(()) => (state.conversation_taint_unavailable(), Vec::new()),
+        };
+        // APP-008: a direct call in a conversation whose denials reached
+        // `denials_per_conversation` is refused, whatever the policy says;
+        // one whose count the store cannot return fails closed, as for its
+        // taint, which the same row holds. A script's calls are not: only
+        // a new script is refused (`refused_script`).
+        // Every call but a script's: one kind added later does not pass the
+        // check (F6 of the design review of #291).
+        let state = if caller != Caller::Code {
+            match self.conversation_spent(run_id).await {
+                Ok(None) => state,
+                Ok(Some(reason)) => state.conversation_spent(reason),
+                Err(()) => state.conversation_taint_unavailable(),
+            }
+        } else {
+            state
+        };
+        // APP-004: the grants live for this call, which may turn its ask
+        // into an allow: those given under this policy alone.
+        let grants = self
+            .live_grants(run_id, namespaced, tool_hash, policy_hash)
+            .await;
+        (state.grants(grants), floor)
+    }
+
     /// The labels of a plan's call site to `server`'s `tool` with keyword
     /// `arguments`, whose `dynamic` ones are known only when it runs, and
     /// every one of them when `opaque` (a position or a `**mapping`;
     /// APP-001): as a script's call to it would have them, where a `when`
     /// on an unknown argument counts as holding, and those labels on their
-    /// own (`callgate_policy::labels::Resolved::preview_uses`).
+    /// own (`callgate_policy::labels::Resolved::preview_uses`), with the
+    /// labels of `in_force`, the value the plan is analysed under (GAT-009).
     pub(crate) fn preview_labels(
-        &self,
+        in_force: &InForce,
         server: &str,
         tool: &Tool,
         arguments: &Value,
         dynamic: &[String],
         opaque: bool,
     ) -> (Vec<LabelUse>, Vec<String>) {
-        self.labels
-            .resolve(server, tool)
-            .preview_uses(arguments, Caller::Code, dynamic, opaque)
+        crate::tool_labels::resolve_in(in_force, server, tool).preview_uses(
+            arguments,
+            Caller::Code,
+            dynamic,
+            opaque,
+        )
     }
 
-    /// The gate's preview of `call` in `run`, with `unknowns` not known
-    /// before the script runs (APP-001): its protected paths, then its
-    /// policy, as `check` decides. Nothing is recorded or allowed.
+    /// The gate's preview of `call` in `run` under `in_force`, with
+    /// `unknowns` not known before the script runs (APP-001): its protected
+    /// paths, then its policy, as `check` decides. Nothing is recorded or
+    /// allowed.
     pub(crate) async fn preview(
         &self,
+        in_force: &InForce,
         call: &Call,
         run: &RunState,
         unknowns: &Unknowns,
     ) -> Previewed {
-        self.gate.preview_call(call, run, unknowns).await
+        self.gate.preview_call(in_force, call, run, unknowns).await
     }
 
     /// One call of a run: checked against its tool's input schema,
@@ -2851,6 +2961,10 @@ impl Calls {
     /// every call this way before it finishes any (EXE-006, ruling 1 on
     /// #229). A call refused before the gate ends here.
     pub(crate) async fn begin<'a>(&self, call: Dispatch<'a>, arguments: Value) -> Started<'a> {
+        // One value for the whole call: its labels, its grants, the gate's
+        // decision and the request an ask makes are all of the policy in
+        // force when the call begins (GAT-009).
+        let in_force = self.policy();
         let Dispatch {
             run_id,
             seq,
@@ -3057,7 +3171,8 @@ impl Calls {
         // JRN-004: the plain key of the plain arguments, also for a call
         // whose arguments the journal keeps redacted.
         let key = idempotency_key(run_id, seq, &namespaced, &args_hash(&arguments));
-        let labels = self.labels.resolve(server, tool).uses(&arguments, caller);
+        let labels =
+            crate::tool_labels::resolve_in(&in_force, server, tool).uses(&arguments, caller);
         // What this call's result adds to the run's taint: its source
         // labels, as resolved for these arguments (a `when` holds or not).
         let mut sources = callgate_policy::labels::split(&labels).0;
@@ -3104,41 +3219,56 @@ impl Calls {
                 }
             }
         }
-        let state = RunState::new(run_id)
-            .calls(seq.saturating_sub(1))
-            .taint(self.run_taint(run_id));
-        // GAT-005: the conversation's taint. A script's call reads it now,
-        // so it decides with what other runs of the conversation added
-        // since the script began; a direct run's one call is decided with
-        // the read at its start (#373). One the store cannot return fails
-        // the call closed. It is the run's floor, which a run stored at
-        // this call keeps (J2).
-        let (state, floor) = match self.decision_taint(run_id, caller, claim).await {
-            Ok(labels) => (state.conversation_taint(labels.clone()), labels),
-            Err(()) => (state.conversation_taint_unavailable(), Vec::new()),
-        };
-        // APP-008: a direct call in a conversation whose denials reached
-        // `denials_per_conversation` is refused, whatever the policy says;
-        // one whose count the store cannot return fails closed, as for its
-        // taint, which the same row holds. A script's calls are not: only
-        // a new script is refused (`refused_script`).
-        // Every call but a script's: one kind added later does not pass the
-        // check (F6 of the design review of #291).
-        let state = if caller != Caller::Code {
-            match self.conversation_spent(run_id).await {
-                Ok(None) => state,
-                Ok(Some(reason)) => state.conversation_spent(reason),
-                Err(()) => state.conversation_taint_unavailable(),
-            }
-        } else {
-            state
-        };
-        // APP-004: the grants live for this call, which may turn its ask
-        // into an allow.
         // A grant covers the tool only as it is pinned now (F4 of the review
         // of #289).
         let tool_hash = callgate_catalog::lock::pin(&callgate_catalog::lock::definition(tool));
-        let state = state.grants(self.live_grants(run_id, &namespaced, &tool_hash).await);
+        let policy_hash = in_force.hash().to_string();
+        let (state, floor) = self
+            .decision_state(
+                run_id,
+                seq,
+                caller,
+                claim,
+                &namespaced,
+                &tool_hash,
+                &policy_hash,
+            )
+            .await;
+        // GAT-009: a call decided under another policy than the one a
+        // person was shown its question under names that one too: its
+        // run's approved plan's, or, for a resumed call, its request's,
+        // which it answers. That request's rules are what its answer
+        // counts for (8208437923).
+        let mut resumed = None;
+        // Whether the run's approved plan, if it has one, may answer: not
+        // when its hash cannot be read (ruling 8234564903). Then no site
+        // answers this call and nothing is kept; the next call reads again.
+        let mut plan_known = true;
+        if let Some(approver) = &self.approver {
+            if let Some(plan) = self.plan_of(run_id)
+                && resume.is_none()
+            {
+                match self.plan_hash(approver, &plan).await {
+                    Some(plan_hash) if plan_hash != policy_hash => {
+                        call = call.asked_under(plan_hash);
+                    }
+                    Some(_) => {}
+                    None => plan_known = false,
+                }
+            }
+            if let Some(approval_id) = resume {
+                let shown = approver.engine().asked_with(approval_id).await;
+                if let Some(shown) = &shown
+                    && shown.policy_hash != policy_hash
+                {
+                    call = call.asked_under(shown.policy_hash.clone());
+                }
+                // A request that cannot be read was shown nothing, no hash
+                // and no rule (finding 6 of the read 8233240177): its answer
+                // counts for no rule.
+                resumed = Some(shown.map_or(Shown::Nothing, Shown::Read));
+            }
+        }
         // APP-001: a site of the run's approved plan that binds this call
         // answers its ask, and is spent; a resumed call asked already, so
         // no plan covers it. Decided before the check, so the ask's one
@@ -3148,7 +3278,8 @@ impl Calls {
         // each rule that asks now must be among its rules (ruling 7).
         let mut planned = None;
         if let (Some(approver), None, Some(plan)) = (&self.approver, resume, self.plan_of(run_id))
-            && let Some(asking) = self.gate.asking(&call, &state).await
+            && plan_known
+            && let Some(asking) = self.gate.asking(&in_force, &call, &state).await
         {
             let engine = approver.engine();
             let called = Called {
@@ -3190,12 +3321,12 @@ impl Calls {
         if let (Some(approval_id), Some(hold)) = (resume, hold)
             && self.approver.is_some()
             && !refused_before
-            && self.gate.asking(&call, &state).await.is_none()
+            && self.gate.asking(&in_force, &call, &state).await.is_none()
         {
             self.journal_answer_once(run_id, approval_id, Some(hold), None)
                 .await;
         }
-        let outcome = self.gate.check(&call, &state).await;
+        let outcome = self.gate.check(&in_force, &call, &state).await;
         // Nobody can be asked about arguments whose request the store could
         // not keep (#588): the call is refused for them, before a request is
         // made, and a batch's other calls go on. A resumed call asked
@@ -3238,7 +3369,7 @@ impl Calls {
         let (why, asking, scopes) = match &outcome {
             Outcome::NeedsApproval(ticket) => (
                 self.run_why(run_id),
-                self.asking_rules(ticket.decision()),
+                Self::asking_of(&in_force, &ticket.decision().rules),
                 self.grant_scopes(run_id),
             ),
             _ => (Vec::new(), Vec::new(), Vec::new()),
@@ -3247,6 +3378,9 @@ impl Calls {
             run_id,
             seq,
             name,
+            server,
+            tool: tool.clone(),
+            caller,
             namespaced,
             call,
             span,
@@ -3262,7 +3396,8 @@ impl Calls {
             asking,
             scopes,
             tool_hash,
-            policy_hash: self.gate.policy_hash().to_string(),
+            policy_hash,
+            resumed,
             suspend,
             claim,
             floor,
@@ -3304,6 +3439,9 @@ impl Calls {
             run_id,
             seq,
             name,
+            server,
+            tool,
+            caller,
             namespaced,
             mut call,
             mut span,
@@ -3312,7 +3450,7 @@ impl Calls {
             progress,
             pause,
             client,
-            sources,
+            mut sources,
             sampled,
             output_schema,
             why,
@@ -3320,6 +3458,7 @@ impl Calls {
             scopes,
             tool_hash,
             policy_hash,
+            resumed,
             suspend,
             claim,
             floor,
@@ -3383,173 +3522,273 @@ impl Calls {
                         .map_or("?", |call| call.server.as_str());
                     return ended(CallEnd::Failed(stopping_servers(name, server)));
                 }
-                let waited = match (planned, answered, &self.approver) {
-                    (Some(approval), _, _) => Waited::Answered(Answered::Planned(approval)),
-                    (None, Some(waited), _) => waited,
-                    (None, None, Some(approver)) => {
-                        approver
-                            .ask(Ask {
-                                run_id,
-                                seq,
-                                tool: &namespaced,
-                                arguments: call.args(),
-                                decision: ticket.decision(),
-                                asking,
-                                scopes,
-                                policy_hash: &policy_hash,
-                                tool_hash: &tool_hash,
-                                why,
-                                pause,
-                                client,
-                                suspend: suspend.map(|suspend| suspend.with_floor(&floor)),
-                                resume,
-                            })
-                            .await
-                    }
-                    (None, None, None) => Waited::Answered(Answered::Unavailable),
+                // GAT-009: a person is shown the question the gate decided,
+                // under the policy it decided with, whatever a reload puts in
+                // force meanwhile. The test stage `ask_requesting`: a live
+                // call decided `ask`, before its request is made.
+                if planned.is_none() && answered.is_none() && resume.is_none() {
+                    crate::approvals::terminal::hold_if_asked("ask_requesting").await;
+                }
+                let (mut ticket, mut why, mut asking, mut scopes) = (ticket, why, asking, scopes);
+                let (mut planned, mut answered, mut asked_again) = (planned, answered, false);
+                let mut floor = floor;
+                // What the person was shown: the policy's hash and the rules
+                // that asked; for a resumed call, its request's. An answer
+                // under another policy counts only for those rules
+                // (8208437923).
+                let (mut shown_hash, mut shown) = match resumed {
+                    Some(Shown::Read(resumed)) => (Some(resumed.policy_hash), resumed.asking),
+                    Some(Shown::Nothing) => (None, Vec::new()),
+                    None => (Some(policy_hash.clone()), asking.clone()),
                 };
-                let answered = match waited {
-                    // A person's approval resets the denials of the run's
-                    // conversations (APP-008), and its grants are made by
-                    // the run that asked, once it sees the answer (APP-004).
-                    Waited::Answered(answered @ Answered::Approved(_)) => {
-                        self.reset_denials(run_id).await;
-                        // A one-call run's call spent its request's one item
-                        // under this decision, resumed or live: its runner
-                        // notes it, the only one that may give it back,
-                        // should its send be refused with `stopping` while
-                        // it holds the run's row (answer (i) on item 2 of
-                        // #396; item 2 of the read at `0507dcb3`).
-                        if let (Some(suspend), Answered::Approved(approval)) = (&suspend, &answered)
-                            && suspend.snapshot.call.is_some()
-                        {
-                            suspend.stored.note_spend(crate::suspend::OwnSpend {
-                                approval_id: approval.approval_id().to_owned(),
-                                item: 1,
-                                decision_id: ticket.decision().id.to_string(),
-                            });
-                        }
-                        if let Answered::Approved(approval) = &answered {
-                            self.make_grants(
-                                run_id,
-                                approval.approval_id(),
-                                &namespaced,
-                                &tool_hash,
-                                Making::Call(
-                                    suspend.as_ref().and_then(|suspend| suspend.stored.held()),
-                                ),
-                            )
-                            .await;
-                        }
-                        answered
-                    }
-                    Waited::Answered(answered) => answered,
-                    // A batch's approval is spent now, at the call's turn
-                    // (R3 of the re-check of #291), and makes its grants
-                    // then, as an answered one does (APP-004).
-                    Waited::Approved { approval_id } => {
-                        let answered = match &self.approver {
-                            Some(approver) => {
-                                let called = Called {
+                let mut request_hash = policy_hash;
+                let outcome = loop {
+                    let waited = match (planned.take(), answered.take(), &self.approver) {
+                        (Some(approval), _, _) => Waited::Answered(Answered::Planned(approval)),
+                        (None, Some(waited), _) => waited,
+                        (None, None, Some(approver)) => {
+                            approver
+                                .ask(Ask {
                                     run_id,
+                                    seq,
                                     tool: &namespaced,
                                     arguments: call.args(),
-                                    decision: None,
-                                };
-                                approver.spend(&approval_id, &called).await
-                            }
-                            None => Answered::Unavailable,
-                        };
-                        if let Answered::Approved(approval) = &answered {
-                            self.reset_denials(run_id).await;
-                            self.make_grants(
-                                run_id,
-                                approval.approval_id(),
-                                &namespaced,
-                                &tool_hash,
-                                Making::Call(
-                                    suspend.as_ref().and_then(|suspend| suspend.stored.held()),
-                                ),
-                            )
-                            .await;
+                                    decision: ticket.decision(),
+                                    asking: std::mem::take(&mut asking),
+                                    scopes: std::mem::take(&mut scopes),
+                                    policy_hash: &request_hash,
+                                    tool_hash: &tool_hash,
+                                    why: std::mem::take(&mut why),
+                                    pause,
+                                    client,
+                                    suspend: suspend.map(|suspend| suspend.with_floor(&floor)),
+                                    // Asked again, the call has a request
+                                    // of its own.
+                                    resume: resume.filter(|_| !asked_again),
+                                })
+                                .await
                         }
-                        answered
-                    }
-                    // APP-006: the run is stored and stops here; the call
-                    // is decided again when it resumes.
-                    Waited::Suspended {
-                        approval_id,
-                        expires_at_ms,
-                    } => {
-                        log_call(
-                            run_id,
-                            &namespaced,
-                            "ask",
-                            &ticket.decision().rules,
-                            begun,
-                            "suspended",
-                        );
-                        span.end(SpanEnd {
-                            verdict: Some("ask"),
-                            rules: ticket.decision().rules.clone(),
-                            ..SpanEnd::default()
-                        });
-                        return ended(CallEnd::Suspended {
+                        (None, None, None) => Waited::Answered(Answered::Unavailable),
+                    };
+                    // The answer is taken under the policy in force when it
+                    // comes, one value for the whole of it (GAT-009).
+                    let in_force = self.policy();
+                    let in_force_hash = in_force.hash().to_string();
+                    let answered = match waited {
+                        // A person's approval resets the denials of the run's
+                        // conversations (APP-008), and its grants are made by
+                        // the run that asked, once it sees the answer (APP-004).
+                        Waited::Answered(answered @ Answered::Approved(_)) => {
+                            self.reset_denials(run_id).await;
+                            // A one-call run's call spent its request's one item
+                            // under this decision, resumed or live: its runner
+                            // notes it, the only one that may give it back,
+                            // should its send be refused with `stopping` while
+                            // it holds the run's row (answer (i) on item 2 of
+                            // #396; item 2 of the read at `0507dcb3`).
+                            if let (Some(suspend), Answered::Approved(approval)) =
+                                (&suspend, &answered)
+                                && suspend.snapshot.call.is_some()
+                            {
+                                suspend.stored.note_spend(crate::suspend::OwnSpend {
+                                    approval_id: approval.approval_id().to_owned(),
+                                    item: 1,
+                                    decision_id: ticket.decision().id.to_string(),
+                                });
+                            }
+                            if let Answered::Approved(approval) = &answered {
+                                self.make_grants(
+                                    run_id,
+                                    approval.approval_id(),
+                                    &namespaced,
+                                    &tool_hash,
+                                    &in_force_hash,
+                                    Making::Call(
+                                        suspend.as_ref().and_then(|suspend| suspend.stored.held()),
+                                    ),
+                                )
+                                .await;
+                            }
+                            answered
+                        }
+                        Waited::Answered(answered) => answered,
+                        // A batch's approval is spent now, at the call's turn
+                        // (R3 of the re-check of #291), and makes its grants
+                        // then, as an answered one does (APP-004).
+                        Waited::Approved { approval_id } => {
+                            let answered = match &self.approver {
+                                Some(approver) => {
+                                    let called = Called {
+                                        run_id,
+                                        tool: &namespaced,
+                                        arguments: call.args(),
+                                        decision: None,
+                                    };
+                                    approver.spend(&approval_id, &called).await
+                                }
+                                None => Answered::Unavailable,
+                            };
+                            if let Answered::Approved(approval) = &answered {
+                                self.reset_denials(run_id).await;
+                                self.make_grants(
+                                    run_id,
+                                    approval.approval_id(),
+                                    &namespaced,
+                                    &tool_hash,
+                                    &in_force_hash,
+                                    Making::Call(
+                                        suspend.as_ref().and_then(|suspend| suspend.stored.held()),
+                                    ),
+                                )
+                                .await;
+                            }
+                            answered
+                        }
+                        // APP-006: the run is stored and stops here; the call
+                        // is decided again when it resumes.
+                        Waited::Suspended {
                             approval_id,
                             expires_at_ms,
-                        });
+                        } => {
+                            log_call(
+                                run_id,
+                                &namespaced,
+                                "ask",
+                                &ticket.decision().rules,
+                                begun,
+                                "suspended",
+                            );
+                            span.end(SpanEnd {
+                                verdict: Some("ask"),
+                                rules: ticket.decision().rules.clone(),
+                                ..SpanEnd::default()
+                            });
+                            return ended(CallEnd::Suspended {
+                                approval_id,
+                                expires_at_ms,
+                            });
+                        }
+                        // Another claim had the run (#435): it stops here, and
+                        // answers from its row.
+                        Waited::Lost => {
+                            log_call(
+                                run_id,
+                                &namespaced,
+                                "ask",
+                                &ticket.decision().rules,
+                                begun,
+                                "claim_lost",
+                            );
+                            span.end(SpanEnd {
+                                verdict: Some("ask"),
+                                rules: ticket.decision().rules.clone(),
+                                ..SpanEnd::default()
+                            });
+                            return ended(CallEnd::Lost);
+                        }
+                        Waited::Failed(error) => {
+                            log_call(
+                                run_id,
+                                &namespaced,
+                                "ask",
+                                &ticket.decision().rules,
+                                begun,
+                                error.code().as_str(),
+                            );
+                            span.end(SpanEnd {
+                                verdict: Some("ask"),
+                                rules: ticket.decision().rules.clone(),
+                                error_code: Some(error.code().as_str()),
+                                ..SpanEnd::default()
+                            });
+                            return ended(CallEnd::Stopped(error));
+                        }
+                    };
+                    // Past here the answer may have spent the approval, so the
+                    // call is decided and journaled whatever its time to send
+                    // has left: a call whose time ran out is not sent (the
+                    // dispatcher's bound below), and its `not_sent_in_time`
+                    // result is what the next claimer finds (N2 of the review
+                    // of `7f02e192`). The lease still has the server's timeout
+                    // and the grace left for its records.
+                    //
+                    // A person's "no", and a request that expired, stand under
+                    // any policy: only an approval is decided again.
+                    let approved = matches!(answered, Answered::Approved(_) | Answered::Planned(_));
+                    // An approval counts without a new decision only when the
+                    // policy the person was shown, the one the call was
+                    // decided under and the one in force now are one
+                    // (finding 7 of the read 8233240177; ruling 8233327618).
+                    let decided_hash = ticket.decision().policy_hash.to_string();
+                    if !approved
+                        || (shown_hash.as_deref() == Some(in_force_hash.as_str())
+                            && decided_hash == in_force_hash)
+                    {
+                        break self.gate.answer(&in_force, ticket, answered).await;
                     }
-                    // Another claim had the run (#435): it stops here, and
-                    // answers from its row.
-                    Waited::Lost => {
-                        log_call(
-                            run_id,
-                            &namespaced,
-                            "ask",
-                            &ticket.decision().rules,
-                            begun,
-                            "claim_lost",
-                        );
-                        span.end(SpanEnd {
-                            verdict: Some("ask"),
-                            rules: ticket.decision().rules.clone(),
-                            ..SpanEnd::default()
-                        });
-                        return ended(CallEnd::Lost);
+                    // Approved under another policy than its question
+                    // (8208437923): decided again under the one in force,
+                    // with the labels it gives the call and the run's state
+                    // now, and named by both hashes. It counts only if every
+                    // rule that asks now was shown; a rule that was not is a
+                    // new reason, and the call asks again with a request of
+                    // its own. Nothing is sent meanwhile, and the first
+                    // request stays answered.
+                    let labels = crate::tool_labels::resolve_in(&in_force, server, &tool)
+                        .uses(call.args(), caller);
+                    sources = callgate_policy::labels::split(&labels).0;
+                    sources.sort();
+                    sources.dedup();
+                    // Named by the hash it was shown under, when one is known.
+                    let asked = call
+                        .asked_policy_hash()
+                        .map(str::to_owned)
+                        .or_else(|| shown_hash.clone());
+                    call = call.labels(labels);
+                    if let Some(asked) = asked {
+                        call = call.asked_under(asked);
                     }
-                    Waited::Failed(error) => {
-                        log_call(
+                    call = call.answering(ticket.decision().id.clone());
+                    let (state, now_floor) = self
+                        .decision_state(
                             run_id,
+                            seq,
+                            caller,
+                            claim,
                             &namespaced,
-                            "ask",
-                            &ticket.decision().rules,
-                            begun,
-                            error.code().as_str(),
-                        );
-                        span.end(SpanEnd {
-                            verdict: Some("ask"),
-                            rules: ticket.decision().rules.clone(),
-                            error_code: Some(error.code().as_str()),
-                            ..SpanEnd::default()
-                        });
-                        return ended(CallEnd::Stopped(error));
+                            &tool_hash,
+                            &in_force_hash,
+                        )
+                        .await;
+                    floor = now_floor;
+                    match self.gate.check(&in_force, &call, &state).await {
+                        Outcome::NeedsApproval(again) => {
+                            let now_asking = Self::asking_of(&in_force, &again.decision().rules);
+                            if now_asking.iter().all(|rule| shown.contains(rule)) {
+                                break self.gate.answer(&in_force, again, answered).await;
+                            }
+                            ticket = again;
+                            shown.clone_from(&now_asking);
+                            asking = now_asking;
+                            shown_hash = Some(in_force_hash.clone());
+                            request_hash = in_force_hash;
+                            why = self.run_why(run_id);
+                            scopes = self.grant_scopes(run_id);
+                            asked_again = true;
+                        }
+                        decided => break decided,
                     }
                 };
-                // Past here the answer may have spent the approval, so the
-                // call is decided and journaled whatever its time to send
-                // has left: a call whose time ran out is not sent (the
-                // dispatcher's bound below), and its `not_sent_in_time`
-                // result is what the next claimer finds (N2 of the review
-                // of `7f02e192`). The lease still has the server's timeout
-                // and the grace left for its records.
-                match self.gate.answer(ticket, answered).await {
+                match outcome {
                     Outcome::Allowed(permit) => permit,
                     Outcome::Denied(decision) => {
                         let end = denied_end(run_id, &namespaced, name, &decision, begun, span);
                         self.count_denial(run_id, &namespaced, &end).await;
                         return ended(end);
                     }
-                    // `answer` decides once: it never asks again.
+                    // `answer` decides once: it never asks again, and a
+                    // decision again under another policy that asks either
+                    // counts the answer or asks a person again.
                     Outcome::NeedsApproval(ticket) => {
                         let decision = ticket.decision();
                         let error = denial(name, decision);
@@ -4217,7 +4456,10 @@ impl Calls {
         lock(&self.run_conversations).remove(run_id);
         lock(&self.resumed).remove(run_id);
         lock(&self.taints).remove(run_id);
-        lock(&self.plans).remove(run_id);
+        // Its plan's hash goes with it, as at the run's end (GAT-009).
+        if let Some(plan) = lock(&self.plans).remove(run_id) {
+            lock(&self.plan_hashes).remove(&plan);
+        }
         self.journal.forget(run_id);
         self.telemetry.run_finished(run_id, None);
     }
@@ -4608,6 +4850,16 @@ fn log_call(
     );
 }
 
+/// What a resumed call's request was shown under (GAT-009).
+#[derive(Debug)]
+pub(crate) enum Shown {
+    /// Its request as read: the policy's hash and the rules that asked.
+    Read(crate::approvals::AskedWith),
+    /// Its request could not be read: it was shown nothing, no hash and no
+    /// rule (finding 6 of the read 8233240177).
+    Nothing,
+}
+
 /// A call past its checks and the gate's first decision ([`Calls::begin`]),
 /// to finish with [`Calls::complete_shaped`], or [`Calls::resolve`] and
 /// [`Calls::send`].
@@ -4615,6 +4867,11 @@ pub(crate) struct Begun<'a> {
     run_id: &'a str,
     seq: u64,
     name: &'a str,
+    /// Its server, tool and caller, whose labels a decision under another
+    /// policy resolves again (GAT-009).
+    server: &'a str,
+    tool: Tool,
+    caller: Caller,
     namespaced: String,
     call: Call,
     span: OpenCall,
@@ -4646,6 +4903,9 @@ pub(crate) struct Begun<'a> {
     /// The hash of the policy the call was decided under: a grant made from
     /// its request is given under it alone (R2 of the re-check of #289).
     policy_hash: String,
+    /// For a resumed call, what its request was shown under: the policy's
+    /// hash and the rules that asked (GAT-009).
+    resumed: Option<Shown>,
     /// How the run is stored if this call's ask suspends it (APP-006).
     suspend: Option<Suspend<'a>>,
     /// The claim its runner holds on what this process keeps for the run
@@ -5317,7 +5577,35 @@ pub(crate) fn dispatch_error(name: &str, error: &DispatchError) -> ModelError {
     {
         return start_timed_out(name, error.server().unwrap_or("?"), limit);
     }
+    if error.code() == "server_unavailable"
+        && let Some(status) = error.redirect()
+    {
+        return redirected(name, error.server().unwrap_or("?"), status);
+    }
     shown_error(name, error.code(), error.server(), error.message())
+}
+
+/// A call whose request the server answered with a redirect that callgate
+/// does not follow (#792): a 301, 302 or 303 wherever it leads, or a 307 or
+/// a 308 to an admitted URL on another origin. The reason says so, with the
+/// status, a number callgate read, and not the URL, which is the server's.
+/// A 301, 302 or 303 says nothing of whether the server ran the call, and a
+/// 307 or a 308 that is not followed is reported as unknown, so it may have
+/// taken effect: never "not made", which only a 307 or a 308 to a URL the
+/// lists refuse is ([`not_allowed`]).
+fn redirected(name: &str, server: &str, status: u16) -> ModelError {
+    ModelError::new(
+        ErrorCode::ServerUnavailable,
+        format!(
+            "{} failed: server `{server}` is unavailable.",
+            the_call(name)
+        ),
+        format!(
+            "The server answered with a redirect (HTTP {status}) that callgate does not \
+             follow."
+        ),
+        "The call may or may not have taken effect; check before you repeat it.",
+    )
 }
 
 /// A call whose server did not answer within `limit` of its start (#477,
@@ -5744,9 +6032,9 @@ mod tests {
     }
 
     /// #477 (the architect's delta read of #612): a start past its
-    /// `timeout`, as errors.md's last `server_unavailable` example shows it,
-    /// the golden file's text. That block is the section's seventh, and the
-    /// last: no eighth follows it.
+    /// `timeout`, as errors.md's seventh `server_unavailable` example shows
+    /// it, the golden file's text. Which example is the section's last is
+    /// checked by the row of its last example (#792).
     #[test]
     fn con_001_a_start_past_its_timeout_is_errors_md_golden() {
         let error = start_timed_out("mute.ping", "mute", Duration::from_secs(1));
@@ -5754,11 +6042,25 @@ mod tests {
             error.text(),
             crate::suspend::errors_md_example("server_unavailable", 7)
         );
+    }
+
+    /// #792: a call whose request the server answered with a redirect that
+    /// callgate does not follow, as errors.md's eighth and last
+    /// `server_unavailable` example shows it: the redirect and its status
+    /// named, never "not made", and no cause. No ninth example follows it.
+    #[test]
+    fn con_006_792_a_redirect_not_followed_is_errors_md_golden() {
+        let error = redirected("web__ping", "web", 303);
+        assert_eq!(
+            error.text(),
+            crate::suspend::errors_md_example("server_unavailable", 8)
+        );
+        assert_eq!(error.details_value(), None);
         let last =
-            std::panic::catch_unwind(|| crate::suspend::errors_md_example("server_unavailable", 8));
+            std::panic::catch_unwind(|| crate::suspend::errors_md_example("server_unavailable", 9));
         assert!(
             last.is_err(),
-            "errors.md's server_unavailable has an eighth example"
+            "errors.md's server_unavailable has a ninth example"
         );
     }
 
@@ -5861,7 +6163,8 @@ mod tests {
             JournalConfig::default(),
         ));
         let policy = callgate_policy::Policy::new(rules).expect("policy");
-        let gate = Gate::new(policy, journal.clone());
+        let in_force = InForce::of(policy);
+        let gate = Gate::new(journal.clone());
         let dispatcher = Arc::new(Dispatcher::new(Vec::new()).expect("dispatcher"));
         let secrets = LoadedSecrets::default();
         secrets.add(
@@ -5885,6 +6188,7 @@ mod tests {
             ),
             checker,
         )
+        .in_force(in_force)
         .conversations(store, Duration::from_secs(3600), Some([7; 32]))
     }
 
@@ -6561,9 +6865,14 @@ mod tests {
     /// The decision `policy` makes about `tool`.
     async fn decided(policy: Vec<callgate_policy::Rule>, tool: &str) -> Decision {
         let policy = callgate_policy::Policy::new(policy).expect("policy");
-        let gate = Gate::new(policy, Arc::new(callgate_gate::MemoryDecisionLog::new()));
+        let in_force = InForce::of(policy);
+        let gate = Gate::new(Arc::new(callgate_gate::MemoryDecisionLog::new()));
         match gate
-            .check(&Call::new(tool, json!({})), &RunState::new("run_1"))
+            .check(
+                &in_force,
+                &Call::new(tool, json!({})),
+                &RunState::new("run_1"),
+            )
             .await
         {
             Outcome::Denied(decision) => decision,
@@ -7883,7 +8192,8 @@ mod tests {
         let store = Arc::new(MemoryStore::new());
         let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
         let policy = callgate_policy::Policy::new(Vec::new()).expect("policy");
-        let gate = Gate::new(policy, journal.clone());
+        let in_force = InForce::of(policy);
+        let gate = Gate::new(journal.clone());
         let dispatcher = Arc::new(
             Dispatcher::new(vec![callgate_mcp::ServerConfig::http("svc", url)])
                 .expect("dispatcher"),
@@ -7915,6 +8225,7 @@ mod tests {
             ),
             Arc::new(callgate_schema::InProcess::new()),
         )
+        .in_force(in_force)
         .conversations(store.clone(), Duration::from_secs(3600), None)
         .with_approver(Arc::new(Approver::new(Arc::new(engine), journal)));
         // The site, under the policy and the tool's definition as pinned
@@ -7932,7 +8243,7 @@ mod tests {
                 rules: vec!["refunds".to_owned()],
                 asking: vec!["refunds".to_owned()],
                 scopes: vec!["run".to_owned()],
-                policy_hash: calls.gate.policy_hash().to_string(),
+                policy_hash: calls.policy().hash().to_string(),
                 tool_hash,
                 rule: Some("refunds".to_owned()),
                 reason: Some("Refunds need a person.".to_owned()),
@@ -8158,6 +8469,645 @@ mod tests {
             (1, 0),
             "a direct call, to its decision: (reads, writes)"
         );
+    }
+
+    // --- GAT-009: one value per decision ------------------------------------------------
+
+    /// A policy whose one rule allows `svc.ping` only with the sink label
+    /// `label`, which its own `[[label]]` entry gives the tool.
+    fn allowed_only_as(label: &str) -> InForce {
+        let text = format!(
+            "version = 1\n\n[server.svc]\ncommand = \"true\"\n\n\
+             [[label]]\ntools = [\"svc.ping\"]\nadd = [\"{label}\"]\n\n\
+             [[rule]]\nid = \"{label}-only\"\nwhen = '\"{label}\" in tool.sinks'\nverdict = \"allow\"\n"
+        );
+        let loaded = crate::config::load(std::path::Path::new("callgate.toml"), text.as_bytes())
+            .unwrap_or_else(|problems| panic!("the config: {problems:?}"));
+        InForce::new(loaded.policy, loaded.labels, loaded.trusted_servers)
+    }
+
+    /// GAT-009 (the read of the rows, 8208998803): a decision takes one
+    /// value of the policy, so the rules of one policy never meet the labels
+    /// of another. Here each read of the policy puts the other value in
+    /// force: a decision that read it twice would meet the other's labels,
+    /// and its call would be denied, since each rule allows only with its
+    /// own policy's label.
+    #[tokio::test]
+    async fn gat_009_a_decision_never_meets_the_labels_of_another_policy() {
+        let (egress, write) = (allowed_only_as("egress"), allowed_only_as("write"));
+        let rule_of = [
+            (egress.hash().to_string(), "egress-only"),
+            (write.hash().to_string(), "write-only"),
+        ];
+        let calls = calls_over(Arc::new(MemoryStore::new())).in_force(egress);
+        *lock(&calls.swap_on_read) = Some(Arc::new(write));
+        let tool = ping_tool();
+        let mut decided_under = BTreeSet::new();
+        for _ in 0..6 {
+            let run_id = calls.start("direct", &CallContext::new(), None).await;
+            let begun = match calls.begin(direct_call(&run_id, &tool), json!({})).await {
+                Started::Begun(begun) => begun,
+                Started::Ended(end) => panic!("ended before its decision: {end:?}"),
+            };
+            let Outcome::Allowed(permit) = &begun.outcome else {
+                panic!("not allowed: {:?}", begun.outcome);
+            };
+            let hash = &begun.policy_hash;
+            let rule = rule_of
+                .iter()
+                .find(|(known, _)| known == hash)
+                .map(|(_, rule)| *rule)
+                .unwrap_or_else(|| panic!("decided under neither policy: {hash}"));
+            assert_eq!(permit.rules(), [rule], "decided under {hash}");
+            decided_under.insert(hash.clone());
+        }
+        assert_eq!(decided_under.len(), 2, "each read did not swap the policy");
+    }
+
+    /// GAT-009 (the second note of the reviewer's read 8233240177, ruling
+    /// 8233327618): a run let go here, by its release or by a newer claim,
+    /// drops its plan's hash with its plan, as the run's end does.
+    #[tokio::test]
+    async fn gat_009_a_run_let_go_keeps_no_hash_of_its_plan() {
+        for how in ["released", "claimed again"] {
+            let calls = calls_over(Arc::new(MemoryStore::new()));
+            let run_id = calls.start("code", &CallContext::new(), None).await;
+            let claim = calls.claim_of(&run_id).expect("the run's claim");
+            calls.planned(&run_id, Some(claim), "apr_plan");
+            lock(&calls.plan_hashes).insert("apr_plan".to_owned(), "a hash".to_owned());
+            if how == "released" {
+                assert!(calls.release(&run_id, Some(claim)), "{how}: not released");
+            } else {
+                calls.take_claim(&run_id);
+            }
+            assert_eq!(calls.plan_of(&run_id), None, "{how}: its plan is kept");
+            assert!(
+                !lock(&calls.plan_hashes).contains_key("apr_plan"),
+                "{how}: its plan's hash is kept"
+            );
+        }
+    }
+
+    // --- GAT-009: what a resumed call's approval counts for ------------------------------
+
+    /// Approval requests in memory. With `fail_at` at `n`, the `n`th read of
+    /// a request from then on fails, once; at 0, none does.
+    struct FailsARead {
+        inner: MemoryStore,
+        fail_at: Mutex<u64>,
+    }
+
+    #[async_trait::async_trait]
+    impl callgate_journal::ApprovalStore for FailsARead {
+        async fn insert_approval(
+            &self,
+            row: &callgate_journal::ApprovalRow,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.inner.insert_approval(row).await
+        }
+        async fn approval(
+            &self,
+            id: &str,
+        ) -> Result<Option<callgate_journal::ApprovalRow>, callgate_journal::StoreError> {
+            let left = std::mem::take(&mut *lock(&self.fail_at));
+            *lock(&self.fail_at) = left.saturating_sub(1);
+            if left == 1 {
+                return Err(callgate_journal::StoreError::new(
+                    "this read of a request fails",
+                ));
+            }
+            self.inner.approval(id).await
+        }
+        async fn decide_approval(
+            &self,
+            row: &callgate_journal::ApprovalRow,
+            now: u64,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.decide_approval(row, now).await
+        }
+        async fn spend_approval(
+            &self,
+            id: &str,
+            item: u32,
+            spender: Option<&str>,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.spend_approval(id, item, spender).await
+        }
+        async fn unspend_approval(
+            &self,
+            id: &str,
+            item: u32,
+            spender: &str,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.unspend_approval(id, item, spender).await
+        }
+        async fn approval_spent(
+            &self,
+            id: &str,
+            item: u32,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.approval_spent(id, item).await
+        }
+        async fn claim_approval(
+            &self,
+            id: &str,
+            claim: u32,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.claim_approval(id, claim).await
+        }
+        async fn seal_grant_expiry(
+            &self,
+            id: &str,
+            item: u32,
+            sealed: &callgate_journal::GrantExpiry,
+        ) -> Result<Option<callgate_journal::GrantExpiry>, callgate_journal::StoreError> {
+            self.inner.seal_grant_expiry(id, item, sealed).await
+        }
+        async fn expire_approval(
+            &self,
+            id: &str,
+            now: u64,
+        ) -> Result<Option<callgate_journal::ApprovalRow>, callgate_journal::StoreError> {
+            self.inner.expire_approval(id, now).await
+        }
+        async fn close_approval(
+            &self,
+            id: &str,
+            now: u64,
+        ) -> Result<Option<callgate_journal::ApprovalRow>, callgate_journal::StoreError> {
+            self.inner.close_approval(id, now).await
+        }
+        async fn pending_approvals(
+            &self,
+            now: u64,
+        ) -> Result<Vec<callgate_journal::ApprovalRow>, callgate_journal::StoreError> {
+            self.inner.pending_approvals(now).await
+        }
+        async fn note_delivery_failure(
+            &self,
+            id: &str,
+            channel: &str,
+            cap: u32,
+        ) -> Result<Option<u32>, callgate_journal::StoreError> {
+            self.inner.note_delivery_failure(id, channel, cap).await
+        }
+        async fn delivery_failures(
+            &self,
+            id: &str,
+        ) -> Result<BTreeMap<String, u32>, callgate_journal::StoreError> {
+            self.inner.delivery_failures(id).await
+        }
+    }
+
+    /// A policy of `rules`: each one's id, condition and verdict.
+    fn policy_of(rules: &[(&str, &str, &str)]) -> InForce {
+        let mut text = "version = 1\n\n[server.svc]\ncommand = \"true\"\n".to_owned();
+        for (id, when, verdict) in rules {
+            text.push_str(&format!(
+                "\n[[rule]]\nid = \"{id}\"\nwhen = '{when}'\nverdict = \"{verdict}\"\n"
+            ));
+        }
+        let loaded = crate::config::load(std::path::Path::new("callgate.toml"), text.as_bytes())
+            .unwrap_or_else(|problems| panic!("the config: {problems:?}"));
+        InForce::new(loaded.policy, loaded.labels, loaded.trusted_servers)
+    }
+
+    /// Calls under a policy of `rules`, whose asks go to a person, and the
+    /// store of their requests.
+    fn asking_calls(rules: &[(&str, &str, &str)]) -> (Calls, Arc<FailsARead>) {
+        use base64::Engine as _;
+
+        let calls = calls_over(Arc::new(MemoryStore::new())).in_force(policy_of(rules));
+        let ring = crate::approvals::parse_key_ring(
+            &base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
+        )
+        .expect("a ring");
+        let requests = Arc::new(FailsARead {
+            inner: MemoryStore::new(),
+            fail_at: Mutex::default(),
+        });
+        let journal = calls.journal.clone();
+        let engine = crate::approvals::Approvals::new(
+            Arc::new(ring),
+            requests.clone(),
+            journal.clone(),
+            Duration::from_secs(60),
+        );
+        let mut calls = calls.with_approver(Arc::new(Approver::new(Arc::new(engine), journal)));
+        calls.gate = calls.gate.approvals(true);
+        (calls, requests)
+    }
+
+    /// A direct `svc.ping` that asked, under a policy of `rules`, and whose
+    /// request, which shows the rule `refunds`, a person approved: the
+    /// calls, their requests, the run and the request.
+    async fn approved_under(
+        rules: &[(&str, &str, &str)],
+        context: &CallContext,
+    ) -> (Calls, Arc<FailsARead>, String, String) {
+        let (calls, requests) = asking_calls(rules);
+        let run_id = calls.start("direct", context, None).await;
+        let tool = ping_tool();
+        let begun = match calls.begin(direct_call(&run_id, &tool), json!({})).await {
+            Started::Begun(begun) => begun,
+            Started::Ended(end) => panic!("ended before its decision: {end:?}"),
+        };
+        let Outcome::NeedsApproval(ticket) = &begun.outcome else {
+            panic!("it does not ask: {:?}", begun.outcome);
+        };
+        assert_eq!(begun.asking, ["refunds"]);
+        let asked = crate::approvals::Asked {
+            tool: begun.namespaced.clone(),
+            arguments: json!({}),
+            labels: Vec::new(),
+            verdict: "ask".to_owned(),
+            rules: ticket.decision().rules.clone(),
+            asking: begun.asking.clone(),
+            scopes: Vec::new(),
+            policy_hash: begun.policy_hash.clone(),
+            tool_hash: begun.tool_hash.clone(),
+            rule: Some("refunds".to_owned()),
+            reason: None,
+            why: Vec::new(),
+            sequence: Some(SEQUENCE),
+        };
+        drop(begun);
+        let engine = calls.approver().expect("an approver").engine();
+        let now = engine.now_ms();
+        let request = engine
+            .request(&run_id, crate::approvals::Kind::Call, vec![asked], now)
+            .await
+            .expect("requested");
+        let answer = crate::approvals::Answer::Approve;
+        engine
+            .answer(&request.approval_id, answer, "local", "terminal", now)
+            .await
+            .expect("approved");
+        (calls, requests, run_id, request.approval_id)
+    }
+
+    /// [`direct_call`] of run `run_id`, resumed with its request `asked`.
+    fn resumed_call<'a>(run_id: &'a str, tool: &'a Tool, asked: &'a str) -> Dispatch<'a> {
+        Dispatch {
+            resume: Some(asked),
+            ..direct_call(run_id, tool)
+        }
+    }
+
+    /// The decisions of run `run_id`, in order.
+    async fn decisions_of(calls: &Calls, run_id: &str) -> Vec<Value> {
+        calls.journal().flush().await.expect("flushed");
+        let entries = calls.journal().entries(run_id).await.expect("the records");
+        entries
+            .into_iter()
+            .filter(|entry| entry.kind == callgate_journal::EntryKind::Decision)
+            .map(|entry| entry.data)
+            .collect()
+    }
+
+    /// How `begun` is resolved; or, when a person is asked about it, the
+    /// request, which nobody answers.
+    async fn resolved_or_asked<'a>(
+        calls: &Calls,
+        requests: &FailsARead,
+        begun: Begun<'a>,
+    ) -> Result<Resolved<'a>, Box<callgate_journal::ApprovalRow>> {
+        let request = async {
+            loop {
+                let pending = callgate_journal::ApprovalStore::pending_approvals(requests, 0)
+                    .await
+                    .expect("read");
+                if let Some(request) = pending.into_iter().next() {
+                    return request;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::select! {
+                resolved = calls.resolve(begun, None) => Ok(resolved),
+                request = request => Err(Box::new(request)),
+            }
+        })
+        .await
+        .expect("an end, or a request, in time")
+    }
+
+    /// GAT-009 (finding 6 of the read 8233240177; 8233259209): a resumed
+    /// call whose request the store fails to read once was shown nothing,
+    /// so its approval counts for no rule. The request shows `refunds`; the
+    /// policy in force at the resume has `second` ask too. Whichever one of
+    /// the resume's reads of the request fails, the call is not allowed on
+    /// that answer: it asks again, with `second` shown, or it is refused.
+    /// The failed read that the ruling is about, the one of what the request
+    /// was shown with, asks again.
+    ///
+    /// The mutant: what the person was shown, taken from the policy in force
+    /// when the request cannot be read.
+    #[tokio::test]
+    async fn gat_009_a_request_that_cannot_be_read_was_shown_nothing() {
+        let refunds = ("refunds", "true", "ask");
+        let tool = ping_tool();
+        let mut asked_again = Vec::new();
+        for nth in 1..=4 {
+            let (calls, requests, run_id, first) =
+                approved_under(&[refunds], &CallContext::new()).await;
+            calls.put_in_force(policy_of(&[refunds, ("second", "true", "ask")]));
+            *lock(&requests.fail_at) = nth;
+            let begun = match calls
+                .begin(resumed_call(&run_id, &tool, &first), json!({}))
+                .await
+            {
+                Started::Begun(begun) => begun,
+                Started::Ended(end) => panic!("read {nth}: ended before its decision: {end:?}"),
+            };
+            let ended = match resolved_or_asked(&calls, &requests, *begun).await {
+                Ok(resolved) => Some(resolved),
+                Err(request) => {
+                    assert_ne!(request.approval_id, first);
+                    assert_eq!(
+                        request.items[0].detail["asking"],
+                        json!(["refunds", "second"]),
+                        "read {nth}: {request:?}"
+                    );
+                    asked_again.push(nth);
+                    None
+                }
+            };
+            let decisions = decisions_of(&calls, &run_id).await;
+            assert!(
+                !matches!(ended, Some(Resolved::Ready(_))),
+                "read {nth} of the request failed, and the call is allowed on an answer that \
+                 never covered `second`: {decisions:#?}"
+            );
+            assert!(
+                decisions.iter().all(|d| d["verdict"] != "allow"),
+                "read {nth}: {decisions:#?}"
+            );
+        }
+        // The first read, of whether the request was refused, has no part in
+        // what it was shown with; the second is that read.
+        assert!(
+            asked_again.contains(&2),
+            "asked again only after the failed reads {asked_again:?}"
+        );
+    }
+
+    /// A `svc.ping` asked about under a first policy, resumed under a second
+    /// that asks too, and the first put back before its answer is taken: how
+    /// it was resolved, its run's decisions, and the first policy's hash. The
+    /// first policy also denies a call of a conversation that has read `pii`,
+    /// which, when `tainted`, this one's has since the request.
+    async fn first_policy_put_back(tainted: bool) -> (Option<CallEnd>, Vec<Value>, String) {
+        let first_rules = [
+            ("refunds", "true", "ask"),
+            ("no-pii", "conv.seen(\"pii\")", "deny"),
+        ];
+        let tool = ping_tool();
+        let conversation = Conversation::named("chat-7").expect("an id");
+        let context = CallContext::new().with_conversation(conversation.clone());
+        let (calls, _requests, run_id, request) = approved_under(&first_rules, &context).await;
+        let first = calls.policy().hash().to_string();
+        calls.put_in_force(policy_of(&[("second", "true", "ask")]));
+        if tainted {
+            calls
+                .seed_conversation(&conversation, &["pii".to_owned()])
+                .await
+                .expect("another run's taint");
+        }
+        let begun = match calls
+            .begin(resumed_call(&run_id, &tool, &request), json!({}))
+            .await
+        {
+            Started::Begun(begun) => begun,
+            Started::Ended(end) => panic!("ended before its decision: {end:?}"),
+        };
+        assert_ne!(begun.policy_hash, first, "the second policy decided it");
+        assert!(matches!(begun.outcome, Outcome::NeedsApproval(_)));
+        calls.put_in_force(policy_of(&first_rules));
+        let ended = match calls.resolve(*begun, None).await {
+            Resolved::Ended(end) => Some(end),
+            Resolved::Ready(_) => None,
+        };
+        (ended, decisions_of(&calls, &run_id).await, first)
+    }
+
+    /// GAT-009 (finding 7 of the read 8233240177; the ruling 8233327618): an
+    /// approval counts without a new decision only when the policy the
+    /// person was shown, the policy the call was decided under and the
+    /// policy in force when the answer is taken are one. Here the first and
+    /// the last are, and the call was decided under another: the policy in
+    /// force decides it again, with the taint its conversation has now, and
+    /// its `deny` holds.
+    ///
+    /// The mutant: the comparison without the hash of the ticket's own
+    /// decision.
+    #[tokio::test]
+    async fn gat_009_a_policy_put_back_can_deny_a_resumed_call() {
+        let (ended, decisions, first) = first_policy_put_back(true).await;
+        assert!(
+            matches!(ended, Some(CallEnd::Denied(_))),
+            "the policy in force denies it, and it did not end denied: {decisions:#?}"
+        );
+        let last = decisions.last().expect("a decision");
+        assert_eq!(last["verdict"], "deny", "{decisions:#?}");
+        assert_eq!(last["policy_hash"], first, "{decisions:#?}");
+    }
+
+    /// The same, when the first policy asks still: the approval counts, and
+    /// the record names that policy's rules with its hash, never the second
+    /// policy's. The same mutant.
+    #[tokio::test]
+    async fn gat_009_a_policy_put_back_allows_a_resumed_call_by_its_own_rules() {
+        let (ended, decisions, first) = first_policy_put_back(false).await;
+        assert!(ended.is_none(), "{ended:?}: {decisions:#?}");
+        let last = decisions.last().expect("a decision");
+        assert_eq!(last["verdict"], "allow", "{decisions:#?}");
+        assert_eq!(last["policy_hash"], first, "{decisions:#?}");
+        assert_eq!(
+            last["rules"],
+            json!(["refunds"]),
+            "one policy's hash on another's rules: {decisions:#?}"
+        );
+    }
+
+    /// GAT-009 (point 2 of the ruling 8237029298): an approval given under
+    /// another policy is decided again under one value, read once: its rules
+    /// never meet the labels of another, and its record names its hash. The
+    /// call is asked about under a first policy. When its answer is taken,
+    /// each read of the policy puts another of two values in force. Each of
+    /// the two asks only with the label its own entry gives the tool, so a
+    /// decision that read the policy twice would match no rule and be
+    /// denied.
+    ///
+    /// The mutant: the labels of the decision made again taken from the
+    /// policy in force then, not from the value the answer was taken under.
+    #[tokio::test]
+    async fn gat_009_an_approval_decided_again_never_meets_the_labels_of_another_policy() {
+        /// `svc.ping` has the one label `label`, and is asked about by
+        /// `refunds`, which the person was shown, only with it.
+        fn asked_only_as(label: &str) -> InForce {
+            let text = format!(
+                "version = 1\n\n[server.svc]\ncommand = \"true\"\n\n\
+                 [[label]]\ntools = [\"svc.ping\"]\nadd = [\"{label}\"]\n\n\
+                 [[rule]]\nid = \"refunds\"\nwhen = '\"{label}\" in tool.sinks'\nverdict = \"ask\"\n\n\
+                 [[rule]]\nid = \"{label}-only\"\nwhen = '\"{label}\" in tool.sinks'\nverdict = \"allow\"\n"
+            );
+            let loaded =
+                crate::config::load(std::path::Path::new("callgate.toml"), text.as_bytes())
+                    .unwrap_or_else(|problems| panic!("the config: {problems:?}"));
+            InForce::new(loaded.policy, loaded.labels, loaded.trusted_servers)
+        }
+
+        let tool = ping_tool();
+        for (taken, next) in [("egress", "write"), ("write", "egress")] {
+            let (calls, _requests, run_id, request) =
+                approved_under(&[("refunds", "true", "ask")], &CallContext::new()).await;
+            let shown_under = calls.policy().hash().to_string();
+            let begun = match calls
+                .begin(resumed_call(&run_id, &tool, &request), json!({}))
+                .await
+            {
+                Started::Begun(begun) => begun,
+                Started::Ended(end) => panic!("ended before its decision: {end:?}"),
+            };
+            let value = asked_only_as(taken);
+            let hash = value.hash().to_string();
+            calls.put_in_force(value);
+            *lock(&calls.swap_on_read) = Some(Arc::new(asked_only_as(next)));
+            let resolved = calls.resolve(*begun, None).await;
+
+            let decisions = decisions_of(&calls, &run_id).await;
+            assert!(
+                matches!(resolved, Resolved::Ready(_)),
+                "{taken}, then {next}: the approval does not count: {decisions:#?}"
+            );
+            let last = decisions.last().expect("a decision");
+            assert_eq!(last["verdict"], "allow", "{decisions:#?}");
+            assert_eq!(last["policy_hash"], hash, "{decisions:#?}");
+            assert_eq!(last["asked_policy_hash"], shown_under, "{decisions:#?}");
+            let mut rules = [format!("{taken}-only"), "refunds".to_owned()];
+            rules.sort();
+            assert_eq!(last["rules"], json!(rules), "{decisions:#?}");
+            let labels: Vec<&Value> = last["labels"]
+                .as_array()
+                .expect("the labels")
+                .iter()
+                .map(|used| &used["label"])
+                .collect();
+            assert_eq!(labels, [taken], "{decisions:#?}");
+        }
+    }
+
+    /// GAT-009 (the ruling 8234564903): a decision that a site of the run's
+    /// approved plan answers names the hash the plan was shown under,
+    /// whenever that is not the hash in force. A plan is approved under one
+    /// policy, and another that asks by the same rule is in force when its
+    /// script calls. The store fails the read of the plan's hash once: no
+    /// site answers that call, so a person is asked, and the site is not
+    /// spent. Nothing is kept of the failure: the next call reads again, and
+    /// the site answers it, with both hashes.
+    ///
+    /// The mutant: a site that answers although the plan's hash was not read.
+    #[tokio::test]
+    async fn gat_009_a_plan_whose_hash_cannot_be_read_answers_no_call() {
+        let refunds = ("refunds", "true", "ask");
+        let (calls, requests) = asking_calls(&[refunds]);
+        let shown_under = calls.policy().hash().to_string();
+        let tool = ping_tool();
+        let run_id = calls.start("code", &CallContext::new(), None).await;
+        let claim = Some(calls.take_claim(&run_id));
+        let item = crate::approvals::PlanItem {
+            asked: crate::approvals::Asked {
+                tool: "svc.ping".to_owned(),
+                arguments: json!({}),
+                labels: Vec::new(),
+                verdict: "ask".to_owned(),
+                rules: vec!["refunds".to_owned()],
+                asking: vec!["refunds".to_owned()],
+                scopes: Vec::new(),
+                policy_hash: shown_under.clone(),
+                tool_hash: callgate_catalog::lock::pin(&callgate_catalog::lock::definition(&tool)),
+                rule: Some("refunds".to_owned()),
+                reason: None,
+                why: Vec::new(),
+                sequence: None,
+            },
+            site: callgate_gate::approvals::PlanSite {
+                line: 1,
+                column: 1,
+                context: "once".to_owned(),
+                verdict: "ask".to_owned(),
+                depends: false,
+                bound: true,
+                dynamic: Vec::new(),
+                positional: Vec::new(),
+                mapping: Vec::new(),
+            },
+            literal: true,
+            dynamic: Vec::new(),
+            position_names: Vec::new(),
+            parameters: Vec::new(),
+        };
+        let summary = callgate_gate::approvals::PlanSummary {
+            sites_total: 1,
+            sites_shown: 1,
+            unresolved: 0,
+        };
+        let engine = calls.approver().expect("an approver").engine();
+        let now = engine.now_ms();
+        let plan = engine
+            .request_plan(&run_id, vec![item], summary, "svc.ping()\n", now)
+            .await
+            .expect("requested")
+            .approval_id;
+        let answer = crate::approvals::Answer::Approve;
+        engine
+            .answer(&plan, answer, "local", "terminal", now)
+            .await
+            .expect("approved");
+        calls.planned(&run_id, claim, &plan);
+        let other = ("no-pii", "conv.seen(\"pii\")", "deny");
+        calls.put_in_force(policy_of(&[refunds, other]));
+        let in_force = calls.policy().hash().to_string();
+        assert_ne!(in_force, shown_under);
+
+        *lock(&requests.fail_at) = 1;
+        for seq in 1..=2 {
+            let dispatch = Dispatch {
+                caller: Caller::Code,
+                seq,
+                ..direct_call(&run_id, &tool)
+            };
+            let begun = match calls.begin(dispatch, json!({})).await {
+                Started::Begun(begun) => begun,
+                Started::Ended(end) => panic!("call {seq} ended before its decision: {end:?}"),
+            };
+            let resolved = if seq == 1 {
+                resolved_or_asked(&calls, &requests, *begun).await
+            } else {
+                assert_eq!(*lock(&requests.fail_at), 0, "the read did not fail");
+                Ok(calls.resolve(*begun, None).await)
+            };
+            let decisions = decisions_of(&calls, &run_id).await;
+            for allow in decisions.iter().filter(|d| d["verdict"] == "allow") {
+                assert_eq!(
+                    allow["asked_policy_hash"], shown_under,
+                    "allowed by the plan, whose hash it does not name: {decisions:#?}"
+                );
+            }
+            let last = decisions.last().expect("a decision");
+            assert_eq!(last["policy_hash"], in_force, "{decisions:#?}");
+            if seq == 1 {
+                let asked = resolved.err().expect("a person is asked about the call");
+                assert_eq!(asked.kind, "call", "{asked:?}");
+                assert_eq!(last["verdict"], "ask", "{decisions:#?}");
+            } else {
+                assert!(matches!(resolved, Ok(Resolved::Ready(_))), "{decisions:#?}");
+                assert_eq!(last["verdict"], "allow", "{decisions:#?}");
+                assert_eq!(last["approval_id"], plan, "{decisions:#?}");
+            }
+        }
     }
 
     /// The same ruling for a new script: the read at its start gives the
