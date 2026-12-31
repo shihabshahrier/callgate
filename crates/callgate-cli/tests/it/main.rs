@@ -110,6 +110,8 @@ mod site_markers;
 // Workers' scratch directories (EXE-003, #422).
 #[cfg(unix)]
 mod scratch_dirs;
+// What the script language does with each construct (EXE-004, #739).
+mod script_language;
 // The largest script `execute_code` takes (EXE-003, #486).
 mod script_size;
 mod secrets;

@@ -46,7 +46,7 @@ Each decision records the context, the choice, the alternatives considered, and 
 
 - **Decision:** Monty 1.7 (`monty`, `monty-type-checking`; MIT, and Python-2.0.1 for the three CPython stdlib modules `monty` 1.7 embeds; 1.4 until #228, 1.7 by the ruling of 2026-11-25 on #228, see ADR-013) as the Tier 0 Python interpreter, inside our OS-sandboxed worker.
 - **Why:** pauses at every host call, serializable state, resource limits, type checking against our stubs via `ty`, microsecond-to-millisecond start, active development.
-- **Risks:** a Python subset (no inheritance, generators, several stdlib modules); a garbage-collector escape was found in its first bounty; snapshots are unauthenticated. Mitigations: OS sandbox, sealed snapshots, Tier 1 escalation, decision D2.
+- **Risks:** a Python subset (no `super()`, subclasses of built-in classes, generator functions, several stdlib modules); a garbage-collector escape was found in its first bounty; snapshots are unauthenticated. Mitigations: OS sandbox, sealed snapshots, Tier 1 escalation, decision D2.
 
 ## ADR-006: our own worker binary instead of `monty-pool`
 

@@ -9074,8 +9074,9 @@ fn failed(
                 "The script uses a feature callgate's Python does not have{place}: {}",
                 stop(message)
             ),
-            "Scripts run in Monty, a subset of Python without classes with inheritance, \
-             generators and some modules."
+            "Scripts run in Monty, a subset of Python without `super()`, subclasses of built-in \
+             classes, metaclasses, method decorators, generator functions, `del`, `async with`, \
+             `async for`, third-party packages and several standard library modules."
                 .to_owned(),
             "Write it without that feature and run it again.",
         ),
