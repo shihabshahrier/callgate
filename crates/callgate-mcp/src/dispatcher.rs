@@ -240,6 +240,13 @@ impl Dispatcher {
         Ok(self.server(server)?.epoch())
     }
 
+    /// `server`'s listing epoch now, when it has a connection the next
+    /// request would use: `None` when that request would connect anew, which
+    /// moves the epoch. Nothing is started or sent.
+    pub async fn live_epoch(&self, server: &str) -> Option<u64> {
+        self.server(server).ok()?.live_epoch().await
+    }
+
     /// `server`'s listing epoch once it is connected: connecting, which
     /// moves the epoch when a new connection is made (C2 of the review of
     /// #275). Nothing is sent to the server but the connection's own.

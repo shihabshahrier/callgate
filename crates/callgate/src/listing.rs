@@ -180,6 +180,8 @@ pub(crate) struct Listings {
     /// One listing of a server at a time: a listing and its keeping go
     /// together, so two cannot cross (#243 review).
     listing: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    /// How each server's listings end, for the checks that wait for one.
+    ends: HashMap<String, Arc<Ends>>,
     /// Pending tools are written one at a time, each with the state kept
     /// when it runs, so the store ends as the last listing left it.
     recording: tokio::sync::Mutex<()>,
@@ -215,6 +217,43 @@ pub(crate) struct Listings {
     keeps: std::sync::atomic::AtomicU64,
 }
 
+/// How one listing of a server ended, as the checks that wait are told.
+#[derive(Debug, Clone, Default)]
+struct End {
+    /// Which listing of the server it was, by when it began.
+    number: u64,
+    /// Whether a check made it ([`Listings::relisted`]).
+    for_check: bool,
+    /// Why it failed; `None` for one that is kept.
+    error: Option<DispatchError>,
+}
+
+/// The ends of one server's listings, whoever asked for them: what the
+/// checks of calls waiting together share (the ruling 8254491410 on #791).
+#[derive(Debug, Default)]
+struct Ends {
+    /// The listings begun so far, each under the server's guard.
+    begun: std::sync::atomic::AtomicU64,
+    last: tokio::sync::watch::Sender<End>,
+}
+
+impl Ends {
+    /// The number of a listing that begins now.
+    fn begin(&self) -> u64 {
+        self.begun.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+    }
+
+    /// Tells the checks that wait how listing `number` ended. Told before the
+    /// server's guard is let go, and once the listing is kept.
+    fn tell(&self, number: u64, for_check: bool, error: Option<DispatchError>) {
+        self.last.send_replace(End {
+            number,
+            for_check,
+            error,
+        });
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -228,6 +267,10 @@ impl Listings {
         secrets: Arc<LoadedSecrets>,
         pins: Arc<Pins>,
     ) -> Self {
+        let ends = servers
+            .iter()
+            .map(|server| (server.clone(), Arc::default()))
+            .collect();
         let listing = servers
             .iter()
             .map(|server| (server.clone(), Arc::new(tokio::sync::Mutex::new(()))))
@@ -237,6 +280,7 @@ impl Listings {
             servers,
             kept: Mutex::new(BTreeMap::new()),
             listing,
+            ends,
             recording: tokio::sync::Mutex::new(()),
             recorded: Mutex::new(BTreeMap::new()),
             pins,
@@ -539,14 +583,31 @@ impl Listings {
             Some(one) => Some(one.lock().await),
             None => None,
         };
+        crate::stack::boxed(|| self.list_held(principal, server, false)).await
+    }
+
+    /// [`relist`](Self::relist), once its caller holds `server`'s guard;
+    /// `for_check` for a call's check ([`relisted`](Self::relisted)).
+    async fn list_held(
+        &self,
+        principal: &str,
+        server: &str,
+        for_check: bool,
+    ) -> Result<Kept, DispatchError> {
+        let ends = self.ends.get(server);
+        let number = ends.map(|ends| ends.begin());
         let started = self.now_ms().unwrap_or(0);
-        match self.dispatcher.listing(server).await {
+        let kept = match self.dispatcher.listing(server).await {
             Ok(listed) => Ok(self.kept_listing(principal, server, listed, started).await),
             Err(error) => {
                 self.forget(principal, server);
                 Err(error)
             }
+        };
+        if let (Some(ends), Some(number)) = (ends, number) {
+            ends.tell(number, for_check, kept.as_ref().err().cloned());
         }
+        kept
     }
 
     /// Keeps `listed`, listed for `principal` at `started`, with the
@@ -662,6 +723,7 @@ impl Listings {
             let dispatcher = self.dispatcher.clone();
             let server = server.clone();
             let one = self.listing.get(&server).cloned();
+            let ends = self.ends.get(&server).cloned();
             let clock = self.clock.clone();
             listing.spawn(async move {
                 // Held until this listing is kept: one listing of a server
@@ -670,9 +732,11 @@ impl Listings {
                     Some(one) => Some(one.lock_owned().await),
                     None => None,
                 };
+                let begun = ends.map(|ends| (ends.begin(), ends));
                 let started = crate::clock::unix_ms(clock.now().unwrap_or(std::time::UNIX_EPOCH));
                 let tools = dispatcher.listing(&server).await;
-                (server, tools, u64::try_from(started).unwrap_or(0), held)
+                let started = u64::try_from(started).unwrap_or(0);
+                (server, tools, started, begun, held)
             });
         }
         // Every warning here that leaves a server's tools out, its whole
@@ -687,7 +751,7 @@ impl Listings {
         // servers cannot deadlock (C1 of the review of #275).
         let mut outcomes: HashMap<String, Result<Kept, DispatchError>> = HashMap::new();
         while let Some(joined) = listing.join_next().await {
-            let Ok((server, tools, started, held)) = joined else {
+            let Ok((server, tools, started, begun, held)) = joined else {
                 continue;
             };
             let outcome = match tools {
@@ -702,6 +766,9 @@ impl Listings {
                     Err(error)
                 }
             };
+            if let Some((number, ends)) = begun {
+                ends.tell(number, false, outcome.as_ref().err().cloned());
+            }
             drop(held);
             outcomes.insert(server, outcome);
         }
@@ -1027,13 +1094,71 @@ impl Listings {
         *checked = hash;
     }
 
-    /// `server`'s tool `tool`, listed now, through the pin check: for a call
-    /// whose server's listing epoch moved since the tool was looked up (C2
-    /// of the review of #275).
+    /// `server`'s tool `tool`, through the pin check, in a listing made at the
+    /// server's epoch now: for a call whose server's epoch moved since the
+    /// tool was looked up (C2 of the review of #275).
+    ///
+    /// Any listing made at that epoch will do, whatever its `ttlMs` and
+    /// whoever asked for it (the ruling 8254491410 on #791): the one kept, or
+    /// the next to end. So calls that need this check together wait for one
+    /// connection and two listings at most, however many they are: the one
+    /// under way when they came, which may be of an older epoch, and one that
+    /// began after. That one is the answer even if the epoch moved in it,
+    /// and so is its failure; the failure of a listing under way is theirs
+    /// too when a check made it. No failure is kept for a later check.
+    ///
+    /// The listing runs in the call whose turn it is, and is stopped with
+    /// it. When that call is dropped, the next in turn lists the server; when
+    /// none is left, nobody does.
     pub(crate) async fn relisted(&self, server: &str, tool: &str) -> Result<Lookup, DispatchError> {
+        let (Some(ends), Some(turn)) = (self.ends.get(server), self.listing.get(server)) else {
+            let kept = self.relist(LOCAL_USER, server).await?;
+            return Ok(found_in(&kept, tool).unwrap_or(Lookup::NotListed));
+        };
+        let mut last = ends.last.subscribe();
+        let came = ends.begun.load(std::sync::atomic::Ordering::SeqCst);
         self.refresh().await;
-        let kept = self.relist(LOCAL_USER, server).await?;
-        Ok(found_in(&kept, tool).unwrap_or(Lookup::NotListed))
+        loop {
+            if let Some(epoch) = self.dispatcher.live_epoch(server).await
+                && let Some(found) = self.kept_tool(server, tool, Some(epoch))
+            {
+                return Ok(found);
+            }
+            let _turn = tokio::select! {
+                biased;
+                _ = last.changed() => {
+                    let end = last.borrow_and_update().clone();
+                    let after = end.number > came;
+                    match end.error {
+                        Some(error) if after || end.for_check => return Err(error),
+                        None if after => {
+                            if let Some(found) = self.kept_tool(server, tool, None) {
+                                return Ok(found);
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                turn = turn.lock() => turn,
+            };
+            // A listing that ended just before its guard was let go.
+            if last.has_changed().unwrap_or(false) {
+                continue;
+            }
+            let kept = crate::stack::boxed(|| self.list_held(LOCAL_USER, server, true)).await?;
+            return Ok(found_in(&kept, tool).unwrap_or(Lookup::NotListed));
+        }
+    }
+
+    /// Tool `tool` in the listing kept of `server`, if one is, and, with
+    /// `epoch`, if it began at that epoch.
+    fn kept_tool(&self, server: &str, tool: &str, epoch: Option<u64>) -> Option<Lookup> {
+        let kept = lock(&self.kept);
+        let entry = kept
+            .get(&(LOCAL_USER.to_owned(), server.to_owned()))
+            .filter(|entry| epoch.is_none_or(|epoch| entry.taken.epoch == epoch))?;
+        Some(found_in(entry, tool).unwrap_or(Lookup::NotListed))
     }
 
     /// Gives `run` the listing of `server` kept since its own, if there is
@@ -1524,6 +1649,73 @@ mod tests {
             std::fs::write(&next, lock.text()).expect("write the lock");
             std::fs::rename(&next, &path).expect("replace the lock");
         }
+    }
+
+    /// Waits until server 0 has had `count` listings asked of it.
+    async fn asked(servers: &Servers, count: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while servers.listed(0) < count {
+            assert!(std::time::Instant::now() < deadline, "no listing {count}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// CON-005 (point 3 of the ruling 8254491410 on #791): a check's listing
+    /// that fails is the failure of a check that came while it ran too, and
+    /// of no later one, which lists the server again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn con_005_a_checks_failed_listing_is_shared_and_not_kept() {
+        let servers = Servers::new(
+            &["svc"],
+            r#"{"ttlMs": 600000}, "list_delay_ms": 1000"#,
+            SetClock::at(NOW),
+        );
+        let first = servers.listings.relisted("svc", "t");
+        let second = async {
+            asked(&servers, 1).await;
+            servers.listings.relisted("svc", "t").await
+        };
+        let stopped = async {
+            asked(&servers, 1).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            servers.mocks[0].kill(servers.mocks[0].pids()[0]);
+        };
+        let (first, second, ()) = tokio::join!(first, second, stopped);
+        let shared = servers.listed(0);
+        let later = servers.listings.relisted("svc", "t").await;
+        let listed = servers.listed(0);
+        servers.dispatcher.shutdown().await;
+        assert!(first.is_err(), "{first:?}");
+        assert_eq!(second.err(), first.err());
+        assert_eq!(shared, 1, "the second check listed the server itself");
+        later.expect("the later check");
+        assert_eq!(listed, 2);
+    }
+
+    /// CON-005 (point 3 of the ruling 8254491410 on #791): the listing of
+    /// another request, under way when a check came, may be of the
+    /// connection before. When it fails, the check lists the server itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn con_005_a_check_outlives_the_failed_listing_it_found_under_way() {
+        let servers = Servers::new(
+            &["svc"],
+            r#"{"ttlMs": 600000}, "list_delay_ms": 1000"#,
+            SetClock::at(NOW),
+        );
+        let lookup = servers.listings.lookup("svc", "t");
+        let check = async {
+            asked(&servers, 1).await;
+            servers.listings.relisted("svc", "t").await
+        };
+        let stopped = async {
+            asked(&servers, 1).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            servers.mocks[0].kill(servers.mocks[0].pids()[0]);
+        };
+        let (lookup, check, ()) = tokio::join!(lookup, check, stopped);
+        servers.dispatcher.shutdown().await;
+        assert!(lookup.is_err(), "{lookup:?}");
+        check.expect("the check");
     }
 
     /// C1 on #275: two requests that list the same stale servers at once

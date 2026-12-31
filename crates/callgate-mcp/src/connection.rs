@@ -352,6 +352,17 @@ impl Server {
         }
     }
 
+    /// The server's listing epoch now, when it has a connection the next
+    /// request would use. Waits for a start under way; starts nothing.
+    pub(crate) async fn live_epoch(&self) -> Option<u64> {
+        let state = self.state.lock().await;
+        state
+            .connection
+            .as_ref()
+            .filter(|connection| !is_closed(&connection.client) && !connection.session.ended())
+            .map(|_| self.epoch())
+    }
+
     /// Whether the server has a connection now.
     pub(crate) async fn is_running(&self) -> bool {
         self.state.lock().await.connection.is_some()
