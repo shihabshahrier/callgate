@@ -673,7 +673,7 @@ async fn con_005_calls_that_meet_one_ended_session_share_a_listing(
     });
     let mut answers = Vec::new();
     if batch == Batch::Gather {
-        let calls = vec!["svc.ping()"; TOGETHER].join(", ");
+        let calls = ["svc.ping()"; TOGETHER].join(", ");
         let code = format!("import asyncio\nprint(await asyncio.gather({calls}))\n");
         let answer = call(&client, "execute_code", json!({"code": code})).await;
         assert!(answer.to_string().contains("ping done"), "{answer}");

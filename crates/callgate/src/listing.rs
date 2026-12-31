@@ -1125,8 +1125,8 @@ impl Listings {
             {
                 return Ok(found);
             }
+            // In no order: a turn taken first reads the ends told below.
             let _turn = tokio::select! {
-                biased;
                 _ = last.changed() => {
                     let end = last.borrow_and_update().clone();
                     let after = end.number > came;
@@ -1771,7 +1771,8 @@ mod tests {
     }
 
     /// CON-005 (the ruling 8254491410 on #791): a check that comes once a
-    /// listing was made at the epoch now uses it, though its `ttlMs` is 0.
+    /// listing was made at the epoch now uses it, though its `ttlMs` is 0,
+    /// and does not wait for another request that lists the server meanwhile.
     /// Once that connection is gone the epoch is the same, and the check
     /// lists the server on a new one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1779,7 +1780,12 @@ mod tests {
         let servers = Servers::new(&["svc"], r#"{"ttlMs": 0}"#, SetClock::at(NOW));
         pin_t(&servers);
         let looked = epoch_of(servers.listings.lookup("svc", "t").await);
-        let late = epoch_of(servers.listings.relisted("svc", "t").await);
+        let late = {
+            let _turn = servers.listings.listing["svc"].lock().await;
+            let check = servers.listings.relisted("svc", "t");
+            tokio::time::timeout(Duration::from_secs(10), check).await
+        };
+        let late = epoch_of(late.expect("the check waited for the other listing"));
         let listed = servers.listed(0);
         servers.mocks[0].kill(servers.mocks[0].pids()[0]);
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -1799,9 +1805,12 @@ mod tests {
     /// check through each gap between a look and a wait. It has looked and
     /// waits for its turn; then a listing ends in one of these ways, all of
     /// it before the check runs again. None of them makes it list the server.
+    /// The end told and the turn are then ready at once, and which the check
+    /// takes first is by chance, so each way is run 16 times.
     #[tokio::test]
     async fn con_005_a_check_misses_no_listing_between_its_look_and_its_turn() {
-        for ended in ["kept and told", "kept by a call then dropped", "failed"] {
+        let ways = ["kept and told", "kept by a call then dropped", "failed"];
+        for ended in ways.iter().cycle().take(16 * ways.len()).copied() {
             let servers = Servers::new(&["svc"], r#"{"ttlMs": 0}"#, SetClock::at(NOW));
             pin_t(&servers);
             let listings = &servers.listings;
