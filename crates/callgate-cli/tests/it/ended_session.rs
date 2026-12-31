@@ -760,8 +760,8 @@ async fn con_005_calls_that_share_a_failed_listing_are_all_not_made() {
 }
 
 /// Point 4: the call whose check lists the server is dropped during that
-/// listing, as its script runs out of time. The calls that waited on it
-/// still get a listing, and are made once.
+/// listing, as its script runs out of time. The listing goes on for the
+/// calls that wait on it, and they are made once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn con_005_a_call_dropped_in_its_check_takes_nothing_from_the_others() {
     let keys = "timeout = \"8s\"\n\n[execute.limits]\nwall_ms = 2000";
@@ -804,8 +804,50 @@ async fn con_005_a_call_dropped_in_its_check_takes_nothing_from_the_others() {
         );
     }
     assert_eq!(setup.svc.logged("ran ping"), 5, "svc: {log:?}");
-    // The dropped call's, and one more for all the others.
-    assert_eq!(listed_again(&setup.svc), 2, "svc: {log:?}");
+    assert_eq!(listed_again(&setup.svc), 1, "svc: {log:?}");
+}
+
+/// The reviewer's two calls (8256870160 on #791): the time of the call whose
+/// check began the listing runs out during it. That call is refused as not
+/// made; the listing goes on, in time for the call that came later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_005_a_checks_listing_outlives_the_call_that_began_it() {
+    let setup = Setup::new("code", "50s", "timeout = \"3s\"").await;
+    setup.svc.with(|state| state.ttl_ms = 600_000);
+    let (child, client) = setup.serve().await;
+    direct(&client, "ping").await;
+    // The first call's 404 comes at 1.5 s, and its time ends at 3 s, 0.3 s
+    // before the listing does. The second is sent at 1 s, and has until 4 s.
+    setup.svc.with(|state| {
+        state.list_takes = Duration::from_millis(1800);
+        state.ended_takes = Duration::from_millis(1500);
+        state.calls.push_back(Fate::Ends);
+    });
+    let first = send(&client, "call_tool", to("ping"));
+    let deadline = Instant::now() + LIMIT;
+    while setup.svc.logged("ping s1") < 2 {
+        assert!(Instant::now() < deadline, "svc: {:?}", setup.svc.log());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    setup
+        .svc
+        .with(|state| state.ended_takes = Duration::from_millis(700));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let second = send(&client, "call_tool", to("ping"));
+    let (first, second) = (first.await.expect("one"), second.await.expect("two"));
+    stop(child, client).await;
+    let log = setup.svc.log();
+    assert_eq!(
+        details(&first)["cause"],
+        "not_sent_in_time",
+        "{first}\nsvc: {log:?}"
+    );
+    assert!(
+        second.to_string().contains("ping done"),
+        "{second}\nsvc: {log:?}"
+    );
+    assert_eq!(listed_again(&setup.svc), 1, "svc: {log:?}");
+    assert_eq!(setup.svc.logged("ran ping"), 2, "svc: {log:?}");
 }
 
 /// A server that takes one request at a time: the call gives its slot back

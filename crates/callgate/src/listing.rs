@@ -1770,6 +1770,45 @@ mod tests {
         }
     }
 
+    /// CON-005 (the rule of 8257006791 on #791): a check's listing runs to its
+    /// end while any check waits on the server. The check that began it is
+    /// dropped; another, which came while it ran, gets it. With no check
+    /// left it is stopped, and the server is told so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn con_005_a_checks_listing_lasts_as_long_as_a_check_waits() {
+        for (delay, stays) in [(1_000, true), (20_000, false)] {
+            let hints = format!(r#"{{"ttlMs": 0}}, "list_delay_ms": {delay}"#);
+            let servers = Servers::new(&["svc"], &hints, SetClock::at(NOW));
+            let check = || {
+                let listings = servers.listings.clone();
+                tokio::spawn(async move { listings.relisted("svc", "t").await })
+            };
+            let first = check();
+            asked(&servers, 1).await;
+            let second = check();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            first.abort();
+            if stays {
+                second.await.expect("joined").expect("the listing");
+            } else {
+                second.abort();
+            }
+            let told = |servers: &Servers| {
+                let requests = servers.mocks[0].requests();
+                requests
+                    .iter()
+                    .any(|request| request.method == "notifications/cancelled")
+            };
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !stays && !told(&servers) && std::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let (listed, told) = (servers.listed(0), told(&servers));
+            servers.dispatcher.shutdown().await;
+            assert_eq!((listed, told), (1, !stays), "a listing of {delay} ms");
+        }
+    }
+
     /// CON-005 (the ruling 8254491410 on #791): a check that comes once a
     /// listing was made at the epoch now uses it, though its `ttlMs` is 0,
     /// and does not wait for another request that lists the server meanwhile.
