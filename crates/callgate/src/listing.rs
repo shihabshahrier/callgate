@@ -1797,6 +1797,58 @@ mod tests {
         );
     }
 
+    /// CON-001 (finding 1 of 8251936045 on #786): a lookup dropped while
+    /// its server's listing is in flight leaves no listing in flight, as
+    /// before the listing ran in a task of its own: the server is told at
+    /// once (`notifications/cancelled`), not left to answer nobody while the
+    /// next request lists. The server holds each listing 20 s; three
+    /// lookups, each dropped once the server has its listing's request.
+    /// Within 5 s the server has a cancellation for each of the three.
+    ///
+    /// The mutant: the listing's task not stopped with the call that asked
+    /// for it (`c5a09a0c`): none is cancelled, three are in flight.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn con_001_a_dropped_lookup_leaves_no_listing_in_flight() {
+        let servers = Servers::new(
+            &["svc"],
+            r#"{"ttlMs": 0}, "list_delay_ms": 20000"#,
+            SetClock::at(NOW),
+        );
+        let cancelled = |servers: &Servers| {
+            servers.mocks[0]
+                .requests()
+                .iter()
+                .filter(|request| request.method == "notifications/cancelled")
+                .count()
+        };
+        for sent in 1..=3 {
+            let mut lookup = Box::pin(servers.listings.lookup("svc", "t"));
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while servers.listed(0) < sent {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "listing {sent} was not sent"
+                );
+                tokio::select! {
+                    looked = &mut lookup => panic!("the lookup ended in the hold: {looked:?}"),
+                    () = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+            }
+            drop(lookup);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while cancelled(&servers) < 3 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (listed, told) = (servers.listed(0), cancelled(&servers));
+        servers.dispatcher.shutdown().await;
+        assert_eq!(listed, 3, "one listing for each lookup");
+        assert_eq!(
+            told, 3,
+            "{told} of the 3 listings of dropped lookups were cancelled: the rest are in flight"
+        );
+    }
+
     /// CON-001 (8249259727, rule 2): after the load at `serve`'s start, the
     /// first request that needs a server uses the load's listing of it,
     /// whatever its `ttlMs`, 0 included, once; the second is under ruling 5
