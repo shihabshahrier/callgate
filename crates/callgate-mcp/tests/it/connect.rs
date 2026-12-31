@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use callgate_mcp::{Checking, DispatchError, Dispatcher, ServerConfig};
+use callgate_mcp::{CallError, Checking, DispatchError, Dispatcher, ServerConfig};
 use callgate_testkit::{Outcome, Request};
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -221,6 +221,39 @@ async fn con_005_a_call_with_no_check_is_not_sent_again() {
         .iter()
         .filter(|r| r.method == "tools/call" && r.outcome == Some(Outcome::Result));
     assert_eq!(answered.count(), 2, "{requests:#?}");
+}
+
+/// #787: the call goes out at the listing epoch its check gave, or not at
+/// all: here the server's tools may have changed again since that listing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_005_a_call_whose_epoch_moved_after_its_check_is_not_sent() {
+    let server = github_mock(true);
+    let http = server.serve_http().await.expect("serve");
+    let dispatcher =
+        Dispatcher::new(vec![ServerConfig::http("github", http.url())]).expect("a valid config");
+    let checked = within(dispatcher.listing("github")).await.expect("listed");
+    assert_eq!(http.expire_sessions().await, 1);
+    let checks = AtomicUsize::new(0);
+    let recheck = || -> Checking<'_, DispatchError> {
+        checks.fetch_add(1, Ordering::SeqCst);
+        let epoch = checked.epoch_after;
+        Box::pin(async move { Ok(epoch) })
+    };
+    let call = call("github.get_issue", issue_args());
+    let permit = permit(&call).await;
+    let error = within(dispatcher.call_sending(permit, call, None, None, Some(&recheck)))
+        .await
+        .expect_err("sent at another epoch");
+    let CallError::Dispatch(error) = error else {
+        panic!("not the dispatcher's: {error:?}")
+    };
+    assert_eq!(error.code(), "listing_changed", "{error}");
+    assert_eq!(checks.load(Ordering::SeqCst), 1);
+    let requests = server.recorder().requests();
+    let answered = requests
+        .iter()
+        .filter(|r| r.method == "tools/call" && r.outcome == Some(Outcome::Result));
+    assert_eq!(answered.count(), 0, "{requests:#?}");
 }
 
 /// #787: a listing that meets the 404 is asked for once more, on a new

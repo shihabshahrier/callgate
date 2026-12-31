@@ -584,8 +584,20 @@ async fn con_005_a_server_of_one_slot_is_checked_and_called_again() {
     // Met by the listing.
     setup.svc.end_session();
     let listed = call(&client, "search_tools", json!({"query": "ping"})).await;
+    // Met by another call, while this one waits: the check comes before the
+    // first POST.
+    let waiting = send(&client, "call_tool", to("refund"));
+    let id = setup.pending().await;
+    setup.svc.end_session();
+    direct(&client, "ping").await;
+    setup.approve(&id);
+    let approved = waiting.await.expect("the call");
     stop(child, client).await;
     let log = setup.svc.log();
+    assert!(
+        approved.to_string().contains("refund done"),
+        "{approved}\nsvc: {log:?}"
+    );
     assert!(
         called.to_string().contains("ping done"),
         "{called}\nsvc: {log:?}"
