@@ -1367,20 +1367,33 @@ impl Approver {
                     return;
                 }
             };
-            // Asked once more only for an answer from the form that callgate
-            // read and refused, at most `ASKS_AGAIN` times, while the call
-            // still waits and the request is pending.
-            match refused {
-                Some(refused)
-                    if asked < ASKS_AGAIN
-                        && waits(&decided, &mut ended).await
-                        && self.still_pending(&row.approval_id).await =>
-                {
-                    reason = Some(refused);
-                }
-                _ => return,
+            match self
+                .again(&row.approval_id, refused, asked, &decided, &mut ended)
+                .await
+            {
+                Some(refused) => reason = Some(refused),
+                None => return,
             }
         }
+    }
+
+    /// The reason to ask once more with, after the ask numbered `asked` (from
+    /// 0) of request `approval_id` was answered and `refused` was why, if
+    /// any: only for an answer from the form that callgate read and refused
+    /// (`refused` is `None` for every other end), at most [`ASKS_AGAIN`]
+    /// times, while the call still waits ([`waits`]) and the request is
+    /// pending ([`still_pending`](Self::still_pending)).
+    async fn again(
+        &self,
+        approval_id: &str,
+        refused: Option<Reason>,
+        asked: usize,
+        decided: &tokio::sync::Notify,
+        ended: &mut Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
+    ) -> Option<Reason> {
+        let refused = refused?;
+        (asked < ASKS_AGAIN && waits(decided, ended).await && self.still_pending(approval_id).await)
+            .then_some(refused)
     }
 
     /// Whether request `approval_id` is pending and not past its expiry, so
