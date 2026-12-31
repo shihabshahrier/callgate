@@ -5327,11 +5327,12 @@ pub(crate) fn dispatch_error(name: &str, error: &DispatchError) -> ModelError {
 
 /// A call whose request the server answered with a redirect that callgate
 /// does not follow (#792): a 301, 302 or 303 wherever it leads, or a 307 or
-/// a 308 to another origin. The reason says so, with the status, a number
-/// callgate read, and not the URL, which is the server's. Such an answer
-/// says nothing of whether the server ran the call, so it may have taken
-/// effect: never "not made", which only a 307 or a 308 to a URL the lists
-/// refuse is ([`not_allowed`]).
+/// a 308 to an admitted URL on another origin. The reason says so, with the
+/// status, a number callgate read, and not the URL, which is the server's.
+/// A 301, 302 or 303 says nothing of whether the server ran the call, and a
+/// 307 or a 308 that is not followed is reported as unknown, so it may have
+/// taken effect: never "not made", which only a 307 or a 308 to a URL the
+/// lists refuse is ([`not_allowed`]).
 fn redirected(name: &str, server: &str, status: u16) -> ModelError {
     ModelError::new(
         ErrorCode::ServerUnavailable,

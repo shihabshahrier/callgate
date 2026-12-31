@@ -69,14 +69,14 @@ impl DispatchError {
         )
     }
 
-    /// `server` redirected to `url`, which its `[servers]` lists do not admit
-    /// (CON-006).
     /// `server` answered a request with a redirect of `status` that
     /// callgate does not follow (#792): a 301, 302 or 303 wherever it leads,
-    /// or a 307 or a 308 to another origin. Nothing was sent to its target.
-    /// Unlike a 307 or a 308 that the lists refuse ([`not_allowed`]), the
-    /// status says nothing of whether the server handled the request, so the
-    /// error has no cause, and [`redirect`](Self::redirect) gives the status.
+    /// or a 307 or a 308 to an admitted URL on another origin. Nothing was
+    /// sent to its target. Unlike a 307 or a 308 that the lists refuse
+    /// ([`not_allowed`]), it is not told as a request not made: a 301, 302
+    /// or 303 says nothing of whether the server handled the request, and a
+    /// 307 or a 308 that is not followed is reported as unknown. So the error
+    /// has no cause, and [`redirect`](Self::redirect) gives the status.
     ///
     /// [`not_allowed`]: Self::not_allowed
     pub(crate) fn redirected(server: &str, status: u16) -> Self {
@@ -93,6 +93,8 @@ impl DispatchError {
         }
     }
 
+    /// `server` redirected to `url`, which its `[servers]` lists do not admit
+    /// (CON-006).
     pub(crate) fn not_allowed(server: &str, url: &str) -> Self {
         Self::new(
             "not_allowed",

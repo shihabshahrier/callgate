@@ -37,8 +37,9 @@ pub(crate) enum Ended {
     NotAllowed(String),
     /// The request's POST was answered with a redirect that callgate does
     /// not follow (#792), of this status: a 301, 302 or 303 wherever it
-    /// leads, or a 307 or a 308 to another origin. Nothing was sent to its
-    /// target, and whether the server handled the request is not known.
+    /// leads, or a 307 or a 308 to an admitted URL on another origin.
+    /// Nothing was sent to its target, and the request is not told as one
+    /// that was not made.
     Redirected(u16),
     /// The answer was refused before rmcp read it, for this: a repeated
     /// key, raw and bounded, or nesting too deep (TRU-003, the ruling on
