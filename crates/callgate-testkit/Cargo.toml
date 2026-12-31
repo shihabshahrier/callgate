@@ -40,6 +40,9 @@ tokio-util.workspace = true
 # The OTLP collector (`otlp`), JRN-006.
 opentelemetry-proto.workspace = true
 prost.workspace = true
+# A TLS listener whose certificate nobody signed (`tls`), CON-001.
+aws-lc-rs.workspace = true
+tokio-rustls.workspace = true
 # Reading the `[server.*]` entries of a config a test writes (`home`).
 toml.workspace = true
 
@@ -52,6 +55,8 @@ seccompiler.workspace = true
 [dev-dependencies]
 insta.workspace = true
 proptest.workspace = true
+# Clients that open TLS, for the listener of `tls`.
+reqwest = { workspace = true, features = ["rustls"] }
 rstest.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 
