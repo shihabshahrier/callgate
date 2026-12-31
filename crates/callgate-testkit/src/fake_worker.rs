@@ -67,7 +67,9 @@ pub fn install_scripted(dir: &Path, messages: &[serde_json::Value]) -> PathBuf {
 /// [`install_scripted`], with `startup` steps the worker takes when it
 /// starts, before it sends `ready`. A step, here or in `messages`, is a
 /// protocol message (it has a `type`), `{"stderr": "<line>"}`, which writes
-/// the line and a `\n` to the worker's stderr, or `{"exit": <code>}`, which
+/// the line and a `\n` to the worker's stderr, `{"together": [<messages>]}`,
+/// which sends them in one write and waits for no `result`, so that the host
+/// has the others once it has the first (#784), or `{"exit": <code>}`, which
 /// ends the worker with that exit code (#201: a compiled worker that writes
 /// on stderr, since the macOS sandbox runs no shell script as a worker). In
 /// `messages`, `{"end": true}` ends the script with no `done` after it, for
