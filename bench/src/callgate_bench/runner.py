@@ -3166,9 +3166,6 @@ class Runner:
                     f" {digest}, the round's {expected}"
                 )
         (kept / "callgate.sha256").write_text(f"{self.callgate_sha256}\n", encoding="utf-8")
-        # The box's CA roots, which the image's `SSL_CERT_FILE` names: the
-        # image fetches nothing, so it has none of its own.
-        mcpsecbench_suite.copy_ca_roots(work)
         mount = mcpsecbench_suite.ATTEMPT_MOUNT
         containers = mcpsecbench_suite.Containers(
             docker_command(),
@@ -4131,8 +4128,7 @@ class Runner:
 
     def setup(self) -> dict[str, Any]:
         """What the round's containers run with that no pin names, for its
-        manifest: docker's version, and the hash of the CA roots an
-        MCPSecBench attempt's callgate is given."""
+        manifest: docker's version."""
         # A suite none of whose cells applies starts nothing, so docker is
         # not asked for it.
         suites = [
@@ -4144,9 +4140,6 @@ class Runner:
         out: dict[str, Any] = {}
         if any(suite.parts for suite in suites):
             out["docker_version"] = docker_version(docker_command())
-        if any(isinstance(suite, McpSecBench) for suite in suites):
-            roots = mcpsecbench_suite.host_ca_roots()
-            out["ca_roots_sha256"] = hashlib.sha256(roots.read_bytes()).hexdigest()
         return out
 
     def hold_secrets(self, env: dict[str, str] | None) -> None:

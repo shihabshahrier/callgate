@@ -30,6 +30,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use callgate_journal::ApprovalState;
+use callgate_mcp::HttpClient;
 use callgate_secrets::{ExposeSecret, SecretString};
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
@@ -72,7 +73,7 @@ pub(crate) struct Callback {
     url: String,
     listen: SocketAddr,
     key: SecretString,
-    client: reqwest::Client,
+    client: HttpClient,
     /// The host's clock: deliveries' and answers' signed times (#266).
     clock: Arc<dyn Clock>,
 }
@@ -88,19 +89,30 @@ impl std::fmt::Debug for Callback {
 }
 
 impl Callback {
+    /// The callback's HTTP client.
+    pub(crate) fn http_client() -> Result<HttpClient, String> {
+        HttpClient::build(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .timeout(DELIVERY_TIMEOUT)
+        })
+        .map_err(|error| format!("cannot build the callback's HTTP client: {error}"))
+    }
+
     /// The callback to `url`, listening on `listen`, signing with `key`.
+    /// Warns when `url` is `https://` and the machine has no CA roots: each
+    /// delivery then fails (#475).
     pub(crate) fn new(
         url: &str,
         listen: SocketAddr,
         key: SecretString,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, String> {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .timeout(DELIVERY_TIMEOUT)
-            .build()
-            .map_err(|error| format!("cannot build the callback's HTTP client: {error}"))?;
+        let client = Self::http_client()?;
+        if let Some(why) = client.no_roots_for(url) {
+            tracing::warn!("no approval request can be delivered to the callback: {why}");
+        }
         Ok(Self {
             url: url.to_owned(),
             listen,
@@ -182,21 +194,8 @@ impl Callback {
             if !pending {
                 return;
             }
-            let signed = self.signature("request", self.now_s(), &bytes);
-            let sent = self
-                .client
-                .post(&self.url)
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(SIGNATURE, signed)
-                .body(bytes.clone())
-                .send()
-                .await;
-            let error = match sent {
-                Ok(response) if response.status().is_success() => return,
-                Ok(response) => format!("status {}", response.status().as_u16()),
-                Err(error) if error.is_timeout() => "the callback did not answer in time".into(),
-                Err(error) if error.is_connect() => "the callback could not be reached".into(),
-                Err(_) => "the delivery failed".into(),
+            let Err(error) = self.send(&bytes).await else {
+                return;
             };
             tracing::warn!(approval_id = %approval_id, error = %error, "an approval request was not delivered; it is sent again");
             approver
@@ -205,6 +204,31 @@ impl Callback {
                 .await;
             tokio::time::sleep(wait).await;
             wait = (wait * 2).min(MAX_RETRY);
+        }
+    }
+
+    /// Sends the request body `bytes` once; why it was not taken, if it was
+    /// not.
+    async fn send(&self, bytes: &[u8]) -> Result<(), String> {
+        if let Some(why) = self.client.no_roots_for(&self.url) {
+            return Err(why.to_owned());
+        }
+        let signed = self.signature("request", self.now_s(), bytes);
+        let sent = self
+            .client
+            .client()
+            .post(&self.url)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(SIGNATURE, signed)
+            .body(bytes.to_vec())
+            .send()
+            .await;
+        match sent {
+            Ok(response) if response.status().is_success() => Ok(()),
+            Ok(response) => Err(format!("status {}", response.status().as_u16())),
+            Err(error) if error.is_timeout() => Err("the callback did not answer in time".into()),
+            Err(error) if error.is_connect() => Err("the callback could not be reached".into()),
+            Err(_) => Err("the delivery failed".into()),
         }
     }
 

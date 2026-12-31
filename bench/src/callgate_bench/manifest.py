@@ -183,8 +183,7 @@ def manifest(
         # "copy" (ruling 4 of the architect's full review of #395).
         out["binaries_held"] = binaries_held
     # What the round ran with that nothing pins: its `max_turns`, docker's
-    # version, the CA roots' hash (item 6, item 7 and R-d of the
-    # architect's delta read of #395).
+    # version (item 6 and item 7 of the architect's delta read of #395).
     out["max_turns"] = config.run.max_turns
     out.update(setup or {})
     if "C3" in config.conditions:

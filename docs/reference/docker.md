@@ -27,7 +27,7 @@ The image is not in a registry yet (#538). `prerelease-build` makes it as an arc
   CMD ["serve", "--stdio"]
   ```
 
-  The CA roots come along because a slim base may have none, and callgate then reaches no HTTPS server. The license files go wherever the binaries go.
+  The CA roots come along because a slim base may have none, and callgate then reaches no `https://` host: no server, approval callback or telemetry collector. An image whose config names only stdio servers and `http://` URLs needs no CA bundle ([cli.md](cli.md), "CA roots"). The license files go wherever the binaries go.
 
   callgate refuses a state directory that other users can read. `/var/lib/` in callgate's image holds only that directory, and its mode, 700, comes from there. Do not copy `/var/lib/callgate/` itself with `--chmod=700`: docker 28 makes the directory with mode 755 all the same.
 
