@@ -1,6 +1,6 @@
 # Security response: from a report to a published advisory
 
-Status: draft v0.1 · 2026-12-28 · requirement TRU-006
+Status: draft v0.1 · 2026-12-31 · requirement TRU-006
 
 This page says what we do with a report of a vulnerability in callgate, step by step, until its advisory is public. [SECURITY.md](../../SECURITY.md) is what we promise a reporter; this page is how we keep it. What GitHub does at each step is from its documentation, read on 2026-12-28 and 2026-12-31 ([References](#references)), or, where the page says so, observed.
 
@@ -141,7 +141,7 @@ Hosted runners are the only macOS this project runs, and a private fork gets non
 
 ## 5. Words in public, before publication
 
-Until the advisory is published, no issue, pull request, branch name, commit message, test name, changelog line, release note or CI log says that there is a hole, or names it. This includes the private fork's commits and pull request title, since they become public when the fix lands.
+Until the advisory is published, no issue, pull request, branch name, commit message, test name, changelog line, release note or CI log says that there is a hole, or names it. This includes the private fork's commits and pull request title, since they become public when the fix lands, or at the push, when it lands as an ordinary pull request.
 
 A **commit message may say** what the code does after the change, in the words of an ordinary change, with the requirement it belongs to: `EXE-001: a frame's length is checked against the bytes left`. It is true and complete about the behaviour.
 
@@ -182,17 +182,17 @@ If one supported version's release fails, the advisory waits for it. If it canno
 
 Releases start at v0.1. A **0.0.x package** on a registry is a pre-alpha snapshot, not a supported release: a hole in one is fixed on `main`, and no patch release of 0.0.x is promised.
 
-A hole that no release has goes through steps 1 to 5 in the same way, and there is no patch release. Its fix lands in one of two ways, and the owner chooses which, for each fix:
+A hole that no release has goes through steps 1 to 5 in the same way, but for what the second way below says of the pass by hand, and there is no patch release. Its fix lands in one of two ways, and the owner chooses which, for each fix:
 
 - **From the advisory's page**, as in step 6 (6.1).
-- **As an ordinary pull request.** The fork's commits are pushed unchanged to a branch of the public repository, and land as an ordinary pull request that the architect merges. What this gives: hosted CI runs on it before the merge, and the branch's rules apply, which the merge from the advisory's page does not give. A pull request's run has no macOS job; a dispatch of [`ci.yml`](../../.github/workflows/ci.yml) on its branch adds it. The price: the diff is public for the length of a CI run before it lands. This way may be chosen only while no release and no published package has the hole.
+- **As an ordinary pull request.** The fork's commits are pushed unchanged to a branch of the public repository, and land as an ordinary pull request that the architect merges. What this gives: hosted CI runs on it before the merge, and the branch's rules apply, which the merge from the advisory's page does not give. A pull request's run has no macOS job; a dispatch of [`ci.yml`](../../.github/workflows/ci.yml) on its branch adds it. Hosted CI is then the whole-workspace pass, so the pass by hand of [section 4](#how-it-is-tested) is not run. Before the push, the fix's own rows and its crate's rows are run on the fork's head, so that what becomes public is not red on its own rows. The price: the diff is public for the length of a CI run before it lands. This way may be chosen only while no release and no published package has the hole.
 
 Either way, nothing else changes: the three reads are on the fork's pull request, the words are those of [section 5](#5-words-in-public-before-publication), and the advisory is closed or published only once CI on `main` is green for the fix (6.2). What follows depends on where the hole is:
 
 - **Only on `main`, or in a 0.0.x package and not critical:** no CVE is requested, and the advisory is closed without being published, once 6.2 is done. The reporter is told, and credited in the changelog entry if they wish.
 - **Critical, and in a published 0.0.x package:** people may have that package installed, so the advisory is published, with a CVE and the owner's approval, once 6.2 is done. It names the affected 0.0.x versions, and says that the fix is on `main` and in which release it will first be. That release is added as the patched version when it is out.
 
-**Closing an advisory leaves its temporary private fork.** Publishing deletes the fork (6.5); closing does not, and the fork stays until it is deleted by hand. GitHub's documentation says nothing of this; it is observed. Deleting a repository is the owner's. What must be kept from the fork, the reviews of its pull request, is saved on the advisory before it is deleted.
+**Closing an advisory leaves its temporary private fork.** Publishing deletes the fork (6.5); closing does not, and the fork stays until it is deleted by hand. GitHub's documentation says nothing of this; it is observed. Deleting a repository is the owner's. What must be kept from the fork, the reviews of its pull request, is saved on the advisory, or where the project keeps its private records, before it is deleted.
 
 ## Time limits
 

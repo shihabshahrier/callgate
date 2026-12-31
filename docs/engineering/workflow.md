@@ -51,7 +51,7 @@ Rules for each step:
 3. **Green.** The builder makes the tests pass with the simplest correct implementation. If a test looks wrong, the builder does not edit it silently: it either asks on the issue or makes a separate commit whose message starts with `test-change:` and explains why; the tester must approve that commit in review.
 4. **Refactor.** Allowed only with every test green.
 5. **Review.** The tester checks that the implementation meets the requirement, not just the tests, and adds tests for gaps found. The reviewer reads the source at the pull request's head and posts one comment, `[reviewer, second read] <commit>: nothing fails` or its findings, each with the case that fails. The architect checks the design, the docs and the threat model. How deep each read goes is in [Review depth](#review-depth-and-what-holds-a-pull-request).
-6. **Merge.** Only the architect merges to `main` (owner decision, 2026-11-01), and only with CI green, the tester's review, the reviewer's second read and the architect's design review done. Pull requests that have all three go into CI together, as one combined run, and are merged on it one after another. Squash merge, subject `GAT-004: run taint (#123)`, keeping GitHub's default body so the commits' `Signed-off-by` lines stay in the squash commit (the DCO job checks the pull-request commits). The owner can review any merged pull request and revert it.
+6. **Merge.** Only the architect merges to `main` (owner decision, 2026-11-01), and only with CI green, the tester's review, the reviewer's second read and the architect's design review done. One exception: a security fix merged from an advisory's page is merged by the owner, or by a person with the admin role whom the owner names ([response.md](../security/response.md), 6.1). Pull requests that have all three go into CI together, as one combined run, and are merged on it one after another. Squash merge, subject `GAT-004: run taint (#123)`, keeping GitHub's default body so the commits' `Signed-off-by` lines stay in the squash commit (the DCO job checks the pull-request commits). The owner can review any merged pull request and revert it.
 
 The sessions run as a pipeline: while a builder implements feature N, the tester writes tests for feature N+1. When a phase's work is merged, the tester runs the phase's end-to-end test (the roadmap gate); once it passes, the architect loads the next phase's queue without waiting.
 
@@ -79,7 +79,7 @@ A pull request is done when:
 
 ## Rules for agents on the box
 
-- Never push to `main` and never merge (the architect merges). Never publish to a package registry, create releases or change repository settings: those are owner actions.
+- Never push to `main` and never merge (the architect merges). Never publish to a package registry, create releases, change repository settings or delete a repository (an advisory's temporary private fork included): those are owner actions.
 - No light work: implement features end to end, with no stubs or placeholder behaviour. A phase is done only when its end-to-end test passes.
 - Never print, copy or commit secrets. A benchmark round's keys are read by the harness from the environment or its own key file ([bench/README.md](../../bench/README.md)), and are on the box only for a round the owner has confirmed.
 - Run untrusted code (sandbox-escape tests, benchmark scripts written by models) only through callgate's sandbox or inside a container, never directly on the box.
