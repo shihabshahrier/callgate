@@ -1131,7 +1131,9 @@ impl Listings {
             {
                 return Ok(found);
             }
-            // In no order: a turn taken first reads the ends told below.
+            // In no order: a turn taken first reads the ends told below. A
+            // check whose own listing has begun waits for that task's end, not
+            // for a turn: its guard is let go before a panic in it is read.
             let turn = tokio::select! {
                 _ = last.changed() => {
                     let end = last.borrow_and_update().clone();
@@ -1161,7 +1163,7 @@ impl Listings {
                         Err(_) => return Err(DispatchError::stopping(server)),
                     }
                 }
-                turn = Arc::clone(turn).lock_owned() => turn,
+                turn = Arc::clone(turn).lock_owned(), if begun.is_none() => turn,
             };
             // A listing that ended just before its guard was let go: told, or
             // kept by a call that was dropped before it could tell.
