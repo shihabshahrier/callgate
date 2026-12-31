@@ -774,7 +774,11 @@ mod tests {
     /// handed the data of two events joined. The input is the architect's:
     /// a field line `sse-stream` fails on inside an event whose data goes on
     /// in the next one; read past the error, the two join into a message
-    /// with a repeated key. Every split of it into two chunks too.
+    /// with a repeated key. Every split of it into two chunks too. Since
+    /// #453, [`Events`] drops an event `sse-stream` cannot read before
+    /// `sse-stream` sees it, so the fuse is tested on `sse-stream`'s own
+    /// reading of the input ([`fused`]), and the input through [`Events`]
+    /// hands no reader anything of it either.
     #[tokio::test]
     async fn tru_003_the_sse_stream_ends_at_its_first_error() {
         let stream = concat!(
@@ -793,11 +797,26 @@ mod tests {
                     .filter(|chunk| !chunk.is_empty())
                     .map(|chunk| Ok(bytes::Bytes::copy_from_slice(chunk)))
                     .collect();
-            let events = Events::new("web", Arc::new(Oversized::default()));
+            let raw: Vec<Result<bytes::Bytes, std::io::Error>> = chunks
+                .iter()
+                .map(|chunk| Ok(chunk.as_ref().expect("bytes").clone()))
+                .collect();
             let read: Vec<Result<Sse, SseError>> =
+                fused(SseStream::from_bytes_stream(futures_util::stream::iter(raw)))
+                    .collect()
+                    .await;
+            let events = Events::new("web", Arc::new(Oversized::default()));
+            let through: Vec<Result<Sse, SseError>> =
                 fused_events(futures_util::stream::iter(chunks), events)
                     .collect()
                     .await;
+            for event in &through {
+                let data = event
+                    .as_ref()
+                    .map(|event| event.data.as_deref().unwrap_or_default())
+                    .unwrap_or_default();
+                assert!(!data.contains("evil"), "cut {cut}: handed {data:?}");
+            }
             if let Some(at) = read.iter().position(Result::is_err) {
                 errors += 1;
                 assert_eq!(

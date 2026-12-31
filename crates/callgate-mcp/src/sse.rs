@@ -477,13 +477,15 @@ mod tests {
     }
 
     /// The size is rmcp's: data split over lines still counts whole, and a
-    /// comment line counts only while it is read.
+    /// comment line counts only while it is read. The data is JSON, a
+    /// string, since an event whose data is not JSON is not passed on
+    /// (#453).
     #[test]
     fn con_001_the_size_is_counted_as_rmcp_counts_it() {
         // One line of exactly the bound, its end included: within.
-        let fits = format!("data:{}\n\n", "x".repeat(BOUND - 6));
+        let fits = format!("data:\"{}\"\n\n", "x".repeat(BOUND - 8));
         assert_eq!(split(fits.as_bytes()).0, fits.as_bytes());
-        let over = format!("data:{}\n\n", "x".repeat(BOUND - 5));
+        let over = format!("data:\"{}\"\n\n", "x".repeat(BOUND - 7));
         assert!(split(over.as_bytes()).0.is_empty());
         // Many comment lines, none over the bound alone: not counted.
         let comments = ": c\n".repeat(BOUND);
