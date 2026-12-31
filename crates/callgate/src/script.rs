@@ -48,7 +48,9 @@ use callgate_policy::Caller;
 use callgate_proto::errors::{ErrorCode, ModelError};
 use callgate_proto::text::{redact_and_cut_bytes, redact_and_cut_chars};
 use callgate_proto::typecheck::CheckRequest;
-use callgate_proto::{FailureKind, Language, Limits, MAX_SCRIPT_BYTES, Position, Stream};
+use callgate_proto::{
+    FailureKind, Language, Limits, MAX_SCRIPT_BYTES, MAX_VALUE_DEPTH, Position, Stream, value_depth,
+};
 use rmcp::model::{CallToolResult, ContentBlock, Tool};
 use serde_json::{Map, Value, json};
 
@@ -58,7 +60,7 @@ use crate::approvals::{
 use crate::calls::{
     Begun, CallEnd, Calls, ClaimToken, Dispatch, Failing, LOCAL_USER, NOT_SENT, OnRecord, Printed,
     Ready, Resolved, Shaper, Started, counts_as_denial, dispatch_error, quarantined_tool,
-    too_many_denials, unknown_tool,
+    result_too_deep, too_many_denials, unknown_tool,
 };
 use crate::config::ExecuteLimits;
 use crate::given_once::{Rebuilt, WaitedFor};
@@ -8168,9 +8170,20 @@ impl Host<'_> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(seq);
-        let end = self.calls.send(*ready, out).await;
+        // Normalized once, as it comes: the journal's record says whether
+        // the script can be given it (#788), and the script gets it.
+        let mut given = None;
+        let secrets = self.calls.secrets();
+        let end = self
+            .calls
+            .send_shaped(
+                *ready,
+                |result| for_a_script(result, secrets, &mut given),
+                Some(out),
+            )
+            .await;
         result_entry_stored(self.calls, self.run_id).await;
-        let outcome = self.outcome(seq, tool, end);
+        let outcome = self.outcome_given(seq, tool, end, given);
         self.settled_outcome(seq, outcome, ends.done).await;
     }
 
@@ -8223,6 +8236,18 @@ impl Host<'_> {
     /// What the script gets of call `seq`'s end: the tool's result
     /// normalized and redacted, or an error, and the call's summary line.
     fn outcome(&self, seq: u64, tool: &str, end: CallEnd) -> ToolOutcome {
+        self.outcome_given(seq, tool, end, None)
+    }
+
+    /// [`outcome`](Self::outcome), with `given` the result of an answered
+    /// call as [`for_a_script`] normalized it, and how deep it nests.
+    fn outcome_given(
+        &self,
+        seq: u64,
+        tool: &str,
+        end: CallEnd,
+        given: Option<(Normalized, usize)>,
+    ) -> ToolOutcome {
         let calls = self.calls;
         // Another claim took the run, as a refused record of it said (#435,
         // part 3): the run stops at this call, whatever it ended with.
@@ -8252,7 +8277,18 @@ impl Host<'_> {
                 // secret's length (the tester's review of #292).
                 // Its `structuredContent` was vetted against the tool's
                 // output schema as it came back (`Calls::vetted`, #347).
-                match normalize_redacted(&result, Some(calls.secrets())) {
+                let (given, depth) =
+                    given.unwrap_or_else(|| normalized_for_a_script(&result, calls.secrets()));
+                match given {
+                    // EXE-001 (#788): the worker reads no deeper value. The
+                    // call was made, and the journal's record says so.
+                    Normalized::Value(_) if depth > MAX_VALUE_DEPTH => {
+                        let error = self.redacted(&result_too_deep(tool, depth));
+                        // The script gets the error's text as its exception.
+                        let size = u64::try_from(error.text().len()).unwrap_or(u64::MAX);
+                        self.record_sized(seq, tool, "ok", Some(&error), Some(size));
+                        ToolOutcome::Error(error)
+                    }
                     Normalized::Value(value) => {
                         // The script never holds a loaded secret (CRD-003).
                         let value = calls.secrets().redact(&value);
@@ -9295,6 +9331,39 @@ fn outcome_unknown(status: &str, error: Option<&ModelError>) -> bool {
         "failed" => !error.is_some_and(known_not_sent),
         _ => true,
     }
+}
+
+/// `result`, answered to a script's call, as [`Calls::send_shaped`] takes
+/// it (#788): normalized and redacted into `given`, for
+/// [`Host::outcome_given`], and marked for the journal when its value nests
+/// deeper than a script is given ([`MAX_VALUE_DEPTH`]).
+fn for_a_script(
+    result: CallToolResult,
+    secrets: &LoadedSecrets,
+    given: &mut Option<(Normalized, usize)>,
+) -> crate::sizes::Shaped {
+    let (normalized, depth) = normalized_for_a_script(&result, secrets);
+    *given = Some((normalized, depth));
+    if depth > MAX_VALUE_DEPTH {
+        crate::sizes::Shaped::too_deep(result, depth)
+    } else {
+        crate::sizes::Shaped::whole(result)
+    }
+}
+
+/// `result` normalized as a script gets it, a tool error's message
+/// redacted (the value is redacted whole after), and how deep its value
+/// nests ([`value_depth`]; `0` for a tool error).
+fn normalized_for_a_script(
+    result: &CallToolResult,
+    secrets: &LoadedSecrets,
+) -> (Normalized, usize) {
+    let normalized = normalize_redacted(result, Some(secrets));
+    let depth = match &normalized {
+        Normalized::Value(value) => value_depth(value),
+        Normalized::ToolError { .. } => 0,
+    };
+    (normalized, depth)
 }
 
 /// Whether a call that `failed` with `error` is known not to have been

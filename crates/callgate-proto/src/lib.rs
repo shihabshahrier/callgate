@@ -143,8 +143,35 @@ pub const DEEPEST_WRAPPING: usize = 4;
 /// `done`'s final value. It is [`MAX_NESTING_DEPTH`] less
 /// [`DEEPEST_WRAPPING`], so no message that carries a value nested this deep
 /// is past [`MAX_NESTING_DEPTH`]. A value nested `n` levels is `n` arrays and
-/// objects, one inside the other: `[[0]]` and `[[]]` nest 2 levels, `0` none.
+/// objects, one inside the other: `[[0]]` and `[[]]` nest 2 levels, `0` none
+/// ([`value_depth`]).
+///
+/// The worker refuses a tool argument nested deeper with a `TypeError`, and
+/// writes a final value's parts past it as their `repr()`. The host gives a
+/// result nested deeper to the script as an error of its call. A reader
+/// checks only [`MAX_NESTING_DEPTH`]: only an altered worker sends a value
+/// between the two, and the host takes it as it takes any message within
+/// [`MAX_NESTING_DEPTH`].
 pub const MAX_VALUE_DEPTH: usize = MAX_NESTING_DEPTH - DEEPEST_WRAPPING;
+
+/// How deep `value` nests, as [`MAX_VALUE_DEPTH`] counts: the most arrays
+/// and objects one inside the other, `0` for a scalar. Walked without
+/// recursion, since a value can come from a server.
+pub fn value_depth(value: &Value) -> usize {
+    let mut deepest = 0;
+    let mut pending = vec![(value, 0)];
+    while let Some((value, above)) = pending.pop() {
+        let children: Box<dyn Iterator<Item = &Value>> = match value {
+            Value::Array(items) => Box::new(items.iter()),
+            Value::Object(map) => Box::new(map.values()),
+            _ => continue,
+        };
+        let level = above + 1;
+        deepest = deepest.max(level);
+        pending.extend(children.map(|child| (child, level)));
+    }
+    deepest
+}
 
 /// Longest failure message a worker sends, in characters (a message can
 /// quote values); a longer one is cut there and ends with `…`. The worker
@@ -1066,6 +1093,24 @@ mod strict {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A scalar nests no level; each array or object around it, empty or
+    /// not, one; the deepest branch counts.
+    #[test]
+    fn exe_001_value_depth_counts_arrays_and_objects_on_the_deepest_branch() {
+        assert_eq!(value_depth(&json!(0)), 0);
+        assert_eq!(value_depth(&json!("[[0]]")), 0);
+        assert_eq!(value_depth(&json!([])), 1);
+        assert_eq!(value_depth(&json!({})), 1);
+        assert_eq!(value_depth(&json!([[0]])), 2);
+        assert_eq!(value_depth(&json!([[]])), 2);
+        assert_eq!(value_depth(&json!({"a": [1, {"b": [[]]}], "c": 2})), 5);
+        let mut deep = json!(0);
+        for _ in 0..200 {
+            deep = json!([deep]);
+        }
+        assert_eq!(value_depth(&deep), 200);
+    }
 
     /// The schema lists exactly the limits, as they serialize, and `null`.
     #[test]
