@@ -2323,7 +2323,7 @@ mod tests {
             json!({}),
             json!({"answer": "maybe"}),
             json!({"answer": "approve", "note": "x"}),
-            json!({"answer": "approve", "scope": "run"}),
+            json!({"answer": "approve", "expires": "1h"}),
             json!({"answer": "grant", "keep.order": "no"}),
             json!({"answer": "grant", "keep.token": true}),
             json!({"answer": 1}),
