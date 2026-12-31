@@ -132,6 +132,20 @@ pub const MAX_MEMORY_MB: u64 = 4096;
 /// itself included.
 pub const MAX_NESTING_DEPTH: usize = 64;
 
+/// The most levels a message puts around a value it carries, the message
+/// object counted: a batch's argument, inside `calls`, the call and its
+/// `arguments` (#788). The protocol's test measures each message's wrapping
+/// and fails when the deepest is not this one.
+pub const DEEPEST_WRAPPING: usize = 4;
+
+/// Deepest nesting of a value either side sends (EXE-001, #788): a tool
+/// call's argument, in a `call` or a `calls`, a `result`'s value, and
+/// `done`'s final value. It is [`MAX_NESTING_DEPTH`] less
+/// [`DEEPEST_WRAPPING`], so no message that carries a value nested this deep
+/// is past [`MAX_NESTING_DEPTH`]. A value nested `n` levels is `n` arrays and
+/// objects, one inside the other: `[[0]]` and `[[]]` nest 2 levels, `0` none.
+pub const MAX_VALUE_DEPTH: usize = MAX_NESTING_DEPTH - DEEPEST_WRAPPING;
+
 /// Longest failure message a worker sends, in characters (a message can
 /// quote values); a longer one is cut there and ends with `…`. The worker
 /// holds no secret, so it cannot redact before this cut: the host drops
