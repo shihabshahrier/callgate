@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use callgate_gate::{Call, Gate, MemoryDecisionLog, RunState};
+use callgate_gate::{Call, Gate, InForce, MemoryDecisionLog, RunState};
 use callgate_policy::{Policy, Rule, Verdict};
 use serde_json::Value;
 
@@ -14,10 +14,11 @@ pub fn allow_all() -> Policy {
     policy(vec![Rule::new("allow-all", Verdict::Allow)])
 }
 
-/// A gate over `policy` with an in-memory log; returns both.
-pub fn gate(policy: Policy) -> (Gate, Arc<MemoryDecisionLog>) {
+/// A gate with an in-memory log, and `policy` as the value it decides
+/// under; returns all three.
+pub fn gate(policy: Policy) -> (Gate, InForce, Arc<MemoryDecisionLog>) {
     let log = Arc::new(MemoryDecisionLog::new());
-    (Gate::new(policy, log.clone()), log)
+    (Gate::new(log.clone()), InForce::of(policy), log)
 }
 
 pub fn call(tool: &str, args: Value) -> Call {

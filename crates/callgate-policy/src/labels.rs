@@ -249,6 +249,8 @@ struct Operator {
 #[derive(Debug)]
 struct Conditional {
     tools: Vec<ToolPattern>,
+    /// The patterns as written, which the policy's hash covers.
+    texts: Vec<String>,
     add: Vec<String>,
     source: String,
     /// `source` cut at [`MAX_ENTRY_CHARS`], as the decision record quotes it.
@@ -298,6 +300,7 @@ impl Labels {
             let program = compile_label_condition(&source, &mut regexes).map_err(error)?;
             labels.conditional.push(Arc::new(Conditional {
                 tools: patterns,
+                texts: rule.tools,
                 add: rule.add,
                 shown: source.chars().take(MAX_ENTRY_CHARS).collect(),
                 source,
@@ -326,6 +329,47 @@ impl Labels {
         kinds.extend(sinks.into_iter().map(|label| (label.into(), Kind::Sink)));
         self.kinds = Arc::new(kinds);
         self
+    }
+
+    /// The entries and `[label_kinds]` as canonical JSON, for the policy's
+    /// hash (GAT-009; Q3 of the ruling on #697): `None` with no entry and
+    /// no declared kind, so a config without labels hashes as it did.
+    /// Entries are sorted, and so are each entry's patterns and labels:
+    /// which `when`-less entry a tool takes, and what entries with `when`
+    /// add, do not depend on their order, and a repeated entry adds
+    /// nothing. A condition is its text as written, as a rule's is.
+    pub fn canonical(&self) -> Option<Json> {
+        if self.operator.is_empty() && self.conditional.is_empty() && self.kinds.is_empty() {
+            return None;
+        }
+        let mut operator: Vec<Json> = self
+            .operator
+            .iter()
+            .map(|entry| serde_json::json!({"tool": entry.text, "add": *entry.labels}))
+            .collect();
+        operator.sort_by_cached_key(Json::to_string);
+        operator.dedup();
+        let mut conditional: Vec<Json> = self
+            .conditional
+            .iter()
+            .map(|entry| {
+                let mut tools = entry.texts.clone();
+                tools.sort();
+                tools.dedup();
+                let mut add = entry.add.clone();
+                add.sort();
+                add.dedup();
+                serde_json::json!({"tools": tools, "add": add, "when": entry.source})
+            })
+            .collect();
+        conditional.sort_by_cached_key(Json::to_string);
+        conditional.dedup();
+        Some(serde_json::json!({
+            "entries": operator,
+            "conditional": conditional,
+            "sources": self.declared(Kind::Source),
+            "sinks": self.declared(Kind::Sink),
+        }))
     }
 
     /// The custom labels declared as `kind`, sorted.

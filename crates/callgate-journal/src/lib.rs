@@ -3794,9 +3794,18 @@ impl Writer {
     /// to an ask is about the ask's own call (APP-005); any other decision is
     /// about the call at its sequence.
     fn take_call(&mut self, run_id: &str, decision: &Decision) -> Option<(CallArgs, u64)> {
-        // The answer to an ask follows the ask's own call (APP-005).
+        // The answer to an ask follows the ask's own call (APP-005). An
+        // answer decided again under another policy that asks again leaves
+        // the call open to the answer to that ask (GAT-009).
         if let Some(ask) = &decision.answers {
-            return self.asked.get_mut(run_id)?.remove(&ask.to_string());
+            let taken = self.asked.get_mut(run_id)?.remove(&ask.to_string())?;
+            if decision.verdict == callgate_policy::Verdict::Ask && decision.code.is_none() {
+                self.asked
+                    .entry(run_id.to_owned())
+                    .or_default()
+                    .insert(decision.id.to_string(), taken.clone());
+            }
+            return Some(taken);
         }
         let taken = self.take_waiting(run_id, decision)?;
         // An ask that waits for its answer leaves its call open to one more
@@ -4201,6 +4210,11 @@ fn decision_data(decision: &Decision, args: CallArgs, sequence: u64, at_ms: u64)
                 .collect(),
         );
     }
+    // A request answered, or a plan's site decided, under another policy
+    // than the one it was asked under (GAT-009): that policy's hash.
+    if let Some(asked) = &decision.asked_policy_hash {
+        data["asked_policy_hash"] = json!(asked);
+    }
     // An answered ask (APP-005): what allowed it, and the approval.
     if let Some(allowed_by) = &decision.allowed_by {
         data["allowed_by"] = json!(allowed_by);
@@ -4487,7 +4501,8 @@ mod tests {
         let store = Arc::new(MemoryStore::new());
         let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
         let policy = Policy::new(vec![Rule::new("all", Verdict::Allow)]).expect("policy");
-        let gate = Gate::new(policy, journal.clone());
+        let in_force = InForce::of(policy);
+        let gate = Gate::new(journal.clone());
         let run_id = "run-two-claimers";
         let args = json!({"order": 7});
         let asked = CallRecord::new(run_id, 1, "svc.refund", args.clone());
@@ -4504,6 +4519,7 @@ mod tests {
         journal.forget(run_id);
         let outcome = gate
             .check(
+                &in_force,
                 &Call::new("svc.refund", args).sequence(1),
                 &RunState::new(run_id),
             )
@@ -4728,7 +4744,7 @@ mod tests {
             ]
         );
     }
-    use callgate_gate::{Call, Gate, Outcome, RunState};
+    use callgate_gate::{Call, Gate, InForce, Outcome, RunState};
     use callgate_policy::{Policy, Rule, Verdict};
 
     /// The host's clock in these tests (#266): stopped at 2031-05-06, so a
@@ -4791,7 +4807,8 @@ mod tests {
             Rule::new("allow", Verdict::Allow).when("run.calls > 0"),
         ])
         .expect("policy");
-        let gate = Gate::new(policy, journal.clone()).approvals(true);
+        let in_force = InForce::of(policy);
+        let gate = Gate::new(journal.clone()).approvals(true);
         let args = json!({"order": "o-1"});
         for seq in [1, 2] {
             journal
@@ -4800,6 +4817,7 @@ mod tests {
         }
         let Outcome::NeedsApproval(ticket) = gate
             .check(
+                &in_force,
                 &Call::new("svc.refund", args.clone()).sequence(1),
                 &RunState::new("run_1"),
             )
@@ -4809,13 +4827,14 @@ mod tests {
         };
         let second = gate
             .check(
+                &in_force,
                 &Call::new("svc.refund", args.clone()).sequence(2),
                 &RunState::new("run_1").calls(1),
             )
             .await;
         assert!(matches!(second, Outcome::Allowed(_)), "{second:?}");
         let answered = gate
-            .answer(ticket, Answered::Approved(approval(&args)))
+            .answer(&in_force, ticket, Answered::Approved(approval(&args)))
             .await;
         assert!(matches!(answered, Outcome::Allowed(_)), "{answered:?}");
         journal.flush().await.expect("stored");
@@ -4850,7 +4869,8 @@ mod tests {
                 .mac_key([3; 32]),
         ));
         let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
-        let gate = Gate::new(policy, journal.clone());
+        let in_force = InForce::of(policy);
+        let gate = Gate::new(journal.clone());
         let args = json!({"user": "a", "password": "1234"});
 
         journal
@@ -4858,6 +4878,7 @@ mod tests {
             .await;
         let outcome = gate
             .check(
+                &in_force,
                 &Call::new("admin.login", args.clone()).sequence(1),
                 &RunState::new("run_1"),
             )
@@ -4900,13 +4921,15 @@ mod tests {
     /// redact; then flushes.
     async fn redacted_calls(journal: &Arc<Journal>) {
         let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
-        let gate = Gate::new(policy, journal.clone());
+        let in_force = InForce::of(policy);
+        let gate = Gate::new(journal.clone());
         let args = json!({"user": "a", "password": "hunter2-canary"});
         journal
             .call(CallRecord::new("run_1", 1, "admin.login", args.clone()))
             .await;
         let outcome = gate
             .check(
+                &in_force,
                 &Call::new("admin.login", args.clone()).sequence(1),
                 &RunState::new("run_1"),
             )
@@ -5307,7 +5330,8 @@ mod tests {
                 .clock(Arc::new(Stopped)),
         ));
         let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
-        let gate = Gate::new(policy, journal.clone());
+        let in_force = InForce::of(policy);
+        let gate = Gate::new(journal.clone());
         let script = "notes.add(text='ghp-secret')\nprint('done')\n";
         journal
             .run_started(
@@ -5329,7 +5353,9 @@ mod tests {
             let call = Call::new("notes.add", json!({"n": 1}))
                 .sequence(seq)
                 .caller(Caller::Code);
-            let outcome = gate.check(&call, &RunState::new("run_SHOW01")).await;
+            let outcome = gate
+                .check(&in_force, &call, &RunState::new("run_SHOW01"))
+                .await;
             assert!(matches!(outcome, Outcome::Allowed(_)), "{outcome:?}");
         }
         journal
@@ -5611,13 +5637,15 @@ mod tests {
                 .mac_key([5; 32]),
         ));
         let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
-        let gate = Gate::new(policy, journal.clone());
+        let in_force = InForce::of(policy);
+        let gate = Gate::new(journal.clone());
         let args = json!({"note": "token ghp-secret here"});
         journal
             .call(CallRecord::new("run_1", 1, "notes.add", args.clone()))
             .await;
         let outcome = gate
             .check(
+                &in_force,
                 &Call::new("notes.add", args.clone()).sequence(1),
                 &RunState::new("run_1"),
             )
@@ -5740,9 +5768,14 @@ mod tests {
 
         // No decision may follow it.
         let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
-        let gate = Gate::new(policy, journal.clone());
+        let in_force = InForce::of(policy);
+        let gate = Gate::new(journal.clone());
         let outcome = gate
-            .check(&Call::new(tool, args.clone()), &RunState::new("run_1"))
+            .check(
+                &in_force,
+                &Call::new(tool, args.clone()),
+                &RunState::new("run_1"),
+            )
             .await;
         assert!(matches!(outcome, Outcome::Denied(_)), "{outcome:?}");
     }
@@ -7364,9 +7397,10 @@ mod tests {
                 .call(CallRecord::new(run, 1, "svc.fetch", args.clone()))
                 .await;
             let policy = Policy::new(vec![Rule::new("all", Verdict::Allow)]).expect("policy");
-            let gate = Gate::new(policy, journal.clone());
+            let in_force = InForce::of(policy);
+            let gate = Gate::new(journal.clone());
             let (call, state) = (Call::new("svc.fetch", args).sequence(1), RunState::new(run));
-            let mut decided = Box::pin(gate.check(&call, &state));
+            let mut decided = Box::pin(gate.check(&in_force, &call, &state));
             let mut flushed = Box::pin(journal.flush_run(run));
             let short = Duration::from_millis(50);
             assert!(
@@ -7438,8 +7472,10 @@ mod tests {
             .call(CallRecord::new(run, 1, "svc.fetch", args.clone()))
             .await;
         let policy = Policy::new(vec![Rule::new("all", Verdict::Allow)]).expect("policy");
-        let decided = Gate::new(policy, journal.clone())
+        let in_force = InForce::of(policy);
+        let decided = Gate::new(journal.clone())
             .check(
+                &in_force,
                 &Call::new("svc.fetch", args).sequence(1),
                 &RunState::new(run),
             )
@@ -7654,7 +7690,8 @@ mod tests {
         let store = Arc::new(RefusesSome(MemoryStore::new()));
         let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
         let policy = Policy::new(vec![Rule::new("ask", Verdict::Ask)]).expect("policy");
-        let gate = Gate::new(policy, journal.clone()).approvals(true);
+        let in_force = InForce::of(policy);
+        let gate = Gate::new(journal.clone()).approvals(true);
         let (live, failed) = ("run-lost", "refused-lost");
         for run_id in [live, failed] {
             journal.run_started(RunRecord::new(run_id, "python")).await;
@@ -7670,6 +7707,7 @@ mod tests {
             .await;
         let outcome = gate
             .check(
+                &in_force,
                 &Call::new("svc.refund", args).sequence(2),
                 &RunState::new(live),
             )
@@ -7729,7 +7767,8 @@ mod tests {
             JournalConfig::default(),
         ));
         let policy = Policy::new(vec![Rule::new("ask", Verdict::Ask)]).expect("policy");
-        let gate = Gate::new(policy, journal.clone()).approvals(true);
+        let in_force = InForce::of(policy);
+        let gate = Gate::new(journal.clone()).approvals(true);
         let run_of = |n: u32| {
             if n.is_multiple_of(5) {
                 format!("refused-{n}")
@@ -7759,6 +7798,7 @@ mod tests {
                     .await;
                 let outcome = gate
                     .check(
+                        &in_force,
                         &Call::new("svc.refund", args).sequence(2),
                         &RunState::new(&run_id),
                     )

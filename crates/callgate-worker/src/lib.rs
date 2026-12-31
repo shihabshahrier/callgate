@@ -18,6 +18,7 @@
 use std::ffi::{OsStr, OsString};
 use std::process::ExitCode;
 
+mod builtins;
 mod gather;
 mod script;
 mod serve;

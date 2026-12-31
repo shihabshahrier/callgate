@@ -715,6 +715,309 @@ async fn con_006_a_redirect_after_the_start_fails_only_that_call() {
     );
 }
 
+/// Reads one HTTP request from `stream`, its head and its body by its
+/// `Content-Length`: its bytes, and where the body begins.
+async fn whole_request(stream: &mut tokio::net::TcpStream) -> Option<(Vec<u8>, usize)> {
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 8192];
+    let mut end = None;
+    loop {
+        if end.is_none()
+            && let Some(at) = request.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            let head = String::from_utf8_lossy(&request[..at]).to_lowercase();
+            let length = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            end = Some((at + 4, at + 4 + length));
+        }
+        if let Some((body, end)) = end
+            && request.len() >= end
+        {
+            return Some((request, body));
+        }
+        let read = stream.read(&mut buffer).await.ok()?;
+        if read == 0 {
+            return None;
+        }
+        request.extend_from_slice(&buffer[..read]);
+    }
+}
+
+/// A place no request may reach: its URL, and how many connections it got.
+async fn off_limits() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let url = format!("http://{}/mcp", listener.local_addr().expect("addr"));
+    let reached = std::sync::Arc::new(AtomicUsize::new(0));
+    let count = reached.clone();
+    tokio::spawn(async move {
+        while let Ok((_stream, _)) = listener.accept().await {
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    (url, reached)
+}
+
+/// Which requests [`redirecting_front`] answers with its redirect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Redirected {
+    /// Each `tools/call`, once the server behind the front has answered it
+    /// when `ran`, or without passing it on.
+    Call { ran: bool },
+    /// Each `tools/list`, not passed on.
+    Listing,
+    /// Every request, the handshake's first, none passed on.
+    Handshake,
+}
+
+/// An HTTP front for the server at `backend` that answers the requests
+/// `redirected` names with `status` and `Location: {location}` while its
+/// switch is on, and passes every other request on. Its URL, and the
+/// switch, on at first.
+async fn redirecting_front(
+    backend: &str,
+    location: String,
+    status: u16,
+    redirected: Redirected,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let rest = backend.strip_prefix("http://").expect("http").to_owned();
+    let (address, path) = rest.split_once('/').expect("a path");
+    let url = format!("http://{}/{path}", listener.local_addr().expect("addr"));
+    let address = address.to_owned();
+    let on = std::sync::Arc::new(AtomicBool::new(true));
+    let switch = on.clone();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let (address, location, on) = (address.clone(), location.clone(), on.clone());
+            tokio::spawn(async move {
+                let Some((request, body)) = whole_request(&mut client).await else {
+                    return;
+                };
+                let method = serde_json::from_slice::<Value>(&request[body..])
+                    .ok()
+                    .and_then(|message| message["method"].as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                let redirect = on.load(Ordering::SeqCst)
+                    && match redirected {
+                        Redirected::Call { .. } => method == "tools/call",
+                        Redirected::Listing => method == "tools/list",
+                        Redirected::Handshake => true,
+                    };
+                if !redirect || redirected == (Redirected::Call { ran: true }) {
+                    let Ok(mut server) = tokio::net::TcpStream::connect(&address).await else {
+                        return;
+                    };
+                    if server.write_all(&request).await.is_err() {
+                        return;
+                    }
+                    if !redirect {
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                        return;
+                    }
+                    // The server's answer has begun: it ran the call.
+                    let mut answer = [0u8; 8192];
+                    if !matches!(server.read(&mut answer).await, Ok(read) if read > 0) {
+                        return;
+                    }
+                }
+                let answer = format!(
+                    "HTTP/1.1 {status} Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = client.write_all(answer.as_bytes()).await;
+            });
+        }
+    });
+    (url, switch)
+}
+
+/// How many `tools/call` requests `mock` got.
+fn calls_run(mock: &StdioMock) -> usize {
+    mock.requests()
+        .iter()
+        .filter(|request| request.method == "tools/call")
+        .count()
+}
+
+/// All the text of `result`'s content.
+fn shown(result: &CallToolResult) -> String {
+    serde_json::to_string(&result.content).expect("json")
+}
+
+/// Asserts a request that a redirect ended is `server_unavailable`, with
+/// the cause `not_allowed` for a 307 or a 308, which say the request was
+/// not handled there, and with no cause for any other status (#792).
+#[track_caller]
+fn assert_ended_by(status: u16, result: &CallToolResult) {
+    if matches!(status, 307 | 308) {
+        assert_not_allowed(result);
+        return;
+    }
+    assert_eq!(result.is_error, Some(true), "{status}: {result:?}");
+    let structured = result.structured_content.clone().unwrap_or_default();
+    assert_eq!(
+        structured["code"],
+        json!("server_unavailable"),
+        "{status}: {structured:#}"
+    );
+    assert_eq!(
+        structured["details"]["cause"],
+        Value::Null,
+        "{status}: {structured:#}"
+    );
+}
+
+/// #792, criteria 1 to 3: a server's redirect of a call to a URL the lists
+/// refuse. A 301, 302 or 303 says nothing of whether the call was run, and
+/// here the server ran it: the model is told of the redirect, never that
+/// the call was not made, and the journal names no cause for it. A 307 or
+/// a 308 says the request was not handled there: `not_allowed`, not made.
+/// The refused URL gets no request for any of the five, and the connection
+/// goes on.
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn con_006_792_a_redirected_call_is_said_not_made_only_for_a_307_or_a_308(
+    #[values(301, 302, 303, 307, 308)] status: u16,
+) {
+    use std::sync::atomic::Ordering;
+    let ran = !matches!(status, 307 | 308);
+    let web = mock("web");
+    let (_process, web_url) = http_server(&web).await;
+    let (refused_url, reached) = off_limits().await;
+    let (front_url, redirect) =
+        redirecting_front(&web_url, refused_url, status, Redirected::Call { ran }).await;
+    let project = Project::new(
+        "passthrough",
+        &[Server::Http("web", front_url.clone(), Some(&web))],
+        &format!("allow = [{{ url = {front_url:?} }}]"),
+    );
+    let (_serve, client) = project.serve().await;
+
+    let ended = call(&client, "web__ping", json!({})).await;
+    assert_eq!(calls_run(&web), usize::from(ran), "{status}");
+    assert_ended_by(status, &ended);
+    let text = shown(&ended);
+    assert_eq!(text.contains("was not made"), !ran, "{status}: {text}");
+    assert!(text.contains("redirect"), "{status}: {text}");
+    let recorded = project.newest_call();
+    let result = &recorded["result"];
+    assert_eq!(result["status"], json!("failed"), "{status}: {recorded:#}");
+    assert_eq!(
+        result["error_code"],
+        json!("server_unavailable"),
+        "{status}: {recorded:#}"
+    );
+    let cause = if ran {
+        Value::Null
+    } else {
+        json!("not_allowed")
+    };
+    assert_eq!(result["cause"], cause, "{status}: {recorded:#}");
+
+    redirect.store(false, Ordering::SeqCst);
+    let after = call(&client, "web__ping", json!({})).await;
+    assert_ne!(after.is_error, Some(true), "{status}: after: {after:?}");
+    assert_eq!(
+        reached.load(Ordering::SeqCst),
+        0,
+        "{status}: the refused URL was reached"
+    );
+}
+
+/// #792, criterion 3: a script's report of such a call. "outcome unknown"
+/// for a 301, 302 or 303, after which the server may have run it (here it
+/// did); not for a 307 or a 308.
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn con_006_792_a_scripts_report_says_a_redirected_calls_outcome_is_unknown(
+    #[values(301, 302, 303, 307, 308)] status: u16,
+) {
+    use std::sync::atomic::Ordering;
+    let ran = !matches!(status, 307 | 308);
+    let web = mock("web");
+    let (_process, web_url) = http_server(&web).await;
+    let (refused_url, reached) = off_limits().await;
+    let (front_url, _redirect) =
+        redirecting_front(&web_url, refused_url, status, Redirected::Call { ran }).await;
+    let project = Project::new(
+        "code",
+        &[Server::Http("web", front_url.clone(), Some(&web))],
+        &format!("allow = [{{ url = {front_url:?} }}]"),
+    );
+    let (_serve, client) = project.serve().await;
+
+    let run = call(&client, "execute_code", json!({"code": "web.ping()\n"})).await;
+    assert_eq!(calls_run(&web), usize::from(ran), "{status}");
+    assert_eq!(run.is_error, Some(true), "{status}: {run:?}");
+    let text = shown(&run);
+    assert_eq!(text.contains("was not made"), !ran, "{status}: {text}");
+    assert_eq!(text.contains("outcome unknown"), ran, "{status}: {text}");
+    let structured = run.structured_content.clone().unwrap_or_default();
+    let reported = &structured["details"]["calls"][0];
+    assert_eq!(
+        reported["status"],
+        json!("failed"),
+        "{status}: {structured:#}"
+    );
+    assert_eq!(
+        reported["outcome"] == json!("unknown"),
+        ran,
+        "{status}: {structured:#}"
+    );
+    assert_eq!(
+        reached.load(Ordering::SeqCst),
+        0,
+        "{status}: the refused URL was reached"
+    );
+}
+
+/// #792, criterion 4: the same redirects of a `tools/list` and of the
+/// handshake, which are not calls. The server's tools are not offered, a
+/// call to one is refused with the cause `not_allowed` for a 307 or a 308
+/// only, and is not sent; the refused URL gets no request.
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn con_006_792_a_redirected_listing_or_handshake_is_not_allowed_only_for_a_307_or_a_308(
+    #[values(Redirected::Listing, Redirected::Handshake)] redirected: Redirected,
+    #[values(301, 302, 303, 307, 308)] status: u16,
+) {
+    use std::sync::atomic::Ordering;
+    let web = mock("web");
+    let (_process, web_url) = http_server(&web).await;
+    let (refused_url, reached) = off_limits().await;
+    let (front_url, _redirect) = redirecting_front(&web_url, refused_url, status, redirected).await;
+    let project = Project::new(
+        "passthrough",
+        &[Server::Http("web", front_url.clone(), Some(&web))],
+        &format!("allow = [{{ url = {front_url:?} }}]"),
+    );
+    let (_serve, client) = project.serve().await;
+
+    let listed = names(&client).await;
+    assert!(listed.is_empty(), "{redirected:?}, {status}: {listed:?}");
+    assert_ended_by(status, &call(&client, "web__ping", json!({})).await);
+    assert_eq!(calls_run(&web), 0, "{redirected:?}, {status}");
+    let recorded = project.newest_call();
+    assert_eq!(
+        recorded["result"]["status"],
+        json!("rejected"),
+        "{redirected:?}, {status}: {recorded:#}"
+    );
+    assert_eq!(
+        reached.load(Ordering::SeqCst),
+        0,
+        "{redirected:?}, {status}: the refused URL was reached"
+    );
+}
+
 /// RUSTSEC-2026-0592 (#282; ruling on #282): `url` before 2.5.9 overflowed
 /// the stack in `Url::origin()` on a nested `blob:` URL, and the HTTP
 /// client's redirect policy calls `origin()` on a redirect's target, which

@@ -26,6 +26,9 @@ pub struct DispatchError {
     /// For a `protocol_error`, whether the answer was a line callgate could
     /// not read (#453).
     unreadable_answer: bool,
+    /// For a `server_unavailable` whose request the server answered with a
+    /// redirect that callgate does not follow (#792), its status.
+    redirect: Option<u16>,
 }
 
 impl DispatchError {
@@ -42,6 +45,7 @@ impl DispatchError {
             start_limit: None,
             unreadable_lines: 0,
             unreadable_answer: false,
+            redirect: None,
         }
     }
 
@@ -91,6 +95,30 @@ impl DispatchError {
             Some(server),
             "callgate is stopping, so it starts no server and sends nothing",
         )
+    }
+
+    /// `server` answered a request with a redirect of `status` that
+    /// callgate does not follow (#792): a 301, 302 or 303 wherever it leads,
+    /// or a 307 or a 308 to an admitted URL on another origin. Nothing was
+    /// sent to its target. Unlike a 307 or a 308 that the lists refuse
+    /// ([`not_allowed`]), it is not told as a request not made: a 301, 302
+    /// or 303 says nothing of whether the server handled the request, and a
+    /// 307 or a 308 that is not followed is reported as unknown. So the error
+    /// has no cause, and [`redirect`](Self::redirect) gives the status.
+    ///
+    /// [`not_allowed`]: Self::not_allowed
+    pub(crate) fn redirected(server: &str, status: u16) -> Self {
+        Self {
+            redirect: Some(status),
+            ..Self::new(
+                "server_unavailable",
+                Some(server),
+                format!(
+                    "it answered with a redirect (HTTP {status}) that callgate does not \
+                     follow, so nothing was sent to its target"
+                ),
+            )
+        }
     }
 
     /// `server` redirected to `url`, which its `[servers]` lists do not admit
@@ -178,6 +206,13 @@ impl DispatchError {
     /// could not read (#453): the server answered, so it may have acted.
     pub fn unreadable_answer(&self) -> bool {
         self.unreadable_answer
+    }
+
+    /// For a `server_unavailable` whose request the server answered with a
+    /// redirect that callgate does not follow (#792), its status; `None` for
+    /// every other error.
+    pub fn redirect(&self) -> Option<u16> {
+        self.redirect
     }
 
     /// The server the error is about, when there is one.
