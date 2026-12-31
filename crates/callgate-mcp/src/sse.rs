@@ -42,7 +42,12 @@
 //! never an event's place or its event id (8247677679): it is let go when
 //! the request has its account another way, an answer to it passed on whole
 //! or callgate ending it, and is accounted for once when the request ends
-//! with no answer.
+//! with no answer. callgate ends a call for such an event only when rmcp
+//! will not ask for the response again, or has given up; while it will, an
+//! event whose request is not known is counted (A of 8248077471). A
+//! request whose response ends or fails before its answer, cut or not, is
+//! kept with rmcp's last event id, so the response asked for again is
+//! known to be that request's (B).
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -152,13 +157,16 @@ impl LastId {
 
 /// What rmcp takes, for asking again ([`Events::asked_again`]), from events
 /// passed on: the last event id among them, and whether one gave a `retry`;
-/// and the requests with an event held that an answer among them is for
-/// (point 2 of the architect's 8247677679 on #782).
+/// the requests with an event held that an answer among them is for (point
+/// 2 of the architect's 8247677679 on #782); and whether one is, as the scan
+/// reads it, an answer to the response's own request, after which rmcp reads
+/// the response no further and asks for nothing again.
 #[derive(Debug, Default)]
 struct Resume {
     id: Option<LastId>,
     retry: bool,
     answered: Vec<RequestId>,
+    ends: bool,
 }
 
 /// What the first message `sse-stream` reads from `bytes`, the bytes of
@@ -170,10 +178,12 @@ struct Resume {
 /// refusal found at the byte that breaks the data (its nesting, which breaks
 /// both) is the refusal, as on stdio. An answer to a request `holds` says
 /// has an event held is read as rmcp reads it, and named in
-/// [`Resume::answered`] when it is a result or an error for that request.
+/// [`Resume::answered`] when it is a result or an error for that request;
+/// one to `request`, the response's own, sets [`Resume::ends`].
 fn verdict_in(
     bytes: &Bytes,
     first: bool,
+    request: Option<&RequestId>,
     holds: &dyn Fn(&RequestId) -> bool,
 ) -> (Option<Verdict>, Resume) {
     use futures_util::{FutureExt as _, StreamExt as _};
@@ -223,21 +233,23 @@ fn verdict_in(
             };
             return (Some(unreadable), resume);
         }
-        // An answer whole, for a request with an event held: parsed as rmcp
-        // parses it, only then, so it is what rmcp reads (a result or the
-        // server's own error for that request), not a guess.
         if message
             && !scan.has_method()
             && let Some(id) = scan.top_level_id()
-            && holds(&id)
         {
-            let answers = match serde_json::from_slice::<ServerJsonRpcMessage>(data) {
-                Ok(ServerJsonRpcMessage::Response(response)) => response.id == id,
-                Ok(ServerJsonRpcMessage::Error(error)) => error.id.as_ref() == Some(&id),
-                _ => false,
-            };
-            if answers {
-                resume.answered.push(id);
+            resume.ends |= Some(&id) == request;
+            // An answer whole, for a request with an event held: parsed as
+            // rmcp parses it, only then, so it is what rmcp reads (a result
+            // or the server's own error for that request), not a guess.
+            if holds(&id) {
+                let answers = match serde_json::from_slice::<ServerJsonRpcMessage>(data) {
+                    Ok(ServerJsonRpcMessage::Response(response)) => response.id == id,
+                    Ok(ServerJsonRpcMessage::Error(error)) => error.id.as_ref() == Some(&id),
+                    _ => false,
+                };
+                if answers {
+                    resume.answered.push(id);
+                }
             }
         }
     }
@@ -315,6 +327,9 @@ pub(crate) struct Events {
     /// found from the event id it asked from: the tie of point 3 of the
     /// architect's 8247677679 on #782 is had in it alone.
     again: bool,
+    /// Whether an answer to `request` passed, as the scan reads it: rmcp
+    /// reads the response no further, and asks for nothing again.
+    answer_passed: bool,
 }
 
 /// What an HTTP server sends as an SSE stream, split here into events.
@@ -348,6 +363,7 @@ impl Events {
             last_id: LastId::None,
             retry_given: false,
             again: false,
+            answer_passed: false,
         }
     }
 
@@ -406,6 +422,7 @@ impl Events {
         for id in &resume.answered {
             self.oversized.let_go(id);
         }
+        self.answer_passed |= resume.ends;
         self.retry_given |= resume.retry;
         let Some(id) = resume.id else {
             return;
@@ -431,11 +448,13 @@ impl Events {
     /// reads of it is scanned. One whose data, as this splitter read it, is
     /// not JSON is accounted for as an event callgate cannot read (#453):
     /// the SSE parser drops it, as SSE drops an event its stream ends in.
-    /// When rmcp asks for the events again ([`Events::asked_again`]) and the
-    /// response is a known request's, it is held for that request, in place
-    /// of one held for it already ([`Cut`]; the architect's 8246628320 and
-    /// 8247677679 on #782); otherwise it is accounted for at once, as a stdio
-    /// line the stream ends in is.
+    /// When rmcp will not ask for the events again ([`Events::asked_again`]),
+    /// it is accounted for at once, as a stdio line the stream ends in is.
+    /// While rmcp will, it ends no call (A of the architect's 8248077471 on
+    /// #782): the response's request, when it is known and no answer to it
+    /// passed, is kept with rmcp's last event id, cut event or none (B), and
+    /// the event is held for it, in place of one held for it already
+    /// ([`Cut`]; 8246628320 and 8247677679); otherwise the event is counted.
     pub(crate) fn finish(&mut self, out: &mut VecDeque<Bytes>) {
         let cut = if self.over || self.event.is_empty() {
             None
@@ -457,19 +476,48 @@ impl Events {
                 }
             }
         };
-        let Some((id, bytes, head)) = cut else {
+        let cut = cut.map(|(id, bytes, head)| Cut { id, bytes, head });
+        let Some(from) = self.asked_again().map(str::to_owned) else {
+            if let Some(Cut { id, bytes, head }) = cut {
+                self.unreadable(id, bytes, head, out);
+            }
             return;
         };
-        match (self.request.clone(), self.asked_again().map(str::to_owned)) {
-            (Some(request), Some(from)) => self.oversized.hold(Cut {
-                server: Arc::clone(&self.server),
-                request,
-                id,
-                from,
-                bytes,
-                head,
-            }),
-            _ => self.unreadable(id, bytes, head, out),
+        // An answer to the request passed already: the event is not it.
+        let unkept = match &self.request {
+            Some(request) if !self.answer_passed => {
+                self.oversized.keep(&self.server, request, from, cut)
+            }
+            _ => cut,
+        };
+        if let Some(Cut { bytes, head, .. }) = unkept {
+            handle(
+                &self.server,
+                &self.oversized,
+                Seen::Unreadable {
+                    id: None,
+                    bytes,
+                    head,
+                },
+            );
+        }
+    }
+
+    /// The response failed part way (an error, not an end). rmcp 3.9.0 asks
+    /// for it again at once when it has an event id, and the event being
+    /// read is dropped, as SSE drops it. The response's request, when it is
+    /// known and no answer to it passed, is kept with rmcp's last event id
+    /// (B of the architect's 8248077471 on #782), so the response asked for
+    /// again is known to be that request's.
+    pub(crate) fn failed(&mut self) {
+        if self.retry.is_none() || self.answer_passed {
+            return;
+        }
+        if let (LastId::Kept(from), Some(request)) = (&self.last_id, &self.request) {
+            // Nothing cut is kept: nothing comes back.
+            let _ = self
+                .oversized
+                .keep(&self.server, request, from.clone(), None);
         }
     }
 
@@ -481,7 +529,9 @@ impl Events {
         let first = !self.passed;
         let event = Bytes::from(event);
         let oversized = Arc::clone(&self.oversized);
-        let (verdict, resume) = verdict_in(&event, first, &|id| oversized.holds(id));
+        let (verdict, resume) = verdict_in(&event, first, self.request.as_ref(), &|id| {
+            oversized.holds(id)
+        });
         match verdict {
             None => {
                 self.passed = true;
@@ -762,7 +812,10 @@ impl<E> Stream for Bounded<E> {
             match this.inner.as_mut().poll_next(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Some(Ok(chunk))) => this.events.chunk(&chunk, &mut this.ready),
-                Poll::Ready(Some(Err(error))) => return Poll::Ready(Some(Err(error))),
+                Poll::Ready(Some(Err(error))) => {
+                    this.events.failed();
+                    return Poll::Ready(Some(Err(error)));
+                }
                 Poll::Ready(None) => {
                     this.events.finish(&mut this.ready);
                     this.done = true;

@@ -71,49 +71,55 @@ const WAITED: [&str; 2] = ["tools/call", "tools/list"];
 
 /// An SSE event a response ended in, whose data callgate could not read,
 /// and which rmcp asks for again (#453; the architect's 8246628320 on
-/// #782). By SSE's rules an event its stream ends in is no event, and rmcp,
-/// which has an event id from before it, asks the server for the events
-/// after that id. So the event is held, neither counted nor ending a
-/// request. Its request decides what becomes of it, never an event's place
-/// in a response or its event id (the architect's 8247677679 on #782):
-///
-/// - it belongs to the request whose response it was cut in, and at most
-///   one is held for a request: a response of that request cut again
-///   replaces it, uncounted;
-/// - it is let go, uncounted, when that request has its account another
-///   way: an answer to it passes on to rmcp whole, a result or the server's
-///   own error, in whichever response ([`Oversized::let_go`]), or a result
-///   reaches [`Oversized::received`]; or callgate ends the request itself
-///   for a later event (an answer it cannot read, a refused one, or one
-///   over the bound);
-/// - the one tie: in a response asked for again for that request, an event
-///   callgate cannot read that names no request is taken as it come again
-///   when it names none either, and is counted as itself
-///   ([`Oversized::let_go_naming_none`]);
-/// - otherwise it stays held until its request ends with no answer, and is
-///   accounted for then, once: rmcp gave up asking (the server refused, or
-///   it ran out of retries) and told the request that its response closed
-///   before its answer, and the event ends the request it names, as an
-///   answer callgate could not read, or is counted; or the request's wait
-///   ended (its `timeout`), or the connection ended: it is counted, so a
-///   timeout's `unreadable_lines` has it.
-///
-/// Its event id has one use: to find which request a response asked for
-/// again belongs to ([`Oversized::held_request`]).
+/// #782): its answer's `id`, read whole before the byte that broke its
+/// data with no `method` before it, its data's length, and its first bytes.
+/// By SSE's rules an event its stream ends in is no event, and rmcp, which
+/// has an event id from before it, asks the server for the events after
+/// that id. So the event is held for its request ([`Asked`]), neither
+/// counted nor ending a request.
 #[derive(Debug)]
 pub(crate) struct Cut {
-    pub(crate) server: Arc<str>,
-    /// The request whose response it was cut in.
-    pub(crate) request: RequestId,
-    /// The id of the answer read whole before the byte that broke its data,
-    /// with no `method` before it.
     pub(crate) id: Option<RequestId>,
-    /// The last event id rmcp has for that response, up to
-    /// [`crate::sse::ID_BYTES`]: it asks for the events after it.
-    pub(crate) from: String,
-    /// Its data's length, and its first bytes.
     pub(crate) bytes: usize,
     pub(crate) head: Vec<u8>,
+}
+
+/// A request whose SSE response ended before an answer to it passed, and
+/// which rmcp will ask for again (B of the architect's 8248077471 on #782):
+/// rmcp's last event id for it, so a response asked for again from that id
+/// is that request's ([`Oversized::held_request`], the one use of an event
+/// id), and the event held for it, if one is. The request decides what
+/// becomes of that event, never an event's place in a response or its
+/// event id (8247677679):
+///
+/// - at most one is held for a request: a response of that request cut
+///   again replaces it, uncounted;
+/// - the entry goes, its event uncounted, when the request has its account
+///   another way: an answer to it passes on to rmcp whole, a result or the
+///   server's own error, in whichever response ([`Oversized::let_go`]), or
+///   a result reaches [`Oversized::received`]; or callgate ends the request
+///   itself (an answer it cannot read, a refused one, or one over the
+///   bound);
+/// - the one tie: in a response asked for again for that request, an event
+///   callgate cannot read that names no request is taken as the event held
+///   come again when that names none either, and is counted as itself
+///   ([`Oversized::let_go_naming_none`]);
+/// - otherwise the entry stays until its request ends with no answer, and
+///   its event is accounted for then, once: rmcp gave up asking (the server
+///   refused, or it ran out of retries) and told the request that its
+///   response closed before its answer, and the event ends the request it
+///   names, as an answer callgate could not read, or is counted; or the
+///   request's wait ended (its `timeout`), or the connection ended: it is
+///   counted, so a timeout's `unreadable_lines` has it. With no event in
+///   it, the entry goes uncounted.
+#[derive(Debug)]
+struct Asked {
+    server: Arc<str>,
+    request: RequestId,
+    /// rmcp's last event id for the request's response, up to
+    /// [`crate::sse::ID_BYTES`]: it asks for the events after it.
+    from: String,
+    cut: Option<Cut>,
 }
 
 /// The ids of requests the transport ended on one connection (answers over
@@ -135,9 +141,10 @@ pub(crate) struct Oversized {
     /// callgate cannot read that names one ends it, though its wait has not
     /// begun. At most [`KEPT`], oldest dropped.
     open: Mutex<VecDeque<RequestId>>,
-    /// The SSE events held while rmcp asks for them again ([`Cut`]), one
-    /// for a request at most. At most [`KEPT`], the oldest then counted.
-    held: Mutex<VecDeque<Cut>>,
+    /// The requests rmcp will ask for again ([`Asked`]), one entry for a
+    /// request. At most [`KEPT`], the oldest then forgotten, and an event
+    /// held in it counted.
+    asked: Mutex<VecDeque<Asked>>,
     /// Whether a refused message was logged for this connection already:
     /// it is logged once (#336).
     logged_repeat: AtomicBool,
@@ -246,14 +253,14 @@ impl Oversized {
     }
 
     /// The answer `message` came through rmcp: its request is no longer
-    /// open. An event still held for it ([`Cut`]): when `message` is a
-    /// result, the request has its answer, and the event is let go,
+    /// open, and its entry ([`Asked`]) goes. When `message` is a result, the
+    /// request has its answer, and an event held for it is let go,
     /// uncounted (point 2 of the architect's 8247677679 on #782). When it
     /// is an error, it is not the server's own, which lets go of the event
     /// where it passes ([`Oversized::let_go`]), nor callgate's, which let go
-    /// of it as callgate ended the request: rmcp gave up asking for the
-    /// event (it tells the request so when the response closed before its
-    /// answer), and the event ends the request it names or is counted.
+    /// of it as callgate ended the request: rmcp gave up asking (it tells the
+    /// request so when the response closed before its answer), and the event
+    /// ends the request it names or is counted.
     pub(crate) fn received(&self, message: &rmcp::service::RxJsonRpcMessage<rmcp::RoleClient>) {
         let (id, result) = match message {
             rmcp::model::JsonRpcMessage::Response(response) => (&response.id, true),
@@ -263,111 +270,151 @@ impl Oversized {
             _ => return,
         };
         // Before it is closed: the event may end it.
-        if let Some(cut) = self.take_held(id).filter(|_| !result) {
-            handle(
-                &cut.server,
-                self,
-                Seen::Unreadable {
-                    id: cut.id,
-                    bytes: cut.bytes,
-                    head: cut.head,
-                },
-            );
+        if let Some(Asked {
+            server,
+            cut: Some(cut),
+            ..
+        }) = self.take_asked(id).filter(|_| !result)
+        {
+            self.account(&server, cut);
         }
         self.close(id);
     }
 
-    /// Holds `cut` while rmcp asks for it again ([`Cut`]), in place of an
-    /// event held for its request, which is let go uncounted. Past
-    /// [`KEPT`], the oldest held is counted.
-    pub(crate) fn hold(&self, cut: Cut) {
-        let dropped = {
-            let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
-            held.retain(|held| held.request != cut.request);
-            held.push_back(cut);
-            if held.len() > KEPT {
-                held.pop_front()
-            } else {
+    /// Keeps `request`, whose SSE response from `server` ended before an
+    /// answer to it passed and which rmcp will ask for again from event id
+    /// `from` (B of the architect's 8248077471 on #782), with `cut`, the
+    /// event its response ended in, if one was, held in place of one held for
+    /// it already, uncounted. Only while the request is open or waits:
+    /// otherwise nothing is kept, and `cut` is given back, to be counted.
+    /// Past [`KEPT`], the oldest entry is forgotten, and an event held in it
+    /// counted.
+    pub(crate) fn keep(
+        &self,
+        server: &Arc<str>,
+        request: &RequestId,
+        from: String,
+        cut: Option<Cut>,
+    ) -> Option<Cut> {
+        let forgotten = {
+            // As the waits are, so a request that stops waiting in between
+            // finds its entry, or none is kept.
+            let waiting = self.waiting.lock().unwrap_or_else(|p| p.into_inner());
+            let open = self.open.lock().unwrap_or_else(|p| p.into_inner());
+            if !waiting.contains_key(request) && !open.contains(request) {
+                return cut;
+            }
+            let mut asked = self.asked.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(entry) = asked.iter_mut().find(|entry| entry.request == *request) {
+                entry.from = from;
+                if cut.is_some() {
+                    entry.cut = cut;
+                }
                 None
+            } else {
+                asked.push_back(Asked {
+                    server: Arc::clone(server),
+                    request: request.clone(),
+                    from,
+                    cut,
+                });
+                if asked.len() > KEPT {
+                    asked.pop_front()
+                } else {
+                    None
+                }
             }
         };
-        if let Some(cut) = dropped {
-            self.count_cut(cut);
+        if let Some(Asked {
+            server,
+            cut: Some(cut),
+            ..
+        }) = forgotten
+        {
+            self.count_cut(&server, cut);
         }
+        None
     }
 
-    /// The request whose event is held from event id `from`, if one is: a
+    /// The request kept with rmcp's last event id `from`, if one is: a
     /// response rmcp asks for again from `from` is that request's.
     pub(crate) fn held_request(&self, from: &str) -> Option<RequestId> {
-        let held = self.held.lock().unwrap_or_else(|p| p.into_inner());
-        held.iter()
-            .find(|cut| cut.from == from)
-            .map(|cut| cut.request.clone())
+        let asked = self.asked.lock().unwrap_or_else(|p| p.into_inner());
+        asked
+            .iter()
+            .find(|entry| entry.from == from)
+            .map(|entry| entry.request.clone())
     }
 
     /// rmcp's last event id for the response of `request` moved to `to`: it
-    /// asks for the event held for `request` from `to` now.
+    /// asks for that request's response again from `to` now.
     pub(crate) fn moved(&self, request: &RequestId, to: &str) {
-        let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(cut) = held.iter_mut().find(|cut| cut.request == *request) {
-            to.clone_into(&mut cut.from);
+        let mut asked = self.asked.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = asked.iter_mut().find(|entry| entry.request == *request) {
+            to.clone_into(&mut entry.from);
         }
     }
 
     /// rmcp's last event id for the response of `request` moved to one
     /// callgate does not keep (over [`crate::sse::ID_BYTES`]), so no response
-    /// asked for again from it can be told to be that request's: the event
-    /// held for it is accounted for now, as when rmcp does not ask again
-    /// (point 1 of the architect's 8247433731 on #782). It ends the request
-    /// it names, or is counted.
+    /// asked for again from it can be told to be that request's: its entry
+    /// goes, and the event held in it is accounted for now, as when rmcp does
+    /// not ask again (point 1 of the architect's 8247433731 on #782). It ends
+    /// the request it names, or is counted.
     pub(crate) fn settle(&self, request: &RequestId) {
-        if let Some(cut) = self.take_held(request) {
-            handle(
-                &cut.server,
-                self,
-                Seen::Unreadable {
-                    id: cut.id,
-                    bytes: cut.bytes,
-                    head: cut.head,
-                },
-            );
+        if let Some(Asked {
+            server,
+            cut: Some(cut),
+            ..
+        }) = self.take_asked(request)
+        {
+            self.account(&server, cut);
         }
     }
 
-    /// Whether an event is held for request `id`.
+    /// Whether an event is held for request `id`: only then is an answer to
+    /// it read a second time, as rmcp reads it, where it passes.
     pub(crate) fn holds(&self, id: &RequestId) -> bool {
-        let held = self.held.lock().unwrap_or_else(|p| p.into_inner());
-        held.iter().any(|cut| cut.request == *id)
+        let asked = self.asked.lock().unwrap_or_else(|p| p.into_inner());
+        asked
+            .iter()
+            .any(|entry| entry.request == *id && entry.cut.is_some())
     }
 
     /// Request `id` has its account another way: an answer to it passed on
-    /// to rmcp whole, or callgate ended it. The event held for it is let go,
-    /// uncounted (point 2 of the architect's 8247677679 on #782).
+    /// to rmcp whole, or callgate ended it. Its entry goes, and the event
+    /// held in it is let go, uncounted (point 2 of the architect's
+    /// 8247677679 on #782).
     pub(crate) fn let_go(&self, id: &RequestId) {
-        drop(self.take_held(id));
+        drop(self.take_asked(id));
     }
 
     /// The tie (point 3 of the architect's 8247677679 on #782): in a
     /// response asked for again for `request`, an event callgate cannot read
     /// that names no request came. When the event held for `request` names
     /// none either, it is taken as that event come again, which is counted
-    /// as itself: the held one is let go.
+    /// as itself: the held one is let go. The entry stays: rmcp may ask for
+    /// the request's response again.
     pub(crate) fn let_go_naming_none(&self, request: &RequestId) {
-        let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
-        held.retain(|cut| cut.request != *request || cut.id.is_some());
+        let mut asked = self.asked.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = asked.iter_mut().find(|entry| entry.request == *request)
+            && entry.cut.as_ref().is_some_and(|cut| cut.id.is_none())
+        {
+            entry.cut = None;
+        }
     }
 
-    /// Takes out the event held for request `id`.
-    fn take_held(&self, id: &RequestId) -> Option<Cut> {
-        let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
-        let at = held.iter().position(|cut| cut.request == *id)?;
-        held.remove(at)
+    /// Takes out the entry for request `id`.
+    fn take_asked(&self, id: &RequestId) -> Option<Asked> {
+        let mut asked = self.asked.lock().unwrap_or_else(|p| p.into_inner());
+        let at = asked.iter().position(|entry| entry.request == *id)?;
+        asked.remove(at)
     }
 
-    /// Counts `cut`: it ends no request.
-    fn count_cut(&self, cut: Cut) {
+    /// Counts `cut`, an event `server` sent: it ends no request.
+    fn count_cut(&self, server: &str, cut: Cut) {
         handle(
-            &cut.server,
+            server,
             self,
             Seen::Unreadable {
                 id: None,
@@ -377,12 +424,28 @@ impl Oversized {
         );
     }
 
-    /// Counts every event still held: the connection ended, or its start
-    /// did.
+    /// Accounts for `cut`, an event `server` sent, as an event callgate
+    /// cannot read: it ends the request it names, or is counted.
+    fn account(&self, server: &str, cut: Cut) {
+        handle(
+            server,
+            self,
+            Seen::Unreadable {
+                id: cut.id,
+                bytes: cut.bytes,
+                head: cut.head,
+            },
+        );
+    }
+
+    /// Forgets every request kept, and counts every event held: the
+    /// connection ended, or its start did.
     pub(crate) fn count_held(&self) {
-        let held = std::mem::take(&mut *self.held.lock().unwrap_or_else(|p| p.into_inner()));
-        for cut in held {
-            self.count_cut(cut);
+        let asked = std::mem::take(&mut *self.asked.lock().unwrap_or_else(|p| p.into_inner()));
+        for entry in asked {
+            if let Some(cut) = entry.cut {
+                self.count_cut(&entry.server, cut);
+            }
         }
     }
 
@@ -562,11 +625,18 @@ impl Drop for Waiting<'_> {
                 None => false,
             }
         };
-        // An event held for it did not come in its time: it is counted, so
-        // a `timeout` has it in its count (#453; point 3 of the architect's
-        // 8246628320 on #782). Once the waits are let go: counting logs.
-        if ended && let Some(cut) = self.oversized.take_held(&self.id) {
-            self.oversized.count_cut(cut);
+        // Its entry goes. An event held for it did not come in its time: it
+        // is counted, so a `timeout` has it in its count (#453; point 3 of
+        // the architect's 8246628320 on #782). Once the waits are let go:
+        // counting logs.
+        if ended
+            && let Some(Asked {
+                server,
+                cut: Some(cut),
+                ..
+            }) = self.oversized.take_asked(&self.id)
+        {
+            self.oversized.count_cut(&server, cut);
         }
     }
 }
