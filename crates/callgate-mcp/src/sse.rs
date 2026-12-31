@@ -1197,8 +1197,10 @@ mod tests {
     /// - rmcp gives up asking (the GET refused, or no more retries) and
     ///   tells the request its response closed before its answer: the event
     ///   ends the request it answers, as an answer callgate could not read;
-    /// - the request's wait ends (its `timeout`), the connection ends, or an
-    ///   answer for the request comes some other way: it is counted;
+    /// - the request's wait ends (its `timeout`), or the connection ends: it
+    ///   is counted;
+    /// - an answer for the request reaches rmcp some other way: it is let go,
+    ///   uncounted (point 2 of the architect's 8247677679 on #782);
     /// - past 64 held, the oldest is counted.
     #[tokio::test]
     async fn tru_002_an_sse_event_held_is_accounted_for_once_in_every_ending() {
@@ -1274,7 +1276,7 @@ mod tests {
         oversized.connection_ended("web");
         assert_eq!(
             accounted(&oversized),
-            (vec![], 1),
+            (vec![], 0),
             "answered some other way"
         );
 
@@ -1353,6 +1355,345 @@ mod tests {
             accounted(&oversized),
             (five(), 0),
             "asked for again from a long id"
+        );
+    }
+
+    /// A notification with no event id, as in the reviewer's case (a) of
+    /// 8247531786 on #782.
+    const NOTE: &[u8] =
+        b"data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n";
+
+    /// Event `e2`, an answer whose `id` comes last, cut part way before it:
+    /// it names no request.
+    fn cut_before_id() -> Vec<u8> {
+        b"id: e2\ndata: {\"jsonrpc\":\"2.0\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"pong\"}]},\"i".to_vec()
+    }
+
+    /// Request `id` sent, and its POST's response `stream` read.
+    fn posted(oversized: &Arc<Oversized>, id: i64, stream: &[u8]) -> Vec<u8> {
+        sent(oversized, id);
+        let events = Events::new("web", Arc::clone(oversized)).resuming(
+            policy(),
+            Some(RequestId::Number(id)),
+            None,
+        );
+        read(events, stream)
+    }
+
+    /// What rmcp tells request `id` when it gives up asking for its
+    /// response again.
+    fn given_up(id: i64) -> ServerJsonRpcMessage {
+        ServerJsonRpcMessage::error(
+            ErrorData::internal_error(
+                "streamable HTTP response stream closed before its final response",
+                None,
+            ),
+            Some(RequestId::Number(id)),
+        )
+    }
+
+    /// The message an event `e2` passed on carries.
+    fn message_of(event: &[u8]) -> ServerJsonRpcMessage {
+        serde_json::from_slice(&event[b"id: e2\ndata: ".len()..]).expect("a message")
+    }
+
+    /// The event callgate passes on in place of request `id`'s answer it
+    /// could not read.
+    fn ended(id: i64) -> Vec<u8> {
+        let error = serde_json::to_string(&unreadable(RequestId::Number(id))).expect("JSON");
+        format!("data: {error}\n\n").into_bytes()
+    }
+
+    /// #453, the reviewer's case (a) of 8247531786 on #782, ruled in the
+    /// architect's 8247677679 (the request decides what becomes of a held
+    /// event, never an event's place): the server gives an event id to some
+    /// events only, so when rmcp asks again from `e1` a notification with
+    /// none comes first. It lets go of nothing: the event stays held for
+    /// request 5, and when the connection ends with no answer it is counted,
+    /// once. The same when the held answer's `id` comes after the cut, so
+    /// it names no request.
+    #[test]
+    fn tru_002_a_held_event_is_not_let_go_by_an_event_sent_again_before_it() {
+        let oversized = Arc::new(Oversized::default());
+        let passed = posted(&oversized, 5, &[PRIMING, NOTE, &cut(5)].concat());
+        assert_eq!(passed, [PRIMING, NOTE].concat());
+        assert_eq!(accounted(&oversized), (vec![], 0), "held");
+        assert_eq!(read(resumed(&oversized, "e1"), NOTE), NOTE);
+        assert_eq!(
+            oversized.held_request("e1"),
+            Some(RequestId::Number(5)),
+            "still held after the notification"
+        );
+        oversized.connection_ended("web");
+        assert_eq!(
+            accounted(&oversized),
+            (vec![], 1),
+            "(a): counted at the end"
+        );
+
+        let oversized = Arc::new(Oversized::default());
+        posted(&oversized, 5, &[PRIMING, NOTE, &cut_before_id()].concat());
+        assert_eq!(accounted(&oversized), (vec![], 0), "held, naming none");
+        assert_eq!(read(resumed(&oversized, "e1"), NOTE), NOTE);
+        oversized.connection_ended("web");
+        assert_eq!(
+            accounted(&oversized),
+            (vec![], 1),
+            "(a), the id after the cut: counted at the end"
+        );
+    }
+
+    /// #453, the reviewer's case (b) of 8247531786 on #782, ruled in
+    /// 8247677679: two calls wait and the server numbers each response's
+    /// events from `e1` (MCP forbids it). Both answers are cut. Call 6's
+    /// answer comes again whole in the response asked for from `e1`: it lets
+    /// go of the event held for call 6 alone, by its own `id`, and nothing
+    /// is counted. When rmcp gives up on call 5, the event held for it ends
+    /// it, once, as an answer callgate could not read.
+    #[test]
+    fn tru_002_a_held_event_is_let_go_by_its_own_requests_answer_only() {
+        let oversized = Arc::new(Oversized::default());
+        for id in [5, 6] {
+            posted(&oversized, id, &[PRIMING, &cut(id)].concat());
+        }
+        let again = read(resumed(&oversized, "e1"), &whole(6));
+        assert_eq!(again, whole(6));
+        oversized.received(&message_of(&again));
+        assert_eq!(accounted(&oversized), (vec![], 0), "(b): 6 answered");
+        oversized.received(&given_up(5));
+        assert_eq!(
+            accounted(&oversized),
+            (vec![RequestId::Number(5)], 0),
+            "(b): 5 given up"
+        );
+        oversized.connection_ended("web");
+        assert_eq!(
+            accounted(&oversized),
+            (vec![RequestId::Number(5)], 0),
+            "(b): at the end"
+        );
+    }
+
+    /// #453, point 2 of the architect's 8247677679 on #782: the server's own
+    /// JSON-RPC error for the call, whole, passes on to rmcp and lets go of
+    /// the event held for the call, by its `id`, whichever response it came
+    /// in: the call gets that error, nothing is counted, and it is not ended
+    /// as an answer callgate could not read when the error reaches
+    /// `received`.
+    #[test]
+    fn tru_002_a_held_event_is_let_go_when_the_servers_own_error_for_its_call_passes() {
+        let error: &[u8] = b"id: e2\ndata: {\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32001,\"message\":\"no such file\"}}\n\n";
+        let oversized = holding();
+        let passed = read(resumed(&oversized, "e1"), &[NOTE, error].concat());
+        assert_eq!(passed, [NOTE, error].concat(), "the call gets the error");
+        oversized.received(&message_of(error));
+        oversized.connection_ended("web");
+        assert_eq!(
+            accounted(&oversized),
+            (vec![], 0),
+            "in the response asked for again"
+        );
+
+        let oversized = holding();
+        assert_eq!(
+            posted(&oversized, 6, error),
+            error,
+            "the call gets the error"
+        );
+        oversized.received(&message_of(error));
+        oversized.connection_ended("web");
+        assert_eq!(
+            accounted(&oversized),
+            (vec![], 0),
+            "in another request's response"
+        );
+    }
+
+    /// #453, point 2 of the architect's 8247677679 on #782: callgate ends the
+    /// call itself for a later event in the response asked for again (an
+    /// answer it cannot read, a refused one, or one over the bound), and the
+    /// event held for the call is let go then: the call is ended once, and
+    /// nothing more is ended or counted when rmcp's error for it comes
+    /// through `received`.
+    #[test]
+    fn tru_002_a_held_event_is_let_go_when_callgate_ends_its_call_for_a_later_event() {
+        let pad = "p".repeat(BOUND);
+        let over = format!(
+            "id: e2\ndata: {{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{{\"pad\":\"{pad}\"}}}}\n\n"
+        );
+        let cases: [(&str, usize, &[u8], ServerJsonRpcMessage); 3] = [
+            (
+                "unreadable when whole",
+                MAX_MESSAGE_BYTES,
+                b"id: e2\ndata: {\"jsonrpc\":\"2.0\",\"id\":5,\"result\":x}\n\n",
+                unreadable(RequestId::Number(5)),
+            ),
+            (
+                "refused",
+                MAX_MESSAGE_BYTES,
+                b"id: e2\ndata: {\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"a\":1,\"a\":2}}\n\n",
+                refused(RequestId::Number(5)),
+            ),
+            (
+                "over the bound",
+                BOUND,
+                over.as_bytes(),
+                too_large(RequestId::Number(5)),
+            ),
+        ];
+        for (what, bound, stream, error) in cases {
+            let oversized = holding();
+            let events = Events::bounded(bound, "web", Arc::clone(&oversized)).resuming(
+                policy(),
+                None,
+                Some("e1".to_owned()),
+            );
+            let passed = read(events, stream);
+            let event = format!("data: {}\n\n", serde_json::to_string(&error).expect("JSON"));
+            assert_eq!(passed, event.into_bytes(), "{what}");
+            oversized.received(&error);
+            oversized.received(&given_up(5));
+            oversized.connection_ended("web");
+            assert_eq!(
+                accounted(&oversized),
+                (vec![RequestId::Number(5)], 0),
+                "{what}: ended once, nothing counted"
+            );
+        }
+    }
+
+    /// #453, point 5 of the architect's 8247677679 on #782: at most one event
+    /// is held for a request. A response of the same request that is cut
+    /// again replaces it, uncounted: one account at the end, for the later
+    /// event.
+    #[test]
+    fn tru_002_a_response_cut_twice_holds_one_event_for_its_request() {
+        let oversized = holding();
+        assert!(read(resumed(&oversized, "e1"), &cut(5)).is_empty());
+        assert!(read(resumed(&oversized, "e1"), &cut(5)).is_empty());
+        assert_eq!(accounted(&oversized), (vec![], 0), "cut again: held");
+        oversized.connection_ended("web");
+        assert_eq!(accounted(&oversized), (vec![], 1), "one account at the end");
+
+        let oversized = holding();
+        assert!(read(resumed(&oversized, "e1"), &cut_before_id()).is_empty());
+        oversized.received(&given_up(5));
+        oversized.connection_ended("web");
+        assert_eq!(
+            accounted(&oversized),
+            (vec![], 1),
+            "the later event, naming none, is the one held"
+        );
+    }
+
+    /// #453, point 3 of the architect's 8247677679 on #782, the one tie: in a
+    /// response asked for again for a request, an event callgate cannot
+    /// read that names no request is taken as the held event come again when
+    /// the held one names none either. It is counted as itself and the held
+    /// one is let go. When the held one names a request, or the event comes
+    /// in a response not asked for again for that request, there is no tie:
+    /// the event is counted, and the held one stays.
+    #[test]
+    fn tru_002_an_event_naming_no_request_sent_again_is_the_held_one_naming_none() {
+        let again: &[u8] =
+            b"id: e2\ndata: {\"jsonrpc\":\"2.0\",\"result\":{\"content\":x},\"id\":5}\n\n";
+        let oversized = Arc::new(Oversized::default());
+        posted(&oversized, 5, &[PRIMING, &cut_before_id()].concat());
+        assert!(read(resumed(&oversized, "e1"), again).is_empty());
+        assert_eq!(accounted(&oversized), (vec![], 1), "counted as itself");
+        oversized.received(&given_up(5));
+        oversized.connection_ended("web");
+        assert_eq!(accounted(&oversized), (vec![], 1), "the tie: once");
+
+        let oversized = holding();
+        assert!(read(resumed(&oversized, "e1"), again).is_empty());
+        assert_eq!(accounted(&oversized), (vec![], 1), "counted");
+        oversized.received(&given_up(5));
+        assert_eq!(
+            accounted(&oversized),
+            (vec![RequestId::Number(5)], 1),
+            "the held one names 5: no tie, it ends 5"
+        );
+
+        let oversized = Arc::new(Oversized::default());
+        posted(&oversized, 5, &[PRIMING, &cut_before_id()].concat());
+        assert!(posted(&oversized, 6, again).is_empty());
+        oversized.connection_ended("web");
+        assert_eq!(
+            accounted(&oversized),
+            (vec![], 2),
+            "in another request's response: no tie"
+        );
+    }
+
+    /// #453, point 4 of the architect's 8247677679 on #782: after an event
+    /// with no id is sent again first, the event held stays held until its
+    /// request ends with no answer, and is accounted for then, once: rmcp
+    /// gave up (it ends the request it names), the wait ended (counted), or
+    /// the connection ended (counted).
+    #[tokio::test]
+    async fn tru_002_a_held_event_after_an_event_sent_again_is_accounted_once_in_each_ending() {
+        let sent_again = || {
+            let oversized = holding();
+            assert_eq!(read(resumed(&oversized, "e1"), NOTE), NOTE);
+            assert_eq!(accounted(&oversized), (vec![], 0), "still held");
+            oversized
+        };
+
+        let oversized = sent_again();
+        oversized.received(&given_up(5));
+        oversized.connection_ended("web");
+        assert_eq!(
+            accounted(&oversized),
+            (vec![RequestId::Number(5)], 0),
+            "rmcp gave up"
+        );
+
+        let oversized = sent_again();
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_millis(10),
+            oversized.answered(&RequestId::Number(5)),
+        )
+        .await;
+        assert!(waited.is_err());
+        oversized.received(&given_up(5));
+        oversized.connection_ended("web");
+        assert_eq!(accounted(&oversized), (vec![], 1), "the wait ended");
+
+        let oversized = sent_again();
+        oversized.connection_ended("web");
+        assert_eq!(accounted(&oversized), (vec![], 1), "the connection ended");
+    }
+
+    /// #453, point 1 of the architect's 8247677679 on #782: a held event
+    /// belongs to the request whose response it was cut in. An event whose
+    /// response has no known request is not held: it is accounted for at
+    /// once, as when no reconnect follows. Such are a response asked for
+    /// again from an event id nothing is held from, and a POST's response
+    /// that is not a request's.
+    #[test]
+    fn tru_002_an_event_cut_in_a_response_with_no_known_request_is_not_held() {
+        let oversized = Arc::new(Oversized::default());
+        sent(&oversized, 5);
+        let passed = read(resumed(&oversized, "e9"), &[PRIMING, &cut(5)].concat());
+        assert_eq!(passed, [PRIMING, &ended(5)].concat());
+        oversized.connection_ended("web");
+        assert_eq!(
+            accounted(&oversized),
+            (vec![RequestId::Number(5)], 0),
+            "asked for again from an id nothing is held from"
+        );
+
+        let oversized = Arc::new(Oversized::default());
+        sent(&oversized, 5);
+        let events = Events::new("web", Arc::clone(&oversized)).resuming(policy(), None, None);
+        let passed = read(events, &[PRIMING, &cut(5)].concat());
+        assert_eq!(passed, [PRIMING, &ended(5)].concat());
+        oversized.connection_ended("web");
+        assert_eq!(
+            accounted(&oversized),
+            (vec![RequestId::Number(5)], 0),
+            "a response that is no request's"
         );
     }
 }
