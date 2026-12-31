@@ -1,8 +1,10 @@
 //! #783: `serve`'s deepest paths on half its worker stack. A run resumed
 //! inside a request (the identical script joining its approved run, a
 //! replay, a plan's retry) polls the whole run on the request's worker
-//! thread, and a call of that run that finds its stdio server stopped,
-//! with the server's listing still kept, starts the server from there: rmcp
+//! thread, and so does a direct call. A server can start from there: a
+//! lookup that lists it lists it on the request's stack (a direct call
+//! before any listing, a run's call to a tool its listing lacks), and so
+//! does a call whose connection is gone with the listing still kept; rmcp
 //! runs the handshake in the task that asks for the connection. Each row here
 //! starts `serve` with the test hook `CALLGATE_TEST_WORKER_STACK` at half
 //! of the stack `serve` sets ([`HALF_WORKER_STACK`]), so a path that grows
@@ -122,6 +124,14 @@ impl Svc {
                 mock.args()
             ),
             Svc::Http(_, http) => format!("[server.svc]\nurl = {:?}\n", http.url()),
+        }
+    }
+
+    /// How many requests `svc` got, of any method.
+    fn requests(&self) -> usize {
+        match self {
+            Svc::Stdio(mock) => mock.requests().len(),
+            Svc::Http(server, ..) => server.recorder().requests().len(),
         }
     }
 
@@ -487,11 +497,11 @@ async fn app_006_783_a_resume_by_replay_runs_on_half_the_worker_stack() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_006_783_a_resume_by_replay_calls_an_http_server_on_half_the_worker_stack() {
     // As the row above, with `svc` over Streamable HTTP: the refund goes
-    // out on a connection this `serve` made. An HTTP server is started by a
-    // listing, in a task of its own, and not by a call: its connection,
-    // once made, stays until `serve` stops it. When a renewed session is a
-    // new connection to callgate (#787), the call that reconnects joins
-    // these rows.
+    // out on the connection this `serve` made when the request listed
+    // `svc`. That connection, once made, stays until `serve` stops it, so
+    // no call of the run connects again. When a renewed session is a new
+    // connection to callgate (#787), the call that reconnects joins these
+    // rows.
     let setup = Setup::new(Svc::http().await, TERMINAL);
     let run = approved_after_a_restart(&setup, SCRIPT).await;
     let (child, client) = setup.serve(&on_half_the_stack()).await;
@@ -547,6 +557,41 @@ async fn con_003_783_a_joined_runs_first_call_starts_a_stdio_server_on_half_the_
     ran(&joined, &run);
     assert_eq!(setup.made(), (1, 1));
     assert_eq!(mock.pids().len(), 2, "svc was not started again");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_003_783_a_direct_calls_lookup_makes_the_first_http_connection_on_half_the_worker_stack()
+ {
+    // A direct call that comes before any listing looks its tool up, and
+    // the lookup lists `svc` on the request's own stack: here that makes
+    // callgate's first connection to an HTTP server. By code mode's
+    // `call_tool` and by passthrough, each argument at its cap.
+    let cases = [
+        (
+            "code",
+            "call_tool",
+            json!({"tool": "svc.ping", "arguments": {"order": nested(MESSAGE_NESTING - 4)}}),
+        ),
+        (
+            "passthrough",
+            "svc__ping",
+            json!({"order": nested(MESSAGE_NESTING - 3)}),
+        ),
+    ];
+    for (mode, tool, arguments) in cases {
+        let setup = Setup::with(Svc::http().await, mode, TERMINAL, "");
+        let (child, client) = setup.serve(&on_half_the_stack()).await;
+        assert_eq!(
+            setup.svc.requests(),
+            0,
+            "{mode}: svc was reached before the call"
+        );
+        let answer = call(&client, Some("c1"), tool, arguments).await;
+        stop(child, client).await;
+        answered(&answer, "pong");
+        let Setup { svc, .. } = setup;
+        svc.stop().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
