@@ -551,25 +551,29 @@ impl<T> CheckedAfterParse<T> {
 
 /// Sends `item` with `send`, a transport's, the request it is open on
 /// `oversized` first ([`Oversized::sending`]), and no longer open if the
-/// send fails (#453).
+/// send fails (#453). The send is boxed: rmcp awaits a server's handshake
+/// in the task that starts the connection, which may be a run's, deep
+/// already, and the boxed send adds a pointer to it, where the send itself
+/// added its whole state (a stack overflow in a resumed run's first call,
+/// found by `app_006_an_approved_plan_wait_runs_once_for_the_identical_script`).
 pub(crate) fn sent_through<F, E>(
     oversized: &Arc<Oversized>,
     item: rmcp::service::TxJsonRpcMessage<rmcp::RoleClient>,
     send: impl FnOnce(rmcp::service::TxJsonRpcMessage<rmcp::RoleClient>) -> F,
-) -> impl Future<Output = Result<(), E>> + Send + 'static
+) -> futures_util::future::BoxFuture<'static, Result<(), E>>
 where
     F: Future<Output = Result<(), E>> + Send + 'static,
 {
     let open = oversized.sending(&item);
     let oversized = Arc::clone(oversized);
     let sending = send(item);
-    async move {
+    Box::pin(async move {
         let sent = sending.await;
         if let (Err(_), Some(id)) = (&sent, &open) {
             oversized.not_sent(id);
         }
         sent
-    }
+    })
 }
 
 /// The transport goes when the connection ends: the lines of its SSE
