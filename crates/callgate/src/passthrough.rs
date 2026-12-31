@@ -20,7 +20,6 @@ use crate::calls::{
 use crate::listing::Lookup;
 use crate::outputs::{Outputs, Scope};
 use crate::sizes::{Keep, Shaped, cut_blocks};
-use crate::suspend::Taken;
 
 /// What separates the server from the tool in a passthrough name.
 pub(crate) const SEPARATOR: &str = "__";
@@ -203,18 +202,16 @@ impl Resume for Passthrough {
             Box::pin(async move {
                 let _task = task;
                 let answer = match claimed {
-                    Ok(Taken { row, claimer, .. }) => {
+                    Ok(taken) => {
                         if let Some(waits) = from.stored_waits() {
                             waits.set_has_run(true);
                         }
-                        let answer = crate::stack::boxed(|| {
+                        crate::stack::boxed(|| {
                             direct
                                 .calls
-                                .send_claimed(&suspensions, row, &from, None, &direct)
+                                .send_claimed(&suspensions, taken, &from, None, &direct)
                         })
-                        .await;
-                        drop(claimer);
-                        answer
+                        .await
                     }
                     Err(answer) => answer,
                 };

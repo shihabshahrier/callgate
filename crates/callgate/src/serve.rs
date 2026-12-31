@@ -327,6 +327,13 @@ impl Redaction {
     pub fn redact(&self, text: &str) -> String {
         self.0.text(text)
     }
+
+    /// `value` redacted as every path that shows JSON redacts it
+    /// (`Redactor::redact_json`): a number that holds a secret becomes the
+    /// string of that secret's marker, so the value is still JSON.
+    pub fn redact_json(&self, value: &serde_json::Value) -> serde_json::Value {
+        callgate_journal::SecretValues::redact(self.0.as_ref(), value)
+    }
 }
 
 impl Service {
@@ -1555,9 +1562,9 @@ impl callgate_journal::Store for ReadsFail {
         run_id: &str,
         entries: &[callgate_journal::Entry],
         results: &[callgate_journal::SealedResult],
-        held: &callgate_journal::Held,
+        own: &callgate_journal::OwnRow,
     ) -> Result<bool, callgate_journal::StoreError> {
-        self.inner.append_held(run_id, entries, results, held).await
+        self.inner.append_held(run_id, entries, results, own).await
     }
 
     async fn sealed_result(
@@ -1617,10 +1624,10 @@ impl callgate_journal::Store for SlowJournal {
         run_id: &str,
         entries: &[callgate_journal::Entry],
         results: &[callgate_journal::SealedResult],
-        held: &callgate_journal::Held,
+        own: &callgate_journal::OwnRow,
     ) -> Result<bool, callgate_journal::StoreError> {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        self.0.append_held(run_id, entries, results, held).await
+        self.0.append_held(run_id, entries, results, own).await
     }
 
     async fn sealed_result(
