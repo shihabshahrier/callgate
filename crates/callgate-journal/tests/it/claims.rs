@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use callgate_gate::{Call, Gate, Outcome, RunState};
+use callgate_gate::{Call, Gate, InForce, Outcome, RunState};
 use callgate_journal::{
     CallRecord, CallStatus, Claim, Claimer, EntryKind, Held, Journal, JournalConfig,
     LEASE_GRACE_MS, LetGo, MemoryStore, ResultRecord, RunEnd, RunFinished, RunRecord, RunStateKind,
@@ -94,8 +94,10 @@ async fn drops_a_lost_claims_records(store: Arc<impl Both>) {
     a.call(CallRecord::new("run_1", 1, "svc.refund", args.clone()))
         .await;
     let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
-    let decided = Gate::new(policy, a.clone())
+    let in_force = InForce::of(policy);
+    let decided = Gate::new(a.clone())
         .check(
+            &in_force,
             &Call::new("svc.refund", args).sequence(1),
             &RunState::new("run_1"),
         )

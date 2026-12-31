@@ -98,6 +98,7 @@ mod plan;
 pub mod prompts;
 mod recorded;
 mod redaction;
+mod reload;
 mod script;
 mod sizes;
 mod start;

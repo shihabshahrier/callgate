@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use callgate_gate::{Decision, DecisionLog, Gate, LogError, Outcome, args_hash};
+use callgate_gate::{Decision, DecisionLog, Gate, InForce, LogError, Outcome, args_hash};
 use callgate_policy::{Caller, Rule, Verdict};
 use serde_json::json;
 use tokio::sync::{Notify, oneshot};
@@ -14,11 +14,15 @@ use crate::support::{allow_all, call, gate, policy, run};
 
 #[tokio::test]
 async fn gat_001_allow_returns_a_permit_bound_to_the_call() {
-    let (gate, log) = gate(allow_all());
+    let (gate, in_force, log) = gate(allow_all());
     let args = json!({"owner": "acme", "issue_number": 7});
 
     let outcome = gate
-        .check(&call("github.get_issue", args.clone()), &run("run_1"))
+        .check(
+            &in_force,
+            &call("github.get_issue", args.clone()),
+            &run("run_1"),
+        )
         .await;
 
     let Outcome::Allowed(permit) = outcome else {
@@ -45,10 +49,14 @@ async fn gat_001_deny_records_and_returns_no_permit() {
             .tools(["*.delete_*"])
             .reason("Deleting is never allowed."),
     ];
-    let (gate, log) = gate(policy(rules));
+    let (gate, in_force, log) = gate(policy(rules));
 
     let outcome = gate
-        .check(&call("github.delete_repo", json!({})), &run("run_1"))
+        .check(
+            &in_force,
+            &call("github.delete_repo", json!({})),
+            &run("run_1"),
+        )
         .await;
 
     let Outcome::Denied(decision) = outcome else {
@@ -64,9 +72,11 @@ async fn gat_001_deny_records_and_returns_no_permit() {
 
 #[tokio::test]
 async fn gat_001_empty_policy_denies_with_no_matching_rule() {
-    let (gate, log) = gate(policy(Vec::new()));
+    let (gate, in_force, log) = gate(policy(Vec::new()));
 
-    let outcome = gate.check(&call("a.b", json!({})), &run("run_1")).await;
+    let outcome = gate
+        .check(&in_force, &call("a.b", json!({})), &run("run_1"))
+        .await;
 
     let Outcome::Denied(decision) = outcome else {
         panic!("expected a denial");
@@ -79,10 +89,10 @@ async fn gat_001_empty_policy_denies_with_no_matching_rule() {
 #[tokio::test]
 async fn gat_001_ask_is_denied_while_approvals_do_not_exist() {
     // gate.md: until approvals exist (Phase 1), ask is enforced as deny.
-    let (gate, log) = gate(policy(vec![Rule::new("ask-all", Verdict::Ask)]));
+    let (gate, in_force, log) = gate(policy(vec![Rule::new("ask-all", Verdict::Ask)]));
 
     let outcome = gate
-        .check(&call("mail.send", json!({})), &run("run_1"))
+        .check(&in_force, &call("mail.send", json!({})), &run("run_1"))
         .await;
 
     let Outcome::Denied(decision) = outcome else {
@@ -95,7 +105,7 @@ async fn gat_001_ask_is_denied_while_approvals_do_not_exist() {
 
 #[tokio::test]
 async fn gat_001_every_check_writes_exactly_one_record() {
-    let (gate, log) = gate(policy(vec![
+    let (gate, in_force, log) = gate(policy(vec![
         Rule::new("reads", Verdict::Allow).tools(["github.get_*"]),
         Rule::new("ask", Verdict::Ask).tools(["mail.*"]),
     ]));
@@ -108,7 +118,7 @@ async fn gat_001_every_check_writes_exactly_one_record() {
 
     for (tool, n) in calls {
         let _ = gate
-            .check(&call(tool, json!({"n": n})), &run("run_1"))
+            .check(&in_force, &call(tool, json!({"n": n})), &run("run_1"))
             .await;
     }
 
@@ -146,11 +156,15 @@ async fn gat_001_the_record_is_written_before_check_returns() {
         entered: Notify::new(),
         release: tokio::sync::Mutex::new(Some(release_rx)),
     });
-    let gate = Arc::new(Gate::new(allow_all(), log.clone()));
+    let in_force = InForce::of(allow_all());
+    let gate = Arc::new(Gate::new(log.clone()));
 
     let checking = tokio::spawn({
         let gate = gate.clone();
-        async move { gate.check(&call("a.b", json!({})), &run("run_1")).await }
+        async move {
+            gate.check(&in_force, &call("a.b", json!({})), &run("run_1"))
+                .await
+        }
     });
     tokio::time::timeout(Duration::from_secs(10), log.entered.notified())
         .await
@@ -183,9 +197,12 @@ impl DecisionLog for FailingLog {
 async fn gat_001_no_permit_without_a_record() {
     // I1: no request reaches a server without a decision record, so a record
     // that cannot be written means the call is denied (fail closed).
-    let gate = Gate::new(allow_all(), Arc::new(FailingLog));
+    let in_force = InForce::of(allow_all());
+    let gate = Gate::new(Arc::new(FailingLog));
 
-    let outcome = gate.check(&call("a.b", json!({})), &run("run_1")).await;
+    let outcome = gate
+        .check(&in_force, &call("a.b", json!({})), &run("run_1"))
+        .await;
 
     assert!(
         !matches!(outcome, Outcome::Allowed(_)),
@@ -201,17 +218,21 @@ async fn gat_001_record_carries_the_caller_and_policy_hash() {
             Rule::new("b", Verdict::Deny).tools(["*.delete_*"]),
         ]
     };
-    let (gate1, log1) = gate(policy(rules()));
+    let (gate1, in_force1, log1) = gate(policy(rules()));
     let mut reordered = rules();
     reordered.reverse();
-    let (gate2, log2) = gate(policy(reordered));
-    let (gate3, log3) = gate(policy(vec![
+    let (gate2, in_force2, log2) = gate(policy(reordered));
+    let (gate3, in_force3, log3) = gate(policy(vec![
         Rule::new("a", Verdict::Allow).tools(["github.*"]),
     ]));
 
-    for gate in [&gate1, &gate2, &gate3] {
+    for (gate, in_force) in [
+        (&gate1, &in_force1),
+        (&gate2, &in_force2),
+        (&gate3, &in_force3),
+    ] {
         let facts = call("github.get_issue", json!({})).caller(Caller::Code);
-        let _ = gate.check(&facts, &run("run_1")).await;
+        let _ = gate.check(in_force, &facts, &run("run_1")).await;
     }
 
     let (r1, r2, r3) = (&log1.records()[0], &log2.records()[0], &log3.records()[0]);

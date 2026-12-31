@@ -1717,10 +1717,14 @@ mod tests {
             callgate_policy::Verdict::Allow,
         )])
         .expect("a valid policy");
-        let gate =
-            callgate_gate::Gate::new(policy, Arc::new(callgate_gate::MemoryDecisionLog::new()));
+        let in_force = callgate_gate::InForce::of(policy);
+        let gate = callgate_gate::Gate::new(Arc::new(callgate_gate::MemoryDecisionLog::new()));
         match gate
-            .check(call, &callgate_gate::RunState::new("run_progress"))
+            .check(
+                &in_force,
+                call,
+                &callgate_gate::RunState::new("run_progress"),
+            )
             .await
         {
             callgate_gate::Outcome::Allowed(permit) => permit,

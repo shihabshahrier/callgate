@@ -3642,7 +3642,8 @@ mod tests {
             JournalConfig::default(),
         ));
         let policy = callgate_policy::Policy::new(Vec::new()).expect("policy");
-        let gate = callgate_gate::Gate::new(policy, journal.clone());
+        let in_force = callgate_gate::InForce::of(policy);
+        let gate = callgate_gate::Gate::new(journal.clone());
         let dispatcher = Arc::new(callgate_mcp::Dispatcher::new(Vec::new()).expect("dispatcher"));
         let calls = crate::calls::Calls::new(
             dispatcher,
@@ -3661,7 +3662,8 @@ mod tests {
             ),
             // The schema work in this process: a unit test has no worker.
             Arc::new(callgate_schema::InProcess::new()),
-        );
+        )
+        .in_force(in_force);
         (calls, journal)
     }
 
