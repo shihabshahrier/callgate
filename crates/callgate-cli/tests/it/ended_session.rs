@@ -85,6 +85,7 @@ fn tool(name: &str, description: &str) -> Value {
 /// The tools as the lock pins them.
 fn pinned() -> Vec<Value> {
     vec![
+        tool("drop", "The drop tool."),
         tool("ping", "The ping tool."),
         tool("refund", "The refund tool."),
     ]
@@ -275,7 +276,9 @@ impl Setup {
              [server.svc]\nurl = {url:?}\n{keys}\n\n\
              [[label]]\ntools = [\"svc.*\"]\nadd = []\n\n\
              [[rule]]\nid = \"all\"\nverdict = \"allow\"\n\n\
-             [[rule]]\nid = \"refunds\"\ntools = [\"svc.refund\"]\nverdict = \"ask\"\n",
+             [[rule]]\nid = \"refunds\"\ntools = [\"svc.refund\"]\nverdict = \"ask\"\n\n\
+             [[rule]]\nid = \"bad\"\ntools = [\"svc.drop\"]\nwhen = \"args.bad == true\"\n\
+             verdict = \"deny\"\n",
             journal = format!("sqlite:{}", dir.path().join("journal.db").display()),
             url = svc.url,
         );
@@ -568,6 +571,44 @@ async fn con_005_a_batch_that_meets_one_ended_session_is_made_once_each() {
     assert!(setup.svc.logged("ping s1") > 1, "svc: {log:?}");
     assert!(said.contains("ping done"), "{answer}\nsvc: {log:?}");
     assert_eq!(setup.svc.logged("ran ping"), 4, "svc: {log:?}");
+}
+
+/// The ruling 8254086971: a batch's refusals reach the script once its
+/// allowed calls are on the connection's queue, so one can end the script
+/// while a call is between its two POSTs. That call gets no second POST. It
+/// is `abandoned` and its outcome reads as unknown, the safe side.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_005_a_script_that_ends_during_a_calls_check_sends_it_no_more() {
+    let setup = Setup::new("code", "50s", "").await;
+    setup.svc.with(|state| {
+        state.ttl_ms = 600_000;
+        state.calls.push_back(Fate::Ends);
+        // The script's listing is answered; the check's is held.
+        state.lists.extend([Fate::Answers, Fate::Hangs]);
+    });
+    let (child, client) = setup.serve().await;
+    // Whether the second call is refused is known only as it is made, so the
+    // script's plan does not refuse the whole script. Outcomes reach the
+    // script in the order of its calls, so the refused one is the first.
+    let code = "import asyncio\nbad = len('x') == 1\n\
+                print(await asyncio.gather(svc.drop(bad=bad), svc.ping()))\n";
+    let answer = call(&client, "execute_code", json!({"code": code})).await;
+    stop(child, client).await;
+
+    let log = setup.svc.log();
+    let said = answer.to_string();
+    assert!(said.contains("script_error"), "{answer}\nsvc: {log:?}");
+    assert!(said.contains("rule `bad`"), "{answer}\nsvc: {log:?}");
+    assert!(said.contains("outcome unknown"), "{answer}\nsvc: {log:?}");
+    assert_eq!(setup.svc.posts("ping"), 1, "svc: {log:?}");
+    assert_eq!(setup.svc.logged("ran ping"), 0, "svc: {log:?}");
+    let (_, results) = setup.journaled("svc.ping").await;
+    let abandoned: Vec<_> = results
+        .iter()
+        .filter(|result| result["status"] == "abandoned")
+        .collect();
+    assert_eq!(abandoned.len(), 1, "{results:?}");
+    assert_eq!(abandoned[0]["reason"], "run_ended", "{results:?}");
 }
 
 /// A server that takes one request at a time: the call gives its slot back
