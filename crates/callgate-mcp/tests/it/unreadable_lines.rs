@@ -406,6 +406,17 @@ async fn tru_002_an_sse_answer_asked_for_again_that_does_not_come_is_accounted_o
     within(dispatcher.shutdown()).await;
 }
 
+/// A child process killed and waited on when dropped, so a row that fails
+/// or panics before its end leaves no process behind.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// #453, the reviewer's 8248180788 on #782, row 1 of the architect's
 /// 8248077471 as a client sees it: a server that polls answers the POST
 /// with an event with an id and a `retry` and no data (`e1`, `retry: 50`),
@@ -458,12 +469,15 @@ import os; os.rename(sys.argv[1] + ".tmp", sys.argv[1])
 s.serve_forever()
 "#).expect("write");
     let port = dir.path().join("port");
-    let mut child = std::process::Command::new("python3")
-        .arg("-I")
-        .arg(&path)
-        .arg(&port)
-        .spawn()
-        .expect("python3 on PATH");
+    // The server stops when the row ends, however it ends.
+    let python = KillOnDrop(
+        std::process::Command::new("python3")
+            .arg("-I")
+            .arg(&path)
+            .arg(&port)
+            .spawn()
+            .expect("python3 on PATH"),
+    );
     within(async {
         while !port.exists() {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -480,8 +494,7 @@ s.serve_forever()
     let permit = permit(&call).await;
     let got = within(dispatcher.call(permit, call)).await;
     within(dispatcher.shutdown()).await;
-    child.kill().expect("kill");
-    let _ = child.wait();
+    drop(python);
     let answer = serde_json::to_value(got.expect("the whole answer")).expect("JSON");
     assert_eq!(answer["content"][0]["text"], "the whole answer", "{answer}");
 }
