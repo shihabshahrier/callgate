@@ -1,16 +1,22 @@
 //! CON-001: connect to stdio and Streamable HTTP servers of both protocol
 //! generations (2026-07-28 stateless, 2025-era sessions): `tools/list` and
 //! `tools/call` succeed, and a 2025-era session is created, reused and
-//! recreated after it expires.
+//! replaced by a new connection after it expires (#787).
 //!
 //! The dispatcher probes with `server/discover` and falls back to
 //! `initialize` (data.md, "Downstream connections"; proposal on #16 for
 //! stdio). A `legacy_only` mock refuses `server/discover` as a server written
 //! before 2026-07-28 does, so the fallback is exercised.
 
-use callgate_mcp::{Dispatcher, ServerConfig};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use callgate_mcp::{CallError, Checking, DispatchError, Dispatcher, ServerConfig};
 use callgate_testkit::{Outcome, Request};
 use rstest::rstest;
+use serde_json::{Value, json};
+use tokio::sync::Notify;
 
 use crate::support::{
     call, github_mock, github_process, issue, issue_args, permit, stdio_config, within,
@@ -145,13 +151,25 @@ async fn con_001_http_session_is_created_reused_and_recreated_after_expiry() {
         "the second call reuses the session"
     );
 
+    // #787: a renewed session is a new connection. The call that meets the
+    // 404 is sent on it once its tool was checked there: the check is asked
+    // for once, after the listing epoch moved, and lists the server.
+    let epoch = dispatcher.list_epoch("github").expect("a server");
     assert_eq!(http.expire_sessions().await, 1);
+    let checks = AtomicUsize::new(0);
+    let recheck = || -> Checking<'_, DispatchError> {
+        checks.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(dispatcher.listing("github").await?.epoch_after) })
+    };
     let call = get_issue();
     let permit = permit(&call).await;
-    let result = within(dispatcher.call(permit, call))
+    let result = within(dispatcher.call_sending(permit, call, None, None, Some(&recheck)))
         .await
         .expect("call after expiry");
     assert_eq!(result.structured_content, Some(issue()));
+    assert_eq!(checks.load(Ordering::SeqCst), 1);
+    let moved = dispatcher.list_epoch("github").expect("a server");
+    assert!(moved > epoch, "{moved}, was {epoch}");
 
     let after = server.recorder().requests();
     assert_eq!(
@@ -174,6 +192,216 @@ async fn con_001_http_session_is_created_reused_and_recreated_after_expiry() {
         .filter(|c| c.outcome == Some(Outcome::Result))
         .count();
     assert_eq!(answered_after_expiry, 1, "{calls:#?}");
+}
+
+/// #787: a call with nothing to check its tool is not sent again on a new
+/// session. It fails, the epoch has moved, and the next call goes out on the
+/// new session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_005_a_call_with_no_check_is_not_sent_again() {
+    let server = github_mock(true);
+    let http = server.serve_http().await.expect("serve");
+    let dispatcher =
+        Dispatcher::new(vec![ServerConfig::http("github", http.url())]).expect("a valid config");
+    let send = async || {
+        let call = call("github.get_issue", issue_args());
+        let permit = permit(&call).await;
+        within(dispatcher.call(permit, call)).await
+    };
+    send().await.expect("call before expiry");
+    let epoch = dispatcher.list_epoch("github").expect("a server");
+    assert_eq!(http.expire_sessions().await, 1);
+    let met = send().await.expect_err("sent again");
+    assert_eq!(met.code(), "listing_changed", "{met}");
+    let moved = dispatcher.list_epoch("github").expect("a server");
+    assert!(moved > epoch, "{moved}, was {epoch}");
+    send().await.expect("the next call");
+    let requests = server.recorder().requests();
+    let answered = requests
+        .iter()
+        .filter(|r| r.method == "tools/call" && r.outcome == Some(Outcome::Result));
+    assert_eq!(answered.count(), 2, "{requests:#?}");
+}
+
+/// #787: the call goes out at the listing epoch its check gave, or not at
+/// all: here the server's tools may have changed again since that listing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_005_a_call_whose_epoch_moved_after_its_check_is_not_sent() {
+    let server = github_mock(true);
+    let http = server.serve_http().await.expect("serve");
+    let dispatcher =
+        Dispatcher::new(vec![ServerConfig::http("github", http.url())]).expect("a valid config");
+    let checked = within(dispatcher.listing("github")).await.expect("listed");
+    assert_eq!(http.expire_sessions().await, 1);
+    let checks = AtomicUsize::new(0);
+    let recheck = || -> Checking<'_, DispatchError> {
+        checks.fetch_add(1, Ordering::SeqCst);
+        let epoch = checked.epoch_after;
+        Box::pin(async move { Ok(epoch) })
+    };
+    let call = call("github.get_issue", issue_args());
+    let permit = permit(&call).await;
+    let error = within(dispatcher.call_sending(permit, call, None, None, Some(&recheck)))
+        .await
+        .expect_err("sent at another epoch");
+    let CallError::Dispatch(error) = error else {
+        panic!("not the dispatcher's: {error:?}")
+    };
+    assert_eq!(error.code(), "listing_changed", "{error}");
+    assert_eq!(checks.load(Ordering::SeqCst), 1);
+    let requests = server.recorder().requests();
+    let answered = requests
+        .iter()
+        .filter(|r| r.method == "tools/call" && r.outcome == Some(Outcome::Result));
+    assert_eq!(answered.count(), 0, "{requests:#?}");
+}
+
+/// #787: a listing that meets the 404 is asked for once more, on a new
+/// connection, and its epoch is that one's. A health check that meets it
+/// says what a new connection says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_005_a_listing_and_a_health_check_meet_an_ended_session() {
+    let server = github_mock(true);
+    let http = server.serve_http().await.expect("serve");
+    let dispatcher =
+        Dispatcher::new(vec![ServerConfig::http("github", http.url())]).expect("a valid config");
+    let first = within(dispatcher.listing("github")).await.expect("listed");
+
+    assert_eq!(http.expire_sessions().await, 1);
+    let second = within(dispatcher.listing("github"))
+        .await
+        .expect("listed on the new session");
+    assert_eq!(second.tools.len(), first.tools.len());
+    assert!(second.epoch > first.epoch_after, "the epoch did not move");
+    assert_eq!(second.epoch, second.epoch_after);
+
+    assert_eq!(http.expire_sessions().await, 1);
+    let health = within(dispatcher.health("github")).await.expect("a server");
+    assert_eq!(health, callgate_mcp::Health::Healthy);
+    list_and_call(&dispatcher).await;
+}
+
+/// A 2025-era server over HTTP that ends its first session while it still
+/// works on a call it took: a call of `slow` is answered once `answer` is
+/// notified, every other call on the first session gets 404.
+struct EndsSession {
+    url: String,
+    /// Notified when `slow` was taken.
+    taken: Arc<Notify>,
+    answer: Arc<Notify>,
+}
+
+impl EndsSession {
+    async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}/mcp", listener.local_addr().expect("address"));
+        let (taken, answer) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let server = Self {
+            url,
+            taken: taken.clone(),
+            answer: answer.clone(),
+        };
+        let sessions = Arc::new(AtomicUsize::new(0));
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (taken, answer) = (taken.clone(), answer.clone());
+                tokio::spawn(one_request(stream, sessions.clone(), taken, answer));
+            }
+        });
+        server
+    }
+}
+
+/// Answers the one request of a connection, as [`EndsSession`] says.
+async fn one_request(
+    stream: tokio::net::TcpStream,
+    sessions: Arc<AtomicUsize>,
+    taken: Arc<Notify>,
+    answer: Arc<Notify>,
+) {
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
+
+    let mut stream = tokio::io::BufReader::new(stream);
+    let (mut head, mut length) = (String::new(), 0);
+    while stream.read_line(&mut head).await.is_ok_and(|read| read > 2) {
+        let line = head.lines().last().unwrap_or("").to_lowercase();
+        if let Some(value) = line.strip_prefix("content-length:") {
+            length = value.trim().parse().expect("a length");
+        }
+    }
+    let mut body = vec![0; length];
+    stream.read_exact(&mut body).await.expect("the body");
+    let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let on_first = head.to_lowercase().contains("mcp-session-id: s1");
+    let slow = request["params"]["name"] == "slow";
+    let result = |result: Value| {
+        json!({"jsonrpc": "2.0", "id": request["id"], "result": result}).to_string()
+    };
+    let (status, session, body) = match request["method"].as_str() {
+        Some("initialize") => {
+            let session = sessions.fetch_add(1, Ordering::SeqCst) + 1;
+            let result = result(json!({"protocolVersion": "2025-11-25",
+                "capabilities": {"tools": {}}, "serverInfo": {"name": "s", "version": "1"}}));
+            ("200 OK", format!("Mcp-Session-Id: s{session}\r\n"), result)
+        }
+        Some("tools/call") if on_first && !slow => ("404 Not Found", String::new(), String::new()),
+        Some("tools/call") => {
+            if slow {
+                taken.notify_one();
+                answer.notified().await;
+            }
+            let content = json!([{"type": "text", "text": "answered"}]);
+            ("200 OK", String::new(), result(json!({"content": content})))
+        }
+        Some("server/discover") => ("400 Bad Request", String::new(), String::new()),
+        Some(_) => ("202 Accepted", String::new(), String::new()),
+        None => ("405 Method Not Allowed", String::new(), String::new()),
+    };
+    let answer = format!(
+        "HTTP/1.1 {status}\r\n{session}Content-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    // The client may have gone.
+    let _ = stream.write_all(answer.as_bytes()).await;
+}
+
+/// #787: a call the server took before it ended the session is not cut off
+/// by the new connection: it still gets its answer. The dispatcher's
+/// shutdown does cut it off, as any call that is out.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_005_a_call_out_on_an_ended_session_keeps_its_connection(
+    #[values(false, true)] shut_down: bool,
+) {
+    let server = EndsSession::start().await;
+    let config = ServerConfig::http("github", &server.url).timeout(Duration::from_secs(600));
+    let dispatcher = Arc::new(Dispatcher::new(vec![config]).expect("a valid config"));
+    let send = |tool: &str| {
+        let (dispatcher, call) = (dispatcher.clone(), call(tool, json!({})));
+        tokio::spawn(async move {
+            let permit = permit(&call).await;
+            dispatcher.call(permit, call).await
+        })
+    };
+    let slow = send("github.slow");
+    within(server.taken.notified()).await;
+    let met = within(send("github.quick")).await.expect("a task");
+    assert_eq!(met.expect_err("sent again").code(), "listing_changed");
+    let next = within(send("github.quick")).await.expect("a task");
+    next.expect("the call on the new session");
+
+    if shut_down {
+        dispatcher.shutdown().await;
+        let cut = within(slow).await.expect("a task");
+        assert_eq!(cut.expect_err("answered").code(), "server_unavailable");
+    } else {
+        server.answer.notify_one();
+        let answered = within(slow).await.expect("a task");
+        answered.expect("the call the server took before");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

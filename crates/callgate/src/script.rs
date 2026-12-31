@@ -9455,8 +9455,11 @@ const AGAIN: &str = "Submitting this script again starts a new run and repeats t
 /// - `rejected` (before the gate, the lookup's `server_unavailable` too) or
 ///   `denied` (by the gate, or a decision it could not record);
 /// - `failed` with `journal_error` or `credentials_unavailable`, or with a
-///   `server_unavailable` whose cause is `not_allowed` or
-///   `listing_too_large`.
+///   `server_unavailable` whose cause is `listing_changed`,
+///   `listing_too_large`, `not_allowed`, `not_sent_in_time` or `stopping`:
+///   the table on #787 has every way to each;
+/// - `failed` with `tool_quarantined` or `unknown_tool`, which only the
+///   check of a call's tool before it is sent gives (`Calls::rechecked`).
 ///
 /// So a `timeout`, a `server_unavailable` once sent, a `protocol_error`, an
 /// `unsupported_response` (an answer callgate could not pass on), an
@@ -9508,12 +9511,24 @@ fn normalized_for_a_script(
 /// sent ([`outcome_unknown`]).
 fn known_not_sent(error: &ModelError) -> bool {
     match error.code() {
-        ErrorCode::JournalError | ErrorCode::CredentialsUnavailable => true,
+        ErrorCode::JournalError
+        | ErrorCode::CredentialsUnavailable
+        | ErrorCode::ToolQuarantined
+        | ErrorCode::UnknownTool => true,
         ErrorCode::ServerUnavailable => error
             .details_value()
             .and_then(|details| details.get("cause"))
             .and_then(Value::as_str)
-            .is_some_and(|cause| matches!(cause, "not_allowed" | "listing_too_large" | "stopping")),
+            .is_some_and(|cause| {
+                matches!(
+                    cause,
+                    "listing_changed"
+                        | "listing_too_large"
+                        | "not_allowed"
+                        | "not_sent_in_time"
+                        | "stopping"
+                )
+            }),
         _ => false,
     }
 }
@@ -15872,6 +15887,23 @@ mod tests {
                     Some("listing_too_large"),
                 )),
             ),
+            (
+                "failed",
+                Some(error(ErrorCode::ServerUnavailable, Some("listing_changed"))),
+            ),
+            (
+                "failed",
+                Some(error(
+                    ErrorCode::ServerUnavailable,
+                    Some("not_sent_in_time"),
+                )),
+            ),
+            (
+                "failed",
+                Some(error(ErrorCode::ServerUnavailable, Some("stopping"))),
+            ),
+            ("failed", Some(error(ErrorCode::ToolQuarantined, None))),
+            ("failed", Some(error(ErrorCode::UnknownTool, None))),
         ];
         for (status, error) in &known {
             assert!(
@@ -15897,6 +15929,71 @@ mod tests {
             assert!(
                 outcome_unknown(status, error.as_ref()),
                 "{status} {error:?}"
+            );
+        }
+    }
+
+    /// The texts of a call its check did not let go are in errors.md as they
+    /// are sent: its ninth `server_unavailable` example to its eleventh and
+    /// last.
+    #[test]
+    fn dx_002_errors_md_shows_the_texts_of_a_call_its_check_refused() {
+        let errors = crate::calls::not_made_by_the_check("svc.refund", "svc");
+        for (n, error) in (9..).zip(errors) {
+            let shown = crate::suspend::errors_md_example("server_unavailable", n);
+            assert_eq!(error.text(), shown);
+            assert!(known_not_sent(&error), "{error:?}");
+        }
+        let after = std::panic::catch_unwind(|| {
+            crate::suspend::errors_md_example("server_unavailable", 12)
+        });
+        assert!(
+            after.is_err(),
+            "errors.md's server_unavailable has a twelfth example"
+        );
+    }
+
+    /// The read 8253056035 on #791: a `failed` call with `tool_quarantined`
+    /// or `unknown_tool` was not made, since only the check before its send
+    /// gives them. No error of the dispatcher becomes one, whatever its code.
+    #[test]
+    fn jrn_003_no_dispatch_error_reads_as_a_tool_refused_by_its_check() {
+        for code in [
+            "args_mismatch",
+            "backend_unavailable",
+            "insecure_file",
+            "internal_error",
+            "invalid_arguments",
+            "invalid_config",
+            "invalid_entry",
+            "invalid_file",
+            "invalid_name",
+            "listing_changed",
+            "listing_too_large",
+            "message_too_large",
+            "not_allowed",
+            "not_sent_in_time",
+            "protocol_error",
+            "read_only",
+            "secret_missing",
+            "server_unavailable",
+            "stopping",
+            "timeout",
+            "tool_mismatch",
+            "tool_quarantined",
+            "unknown_server",
+            "unknown_tool",
+            "unreadable_file",
+            "unsupported_response",
+            "value_too_short",
+        ] {
+            let error = crate::calls::shown_error("svc.ping", code, Some("svc"), "m");
+            assert!(
+                !matches!(
+                    error.code(),
+                    ErrorCode::ToolQuarantined | ErrorCode::UnknownTool
+                ),
+                "{code}: {error:?}"
             );
         }
     }
