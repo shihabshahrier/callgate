@@ -3613,6 +3613,37 @@ mod tests {
         }
     }
 
+    /// #779, ruled in 8244976984: the form has `keep.<key>` boxes only for a
+    /// call's request. A plan's item takes its whole offer or none, so a
+    /// plan's request of one item has no box, and a `keep.` key sent to it
+    /// is a key the form does not have.
+    ///
+    /// The mutant: `form_offer` giving boxes for any request of one item.
+    #[test]
+    fn app_005_only_a_calls_request_has_keep_boxes() {
+        let call = row();
+        assert!(
+            !form_offer(&call).is_empty(),
+            "a call's request has its boxes"
+        );
+        let mut plan = row();
+        plan.kind = "plan".into();
+        assert_eq!(form_offer(&plan), Vec::new(), "a plan's request has boxes");
+        let schema = requested_schema(&plan);
+        let properties = schema["properties"].as_object().expect("properties");
+        assert!(
+            properties.keys().all(|name| !name.starts_with("keep.")),
+            "{schema}"
+        );
+        for kept in [true, false] {
+            for answer in ["approve", "deny", "grant"] {
+                let sent = json!({"answer": answer, "keep.order": kept});
+                let refused = read_form(&plan, &content(sent.clone())).expect_err("taken");
+                assert_eq!(refused.reason, Reason::UnknownKey, "{sent}");
+            }
+        }
+    }
+
     /// APP-005, #676 (8244500013): the decision to ask a 2025-era client
     /// once more. Only an answer from the form that callgate read and
     /// refused, at most once, while the call waits and the request is
