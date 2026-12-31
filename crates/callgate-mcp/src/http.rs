@@ -353,16 +353,25 @@ async fn read_bounded(mut response: reqwest::Response) -> Result<BoundedBody, re
 }
 
 /// The redirect policy of rmcp's client: same-origin 307 and 308 only (they
-/// keep the method and the body), at most [`MAX_REDIRECTS`]; a 301, 302 or
-/// 303, or a redirect to another origin, is returned as it is. First, a
-/// target the server's `[servers]` lists do not admit is an error, and
-/// nothing is sent to it (CON-006).
+/// keep the method and the body), at most [`MAX_REDIRECTS`]. A 301, 302 or
+/// 303 is returned as it is, wherever it leads, and nothing is sent to its
+/// target: it says nothing of whether the server handled the request
+/// (#792). A 307 or a 308 says it did not: one to a target the server's
+/// `[servers]` lists do not admit is an error, `not_allowed`, and nothing is
+/// sent to it (CON-006); one to another origin is returned as it is.
 fn same_origin_redirects(
     server: Arc<str>,
     lists: Option<Arc<ServerLists>>,
     refused: Arc<Refused>,
 ) -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(move |attempt| {
+        let keeps_body = matches!(
+            attempt.status(),
+            StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT
+        );
+        if !keeps_body {
+            return attempt.stop();
+        }
         if let Some(lists) = &lists
             && !lists.admits_url(&server, attempt.url().as_str())
         {
@@ -370,15 +379,11 @@ fn same_origin_redirects(
             refused.record(&url);
             return attempt.error(NotAllowed(url));
         }
-        let keeps_body = matches!(
-            attempt.status(),
-            StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT
-        );
         let same_origin = attempt
             .previous()
             .first()
             .is_some_and(|original| original.origin() == attempt.url().origin());
-        if !keeps_body || !same_origin {
+        if !same_origin {
             attempt.stop()
         } else if attempt.previous().len() > MAX_REDIRECTS {
             attempt.error(format!("exceeded {MAX_REDIRECTS} redirects"))
@@ -562,6 +567,16 @@ impl StreamableHttpClient for BoundedHttp {
         let status = response.status();
         if let Some(error) = challenge(status, response.headers()) {
             return Err(error);
+        }
+        // A redirect that is not followed (#792) ends the request as any
+        // other answer that is not a success does, below; the request
+        // waiting for its answer learns first that it was a redirect, so
+        // what it is told says so. Nothing was sent to its target.
+        if status.is_redirection()
+            && let JsonRpcMessage::Request(request) = &message
+        {
+            self.oversized
+                .redirected(request.id.clone(), status.as_u16());
         }
         if matches!(status, StatusCode::ACCEPTED | StatusCode::NO_CONTENT) {
             return Ok(StreamableHttpPostResponse::Accepted);
