@@ -13,7 +13,9 @@
 //! other, around a scalar: `[[0]]` is nested 2 levels.
 //!
 //! The same holds for arguments in an `asyncio.gather`, whose `calls`
-//! message wraps each in 4 levels.
+//! message wraps each in 4 levels. A script's final value past the limit
+//! comes back with its deeper parts as their `repr()`, so `done` is never
+//! past the protocol's limit either.
 //!
 //! A result at the limit reaches the script whole, and one level over is an
 //! error of that call that the script catches, after which the run makes
@@ -444,5 +446,59 @@ async fn exe_001_in_a_gather_arguments_one_level_over_are_caught_by_the_script()
     );
     assert!(setup.calls_to("take").is_empty(), "the server got the call");
     assert_eq!(setup.calls_to("ping").len(), 1, "{text}");
+    session.stop().await;
+}
+
+/// The script's final value, the JSON line its output ends with.
+fn final_value(text: &str) -> Value {
+    text.lines()
+        .rev()
+        .find_map(|line| {
+            serde_json::from_str::<Value>(line)
+                .ok()
+                .filter(Value::is_array)
+        })
+        .unwrap_or_else(|| panic!("no final value: {text}"))
+}
+
+/// A final value built by [`build`] `levels` deep, as the worker writes it:
+/// its [`VALUE_LIMIT`] outer lists, the innermost holding the `repr()` of
+/// what was deeper.
+fn written_final_value(levels: usize) -> Value {
+    let deeper = levels - VALUE_LIMIT;
+    let mut value = json!(format!("{}0{}", "[".repeat(deeper), "]".repeat(deeper)));
+    for _ in 0..VALUE_LIMIT {
+        value = json!([value]);
+    }
+    value
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_001_a_final_value_one_level_over_comes_back_with_its_deeper_parts_as_repr() {
+    // `done` wraps the final value in 1 level, but the limit is one for
+    // every value (criterion 4): the parts past it are written as their
+    // `repr()`, as a final value's parts with no JSON form are.
+    let setup = Setup::new();
+    let session = setup.serve().await;
+    let code = format!("{}v\n", build(VALUE_LIMIT + 1));
+    let text = session.runs_on_the_same_worker(&code).await;
+    assert_eq!(
+        final_value(&text),
+        written_final_value(VALUE_LIMIT + 1),
+        "{text}"
+    );
+    session.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_001_a_final_value_nested_64_levels_ends_the_run_with_no_worker_replaced() {
+    // As deep as a message may nest: a `done` that carried it whole would
+    // be past the protocol's limit.
+    let setup = Setup::new();
+    let session = setup.serve().await;
+    let levels = callgate_proto::MAX_NESTING_DEPTH;
+    let code = format!("{}v\n", build(levels));
+    let text = session.runs_on_the_same_worker(&code).await;
+    assert_eq!(final_value(&text), written_final_value(levels), "{text}");
     session.stop().await;
 }
