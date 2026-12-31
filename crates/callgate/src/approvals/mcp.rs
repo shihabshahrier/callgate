@@ -3735,6 +3735,220 @@ mod tests {
         );
     }
 
+    /// A store of requests whose reads of a request wait while `open` says
+    /// `false`.
+    struct GatedReads {
+        inner: callgate_journal::MemoryStore,
+        open: tokio::sync::watch::Sender<bool>,
+    }
+
+    #[async_trait::async_trait]
+    impl callgate_journal::ApprovalStore for GatedReads {
+        async fn insert_approval(
+            &self,
+            row: &ApprovalRow,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.inner.insert_approval(row).await
+        }
+        async fn approval(
+            &self,
+            id: &str,
+        ) -> Result<Option<ApprovalRow>, callgate_journal::StoreError> {
+            let mut open = self.open.subscribe();
+            let _ = open.wait_for(|open| *open).await;
+            self.inner.approval(id).await
+        }
+        async fn decide_approval(
+            &self,
+            row: &ApprovalRow,
+            now: u64,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.decide_approval(row, now).await
+        }
+        async fn spend_approval(
+            &self,
+            id: &str,
+            item: u32,
+            spender: Option<&str>,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.spend_approval(id, item, spender).await
+        }
+        async fn unspend_approval(
+            &self,
+            id: &str,
+            item: u32,
+            spender: &str,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.unspend_approval(id, item, spender).await
+        }
+        async fn approval_spent(
+            &self,
+            id: &str,
+            item: u32,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.approval_spent(id, item).await
+        }
+        async fn claim_approval(
+            &self,
+            id: &str,
+            claim: u32,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.claim_approval(id, claim).await
+        }
+        async fn seal_grant_expiry(
+            &self,
+            id: &str,
+            item: u32,
+            sealed: &callgate_journal::GrantExpiry,
+        ) -> Result<Option<callgate_journal::GrantExpiry>, callgate_journal::StoreError> {
+            self.inner.seal_grant_expiry(id, item, sealed).await
+        }
+        async fn expire_approval(
+            &self,
+            id: &str,
+            now: u64,
+        ) -> Result<Option<ApprovalRow>, callgate_journal::StoreError> {
+            self.inner.expire_approval(id, now).await
+        }
+        async fn close_approval(
+            &self,
+            id: &str,
+            now: u64,
+        ) -> Result<Option<ApprovalRow>, callgate_journal::StoreError> {
+            self.inner.close_approval(id, now).await
+        }
+        async fn pending_approvals(
+            &self,
+            now: u64,
+        ) -> Result<Vec<ApprovalRow>, callgate_journal::StoreError> {
+            self.inner.pending_approvals(now).await
+        }
+        async fn note_delivery_failure(
+            &self,
+            approval_id: &str,
+            channel: &str,
+            cap: u32,
+        ) -> Result<Option<u32>, callgate_journal::StoreError> {
+            self.inner
+                .note_delivery_failure(approval_id, channel, cap)
+                .await
+        }
+        async fn delivery_failures(
+            &self,
+            approval_id: &str,
+        ) -> Result<std::collections::BTreeMap<String, u32>, callgate_journal::StoreError> {
+            self.inner.delivery_failures(approval_id).await
+        }
+    }
+
+    /// A server end with nothing of its own, for a 2025-era client's peer.
+    struct Quiet;
+
+    impl rmcp::ServerHandler for Quiet {}
+
+    /// APP-005, #676 (8244500013, beside #350's row): the second ask that
+    /// cannot be sent, because the client has gone by then, is recorded as
+    /// the first ask's would be, "the client was not asked", and nothing more
+    /// is sent: two `approval_delivery_failed` records, the refusal and
+    /// that, and the request stays pending. The client answers with a typed
+    /// expiry and an `approve`, then closes; its answer is held at the read
+    /// of the request until the server's end has seen the close, so the
+    /// second ask is made with no client.
+    ///
+    /// The mutant: the failed send of a second ask not recorded.
+    #[tokio::test]
+    async fn app_005_a_second_ask_that_cannot_be_sent_is_recorded_and_ends_the_ask() {
+        use base64::engine::general_purpose::STANDARD;
+        use callgate_journal::{
+            ApprovalStore as _, EntryKind, Journal, JournalConfig, MemoryStore,
+        };
+        use rmcp::ServiceExt as _;
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+        let records = Arc::new(MemoryStore::new());
+        let journal = Arc::new(Journal::new(records.clone(), JournalConfig::default()));
+        let keys = crate::approvals::parse_key_ring(&STANDARD.encode([7u8; 32])).expect("a ring");
+        let store = Arc::new(GatedReads {
+            inner: MemoryStore::new(),
+            open: tokio::sync::watch::channel(true).0,
+        });
+        let engine = crate::approvals::Approvals::new(
+            Arc::new(keys),
+            store.clone(),
+            journal.clone(),
+            std::time::Duration::from_secs(60),
+        );
+        let approver = Arc::new(
+            Approver::new(Arc::new(engine), journal.clone()).asking(McpChannel::keeping(0)),
+        );
+        store.insert_approval(&row()).await.expect("stored");
+
+        let (server_end, client_end) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let (read, write) = tokio::io::split(server_end);
+            Quiet.serve((read, write)).await.expect("served")
+        });
+        let (read, mut write) = tokio::io::split(client_end);
+        let mut lines = tokio::io::BufReader::new(read).lines();
+        let initialize = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{"elicitation":{}},"clientInfo":{"name":"t","version":"0"}}}"#;
+        for line in [
+            initialize,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        ] {
+            write
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .expect("send");
+            if line == initialize {
+                lines.next_line().await.expect("read").expect("initialized");
+            }
+        }
+        let running = server.await.expect("the server");
+        let peer = running.peer().clone();
+        let service = tokio::spawn(running.waiting());
+
+        store.open.send_replace(false);
+        let decided = Arc::new(tokio::sync::Notify::new());
+        let asking = tokio::spawn(approver.clone().elicit(peer, row(), decided, None));
+        let asked = lines
+            .next_line()
+            .await
+            .expect("read")
+            .expect("the first ask");
+        let asked: Value = serde_json::from_str(&asked).expect("JSON");
+        assert_eq!(asked["method"], "elicitation/create", "{asked}");
+        let answer = json!({"jsonrpc": "2.0", "id": asked["id"], "result": {
+            "action": "accept", "content": {"answer": "approve", "expires": "13h"}}});
+        write
+            .write_all(format!("{answer}\n").as_bytes())
+            .await
+            .expect("answer");
+        write.shutdown().await.expect("close");
+        drop((write, lines));
+        let _ended = tokio::time::timeout(std::time::Duration::from_secs(30), service)
+            .await
+            .expect("the server's end saw the close")
+            .expect("the service");
+        store.open.send_replace(true);
+        tokio::time::timeout(std::time::Duration::from_secs(30), asking)
+            .await
+            .expect("the ask ended")
+            .expect("the ask");
+
+        journal.flush().await.expect("flushed");
+        let errors: Vec<Value> = journal
+            .entries("run_1")
+            .await
+            .expect("entries")
+            .into_iter()
+            .filter(|entry| entry.kind == EntryKind::ApprovalDeliveryFailed)
+            .map(|entry| entry.data["error"].clone())
+            .collect();
+        assert_eq!(errors, [json!(ANSWER_REFUSED), json!(NOT_ASKED)]);
+        let row = store.approval("apr_1").await.expect("read").expect("there");
+        assert_eq!(row.state, ApprovalState::Pending);
+    }
+
     /// #350: the two `mcp` failures no integration test can cause, each
     /// with its constant: the elicitation could not be sent, and the client
     /// went away before it answered. And the other branches of a 2025-era
