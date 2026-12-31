@@ -1992,8 +1992,11 @@ fn form_offer(row: &ApprovalRow) -> Vec<(String, Value)> {
 /// client asked once more is told it first ([`elicitation_again`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Reason {
-    /// A key the form does not have, or a known key of another type.
+    /// A key the form does not have.
     UnknownKey,
+    /// `answer`, `scope`, `expires` or `items` with a value that is not a
+    /// string (8246764231).
+    NotText,
     /// A `keep.` key whose value is not a boolean.
     KeepNotBoolean,
     /// `answer` is none of the three.
@@ -2021,8 +2024,9 @@ pub(super) enum Reason {
 impl Reason {
     /// Every reason, in the order of the list.
     #[cfg(test)]
-    pub(super) const ALL: [Reason; 11] = [
+    pub(super) const ALL: [Reason; 12] = [
         Reason::UnknownKey,
+        Reason::NotText,
         Reason::KeepNotBoolean,
         Reason::NotAnAnswer,
         Reason::NoGrant,
@@ -2039,6 +2043,7 @@ impl Reason {
     pub(super) fn text(self) -> &'static str {
         match self {
             Reason::UnknownKey => "the answer has a key the form does not have",
+            Reason::NotText => "the value of `answer`, `scope`, `expires` or `items` is not text",
             Reason::KeepNotBoolean => "a `keep.` key is not a boolean",
             Reason::NotAnAnswer => "`answer` is not one of approve, deny and grant",
             Reason::NoGrant => "this request offers no grant: answer approve or deny",
@@ -2146,13 +2151,18 @@ fn read_form(row: &ApprovalRow, content: &Map<String, Value>) -> Result<AnswerFo
     let mut filled: Map<String, Value> = Map::new();
     for (key, value) in content {
         match key.as_str() {
-            "answer" if value.is_string() => {}
-            "scope" | "expires" if value.is_string() && !scopes.is_empty() => {
+            // Its type first: a key the form takes as text, sent as another
+            // type, is said to be so (8246764231).
+            "answer" | "scope" | "expires" | FORM_ITEMS if !value.is_string() => {
+                return Err(Reason::NotText.into());
+            }
+            "answer" => {}
+            "scope" | "expires" if !scopes.is_empty() => {
                 if value.as_str() != Some("") {
                     filled.insert(key.clone(), value.clone());
                 }
             }
-            FORM_ITEMS if value.is_string() && several && !scopes.is_empty() => {
+            FORM_ITEMS if several && !scopes.is_empty() => {
                 if value.as_str() != Some("") {
                     filled.insert(key.clone(), value.clone());
                 }
