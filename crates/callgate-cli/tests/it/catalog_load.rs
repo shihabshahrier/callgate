@@ -399,6 +399,10 @@ async fn con_001_a_first_call_during_the_load_waits_for_the_slowest_not_the_sum(
     // answer could leave: the waits overlap. Servers listed one after
     // another put `HOLD` or more between their requests. `HOLD` is long
     // enough that a start spread at the box's load cannot reach it.
+    // (Passes on main, which lists every server at once at the first call:
+    // it guards the change. The load done one server after another must
+    // turn it red, a mutant run on the build by someone other than its
+    // builder: 8245953285 on #485.)
     const HOLD: Duration = Duration::from_secs(5);
     let hold_ms = u64::try_from(HOLD.as_millis()).expect("ms");
     let setup = Setup::new(
