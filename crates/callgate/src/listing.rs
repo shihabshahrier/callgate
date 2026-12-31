@@ -2284,14 +2284,21 @@ mod tests {
     /// when it listed the server itself. It does not begin another.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn con_005_a_checks_listing_that_panics_ends_the_check() {
-        let servers = Servers::new(&["svc"], r#"{"ttlMs": 0}"#, Arc::new(Panics));
-        let listings = servers.listings.clone();
-        let mut check = tokio::spawn(async move { listings.relisted("svc", "t").await });
-        let ended = tokio::time::timeout(Duration::from_secs(10), &mut check).await;
-        check.abort();
-        servers.dispatcher.shutdown().await;
-        let ended = ended.expect("the check went on after its listing panicked");
-        assert!(ended.expect_err("no panic").is_panic());
+        // The guard is let go before the task's end can be read: many times.
+        for round in 1..=500 {
+            let servers = Servers::new(&["svc"], r#"{"ttlMs": 0}"#, Arc::new(Panics));
+            let listings = servers.listings.clone();
+            let mut check = tokio::spawn(async move { listings.relisted("svc", "t").await });
+            let ended = tokio::time::timeout(Duration::from_secs(10), &mut check).await;
+            check.abort();
+            let begun = servers.listings.ends["svc"]
+                .begun
+                .load(std::sync::atomic::Ordering::SeqCst);
+            servers.dispatcher.shutdown().await;
+            let ended = ended.expect("the check went on after its listing panicked");
+            assert!(ended.expect_err("no panic").is_panic());
+            assert_eq!(begun, 1, "round {round}: the check began another listing");
+        }
     }
 
     /// (a) of the architect's answer on #395 (23 Dec): a listing task that
