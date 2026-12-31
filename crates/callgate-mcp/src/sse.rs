@@ -1680,35 +1680,62 @@ mod tests {
         assert_eq!(accounted(&oversized), (vec![], 1), "the connection ended");
     }
 
-    /// #453, point 1 of the architect's 8247677679 on #782: a held event
-    /// belongs to the request whose response it was cut in. An event whose
-    /// response has no known request is not held: it is accounted for at
-    /// once, as when no reconnect follows. Such are a response asked for
-    /// again from an event id nothing is held from, and a POST's response
-    /// that is not a request's.
+    /// #453, point 1 of the architect's 8247677679 on #782, with A of
+    /// 8248077471 (row 8): a held event belongs to the request whose
+    /// response it was cut in, and an event whose response has no known
+    /// request is not held. When rmcp will ask for that response again, the
+    /// event is counted and ends no call: it may be the answer rmcp is still
+    /// fetching. Such are a response asked for again from an event id
+    /// nothing is kept for, and a POST's response that is not a request's.
+    /// When rmcp will not ask again, it ends the call it names at once, as
+    /// before.
     #[test]
     fn tru_002_an_event_cut_in_a_response_with_no_known_request_is_not_held() {
         let oversized = Arc::new(Oversized::default());
         sent(&oversized, 5);
         let passed = read(resumed(&oversized, "e9"), &[PRIMING, &cut(5)].concat());
-        assert_eq!(passed, [PRIMING, &ended(5)].concat());
+        assert_eq!(passed, PRIMING);
         oversized.connection_ended("web");
         assert_eq!(
             accounted(&oversized),
-            (vec![RequestId::Number(5)], 0),
-            "asked for again from an id nothing is held from"
+            (vec![], 1),
+            "asked for again from an id nothing is kept for: counted, call 5 not ended"
         );
 
         let oversized = Arc::new(Oversized::default());
         sent(&oversized, 5);
         let events = Events::new("web", Arc::clone(&oversized)).resuming(policy(), None, None);
         let passed = read(events, &[PRIMING, &cut(5)].concat());
-        assert_eq!(passed, [PRIMING, &ended(5)].concat());
+        assert_eq!(passed, PRIMING);
+        oversized.connection_ended("web");
+        assert_eq!(
+            accounted(&oversized),
+            (vec![], 1),
+            "a response that is no request's: counted, call 5 not ended"
+        );
+
+        /// A policy that gives no interval, as rmcp's `NeverRetry`.
+        #[derive(Debug)]
+        struct NoInterval;
+        impl SseRetryPolicy for NoInterval {
+            fn retry(&self, _: usize) -> Option<std::time::Duration> {
+                None
+            }
+        }
+        let oversized = Arc::new(Oversized::default());
+        sent(&oversized, 5);
+        let events = Events::new("web", Arc::clone(&oversized)).resuming(
+            Arc::new(NoInterval),
+            None,
+            Some("e9".to_owned()),
+        );
+        let passed = read(events, &cut(5));
+        assert_eq!(passed, ended(5));
         oversized.connection_ended("web");
         assert_eq!(
             accounted(&oversized),
             (vec![RequestId::Number(5)], 0),
-            "a response that is no request's"
+            "rmcp will not ask again: call 5 ended at once"
         );
     }
 
