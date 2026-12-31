@@ -75,10 +75,12 @@ impl Bench {
         // script pays the checker's start.
         let checks = Arc::new(crate::typecheck::TypeChecks::new(typecheck, 1));
         checks.warm().await;
-        // The bench loads its catalog as `serve` does (CON-001, #485), as its
-        // own open ends, so no timed call pays the servers' cold start; its
-        // `close` stops the load before the servers.
-        parts.begin_load();
+        // The bench loads its catalog as `serve` does (CON-001, #485), and
+        // its open waits for the load to end (8251936045 on #786): a bench
+        // has no client to answer meanwhile, so no timed call pays the
+        // servers' cold start or waits for the load, and nothing of it is
+        // in flight while calls are timed.
+        parts.load_now().await;
         Ok(Self {
             passthrough: Passthrough::new(calls.clone()),
             code: CodeMode::new(
@@ -216,19 +218,9 @@ impl Bench {
         self.checks.probe().await
     }
 
-    /// Stops the load of the catalog begun at the open, then the downstream
-    /// servers, as `serve`'s stop does (CON-001); sends the spans queued
-    /// (with telemetry on), and waits for the journal.
+    /// Stops the downstream servers (the load ended in the open); sends the
+    /// spans queued (with telemetry on), and waits for the journal.
     pub async fn close(self) -> Result<(), String> {
-        if let Some(load) = self
-            .parts
-            .load
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            load.abort();
-        }
         self.parts.dispatcher.shutdown().await;
         self.parts.telemetry.stop().await;
         // Every run of the bench: a failure of any of them is told here.
@@ -468,11 +460,8 @@ mod tests {
     async fn con_001_the_bench_opens_once_its_load_has_ended() {
         const HOLD_MS: u64 = 2_000;
         let unix_ms = || {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("after 1970")
-                .as_millis();
-            u64::try_from(now).expect("ms")
+            let now = crate::clock::Clock::now(&crate::clock::SystemClock).expect("the clock");
+            u64::try_from(crate::clock::unix_ms(now)).expect("after 1970")
         };
         let dir = tempfile::tempdir().expect("dir");
         let scenario = callgate_testkit::stdio::Scenario::from_json(&format!(

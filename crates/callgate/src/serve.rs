@@ -352,6 +352,21 @@ impl Parts {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(task);
     }
+
+    /// The load of [`begin_load`](Self::begin_load), awaited here: it
+    /// returns once the load has ended (the bench's open, 8251936045 on
+    /// #786), or at once when there is none to make.
+    #[cfg(feature = "bench")]
+    pub(crate) async fn load_now(&self) {
+        let calls = self
+            .to_load
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(calls) = calls {
+            calls.load().await;
+        }
+    }
 }
 
 impl Service {
