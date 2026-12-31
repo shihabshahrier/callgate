@@ -11,3 +11,4 @@ mod parsed_refusal;
 mod reaping;
 mod repeated_keys;
 mod support;
+mod unreadable_lines;

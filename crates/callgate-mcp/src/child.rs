@@ -127,11 +127,13 @@ impl Drop for ChildTransport {
 impl Transport<RoleClient> for ChildTransport {
     type Error = io::Error;
 
+    /// A request is open to the line reader before any byte of it is
+    /// written (#453; `Oversized::sending`).
     fn send(
         &mut self,
         item: TxJsonRpcMessage<RoleClient>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
-        self.transport.send(item)
+        crate::line::sent_through(&self.oversized, item, |item| self.transport.send(item))
     }
 
     /// Each message rmcp parses, less those refused after the parse
@@ -139,6 +141,7 @@ impl Transport<RoleClient> for ChildTransport {
     async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleClient>> {
         loop {
             let message = self.transport.receive().await?;
+            self.oversized.received(&message);
             if !crate::line::refused_after_parse(&self.server, &self.oversized, &message) {
                 return Some(message);
             }
