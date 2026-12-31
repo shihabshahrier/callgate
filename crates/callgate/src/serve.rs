@@ -327,6 +327,13 @@ impl Redaction {
     pub fn redact(&self, text: &str) -> String {
         self.0.text(text)
     }
+
+    /// `value` redacted as every path that shows JSON redacts it
+    /// (`Redactor::redact_json`): a number that holds a secret becomes the
+    /// string of that secret's marker, so the value is still JSON.
+    pub fn redact_json(&self, value: &serde_json::Value) -> serde_json::Value {
+        callgate_journal::SecretValues::redact(self.0.as_ref(), value)
+    }
 }
 
 impl Service {
