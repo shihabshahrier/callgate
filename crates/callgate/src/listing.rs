@@ -750,6 +750,9 @@ impl Listings {
                 }
             }
         }
+        if !quiet {
+            crate::script::hold_if_asked("catalog_looked").await;
+        }
         let mut listed: HashMap<String, Result<Kept, DispatchError>> = self
             .listed_as(principal, &stale, quiet)
             .await
@@ -863,6 +866,9 @@ impl Listings {
             let outcome = match tools {
                 Ok(listed) => {
                     let mut kept = self.kept_listing(principal, &server, listed, started).await;
+                    if quiet {
+                        crate::script::hold_if_asked("load_kept").await;
+                    }
                     // The load's listing serves the first request that needs
                     // the server, once (CON-001; ruling 8249259727).
                     if quiet
@@ -977,6 +983,7 @@ impl Listings {
                 return Ok(take(entry));
             }
         }
+        crate::script::hold_if_asked("lookup_looked").await;
         let kept = self.relist(principal, server).await?;
         Ok(take(&kept))
     }
