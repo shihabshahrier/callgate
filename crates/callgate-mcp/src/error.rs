@@ -20,6 +20,12 @@ pub struct DispatchError {
     /// For a `server_unavailable` whose start passed the server's
     /// `timeout` (#477), that limit.
     start_limit: Option<Duration>,
+    /// For a `timeout`, how many lines the server wrote while the request
+    /// waited that callgate could not read and tied to no request (#453).
+    unreadable_lines: u64,
+    /// For a `protocol_error`, whether the answer was a line callgate could
+    /// not read (#453).
+    unreadable_answer: bool,
     /// For a `server_unavailable` whose request the server answered with a
     /// redirect that callgate does not follow (#792), its status.
     redirect: Option<u16>,
@@ -37,24 +43,46 @@ impl DispatchError {
             message: message.into(),
             limit: None,
             start_limit: None,
+            unreadable_lines: 0,
+            unreadable_answer: false,
             redirect: None,
+        }
+    }
+
+    /// `server` answered with a line callgate could not read (#453): not
+    /// JSON, cut short, or a byte that is not UTF-8. The server answered,
+    /// so it may have acted; nothing of the line is kept.
+    pub(crate) fn unreadable(server: &str) -> Self {
+        Self {
+            unreadable_answer: true,
+            ..Self::new(
+                "protocol_error",
+                Some(server),
+                "it answered with a line callgate could not read (not JSON, cut short, or a \
+                 byte that is not UTF-8), so the answer was dropped",
+            )
         }
     }
 
     /// A server that did not answer within `limit` of its start (#477):
     /// it is unavailable, and [`start_timeout`](Self::start_timeout) gives
-    /// the limit, so the model can be told it without the message.
-    pub(crate) fn start_timed_out(server: &str, limit: Duration) -> Self {
+    /// the limit, so the model can be told it without the message. It
+    /// wrote `unreadable_lines` lines callgate could not read in that time
+    /// (#453; point 3 of the architect's 8245698866 on #782).
+    pub(crate) fn start_timed_out(server: &str, limit: Duration, unreadable_lines: u64) -> Self {
+        let mut message = format!(
+            "it did not answer within {} s (`timeout`)",
+            limit.as_secs_f64()
+        );
+        if unreadable_lines > 0 {
+            message.push_str(&format!(
+                "; it wrote {unreadable_lines} line(s) callgate could not read in that time"
+            ));
+        }
         Self {
             start_limit: Some(limit),
-            ..Self::new(
-                "server_unavailable",
-                Some(server),
-                format!(
-                    "it did not answer within {} s (`timeout`)",
-                    limit.as_secs_f64()
-                ),
-            )
+            unreadable_lines,
+            ..Self::new("server_unavailable", Some(server), message)
         }
     }
 
@@ -167,6 +195,19 @@ impl DispatchError {
         self.start_limit
     }
 
+    /// For a `timeout`, how many lines the server wrote while the request
+    /// waited that callgate could not read and tied to no request: one of
+    /// them may have been its answer (#453). 0 for every other error.
+    pub fn unreadable_lines(&self) -> u64 {
+        self.unreadable_lines
+    }
+
+    /// Whether this `protocol_error` is an answer that was a line callgate
+    /// could not read (#453): the server answered, so it may have acted.
+    pub fn unreadable_answer(&self) -> bool {
+        self.unreadable_answer
+    }
+
     /// For a `server_unavailable` whose request the server answered with a
     /// redirect that callgate does not follow (#792), its status; `None` for
     /// every other error.
@@ -246,11 +287,27 @@ pub(crate) fn service_error(
 
 /// A server that did not answer within `limit`.
 pub(crate) fn timed_out(server: &str, limit: Duration) -> DispatchError {
-    DispatchError::new(
-        "timeout",
-        Some(server),
-        format!("no answer within {} ms", limit.as_millis()),
-    )
+    timed_out_after(server, limit, 0)
+}
+
+/// A server that did not answer within `limit`, and wrote `unreadable_lines`
+/// lines callgate could not read and tied to no request while the request
+/// waited (#453).
+pub(crate) fn timed_out_after(
+    server: &str,
+    limit: Duration,
+    unreadable_lines: u64,
+) -> DispatchError {
+    let mut message = format!("no answer within {} ms", limit.as_millis());
+    if unreadable_lines > 0 {
+        message.push_str(&format!(
+            "; it wrote {unreadable_lines} line(s) callgate could not read in that time"
+        ));
+    }
+    DispatchError {
+        unreadable_lines,
+        ..DispatchError::new("timeout", Some(server), message)
+    }
 }
 
 /// A connection that could not be set up. What the server said is redacted
@@ -318,6 +375,30 @@ pub(crate) fn quoted(text: &str, redactor: Option<&dyn LineRedactor>) -> String 
         out.push_str(&piece);
     }
     out
+}
+
+/// The start of a server's text, `text`, as [`quoted`] names it, `cut` when
+/// the text went on past it. Cut before it was redacted, it may end in the
+/// start of a secret the redactor cannot match: that start is dropped as
+/// `quoted` drops one at its own cut (F1 of the re-review of #339), and the
+/// cut is marked. For a refused key, and the first line of a server that
+/// callgate could not read (#453).
+pub(crate) fn quoted_start(text: &str, cut: bool, redactor: Option<&dyn LineRedactor>) -> String {
+    match redactor {
+        Some(redactor) if cut => {
+            let mut redacted = redactor.redact(text);
+            let mut end = redacted
+                .len()
+                .saturating_sub(redactor.partial_suffix(&redacted));
+            while !redacted.is_char_boundary(end) {
+                end -= 1;
+            }
+            redacted.truncate(end);
+            redacted.push('…');
+            quoted(&redacted, Some(redactor))
+        }
+        _ => quoted(text, redactor),
+    }
 }
 
 /// `text`, which a server sent, redacted with `redactor`, then cut to at
@@ -423,6 +504,61 @@ mod tests {
         assert_eq!(
             quoted(&version, Some(&One(SECRET))),
             format!("{}…", "2".repeat(50))
+        );
+    }
+
+    /// #453: an answer callgate could not read is a `protocol_error` that
+    /// says so in callgate's own words. A timeout counts the lines callgate
+    /// could not read only when there were some, and is otherwise as it was.
+    #[test]
+    fn tru_002_an_unreadable_answer_and_a_timeout_after_unreadable_lines() {
+        let error = DispatchError::unreadable("svc");
+        assert_eq!(error.code(), "protocol_error");
+        assert!(error.unreadable_answer());
+        assert_eq!(error.unreadable_lines(), 0);
+        assert!(
+            error.message().contains("a line callgate could not read"),
+            "{error}"
+        );
+        let limit = Duration::from_secs(2);
+        let plain = timed_out("svc", limit);
+        assert_eq!(
+            (plain.code(), plain.message(), plain.unreadable_lines()),
+            ("timeout", "no answer within 2000 ms", 0)
+        );
+        assert!(!plain.unreadable_answer());
+        assert_eq!(timed_out_after("svc", limit, 0), plain);
+        let counted = timed_out_after("svc", limit, 3);
+        assert_eq!(counted.unreadable_lines(), 3);
+        assert_eq!(
+            counted.message(),
+            "no answer within 2000 ms; it wrote 3 line(s) callgate could not read in that time"
+        );
+    }
+
+    /// #453, point 3 of the architect's 8245698866 on #782: a start that
+    /// ends at its `timeout` says how many lines callgate could not read
+    /// arrived in that time, as a call's `timeout` does, when there were
+    /// some; otherwise it is as it was.
+    #[test]
+    fn tru_002_a_start_that_ends_at_its_timeout_says_how_many_lines_came() {
+        let limit = Duration::from_secs(3);
+        let plain = DispatchError::start_timed_out("svc", limit, 0);
+        assert_eq!(plain.message(), "it did not answer within 3 s (`timeout`)");
+        assert_eq!(plain.unreadable_lines(), 0);
+        let counted = DispatchError::start_timed_out("svc", limit, 2);
+        assert_eq!(
+            (
+                counted.code(),
+                counted.start_timeout(),
+                counted.unreadable_lines()
+            ),
+            ("server_unavailable", Some(limit), 2)
+        );
+        assert_eq!(
+            counted.message(),
+            "it did not answer within 3 s (`timeout`); it wrote 2 line(s) callgate could not \
+             read in that time"
         );
     }
 }

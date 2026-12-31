@@ -27,6 +27,7 @@ mod server;
 mod server_lists;
 mod sse;
 mod stderr;
+mod syntax;
 #[doc(hidden)]
 pub mod test_hooks;
 
