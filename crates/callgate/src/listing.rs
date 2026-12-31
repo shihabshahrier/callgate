@@ -1107,16 +1107,22 @@ impl Listings {
     /// and so is its failure; the failure of a listing under way is theirs
     /// too when a check made it. No failure is kept for a later check.
     ///
-    /// The listing runs in the call whose turn it is, and is stopped with
-    /// it. When that call is dropped, the next in turn lists the server; when
-    /// none is left, nobody does.
-    pub(crate) async fn relisted(&self, server: &str, tool: &str) -> Result<Lookup, DispatchError> {
+    /// A check whose turn it is begins the listing, in a task of its own
+    /// ([`list_for_checks`](Self::list_for_checks)): once begun, it runs on
+    /// for every check that waits on the server, whatever becomes of the
+    /// call that began it (the rule of 8257006791 on #791).
+    pub(crate) async fn relisted(
+        self: &Arc<Self>,
+        server: &str,
+        tool: &str,
+    ) -> Result<Lookup, DispatchError> {
         let (Some(ends), Some(turn)) = (self.ends.get(server), self.listing.get(server)) else {
             let kept = self.relist(LOCAL_USER, server).await?;
             return Ok(found_in(&kept, tool).unwrap_or(Lookup::NotListed));
         };
         self.refresh().await;
         let (mut last, came, mut found) = self.look(ends, server, tool);
+        let mut begun: Option<tokio::task::JoinHandle<()>> = None;
         loop {
             // It is current while the next request would use the connection it
             // was listed on.
@@ -1126,7 +1132,7 @@ impl Listings {
                 return Ok(found);
             }
             // In no order: a turn taken first reads the ends told below.
-            let _turn = tokio::select! {
+            let turn = tokio::select! {
                 _ = last.changed() => {
                     let end = last.borrow_and_update().clone();
                     let after = end.number > came;
@@ -1142,7 +1148,20 @@ impl Listings {
                     }
                     continue;
                 }
-                turn = turn.lock() => turn,
+                ended = ended(&mut begun) => {
+                    begun = None;
+                    match ended {
+                        // It told how it ended.
+                        Ok(()) => continue,
+                        // A panic in it is this call's, as if it had run here.
+                        Err(ended) if ended.is_panic() => {
+                            std::panic::resume_unwind(ended.into_panic())
+                        }
+                        // The runtime is stopping.
+                        Err(_) => return Err(DispatchError::stopping(server)),
+                    }
+                }
+                turn = Arc::clone(turn).lock_owned() => turn,
             };
             // A listing that ended just before its guard was let go: told, or
             // kept by a call that was dropped before it could tell.
@@ -1154,15 +1173,46 @@ impl Listings {
             {
                 return Ok(found);
             }
-            let kept = crate::stack::boxed(|| self.list_held(LOCAL_USER, server, true)).await?;
-            return Ok(found_in(&kept, tool).unwrap_or(Lookup::NotListed));
+            begun = Some(self.list_for_checks(server, turn));
         }
     }
 
-    /// What a check of `server`'s tool `tool` finds as it comes, all read
-    /// under `kept`'s lock, so that no listing can end between the look and
-    /// the wait after it unseen (rule 1 of 8255847934 on #786): the ends told
-    /// from now on, how many listings had begun, and the tool as kept.
+    /// Lists `server` for the checks that wait on it, in a task that holds
+    /// its guard, `turn`, keeps the listing and tells its end. Each check
+    /// holds a receiver of the ends while it waits, so the task runs for as
+    /// long as there is one, and is stopped once the last is gone.
+    ///
+    /// No call's deadline bounds it. What does is the dispatcher: the start
+    /// and each page have the server's `timeout`, a listing has at most 100
+    /// pages, and it is asked for twice at most.
+    fn list_for_checks(
+        self: &Arc<Self>,
+        server: &str,
+        turn: tokio::sync::OwnedMutexGuard<()>,
+    ) -> tokio::task::JoinHandle<()> {
+        let (listings, server) = (Arc::clone(self), server.to_owned());
+        tokio::spawn(async move {
+            let _turn = turn;
+            let Some(ends) = listings.ends.get(&server) else {
+                return;
+            };
+            tokio::select! {
+                _ = listings.list_held(LOCAL_USER, &server, true) => {}
+                () = ends.last.closed() => {}
+            }
+        })
+    }
+
+    /// What a check of `server`'s tool `tool` finds as it comes, in one place
+    /// (rule 1 of 8255847934 on #786): the ends told from now on, how many
+    /// listings had begun, and the tool as kept.
+    ///
+    /// `kept`'s lock orders this look against a listing being kept or dropped,
+    /// and no more: the count of listings begun and the telling are outside
+    /// it. No end goes unseen because of the order each listing keeps: it is
+    /// kept or dropped, then its end is told, then its guard is let go. So
+    /// what this look does not find is told after it, or, when the listing's
+    /// call was dropped before it told, found once the check has its turn.
     fn look(
         &self,
         ends: &Ends,
@@ -1241,6 +1291,16 @@ impl Listings {
         let found = found_in(&kept, tool).unwrap_or(Lookup::NotListed);
         lock(&run.servers).insert(server.to_owned(), kept);
         Ok(found)
+    }
+}
+
+/// The end of the listing a check began, if it began one.
+async fn ended(
+    begun: &mut Option<tokio::task::JoinHandle<()>>,
+) -> Result<(), tokio::task::JoinError> {
+    match begun {
+        Some(task) => task.await,
+        None => std::future::pending().await,
     }
 }
 
@@ -2218,6 +2278,20 @@ mod tests {
         fn now(&self) -> Result<std::time::SystemTime, String> {
             panic!("the test's clock is read")
         }
+    }
+
+    /// CON-005 (#791): a check whose listing panics ends with that panic, as
+    /// when it listed the server itself. It does not begin another.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn con_005_a_checks_listing_that_panics_ends_the_check() {
+        let servers = Servers::new(&["svc"], r#"{"ttlMs": 0}"#, Arc::new(Panics));
+        let listings = servers.listings.clone();
+        let mut check = tokio::spawn(async move { listings.relisted("svc", "t").await });
+        let ended = tokio::time::timeout(Duration::from_secs(10), &mut check).await;
+        check.abort();
+        servers.dispatcher.shutdown().await;
+        let ended = ended.expect("the check went on after its listing panicked");
+        assert!(ended.expect_err("no panic").is_panic());
     }
 
     /// (a) of the architect's answer on #395 (23 Dec): a listing task that

@@ -100,7 +100,7 @@ pub(crate) struct Calls {
     gate: Gate,
     journal: Arc<Journal>,
     /// The servers and the tools each offers.
-    listings: Listings,
+    listings: Arc<Listings>,
     run_ids: RunIds,
     /// What is redacted from every answer, tool list and catalog (CRD-003).
     secrets: Arc<LoadedSecrets>,
@@ -386,7 +386,12 @@ impl Calls {
         schemas: Arc<dyn SchemaCheck>,
     ) -> Self {
         Self {
-            listings: Listings::new(dispatcher.clone(), servers, secrets.clone(), pins),
+            listings: Arc::new(Listings::new(
+                dispatcher.clone(),
+                servers,
+                secrets.clone(),
+                pins,
+            )),
             dispatcher,
             gate,
             journal,
@@ -2250,10 +2255,9 @@ impl Calls {
         cap: Duration,
         shortest: std::collections::BTreeMap<String, Duration>,
     ) -> Self {
-        self.listings = self
-            .listings
-            .expiring(clock, cap)
-            .keeping_at_least(shortest);
+        // Shared only with the listing of a check, and no call was made yet.
+        let listings = Arc::into_inner(self.listings).expect("listings nothing shares yet");
+        self.listings = Arc::new(listings.expiring(clock, cap).keeping_at_least(shortest));
         self
     }
 
