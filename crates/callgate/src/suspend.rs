@@ -5148,6 +5148,143 @@ mod tests {
         a_newer_claim_of_the_process_decides_for_the_run(Runner::LiveElsewhere).await;
     }
 
+    /// A journal's store whose next append waits before it runs, whatever
+    /// the run's records are written under (#544).
+    #[derive(Default)]
+    struct HeldAppend {
+        rows: Arc<MemoryStore>,
+        armed: std::sync::atomic::AtomicBool,
+        there: tokio::sync::Notify,
+        go: tokio::sync::Notify,
+    }
+
+    impl HeldAppend {
+        async fn pass(&self) {
+            if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                self.there.notify_one();
+                self.go.notified().await;
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl callgate_journal::Store for HeldAppend {
+        async fn append(&self, entries: &[callgate_journal::Entry]) -> Result<(), StoreError> {
+            self.append_with_results(entries, &[]).await
+        }
+
+        async fn append_with_results(
+            &self,
+            entries: &[callgate_journal::Entry],
+            results: &[callgate_journal::SealedResult],
+        ) -> Result<(), StoreError> {
+            self.pass().await;
+            self.rows.append_with_results(entries, results).await
+        }
+
+        async fn append_held(
+            &self,
+            run_id: &str,
+            entries: &[callgate_journal::Entry],
+            results: &[callgate_journal::SealedResult],
+            held: &Held,
+        ) -> Result<bool, StoreError> {
+            self.pass().await;
+            self.rows.append_held(run_id, entries, results, held).await
+        }
+
+        async fn entries(&self, run_id: &str) -> Result<Vec<callgate_journal::Entry>, StoreError> {
+            self.rows.entries(run_id).await
+        }
+    }
+
+    /// #544, the live run's own steps on its row, each with a record of the
+    /// run held in the journal's queue across it: the run is healthy, so it
+    /// goes on, and every record of it is stored, in order.
+    ///
+    /// - It stores its row (point 4 of the design note, 8100509045): a
+    ///   record queued before is written although its row is not there yet.
+    /// - It claims its row, answered within the short wait (the ruling
+    ///   8100553338): a record queued before the claim is written, and the
+    ///   ones after it are written under the claim.
+    ///
+    /// The step gets every chance to finish while the record is held, and
+    /// the record is let go only then: a step that does not wait for the
+    /// queue is done by that time, and its row has changed.
+    #[tokio::test]
+    async fn app_006_a_live_run_goes_on_with_a_record_queued_across_its_own_step() {
+        use callgate_journal::{EntryKind, RunRecord};
+        use std::sync::atomic::Ordering::SeqCst;
+
+        for claims in [false, true] {
+            let what = if claims { "claims" } else { "stores" };
+            let store = Arc::new(HeldAppend::default());
+            let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
+            let suspensions = Suspensions::new(
+                store.rows.clone(),
+                Arc::new(ResultKey::new([3; 32])),
+                journal.clone(),
+                Duration::from_secs(60),
+            );
+            let snapshot = snapshot();
+            let run = snapshot.run_id.as_str();
+            let stored = RowHold::new();
+            let suspend = Suspend {
+                suspensions: &suspensions,
+                snapshot: &snapshot,
+                stored: &stored,
+                waited: &[],
+                floor: &[],
+                resume_run: true,
+            };
+            let asked = request("apr_1", run);
+            journal.run_started(RunRecord::new(run, "python")).await;
+            journal.flush_run(run).await.expect("the run's start");
+            if claims {
+                assert_eq!(suspend.store("apr_1", 1, &asked).await, Ok(true));
+            }
+
+            store.armed.store(true, SeqCst);
+            journal.run_state(run, RunStateKind::Running).await;
+            store.there.notified().await;
+            let step = async {
+                if claims {
+                    suspend.claim("apr_1").await.map_err(|e| e.to_string())
+                } else {
+                    let stored = suspend.store("apr_1", 1, &asked).await;
+                    stored.map_err(|e| format!("{e:?}"))
+                }
+            };
+            let let_go = async {
+                // The stores are in memory, so a step that waits for nothing
+                // is done after a few turns of this one thread.
+                for _ in 0..1_000 {
+                    tokio::task::yield_now().await;
+                }
+                store.go.notify_one();
+            };
+            let (done, ()) = tokio::join!(step, let_go);
+            assert_eq!(done, Ok(true), "{what}: the run's own step");
+
+            journal.run_state(run, RunStateKind::Suspended).await;
+            assert_eq!(journal.flush_run(run).await, Ok(()), "{what}: it goes on");
+            assert!(!journal.claim_lost(run), "{what}: no other claim took it");
+            let kinds: Vec<_> = journal
+                .entries(run)
+                .await
+                .expect("entries")
+                .iter()
+                .map(|entry| entry.kind)
+                .collect();
+            let expected = [
+                EntryKind::RunStarted,
+                EntryKind::RunState,
+                EntryKind::RunState,
+            ];
+            assert_eq!(kinds, expected, "{what}: every record of the run");
+        }
+    }
+
     /// Item 7 of the same read: a store that cannot be read is not a claim.
     /// A stored run that holds no claim and cannot claim its row, because
     /// the store is down, may not journal its end, since nothing would check
