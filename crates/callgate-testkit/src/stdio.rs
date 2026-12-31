@@ -118,6 +118,10 @@ pub struct Scenario {
     /// listing is under way (CON-005).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub list_changed_with_each_listing: bool,
+    /// Holds each `tools/list` result this many milliseconds before it is
+    /// sent, over stdio only: a server slow to list (CON-001, #485).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_delay_ms: Option<u64>,
 }
 
 /// A tool that changes when the server receives its `after_calls`-th
@@ -456,12 +460,13 @@ pub async fn run_mock_process(args: Vec<String>) -> ExitCode {
             || scenario.freeze_after_calls.is_some()
             || scenario.list_result.is_some()
             || scenario.list_result_last_page.is_some()
-            || scenario.list_changed_with_each_listing)
+            || scenario.list_changed_with_each_listing
+            || scenario.list_delay_ms.is_some())
     {
         return usage(
             "`crash`, `crash_after_cancel`, `stdout_before_results`, `freeze_after_calls`, \
-             `list_result`, `list_result_last_page` and `list_changed_with_each_listing` work \
-             over stdio only, not with --http",
+             `list_result`, `list_result_last_page`, `list_changed_with_each_listing` and \
+             `list_delay_ms` work over stdio only, not with --http",
         );
     }
     let http = match http_listener(http, http_host) {
@@ -545,6 +550,7 @@ pub async fn run_mock_process(args: Vec<String>) -> ExitCode {
         last_page: scenario.list_result_last_page.clone(),
         notify: scenario.list_changed_with_each_listing,
         before_results: scenario.stdout_before_results.clone(),
+        delay: scenario.list_delay_ms.map(Duration::from_millis),
     };
     if !rewrite.applies() {
         let transport = rmcp::transport::IntoTransport::<
@@ -563,6 +569,9 @@ pub async fn run_mock_process(args: Vec<String>) -> ExitCode {
         let mut lines = tokio::io::BufReader::new(reader).lines();
         let mut stdout = tokio::io::stdout();
         while let Ok(Some(line)) = lines.next_line().await {
+            if let Some(delay) = rewrite.holds(&line) {
+                tokio::time::sleep(delay).await;
+            }
             let line = rewrite.apply(&line);
             if stdout
                 .write_all(format!("{line}\n").as_bytes())
@@ -597,6 +606,9 @@ struct ListRewrite {
     /// Written before each `tools/call` result
     /// ([`Scenario::stdout_before_results`]).
     before_results: Option<String>,
+    /// How long each `tools/list` result is held before it is sent
+    /// ([`Scenario::list_delay_ms`]).
+    delay: Option<Duration>,
 }
 
 impl ListRewrite {
@@ -605,6 +617,19 @@ impl ListRewrite {
             || self.last_page.is_some()
             || self.notify
             || self.before_results.is_some()
+            || self.delay.is_some()
+    }
+
+    /// How long to hold `line` before it is sent: the delay when it is a
+    /// `tools/list` result (a result with a `tools` array) and one is set.
+    fn holds(&self, line: &str) -> Option<Duration> {
+        let delay = self.delay?;
+        let message = serde_json::from_str::<Value>(line).ok()?;
+        message
+            .get("result")?
+            .get("tools")?
+            .is_array()
+            .then_some(delay)
     }
 
     /// `line`, a JSON-RPC message: a `tools/list` result (a result with a
@@ -962,6 +987,7 @@ mod tests {
                 .map(|v| serde_json::from_value::<Map<String, Value>>(v).expect("fields")),
             notify,
             before_results: None,
+            delay: None,
         }
     }
 
@@ -1025,5 +1051,28 @@ mod tests {
         assert_eq!(lines.len(), 2, "{out}");
         assert_eq!(lines[0]["method"], "notifications/tools/list_changed");
         assert_eq!(lines[1]["id"], 3);
+    }
+
+    /// CON-001 (#485): `list_delay_ms` holds each listing result, and
+    /// nothing else.
+    #[test]
+    fn list_delay_ms_holds_listings_only() {
+        let mut rewrite = rewrite(json!({}), None, false);
+        let listing = json!({"jsonrpc": "2.0", "id": 3, "result": {"tools": []}}).to_string();
+        assert_eq!(rewrite.holds(&listing), None, "no delay set");
+        rewrite.delay = Some(std::time::Duration::from_millis(500));
+        assert!(rewrite.applies());
+        assert_eq!(
+            rewrite.holds(&listing),
+            Some(std::time::Duration::from_millis(500))
+        );
+        for other in [
+            json!({"jsonrpc": "2.0", "id": 4, "result": {"content": []}}).to_string(),
+            json!({"jsonrpc": "2.0", "id": 5, "result": {"tools": {}}}).to_string(),
+            json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}).to_string(),
+            "not json".to_owned(),
+        ] {
+            assert_eq!(rewrite.holds(&other), None, "{other}");
+        }
     }
 }

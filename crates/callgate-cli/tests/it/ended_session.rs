@@ -713,13 +713,16 @@ async fn con_005_calls_that_meet_one_ended_session_share_a_listing(
 }
 
 /// Point 3: a listing that failed is shared as that failure. Every call that
-/// waited on it is refused as not made, and the next call lists again.
+/// waited on it is refused as not made. The next call that needs the check,
+/// one a person approved meanwhile, lists again and is made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn con_005_calls_that_share_a_failed_listing_are_all_not_made() {
     let setup = Setup::new("code", "50s", "timeout = \"5s\"").await;
     setup.svc.with(|state| state.ttl_ms = 600_000);
     let (child, client) = setup.serve().await;
     direct(&client, "ping").await;
+    let waiting = send(&client, "call_tool", to("refund"));
+    let id = setup.pending().await;
     setup.svc.with(|state| {
         state.list_takes = Duration::from_millis(500);
         state.ended_takes = Duration::from_millis(300);
@@ -734,7 +737,8 @@ async fn con_005_calls_that_share_a_failed_listing_are_all_not_made() {
         answers.push(sent.await.expect("the call"));
     }
     let listed = listed_again(&setup.svc);
-    let next = direct(&client, "ping").await;
+    setup.approve(&id);
+    let next = waiting.await.expect("the call");
     let after = listed_again(&setup.svc);
     stop(child, client).await;
     let log = setup.svc.log();
@@ -747,11 +751,12 @@ async fn con_005_calls_that_share_a_failed_listing_are_all_not_made() {
     }
     assert_eq!(listed, 1, "svc: {log:?}");
     assert!(
-        next.to_string().contains("ping done"),
+        next.to_string().contains("refund done"),
         "{next}\nsvc: {log:?}"
     );
     assert_eq!(after, 2, "svc: {log:?}");
-    assert_eq!(setup.svc.logged("ran ping"), 2, "svc: {log:?}");
+    assert_eq!(setup.svc.logged("ran ping"), 1, "svc: {log:?}");
+    assert_eq!(setup.svc.logged("ran refund"), 1, "svc: {log:?}");
 }
 
 /// Point 4: the call whose check lists the server is dropped during that
