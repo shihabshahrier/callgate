@@ -8417,6 +8417,167 @@ mod tests {
         }
     }
 
+    /// Finding 1 of 8247893215 on #781: what waits beside a record that is
+    /// refused is not refused with it. A claimer lets go of its row while a
+    /// record of its run is held, and the row stays in the store. A flush of
+    /// the whole journal that waits meanwhile reports the failed run, not a
+    /// stopped writer; `wait_stored` returns only once a record of another
+    /// run, queued before it, is stored; and a `forget` reaches the writer.
+    #[tokio::test]
+    async fn app_006_a_refused_record_takes_nothing_else_that_waits_with_it() {
+        use futures_util::FutureExt as _;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Waits {
+            Flush,
+            WaitStored,
+            Forget,
+        }
+        for waits in [Waits::Flush, Waits::WaitStored, Waits::Forget] {
+            let store = Arc::new(MemoryStore::new());
+            let journal = Journal::new(store.clone(), JournalConfig::default());
+            let run = "run_1";
+            assert!(store.put_suspended(&free_row(run)).await.expect("put"));
+            let claim = Claim {
+                claimer: "srv_a".to_owned(),
+                now_ms: 0,
+                ..Default::default()
+            };
+            let taken = store.take_suspended(run, "apr_1", &claim).await;
+            let held = taken.expect("claim").expect("the row").held();
+            let runner = journal.claimer(run);
+            journal.under_claim(&runner, &held);
+            let start = journal.run_started(RunRecord::new(run, "python"));
+            journal.as_runner(&runner, start).await;
+            assert_eq!(journal.held_runs().await.chains, 1, "{waits:?}");
+            assert!(journal.leave_claim(run, &held), "{waits:?}");
+            let state = journal.run_state(run, RunStateKind::Running);
+            journal.as_runner(&runner, state).await;
+            assert!(store.give_back(run, &held).await.expect("given back"));
+            let settles = || journal.settle_claim(run, &held, LetGo::Left);
+
+            match waits {
+                Waits::Flush => {
+                    let mut flush = Box::pin(journal.flush());
+                    assert!((&mut flush).now_or_never().is_none());
+                    settles();
+                    let error = flush.await.expect_err("the run failed").to_string();
+                    assert!(error.contains(run) && error.contains(LEFT), "{error}");
+                }
+                Waits::WaitStored => {
+                    // The writer has this test's thread only while it waits,
+                    // so nothing is stored before `wait_stored` does.
+                    journal.run_started(RunRecord::new("run_2", "python")).await;
+                    let mut stored = Box::pin(journal.wait_stored());
+                    assert!((&mut stored).now_or_never().is_none());
+                    settles();
+                    stored.await;
+                    let entries = store.entries("run_2").await.expect("entries");
+                    assert_eq!(entries.len(), 1, "another run's record");
+                }
+                Waits::Forget => {
+                    journal
+                        .as_runner(&runner, async { journal.forget(run) })
+                        .await;
+                    settles();
+                    assert_eq!(journal.held_runs().await.chains, 0, "not forgotten");
+                }
+            }
+            let entries = journal.entries(run).await.expect("entries");
+            assert_eq!(entries.len(), 1, "{waits:?}: the refused state");
+        }
+    }
+
+    /// What a live run journals while it claims the row it stored, or while
+    /// it stores the run again, is written under the row it has then: stored
+    /// when the store's row is that one, and dropped when it is another's.
+    #[tokio::test]
+    async fn app_006_a_record_held_meanwhile_is_written_under_the_row_it_gets() {
+        for (claims, its_own) in [(true, true), (true, false), (false, true), (false, false)] {
+            let what = format!("claims: {claims}, its own row: {its_own}");
+            let store = Arc::new(MemoryStore::new());
+            let journal = Journal::new(store.clone(), JournalConfig::default());
+            let run = "run_1";
+            let live = SuspendedRow {
+                live_until_ms: 1_000,
+                ..free_row(run)
+            };
+            assert!(store.put_suspended(&live).await.expect("put"));
+            let runner = journal.claimer(run);
+            journal.row_stored(&runner, &live);
+            let start = journal.run_started(RunRecord::new(run, "python"));
+            journal.as_runner(&runner, start).await;
+            assert!(journal.leave_row(&runner), "{what}");
+            journal.wait_leaving().await;
+            let state = journal.run_state(run, RunStateKind::Running);
+            journal.as_runner(&runner, state).await;
+            if claims {
+                let claim = Claim {
+                    claimer: "srv_a".to_owned(),
+                    now_ms: 1_000_000,
+                    ..Default::default()
+                };
+                let taken = store.take_suspended(run, "apr_1", &claim).await;
+                let mut held = taken.expect("claim").expect("the row").held();
+                held.lease_until_ms += u64::from(!its_own);
+                journal.under_claim(&runner, &held);
+            } else {
+                let again = SuspendedRow {
+                    sealed: vec![1 + u8::from(!its_own)],
+                    ..live
+                };
+                journal.row_stored(&runner, &again);
+            }
+            let flushed = journal.as_runner(&runner, journal.flush_run(run));
+            assert_eq!(flushed.await.is_ok(), its_own, "{what}");
+            let entries = journal.entries(run).await.expect("entries");
+            assert_eq!(entries.len(), 1 + usize::from(its_own), "{what}");
+        }
+    }
+
+    /// The same while the newer claimer still runs the run: the stale one's
+    /// open call and its ask go with its next record, and no empty entry of
+    /// the run stays for them.
+    #[tokio::test]
+    async fn app_006_a_lost_runners_calls_and_asks_leave_no_entry_in_the_writer() {
+        let journal = Arc::new(Journal::new(
+            Arc::new(MemoryStore::new()),
+            JournalConfig::default(),
+        ));
+        let run = "run_1";
+        let policy = Policy::new(vec![Rule::new("ask", Verdict::Ask)]).expect("policy");
+        let gate = Gate::new(policy, journal.clone()).approvals(true);
+        let args = json!({"n": 1});
+        let call = |sequence| CallRecord::new(run, sequence, "svc.fetch", args.clone());
+        let stale = journal.claimer(run);
+        let before = async {
+            journal.run_started(RunRecord::new(run, "python")).await;
+            journal.call(call(1)).await;
+            journal.call(call(2)).await;
+            let asks = Call::new("svc.fetch", args.clone()).sequence(2);
+            let asked = gate.check(&asks, &RunState::new(run)).await;
+            assert!(matches!(asked, Outcome::NeedsApproval(_)), "{asked:?}");
+        };
+        journal.as_runner(&stale, before).await;
+        let held = journal.held_runs().await;
+        assert_eq!((held.unmatched_calls, held.asked), (1, 1), "{held:?}");
+
+        let row = SuspendedRow {
+            live_until_ms: 1,
+            ..free_row(run)
+        };
+        journal.row_stored(&stale, &row);
+        let newer = journal.claimer(run);
+        let claim = Held {
+            claimer: "srv_b".to_owned(),
+            lease_until_ms: 1,
+        };
+        journal.under_claim(&newer, &claim);
+        journal.as_runner(&stale, journal.call(call(3))).await;
+        let held = journal.held_runs().await;
+        assert_eq!((held.unmatched_calls, held.asked), (0, 0), "{held:?}");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn jrn_001_the_writer_keeps_no_state_for_a_run_that_ended_or_suspended() {
         // #393, criterion 4, with the architect's answers on #393: a

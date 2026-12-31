@@ -163,8 +163,23 @@ impl Shop {
         self.serve_reading(short_wait, self.store.rows.clone())
     }
 
+    /// A `serve` whose first claim of a row finds that another took it.
+    fn serve_too_late(&self, approvals: Arc<MemoryStore>) -> Till {
+        let rows = FailsOnce(self.store.rows.clone(), FailOnce::Claim, false.into());
+        self.serve_over(Duration::ZERO, approvals, Arc::new(rows))
+    }
+
     /// [`serve`](Self::serve), its requests read from `approvals`.
     fn serve_reading(&self, short_wait: Duration, approvals: Arc<MemoryStore>) -> Till {
+        self.serve_over(short_wait, approvals, self.store.rows.clone())
+    }
+
+    fn serve_over(
+        &self,
+        short_wait: Duration,
+        approvals: Arc<MemoryStore>,
+        rows: Arc<dyn callgate_journal::SuspendedStore>,
+    ) -> Till {
         use base64::Engine as _;
 
         let key = callgate_journal::ResultKey::new([3; 32]);
@@ -205,13 +220,8 @@ impl Shop {
             Arc::new(callgate_schema::InProcess::new()),
         );
         let suspensions = Arc::new(
-            Suspensions::new(
-                self.store.rows.clone(),
-                Arc::new(key),
-                journal.clone(),
-                short_wait,
-            )
-            .scripts_keyed(Some([5; 32])),
+            Suspensions::new(rows, Arc::new(key), journal.clone(), short_wait)
+                .scripts_keyed(Some([5; 32])),
         );
         let calls = calls
             .conversations(self.store.rows.clone(), Duration::from_secs(3_600), None)
@@ -542,6 +552,77 @@ async fn app_006_an_enders_records_are_under_its_own_claim() {
             ended.kinds.contains(&EntryKind::RunFinished),
             "{how}: {ended:?}"
         );
+        assert_eq!(shop.refunds(), 0, "{how}");
+    }
+}
+
+/// 8247893215 on #781: a runner that has no row of its own is not checked
+/// against the store, so the rule is its caller's. It journals nothing
+/// before its claim, and nothing once the store refused it: another `serve`
+/// took the row between the caller's read and its claim. So the chain is as
+/// it was, and the writer was given nothing for the run: whatever it is
+/// given, it stores or it fails the run's flush.
+#[tokio::test]
+async fn app_006_a_claimer_refused_its_claim_journals_nothing() {
+    for how in [
+        "a resume",
+        "a requestState retry",
+        "a refused run's resume",
+        "a refused run's sweep",
+        "a sweep, its request gone",
+        "a resubmission, undecoded",
+    ] {
+        let shop = Shop::open().await;
+        let first = shop.serve(Duration::ZERO);
+        let waits = first.call("direct").await;
+        assert_eq!(code_of(&waits), "approval_pending", "{how}: {waits:?}");
+        let (run_id, approval_id) = if how.contains("refused") {
+            shop.answers(&first, crate::approvals::Answer::Deny).await
+        } else if how.contains("gone") {
+            shop.waiting().await
+        } else {
+            shop.answers(&first, crate::approvals::Answer::Approve)
+                .await
+        };
+        first.flush().await;
+        let _ = shop.store.of(&run_id);
+        let entries = || callgate_journal::Store::entries(&*shop.store, &run_id);
+        let before = entries().await.expect("entries");
+
+        let requests = if how.contains("gone") {
+            Arc::default()
+        } else {
+            shop.store.rows.clone()
+        };
+        let late = shop.serve_too_late(requests);
+        let calls = &late.calls;
+        let answer = match how {
+            "a resume" | "a refused run's resume" => Some(late.resume(&run_id).await),
+            "a requestState retry" => {
+                let claimed = calls
+                    .claim_call(&late.suspensions, &run_id, &approval_id, false)
+                    .await;
+                let refused = claimed.expect("a one-call run").map(|_| ());
+                Some(refused.expect_err("another has it"))
+            }
+            "a resubmission, undecoded" => {
+                Some(unjoinable(calls, &late.suspensions, &run_id, &"does not open", true).await)
+            }
+            _ => {
+                late.scripts.end_refused_runs(calls).await;
+                None
+            }
+        };
+        if let Some(answer) = answer {
+            assert_eq!(answer.is_error, Some(true), "{how}: {answer:?}");
+        }
+        let row = shop.store.rows.suspended(&run_id).await.expect("read");
+        let row = row.expect("the row");
+        assert_eq!(row.claimer.as_deref(), Some("srv_other"), "{how}");
+        let flushed = calls.journal().flush_run(&run_id).await;
+        flushed.unwrap_or_else(|error| panic!("{how}: {error}"));
+        assert_eq!(shop.store.of(&run_id), [], "{how}");
+        assert_eq!(entries().await.expect("entries"), before, "{how}");
         assert_eq!(shop.refunds(), 0, "{how}");
     }
 }

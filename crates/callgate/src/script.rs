@@ -10057,6 +10057,9 @@ mod tests {
         /// The refusal kept on the row (`put_refusal`, or `put_answer`), as
         /// a sweep's end keeps it (#368, point 3).
         KeptRefusal,
+        /// The claim: another `serve` claims the row just before the store
+        /// looks, so it is refused (8247893215 on #781).
+        Claim,
     }
 
     /// A suspended store whose first call of one kind fails, as a run's end
@@ -10076,6 +10079,23 @@ mod tests {
                 )));
             }
             Ok(())
+        }
+    }
+
+    impl FailsOnce {
+        /// For [`FailOnce::Claim`], `srv_other` claims run `run_id`'s row
+        /// first.
+        async fn taken_first(&self, run_id: &str, claim: &callgate_journal::Claim) {
+            if self.first(FailOnce::Claim, "a claim").is_err() {
+                let other = callgate_journal::Claim {
+                    claimer: "srv_other".to_owned(),
+                    now_ms: claim.now_ms,
+                    ..Default::default()
+                };
+                let rows: &dyn callgate_journal::SuspendedStore = &*self.0;
+                let taken = rows.claim_to_end(run_id, &other).await;
+                assert!(taken.expect("the test's store"), "the row was free");
+            }
         }
     }
 
@@ -10129,6 +10149,7 @@ mod tests {
             claim: &callgate_journal::Claim,
         ) -> Result<Option<(callgate_journal::SuspendedRow, bool)>, callgate_journal::StoreError>
         {
+            self.taken_first(run_id, claim).await;
             self.0.claim_suspended(run_id, approval_id, claim).await
         }
 
@@ -10184,6 +10205,7 @@ mod tests {
             run_id: &str,
             claim: &callgate_journal::Claim,
         ) -> Result<bool, callgate_journal::StoreError> {
+            self.taken_first(run_id, claim).await;
             self.0.claim_to_end(run_id, claim).await
         }
 
@@ -10192,6 +10214,7 @@ mod tests {
             run_id: &str,
             claim: &callgate_journal::Claim,
         ) -> Result<bool, callgate_journal::StoreError> {
+            self.taken_first(run_id, claim).await;
             self.0.claim_to_end_unless_live(run_id, claim).await
         }
 
@@ -10642,6 +10665,7 @@ mod tests {
         clock.0.fetch_add(24 * 3_600_000, Relaxed);
         match what {
             FailOnce::KeptRefusal => scripts.end_refused_runs(&calls).await,
+            FailOnce::Claim => panic!("no end is written without a claim"),
             FailOnce::Removal => {
                 let answer = scripts
                     .resume(&calls, &run_id, &CallContext::new(), &Unshaped)
