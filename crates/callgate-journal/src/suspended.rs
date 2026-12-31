@@ -4065,9 +4065,12 @@ mod tests {
         // What becomes of the row, and whether a record is stored then.
         let steps = [
             ("as stored", true),
-            ("its live hold ended", true),
             ("claimed", false),
-            ("given back, untaken", true),
+            ("its claim's lease ended, still taken", false),
+            ("claimed", false),
+            ("given back, untaken", false),
+            ("as stored again, its hold in force", true),
+            ("its live hold ended", false),
             ("stored again on the same request", false),
             ("stored on another request", false),
             ("gone", false),
@@ -4082,10 +4085,7 @@ mod tests {
                 ..row("run_1", "apr_1")
             };
             store.put_suspended(&live).await.expect("put");
-            let own = OwnRow::Untaken {
-                approval_id: "apr_1".to_owned(),
-                mark: live.mark().to_vec(),
-            };
+            let own = live.untaken();
             let mut stored = 0;
             let mut now_ms = 10_000;
             let mut held = None;
@@ -4096,7 +4096,28 @@ mod tests {
                         let ended = store.not_running("run_1", "apr_1", live.mark());
                         ended.await.expect("ended");
                     }
+                    // The run's first row once more, as only a new store
+                    // makes it: the next step's own start.
+                    "as stored again, its hold in force" => {
+                        let claim = Claim {
+                            claimer: "srv_2".to_owned(),
+                            now_ms: now_ms + 500_000,
+                            ..Claim::default()
+                        };
+                        let taken = store.take_suspended("run_1", "apr_1", &claim).await;
+                        let taken = taken.expect("claim").expect("the row is free");
+                        let again = SuspendedRow {
+                            live_until_ms: live.live_until_ms,
+                            ..taken
+                        };
+                        assert!(store.put_suspended(&again).await.expect("put"), "{step}");
+                    }
+                    "its claim's lease ended, still taken" => {
+                        let held = held.take().expect("claimed before");
+                        assert!(store.end_lease("run_1", &held).await.expect("ended"));
+                    }
                     "claimed" => {
+                        now_ms += 1_000;
                         let claim = Claim {
                             claimer: "srv_2".to_owned(),
                             now_ms,

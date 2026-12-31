@@ -461,13 +461,20 @@ async fn app_006_a_record_that_names_no_runner_is_refused_for_a_run_with_a_row()
             let what = format!("{how:?}, claimed: {claimed}");
             let store = Arc::new(MemoryStore::new());
             let journal = journal(&store);
-            stored_run(&*store, &journal, "run_1").await;
+            let live = SuspendedRow {
+                live_until_ms: 5_000,
+                ..row("run_1")
+            };
+            journal.run_started(RunRecord::new("run_1", "python")).await;
+            journal.run_state("run_1", RunStateKind::Suspended).await;
+            journal.flush().await.expect("stored");
+            assert!(store.put_suspended(&live).await.expect("put"));
             let runner = if claimed {
-                claim(&*store, &journal, "run_1", "a", 0).await.1
+                claim(&*store, &journal, "run_1", "a", AFTER).await.1
             } else {
-                let live = journal.claimer("run_1");
-                journal.row_stored(&live, "apr_1", row("run_1").mark());
-                live
+                let runner = journal.claimer("run_1");
+                journal.row_stored(&runner, &live);
+                runner
             };
             let gate = Arc::new(gate(&journal));
             // The control: the runner's own call.

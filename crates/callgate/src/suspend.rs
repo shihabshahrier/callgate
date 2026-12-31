@@ -3266,7 +3266,7 @@ mod tests {
                 // The run's own claim, with the deadline it stored the row
                 // with (#589).
                 .take_own(
-                    "run_01",
+                    suspensions.journal.claimer("run_01"),
                     "apr_1",
                     stored.stored_here().expect("stored").live_until_ms,
                 )
@@ -3308,7 +3308,7 @@ mod tests {
             // The run's own claim, with the deadline it stored the row
             // with (#589).
             .take_own(
-                "run_01",
+                suspensions.journal.claimer("run_01"),
                 "apr_1",
                 stored.stored_here().expect("stored").live_until_ms,
             )
@@ -3880,14 +3880,16 @@ mod tests {
             .await
             .expect("stored");
         let run = snapshot.run_id.as_str();
-        assert!(matches!(suspensions.at_stop(run).await, AtStop::Waiting));
+        let runner = stored.runner(&journal, run);
+        let stop = journal.as_runner(&runner, suspensions.at_stop(run)).await;
+        assert!(matches!(stop, AtStop::Waiting));
         assert_eq!(suspend.claim("apr_1").await, Ok(true));
         assert!(matches!(suspensions.at_stop(run).await, AtStop::Claimed(_)));
         let held = stored.held().expect("the claim");
         assert_eq!(suspensions.remove(run, &held).await, Ok(true));
-        journal
-            .run_finished(RunFinished::new(run, RunEnd::Denied))
-            .await;
+        let end = journal.run_finished(RunFinished::new(run, RunEnd::Denied));
+        let runner = stored.runner(&journal, run);
+        journal.as_runner(&runner, end).await;
         journal.flush().await.expect("flush");
         assert!(matches!(suspensions.at_stop(run).await, AtStop::Ended));
         journal.flush().await.expect("flush");
@@ -3989,7 +3991,7 @@ mod tests {
                     // The live run's own claim, carrying the deadline it
                     // stored the row with (8117966185, point 3).
                     let taken = suspensions
-                        .take_own(&run_id, "apr_1", 50_000)
+                        .take_own(suspensions.journal.claimer(&run_id), "apr_1", 50_000)
                         .await
                         .expect("take_own");
                     assert!(taken.is_some(), "the live run's own claim was refused");
@@ -4098,7 +4100,7 @@ mod tests {
     /// under (B of the architect's review of #396).
     async fn ended(suspensions: &Suspensions, run_id: &str) -> Held {
         suspensions
-            .claim_to_end(run_id, false)
+            .claim_to_end(suspensions.journal.claimer(run_id), false)
             .await
             .expect("claim to end")
             .unwrap_or_else(|| panic!("{run_id} is not claimed"))
@@ -4649,15 +4651,15 @@ mod tests {
                 };
                 let meanwhile = async {
                     store.entered.notified().await;
-                    journal
-                        .rejected(callgate_journal::RejectedCall::new(
-                            run,
-                            2,
-                            "svc.ping",
-                            json!({}),
-                            "invalid_arguments",
-                        ))
-                        .await;
+                    let record = journal.rejected(callgate_journal::RejectedCall::new(
+                        run,
+                        2,
+                        "svc.ping",
+                        json!({}),
+                        "invalid_arguments",
+                    ));
+                    let runner = stored.runner(&journal, run);
+                    journal.as_runner(&runner, record).await;
                     if lost {
                         let later = Claim {
                             claimer: "srv_newer".to_owned(),
@@ -4725,6 +4727,7 @@ mod tests {
             _ = suspensions.give_back(run, &held) => panic!("the store answered"),
             () = store.entered.notified() => {}
         }
+        let held_by = &stored;
         for (stored, newer) in [(1, false), (1, true)] {
             if newer {
                 let later = Claim {
@@ -4735,7 +4738,9 @@ mod tests {
                 let taken = store.rows.take_suspended(run, "apr_1", &later).await;
                 taken.expect("claim").expect("the lease passed");
             }
-            journal.run_state(run, RunStateKind::Running).await;
+            let runner = held_by.runner(&journal, run);
+            let state = journal.run_state(run, RunStateKind::Running);
+            journal.as_runner(&runner, state).await;
             let _ = journal.flush_run(run).await;
             assert_eq!(journal.claim_lost(run), newer);
             let entries = journal.entries(run).await.expect("entries");
@@ -4945,7 +4950,7 @@ mod tests {
                 (journal.clone(), None)
             };
             let claiming = elsewhere.as_ref().unwrap_or(&suspensions);
-            let hold = match runner {
+            let (hold, c1) = match runner {
                 // The run's row is stored; C1 claims it and takes the
                 // process's token, as a replay does; C2 comes past C1's
                 // lease.
@@ -4958,17 +4963,18 @@ mod tests {
                     let hold = RowHold::claimed(&c1.row);
                     hold.set_claim(calls.take_claim(RUN));
                     clock.at(c1.row.lease_until_ms + 1);
-                    hold
+                    (hold, c1.claimer)
                 }
                 // A run started here holds its start's token (as
                 // `Calls::start_script` takes it) and never claims a row.
                 Runner::Live | Runner::LiveElsewhere => {
                     let hold = RowHold::new();
                     hold.set_claim(calls.take_claim(RUN));
-                    hold
+                    (hold, journal.claimer(RUN))
                 }
             };
-            journal.run_started(RunRecord::new(RUN, "python")).await;
+            let start = journal.run_started(RunRecord::new(RUN, "python"));
+            journal.as_runner(&c1, start).await;
             journal
                 .flush_run(RUN)
                 .await
@@ -4985,7 +4991,9 @@ mod tests {
                     floor: &[],
                     resume_run: true,
                 };
-                let stored = suspend.store("apr_1", 1, &request("apr_1", RUN)).await;
+                let asked = request("apr_1", RUN);
+                let stored = suspend.store("apr_1", 1, &asked);
+                let stored = journal.as_runner(&c1, stored).await;
                 assert_eq!(stored, Ok(true), "{what}: the live run stores its row");
                 // Until its live hold passes, no other claim takes the row of
                 // a run that is not proved gone (#589): C2 comes after it,
@@ -5018,9 +5026,8 @@ mod tests {
                     resume: None,
                     recorded: None,
                 };
-                let end = calls
-                    .call(call, json!({"n": 1}), crate::sizes::Shaped::whole)
-                    .await;
+                let end = calls.call(call, json!({"n": 1}), crate::sizes::Shaped::whole);
+                let end = journal.as_runner(&c1, end).await;
                 journal.wait_stored().await;
                 end
             };
@@ -5091,7 +5098,8 @@ mod tests {
             if newer < Newer::Token && runner != Runner::LiveElsewhere {
                 calls.take_claim(RUN);
             }
-            c2_journal.run_state(RUN, RunStateKind::Running).await;
+            let state = c2_journal.run_state(RUN, RunStateKind::Running);
+            c2_journal.as_runner(&c2.claimer, state).await;
             let stored = c2_journal.flush_run(RUN).await;
             check(stored.is_ok(), format!("{what}: C2's record: {stored:?}"));
             check(
@@ -5229,6 +5237,7 @@ mod tests {
             let snapshot = snapshot();
             let run = snapshot.run_id.as_str();
             let stored = RowHold::new();
+            let runner = journal.claimer(run);
             let suspend = Suspend {
                 suspensions: &suspensions,
                 snapshot: &snapshot,
@@ -5241,11 +5250,13 @@ mod tests {
             journal.run_started(RunRecord::new(run, "python")).await;
             journal.flush_run(run).await.expect("the run's start");
             if claims {
-                assert_eq!(suspend.store("apr_1", 1, &asked).await, Ok(true));
+                let first = suspend.store("apr_1", 1, &asked);
+                assert_eq!(journal.as_runner(&runner, first).await, Ok(true));
             }
 
             store.armed.store(true, SeqCst);
-            journal.run_state(run, RunStateKind::Running).await;
+            let state = journal.run_state(run, RunStateKind::Running);
+            journal.as_runner(&runner, state).await;
             store.there.notified().await;
             let step = async {
                 if claims {
@@ -5263,10 +5274,11 @@ mod tests {
                 }
                 store.go.notify_one();
             };
-            let (done, ()) = tokio::join!(step, let_go);
+            let (done, ()) = tokio::join!(journal.as_runner(&runner, step), let_go);
             assert_eq!(done, Ok(true), "{what}: the run's own step");
 
-            journal.run_state(run, RunStateKind::Suspended).await;
+            let state = journal.run_state(run, RunStateKind::Suspended);
+            journal.as_runner(&runner, state).await;
             assert_eq!(journal.flush_run(run).await, Ok(()), "{what}: it goes on");
             assert!(!journal.claim_lost(run), "{what}: no other claim took it");
             let kinds: Vec<_> = journal

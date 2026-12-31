@@ -9426,6 +9426,8 @@ fn shown_name(name: &str, secrets: &LoadedSecrets) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod runner_scopes;
+
     use super::*;
 
     /// A surface for the scripts these tests run: a script's run shapes no
@@ -9849,8 +9851,9 @@ mod tests {
                 .expect("peek")
                 .expect("the row")
                 .live_until_ms;
+            let runner = suspensions.runner(&run);
             let taken = suspensions
-                .take_own(&run, &format!("apr_{n:05}"), live)
+                .take_own(runner, &format!("apr_{n:05}"), live)
                 .await
                 .expect("take");
             assert!(taken.is_some(), "run_{n:05} was not taken");
@@ -11511,9 +11514,8 @@ mod tests {
             .await
             .expect("claim")
             .expect("the lease passed");
-        journal
-            .run_state(RUN, callgate_journal::RunStateKind::Running)
-            .await;
+        let state = journal.run_state(RUN, callgate_journal::RunStateKind::Running);
+        journal.as_runner(&claimer, state).await;
         journal
             .flush_run(RUN)
             .await
@@ -11973,7 +11975,7 @@ mod tests {
         let missing = waits[0].clone();
         let Taken {
             row,
-            claimer: _claimer,
+            claimer: runner,
             ..
         } = suspensions
             .take_seen(run_id, &gone.approval_id)
@@ -12005,7 +12007,7 @@ mod tests {
         };
 
         let chain = open_chain(&journal, run_id).await;
-        let answer = end_claimed_missing(
+        let ended = end_claimed_missing(
             &calls,
             &suspensions,
             &row,
@@ -12015,9 +12017,11 @@ mod tests {
             &missing,
             KeptFor::Every,
             false,
-        )
-        .await
-        .expect("the stale claimer still holds the row by its lease");
+        );
+        let answer = journal
+            .as_runner(&runner, ended)
+            .await
+            .expect("the stale claimer still holds the row by its lease");
         let refused = error_result(&crate::calls::stale_claim(run_id));
         assert_eq!(
             answer.structured_content, refused.structured_content,
@@ -12043,7 +12047,7 @@ mod tests {
         );
 
         let chain = open_chain(&journal, run_id).await;
-        let answer = end_claimed_missing(
+        let ended = end_claimed_missing(
             &calls,
             &suspensions,
             &row,
@@ -12053,9 +12057,11 @@ mod tests {
             &missing,
             KeptFor::Every,
             false,
-        )
-        .await
-        .expect("the newer claimer ends the run");
+        );
+        let answer = journal
+            .as_runner(&runner, ended)
+            .await
+            .expect("the newer claimer ends the run");
         assert_eq!(
             answer
                 .structured_content
@@ -16366,24 +16372,22 @@ mod tests {
     /// A claimer in `serve` of `run`, a one-call run: it claims the row and
     /// sends the call, as a retry with the run's `requestState` does.
     async fn sends(serve: &Serve, run: &Refusable) -> CallToolResult {
-        let Taken { row, claimer, .. } = serve
+        let taken = serve
             .suspensions
             .take_seen(&run.run_id, &run.request)
             .await
             .expect("claim")
             .expect("the row is free");
-        let answer = serve
+        serve
             .calls
             .send_claimed(
                 &serve.suspensions,
-                row,
+                taken,
                 &CallContext::new(),
                 None,
                 &Unshaped,
             )
-            .await;
-        drop(claimer);
-        answer
+            .await
     }
 
     /// The criterion added to #468 from item 9 of the architect's read of
