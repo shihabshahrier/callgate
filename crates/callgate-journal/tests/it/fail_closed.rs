@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use callgate_gate::{Call, Gate, Outcome, RunState};
+use callgate_gate::{Call, Gate, InForce, Outcome, RunState};
 use callgate_journal::{CallRecord, Entry, Journal, JournalConfig, MemoryStore, Store, StoreError};
 use callgate_policy::{Policy, Rule, Verdict};
 use serde_json::json;
@@ -14,6 +14,19 @@ struct BrokenStore;
 
 #[async_trait]
 impl Store for BrokenStore {
+    /// It keeps no suspended runs.
+    async fn append_held(
+        &self,
+        _run_id: &str,
+        _entries: &[callgate_journal::Entry],
+        _results: &[callgate_journal::SealedResult],
+        _own: &callgate_journal::OwnRow,
+    ) -> Result<bool, callgate_journal::StoreError> {
+        Err(callgate_journal::StoreError::new(
+            "this store keeps no suspended runs",
+        ))
+    }
+
     async fn append(&self, _entries: &[Entry]) -> Result<(), StoreError> {
         Err(StoreError::new("disk full"))
     }
@@ -58,13 +71,15 @@ async fn jrn_001_no_permit_when_the_decision_cannot_be_stored() {
         JournalConfig::default(),
     ));
     let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
-    let gate = Gate::new(policy, journal.clone());
+    let in_force = InForce::of(policy);
+    let gate = Gate::new(journal.clone());
     journal
         .call(CallRecord::new("run_1", 1, "a.b", json!({})))
         .await;
 
     let outcome = gate
         .check(
+            &in_force,
             &Call::new("a.b", json!({})).sequence(1),
             &RunState::new("run_1"),
         )
@@ -83,6 +98,19 @@ struct HangingStore;
 
 #[async_trait]
 impl Store for HangingStore {
+    /// It keeps no suspended runs.
+    async fn append_held(
+        &self,
+        _run_id: &str,
+        _entries: &[callgate_journal::Entry],
+        _results: &[callgate_journal::SealedResult],
+        _own: &callgate_journal::OwnRow,
+    ) -> Result<bool, callgate_journal::StoreError> {
+        Err(callgate_journal::StoreError::new(
+            "this store keeps no suspended runs",
+        ))
+    }
+
     async fn append(&self, _entries: &[Entry]) -> Result<(), StoreError> {
         std::future::pending().await
     }
@@ -129,7 +157,8 @@ async fn jrn_001_no_permit_when_the_decision_write_times_out() {
         JournalConfig::default().write_timeout(std::time::Duration::from_millis(500)),
     ));
     let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
-    let gate = Gate::new(policy, journal.clone());
+    let in_force = InForce::of(policy);
+    let gate = Gate::new(journal.clone());
     journal
         .call(CallRecord::new("run_1", 1, "a.b", json!({})))
         .await;
@@ -137,6 +166,7 @@ async fn jrn_001_no_permit_when_the_decision_write_times_out() {
     let outcome = tokio::time::timeout(
         std::time::Duration::from_secs(10),
         gate.check(
+            &in_force,
             &Call::new("a.b", json!({})).sequence(1),
             &RunState::new("run_1"),
         ),
@@ -162,7 +192,8 @@ async fn jrn_001_a_decision_without_its_call_record_fails_closed() {
         JournalConfig::default(),
     ));
     let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
-    let gate = Gate::new(policy, journal.clone());
+    let in_force = InForce::of(policy);
+    let gate = Gate::new(journal.clone());
     journal
         .call(CallRecord::new("run_1", 1, "a.b", json!({"n": 1})))
         .await;
@@ -170,12 +201,14 @@ async fn jrn_001_a_decision_without_its_call_record_fails_closed() {
     // A call record exists in run_1, but for other arguments; run_2 has none.
     let other_args = gate
         .check(
+            &in_force,
             &Call::new("a.b", json!({"n": 2})).sequence(1),
             &RunState::new("run_1"),
         )
         .await;
     let other_run = gate
         .check(
+            &in_force,
             &Call::new("a.b", json!({"n": 1})).sequence(1),
             &RunState::new("run_2"),
         )
@@ -209,7 +242,8 @@ async fn jrn_001_a_decision_with_no_sequence_or_another_fails_closed() {
         JournalConfig::default(),
     ));
     let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
-    let gate = Gate::new(policy, journal.clone());
+    let in_force = InForce::of(policy);
+    let gate = Gate::new(journal.clone());
     for run in ["run_1", "run_2"] {
         journal
             .call(CallRecord::new(run, 1, "a.b", json!({"n": 1})))
@@ -217,10 +251,15 @@ async fn jrn_001_a_decision_with_no_sequence_or_another_fails_closed() {
     }
 
     let no_sequence = gate
-        .check(&Call::new("a.b", json!({"n": 1})), &RunState::new("run_1"))
+        .check(
+            &in_force,
+            &Call::new("a.b", json!({"n": 1})),
+            &RunState::new("run_1"),
+        )
         .await;
     let another = gate
         .check(
+            &in_force,
             &Call::new("a.b", json!({"n": 1})).sequence(2),
             &RunState::new("run_2"),
         )
@@ -249,7 +288,8 @@ async fn jrn_001_a_decision_after_its_call_record_is_allowed() {
         JournalConfig::default(),
     ));
     let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
-    let gate = Gate::new(policy, journal.clone());
+    let in_force = InForce::of(policy);
+    let gate = Gate::new(journal.clone());
 
     let mut allowed = 0;
     for seq in 1..=3 {
@@ -259,6 +299,7 @@ async fn jrn_001_a_decision_after_its_call_record_is_allowed() {
             .await;
         let outcome = gate
             .check(
+                &in_force,
                 &Call::new("a.b", json!({"n": 1})).sequence(seq),
                 &RunState::new("run_1"),
             )

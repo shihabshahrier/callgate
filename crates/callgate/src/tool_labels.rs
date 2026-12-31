@@ -6,6 +6,7 @@
 
 use std::collections::BTreeSet;
 
+use callgate_gate::InForce;
 use callgate_policy::labels::{Hints, Labels, Resolved};
 use rmcp::model::Tool;
 
@@ -33,13 +34,35 @@ impl ToolLabels {
     /// it: `callgate tools` shows a tool redacted, and resolves it by its
     /// real name, as the gate does (EXP-004).
     pub(crate) fn resolve_as(&self, server: &str, real: &str, tool: &Tool) -> Resolved {
-        let name = format!("{server}.{real}");
-        let hints = tool.annotations.as_ref().map(|hints| Hints {
-            read_only: hints.read_only_hint,
-            destructive: hints.destructive_hint,
-            open_world: hints.open_world_hint,
-        });
-        self.labels
-            .resolve(&name, self.trusted.contains(server), hints)
+        resolve_with(&self.labels, &self.trusted, server, real, tool)
     }
+}
+
+/// `server`'s `tool` as [`ToolLabels::resolve`] gives it, with the labels
+/// and trusted servers of the policy in force `in_force` (GAT-009): a call
+/// takes its labels from the value it is decided under.
+pub(crate) fn resolve_in(in_force: &InForce, server: &str, tool: &Tool) -> Resolved {
+    resolve_with(
+        in_force.labels(),
+        in_force.trusted(),
+        server,
+        &tool.name,
+        tool,
+    )
+}
+
+fn resolve_with(
+    labels: &Labels,
+    trusted: &BTreeSet<String>,
+    server: &str,
+    real: &str,
+    tool: &Tool,
+) -> Resolved {
+    let name = format!("{server}.{real}");
+    let hints = tool.annotations.as_ref().map(|hints| Hints {
+        read_only: hints.read_only_hint,
+        destructive: hints.destructive_hint,
+        open_world: hints.open_world_hint,
+    });
+    labels.resolve(&name, trusted.contains(server), hints)
 }

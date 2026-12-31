@@ -87,8 +87,14 @@ impl Setup {
     /// `svc` in code mode, `ping` allowed and `refund` asked about, with
     /// `approvals` as the body of `[approvals]` and `more` after it.
     pub(crate) fn new(approvals: &str, more: &str) -> Setup {
+        Setup::with_scenario(approvals, more, &scenario())
+    }
+
+    /// [`Setup::new`], with `svc` serving `scenario`, whose tools are named
+    /// as [`Setup::new`]'s are.
+    pub(crate) fn with_scenario(approvals: &str, more: &str, scenario: &Scenario) -> Setup {
         let dir = tempfile::tempdir().expect("dir");
-        let svc = StdioMock::new(&scenario());
+        let svc = StdioMock::new(scenario);
         let args: Vec<String> = svc.args().iter().map(|a| format!("{a:?}")).collect();
         let config = format!(
             "version = 1\n\n[expose]\nmode = \"code\"\n\n[journal]\nstore = {journal:?}\n\n\

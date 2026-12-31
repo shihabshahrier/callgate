@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use callgate_journal::MAX_REJECTED_TOOL_CHARS;
+use callgate_mcp::HttpClient;
 use callgate_proto::text::redact_and_cut_chars;
 use callgate_proto::trace::SpanContext;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
@@ -140,7 +141,7 @@ impl std::fmt::Debug for Telemetry {
 
 struct Exporter {
     url: String,
-    client: reqwest::Client,
+    client: HttpClient,
     headers: reqwest::header::HeaderMap,
     secrets: Arc<LoadedSecrets>,
     runs: Mutex<HashMap<String, RunSpan>>,
@@ -233,6 +234,19 @@ fn escaped(text: &str) -> String {
     callgate_proto::text::escape_untrusted(text, false)
 }
 
+/// The exporter's HTTP client. It takes no proxy from the environment
+/// (`HTTP_PROXY`, `ALL_PROXY`, …): a proxy would get the spans and the
+/// headers, secrets among them, in the clear, where `check` allowed only
+/// loopback (finding 1 of the review of #252).
+pub(crate) fn http_client() -> Result<HttpClient, String> {
+    HttpClient::build(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+    })
+    .map_err(|error| format!("cannot set up the telemetry exporter: {error}"))
+}
+
 impl Telemetry {
     /// Telemetry off: nothing is exported and no `traceparent` is sent.
     pub(crate) fn off() -> Self {
@@ -273,15 +287,12 @@ impl Telemetry {
             reqwest::header::CONTENT_TYPE,
             reqwest::header::HeaderValue::from_static("application/x-protobuf"),
         );
-        // No proxy from the environment (`HTTP_PROXY`, `ALL_PROXY`, …): a
-        // proxy would get the spans and the headers, secrets among them, in
-        // the clear, where `check` allowed only loopback (finding 1 of the
-        // review of #252).
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .build()
-            .map_err(|error| format!("cannot set up the telemetry exporter: {error}"))?;
+        let client = http_client()?;
+        if let Some(why) = client.no_roots_for(endpoint) {
+            warn(&format!(
+                "telemetry: no span can be sent to the collector: {why}"
+            ));
+        }
         let exporter = Arc::new(Exporter {
             url: format!("{}/v1/traces", endpoint.trim_end_matches('/')),
             client,
@@ -523,6 +534,10 @@ impl Exporter {
 
     /// Sends `spans` in one export; whether the collector took them.
     async fn send(&self, spans: Vec<Span>) -> bool {
+        // Without CA roots no `https://` collector is reached (#475).
+        if self.client.no_roots_for(&self.url).is_some() {
+            return false;
+        }
         let request = ExportTraceServiceRequest {
             resource_spans: vec![ResourceSpans {
                 resource: Some(Resource {
@@ -548,6 +563,7 @@ impl Exporter {
         // set it (`check`).
         let sent = self
             .client
+            .client()
             .post(&self.url)
             .headers(self.headers.clone())
             .timeout(self.timeout)
@@ -608,9 +624,14 @@ impl Exporter {
         if full == 0 && failed == 0 {
             return;
         }
+        let why = self
+            .client
+            .no_roots_for(&self.url)
+            .map(|why| format!("; {why}"))
+            .unwrap_or_default();
         (self.warn)(&format!(
             "telemetry: dropped {} spans ({failed} export failed, {full} queue full): the \
-             collector did not take them, and at most {QUEUE_SPANS} wait to be sent",
+             collector did not take them, and at most {QUEUE_SPANS} wait to be sent{why}",
             full.saturating_add(failed),
         ));
         *warned = Some(now);

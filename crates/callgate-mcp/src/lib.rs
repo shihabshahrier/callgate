@@ -22,16 +22,19 @@ mod line;
 mod listing;
 mod probe;
 mod progress;
+mod roots;
 mod server;
 mod server_lists;
 mod sse;
 mod stderr;
+mod syntax;
 #[doc(hidden)]
 pub mod test_hooks;
 
 pub use connection::{Health, INHERITED_ENV, Revision, quietly};
 pub use dispatcher::{
-    Answer, Dispatcher, Listed, NOT_PASSED_ON, Page, TtlHint, inheritable, page_of,
+    Answer, CallError, Checking, Dispatcher, Listed, NOT_PASSED_ON, Page, Recheck, TtlHint,
+    inheritable, page_of,
 };
 pub use error::DispatchError;
 pub use finite::parsed_refusal;
@@ -65,6 +68,10 @@ pub use listing::{ListingLimits, MAX_MESSAGE_BYTES};
 #[doc(hidden)]
 pub use listing::{Over as ListingOver, Tally};
 pub use progress::{MAX_MESSAGE_CHARS, MAX_PER_SECOND, ProgressSink, Update};
+// How callgate makes every HTTP client of its own (#475): for the facade's
+// callback, exporter and `doctor`, not an interface for others.
+#[doc(hidden)]
+pub use roots::HttpClient;
 pub use server::{Configured, DEFAULT_CONCURRENCY, DEFAULT_TIMEOUT, ServerConfig};
 pub use server_lists::{Admission, Entry as ServerEntry, ServerLists, UrlEntry};
 #[doc(hidden)]
@@ -82,3 +89,13 @@ pub enum Peer {}
 
 impl callgate_proto::UntrustedParser<Peer> for rmcp::model::ServerJsonRpcMessage {}
 impl callgate_proto::UntrustedParser<Peer> for rmcp::model::ClientJsonRpcMessage {}
+
+/// The future `make` returns, on the heap, made in a frame of its own that
+/// is gone before it is first polled (#783). A caller that wrote
+/// `Box::pin(f())` would hold `f()`'s future in its own frame, which every
+/// poll of the caller takes in a debug build; this holds a pointer.
+/// `callgate::stack::boxed` is the same for the crates above this one.
+#[inline(never)]
+pub(crate) fn boxed<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make())
+}

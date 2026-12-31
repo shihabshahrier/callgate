@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use callgate_gate::{Call, Gate, Outcome, RunState};
+use callgate_gate::{Call, Gate, InForce, Outcome, RunState};
 use callgate_journal::{
     CallRecord, Entry, Journal, JournalConfig, MemoryStore, RunRecord, Store, StoreError,
 };
@@ -37,6 +37,19 @@ impl HeldStore {
 
 #[async_trait]
 impl Store for HeldStore {
+    /// It keeps no suspended runs.
+    async fn append_held(
+        &self,
+        _run_id: &str,
+        _entries: &[callgate_journal::Entry],
+        _results: &[callgate_journal::SealedResult],
+        _own: &callgate_journal::OwnRow,
+    ) -> Result<bool, callgate_journal::StoreError> {
+        Err(callgate_journal::StoreError::new(
+            "this store keeps no suspended runs",
+        ))
+    }
+
     async fn append(&self, entries: &[Entry]) -> Result<(), StoreError> {
         self.entered.notify_one();
         let _permit = self.gate.acquire().await.expect("semaphore");
@@ -79,7 +92,8 @@ async fn jrn_001_a_decision_is_stored_before_the_gate_returns() {
     let store = Arc::new(HeldStore::new());
     let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
     let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
-    let gate = Arc::new(Gate::new(policy, journal.clone()));
+    let in_force = InForce::of(policy);
+    let gate = Arc::new(Gate::new(journal.clone()));
 
     // The call record comes first (#58: call, decision, permit, dispatch, result).
     journal
@@ -89,6 +103,7 @@ async fn jrn_001_a_decision_is_stored_before_the_gate_returns() {
         let gate = gate.clone();
         async move {
             gate.check(
+                &in_force,
                 &Call::new("a.b", json!({})).sequence(1),
                 &RunState::new("run_1"),
             )
@@ -220,6 +235,19 @@ struct SlowStore {
 
 #[async_trait]
 impl Store for SlowStore {
+    /// It keeps no suspended runs.
+    async fn append_held(
+        &self,
+        _run_id: &str,
+        _entries: &[callgate_journal::Entry],
+        _results: &[callgate_journal::SealedResult],
+        _own: &callgate_journal::OwnRow,
+    ) -> Result<bool, callgate_journal::StoreError> {
+        Err(callgate_journal::StoreError::new(
+            "this store keeps no suspended runs",
+        ))
+    }
+
     async fn append(&self, entries: &[Entry]) -> Result<(), StoreError> {
         tokio::time::sleep(Duration::from_millis(1)).await;
         self.inner.append(entries).await

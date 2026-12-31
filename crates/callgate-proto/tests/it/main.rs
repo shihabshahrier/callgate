@@ -13,4 +13,5 @@ mod schema;
 mod strategies;
 mod text;
 mod tokens;
+mod value_depth;
 mod wire;

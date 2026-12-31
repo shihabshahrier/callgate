@@ -165,6 +165,7 @@ pub async fn checks(flag: Option<&Path>, cwd: &Path, timeout: Duration) -> Vec<C
     checks.push(sandbox);
     match config {
         Config::Loaded { loaded } => {
+            warn_no_roots(&mut checks[0], &unreachable_without_roots(&loaded));
             // What the journal's store says; one of a newer format is not
             // read (#531).
             match store_newer(&loaded).await {
@@ -197,6 +198,63 @@ pub async fn checks(flag: Option<&Path>, cwd: &Path, timeout: Duration) -> Vec<C
         }
     }
     checks
+}
+
+/// The callback and the collector of `loaded` that `serve` could not reach,
+/// each with why: they are `https://` and the machine has no CA roots (#475).
+/// Each client is made as `serve` makes it; no request is sent. The servers
+/// check says the same of the servers.
+fn unreachable_without_roots(loaded: &Loaded) -> Vec<(&'static str, String)> {
+    let callback = loaded
+        .approvals
+        .callback
+        .as_ref()
+        .filter(|_| loaded.approvals.channels.iter().any(|c| c == "callback"))
+        .map(|callback| {
+            (
+                "the approval callback ([approvals.callback] url)",
+                callback.url.as_str(),
+                crate::approvals::Callback::http_client(),
+            )
+        });
+    #[cfg(feature = "telemetry")]
+    let collector = loaded.telemetry.as_ref().map(|telemetry| {
+        (
+            "the collector ([telemetry] otlp_endpoint)",
+            telemetry.endpoint.as_str(),
+            crate::telemetry::http_client(),
+        )
+    });
+    #[cfg(not(feature = "telemetry"))]
+    let collector = None;
+    callback
+        .into_iter()
+        .chain(collector)
+        .filter_map(|(what, url, client)| Some((what, client.ok()?.no_roots_for(url)?.to_owned())))
+        .collect()
+}
+
+/// Warns on `check`, the config check, of each of `unreachable`: `serve`
+/// starts, and nothing reaches them.
+fn warn_no_roots(check: &mut Check, unreachable: &[(&'static str, String)]) {
+    if unreachable.is_empty() {
+        return;
+    }
+    for (what, why) in unreachable {
+        let _ = write!(check.message, "; {what} cannot be reached: {why}");
+    }
+    if check.status == Status::Ok {
+        check.status = Status::Warn;
+    }
+    let fix = "give callgate a CA bundle, then restart `serve`";
+    check.fix = Some(match check.fix.take() {
+        Some(earlier) => format!("{earlier}; {fix}"),
+        None => fix.to_owned(),
+    });
+    if let Value::Object(details) = &mut check.details {
+        let names: Vec<&str> = unreachable.iter().map(|(what, _)| *what).collect();
+        details.insert("no_ca_roots".into(), json!(names));
+    }
 }
 
 /// Notes on `checks`, the config and sandbox checks, what the journal's
@@ -1419,6 +1477,53 @@ const SECRET_IN_DEFINITION_FIX: &str = ". A tool whose definition holds a loaded
 /// architect's ruling 8110163100).
 const MOST_NOT_PASSED_ON_NAMED: usize = 5;
 
+/// `doctor`'s entry for server `name`, which failed with `error`, said as
+/// `doctor` says it; with `unreadable_lines` when callgate could not read
+/// that many of the lines it wrote (#453; point 3 of the architect's
+/// 8245698866 on #782).
+fn failed_report(name: &str, error: &str, unreadable_lines: u64) -> Value {
+    let mut report = json!({"name": name, "status": "fail", "error": error});
+    if unreadable_lines > 0 {
+        report["unreadable_lines"] = json!(unreadable_lines);
+    }
+    report
+}
+
+/// The note on the servers that wrote lines callgate could not read, with
+/// how many each, while `doctor` started and listed them (#453, the
+/// architect's ruling 8244720795): such a line is dropped, so the server
+/// still works and its status stays `ok`. At most
+/// [`MOST_NOT_PASSED_ON_NAMED`] are named, then how many more.
+fn unreadable_note(unreadable: &[(String, u64)]) -> Option<String> {
+    if unreadable.is_empty() {
+        return None;
+    }
+    let mut named: Vec<String> = unreadable
+        .iter()
+        .take(MOST_NOT_PASSED_ON_NAMED)
+        .map(|(name, lines)| {
+            let lines = usize::try_from(*lines).unwrap_or(usize::MAX);
+            format!("`{name}` wrote {}", count(lines, "line"))
+        })
+        .collect();
+    let rest = unreadable.len().saturating_sub(MOST_NOT_PASSED_ON_NAMED);
+    if rest > 0 {
+        named.push(format!(
+            "{rest} more {} such lines",
+            if rest == 1 {
+                "server wrote"
+            } else {
+                "servers wrote"
+            }
+        ));
+    }
+    Some(format!(
+        "{} callgate could not read (not JSON, cut short, or a byte that is not UTF-8), and \
+         dropped",
+        named.join(", ")
+    ))
+}
+
 /// What the `servers` check says of the servers that declare resources,
 /// prompts or completions, which callgate does not pass on (#381, the
 /// architect's ruling 8110163100): one sentence a server, in `declaring`'s
@@ -1536,6 +1641,9 @@ async fn servers_check(
     let mut held_secret = false;
     // #381: the servers that declare what callgate does not pass on.
     let mut declaring: Vec<(String, Vec<&'static str>)> = Vec::new();
+    // #453: the servers that wrote lines callgate could not read, with how
+    // many.
+    let mut unreadable: Vec<(String, u64)> = Vec::new();
     for name in &names {
         match answers.remove(name) {
             Some(Ok(Ok(answer))) => {
@@ -1592,17 +1700,22 @@ async fn servers_check(
                 if !answer.not_passed_on.is_empty() {
                     declaring.push((name.clone(), answer.not_passed_on.clone()));
                 }
+                if answer.unreadable_lines > 0 {
+                    unreadable.push((name.clone(), answer.unreadable_lines));
+                }
                 reports.push(json!({
                     "name": name, "status": "ok", "revision": revision,
                     "tools": answer.tools, "round_trip_ms": millis(answer.round_trip),
                     "quarantined": held, "listed_on_every_request": every_request,
                     "not_passed_on": answer.not_passed_on,
+                    "unreadable_lines": answer.unreadable_lines,
                 }));
             }
             Some(Ok(Err(error))) => {
+                let lines = error.unreadable_lines();
                 let error = said(&error.to_string());
                 failed.push(format!("{name}: {error}"));
-                reports.push(json!({"name": name, "status": "fail", "error": error}));
+                reports.push(failed_report(name, &error, lines));
             }
             Some(Err(_)) | None => {
                 let error = format!("no answer within {}", took(timeout * 2));
@@ -1615,9 +1728,11 @@ async fn servers_check(
         reports.push(json!({"name": name, "status": "excluded", "reason": reason}));
     }
     let details = json!({"servers": reports, "timeout_ms": millis(timeout)});
-    let note = not_passed_on_note(&declaring)
+    let note = [not_passed_on_note(&declaring), unreadable_note(&unreadable)]
+        .into_iter()
+        .flatten()
         .map(|note| format!("; {note}"))
-        .unwrap_or_default();
+        .collect::<String>();
     let excluded_text = excluded
         .iter()
         .map(|(name, reason)| format!("`{name}` ({reason})"))
@@ -2835,5 +2950,55 @@ mod tests {
             .json();
         assert_eq!(warn["fix"], "narrow it");
         assert_eq!(Status::Skip.as_str(), "skip");
+    }
+
+    /// #453, rule 8 of the architect's 8244720795: `doctor`'s `servers` line
+    /// names each server that wrote lines callgate could not read, with its
+    /// count, as a note: at most five, then how many more. None when no
+    /// server did.
+    #[test]
+    fn tru_002_doctor_notes_the_servers_that_wrote_unreadable_lines() {
+        assert_eq!(unreadable_note(&[]), None);
+        assert_eq!(
+            unreadable_note(&[("svc".into(), 1)]).as_deref(),
+            Some(
+                "`svc` wrote 1 line callgate could not read (not JSON, cut short, or a byte that \
+                 is not UTF-8), and dropped"
+            )
+        );
+        assert_eq!(
+            unreadable_note(&[("a".into(), 2), ("b".into(), 30)]).as_deref(),
+            Some(
+                "`a` wrote 2 lines, `b` wrote 30 lines callgate could not read (not JSON, cut \
+                 short, or a byte that is not UTF-8), and dropped"
+            )
+        );
+        let six: Vec<(String, u64)> = ["a", "b", "c", "d", "e", "f"]
+            .iter()
+            .map(|name| ((*name).to_owned(), 1))
+            .collect();
+        let note = unreadable_note(&six).expect("a note");
+        assert!(
+            note.contains("`e` wrote 1 line, 1 more server wrote such lines"),
+            "{note}"
+        );
+        assert!(!note.contains("`f`"), "{note}");
+    }
+
+    /// #453, point 3 of the architect's 8245698866 on #782: `doctor`'s entry
+    /// for a server that failed carries `unreadable_lines` when callgate
+    /// could not read some of the lines it wrote, as an answered server's
+    /// does; otherwise it is as it was.
+    #[test]
+    fn tru_002_doctor_gives_a_failed_servers_unreadable_lines() {
+        assert_eq!(
+            failed_report("svc", "it did not answer within 3 s", 0),
+            json!({"name": "svc", "status": "fail", "error": "it did not answer within 3 s"})
+        );
+        assert_eq!(
+            failed_report("svc", "it did not answer within 3 s", 2),
+            json!({"name": "svc", "status": "fail", "error": "it did not answer within 3 s",
+                   "unreadable_lines": 2})
+        );
     }
 }

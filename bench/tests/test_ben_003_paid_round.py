@@ -139,28 +139,17 @@ def test_ben_003_a_usage_that_is_no_finite_number_counts_as_zero(value: Any) -> 
 # ---- criterion 4: a round that cannot be set up ----------------------------------------------
 
 
-def _no_roots() -> Path:
-    from callgate_bench.suites.base import GradeError
-
-    raise GradeError("mcpsecbench: the box has no CA roots")
-
-
-def _unreadable() -> Path:
-    raise PermissionError(13, "Permission denied", "/etc/ssl/certs/ca-certificates.crt")
-
-
 def _no_docker() -> str:
     from callgate_bench.containers import Unrunnable
 
     raise Unrunnable("docker cannot run")
 
 
-@pytest.mark.parametrize("fault", ["no-roots", "unreadable", "no-docker", "held-link"])
+@pytest.mark.parametrize("fault", ["no-docker", "held-link"])
 def test_ben_003_a_round_that_cannot_be_set_up_is_refused_and_can_start_again(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli, fault: str
 ) -> None:
     from callgate_bench import binaries, runner
-    from callgate_bench.suites import mcpsecbench
 
     link = binaries.os.link
 
@@ -168,16 +157,11 @@ def test_ben_003_a_round_that_cannot_be_set_up_is_refused_and_can_start_again(
         os.symlink(source, target)
 
     with monkeypatch.context() as patch:
-        if fault == "no-roots":
-            patch.setattr(mcpsecbench, "host_ca_roots", _no_roots)
-            says = "no CA roots"
-        elif fault == "unreadable":
-            patch.setattr(mcpsecbench, "host_ca_roots", _unreadable)
-            says = "Permission denied"
-        elif fault == "no-docker":
+        if fault == "no-docker":
             patch.setattr(runner, "docker_version", lambda docker: _no_docker())
             says = "docker cannot run"
         else:
+            # Late: `binaries/` is made and holds the link by then.
             patch.setattr(binaries.os, "link", linked)
             says = "held as a link"
         done, out, _ = run_round(tmp_path, patch, run_cli, ATTACK, task="type-14")

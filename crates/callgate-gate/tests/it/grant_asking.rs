@@ -57,11 +57,11 @@ async fn both(
     call: &Call,
     grants: Vec<LiveGrant>,
 ) -> (Option<Vec<String>>, Result<String, Vec<String>>) {
-    let (gate, log) = gate(rules());
+    let (gate, in_force, log) = gate(rules());
     let gate = gate.approvals(true);
     let run = RunState::new("run_1").grants(grants);
-    let asking = gate.asking(call, &run).await;
-    let checked = match gate.check(call, &run).await {
+    let asking = gate.asking(&in_force, call, &run).await;
+    let checked = match gate.check(&in_force, call, &run).await {
         Outcome::Allowed(_) => {
             let records = log.records();
             let decision = records.last().expect("a decision");

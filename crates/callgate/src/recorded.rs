@@ -800,7 +800,7 @@ fn diverged(run_id: &str, seq: u64, tool: &str) -> ModelError {
 mod tests {
     use std::sync::Arc;
 
-    use callgate_gate::{Call, Gate, Outcome, RunState, args_hash, canonical_json};
+    use callgate_gate::{Call, Gate, InForce, Outcome, RunState, args_hash, canonical_json};
     use callgate_journal::{
         CallRecord, CallStatus, JournalConfig, MemoryStore, RejectedCall, ResultKey, RunRecord,
         idempotency_key,
@@ -832,8 +832,13 @@ mod tests {
     }
 
     fn allowing(journal: &Arc<Journal>) -> Gate {
+        Gate::new(journal.clone())
+    }
+
+    /// The policy an [`allowing`] gate decides under: every call allowed.
+    fn all() -> InForce {
         let policy = Policy::new(vec![Rule::new("all", Verdict::Allow)]).expect("policy");
-        Gate::new(policy, journal.clone())
+        InForce::of(policy)
     }
 
     /// Call `seq` to `tool` with `arguments`, journaled and allowed; its
@@ -850,8 +855,13 @@ mod tests {
             .call(CallRecord::new(RUN, seq, tool, arguments.clone()))
             .await;
         let state = RunState::new(RUN).calls(seq - 1);
+        let in_force = all();
         let decided = gate
-            .check(&Call::new(tool, arguments.clone()).sequence(seq), &state)
+            .check(
+                &in_force,
+                &Call::new(tool, arguments.clone()).sequence(seq),
+                &state,
+            )
             .await;
         assert!(matches!(decided, Outcome::Allowed(_)));
         if let Some(outcome) = outcome {
@@ -1288,8 +1298,13 @@ mod tests {
             .readmit(CallRecord::new(RUN, 1, TOOL, args.clone()))
             .await;
         let state = RunState::new(RUN);
+        let in_force = all();
         let decided = gate
-            .check(&Call::new(TOOL, args.clone()).sequence(1), &state)
+            .check(
+                &in_force,
+                &Call::new(TOOL, args.clone()).sequence(1),
+                &state,
+            )
             .await;
         assert!(matches!(decided, Outcome::Allowed(_)), "{decided:?}");
         let served = recorded(&journal)
@@ -1353,7 +1368,8 @@ mod tests {
             Rule::new("first", Verdict::Allow).when("run.calls < 1"),
         ])
         .expect("policy");
-        let gate = Gate::new(policy, journal.clone());
+        let in_force = InForce::of(policy);
+        let gate = Gate::new(journal.clone());
         let args = json!({"owner": "acme"});
         for seq in [1, 2] {
             journal
@@ -1363,6 +1379,7 @@ mod tests {
         // #2 is decided first, with one call before it: denied. Then #1.
         let second = gate
             .check(
+                &in_force,
                 &Call::new(TOOL, args.clone()).sequence(2),
                 &RunState::new(RUN).calls(1),
             )
@@ -1370,6 +1387,7 @@ mod tests {
         assert!(matches!(second, Outcome::Denied(_)), "{second:?}");
         let first = gate
             .check(
+                &in_force,
                 &Call::new(TOOL, args.clone()).sequence(1),
                 &RunState::new(RUN).calls(0),
             )
@@ -1484,6 +1502,19 @@ mod tests {
 
     #[async_trait::async_trait]
     impl callgate_journal::Store for Tampered {
+        /// It keeps no suspended runs.
+        async fn append_held(
+            &self,
+            _run_id: &str,
+            _entries: &[callgate_journal::Entry],
+            _results: &[callgate_journal::SealedResult],
+            _own: &callgate_journal::OwnRow,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            Err(callgate_journal::StoreError::new(
+                "this store keeps no suspended runs",
+            ))
+        }
+
         async fn append(
             &self,
             entries: &[callgate_journal::Entry],
@@ -1808,13 +1839,12 @@ mod tests {
         journal
             .call(CallRecord::new(RUN, 3, "repo.refund", args.clone()))
             .await;
-        let asking = Gate::new(
-            Policy::new(vec![Rule::new("refunds", Verdict::Ask)]).expect("policy"),
-            journal.clone(),
-        )
-        .approvals(true);
+        let in_force =
+            InForce::of(Policy::new(vec![Rule::new("refunds", Verdict::Ask)]).expect("policy"));
+        let asking = Gate::new(journal.clone()).approvals(true);
         let decided = asking
             .check(
+                &in_force,
                 &Call::new("repo.refund", args.clone()).sequence(3),
                 &RunState::new(RUN).calls(2),
             )

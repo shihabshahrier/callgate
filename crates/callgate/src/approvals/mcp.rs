@@ -76,7 +76,8 @@ use tokio::task::JoinHandle;
 #[cfg(test)]
 use super::answer::CONVERSATION_TTL;
 use super::answer::{
-    AnswerForm, MAX_ANSWER_BYTES, Scope, Verdict, item_numbers, offer, offered_scopes,
+    AnswerForm, AnswerRefused, CheckRefusal, MAX_ANSWER_BYTES, Scope, Verdict, item_numbers, offer,
+    offered_scopes,
 };
 use super::ask::Approver;
 use super::{Answer, AnswerError, Found};
@@ -1258,105 +1259,177 @@ impl Approver {
     /// when its session ends before it answers. Neither is recorded while
     /// `serve` itself is stopping. Each ask records at most one failure:
     /// this task takes one branch.
+    ///
+    /// An `accept` that callgate read and refused (APP-005, #676) is asked
+    /// once more ([`ASKS_AGAIN`]), with the reason first
+    /// ([`elicitation_again`]), while the call still waits and the request is
+    /// pending; the second answer goes through the same judge, read alone.
+    /// A `decline`, a `cancel`, an answer callgate did not read, or a second
+    /// ask that cannot be sent, is not asked again (bounds 1 to 6 of
+    /// 8242063261).
     pub(crate) async fn elicit(
         self: Arc<Self>,
         peer: rmcp::Peer<rmcp::RoleServer>,
         row: ApprovalRow,
         decided: Arc<tokio::sync::Notify>,
-        ended: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
+        mut ended: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
     ) {
-        let Ok(params) = serde_json::from_value(elicitation(&row)) else {
-            return;
-        };
-        let request = rmcp::model::ServerRequest::ElicitRequest(rmcp::model::Request::new(params));
-        let mut handle = match peer
-            .send_cancellable_request(request, rmcp::service::PeerRequestOptions::no_options())
-            .await
-        {
-            Ok(handle) => handle,
-            Err(error) => {
-                tracing::warn!(approval_id = %row.approval_id, error = %error, "a client was not asked");
-                self.failed(&row.approval_id, NOT_ASKED).await;
+        let mut reason = None;
+        for asked in 0..=ASKS_AGAIN {
+            let shown = match reason {
+                None => elicitation(&row),
+                Some(reason) => elicitation_again(&row, reason),
+            };
+            let Ok(params) = serde_json::from_value(shown) else {
                 return;
-            }
-        };
-        tokio::select! {
-            biased;
-            () = decided.notified() => {
-                let reason = Some("the approval request was decided".to_owned());
-                if let Err(error) = handle.cancel(reason).await {
-                    tracing::warn!(approval_id = %row.approval_id, error = %error, "a client's dialog was not cancelled");
+            };
+            let request =
+                rmcp::model::ServerRequest::ElicitRequest(rmcp::model::Request::new(params));
+            let mut handle = match peer
+                .send_cancellable_request(request, rmcp::service::PeerRequestOptions::no_options())
+                .await
+            {
+                Ok(handle) => handle,
+                Err(error) => {
+                    tracing::warn!(approval_id = %row.approval_id, error = %error, "a client was not asked");
+                    self.failed(&row.approval_id, NOT_ASKED).await;
+                    return;
                 }
-            }
-            answered = &mut handle.rx => {
-                // Every way the answer can fail the request is recorded
-                // (#350); an elicitation result that `take` refuses is
-                // recorded there.
-                if let Some(error) = answered_failure(&answered, self.engine().stopping()) {
-                    self.failed(&row.approval_id, error).await;
+            };
+            let refused = tokio::select! {
+                biased;
+                () = decided.notified() => {
+                    let reason = Some("the approval request was decided".to_owned());
+                    if let Err(error) = handle.cancel(reason).await {
+                        tracing::warn!(approval_id = %row.approval_id, error = %error, "a client's dialog was not cancelled");
+                    }
+                    return;
                 }
-                match answered {
-                    Ok(Ok(rmcp::model::ClientResult::ElicitResult(result))) => {
-                        let response = serde_json::to_value(&result).unwrap_or(Value::Null);
-                        if let Err(refused) = self.take(&row.approval_id, Some(&response)).await {
-                            tracing::warn!(approval_id = %row.approval_id, refused = ?refused.structured_content, "a client's answer was refused");
+                answered = &mut handle.rx => {
+                    // Every way the answer can fail the request is recorded
+                    // (#350); an elicitation result that `take` refuses is
+                    // recorded there.
+                    if let Some(error) = answered_failure(&answered, self.engine().stopping()) {
+                        self.failed(&row.approval_id, error).await;
+                    }
+                    match answered {
+                        Ok(Ok(rmcp::model::ClientResult::ElicitResult(result))) => {
+                            let response = serde_json::to_value(&result).unwrap_or(Value::Null);
+                            match self.taken(&row.approval_id, Some(&response)).await {
+                                Ok(_) => None,
+                                Err(refused) => {
+                                    let (refused, reason) = *refused;
+                                    tracing::warn!(approval_id = %row.approval_id, refused = ?refused.structured_content, "a client's answer was refused");
+                                    reason
+                                }
+                            }
+                        }
+                        Ok(Ok(_)) => {
+                            tracing::warn!(approval_id = %row.approval_id, "a client answered an elicitation with another result");
+                            None
+                        }
+                        // F7 of the review of #339: callgate refused the client's
+                        // answer (it repeated a key, or nested too deep) and read
+                        // nothing of it, so nothing was approved (finding 3 of the
+                        // re-review).
+                        Ok(Err(error)) if callgate_mcp::is_refused_answer(&error) => {
+                            tracing::warn!(approval_id = %row.approval_id, "a client's answer was refused: it repeats a key in one of its objects, has a key serde_json keeps for itself, or nests too deep, so callgate did not read it and nothing was approved");
+                            None
+                        }
+                        Ok(Err(error)) => {
+                            tracing::warn!(approval_id = %row.approval_id, error = %error, "a client answered the elicitation with an error");
+                            None
+                        }
+                        Err(_) => {
+                            tracing::warn!(approval_id = %row.approval_id, "a client went away before it answered");
+                            None
                         }
                     }
-                    Ok(Ok(_)) => {
-                        tracing::warn!(approval_id = %row.approval_id, "a client answered an elicitation with another result");
-                    }
-                    // F7 of the review of #339: callgate refused the client's
-                    // answer (it repeated a key, or nested too deep) and read
-                    // nothing of it, so nothing was approved (finding 3 of the
-                    // re-review).
-                    Ok(Err(error)) if callgate_mcp::is_refused_answer(&error) => {
-                        tracing::warn!(approval_id = %row.approval_id, "a client's answer was refused: it repeats a key in one of its objects, has a key serde_json keeps for itself, or nests too deep, so callgate did not read it and nothing was approved");
-                    }
-                    Ok(Err(error)) => {
-                        tracing::warn!(approval_id = %row.approval_id, error = %error, "a client answered the elicitation with an error");
-                    }
-                    Err(_) => {
-                        tracing::warn!(approval_id = %row.approval_id, "a client went away before it answered");
-                    }
                 }
-            }
-            // The call that asked ended for its client while its request
-            // was pending: the client cancelled it, or its session ended.
-            // A call that answered notifies `decided` before rmcp ends it,
-            // which `biased` takes first. The store counts the failure only
-            // while the request is pending.
-            () = async {
-                match ended {
-                    Some(ended) => ended.await,
-                    None => std::future::pending().await,
+                // The call that asked ended for its client while its request
+                // was pending: the client cancelled it, or its session ended.
+                // A call that answered notifies `decided` before rmcp ends it,
+                // which `biased` takes first. The store counts the failure only
+                // while the request is pending.
+                () = async {
+                    match ended.as_mut() {
+                        Some(ended) => ended.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    tracing::warn!(approval_id = %row.approval_id, "a client's call ended before it answered");
+                    if let Some(error) = ended_failure(self.engine().stopping()) {
+                        self.failed(&row.approval_id, error).await;
+                    }
+                    let reason = Some("the call that asked ended".to_owned());
+                    if let Err(error) = handle.cancel(reason).await {
+                        tracing::debug!(approval_id = %row.approval_id, error = %error, "a client's dialog was not cancelled");
+                    }
+                    return;
                 }
-            } => {
-                tracing::warn!(approval_id = %row.approval_id, "a client's call ended before it answered");
-                if let Some(error) = ended_failure(self.engine().stopping()) {
-                    self.failed(&row.approval_id, error).await;
-                }
-                let reason = Some("the call that asked ended".to_owned());
-                if let Err(error) = handle.cancel(reason).await {
-                    tracing::debug!(approval_id = %row.approval_id, error = %error, "a client's dialog was not cancelled");
-                }
+            };
+            match self
+                .again(&row.approval_id, refused, asked, &decided, &mut ended)
+                .await
+            {
+                Some(refused) => reason = Some(refused),
+                None => return,
             }
         }
+    }
+
+    /// The reason to ask once more with, after the ask numbered `asked` (from
+    /// 0) of request `approval_id` was answered and `refused` was why, if
+    /// any: only for an answer from the form that callgate read and refused
+    /// (`refused` is `None` for every other end), at most [`ASKS_AGAIN`]
+    /// times, while the call still waits ([`waits`]) and the request is
+    /// pending ([`still_pending`](Self::still_pending)).
+    async fn again(
+        &self,
+        approval_id: &str,
+        refused: Option<Reason>,
+        asked: usize,
+        decided: &tokio::sync::Notify,
+        ended: &mut Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
+    ) -> Option<Reason> {
+        let refused = refused?;
+        (asked < ASKS_AGAIN && waits(decided, ended).await && self.still_pending(approval_id).await)
+            .then_some(refused)
+    }
+
+    /// Whether request `approval_id` is pending and not past its expiry, so
+    /// a 2025-era client whose answer was refused may be asked once more
+    /// (bound 5 of 8242063261). One another channel decided is not asked
+    /// about again, even before the call's wait has seen the decision.
+    async fn still_pending(&self, approval_id: &str) -> bool {
+        let engine = self.engine();
+        engine.to_answer(approval_id, engine.now_ms()).await.is_ok()
     }
 
     /// Takes `response`, the client's answer to the `approval` input
     /// request, for request `id`: what became of it, or the refusal to
     /// return.
     async fn take(&self, id: &str, response: Option<&Value>) -> Result<Took, CallToolResult> {
+        self.taken(id, response).await.map_err(|refused| refused.0)
+    }
+
+    /// [`take`](Self::take), with the reason when the refusal is of an
+    /// answer from the form that callgate read (APP-005, #676).
+    async fn taken(
+        &self,
+        id: &str,
+        response: Option<&Value>,
+    ) -> Result<Took, Box<(CallToolResult, Option<Reason>)>> {
         match self.judge(id, response).await {
             Ok(took) => Ok(took),
             Err(Refused(refused)) => {
-                let (refused, invalid) = *refused;
+                let (refused, invalid, reason) = *refused;
                 // Refused: the `mcp` channel failed for this request (APP-005,
                 // #350), unless the engine journaled it as `approval_invalid`.
                 if !invalid {
                     self.failed(id, ANSWER_REFUSED).await;
                 }
-                Err(refused)
+                Err(Box::new((refused, reason)))
             }
         }
     }
@@ -1418,10 +1491,9 @@ impl Approver {
                     .get("content")
                     .and_then(Value::as_object)
                     .ok_or_else(|| refused(refusal("an accepted answer has no content"), false))?;
-                let form =
-                    form(&row, content).map_err(|message| refused(refusal(&message), false))?;
+                let form = read_form(&row, content).map_err(|why| refused_form(id, why))?;
                 form.check(&row, engine.grant_cap())
-                    .map_err(|why| refused(refusal(why.message()), false))?;
+                    .map_err(|why| refused_form(id, FormRefused::of_check(&why)))?;
                 match form.verdict {
                     Verdict::Approve(grants) => (Answer::Approve, grants),
                     Verdict::Deny => (Answer::Deny, Vec::new()),
@@ -1760,13 +1832,61 @@ pub(super) fn elicitation(row: &ApprovalRow) -> Value {
     json!({"message": row.text, "requestedSchema": requested_schema(row)})
 }
 
+/// How many more times a 2025-era client is asked after an answer from the
+/// form that callgate read and refused (APP-005, #676; bound 2 of
+/// 8242063261): a constant, not a setting.
+const ASKS_AGAIN: usize = 1;
+
+/// The elicitation that asks once more after `reason`: the first one's, its
+/// message with one line before it, callgate's own fixed text, which holds
+/// no part of the refused answer (bound 1 of 8242063261).
+pub(super) fn elicitation_again(row: &ApprovalRow, reason: Reason) -> Value {
+    let mut shown = elicitation(row);
+    shown["message"] = Value::String(format!("{}\n\n{}", again_line(reason), row.text));
+    shown
+}
+
+/// The line a second ask begins with, for `reason`.
+pub(super) fn again_line(reason: Reason) -> String {
+    format!(
+        "callgate could not take the answer: {}. Answer again.",
+        reason.text()
+    )
+}
+
+/// Whether the call that asked still waits: neither `decided` (the wait has
+/// ended) nor `ended` (the call has ended for its client) has come. Looked
+/// at once, without waiting; a wait that has ended stays ended.
+async fn waits(
+    decided: &tokio::sync::Notify,
+    ended: &mut Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
+) -> bool {
+    tokio::select! {
+        biased;
+        () = decided.notified() => {
+            decided.notify_one();
+            false
+        }
+        () = async {
+            match ended.as_mut() {
+                Some(ended) => ended.await,
+                None => std::future::pending().await,
+            }
+        } => {
+            *ended = None;
+            false
+        }
+        () = std::future::ready(()) => true,
+    }
+}
+
 /// The answer form, flat, as MCP allows an elicitation schema (ruling 2
 /// on #217, the tester's proposal of 2026-11-10): `answer`, required, one
 /// of `approve`, `deny` and `grant`; for a grant, `scope` (of `run` and
 /// `conversation`, those an item offers) and `expires`.
 ///
-/// - A request of one item: a boolean per offered constraint, true by
-///   default, to keep it.
+/// - A call's request of one item: a boolean per offered constraint, true
+///   by default, to keep it. A plan's request has none (#779).
 /// - A request of several items, a plan's (a batch's calls each ask a
 ///   request of their own) (G4 of the review of
 ///   `8d148ea7` on #289): `items`, the numbers of the items to grant as the
@@ -1840,10 +1960,16 @@ fn form_scopes(row: &ApprovalRow) -> Vec<&'static str> {
         .collect()
 }
 
-/// The constraints the flat form offers to keep or drop: those of a
-/// request of one item whose key is a plain word. A request of several
-/// items grants each item's whole offer ([`FORM_ITEMS`]).
+/// The constraints the flat form offers to keep or drop: those of a call's
+/// request, of one item, whose key is a plain word. A plan's request, of
+/// one item or several, and a request of several items grant each item's
+/// whole offer ([`FORM_ITEMS`]; #779).
 fn form_offer(row: &ApprovalRow) -> Vec<(String, Value)> {
+    // A plan's item takes its whole offer or none (#779, ruled in
+    // 8244976984): only a call's request has boxes.
+    if row.kind != "call" {
+        return Vec::new();
+    }
     let [item] = row.items.as_slice() else {
         return Vec::new();
     };
@@ -1860,12 +1986,155 @@ fn form_offer(row: &ApprovalRow) -> Vec<(String, Value)> {
         .collect()
 }
 
+/// Why an answer from the form was refused (APP-005, #676), from a closed
+/// list (bound 1 of 8242063261): each a fixed text of callgate's own. A
+/// text may name a key of the form, never a value that was sent. A 2025-era
+/// client asked once more is told it first ([`elicitation_again`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Reason {
+    /// A key the form does not have.
+    UnknownKey,
+    /// `answer`, `scope`, `expires` or `items` with a value that is not a
+    /// string (8246764231).
+    NotText,
+    /// A `keep.` key whose value is not a boolean.
+    KeepNotBoolean,
+    /// `answer` is none of the three.
+    NotAnAnswer,
+    /// `grant` on a request that offers none.
+    NoGrant,
+    /// A `scope` the form does not offer.
+    ScopeNotOffered,
+    /// A typed `expires` or `items` with `approve` or `deny`.
+    ForAGrant,
+    /// A grant on a request of several items, with no `items`.
+    ItemsNeeded,
+    /// `items` that are not the numbers of items that offer a grant.
+    ItemsNotOffered,
+    /// A grant's `expires` that is not a duration.
+    NotADuration,
+    /// A grant's `expires` longer than its scope allows (`form.check`).
+    PastCap,
+    /// Every other refusal: shared, and names no cause (8245363604). Each
+    /// is one a form's content is not known to reach; when one is given, a
+    /// `warn` line names its kind.
+    NotTaken,
+}
+
+impl Reason {
+    /// Every reason, in the order of the list.
+    #[cfg(test)]
+    pub(super) const ALL: [Reason; 12] = [
+        Reason::UnknownKey,
+        Reason::NotText,
+        Reason::KeepNotBoolean,
+        Reason::NotAnAnswer,
+        Reason::NoGrant,
+        Reason::ScopeNotOffered,
+        Reason::ForAGrant,
+        Reason::ItemsNeeded,
+        Reason::ItemsNotOffered,
+        Reason::NotADuration,
+        Reason::PastCap,
+        Reason::NotTaken,
+    ];
+
+    /// Its text.
+    pub(super) fn text(self) -> &'static str {
+        match self {
+            Reason::UnknownKey => "the answer has a key the form does not have",
+            Reason::NotText => "the value of `answer`, `scope`, `expires` or `items` is not text",
+            Reason::KeepNotBoolean => "a `keep.` key is not a boolean",
+            Reason::NotAnAnswer => "`answer` is not one of approve, deny and grant",
+            Reason::NoGrant => "this request offers no grant: answer approve or deny",
+            Reason::ScopeNotOffered => "`scope` is not one the form offers",
+            Reason::ForAGrant => {
+                "`expires` and `items` are for a grant: leave them empty to approve or deny"
+            }
+            Reason::ItemsNeeded => {
+                "a grant on a request of several items names them in `items`, as the message \
+                 labels them, such as 2,5"
+            }
+            Reason::ItemsNotOffered => {
+                "`items` is not the numbers of items that offer a grant, as the message labels \
+                 them, such as 2,5"
+            }
+            Reason::NotADuration => "a grant's `expires` is not a duration, such as 30m or 2h",
+            Reason::PastCap => "`expires` is longer than the grant's `scope` allows",
+            Reason::NotTaken => "callgate cannot take this answer",
+        }
+    }
+
+    /// The reason for a refusal of `form.check`, by its kind: its own for a
+    /// kind a form's content reaches through `judge` (a row holds each), the
+    /// shared one for every other.
+    fn of_check(kind: CheckRefusal) -> Reason {
+        match kind {
+            CheckRefusal::PastCap => Reason::PastCap,
+            CheckRefusal::NotTheRequest
+            | CheckRefusal::ItemTwice
+            | CheckRefusal::NoSuchItem
+            | CheckRefusal::DidNotAsk
+            | CheckRefusal::OffersNoGrant
+            | CheckRefusal::ScopeNotOffered
+            | CheckRefusal::ConstraintsNotOffered => Reason::NotTaken,
+        }
+    }
+}
+
+/// An answer from the form, refused: why, from the closed list, and the
+/// message `invalid_answer` gives a 2026-07-28 client.
+#[derive(Debug)]
+pub(super) struct FormRefused {
+    pub(super) reason: Reason,
+    pub(super) message: String,
+    /// For the shared reason, the fixed name of the refusal it covers.
+    pub(super) shared: Option<&'static str>,
+}
+
+impl From<Reason> for FormRefused {
+    fn from(reason: Reason) -> FormRefused {
+        FormRefused {
+            reason,
+            message: reason.text().to_owned(),
+            shared: None,
+        }
+    }
+}
+
+impl FormRefused {
+    /// A refusal of `form.check`, as its kind says.
+    fn of_check(refused: &AnswerRefused) -> FormRefused {
+        let (reason, shared) = match refused.check_refusal() {
+            Some(kind) => match Reason::of_check(kind) {
+                Reason::NotTaken => (Reason::NotTaken, Some(kind.name())),
+                own => (own, None),
+            },
+            None => (Reason::NotTaken, Some("unnamed")),
+        };
+        FormRefused {
+            reason,
+            message: refused.message().to_owned(),
+            shared,
+        }
+    }
+}
+
 /// `content`, the flat form's answer, as the answer it is: only the form's
 /// keys, each of its type. A grant keeps every constraint offered, and drops
 /// only one the form shows and the person unticked: a constraint the form
 /// cannot show stays in, so no grant made through it is broader than what
 /// was offered and shown (finding 2 of the review of #273).
-fn form(row: &ApprovalRow, content: &Map<String, Value>) -> Result<AnswerForm, String> {
+///
+/// A field left alone is one sent as the empty string (APP-005, #676; the
+/// ruling 8242063261 on the design note 8242015928). Each key is read in
+/// this order: its type, then whether the form has it, then whether it is
+/// empty, then the answer. So a key the form does not have is refused even
+/// empty, and a value that is not a string, or a string of spaces, is no
+/// field left alone. With `approve` or `deny`, `scope` must be one the form
+/// offers, and is then not read; a typed `expires` or `items` is refused.
+/// With `grant`, an empty field is an absent one.
+fn read_form(row: &ApprovalRow, content: &Map<String, Value>) -> Result<AnswerForm, FormRefused> {
     let offered = form_offer(row);
     // The scopes the form offers a grant in: none when it has no `grant`,
     // `scope` or `expires` (the tester's nit at `98d76660` on #289: the
@@ -1877,55 +2146,74 @@ fn form(row: &ApprovalRow, content: &Map<String, Value>) -> Result<AnswerForm, S
         .and_then(|item| offer(&item.detail))
         .unwrap_or_default();
     let several = row.items.len() > 1;
+    // The grant fields a person filled in: `scope`, `expires` and `items`,
+    // each a string the form has that is not empty.
+    let mut filled: Map<String, Value> = Map::new();
     for (key, value) in content {
         match key.as_str() {
-            "answer" if value.is_string() => {}
-            // This guard only picks the message for `scope` or `expires` on
-            // a form with no grant ("a key the form does not have"): the
-            // check after the match refuses them anyway.
-            "scope" | "expires" if value.is_string() && !scopes.is_empty() => {}
-            FORM_ITEMS if value.is_string() && several && !scopes.is_empty() => {}
+            // Its type first: a key the form takes as text, sent as another
+            // type, is said to be so (8246764231).
+            "answer" | "scope" | "expires" | FORM_ITEMS if !value.is_string() => {
+                return Err(Reason::NotText.into());
+            }
+            "answer" => {}
+            "scope" | "expires" if !scopes.is_empty() => {
+                if value.as_str() != Some("") {
+                    filled.insert(key.clone(), value.clone());
+                }
+            }
+            FORM_ITEMS if several && !scopes.is_empty() => {
+                if value.as_str() != Some("") {
+                    filled.insert(key.clone(), value.clone());
+                }
+            }
             name => match name.strip_prefix("keep.") {
                 Some(kept) if offered.iter().any(|(key, _)| key == kept) => {
                     let Value::Bool(keep) = value else {
-                        return Err("a `keep.` key is not a boolean".to_owned());
+                        return Err(Reason::KeepNotBoolean.into());
                     };
                     if !keep {
                         constraints.remove(kept);
                     }
                 }
-                _ => return Err("the answer has a key the form does not have".to_owned()),
+                _ => return Err(Reason::UnknownKey.into()),
             },
         }
     }
+    let named_scope = filled.get("scope").and_then(Value::as_str);
+    let not_offered = || FormRefused {
+        reason: Reason::ScopeNotOffered,
+        message: format!("`scope` is not one the form offers: {}", scopes.join(", ")),
+        shared: None,
+    };
     let answer = content.get("answer").and_then(Value::as_str);
     let mut value = match answer {
-        Some("approve") => json!({"id": row.approval_id, "answer": "approve"}),
-        Some("deny") => json!({"id": row.approval_id, "answer": "deny"}),
-        Some("grant") if scopes.is_empty() => {
-            return Err("this request offers no grant: answer approve or deny".to_owned());
+        Some(verdict @ ("approve" | "deny")) => {
+            // A form may select `scope`; the person chose the answer.
+            if named_scope.is_some_and(|named| !scopes.contains(&named)) {
+                return Err(not_offered());
+            }
+            if filled.contains_key("expires") || filled.contains_key(FORM_ITEMS) {
+                return Err(Reason::ForAGrant.into());
+            }
+            json!({"id": row.approval_id, "answer": verdict})
         }
+        Some("grant") if scopes.is_empty() => return Err(Reason::NoGrant.into()),
         Some("grant") => {
             // The first scope offered, when the answer names none; else one
             // the form offers.
-            let scope = match content.get("scope").and_then(Value::as_str) {
+            let scope = match named_scope {
                 None => scopes[0],
                 Some(named) => *scopes
                     .iter()
                     .find(|offered| **offered == named)
-                    .ok_or_else(|| {
-                        format!("`scope` is not one the form offers: {}", scopes.join(", "))
-                    })?,
+                    .ok_or_else(not_offered)?,
             };
             if several {
-                let named = content
+                let named = filled
                     .get(FORM_ITEMS)
                     .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        "a grant on a request of several items names them in `items`, as the \
-                         message labels them, such as 2,5"
-                            .to_owned()
-                    })?;
+                    .ok_or(Reason::ItemsNeeded)?;
                 let grants: Vec<Value> = form_items(row, named)?
                     .into_iter()
                     .map(|(item, constraints)| {
@@ -1938,26 +2226,36 @@ fn form(row: &ApprovalRow, content: &Map<String, Value>) -> Result<AnswerForm, S
                        "scope": scope, "constraints": constraints})
             }
         }
-        _ => return Err("`answer` is not one of approve, deny and grant".to_owned()),
+        _ => return Err(Reason::NotAnAnswer.into()),
     };
-    if answer == Some("grant") {
-        if let Some(expires) = content.get("expires") {
-            match value.get_mut("grants").and_then(Value::as_array_mut) {
-                Some(grants) => {
-                    for grant in grants {
-                        grant["expires"] = expires.clone();
-                    }
-                }
-                None => value["expires"] = expires.clone(),
-            }
+    if let Some(expires) = filled.get("expires") {
+        if expires
+            .as_str()
+            .and_then(crate::config::parse_duration)
+            .is_none_or(|duration| duration.is_zero())
+        {
+            return Err(Reason::NotADuration.into());
         }
-    } else if content.contains_key("scope")
-        || content.contains_key("expires")
-        || content.contains_key(FORM_ITEMS)
-    {
-        return Err("`scope`, `expires` and `items` are for a grant".to_owned());
+        match value.get_mut("grants").and_then(Value::as_array_mut) {
+            Some(grants) => {
+                for grant in grants {
+                    grant["expires"] = expires.clone();
+                }
+            }
+            None => value["expires"] = expires.clone(),
+        }
     }
-    AnswerForm::from_value(&value).map_err(|refused| refused.message().to_owned())
+    AnswerForm::from_value(&value).map_err(|refused| FormRefused {
+        reason: Reason::NotTaken,
+        message: refused.message().to_owned(),
+        shared: Some("answer_form"),
+    })
+}
+
+/// [`read_form`], with the message `invalid_answer` gives.
+#[cfg(test)]
+fn form(row: &ApprovalRow, content: &Map<String, Value>) -> Result<AnswerForm, String> {
+    read_form(row, content).map_err(|refused| refused.message)
 }
 
 /// An item a form's grant grants: its number and its whole offer.
@@ -1967,12 +2265,8 @@ type Granted = (u32, Map<String, Value>);
 /// the review of `8d148ea7` on #289): item numbers as the message labels
 /// them, joined by `,`, nothing else, each an item of `row` that offers a
 /// grant, none twice. Each with its whole offer. Anything else is refused.
-fn form_items(row: &ApprovalRow, named: &str) -> Result<Vec<Granted>, String> {
-    let refused = || {
-        "`items` is not the numbers of items that offer a grant, as the message labels them, \
-         such as 2,5"
-            .to_owned()
-    };
+fn form_items(row: &ApprovalRow, named: &str) -> Result<Vec<Granted>, FormRefused> {
+    let refused = || FormRefused::from(Reason::ItemsNotOffered);
     let offering: Vec<u32> = row
         .items
         .iter()
@@ -2074,11 +2368,26 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// A refusal of [`McpChannel`]'s `judge`, and whether the engine
 /// journaled it as `approval_invalid` already (boxed: a tool result is
 /// large).
-struct Refused(Box<(CallToolResult, bool)>);
+struct Refused(Box<(CallToolResult, bool, Option<Reason>)>);
 
 /// `result`, refused; `invalid` when journaled as `approval_invalid`.
 fn refused(result: CallToolResult, invalid: bool) -> Refused {
-    Refused(Box::new((result, invalid)))
+    Refused(Box::new((result, invalid, None)))
+}
+
+/// An answer from the form that callgate read and refused, for request
+/// `approval_id`, for `form`'s reason: the only refusal a 2025-era client is
+/// asked again after. The shared reason is given with one `warn` line that
+/// names the refusal it covers, and no value of the answer (8246220483).
+fn refused_form(approval_id: &str, form: FormRefused) -> Refused {
+    if let Some(kind) = form.shared {
+        tracing::warn!(
+            approval_id,
+            kind,
+            "an answer from the form was refused for a cause no form was expected to reach"
+        );
+    }
+    Refused(Box::new((refusal(&form.message), false, Some(form.reason))))
 }
 
 /// What a 2025-era client's answer to an elicitation failed the request
@@ -2323,7 +2632,7 @@ mod tests {
             json!({}),
             json!({"answer": "maybe"}),
             json!({"answer": "approve", "note": "x"}),
-            json!({"answer": "approve", "scope": "run"}),
+            json!({"answer": "approve", "expires": "1h"}),
             json!({"answer": "grant", "keep.order": "no"}),
             json!({"answer": "grant", "keep.token": true}),
             json!({"answer": 1}),
@@ -3384,6 +3693,578 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// #779, ruled in 8244976984: the form has `keep.<key>` boxes only for a
+    /// call's request. A plan's item takes its whole offer or none, so a
+    /// plan's request of one item has no box, and a `keep.` key sent to it
+    /// is a key the form does not have.
+    ///
+    /// The mutant: `form_offer` giving boxes for any request of one item.
+    #[test]
+    fn app_005_only_a_calls_request_has_keep_boxes() {
+        let call = row();
+        assert!(
+            !form_offer(&call).is_empty(),
+            "a call's request has its boxes"
+        );
+        let mut plan = row();
+        plan.kind = "plan".into();
+        assert_eq!(form_offer(&plan), Vec::new(), "a plan's request has boxes");
+        let schema = requested_schema(&plan);
+        let properties = schema["properties"].as_object().expect("properties");
+        assert!(
+            properties.keys().all(|name| !name.starts_with("keep.")),
+            "{schema}"
+        );
+        for kept in [true, false] {
+            for answer in ["approve", "deny", "grant"] {
+                let sent = json!({"answer": answer, "keep.order": kept});
+                let refused = read_form(&plan, &content(sent.clone())).expect_err("taken");
+                assert_eq!(refused.reason, Reason::UnknownKey, "{sent}");
+            }
+        }
+    }
+
+    /// APP-005, #676 (8244500013; bound 1 of 8242063261): the second ask's
+    /// message, the first one's with the reason line before it, stays inside
+    /// APP-003's bound, the callback's 1 MiB the largest request is built to
+    /// (ruling 9 of the review of #288; `largest_plans`). Held at the largest
+    /// message, a plan stored with its run, of each of the largest plans,
+    /// with the longest reason, for the whole elicitation as it is sent.
+    ///
+    /// The mutant: the second message holding the first one's text twice,
+    /// which the shape of the message turns red; the bound itself has room
+    /// for that, so no message a mutant of one line makes passes it.
+    #[tokio::test]
+    async fn app_005_a_second_ask_stays_inside_the_requests_bound() {
+        let (approver, _) = approver(60_000);
+        let longest = Reason::ALL
+            .into_iter()
+            .max_by_key(|reason| again_line(*reason).len())
+            .expect("a reason");
+        for (shape, items) in crate::approvals::tests::largest_plans().await {
+            let total = items.len();
+            let summary = callgate_gate::approvals::PlanSummary {
+                sites_total: total,
+                sites_shown: total,
+                unresolved: 3,
+            };
+            let stored = approver
+                .engine()
+                .prepare_plan(
+                    "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8",
+                    items,
+                    summary,
+                    "code",
+                    1_793_982_600_000,
+                    true,
+                )
+                .expect("prepared");
+            let again = elicitation_again(&stored.row, longest);
+            let sent = again.to_string().len();
+            assert!(
+                sent <= crate::approvals::callback::MAX_REQUEST_BYTES,
+                "{shape}: the second ask is {sent} bytes, its request's text {}",
+                stored.row.text.len()
+            );
+            let message = again["message"].as_str().expect("a message");
+            assert_eq!(
+                message,
+                format!("{}\n\n{}", again_line(longest), stored.row.text),
+                "{shape}"
+            );
+        }
+    }
+
+    /// APP-005, #676 (8244500013; bound 1 of 8242063261; 8245363604 and
+    /// 8246220483): what a second ask can begin with is a closed list, each
+    /// line callgate's own fixed text, written out here; and each refusal
+    /// of `form.check` has its entry: its own reason, or the shared one,
+    /// which names no cause. A refusal added to `check` later without an
+    /// entry here fails this row.
+    ///
+    /// The mutant: `past_cap` given the shared reason.
+    #[test]
+    fn app_005_a_second_ask_begins_with_one_of_a_closed_list_of_reasons() {
+        let lines: Vec<String> = Reason::ALL.into_iter().map(again_line).collect();
+        let begins =
+            |reason: &str| format!("callgate could not take the answer: {reason}. Answer again.");
+        assert_eq!(
+            lines,
+            [
+                "the answer has a key the form does not have",
+                "the value of `answer`, `scope`, `expires` or `items` is not text",
+                "a `keep.` key is not a boolean",
+                "`answer` is not one of approve, deny and grant",
+                "this request offers no grant: answer approve or deny",
+                "`scope` is not one the form offers",
+                "`expires` and `items` are for a grant: leave them empty to approve or deny",
+                "a grant on a request of several items names them in `items`, as the message \
+                 labels them, such as 2,5",
+                "`items` is not the numbers of items that offer a grant, as the message labels \
+                 them, such as 2,5",
+                "a grant's `expires` is not a duration, such as 30m or 2h",
+                "`expires` is longer than the grant's `scope` allows",
+                "callgate cannot take this answer",
+            ]
+            .map(begins)
+        );
+        // One entry per refusal of `form.check`, by its kind.
+        let entries = [
+            (CheckRefusal::NotTheRequest, Reason::NotTaken),
+            (CheckRefusal::ItemTwice, Reason::NotTaken),
+            (CheckRefusal::NoSuchItem, Reason::NotTaken),
+            (CheckRefusal::DidNotAsk, Reason::NotTaken),
+            (CheckRefusal::OffersNoGrant, Reason::NotTaken),
+            (CheckRefusal::ScopeNotOffered, Reason::NotTaken),
+            (CheckRefusal::ConstraintsNotOffered, Reason::NotTaken),
+            (CheckRefusal::PastCap, Reason::PastCap),
+        ];
+        assert_eq!(
+            entries.map(|(kind, _)| kind),
+            CheckRefusal::ALL,
+            "a refusal of check with no entry"
+        );
+        for (kind, reason) in entries {
+            assert_eq!(Reason::of_check(kind), reason, "{kind:?}");
+        }
+        // The shared reason names no cause.
+        let shared = Reason::NotTaken.text();
+        for cause in [
+            "`", "scope", "expires", "items", "keep", "grant", "offer", "duration",
+        ] {
+            assert!(
+                !shared.contains(cause),
+                "the shared reason names {cause}: {shared}"
+            );
+        }
+    }
+
+    /// APP-005, #676 (8246764231): a key the form has, sent as a value of
+    /// another type, is refused through `judge` with a line true of it, which
+    /// names the keys that take text and no value sent; a key the form does
+    /// not have keeps its own line.
+    ///
+    /// The mutant: a known key of another type given the line of a key the
+    /// form does not have.
+    #[tokio::test]
+    async fn app_005_a_known_key_of_another_type_has_a_line_true_of_it() {
+        use callgate_journal::ApprovalStore as _;
+
+        let (approver, store) = approver(60_000);
+        store.insert_approval(&row()).await.expect("stored");
+        let line =
+            |reason: &str| format!("callgate could not take the answer: {reason}. Answer again.");
+        let cases = [
+            (
+                json!({"answer": 1}),
+                "the value of `answer`, `scope`, `expires` or `items` is not text",
+            ),
+            (
+                json!({"answer": "approve", "scope": null}),
+                "the value of `answer`, `scope`, `expires` or `items` is not text",
+            ),
+            (
+                json!({"answer": "deny", "scope": false}),
+                "the value of `answer`, `scope`, `expires` or `items` is not text",
+            ),
+            (
+                json!({"answer": "grant", "expires": 5}),
+                "the value of `answer`, `scope`, `expires` or `items` is not text",
+            ),
+            (
+                json!({"answer": "approve", "items": ["1"]}),
+                "the value of `answer`, `scope`, `expires` or `items` is not text",
+            ),
+            (
+                json!({"answer": "approve", "note": "x"}),
+                "the answer has a key the form does not have",
+            ),
+        ];
+        for (content, reason) in cases {
+            let response = json!({"action": "accept", "content": content});
+            let Err(refused) = approver.taken("apr_1", Some(&response)).await else {
+                panic!("{content} was taken");
+            };
+            let (_, given) = *refused;
+            let given = given.unwrap_or_else(|| panic!("{content}: no reason"));
+            assert_eq!(again_line(given), line(reason), "{content}");
+        }
+    }
+
+    /// APP-005, #676 (8245363604, 8246220483): an expiry past its scope's cap,
+    /// sent as a form's content and refused by `form.check` in `judge`, has
+    /// its own reason, which names `expires` and not the value sent.
+    ///
+    /// The mutant: `past_cap` given the shared reason.
+    #[tokio::test]
+    async fn app_005_an_expiry_past_its_scopes_cap_has_its_own_reason() {
+        use callgate_journal::ApprovalStore as _;
+
+        let (approver, store) = approver(60_000);
+        store.insert_approval(&row()).await.expect("stored");
+        let response = json!({"action": "accept", "content": {
+            "answer": "grant", "scope": "conversation", "expires": "2d"}});
+        let Err(refused) = approver.taken("apr_1", Some(&response)).await else {
+            panic!("taken");
+        };
+        let (_, reason) = *refused;
+        assert_eq!(reason, Some(Reason::PastCap));
+        let line = again_line(Reason::PastCap);
+        assert!(line.contains("`expires`") && !line.contains("2d"), "{line}");
+    }
+
+    /// The lines logged on this thread.
+    #[derive(Clone, Default)]
+    struct Logged(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logged {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("the lock").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// APP-005, #676 (point 4 of 8246220483): the shared reason is given with
+    /// one `warn` line, naming the refusal it covers by its fixed name and
+    /// the request, with no value of the answer; a reason of its own is
+    /// given with none.
+    ///
+    /// The mutant: the shared reason given with no line.
+    #[test]
+    fn app_005_the_shared_reason_is_given_with_one_warn_line() {
+        let logged = Logged::default();
+        let writer = logged.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let _kept = tracing::subscriber::set_default(subscriber);
+        for kind in CheckRefusal::ALL {
+            logged.0.lock().expect("the lock").clear();
+            let refused = AnswerRefused::of_kind(kind);
+            let Refused(given) = refused_form("apr_9", FormRefused::of_check(&refused));
+            let text =
+                String::from_utf8(logged.0.lock().expect("the lock").clone()).expect("UTF-8");
+            let warned: Vec<&str> = text
+                .lines()
+                .filter(|line| line.contains(" WARN "))
+                .collect();
+            if given.2 == Some(Reason::NotTaken) {
+                assert_eq!(warned.len(), 1, "{kind:?}: {text}");
+                assert!(
+                    warned[0].contains(kind.name()) && warned[0].contains("apr_9"),
+                    "{kind:?}: {text}"
+                );
+                assert!(!warned[0].contains("item 7"), "{kind:?}: a value: {text}");
+            } else {
+                assert!(warned.is_empty(), "{kind:?}: {text}");
+            }
+        }
+    }
+
+    /// APP-005, #676 (8244500013): the decision to ask a 2025-era client
+    /// once more. Only an answer from the form that callgate read and
+    /// refused, at most once, while the call waits and the request is
+    /// pending. The request decided by another channel is not asked about
+    /// again, even while the call's wait has not seen it yet, and neither is
+    /// one past its expiry. A wait that has ended stays ended for the call.
+    ///
+    /// The mutant: the pending check taken out of `again`.
+    #[tokio::test]
+    async fn app_005_a_second_ask_is_made_only_while_the_request_is_pending() {
+        use callgate_journal::ApprovalStore as _;
+
+        type Ended = Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>;
+        let (approver, store) = approver(60_000);
+        store.insert_approval(&row()).await.expect("stored");
+        let refused = Some(Reason::ForAGrant);
+        let waiting = tokio::sync::Notify::new();
+        let mut not_ended: Ended = None;
+        assert_eq!(
+            approver
+                .again("apr_1", refused, 0, &waiting, &mut not_ended)
+                .await,
+            refused,
+            "a pending request whose answer was refused"
+        );
+        assert_eq!(
+            approver
+                .again("apr_1", refused, ASKS_AGAIN, &waiting, &mut not_ended)
+                .await,
+            None,
+            "past the bound"
+        );
+        assert_eq!(
+            approver
+                .again("apr_1", None, 0, &waiting, &mut not_ended)
+                .await,
+            None,
+            "an end that is not a refusal of a read answer"
+        );
+        let wait_ended = tokio::sync::Notify::new();
+        wait_ended.notify_one();
+        assert_eq!(
+            approver
+                .again("apr_1", refused, 0, &wait_ended, &mut not_ended)
+                .await,
+            None,
+            "the call's wait has ended"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), wait_ended.notified())
+            .await
+            .expect("the wait that ended stays ended");
+        let mut call_ended: Ended = Some(Box::pin(std::future::ready(())));
+        assert_eq!(
+            approver
+                .again("apr_1", refused, 0, &waiting, &mut call_ended)
+                .await,
+            None,
+            "the call has ended"
+        );
+
+        let mut denied = row();
+        denied.state = ApprovalState::Denied;
+        denied.decided_ms = Some(1);
+        assert!(store.decide_approval(&denied, 1).await.expect("decided"));
+        assert_eq!(
+            approver
+                .again("apr_1", refused, 0, &waiting, &mut not_ended)
+                .await,
+            None,
+            "another channel decided the request"
+        );
+
+        let mut expired = row();
+        expired.approval_id = "apr_2".into();
+        expired.expires_at_ms = 1;
+        store.insert_approval(&expired).await.expect("stored");
+        assert_eq!(
+            approver
+                .again("apr_2", refused, 0, &waiting, &mut not_ended)
+                .await,
+            None,
+            "the request is past its expiry"
+        );
+    }
+
+    /// A store of requests whose reads of a request wait while `open` says
+    /// `false`.
+    struct GatedReads {
+        inner: callgate_journal::MemoryStore,
+        open: tokio::sync::watch::Sender<bool>,
+    }
+
+    #[async_trait::async_trait]
+    impl callgate_journal::ApprovalStore for GatedReads {
+        async fn insert_approval(
+            &self,
+            row: &ApprovalRow,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.inner.insert_approval(row).await
+        }
+        async fn approval(
+            &self,
+            id: &str,
+        ) -> Result<Option<ApprovalRow>, callgate_journal::StoreError> {
+            let mut open = self.open.subscribe();
+            let _ = open.wait_for(|open| *open).await;
+            self.inner.approval(id).await
+        }
+        async fn decide_approval(
+            &self,
+            row: &ApprovalRow,
+            now: u64,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.decide_approval(row, now).await
+        }
+        async fn spend_approval(
+            &self,
+            id: &str,
+            item: u32,
+            spender: Option<&str>,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.spend_approval(id, item, spender).await
+        }
+        async fn unspend_approval(
+            &self,
+            id: &str,
+            item: u32,
+            spender: &str,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.unspend_approval(id, item, spender).await
+        }
+        async fn approval_spent(
+            &self,
+            id: &str,
+            item: u32,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.approval_spent(id, item).await
+        }
+        async fn claim_approval(
+            &self,
+            id: &str,
+            claim: u32,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.claim_approval(id, claim).await
+        }
+        async fn seal_grant_expiry(
+            &self,
+            id: &str,
+            item: u32,
+            sealed: &callgate_journal::GrantExpiry,
+        ) -> Result<Option<callgate_journal::GrantExpiry>, callgate_journal::StoreError> {
+            self.inner.seal_grant_expiry(id, item, sealed).await
+        }
+        async fn expire_approval(
+            &self,
+            id: &str,
+            now: u64,
+        ) -> Result<Option<ApprovalRow>, callgate_journal::StoreError> {
+            self.inner.expire_approval(id, now).await
+        }
+        async fn close_approval(
+            &self,
+            id: &str,
+            now: u64,
+        ) -> Result<Option<ApprovalRow>, callgate_journal::StoreError> {
+            self.inner.close_approval(id, now).await
+        }
+        async fn pending_approvals(
+            &self,
+            now: u64,
+        ) -> Result<Vec<ApprovalRow>, callgate_journal::StoreError> {
+            self.inner.pending_approvals(now).await
+        }
+        async fn note_delivery_failure(
+            &self,
+            approval_id: &str,
+            channel: &str,
+            cap: u32,
+        ) -> Result<Option<u32>, callgate_journal::StoreError> {
+            self.inner
+                .note_delivery_failure(approval_id, channel, cap)
+                .await
+        }
+        async fn delivery_failures(
+            &self,
+            approval_id: &str,
+        ) -> Result<std::collections::BTreeMap<String, u32>, callgate_journal::StoreError> {
+            self.inner.delivery_failures(approval_id).await
+        }
+    }
+
+    /// A server end with nothing of its own, for a 2025-era client's peer.
+    struct Quiet;
+
+    impl rmcp::ServerHandler for Quiet {}
+
+    /// APP-005, #676 (8244500013, beside #350's row): the second ask that
+    /// cannot be sent, because the client has gone by then, is recorded as
+    /// the first ask's would be, "the client was not asked", and nothing more
+    /// is sent: two `approval_delivery_failed` records, the refusal and
+    /// that, and the request stays pending. The client answers with a typed
+    /// expiry and an `approve`, then closes; its answer is held at the read
+    /// of the request until the server's end has seen the close, so the
+    /// second ask is made with no client.
+    ///
+    /// The mutant: the failed send of a second ask not recorded.
+    #[tokio::test]
+    async fn app_005_a_second_ask_that_cannot_be_sent_is_recorded_and_ends_the_ask() {
+        use base64::engine::general_purpose::STANDARD;
+        use callgate_journal::{
+            ApprovalStore as _, EntryKind, Journal, JournalConfig, MemoryStore,
+        };
+        use rmcp::ServiceExt as _;
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+        let records = Arc::new(MemoryStore::new());
+        let journal = Arc::new(Journal::new(records.clone(), JournalConfig::default()));
+        let keys = crate::approvals::parse_key_ring(&STANDARD.encode([7u8; 32])).expect("a ring");
+        let store = Arc::new(GatedReads {
+            inner: MemoryStore::new(),
+            open: tokio::sync::watch::channel(true).0,
+        });
+        let engine = crate::approvals::Approvals::new(
+            Arc::new(keys),
+            store.clone(),
+            journal.clone(),
+            std::time::Duration::from_secs(60),
+        );
+        let approver = Arc::new(
+            Approver::new(Arc::new(engine), journal.clone()).asking(McpChannel::keeping(0)),
+        );
+        store.insert_approval(&row()).await.expect("stored");
+
+        let (server_end, client_end) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let (read, write) = tokio::io::split(server_end);
+            Quiet.serve((read, write)).await.expect("served")
+        });
+        let (read, mut write) = tokio::io::split(client_end);
+        let mut lines = tokio::io::BufReader::new(read).lines();
+        let initialize = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{"elicitation":{}},"clientInfo":{"name":"t","version":"0"}}}"#;
+        for line in [
+            initialize,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        ] {
+            write
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .expect("send");
+            if line == initialize {
+                lines.next_line().await.expect("read").expect("initialized");
+            }
+        }
+        let running = server.await.expect("the server");
+        let peer = running.peer().clone();
+        let service = tokio::spawn(running.waiting());
+
+        store.open.send_replace(false);
+        let decided = Arc::new(tokio::sync::Notify::new());
+        let asking = tokio::spawn(approver.clone().elicit(peer, row(), decided, None));
+        let asked = lines
+            .next_line()
+            .await
+            .expect("read")
+            .expect("the first ask");
+        let asked: Value = serde_json::from_str(&asked).expect("JSON");
+        assert_eq!(asked["method"], "elicitation/create", "{asked}");
+        let answer = json!({"jsonrpc": "2.0", "id": asked["id"], "result": {
+            "action": "accept", "content": {"answer": "approve", "expires": "13h"}}});
+        write
+            .write_all(format!("{answer}\n").as_bytes())
+            .await
+            .expect("answer");
+        write.shutdown().await.expect("close");
+        drop((write, lines));
+        let _ended = tokio::time::timeout(std::time::Duration::from_secs(30), service)
+            .await
+            .expect("the server's end saw the close")
+            .expect("the service");
+        store.open.send_replace(true);
+        tokio::time::timeout(std::time::Duration::from_secs(30), asking)
+            .await
+            .expect("the ask ended")
+            .expect("the ask");
+
+        journal.flush().await.expect("flushed");
+        let errors: Vec<Value> = journal
+            .entries("run_1")
+            .await
+            .expect("entries")
+            .into_iter()
+            .filter(|entry| entry.kind == EntryKind::ApprovalDeliveryFailed)
+            .map(|entry| entry.data["error"].clone())
+            .collect();
+        assert_eq!(errors, [json!(ANSWER_REFUSED), json!(NOT_ASKED)]);
+        let row = store.approval("apr_1").await.expect("read").expect("there");
+        assert_eq!(row.state, ApprovalState::Pending);
     }
 
     /// #350: the two `mcp` failures no integration test can cause, each

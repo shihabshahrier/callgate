@@ -66,7 +66,33 @@ pub(crate) fn current_thread_without_drivers() -> io::Result<Runtime> {
     build(&mut tokio::runtime::Builder::new_current_thread())
 }
 
+/// The least stack of each thread a command's runtime starts, its workers
+/// and its blocking threads (#783): set here, not left to std's default,
+/// which `RUST_MIN_STACK` can lower. A run resumed inside a request is
+/// polled whole on that request's worker thread, and a call of it can start
+/// its server from there: `serve`'s deepest path. The rule is that the
+/// deepest known path uses at most half of this in a debug build; the rows
+/// of `tests/it/worker_stack.rs` run it at half. An overflow aborts the
+/// process. The stack is address space each thread reserves when it
+/// starts: only the pages it touches take memory.
+const WORKER_STACK: usize = 2 * 1024 * 1024;
+
+/// The stack of each of the runtime's threads: `RUST_MIN_STACK` when it
+/// is larger than [`WORKER_STACK`], so it raises the stack as it does
+/// std's, and never lowers it; read as std reads it, a number of bytes.
+fn worker_stack(rust_min_stack: Option<&std::ffi::OsStr>) -> usize {
+    rust_min_stack
+        .and_then(|value| value.to_str()?.parse::<usize>().ok())
+        .map_or(WORKER_STACK, |raised| raised.max(WORKER_STACK))
+}
+
 fn build(builder: &mut tokio::runtime::Builder) -> io::Result<Runtime> {
+    // The test hook `CALLGATE_TEST_WORKER_STACK` (test-hooks builds): each
+    // of the runtime's threads on a stack of that size, whatever
+    // `RUST_MIN_STACK` says.
+    let stack = callgate::lifetime::test_worker_stack()
+        .unwrap_or_else(|| worker_stack(std::env::var_os("RUST_MIN_STACK").as_deref()));
+    builder.thread_stack_size(stack);
     let runtime = builder.build()?;
     // The test hook `CALLGATE_TEST_HOLD_RUNTIME` (test-hooks builds).
     callgate::lifetime::test_hold_runtime(runtime.handle());
@@ -75,8 +101,27 @@ fn build(builder: &mut tokio::runtime::Builder) -> io::Result<Runtime> {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::time::Duration;
+
+    use super::{WORKER_STACK, worker_stack};
+
+    #[test]
+    fn app_006_783_rust_min_stack_raises_the_worker_stack_and_never_lowers_it() {
+        let raised = 64 * 1024 * 1024;
+        assert_eq!(worker_stack(None), WORKER_STACK);
+        assert_eq!(worker_stack(Some(OsStr::new(&raised.to_string()))), raised);
+        assert_eq!(worker_stack(Some(OsStr::new("65536"))), WORKER_STACK);
+        // What std does not read as a number of bytes, it ignores.
+        for unread in ["", "2M", "-1", " 4194304", "99999999999999999999999"] {
+            assert_eq!(
+                worker_stack(Some(OsStr::new(unread))),
+                WORKER_STACK,
+                "{unread:?}"
+            );
+        }
+    }
 
     /// `policy test` and `policy explain` decide on this runtime: a gate's
     /// `check` that came to await a timer or a socket would fail there.
