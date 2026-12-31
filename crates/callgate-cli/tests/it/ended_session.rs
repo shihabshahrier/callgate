@@ -52,7 +52,13 @@ enum Fate {
     /// Takes it and opens an event stream that ends with no answer; the GET
     /// that asks for the rest is answered 404.
     Stream,
+    /// Takes it and opens an event stream with one event callgate cannot
+    /// read ([`UNREADABLE`]), and never answers.
+    Unreadable,
 }
+
+/// An event that is not JSON and names no request (#453).
+const UNREADABLE: &str = "data: svc: starting\n\n";
 
 #[derive(Default)]
 struct State {
@@ -191,6 +197,14 @@ async fn one_request(stream: tokio::net::TcpStream, state: Arc<Mutex<State>>) {
     } else {
         ""
     };
+    if body == UNREADABLE {
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+        let _ = stream.write_all(format!("{head}{body}").as_bytes()).await;
+        // Held open until the client goes.
+        let mut rest = Vec::new();
+        let _ = stream.read_to_end(&mut rest).await;
+        return;
+    }
     let answer = format!(
         "HTTP/1.1 {status} Said\r\n{session}{location}Content-Type: {kind}\r\nContent-Length: {}\r\n\
          Connection: close\r\n\r\n{body}",
@@ -265,6 +279,9 @@ fn answer(request: &Value, session: Option<usize>, state: &Mutex<State>) -> Opti
                 None,
                 "id: 1\nretry: 10\ndata: \n\n".into(),
             ));
+        }
+        Some(Fate::Unreadable) => {
+            return Some((200, "text/event-stream", None, UNREADABLE.into()));
         }
         Some(Fate::Answers) | None => {}
     }
@@ -939,6 +956,24 @@ async fn con_005_a_second_ended_session_fails_the_call() {
     assert_eq!(details(&answer)["cause"], "listing_changed", "{answer}");
     assert_eq!(setup.svc.posts("ping"), 2, "svc: {log:?}");
     assert_eq!(setup.svc.logged("ran ping"), 0, "svc: {log:?}");
+}
+
+/// A second POST that gets no answer in the call's time is a `timeout`, which
+/// says how many lines came that callgate could not read (#453), as the
+/// first POST's does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_005_a_second_post_that_times_out_says_what_it_could_not_read() {
+    let setup = Setup::new("code", "50s", "timeout = \"2s\"").await;
+    let (child, client) = setup.serve().await;
+    setup
+        .svc
+        .with(|state| state.calls.extend([Fate::Ends, Fate::Unreadable]));
+    let answer = direct(&client, "ping").await;
+    stop(child, client).await;
+    let log = setup.svc.log();
+    assert_eq!(setup.svc.posts("ping"), 2, "svc: {log:?}");
+    assert_eq!(answer["structuredContent"]["code"], "timeout", "{answer}");
+    assert_eq!(details(&answer)["unreadable_lines"], 1, "{answer}");
 }
 
 /// Point 1 of 8253056035: two checks at most. The epoch moved while the call
