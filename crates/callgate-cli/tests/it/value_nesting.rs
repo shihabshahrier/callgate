@@ -538,4 +538,19 @@ async fn exe_001_the_journal_has_a_call_whose_result_was_too_deep_as_made_with_w
         "{result}"
     );
     assert_eq!(setup.calls_to("deep_over").len(), 1, "{text}");
+    // The text view says it on the call's result line.
+    let shown = crate::support::callgate_with_env(dir, dir, &[], &["runs", "show", &run_id]);
+    assert_eq!(shown.code, Some(0), "{}", shown.stderr);
+    let says = format!(
+        "nests {} levels, deeper than the {VALUE_LIMIT} a script is given",
+        VALUE_LIMIT + 1
+    );
+    assert!(
+        shown
+            .stdout
+            .lines()
+            .any(|line| line.trim_start().starts_with("result     ok") && line.ends_with(&says)),
+        "{}",
+        shown.stdout
+    );
 }
