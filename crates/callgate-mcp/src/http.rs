@@ -26,8 +26,9 @@ use futures_util::stream::BoxStream;
 use http::header::{ACCEPT, CONTENT_TYPE, RETRY_AFTER, WWW_AUTHENTICATE};
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use rmcp::model::{
-    ClientJsonRpcMessage, ClientRequest, ErrorData, JsonRpcMessage, ServerJsonRpcMessage,
+    ClientJsonRpcMessage, ClientRequest, ErrorData, JsonRpcMessage, RequestId, ServerJsonRpcMessage,
 };
+use rmcp::transport::common::client_side_sse::SseRetryPolicy;
 use rmcp::transport::common::http_header::{
     EVENT_STREAM_MIME_TYPE, HEADER_LAST_EVENT_ID, HEADER_MCP_PROTOCOL_VERSION, HEADER_SESSION_ID,
     JSON_MIME_TYPE,
@@ -101,6 +102,9 @@ pub(crate) struct BoundedHttp {
     client: reqwest::Client,
     server: Arc<str>,
     oversized: Arc<Oversized>,
+    /// rmcp's retry policy for SSE responses, by which it asks for a
+    /// response's events again (#453).
+    retry: Arc<dyn SseRetryPolicy>,
 }
 
 impl BoundedHttp {
@@ -108,12 +112,14 @@ impl BoundedHttp {
     /// no idle connections kept (a body left unread would stall the next
     /// request), and same-origin 307 and 308 redirects only; with `lists`,
     /// only to a URL they admit for the server, a refusal recorded in
-    /// `refused` (CON-006).
+    /// `refused` (CON-006). `retry`: the retry policy rmcp's transport asks
+    /// for SSE events again by.
     pub(crate) fn new(
         server: &str,
         oversized: Arc<Oversized>,
         lists: Option<Arc<ServerLists>>,
         refused: Arc<Refused>,
+        retry: Arc<dyn SseRetryPolicy>,
     ) -> Result<Self, reqwest::Error> {
         let client = reqwest::Client::builder()
             .pool_max_idle_per_host(0)
@@ -123,6 +129,7 @@ impl BoundedHttp {
             client,
             server: server.into(),
             oversized,
+            retry,
         })
     }
 
@@ -184,9 +191,20 @@ impl BoundedHttp {
         }
     }
 
-    /// The SSE events of `response`, each bounded.
-    fn events(&self, response: reqwest::Response) -> BoxStream<'static, Result<Sse, SseError>> {
-        let events = Events::new(&self.server, self.oversized.clone());
+    /// The SSE events of `response`, each bounded: the response to the POST
+    /// of `request`, or the one rmcp asked for again from event id `from`
+    /// (#453).
+    fn events(
+        &self,
+        response: reqwest::Response,
+        request: Option<RequestId>,
+        from: Option<String>,
+    ) -> BoxStream<'static, Result<Sse, SseError>> {
+        let events = Events::new(&self.server, self.oversized.clone()).resuming(
+            Arc::clone(&self.retry),
+            request,
+            from,
+        );
         fused_events(response.bytes_stream(), events)
     }
 }
@@ -643,8 +661,12 @@ impl StreamableHttpClient for BoundedHttp {
             )));
         }
         if starts_with(content_type.as_ref(), EVENT_STREAM_MIME_TYPE) {
+            let request = match &message {
+                JsonRpcMessage::Request(request) => Some(request.id.clone()),
+                _ => None,
+            };
             return Ok(StreamableHttpPostResponse::Sse(
-                self.events(response),
+                self.events(response, request, None),
                 new_session,
             ));
         }
@@ -741,7 +763,7 @@ impl StreamableHttpClient for BoundedHttp {
         if let Some(session_id) = session_id {
             request = request.header(HEADER_SESSION_ID, session_id.as_ref());
         }
-        if let Some(last_event_id) = last_event_id {
+        if let Some(last_event_id) = &last_event_id {
             request = request.header(HEADER_LAST_EVENT_ID, last_event_id);
         }
         if let Some(token) = auth_token {
@@ -770,7 +792,7 @@ impl StreamableHttpClient for BoundedHttp {
                 content_type.map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned()),
             ));
         }
-        Ok(self.events(response))
+        Ok(self.events(response, None, last_event_id))
     }
 }
 
@@ -778,6 +800,15 @@ impl StreamableHttpClient for BoundedHttp {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    /// rmcp's retry policy for SSE responses, as callgate's transport has
+    /// it.
+    fn default_retry() -> Arc<dyn SseRetryPolicy> {
+        rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(
+            "http://127.0.0.1:1/mcp",
+        )
+        .retry_config
+    }
 
     /// Finding 4 of the architect's re-review of #339: after `sse-stream`'s
     /// first error the stream yields nothing more, so no reader is ever
@@ -879,6 +910,7 @@ mod tests {
             Arc::new(Oversized::default()),
             None,
             Arc::new(Refused::default()),
+            default_retry(),
         )
         .expect("client");
         let notice: ClientJsonRpcMessage = serde_json::from_value(serde_json::json!(
@@ -929,9 +961,14 @@ mod tests {
                 let _ = stream.write_all(answer.as_bytes()).await;
             });
             let oversized = Arc::new(Oversized::default());
-            let client =
-                BoundedHttp::new("web", oversized.clone(), None, Arc::new(Refused::default()))
-                    .expect("client");
+            let client = BoundedHttp::new(
+                "web",
+                oversized.clone(),
+                None,
+                Arc::new(Refused::default()),
+                default_retry(),
+            )
+            .expect("client");
             let request: ClientJsonRpcMessage = serde_json::from_value(serde_json::json!(
                 {"jsonrpc": "2.0", "id": 4, "method": "tools/list"}
             ))
@@ -1009,6 +1046,7 @@ mod tests {
                 Arc::new(Oversized::default()),
                 None,
                 Arc::new(Refused::default()),
+                default_retry(),
             )
             .expect("client");
             let request: ClientJsonRpcMessage = serde_json::from_value(serde_json::json!(

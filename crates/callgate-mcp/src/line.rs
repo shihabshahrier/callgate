@@ -69,6 +69,38 @@ pub(crate) const HEAD_BYTES: usize = 1_024;
 /// request ends at its `timeout`.
 const WAITED: [&str; 2] = ["tools/call", "tools/list"];
 
+/// An SSE event a response ended in, whose data callgate could not read,
+/// and which rmcp asks for again (#453; the architect's 8246628320 on
+/// #782). By SSE's rules an event its stream ends in is no event, and rmcp,
+/// which has an event id from before it, asks the server for the events
+/// after that id. So the event is held, neither counted nor ending a
+/// request, until what comes next accounts for it exactly once:
+///
+/// - the first message event of the response rmcp asked for is the event
+///   again, and is accounted for as itself (it passes, ends its request, or
+///   is counted);
+/// - rmcp gave up asking (the server refused, or it ran out of retries) and
+///   told the request whose response it was in that the response closed
+///   before its answer: the event then ends the request it answers, as an
+///   answer callgate could not read, or is counted;
+/// - that request's wait ended without it (its `timeout`), or the connection
+///   ended: it is counted, so the timeout's `unreadable_lines` has it.
+#[derive(Debug)]
+pub(crate) struct Cut {
+    pub(crate) server: Arc<str>,
+    /// The request whose response it was in, when known: the request
+    /// posted.
+    pub(crate) request: Option<RequestId>,
+    /// The id of the answer read whole before the byte that broke its data,
+    /// with no `method` before it.
+    pub(crate) id: Option<RequestId>,
+    /// The last event id rmcp has: it asks for the events after it.
+    pub(crate) from: String,
+    /// Its data's length, and its first bytes.
+    pub(crate) bytes: usize,
+    pub(crate) head: Vec<u8>,
+}
+
 /// The ids of requests the transport ended on one connection (answers over
 /// the bound, and POSTs whose redirect `[servers]` refused), each with why,
 /// and the requests waiting for theirs.
@@ -88,6 +120,9 @@ pub(crate) struct Oversized {
     /// callgate cannot read that names one ends it, though its wait has not
     /// begun. At most [`KEPT`], oldest dropped.
     open: Mutex<VecDeque<RequestId>>,
+    /// The SSE events held while rmcp asks for them again ([`Cut`]). At
+    /// most [`KEPT`], the oldest then counted.
+    held: Mutex<VecDeque<Cut>>,
     /// Whether a refused message was logged for this connection already:
     /// it is logged once (#336).
     logged_repeat: AtomicBool,
@@ -192,16 +227,116 @@ impl Oversized {
     }
 
     /// The answer `message` came through rmcp: its request is no longer
-    /// open.
+    /// open. An event held for it ([`Cut`]) did not come again: when
+    /// `message` is an error, rmcp gave up asking for it (it tells the
+    /// request so when the response closed before its answer), and the event
+    /// ends the request it answers or is counted; when `message` is a result,
+    /// the event was not that answer, and is counted.
     pub(crate) fn received(&self, message: &rmcp::service::RxJsonRpcMessage<rmcp::RoleClient>) {
-        match message {
-            rmcp::model::JsonRpcMessage::Response(response) => self.close(&response.id),
+        let (id, result) = match message {
+            rmcp::model::JsonRpcMessage::Response(response) => (&response.id, true),
             rmcp::model::JsonRpcMessage::Error(rmcp::model::JsonRpcError {
                 id: Some(id), ..
-            }) => {
-                self.close(id);
+            }) => (id, false),
+            _ => return,
+        };
+        // Before it is closed: the event may end it.
+        for cut in self.take_cuts(id) {
+            let ends = if result { None } else { cut.id };
+            handle(
+                &cut.server,
+                self,
+                Seen::Unreadable {
+                    id: ends,
+                    bytes: cut.bytes,
+                    head: cut.head,
+                },
+            );
+        }
+        self.close(id);
+    }
+
+    /// Holds `cut` while rmcp asks for it again ([`Cut`]). Past [`KEPT`],
+    /// the oldest held is counted.
+    pub(crate) fn hold(&self, cut: Cut) {
+        let dropped = {
+            let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
+            held.push_back(cut);
+            if held.len() > KEPT {
+                held.pop_front()
+            } else {
+                None
             }
-            _ => {}
+        };
+        if let Some(cut) = dropped {
+            self.count_cut(cut);
+        }
+    }
+
+    /// The request the event held from `from` was in, if one is held.
+    pub(crate) fn held_request(&self, from: &str) -> Option<RequestId> {
+        let held = self.held.lock().unwrap_or_else(|p| p.into_inner());
+        held.iter()
+            .find(|cut| cut.from == from)
+            .and_then(|cut| cut.request.clone())
+    }
+
+    /// rmcp's last event id moved from `from` to `to`: it asks for the
+    /// event held from `from` from `to` now.
+    pub(crate) fn moved(&self, from: &str, to: &str) {
+        if from == to {
+            return;
+        }
+        let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(cut) = held.iter_mut().find(|cut| cut.from == from) {
+            to.clone_into(&mut cut.from);
+        }
+    }
+
+    /// The first message event of a response asked for from `from` came:
+    /// it was the event held from `from`, and is accounted for as itself.
+    pub(crate) fn came_again(&self, from: &str) {
+        let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(at) = held.iter().position(|cut| cut.from == from) {
+            held.remove(at);
+        }
+    }
+
+    /// Takes out the events held for request `id`.
+    fn take_cuts(&self, id: &RequestId) -> Vec<Cut> {
+        let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
+        let mut taken = Vec::new();
+        let mut kept = VecDeque::with_capacity(held.len());
+        for cut in held.drain(..) {
+            if cut.request.as_ref() == Some(id) {
+                taken.push(cut);
+            } else {
+                kept.push_back(cut);
+            }
+        }
+        *held = kept;
+        taken
+    }
+
+    /// Counts `cut`: it ends no request.
+    fn count_cut(&self, cut: Cut) {
+        handle(
+            &cut.server,
+            self,
+            Seen::Unreadable {
+                id: None,
+                bytes: cut.bytes,
+                head: cut.head,
+            },
+        );
+    }
+
+    /// Counts every event still held: the connection ended, or its start
+    /// did.
+    pub(crate) fn count_held(&self) {
+        let held = std::mem::take(&mut *self.held.lock().unwrap_or_else(|p| p.into_inner()));
+        for cut in held {
+            self.count_cut(cut);
         }
     }
 
@@ -262,6 +397,7 @@ impl Oversized {
     /// The connection to `server` ended: how many lines it could not read
     /// is logged at `warn`, once, when that is not 0 (#453).
     pub(crate) fn connection_ended(&self, server: &str) {
+        self.count_held();
         let unreadable_lines = self.unreadable_lines();
         if unreadable_lines > 0 && !self.totalled.swap(true, Ordering::Relaxed) {
             tracing::warn!(
@@ -351,22 +487,37 @@ impl<'o> Waiting<'o> {
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        let mut waiting = self
-            .oversized
-            .waiting
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if let Some(count) = waiting.get_mut(&self.id) {
-            *count -= 1;
-            if *count == 0 {
-                waiting.remove(&self.id);
-                // Its last wait ended: so did the request (#453).
-                let mut open = self
-                    .oversized
-                    .open
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                open.retain(|open| *open != self.id);
+        let ended = {
+            let mut waiting = self
+                .oversized
+                .waiting
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            match waiting.get_mut(&self.id) {
+                Some(count) => {
+                    *count -= 1;
+                    let last = *count == 0;
+                    if last {
+                        waiting.remove(&self.id);
+                        // Its last wait ended: so did the request (#453).
+                        let mut open = self
+                            .oversized
+                            .open
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        open.retain(|open| *open != self.id);
+                    }
+                    last
+                }
+                None => false,
+            }
+        };
+        // An event held for it did not come in its time: it is counted, so
+        // a `timeout` has it in its count (#453; point 3 of the architect's
+        // 8246628320 on #782). Once the waits are let go: counting logs.
+        if ended {
+            for cut in self.oversized.take_cuts(&self.id) {
+                self.oversized.count_cut(cut);
             }
         }
     }

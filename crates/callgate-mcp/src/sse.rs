@@ -32,6 +32,14 @@
 //! data, or white space alone (a priming event), is no message. Data is
 //! judged as `sse-stream` reads it; bytes it cannot read are judged as this
 //! splitter read their `data` lines.
+//!
+//! An event its response ends in is no event by SSE's rules. When rmcp asks
+//! for the response's events again (it has an event id from before the
+//! event, [`Events::asked_again`]), such an event that callgate cannot read
+//! ends no request and is not counted: it is held ([`crate::line::Cut`])
+//! until the event comes again, as the first message event of the response
+//! rmcp asked for, or its request ends without it (the architect's
+//! 8246628320 on #782).
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -41,8 +49,9 @@ use std::task::{Context, Poll};
 use bytes::Bytes;
 use futures_util::Stream;
 use rmcp::model::{ErrorData, RequestId, ServerJsonRpcMessage};
+use rmcp::transport::common::client_side_sse::SseRetryPolicy;
 
-use crate::line::{HEAD_BYTES, Message, Oversized, Seen, handle};
+use crate::line::{Cut, HEAD_BYTES, Message, Oversized, Seen, handle};
 use crate::listing::MAX_MESSAGE_BYTES;
 use crate::syntax::Syntax;
 
@@ -109,14 +118,22 @@ fn unreadable_data(data: &[u8]) -> Option<(usize, Option<RequestId>)> {
     (!syntax.whole() && !syntax.blank()).then(|| (data.len(), message.answer().cloned()))
 }
 
+/// What rmcp takes, for asking again ([`Events::asked_again`]), from events
+/// passed on: the last event id among them, and whether one gave a `retry`.
+#[derive(Debug, Default)]
+struct Resume {
+    id: Option<String>,
+    retry: bool,
+}
+
 /// What the first message `sse-stream` reads from `bytes`, the bytes of
 /// whole events about to be passed on, is when it is not passed on as it
-/// came ([`Verdict`]). `first`: they are the first bytes of the response,
+/// came ([`Verdict`]), and what rmcp takes from the events read ([`Resume`]). `first`: they are the first bytes of the response,
 /// whose first line `sse-stream` reads after a BOM; else a leading empty
 /// line stands for the lines before them, so it reads them as rmcp will.
 /// A refusal found at the byte that breaks the data (its nesting, which
 /// breaks both) is the refusal, as on stdio.
-fn verdict_in(bytes: &Bytes, first: bool) -> Option<Verdict> {
+fn verdict_in(bytes: &Bytes, first: bool) -> (Option<Verdict>, Resume) {
     use futures_util::{FutureExt as _, StreamExt as _};
     let before = if first { "" } else { "\n" };
     let chunks = futures_util::stream::iter([
@@ -124,13 +141,20 @@ fn verdict_in(bytes: &Bytes, first: bool) -> Option<Verdict> {
         Ok(bytes.clone()),
     ]);
     let mut events = sse_stream::SseStream::from_bytes_stream(chunks);
+    let mut resume = Resume::default();
     // The chunks are all here: every event is ready at once.
     loop {
         let event = match events.next().now_or_never() {
             Some(Some(Ok(event))) => event,
-            Some(Some(Err(_))) => return Some(Verdict::NotRead),
-            _ => return None,
+            Some(Some(Err(_))) => return (Some(Verdict::NotRead), resume),
+            _ => return (None, resume),
         };
+        // rmcp takes an event's id and `retry` before it looks at its type
+        // or data.
+        if event.id.is_some() {
+            resume.id.clone_from(&event.id);
+        }
+        resume.retry |= event.retry.is_some();
         let Some(data) = event.data else {
             continue;
         };
@@ -147,14 +171,15 @@ fn verdict_in(bytes: &Bytes, first: bool) -> Option<Verdict> {
         }
         if let Some(refusal) = scan.refused().cloned() {
             let id = (!scan.has_method()).then(|| scan.top_level_id()).flatten();
-            return Some(Verdict::Refused(refusal, id));
+            return (Some(Verdict::Refused(refusal, id)), resume);
         }
         if let Some((_, id)) = unreadable {
-            return Some(Verdict::Unreadable {
+            let unreadable = Verdict::Unreadable {
                 id,
                 bytes: data.len(),
                 head: data[..data.len().min(HEAD_BYTES)].to_vec(),
-            });
+            };
+            return (Some(unreadable), resume);
         }
     }
 }
@@ -217,6 +242,20 @@ pub(crate) struct Events {
     passed: bool,
     /// The answer of an event over the bound, once reported.
     answered: Option<RequestId>,
+    /// For a response rmcp may ask for again (#453): rmcp's retry policy;
+    /// `None` where none is asked for again (the fuzz targets).
+    retry: Option<Arc<dyn SseRetryPolicy>>,
+    /// The request whose response this is, when known.
+    request: Option<RequestId>,
+    /// rmcp's last event id: the one it asked for this response from, then
+    /// that of each event passed on with one.
+    last_id: Option<String>,
+    /// Whether an event passed on gave a `retry`.
+    retry_given: bool,
+    /// The event id this response was asked for from, until its first
+    /// message event comes: the event held from it ([`Cut`]) moves with
+    /// rmcp's last event id.
+    resumed: Option<String>,
 }
 
 /// What an HTTP server sends as an SSE stream, split here into events.
@@ -245,6 +284,66 @@ impl Events {
             data_lines: 0,
             passed: false,
             answered: None,
+            retry: None,
+            request: None,
+            last_id: None,
+            retry_given: false,
+            resumed: None,
+        }
+    }
+
+    /// For a response rmcp may ask for again (#453), with its retry policy
+    /// `retry`: the response to the POST of `request`, or the response
+    /// rmcp asked for from event id `from` (then for the request whose event
+    /// is held from it, if one is).
+    pub(crate) fn resuming(
+        mut self,
+        retry: Arc<dyn SseRetryPolicy>,
+        request: Option<RequestId>,
+        from: Option<String>,
+    ) -> Self {
+        self.request = request.or_else(|| {
+            from.as_deref()
+                .and_then(|from| self.oversized.held_request(from))
+        });
+        self.retry = Some(retry);
+        self.last_id.clone_from(&from);
+        self.resumed = from;
+        self
+    }
+
+    /// Whether rmcp asks for this response's events again once it ends, as
+    /// rmcp 3.9.0 decides for a request's response
+    /// (`SseAutoReconnectStream`, made with `new_after_event_id`): only once
+    /// it has an event id, and then after the server's `retry`, or after its
+    /// policy's first interval when the policy gives one. It asks with that
+    /// id (`Last-Event-ID`), and the server gives the events after it again.
+    /// With no event id it does not ask again for a request's response, and
+    /// asks for nothing again on its standalone stream.
+    fn asked_again(&self) -> bool {
+        self.retry.as_ref().is_some_and(|retry| {
+            self.last_id.is_some() && (self.retry_given || retry.retry(0).is_some())
+        })
+    }
+
+    /// rmcp takes `resume` from events passed on: an event held moves with
+    /// its last event id.
+    fn took(&mut self, resume: Resume) {
+        self.retry_given |= resume.retry;
+        if let Some(id) = resume.id {
+            if let Some(from) = &mut self.resumed {
+                self.oversized.moved(from, &id);
+                from.clone_from(&id);
+            }
+            self.last_id = Some(id);
+        }
+    }
+
+    /// A message event came: the first in a response rmcp asked for again
+    /// is the event held, which is accounted for as this one is.
+    fn message_came(&mut self) {
+        if let Some(from) = self.resumed.take() {
+            self.oversized.came_again(&from);
         }
     }
 
@@ -259,24 +358,57 @@ impl Events {
     /// The response ended: an event it left unfinished is passed on as it
     /// is, for the SSE parser to treat as it does, once what that parser
     /// reads of it is scanned. One whose data, as this splitter read it, is
-    /// not JSON is accounted for as an event callgate cannot read (#453),
-    /// as a stdio line the stream ends in is: the SSE parser drops it, as
-    /// SSE drops an event its stream ends in.
+    /// not JSON is accounted for as an event callgate cannot read (#453):
+    /// the SSE parser drops it, as SSE drops an event its stream ends in.
+    /// When rmcp asks for the events again ([`Events::asked_again`]), it is
+    /// held until it comes again or its request ends without it ([`Cut`];
+    /// the architect's 8246628320 on #782); otherwise it is accounted for at
+    /// once, as a stdio line the stream ends in is.
     pub(crate) fn finish(&mut self, out: &mut VecDeque<Bytes>) {
-        if self.over || self.event.is_empty() {
-            return;
-        }
-        let event = std::mem::take(&mut self.event);
-        let broken = self.broken.clone().or_else(|| {
-            (self.data_lines > 0 && !self.syntax.whole() && !self.syntax.blank())
-                .then(|| self.message.answer().cloned())
-        });
-        match broken {
-            Some(id) => {
-                let head = event[..event.len().min(HEAD_BYTES)].to_vec();
-                self.unreadable(id, event.len(), head, out);
+        let cut = if self.over || self.event.is_empty() {
+            None
+        } else {
+            let event = std::mem::take(&mut self.event);
+            let broken = self.broken.clone().or_else(|| {
+                (self.data_lines > 0 && !self.syntax.whole() && !self.syntax.blank())
+                    .then(|| self.message.answer().cloned())
+            });
+            match broken {
+                Some(id) => Some((
+                    id,
+                    event.len(),
+                    event[..event.len().min(HEAD_BYTES)].to_vec(),
+                )),
+                None => {
+                    self.pass(event, out);
+                    None
+                }
             }
-            None => self.pass(event, out),
+        };
+        let asked = self.asked_again();
+        match (self.resumed.take(), cut) {
+            // The event held is asked for again, from rmcp's last event id,
+            // whether it was cut again or did not come.
+            (Some(_), _) if asked => {}
+            // Not asked for again: cut again, it is the event held,
+            // accounted for once, now.
+            (Some(from), Some((id, bytes, head))) => {
+                self.oversized.came_again(&from);
+                self.unreadable(id, bytes, head, out);
+            }
+            // Not asked for again, and it did not come: rmcp tells its
+            // request that the response closed before its answer, which
+            // accounts for it ([`Oversized::received`]).
+            (Some(_), None) | (None, None) => {}
+            (None, Some((id, bytes, head))) if asked => self.oversized.hold(Cut {
+                server: Arc::clone(&self.server),
+                request: self.request.clone(),
+                id,
+                from: self.last_id.clone().unwrap_or_default(),
+                bytes,
+                head,
+            }),
+            (None, Some((id, bytes, head))) => self.unreadable(id, bytes, head, out),
         }
     }
 
@@ -287,9 +419,11 @@ impl Events {
     fn pass(&mut self, event: Vec<u8>, out: &mut VecDeque<Bytes>) {
         let first = !self.passed;
         let event = Bytes::from(event);
-        match verdict_in(&event, first) {
+        let (verdict, resume) = verdict_in(&event, first);
+        match verdict {
             None => {
                 self.passed = true;
+                self.took(resume);
                 out.push_back(event);
             }
             Some(Verdict::Unreadable { id, bytes, head }) => self.unreadable(id, bytes, head, out),
@@ -471,12 +605,19 @@ impl Events {
             && let Some(id) = self.message.answer_so_far()
         {
             let id = id.clone();
+            self.message_came();
             handle(&self.server, &self.oversized, Seen::Answer(id.clone()));
             self.answered = Some(id);
         }
     }
 
     fn end_event(&mut self, out: &mut VecDeque<Bytes>) {
+        // An event with data that is not white space alone is a message;
+        // one rmcp would read as such or not, it is what the server gave
+        // after the event id rmcp asked from.
+        if self.data_lines > 0 && (self.over || self.broken.is_some() || !self.syntax.blank()) {
+            self.message_came();
+        }
         if self.over {
             let answer = self.answered.take().or_else(|| {
                 let id = self.message.answer().cloned()?;
