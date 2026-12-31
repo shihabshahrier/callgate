@@ -13,7 +13,8 @@
 //!   lines, never passes on a line that repeats a key, and passes every
 //!   other line that is JSON, or white space alone, byte for byte, in
 //!   order. A line that is not JSON is answered with a parse error and not
-//!   passed on (#453); [`json_or_blank`] tells it as serde_json does.
+//!   passed on (#453): every line passed on is JSON or blank, as
+//!   [`json_or_blank`] tells it the way serde_json does.
 #![no_main]
 
 use std::collections::HashSet;
@@ -110,6 +111,8 @@ fuzz_target!(|data: &[u8]| {
             callgate_mcp::repeated_key(line).is_none(),
             "a line that repeats a key was passed on"
         );
+        // A line that is not JSON is answered and not passed on (#453).
+        assert!(json_or_blank(line), "a line that is not JSON was passed on");
     }
     // Every clean input line is passed on, byte for byte, in order.
     let mut passed = out_lines.iter();
