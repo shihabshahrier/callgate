@@ -231,8 +231,17 @@ async fn jrn_001_a_writer_that_is_gone_frees_what_waits_for_a_claimer() {
     };
     journal.under_claim(&claimer, &held);
     assert!(journal.leave_claim("run_2", &held));
-    journal.call(call("run_2", 1)).await;
-    let record = waiting(permitted(journal.clone(), "run_2", 1)).await;
+    journal
+        .as_runner(&claimer, journal.call(call("run_2", 1)))
+        .await;
+    let record = waiting({
+        let (journal, claimer) = (journal.clone(), claimer.clone());
+        async move {
+            let decided = permitted(journal.clone(), "run_2", 1);
+            journal.as_runner(&claimer, decided).await
+        }
+    })
+    .await;
     let flush_run = waiting({
         let journal = journal.clone();
         async move { journal.flush_run("run_2").await }
@@ -247,8 +256,9 @@ async fn jrn_001_a_writer_that_is_gone_frees_what_waits_for_a_claimer() {
         "a held flush",
         within("a held flush", flush_run).await.expect("flush"),
     );
-    within("a record", journal.call(call("run_2", 2))).await;
-    let later = permitted(journal.clone(), "run_2", 2);
+    let record = journal.as_runner(&claimer, journal.call(call("run_2", 2)));
+    within("a record", record).await;
+    let later = journal.as_runner(&claimer, permitted(journal.clone(), "run_2", 2));
     assert!(
         !within("a later held decision", later).await,
         "a call was permitted with no decision stored"

@@ -7389,18 +7389,18 @@ mod tests {
             let held = row.held();
             let claimer = journal.claimer(run);
             journal.under_claim(&claimer, &held);
-            journal.run_started(RunRecord::new(run, "python")).await;
+            let start = journal.run_started(RunRecord::new(run, "python"));
+            journal.as_runner(&claimer, start).await;
             assert!(journal.leave_claim(run, &held), "{how:?}");
             journal.wait_leaving().await;
 
             let args = json!({"n": 1});
-            journal
-                .call(CallRecord::new(run, 1, "svc.fetch", args.clone()))
-                .await;
+            let call = journal.call(CallRecord::new(run, 1, "svc.fetch", args.clone()));
+            journal.as_runner(&claimer, call).await;
             let policy = Policy::new(vec![Rule::new("all", Verdict::Allow)]).expect("policy");
             let gate = Gate::new(policy, journal.clone());
             let (call, state) = (Call::new("svc.fetch", args).sequence(1), RunState::new(run));
-            let mut decided = Box::pin(gate.check(&call, &state));
+            let mut decided = Box::pin(journal.as_runner(&claimer, gate.check(&call, &state)));
             let mut flushed = Box::pin(journal.flush_run(run));
             let short = Duration::from_millis(50);
             assert!(
@@ -7457,7 +7457,8 @@ mod tests {
         // Its row is another claimer's: the store refuses its records.
         let claimer = journal.claimer(run);
         journal.under_claim(&claimer, &held("srv_a"));
-        journal.run_started(RunRecord::new(run, "python")).await;
+        let start = journal.run_started(RunRecord::new(run, "python"));
+        journal.as_runner(&claimer, start).await;
         journal.flush().await.expect("no store failure");
         assert!(journal.claim_lost(run));
         let mut others = Vec::new();
@@ -7468,16 +7469,12 @@ mod tests {
         }
         assert_eq!(journal.claimed_run_ids().len(), 5_001, "each claim is lost");
         let args = json!({"n": 1});
-        journal
-            .call(CallRecord::new(run, 1, "svc.fetch", args.clone()))
-            .await;
+        let call = journal.call(CallRecord::new(run, 1, "svc.fetch", args.clone()));
+        journal.as_runner(&claimer, call).await;
         let policy = Policy::new(vec![Rule::new("all", Verdict::Allow)]).expect("policy");
-        let decided = Gate::new(policy, journal.clone())
-            .check(
-                &Call::new("svc.fetch", args).sequence(1),
-                &RunState::new(run),
-            )
-            .await;
+        let gate = Gate::new(policy, journal.clone());
+        let (call, state) = (Call::new("svc.fetch", args).sequence(1), RunState::new(run));
+        let decided = journal.as_runner(&claimer, gate.check(&call, &state)).await;
         assert!(
             !matches!(decided, Outcome::Allowed(_)),
             "a call was allowed for a claimer that lost its run"
@@ -7576,7 +7573,8 @@ mod tests {
             assert!(journal.leave_claim(run, &newer));
             journal.settle_claim(run, &older, LetGo::Lost);
             assert!(!journal.claim_lost(run), "{how:?}: the newer claim");
-            journal.run_started(RunRecord::new(run, "python")).await;
+            let start = journal.run_started(RunRecord::new(run, "python"));
+            journal.as_runner(&claimer, start).await;
             journal.settle_claim(run, &newer, how);
             journal.flush_run(run).await.expect("stored");
             assert!(!journal.claim_lost(run), "{how:?}");
@@ -7600,10 +7598,12 @@ mod tests {
         // Its row is not this claim's: it has none here.
         let claimer = journal.claimer(run);
         journal.under_claim(&claimer, &held);
-        journal.run_started(RunRecord::new(run, "python")).await;
+        let start = journal.run_started(RunRecord::new(run, "python"));
+        journal.as_runner(&claimer, start).await;
         assert!(journal.leave_claim(run, &held));
         journal.wait_leaving().await;
-        journal.run_state(run, RunStateKind::Suspended).await;
+        let state = journal.run_state(run, RunStateKind::Suspended);
+        journal.as_runner(&claimer, state).await;
         journal.settle_claim(run, &held, LetGo::Kept);
         assert!(journal.claim_lost(run), "the refusal was forgotten");
         assert!(
@@ -7640,7 +7640,8 @@ mod tests {
         b.run_finished(RunFinished::new(run, RunEnd::Done)).await;
         b.flush().await.expect("b's end");
         // Both queued before the writer runs: this test has one thread.
-        a.run_state(run, RunStateKind::Suspended).await;
+        a.as_runner(&claimer, a.run_state(run, RunStateKind::Suspended))
+            .await;
         a.approval_delivery_failed(DeliveryFailed {
             run_id: run.to_owned(),
             approval_id: "apr_1".to_owned(),

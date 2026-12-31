@@ -84,47 +84,44 @@ const AFTER: u64 = WALL_MS + LEASE_GRACE_MS + 1;
 async fn drops_a_lost_claims_records(store: Arc<impl Both>) {
     let (a, b) = (journal(&store), journal(&store));
     stored_run(&*store, &a, "run_1").await;
-    let _a_claimed = claim(&*store, &a, "run_1", "a", 0).await;
-    a.run_state("run_1", RunStateKind::Running).await;
+    let (_, a_runner) = claim(&*store, &a, "run_1", "a", 0).await;
+    a.as_runner(&a_runner, a.run_state("run_1", RunStateKind::Running))
+        .await;
     a.flush().await.expect("A holds the run");
     // B takes the run over, and has journaled nothing yet.
-    let (held, _held_claimer) = claim(&*store, &b, "run_1", "b", AFTER).await;
+    let (held, b_runner) = claim(&*store, &b, "run_1", "b", AFTER).await;
     let held = held.held();
     let args = json!({"order": "o-1"});
-    a.call(CallRecord::new("run_1", 1, "svc.refund", args.clone()))
-        .await;
+    let call = CallRecord::new("run_1", 1, "svc.refund", args.clone());
+    a.as_runner(&a_runner, a.call(call)).await;
     let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
-    let decided = Gate::new(policy, a.clone())
-        .check(
-            &Call::new("svc.refund", args).sequence(1),
-            &RunState::new("run_1"),
-        )
-        .await;
+    let gate = Gate::new(policy, a.clone());
+    let (call, state) = (
+        Call::new("svc.refund", args).sequence(1),
+        RunState::new("run_1"),
+    );
+    let decided = a.as_runner(&a_runner, gate.check(&call, &state)).await;
     assert!(
         !matches!(decided, Outcome::Allowed(_)),
         "a call was allowed with its `allow` not stored"
     );
-    a.result(ResultRecord::new(
-        "run_1",
-        1,
-        CallStatus::Ok,
-        json!("refunded"),
-    ))
-    .await;
-    a.run_finished(RunFinished::new("run_1", RunEnd::Done))
-        .await;
+    let result = ResultRecord::new("run_1", 1, CallStatus::Ok, json!("refunded"));
+    a.as_runner(&a_runner, a.result(result)).await;
+    let end = RunFinished::new("run_1", RunEnd::Done);
+    a.as_runner(&a_runner, a.run_finished(end)).await;
     a.flush().await.expect("a lost claim is no store failure");
     assert!(a.claim_lost("run_1"));
     assert!(a.ensure_writable("run_1").is_err());
     // What B writes next is linked to what the store holds.
-    b.run_state("run_1", RunStateKind::Running).await;
-    b.run_finished(RunFinished::new("run_1", RunEnd::Failed))
+    b.as_runner(&b_runner, b.run_state("run_1", RunStateKind::Running))
         .await;
+    let end = RunFinished::new("run_1", RunEnd::Failed);
+    b.as_runner(&b_runner, b.run_finished(end)).await;
     b.flush_run("run_1").await.expect("B holds the run");
     assert!(!b.claim_lost("run_1"));
     // The stale claimer stays refused after the holder's end.
-    a.run_finished(RunFinished::new("run_1", RunEnd::Done))
-        .await;
+    let end = RunFinished::new("run_1", RunEnd::Done);
+    a.as_runner(&a_runner, a.run_finished(end)).await;
     a.flush().await.expect("no store failure");
     let entries = store.entries("run_1").await.expect("entries");
     assert_eq!(
@@ -175,8 +172,12 @@ async fn drops_one_runs_records(store: Arc<impl Both>) {
     a.run_started(RunRecord::new("run_live", "python")).await;
     for sequence in 1..=2 {
         for run in ["run_lost", "run_held", "run_live"] {
-            a.call(CallRecord::new(run, sequence, "svc.ping", json!({})))
-                .await;
+            let call = a.call(CallRecord::new(run, sequence, "svc.ping", json!({})));
+            // `run_live` has no row, and no claimer.
+            match ["run_lost", "run_held"].iter().position(|at| *at == run) {
+                Some(at) => a.as_runner(&claimers[at].1, call).await,
+                None => call.await,
+            }
         }
     }
     a.flush().await.expect("a lost claim is no store failure");
@@ -213,21 +214,21 @@ async fn app_006_a_lost_claim_drops_no_other_runs_records_in_sqlite() {
 async fn keeps_its_own_records(store: Arc<impl Both>) {
     let a = journal(&store);
     let stray = |sequence| CallRecord::new("run_1", sequence, "svc.ping", json!({}));
-    let let_go = async |held: &Held, sequence| {
-        a.call(stray(sequence)).await;
+    let let_go = async |runner: &Claimer, held: &Held, sequence| {
+        a.as_runner(runner, a.call(stray(sequence))).await;
         a.leave_claim("run_1", held);
         a.flush_leaving("run_1").await.expect("under its claim");
     };
     stored_run(&*store, &a, "run_1").await;
     // Stored again.
-    let (taken, _taken_claimer) = claim(&*store, &a, "run_1", "a", 0).await;
-    let_go(&taken.held(), 1).await;
+    let (taken, runner) = claim(&*store, &a, "run_1", "a", 0).await;
+    let_go(&runner, &taken.held(), 1).await;
     assert!(store.put_suspended(&taken).await.expect("again"));
     a.settle_claim("run_1", &taken.held(), LetGo::Released);
-    a.call(stray(2)).await;
+    a.as_runner(&runner, a.call(stray(2))).await;
     // Its answer kept.
-    let (taken, _taken_claimer) = claim(&*store, &a, "run_1", "a", 0).await;
-    let_go(&taken.held(), 3).await;
+    let (taken, runner) = claim(&*store, &a, "run_1", "a", 0).await;
+    let_go(&runner, &taken.held(), 3).await;
     let held = taken.held();
     assert!(
         store
@@ -236,11 +237,11 @@ async fn keeps_its_own_records(store: Arc<impl Both>) {
             .expect("answer")
     );
     a.settle_claim("run_1", &held, LetGo::Released);
-    a.call(stray(4)).await;
+    a.as_runner(&runner, a.call(stray(4))).await;
     a.flush_run("run_1").await.expect("after its answer");
     // Its row removed.
     assert!(store.take_kept("run_1", b"ANSWER").await.expect("delete"));
-    a.call(stray(5)).await;
+    a.as_runner(&runner, a.call(stray(5))).await;
     a.flush_run("run_1").await.expect("after its row went");
     let entries = store.entries("run_1").await.expect("entries");
     let calls: Vec<_> = entries
@@ -271,13 +272,13 @@ async fn app_006_a_claimer_that_let_go_loses_no_record_in_sqlite() {
 async fn drops_records_of_a_row_that_is_gone(store: Arc<impl Both>) {
     let a = journal(&store);
     stored_run(&*store, &a, "run_1").await;
-    let (held, _held_claimer) = claim(&*store, &a, "run_1", "a", 0).await;
+    let (held, runner) = claim(&*store, &a, "run_1", "a", 0).await;
     let held = held.held();
     let removed = store.delete_suspended("run_1", &held).await;
     assert!(removed.expect("delete"), "the row stayed");
     let before = store.entries("run_1").await.expect("entries");
-    a.call(CallRecord::new("run_1", 1, "svc.ping", json!({})))
-        .await;
+    let call = CallRecord::new("run_1", 1, "svc.ping", json!({}));
+    a.as_runner(&runner, a.call(call)).await;
     a.flush().await.expect("a lost claim is no store failure");
     assert!(a.claim_lost("run_1"));
     let entries = store.entries("run_1").await.expect("entries");
@@ -306,11 +307,11 @@ async fn app_006_a_claimer_that_forgets_the_run_still_writes_under_its_claim() {
     let store = Arc::new(MemoryStore::new());
     let (a, b) = (journal(&store), journal(&store));
     stored_run(&*store, &a, "run_1").await;
-    let _a_claimed = claim(&*store, &a, "run_1", "a", 0).await;
+    let (_, runner) = claim(&*store, &a, "run_1", "a", 0).await;
     a.forget("run_1");
     let _b_claimed = claim(&*store, &b, "run_1", "b", AFTER).await;
-    a.run_finished(RunFinished::new("run_1", RunEnd::Done))
-        .await;
+    let end = RunFinished::new("run_1", RunEnd::Done);
+    a.as_runner(&runner, a.run_finished(end)).await;
     a.flush().await.expect("a lost claim is no store failure");
     assert!(a.claim_lost("run_1"));
     let entries = store.entries("run_1").await.expect("entries");
@@ -327,15 +328,215 @@ async fn app_006_an_older_claimer_does_not_put_its_claim_over_a_newer_ones() {
     stored_run(&*store, &a, "run_1").await;
     let (old, _old_claimer) = claim(&*store, &a, "run_1", "a", 0).await;
     let old = old.held();
-    let (new, _new_claimer) = claim(&*store, &a, "run_1", "a", AFTER).await;
+    let (new, new_runner) = claim(&*store, &a, "run_1", "a", AFTER).await;
     let new = new.held();
     assert!(!a.leave_claim("run_1", &old), "the older claim was in use");
     a.settle_claim("run_1", &old, LetGo::Lost);
-    a.call(CallRecord::new("run_1", 1, "svc.ping", json!({})))
-        .await;
+    let call = CallRecord::new("run_1", 1, "svc.ping", json!({}));
+    a.as_runner(&new_runner, a.call(call)).await;
     a.flush_run("run_1").await.expect("under the newer claim");
     assert!(
         a.leave_claim("run_1", &new),
         "the newer claim was not in use"
+    );
+}
+
+/// The gate, allowing every call, over `journal`.
+fn gate(journal: &Arc<Journal>) -> Gate {
+    let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
+    Gate::new(policy, journal.clone())
+}
+
+/// Whether `gate` allows call `sequence` of `run_1`, whose record it has.
+async fn allowed(gate: &Gate, sequence: u64) -> bool {
+    let call = Call::new("svc.refund", json!({"n": 1})).sequence(sequence);
+    let decided = gate.check(&call, &RunState::new("run_1")).await;
+    matches!(decided, Outcome::Allowed(_))
+}
+
+fn refund(sequence: u64) -> CallRecord {
+    CallRecord::new("run_1", sequence, "svc.refund", json!({"n": 1}))
+}
+
+/// The states and the calls' records of `run_1`, after its start and its
+/// first `suspended`.
+async fn since_stored(store: &impl Store) -> Vec<EntryKind> {
+    let entries = store.entries("run_1").await.expect("entries");
+    verify_chain(&entries).expect("the chain verifies");
+    kinds(&entries)[2..].to_vec()
+}
+
+/// #544, rule 5 of 8245311384. Two runners of one run in one process, C1
+/// and the newer C2, make the same call, as a replay does. C1's call goes
+/// to the queue, then C2's, then C1's decision: it finds no call of its own
+/// runner's that the store takes, so it is an error, and it takes nothing
+/// from C2, whose decision is stored.
+///
+/// - Before C2 forgets what this process kept for the run, and after, when
+///   C1's call is not open any more.
+/// - C1 also ends the run, or suspends it, between C2's call and C2's
+///   decision: the store refuses that record, and C2's call stays open.
+#[tokio::test]
+async fn app_006_a_decision_is_matched_to_a_call_of_its_own_runner() {
+    for (forgets, ends) in [
+        (false, None),
+        (true, None),
+        (false, Some(false)),
+        (false, Some(true)),
+    ] {
+        let what = format!("C2 forgets: {forgets}, C1 ends: {ends:?}");
+        let store = Arc::new(MemoryStore::new());
+        let journal = journal(&store);
+        stored_run(&*store, &journal, "run_1").await;
+        let gate = gate(&journal);
+        let (_, c1) = claim(&*store, &journal, "run_1", "a", 0).await;
+        let (_, c2) = claim(&*store, &journal, "run_1", "a", AFTER).await;
+        journal.as_runner(&c1, journal.call(refund(1))).await;
+        if forgets {
+            journal.forget("run_1");
+        }
+        journal.as_runner(&c2, journal.call(refund(1))).await;
+        if let Some(suspends) = ends {
+            let end = async {
+                if suspends {
+                    journal.run_state("run_1", RunStateKind::Suspended).await;
+                } else {
+                    let end = RunFinished::new("run_1", RunEnd::Done);
+                    journal.run_finished(end).await;
+                }
+            };
+            journal.as_runner(&c1, end).await;
+        }
+        assert!(
+            !journal.as_runner(&c1, allowed(&gate, 1)).await,
+            "{what}: C1's call was allowed"
+        );
+        assert!(
+            journal.as_runner(&c2, allowed(&gate, 1)).await,
+            "{what}: C2's call was refused"
+        );
+        let c2_goes_on = async {
+            assert_eq!(journal.flush_run("run_1").await, Ok(()), "{what}");
+            assert!(!journal.claim_lost("run_1"), "{what}: C2's claim");
+        };
+        journal.as_runner(&c2, c2_goes_on).await;
+        let c1_is_told = async { journal.claim_lost("run_1") };
+        assert!(journal.as_runner(&c1, c1_is_told).await, "{what}: C1's");
+        assert_eq!(
+            since_stored(&*store).await,
+            [EntryKind::Call, EntryKind::Decision],
+            "{what}: C2's call and its decision, and nothing of C1's"
+        );
+    }
+}
+
+/// How a record is made with no runner of its run named (#544).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unnamed {
+    /// Outside any scope.
+    Outside,
+    /// By a task started inside the runner's scope (rule 4).
+    Spawned,
+    /// Inside another run's scope.
+    OtherRun,
+    /// Inside a scope of a second runner of the run, inside the first's
+    /// (rule 6).
+    Nested,
+}
+
+/// #544, rules 2, 4 and 6 of 8245311384: a record of a run that has a row
+/// here, stored by a live run or claimed, is refused when it does not say
+/// whose it is. A decision is an error, so its call is not sent; nothing of
+/// it is stored; and the run is not writable any more. Never is it written
+/// under the claim the run has at that moment.
+#[tokio::test]
+async fn app_006_a_record_that_names_no_runner_is_refused_for_a_run_with_a_row() {
+    for claimed in [false, true] {
+        for how in [
+            Unnamed::Outside,
+            Unnamed::Spawned,
+            Unnamed::OtherRun,
+            Unnamed::Nested,
+        ] {
+            let what = format!("{how:?}, claimed: {claimed}");
+            let store = Arc::new(MemoryStore::new());
+            let journal = journal(&store);
+            stored_run(&*store, &journal, "run_1").await;
+            let runner = if claimed {
+                claim(&*store, &journal, "run_1", "a", 0).await.1
+            } else {
+                let live = journal.claimer("run_1");
+                journal.row_stored(&live, "apr_1", row("run_1").mark());
+                live
+            };
+            let gate = Arc::new(gate(&journal));
+            // The control: the runner's own call.
+            let own = async {
+                journal.call(refund(1)).await;
+                allowed(&gate, 1).await
+            };
+            assert!(journal.as_runner(&runner, own).await, "{what}: the control");
+
+            let unnamed = {
+                let (journal, gate) = (journal.clone(), gate.clone());
+                async move {
+                    journal.call(refund(2)).await;
+                    allowed(&gate, 2).await
+                }
+            };
+            let other = match how {
+                Unnamed::OtherRun => journal.claimer("run_2"),
+                _ => journal.claimer("run_1"),
+            };
+            let allowed = match how {
+                Unnamed::Outside => unnamed.await,
+                Unnamed::Spawned => {
+                    let started = async { tokio::spawn(unnamed).await.expect("the task") };
+                    journal.as_runner(&runner, started).await
+                }
+                Unnamed::OtherRun => journal.as_runner(&other, unnamed).await,
+                Unnamed::Nested => {
+                    let inner = journal.as_runner(&other, unnamed);
+                    journal.as_runner(&runner, inner).await
+                }
+            };
+            assert!(!allowed, "{what}: a call was allowed");
+            assert!(
+                journal.flush_run("run_1").await.is_err(),
+                "{what}: the run is still writable"
+            );
+            assert_eq!(
+                since_stored(&*store).await,
+                [EntryKind::Call, EntryKind::Decision],
+                "{what}: only the control's"
+            );
+        }
+    }
+}
+
+/// #544: what the rule above leaves alone. A run with no row here is
+/// journaled outside any scope as before, and the same runner's scope
+/// inside itself is that runner's.
+#[tokio::test]
+async fn app_006_a_run_with_no_row_and_a_scope_entered_twice_are_journaled() {
+    let store = Arc::new(MemoryStore::new());
+    let journal = journal(&store);
+    let gate = gate(&journal);
+    journal.run_started(RunRecord::new("run_1", "python")).await;
+    journal.run_state("run_1", RunStateKind::Running).await;
+    let live = journal.claimer("run_1");
+    journal.call(refund(1)).await;
+    assert!(allowed(&gate, 1).await, "a run with no row");
+    let twice = async {
+        journal.call(refund(2)).await;
+        allowed(&gate, 2).await
+    };
+    let twice = journal.as_runner(&live, journal.as_runner(&live, twice));
+    assert!(twice.await, "one scope entered twice");
+    assert_eq!(journal.flush_run("run_1").await, Ok(()));
+    let (call, decision) = (EntryKind::Call, EntryKind::Decision);
+    assert_eq!(
+        since_stored(&*store).await,
+        [call, decision, call, decision]
     );
 }
