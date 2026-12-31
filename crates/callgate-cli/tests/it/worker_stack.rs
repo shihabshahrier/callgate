@@ -8,8 +8,9 @@
 //! of the stack `serve` sets ([`HALF_WORKER_STACK`]), so a path that grows
 //! past half turns its row red, here, rather than aborting `serve` for a
 //! user. An overflow is not a panic: the process aborts. The path's depth
-//! follows the nesting of a script's arguments and of a server's result,
-//! so one row nests both as deep as the run takes them.
+//! follows the nesting of a script's arguments, of a server's result and of
+//! a client's arguments, so rows nest each as deep as its path takes it:
+//! a script's run, passthrough's calls and code mode's `call_tool`.
 
 use std::path::Path;
 use std::process::Stdio;
@@ -50,6 +51,16 @@ const PLANNED: &str = "svc.ping()\nsvc.refund(order='o-1')\nprint('done')\n";
 const SCRIPT: &str = "svc.ping()\nfor _ in range(1):\n    svc.refund(order='o-1')\nprint('done')\n";
 
 const TERMINAL: &str = "[\"terminal\"]";
+
+/// The most levels callgate reads in a client's message
+/// (`callgate_mcp::MAX_NESTING`). A `tools/call` puts a call's arguments
+/// object at the third level: the message, its `params`, the arguments.
+const MESSAGE_NESTING: usize = 127;
+/// The most levels a call's arguments nest, their object counted, for a
+/// call a person is asked about (`MAX_ASKED_DEPTH` in
+/// `crates/callgate/src/approvals.rs`, #588). One deeper is refused as
+/// `invalid_arguments`, and nobody is asked.
+const ASKED_NESTING: usize = 123;
 /// A 2026-07-28 client that answers, and a person at the terminal.
 const MCP_AND_TERMINAL: &str = "[\"mcp\", \"terminal\"]";
 
@@ -143,20 +154,26 @@ impl Setup {
     /// `short_wait` of 0 s: `svc.refund` asked about, everything else
     /// allowed.
     fn new(svc: Svc, channels: &str) -> Setup {
-        Setup::with(svc, channels, "")
+        Setup::with(svc, "code", channels, "")
+    }
+
+    /// As [`Setup::new`], in passthrough: `svc`'s tools are offered as
+    /// `svc__ping` and `svc__refund`.
+    fn passthrough(svc: Svc, channels: &str) -> Setup {
+        Setup::with(svc, "passthrough", channels, "")
     }
 
     /// As [`Setup::new`], with `svc`'s listing kept for an hour
     /// (`listing_ttl_min`), whatever `ttlMs` it sends: a request finds it
     /// fresh, and lists nothing, until `svc` is started again.
     fn listing_kept(svc: Svc, channels: &str) -> Setup {
-        Setup::with(svc, channels, "listing_ttl_min = \"1h\"\n")
+        Setup::with(svc, "code", channels, "listing_ttl_min = \"1h\"\n")
     }
 
-    fn with(svc: Svc, channels: &str, server: &str) -> Setup {
+    fn with(svc: Svc, mode: &str, channels: &str, server: &str) -> Setup {
         let dir = tempfile::tempdir().expect("dir");
         let config = format!(
-            "version = 1\n\n[expose]\nmode = \"code\"\n\n[journal]\nstore = {journal:?}\n\n\
+            "version = 1\n\n[expose]\nmode = {mode:?}\n\n[journal]\nstore = {journal:?}\n\n\
              [secrets]\nbackend = \"env\"\n\n\
              [approvals]\nchannels = {channels}\nshort_wait = \"0s\"\ntimeout = \"1h\"\n\n\
              {table}{server}\n\
@@ -379,6 +396,17 @@ fn ran(answer: &Value, run_id: &str) {
     assert!(output(answer).contains("done"), "{answer}");
 }
 
+/// `arrays` arrays nested around a number: `[[1]]` for 2.
+fn nested(arrays: usize) -> Value {
+    (0..arrays).fold(json!(1), |inner, _| json!([inner]))
+}
+
+/// The answer is the downstream tool's result `text`, not an error.
+fn answered(answer: &Value, text: &str) {
+    assert_ne!(answer["isError"], json!(true), "{answer}");
+    assert!(answer.to_string().contains(text), "{answer}");
+}
+
 /// Waits until run `run_id` has a stored row: its plan's wait is stored.
 async fn stored(setup: &Setup, run_id: &str) {
     let deadline = Instant::now() + AT_ONCE;
@@ -570,6 +598,81 @@ async fn app_006_783_arguments_and_a_result_nested_as_deep_as_a_run_takes_on_hal
     let (run, requests) = pending_run(&send(&client, Some("c1"), &script).await);
     setup.approve(&requests[0]).await;
     let joined = send(&client, Some("c1"), &script).await;
+    stop(child, client).await;
+    ran(&joined, &run);
+    assert_eq!(setup.made(), (1, 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_783_a_passthrough_call_asked_about_resumes_with_arguments_at_their_cap_on_half_the_worker_stack()
+ {
+    // Passthrough: `svc__refund` is asked about, stored as a one-call run
+    // under `short_wait` 0 s, approved, then sent again, so the stored run
+    // is claimed and its call made inside that request. Its one argument
+    // nests as deep as a call a person is asked about may: the arguments
+    // object is one of those levels.
+    let setup = Setup::passthrough(Svc::stdio(), TERMINAL);
+    let arguments = json!({"order": nested(ASKED_NESTING - 1)});
+    let (child, client) = setup.serve(&on_half_the_stack()).await;
+    let first = call(&client, Some("c1"), "svc__refund", arguments.clone()).await;
+    let (_, requests) = pending_run(&first);
+    setup.approve(&requests[0]).await;
+    let again = call(&client, Some("c1"), "svc__refund", arguments).await;
+    stop(child, client).await;
+    answered(&again, "refunded");
+    assert_eq!(setup.made(), (0, 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_783_a_passthrough_call_allowed_at_once_with_arguments_at_their_cap_on_half_the_worker_stack()
+ {
+    // Passthrough: `svc__ping` is allowed and sent at once, its one
+    // argument nested as deep as a client's message can carry it. Its
+    // answer is the server's: the mock's record of so deep a call is past
+    // what serde_json reads back, so the record is not read.
+    let setup = Setup::passthrough(Svc::stdio(), TERMINAL);
+    let arguments = json!({"order": nested(MESSAGE_NESTING - 3)});
+    let (child, client) = setup.serve(&on_half_the_stack()).await;
+    let answer = call(&client, Some("c1"), "svc__ping", arguments).await;
+    stop(child, client).await;
+    answered(&answer, "pong");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_783_call_tool_with_arguments_at_their_caps_on_half_the_worker_stack() {
+    // Code mode's `call_tool`, a guard on that path: `svc.ping` allowed,
+    // its argument as deep as a client's message carries it (the message,
+    // its `params`, `call_tool`'s arguments and the call's arguments are
+    // four levels); then `svc.refund` asked about, stored, approved and
+    // sent again, its argument as deep as a call asked about may nest.
+    let setup = Setup::new(Svc::stdio(), TERMINAL);
+    let ping = json!({"tool": "svc.ping", "arguments": {"order": nested(MESSAGE_NESTING - 4)}});
+    let refund = json!({"tool": "svc.refund",
+                        "arguments": {"order": nested(ASKED_NESTING - 1)}});
+    let (child, client) = setup.serve(&on_half_the_stack()).await;
+    let pinged = call(&client, Some("c1"), "call_tool", ping).await;
+    let first = call(&client, Some("c1"), "call_tool", refund.clone()).await;
+    let (_, requests) = pending_run(&first);
+    setup.approve(&requests[0]).await;
+    let again = call(&client, Some("c1"), "call_tool", refund).await;
+    stop(child, client).await;
+    answered(&pinged, "pong");
+    answered(&again, "refunded");
+    assert_eq!(setup.made(), (1, 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_783_rust_min_stack_does_not_lower_the_worker_stack() {
+    // `RUST_MIN_STACK` may raise the stack of `serve`'s runtime threads, as
+    // `serve_panics` does, and does not lower it: on 64 KiB of it, with no
+    // hook, the first row's path runs to its end.
+    let setup = Setup::new(Svc::stdio(), TERMINAL);
+    let (child, client) = setup
+        .serve(&[("RUST_MIN_STACK", (64 * 1024).to_string())])
+        .await;
+    let (run, requests) = pending_run(&send(&client, Some("c1"), PLANNED).await);
+    setup.approve(&requests[0]).await;
+    let joined = send(&client, Some("c1"), PLANNED).await;
     stop(child, client).await;
     ran(&joined, &run);
     assert_eq!(setup.made(), (1, 1));
