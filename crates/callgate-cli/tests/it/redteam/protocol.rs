@@ -56,7 +56,10 @@ fn workers(root: u32) -> (BTreeSet<u32>, BTreeSet<u32>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tru_002_protocol_a_call_after_done_reaches_no_server_and_spoils_no_run() {
     // Every worker is the testkit's fake one, scripted to finish each run
-    // with `done` and then send a `call` anyway. More runs than the pool has
+    // with `done` and send a `call` after it anyway, in the same write: the
+    // host has both when it reads the first, however slow the machine
+    // (#784). A `call` that comes only after the next `start` is that run's,
+    // which the threat model states as the limit. More runs than the pool has
     // workers: every one answers as its `done` said, none is spoiled by an
     // earlier worker's stray message, the stray calls never reach `svc`, and
     // the workers that sent them do not pile up.
@@ -80,10 +83,13 @@ async fn tru_002_protocol_a_call_after_done_reaches_no_server_and_spoils_no_run(
     let worker = callgate_testkit::fake_worker::install_scripted(
         project.path(),
         &[
-            json!({"type": "done", "output": "finished\n", "value": null,
-                   "stats": {"duration_ms": 0, "calls": 0, "peak_memory_bytes": 0}}),
-            json!({"type": "call", "seq": 1, "tool": "svc.ping", "arguments": {},
-                   "position": {"line": 1, "column": 1}}),
+            json!({"together": [
+                {"type": "done", "output": "finished\n", "value": null,
+                 "stats": {"duration_ms": 0, "calls": 0, "peak_memory_bytes": 0}},
+                {"type": "call", "seq": 1, "tool": "svc.ping", "arguments": {},
+                 "position": {"line": 1, "column": 1}},
+            ]}),
+            json!({"end": true}),
         ],
     );
     let serve = project

@@ -1,0 +1,9 @@
+extensions:
+  a:
+    cmd: a-mcp
+      # turn on later
+  b:
+    cmd: b-mcp
+    description: |
+      notes
+GOOSE_MODE: auto

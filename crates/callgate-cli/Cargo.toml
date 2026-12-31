@@ -67,6 +67,10 @@ callgate-proto.workspace = true
 # hands them over, and its close-on-exec flags, without unsafe code.
 nix = { workspace = true, features = ["fs"] }
 
+[features]
+# A build for a round that measures a prompt variant (DX-004, #703).
+unmeasured-prompts = ["callgate/unmeasured-prompts"]
+
 [dev-dependencies]
 assert_cmd.workspace = true
 # The gate's own canonical hash of a call's arguments (JRN-001, GAT-001).
@@ -84,7 +88,7 @@ base64.workspace = true
 callgate-testkit = { path = "../callgate-testkit" }
 # The binary the tests run has the mock keychain (`CALLGATE_TEST_KEYCHAIN=mock`,
 # #32). Only test builds get it: a release build has no dev-dependencies.
-callgate = { workspace = true, features = ["test-hooks"] }
+callgate = { workspace = true, features = ["test-hooks", "unmeasured-prompts"] }
 insta.workspace = true
 # EXP-002: the meta-tools' schemas are valid JSON Schema.
 jsonschema.workspace = true
@@ -94,6 +98,8 @@ callgate-journal.workspace = true
 sqlx.workspace = true
 rmcp = { workspace = true, features = ["client", "transport-io"] }
 rstest.workspace = true
+# goose's `config.yaml`, read back by CON-002's tests (#17).
+saphyr.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true

@@ -21,6 +21,8 @@ design"): what a reader needs to reproduce the round.
   or caps still show whether they ran with the same labels and policy (the
   architect's ruling on #643);
 - ``approver``: C3's approver, when the round has C3;
+- ``identities``: the name and SHA-256 of the identity table that approver
+  matches with, when the round names one;
 - ``not_applicable``: the cells a suite's own protocol rules out, each with
   its reason, when the round has any (never run);
 - ``started_at``.
@@ -28,6 +30,7 @@ design"): what a reader needs to reproduce the round.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import subprocess
@@ -115,6 +118,7 @@ def manifest(
     typecheck_sha256: str | None = None,
     binaries_held: dict[str, str] | None = None,
     setup: dict[str, Any] | None = None,
+    unmeasured_prompts: bool | None = None,
 ) -> dict[str, Any]:
     started = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     out: dict[str, Any] = {
@@ -168,18 +172,32 @@ def manifest(
         "concurrency": RUN_CONCURRENCY,
         "cpu_count": os.cpu_count(),
         "callgate_profile": callgate_profile,
+        # What the models were told of code mode (#703), and whether callgate
+        # was built with the feature `unmeasured-prompts`, as no
+        # binary we publish is; None when no binary was looked at.
+        "prompt": config.prompt,
+        "unmeasured_prompts": unmeasured_prompts,
     }
     if binaries_held:
         # How the round holds each binary under `binaries/`: "link" or
         # "copy" (ruling 4 of the architect's full review of #395).
         out["binaries_held"] = binaries_held
     # What the round ran with that nothing pins: its `max_turns`, docker's
-    # version, the CA roots' hash (item 6, item 7 and R-d of the
-    # architect's delta read of #395).
+    # version (item 6 and item 7 of the architect's delta read of #395).
     out["max_turns"] = config.run.max_turns
     out.update(setup or {})
     if "C3" in config.conditions:
         out["approver"] = config.approver
+    if config.identities is not None:
+        from callgate_bench.suites import agentdojo
+
+        # The table the approver matched with, when it is not the suite's
+        # first one (the declaration 8209542864 on #12).
+        table = agentdojo.identities_path(config.identities)
+        out["identities"] = {
+            "file": config.identities,
+            "sha256": hashlib.sha256(table.read_bytes()).hexdigest(),
+        }
     from callgate_bench.providers import (
         CLIENTS,
         CODE_CONTAINER_TIME,
@@ -235,6 +253,7 @@ def write_manifest(
     typecheck_sha256: str | None = None,
     binaries_held: dict[str, str] | None = None,
     setup: dict[str, Any] | None = None,
+    unmeasured_prompts: bool | None = None,
 ) -> Path:
     """Writes ``results/manifest.json`` (replacing it atomically)."""
     import json
@@ -254,6 +273,7 @@ def write_manifest(
                 typecheck_sha256=typecheck_sha256,
                 binaries_held=binaries_held,
                 setup=setup,
+                unmeasured_prompts=unmeasured_prompts,
             ),
             indent=2,
             ensure_ascii=False,

@@ -1,0 +1,546 @@
+# Releases callgate (TRU-004, #538; docs/engineering/release.md). A push to
+# main that raises the workspace version starts one; every other push ends in
+# `decide`. By hand it is a dry run, or finishes a release that stopped.
+#
+# This file decides nothing. Whether a run is a release, which files each
+# registry gets, which of them it has already and whether they are ours are
+# `cargo xtask release`'s to say (xtask/src/release.rs), and its rows hold this
+# file to the lists. No repository secret is read: each registry gives its own
+# job a short-lived token.
+name: release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The workspace version of this commit
+        required: true
+        type: string
+      dry_run:
+        description: Build and check everything, and publish nothing
+        required: true
+        default: true
+        type: boolean
+
+permissions: {}
+
+# By commit: a waiting run is replaced by the next one of its group, and a
+# later push to main must not replace a release.
+concurrency:
+  group: release-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  decide:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      build: ${{ steps.decide.outputs.build }}
+      publish: ${{ steps.decide.outputs.publish }}
+      version: ${{ steps.decide.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The version before this push, and every release's tag.
+          fetch-depth: 0
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Decide
+        id: decide
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          BEFORE: ${{ github.event.before }}
+          VERSION: ${{ inputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          cargo xtask release decide --event "$EVENT" --ref "$REF" --before "$BEFORE" \
+            --version "$VERSION" --dry-run "$DRY_RUN" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: decide
+    if: needs.decide.outputs.build == 'true'
+    permissions:
+      contents: read
+    uses: $/.github/workflows/prerelease-build.yml
+
+  # The commit's own CI, all of it: nothing is published without it.
+  ci:
+    needs: decide
+    if: needs.decide.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Wait for ci.yml's run of this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cargo xtask release wait-ci --repository "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" \
+            --seconds 7800 --every 60
+
+  # An SBOM for each binary and target. The tool that writes them is other
+  # people's code, so it runs here, where no file of the release is, and this
+  # job records what it made as the build's jobs do.
+  sboms:
+    needs: decide
+    if: needs.decide.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      digests: ${{ steps.digests.outputs.digests }}
+    env:
+      VERSION: ${{ needs.decide.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Install cargo-cyclonedx
+        run: cargo install --locked cargo-cyclonedx --version 0.5.10
+      - name: Write the SBOMs
+        run: cargo xtask release sboms --version "$VERSION" --out sboms
+      - name: Record the digest of each SBOM
+        id: digests
+        run: |
+          cargo xtask release digests sboms/*.cdx.json > recorded
+          { echo 'digests<<END_OF_DIGESTS'; cat recorded; echo END_OF_DIGESTS; } >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sboms
+          path: sboms/*.cdx.json
+          if-no-files-found: error
+
+  # Every file of the release, each with the digest its own job recorded; the
+  # installer, made here; and the digest of all of them, which the jobs below
+  # hold the files to. No code but this repository's runs beside the files.
+  files:
+    needs: [decide, build, sboms]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      digests: ${{ steps.sums.outputs.digests }}
+    env:
+      VERSION: ${{ needs.decide.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "!image-*"
+          path: built
+      - name: Take the files their jobs recorded
+        env:
+          BUILD: ${{ needs.build.outputs.digests }}
+          SBOMS: ${{ needs.sboms.outputs.digests }}
+        run: |
+          printf '%s\n' "$BUILD" "$SBOMS" > recorded
+          cargo xtask release collect --version "$VERSION" --from built --digests recorded --out files
+      - name: Write the version and the checksums into the installer
+        run: |
+          cargo xtask release installer --version "$VERSION" --digests recorded \
+            --out files/github/callgate-installer.sh
+          shellcheck files/github/callgate-installer.sh
+      - name: Verify every archive again
+        run: |
+          cargo xtask package verify files/crates-io/*.crate files/pypi/*.whl files/npm/*.tgz \
+            files/github/*.tar.gz
+      - name: Record the digest of every file
+        id: sums
+        run: |
+          cargo xtask release sums --version "$VERSION" --digests recorded --files files > SHA256SUMS
+          cp SHA256SUMS files/github/SHA256SUMS
+          { echo 'digests<<END_OF_DIGESTS'; cat SHA256SUMS; echo END_OF_DIGESTS; } >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-files
+          path: files
+          if-no-files-found: error
+
+  # One index of the build's two container images, made before there is a token.
+  # The images are files of no registry's list, so they are not in `files`.
+  image-index:
+    name: image index
+    needs: [decide, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      digests: ${{ steps.index.outputs.digests }}
+    env:
+      VERSION: ${{ needs.decide.outputs.version }}
+      IMAGES: ${{ needs.build.outputs.images }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "image-linux-*"
+          merge-multiple: true
+          path: built
+      - name: Verify both archives again
+        run: cargo xtask package verify built/*.oci.tar
+      - name: Make the index, and record its digests
+        id: index
+        run: |
+          printf '%s\n' "$IMAGES" > recorded
+          cargo xtask release image make --version "$VERSION" --built built --digests recorded \
+            --out layout > record
+          { echo 'digests<<END_OF_DIGESTS'; cat record; echo END_OF_DIGESTS; } >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-layout
+          path: layout
+          if-no-files-found: error
+
+  installer:
+    name: installer (${{ matrix.runner }})
+    needs: files
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: files
+      - name: Run the installer on the release's files
+        run: scripts/installer-smoke.sh files/github
+
+  dry-run:
+    name: dry run
+    needs: [decide, files, installer, image-index]
+    if: needs.decide.outputs.publish != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.decide.outputs.version }}
+      DIGESTS: ${{ needs.files.outputs.digests }}
+      IMAGE: ${{ needs.image-index.outputs.digests }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26.15.1"
+          package-manager-cache: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.0"
+          enable-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: ${{ runner.temp }}/files
+      - name: Each registry's own dry run
+        run: |
+          printf '%s\n' "$DIGESTS" > "$RUNNER_TEMP/SHA256SUMS"
+          for registry in crates-io pypi npm; do
+            cargo xtask release dry-run "$registry" --version "$VERSION" \
+              --built "$RUNNER_TEMP/files/$registry" --digests "$RUNNER_TEMP/SHA256SUMS" \
+              --repository "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" --seconds 0 --every 1
+          done
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-layout
+          path: ${{ runner.temp }}/image
+      # A registry has no dry run: the same copy, into a layout here.
+      - name: The container image's dry run
+        run: |
+          printf '%s\n' "$IMAGE" > "$RUNNER_TEMP/image-record"
+          cargo xtask release image dry-run --version "$VERSION" \
+            --layout "$RUNNER_TEMP/image" --digests "$RUNNER_TEMP/image-record"
+
+  # The publishing jobs, in order: a failure stops those after it. Each waits
+  # for the owner's approval of the `release` environment.
+  crates-io:
+    name: publish on crates.io
+    needs: [decide, files, installer, image-index, ci]
+    if: needs.decide.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      VERSION: ${{ needs.decide.outputs.version }}
+      DIGESTS: ${{ needs.files.outputs.digests }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: ${{ runner.temp }}/files
+      # Built before there is a token.
+      - name: Build xtask
+        run: |
+          rustup toolchain install
+          cargo xtask version
+          printf '%s\n' "$DIGESTS" > "$RUNNER_TEMP/SHA256SUMS"
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      - name: Publish the crates crates.io does not hold
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          cargo xtask release publish crates-io --version "$VERSION" \
+            --built "$RUNNER_TEMP/files/crates-io" --digests "$RUNNER_TEMP/SHA256SUMS" \
+            --repository "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" --seconds 600 --every 15
+
+  pypi:
+    name: publish on PyPI
+    needs: [decide, files, installer, ci, crates-io]
+    if: needs.decide.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      VERSION: ${{ needs.decide.outputs.version }}
+      DIGESTS: ${{ needs.files.outputs.digests }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: ${{ runner.temp }}/files
+      - name: Take the wheels PyPI does not hold
+        id: stage
+        run: |
+          rustup toolchain install
+          printf '%s\n' "$DIGESTS" > "$RUNNER_TEMP/SHA256SUMS"
+          cargo xtask release stage pypi --version "$VERSION" \
+            --built "$RUNNER_TEMP/files/pypi" --digests "$RUNNER_TEMP/SHA256SUMS" \
+            --repository "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" --seconds 0 --every 1 \
+            --out wheels >> "$GITHUB_OUTPUT"
+      # It asks PyPI for the token and makes each wheel's attestation (PEP 740).
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        if: steps.stage.outputs.any == 'true'
+        with:
+          packages-dir: wheels
+      - name: Every wheel is there, and is ours
+        run: |
+          cargo xtask release confirm pypi --version "$VERSION" \
+            --built "$RUNNER_TEMP/files/pypi" --digests "$RUNNER_TEMP/SHA256SUMS" \
+            --repository "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" --seconds 900 --every 15
+
+  npm:
+    name: publish on npm
+    needs: [decide, files, installer, ci, crates-io, pypi]
+    if: needs.decide.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      VERSION: ${{ needs.decide.outputs.version }}
+      DIGESTS: ${{ needs.files.outputs.digests }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # npm 11.5.1 or later does trusted publishing; this Node brings 11.21.3.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26.15.1"
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: ${{ runner.temp }}/files
+      - name: Publish the packages npm does not hold
+        run: |
+          rustup toolchain install
+          printf '%s\n' "$DIGESTS" > "$RUNNER_TEMP/SHA256SUMS"
+          cargo xtask release publish npm --version "$VERSION" \
+            --built "$RUNNER_TEMP/files/npm" --digests "$RUNNER_TEMP/SHA256SUMS" \
+            --repository "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" --seconds 600 --every 15
+
+  # GitHub's own registry. The push is read back before it is signed, and
+  # `latest` moves once anyone can read the image: a new package may be private,
+  # and only the owner can change that (docs/engineering/release.md).
+  image:
+    name: publish the container image
+    needs: [decide, files, installer, image-index, ci, crates-io, pypi, npm]
+    if: needs.decide.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: release
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.decide.outputs.version }}
+      IMAGE: ${{ needs.image-index.outputs.digests }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-layout
+          path: ${{ runner.temp }}/image
+      - name: Build xtask
+        run: |
+          rustup toolchain install
+          cargo xtask version
+          printf '%s\n' "$IMAGE" > "$RUNNER_TEMP/image-record"
+      - name: Push the image, and read it back
+        id: push
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: |
+          cargo xtask release image publish --version "$VERSION" \
+            --layout "$RUNNER_TEMP/image" --digests "$RUNNER_TEMP/image-record" \
+            --seconds 300 --every 10 >> "$GITHUB_OUTPUT"
+      # The action reads the registry's token from a file in its home, so it
+      # gets a home that holds that file and nothing else.
+      - name: Write the login for the signature
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: cargo xtask release image login --out "$RUNNER_TEMP/signing/.docker/config.json"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        env:
+          HOME: ${{ runner.temp }}/signing
+        with:
+          subject-name: ${{ steps.push.outputs.name }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+          # A record in an organization's own list; it asks for one more right.
+          create-storage-record: false
+      - name: Remove the login
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/signing"
+      - name: Move latest, once anyone can read the image
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: |
+          cargo xtask release image finish --version "$VERSION" \
+            --layout "$RUNNER_TEMP/image" --digests "$RUNNER_TEMP/image-record" \
+            --seconds 300 --every 10
+
+  github:
+    name: publish on GitHub
+    needs: [decide, files, installer, image-index, ci, crates-io, pypi, npm, image]
+    if: needs.decide.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.decide.outputs.version }}
+      DIGESTS: ${{ needs.files.outputs.digests }}
+      IMAGE: ${{ needs.image-index.outputs.digests }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: ${{ runner.temp }}/files
+      - name: Build xtask
+        run: |
+          rustup toolchain install
+          cargo xtask version
+          printf '%s\n' "$DIGESTS" > "$RUNNER_TEMP/SHA256SUMS"
+          printf '%s\n' "$IMAGE" > "$RUNNER_TEMP/image-record"
+      # Every file of every registry, by the digests the files are held to.
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: ${{ runner.temp }}/SHA256SUMS
+      - name: Publish the release, once it holds every file
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cargo xtask release publish github --version "$VERSION" \
+            --built "$RUNNER_TEMP/files/github" --digests "$RUNNER_TEMP/SHA256SUMS" \
+            --image "$RUNNER_TEMP/image-record" \
+            --repository "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" --seconds 300 --every 10
+
+  summary:
+    needs: [decide, files, image-index, crates-io, pypi, npm, image, github]
+    if: always() && needs.decide.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.decide.outputs.version }}
+      DIGESTS: ${{ needs.files.outputs.digests }}
+      IMAGE: ${{ needs.image-index.outputs.digests }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        # A run that stopped before the files has none, and says so.
+        continue-on-error: true
+        with:
+          name: release-files
+          path: files
+      - name: What is published, and what is not
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          rustup toolchain install
+          printf '%s\n' "$DIGESTS" > SHA256SUMS
+          cargo xtask release summary --version "$VERSION" --files files --digests SHA256SUMS \
+            --repository "$GITHUB_REPOSITORY" >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' "$IMAGE" > image-record
+          cargo xtask release image status --version "$VERSION" --digests image-record \
+            >> "$GITHUB_STEP_SUMMARY"

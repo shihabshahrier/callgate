@@ -756,6 +756,62 @@ async fn app_002_an_answer_within_the_short_wait_continues_the_call_live() {
     assert_eq!(waiting_runs, Some(0), "a run was stored: {listed}");
 }
 
+/// The ruling 8253056035 on #791: what moved the listing epoch while a call
+/// waited does not matter. Its tool is checked again and is what the person
+/// was asked about, so the call is made, once, on that approval.
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_an_approved_call_is_made_when_its_server_restarted_or_listed_again(
+    #[values(true, false)] restarted: bool,
+) {
+    let tool = |name: &str| {
+        json!({"name": name, "description": format!("The {name} tool."),
+               "inputSchema": {"type": "object"}})
+    };
+    let scenario = json!({
+        "name": "svc",
+        "revision": "2025-11-25",
+        "tools": [tool("ping"), tool("refund")],
+        "responses": {
+            "ping": {"notify": {"notices": ["list_changed"], "then": {"text": "pong"}}},
+            "refund": {"text": "refunded"}
+        }
+    });
+    let scenario = Scenario::from_json(&scenario.to_string()).expect("a valid scenario");
+    let setup = Setup::serving(&scenario, "code", "50s", "");
+    let (child, client) = setup.serve().await;
+    let peer = client.peer().clone();
+    let live = tokio::spawn(async move {
+        peer.call_tool(params(
+            "call_tool",
+            json!({"tool": "svc.refund", "arguments": {"order": "o-1"}}),
+            Some("c1"),
+        ))
+        .await
+    });
+    let pending = setup.wait_pending(1).await;
+    if restarted {
+        let pids = setup.svc.pids();
+        setup.svc.kill(*pids.last().expect("svc's process"));
+        // Lets callgate's transport see the process end.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+    } else {
+        call_tool(&client, Some("c2"), "svc.ping", json!({})).await;
+    }
+    setup
+        .approve(pending[0]["id"].as_str().expect("an id"))
+        .await;
+    let answer = tokio::time::timeout(LIMIT, live)
+        .await
+        .expect("the live call answered in time")
+        .expect("join")
+        .expect("call_tool");
+    stop(child, client).await;
+    let answer = serde_json::to_value(answer).expect("json");
+    assert!(refunded(&answer), "{answer}");
+    assert_eq!(setup.called("refund"), 1);
+}
+
 /// The identical call in `conversation`, sent while the test answers its
 /// request: what the live call answered, and the request's id.
 async fn live_refund(setup: &Setup, client: &Client, answer: &str) -> (Value, String) {
@@ -1541,21 +1597,22 @@ pub(crate) fn held_for(holds: &Path, run: &str) -> Vec<String> {
 
 /// (ii), window (b): a stale claimer's `conclude` after its check said its
 /// claim still held the row. Script run S asks for a refund, then reads
-/// `untrusted` data. Claimer A replays it, sends both calls and is held
-/// right after that check (`claim_held`), before it concludes. Its whole
-/// lease passes (the 60 s to start the run, the script's 30 s and the 30 s
-/// grace); claimer B, in the same `serve`, claims the run, joins its
-/// conversations, serves the calls A journaled, and is held before its own
-/// check (`run_ending`). A goes
-/// on: its claim is not the current one here, so its conclude removes
-/// nothing, its answer is withheld (`taint_unavailable`) and it journals
-/// no end. B goes on with its own entry: its answer is delivered, the
-/// run's one end is B's, and the conversation has the `untrusted` its
-/// answer carried, so the refund it asks for next is denied. Before, A's
-/// conclude took B's entry and mark with it, and A delivered. (B decides
-/// nothing here: every call it meets was journaled by A. A one-call
-/// claimer cannot conclude before a newer one decides, since only a
-/// claimer that decided nothing ends without a decision on record.)
+/// `untrusted` data. Claimer A replays it, sends both calls and is held right
+/// after that check (`claim_held`), before it concludes. Its whole lease
+/// passes (the 60 s to start the run, the script's 30 s and the 30 s grace);
+/// claimer B, in the same `serve`, claims the run, joins its conversations,
+/// serves the calls A journaled, and is held before its own check
+/// (`run_ending`). A goes on: its claim is not the current one here, so its
+/// conclude removes nothing, its answer is withheld and it journals no end. It
+/// is answered as a claimer that lost its claim (`run_resuming`), as one of
+/// another process is: the journal knows that its row is B's (#544). B goes on
+/// with its own entry: its answer is delivered, the run's one end is B's, and
+/// the conversation has the `untrusted` its answer carried, so the refund it
+/// asks for next is denied. Before, A's conclude took B's entry and mark with
+/// it, and A delivered. (B decides nothing here: every call it meets was
+/// journaled by A. A one-call claimer cannot conclude before a newer one
+/// decides, since only a claimer that decided nothing ends without a decision
+/// on record.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_002_c_ii_a_stale_claimers_conclude_removes_nothing_and_is_withheld() {
     let setup = Setup::with("code", "0s", NO_REFUND_AFTER_UNTRUSTED);
@@ -1593,7 +1650,7 @@ async fn app_002_c_ii_a_stale_claimers_conclude_removes_nothing_and_is_withheld(
     };
     let next = refund(&client, Some("c1"), "o-2").await;
     stop(child, client).await;
-    assert_eq!(code_of(&stale), "taint_unavailable", "{stale}");
+    assert_eq!(code_of(&stale), "run_resuming", "{stale}");
     assert!(
         current["isError"] != json!(true) && current.to_string().contains("done"),
         "{current}"
@@ -1684,13 +1741,13 @@ async fn app_002_c_iii_two_stale_claimers_drop_nothing_the_third_holds() {
 }
 
 /// (iv): a stale claimer that arrives after the run ended. A is held right
-/// after it journals the request's answer (`approval_journaled`), before
-/// it joins anything here. Its whole lease passes; C claims the run, sends
-/// the refund and ends it. A goes on: it joins the run here, finds its
-/// time to send gone and answers `run_resuming`. After that, this process
-/// keeps nothing for the run: no conversations' entry, no mark, no claim,
-/// no span and no journal writer state. Before, A kept what it put in,
-/// since the row it found was taken by a claim of this process.
+/// after it journals the request's answer (`approval_journaled`), before it
+/// joins anything here. Its whole lease passes; C claims the run, sends the
+/// refund and ends it. A goes on: its row is C's, so it sends nothing and is
+/// answered as a claimer that lost its claim, with the run's end (#544). After
+/// that, this process keeps nothing for the run: no conversations' entry, no
+/// mark, no claim, no span and no journal writer state. Before, A kept what it
+/// put in, since the row it found was taken by a claim of this process.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_002_c_iv_a_stale_claimer_after_the_runs_end_leaves_nothing_here() {
     let collector = callgate_testkit::otlp::Collector::discarding().await;
@@ -1721,7 +1778,7 @@ async fn app_002_c_iv_a_stale_claimer_after_the_runs_end_leaves_nothing_here() {
     stop(child, client).await;
     assert!(refunded(&ended), "{ended}");
     assert_eq!(setup.called("refund"), 1);
-    assert_eq!(code_of(&stale), "run_resuming", "{stale}");
+    assert!(refunded(&stale), "{stale}");
     assert!(
         held.is_empty(),
         "this process still keeps {held:?} for the run"

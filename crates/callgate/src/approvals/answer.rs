@@ -94,13 +94,88 @@ pub struct AnswerForm {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnswerRefused {
     message: String,
+    /// Which refusal of [`AnswerForm::check`] it is, when it is one.
+    check: Option<CheckRefusal>,
+}
+
+/// Each way [`AnswerForm::check`] refuses an answer, by a fixed name (APP-005,
+/// #676; 8245363604): the MCP channel tells a 2025-era client asked once
+/// more why, from a closed list, and needs the refusal it is, not its text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckRefusal {
+    /// The answer's `id` is not the request's.
+    NotTheRequest,
+    /// An item has more than one grant entry.
+    ItemTwice,
+    /// The request has no such item.
+    NoSuchItem,
+    /// The item did not ask, so it takes no grant.
+    DidNotAsk,
+    /// The item offers no grant.
+    OffersNoGrant,
+    /// The item offers no grant of that scope.
+    ScopeNotOffered,
+    /// The grant names constraints the item was not offered as they are.
+    ConstraintsNotOffered,
+    /// The grant expires past its scope's cap.
+    PastCap,
+}
+
+impl CheckRefusal {
+    /// Every kind, in the order `check` tests them.
+    #[cfg(test)]
+    pub const ALL: [CheckRefusal; 8] = [
+        CheckRefusal::NotTheRequest,
+        CheckRefusal::ItemTwice,
+        CheckRefusal::NoSuchItem,
+        CheckRefusal::DidNotAsk,
+        CheckRefusal::OffersNoGrant,
+        CheckRefusal::ScopeNotOffered,
+        CheckRefusal::ConstraintsNotOffered,
+        CheckRefusal::PastCap,
+    ];
+
+    /// Its fixed name, for a log line.
+    pub fn name(self) -> &'static str {
+        match self {
+            CheckRefusal::NotTheRequest => "not_the_request",
+            CheckRefusal::ItemTwice => "item_twice",
+            CheckRefusal::NoSuchItem => "no_such_item",
+            CheckRefusal::DidNotAsk => "did_not_ask",
+            CheckRefusal::OffersNoGrant => "offers_no_grant",
+            CheckRefusal::ScopeNotOffered => "scope_not_offered",
+            CheckRefusal::ConstraintsNotOffered => "constraints_not_offered",
+            CheckRefusal::PastCap => "past_cap",
+        }
+    }
 }
 
 impl AnswerRefused {
     fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            check: None,
         }
+    }
+
+    /// A refusal of [`AnswerForm::check`], of `kind`.
+    fn checked(kind: CheckRefusal, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            check: Some(kind),
+        }
+    }
+
+    /// Which refusal of [`AnswerForm::check`] it is, when it is one.
+    pub fn check_refusal(&self) -> Option<CheckRefusal> {
+        self.check
+    }
+
+    /// A refusal of `kind`, as `check` gives it for item 7 (test builds
+    /// only).
+    #[cfg(test)]
+    pub(crate) fn of_kind(kind: CheckRefusal) -> Self {
+        Self::checked(kind, format!("item 7: {}", kind.name()))
     }
 
     /// The code every channel gives a refused answer.
@@ -267,7 +342,10 @@ impl AnswerForm {
         conversation_ttl: Duration,
     ) -> Result<(), AnswerRefused> {
         if self.id != row.approval_id {
-            return Err(AnswerRefused::new("the answer's `id` is not the request's"));
+            return Err(AnswerRefused::checked(
+                CheckRefusal::NotTheRequest,
+                "the answer's `id` is not the request's",
+            ));
         }
         let Verdict::Approve(grants) = &self.verdict else {
             return Ok(());
@@ -275,55 +353,58 @@ impl AnswerForm {
         let mut seen = BTreeSet::new();
         for grant in grants {
             if !seen.insert(grant.item) {
-                return Err(AnswerRefused::new(format!(
-                    "item {} has more than one grant entry",
-                    grant.item
-                )));
+                return Err(AnswerRefused::checked(
+                    CheckRefusal::ItemTwice,
+                    format!("item {} has more than one grant entry", grant.item),
+                ));
             }
             let Some(item) = row.items.iter().find(|item| item.item == grant.item) else {
-                return Err(AnswerRefused::new(format!(
-                    "the request has no item {}",
-                    grant.item
-                )));
+                return Err(AnswerRefused::checked(
+                    CheckRefusal::NoSuchItem,
+                    format!("the request has no item {}", grant.item),
+                ));
             };
             if item.detail["verdict"] != "ask" {
-                return Err(AnswerRefused::new(format!(
-                    "item {} did not ask, so it takes no grant",
-                    grant.item
-                )));
+                return Err(AnswerRefused::checked(
+                    CheckRefusal::DidNotAsk,
+                    format!("item {} did not ask, so it takes no grant", grant.item),
+                ));
             }
             // An item offers a grant only for scopes that can cover a later
             // call, and none when what it shows and what it would grant
             // differ (F5 to F7 of the review of #289).
             let Some(offered) = offer(&item.detail) else {
-                return Err(AnswerRefused::new(format!(
-                    "item {} offers no grant",
-                    grant.item
-                )));
+                return Err(AnswerRefused::checked(
+                    CheckRefusal::OffersNoGrant,
+                    format!("item {} offers no grant", grant.item),
+                ));
             };
             if !scopes(&item.detail).contains(&grant.scope) {
-                return Err(AnswerRefused::new(format!(
-                    "item {} offers no grant of that scope",
-                    grant.item
-                )));
+                return Err(AnswerRefused::checked(
+                    CheckRefusal::ScopeNotOffered,
+                    format!("item {} offers no grant of that scope", grant.item),
+                ));
             }
             // By key: the value is the call's own (finding 6).
             if granted_constraints(&item.detail, &offered, &grant.constraints).is_err() {
                 // The key is the approver's: not quoted.
-                return Err(AnswerRefused::new(format!(
-                    "item {}'s grant names constraints it was not offered as they are",
-                    grant.item
-                )));
+                return Err(AnswerRefused::checked(
+                    CheckRefusal::ConstraintsNotOffered,
+                    format!(
+                        "item {}'s grant names constraints it was not offered as they are",
+                        grant.item
+                    ),
+                ));
             }
             let cap = match grant.scope {
                 Scope::Run => RUN_CAP,
                 Scope::Conversation => conversation_ttl,
             };
             if grant.expires.is_some_and(|expires| expires > cap) {
-                return Err(AnswerRefused::new(format!(
-                    "item {}'s grant expires past its scope's cap",
-                    grant.item
-                )));
+                return Err(AnswerRefused::checked(
+                    CheckRefusal::PastCap,
+                    format!("item {}'s grant expires past its scope's cap", grant.item),
+                ));
             }
         }
         Ok(())

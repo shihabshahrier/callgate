@@ -27,7 +27,7 @@
 
 use std::path::Path;
 
-use callgate_gate::{Call, Gate, MemoryDecisionLog, RunState};
+use callgate_gate::{Call, Gate, InForce, MemoryDecisionLog, RunState};
 use callgate_policy::labels::{Kind, LabelUse, Origin};
 use callgate_policy::{Rule, Verdict};
 use serde_json::{Value, json};
@@ -542,10 +542,8 @@ id      = "leak"
 when    = 'run.seen("private") && "egress" in tool.sinks'
 verdict = "deny"
 "#;
-    let gate = Gate::new(
-        callgate_policy::Policy::new(rules).expect("policy"),
-        std::sync::Arc::new(MemoryDecisionLog::new()),
-    );
+    let in_force = InForce::of(callgate_policy::Policy::new(rules).expect("policy"));
+    let gate = Gate::new(std::sync::Arc::new(MemoryDecisionLog::new()));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("runtime");
@@ -591,6 +589,7 @@ verdict = "deny"
             .collect();
         let outcome = runtime.block_on(
             gate.check(
+                &in_force,
                 &Call::new(tool, json!({})).labels(uses),
                 &RunState::new(format!("run_{i}"))
                     .calls(run_calls)

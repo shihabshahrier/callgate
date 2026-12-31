@@ -938,6 +938,15 @@ fn show_text(detail: &Detail) -> String {
                     let total = truncated["total_bytes"].as_u64().unwrap_or(0);
                     let _ = write!(line, ", cut to {returned} of {total} bytes for the client");
                 }
+                // EXE-001 (#788): made, and the script got an error for it.
+                if let Some(too_deep) = &result.too_deep {
+                    let depth = too_deep["depth"].as_u64().unwrap_or(0);
+                    let limit = too_deep["limit"].as_u64().unwrap_or(0);
+                    let _ = write!(
+                        line,
+                        ", nests {depth} levels, deeper than the {limit} a script is given"
+                    );
+                }
                 match result.replayed {
                     0 => {}
                     1 => line.push_str(", served once from the record"),

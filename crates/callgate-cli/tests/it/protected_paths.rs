@@ -1874,7 +1874,9 @@ fn gat_002_rule_5_gate_md_names_the_directory_residual() {
 /// Rule 8: the review's differential is committed and run in CI as
 /// `cargo xtask protected-diff` (100,000 cases at a fixed seed, zero
 /// misses), with the round-3 misses as a regression corpus, and the
-/// `protected_paths` fuzz oracle has the Node and Python reader models.
+/// `protected_paths` fuzz oracle has the Node and Python reader models:
+/// the target takes in the readers' file of the gate crate's tests by its
+/// path, and that file models both.
 #[test]
 fn gat_002_rule_8_the_differential_runs_in_ci() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1921,11 +1923,21 @@ fn gat_002_rule_8_the_differential_runs_in_ci() {
             "no regression corpus of the 14,986 misses (largest file: {corpus} lines)"
         ));
     }
-    let oracle = std::fs::read_to_string(root.join("fuzz/fuzz_targets/protected_paths.rs"))
+    let readers = "crates/callgate-gate/tests/it/protected_readers/readers.rs";
+    let target = std::fs::read_to_string(root.join("fuzz/fuzz_targets/protected_paths.rs"))
+        .unwrap_or_default();
+    if !target.contains(&format!("#[path = \"../../{readers}\"]\nmod readers;")) {
+        wrong.push(format!(
+            "the protected_paths target does not take in {readers} as its oracle's readers"
+        ));
+    }
+    let oracle = std::fs::read_to_string(root.join(readers))
         .unwrap_or_default()
         .to_lowercase();
     if !(oracle.contains("node") && oracle.contains("python")) {
-        wrong.push("the protected_paths oracle has no Node and Python reader models".to_owned());
+        wrong.push(format!(
+            "the protected_paths oracle's readers ({readers}) have no Node and Python reader models"
+        ));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

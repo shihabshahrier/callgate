@@ -7,12 +7,15 @@ use std::process::{Command, ExitCode};
 
 use serde_json::{Value, json};
 
+use crate::release::files::archive_name;
+
 /// The workspace version, which every package carries.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The crates published to crates.io: `callgate`, `callgate-cli`,
 /// `callgate-schema` (the schema worker's, #347) and the workspace crates
-/// they depend on (decisions.md), each after what it depends on. Every other
+/// they depend on (decisions.md), each after what its published manifest names,
+/// dev-dependencies included (8148512565 on #538). Every other
 /// workspace crate has `publish = false`.
 pub const PUBLISHED_CRATES: &[&str] = &[
     "callgate-proto",
@@ -20,12 +23,12 @@ pub const PUBLISHED_CRATES: &[&str] = &[
     "callgate-policy",
     "callgate-gate",
     "callgate-journal",
-    "callgate-catalog",
     "callgate-exec",
-    "callgate-mcp",
     "callgate-secrets",
+    "callgate-mcp",
     "callgate-worker",
     "callgate-schema",
+    "callgate-catalog",
     "callgate-typecheck",
     "callgate",
     "callgate-cli",
@@ -68,6 +71,8 @@ pub struct NpmPlatform {
     /// The type checker binary's file name, beside `exe` (EXE-005).
     pub typecheck: &'static str,
     pub label: &'static str,
+    /// What the wheel's file name says of its platform, as maturin writes it.
+    pub wheel_tag: &'static str,
 }
 
 /// The 0.0.1 targets (#6). Linux binaries are static (musl), so they run on
@@ -83,6 +88,7 @@ pub const NPM_PLATFORMS: &[NpmPlatform] = &[
         schema_worker: "callgate-schema-worker",
         typecheck: "callgate-typecheck",
         label: "macOS arm64",
+        wheel_tag: "macosx_11_0_arm64",
     },
     NpmPlatform {
         name: "darwin-x64",
@@ -94,6 +100,7 @@ pub const NPM_PLATFORMS: &[NpmPlatform] = &[
         schema_worker: "callgate-schema-worker",
         typecheck: "callgate-typecheck",
         label: "macOS x64",
+        wheel_tag: "macosx_10_12_x86_64",
     },
     NpmPlatform {
         name: "linux-arm64",
@@ -105,6 +112,7 @@ pub const NPM_PLATFORMS: &[NpmPlatform] = &[
         schema_worker: "callgate-schema-worker",
         typecheck: "callgate-typecheck",
         label: "Linux arm64, static",
+        wheel_tag: "manylinux2014_aarch64.manylinux_2_17_aarch64",
     },
     NpmPlatform {
         name: "linux-x64",
@@ -116,6 +124,7 @@ pub const NPM_PLATFORMS: &[NpmPlatform] = &[
         schema_worker: "callgate-schema-worker",
         typecheck: "callgate-typecheck",
         label: "Linux x64, static",
+        wheel_tag: "manylinux2014_x86_64.manylinux_2_17_x86_64",
     },
 ];
 
@@ -207,12 +216,7 @@ pub fn root_manifest_problems(manifest: &Value) -> Vec<String> {
 /// package for `name` with `binary` in it, ready for `npm pack`, with the
 /// license files of the repository at `root` (ADR-020).
 pub fn npm_platform(root: &Path, name: &str, binary: &Path, out: &Path) -> ExitCode {
-    let Some(platform) = NPM_PLATFORMS.iter().find(|p| p.name == name) else {
-        let names: Vec<&str> = NPM_PLATFORMS.iter().map(|p| p.name).collect();
-        eprintln!(
-            "error: unknown platform {name:?}; one of {}",
-            names.join(", ")
-        );
+    let Some(platform) = platform_named(name) else {
         return ExitCode::from(2);
     };
     match write_platform_package(root, platform, binary, out) {
@@ -225,6 +229,95 @@ pub fn npm_platform(root: &Path, name: &str, binary: &Path, out: &Path) -> ExitC
             ExitCode::FAILURE
         }
     }
+}
+
+/// The platform called `name`; an unknown one is said on stderr.
+fn platform_named(name: &str) -> Option<&'static NpmPlatform> {
+    let platform = NPM_PLATFORMS.iter().find(|p| p.name == name);
+    if platform.is_none() {
+        let names: Vec<&str> = NPM_PLATFORMS.iter().map(|p| p.name).collect();
+        eprintln!(
+            "error: unknown platform {name:?}; one of {}",
+            names.join(", ")
+        );
+    }
+    platform
+}
+
+/// Writes a tar.gz: `argv[1]`, of the files `argv[2]` lists as `[name in the
+/// archive, mode, path]`. Nothing in it says who made it or when, so the same
+/// files make the same bytes.
+const WRITE_ARCHIVE: &str = r#"
+import gzip, json, sys, tarfile
+with open(sys.argv[1], "xb") as out:
+    with gzip.GzipFile("", "wb", 9, out, 0) as zipped:
+        with tarfile.open(fileobj=zipped, mode="w", format=tarfile.USTAR_FORMAT) as archive:
+            for name, mode, path in json.loads(sys.argv[2]):
+                with open(path, "rb") as body:
+                    member = tarfile.TarInfo(name)
+                    member.size, member.mode = body.seek(0, 2), mode
+                    body.seek(0)
+                    archive.addfile(member, body)
+"#;
+
+/// `cargo xtask package archive <platform> <binary> <out-dir>` (#538): the
+/// release archive of `platform`, `callgate-<version>-<target>.tar.gz`, with
+/// `binary`, the three beside it and the license files, under one directory.
+pub fn release_archive(root: &Path, name: &str, binary: &Path, out: &Path) -> ExitCode {
+    let Some(platform) = platform_named(name) else {
+        return ExitCode::from(2);
+    };
+    match write_release_archive(root, platform, binary, out) {
+        Ok(path) => {
+            println!("{}", path.display());
+            ExitCode::SUCCESS
+        }
+        Err(why) => {
+            eprintln!("error: {why}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn write_release_archive(
+    root: &Path,
+    platform: &NpmPlatform,
+    binary: &Path,
+    out: &Path,
+) -> Result<PathBuf, String> {
+    let file = archive_name(VERSION, platform.target);
+    let top = file.trim_end_matches(".tar.gz");
+    let mut members = Vec::new();
+    for name in BINARIES {
+        members.push(((*name).to_owned(), 0o755, binary.with_file_name(name)));
+    }
+    let mut license_files = required_license_files(root);
+    license_files.push(THIRD_PARTY_NOTICES.to_owned());
+    for name in license_files {
+        let path = root.join(&name);
+        members.push((name, 0o644, path));
+    }
+    members.sort();
+    if let Some((name, _, path)) = members.iter().find(|(.., path)| !path.is_file()) {
+        return Err(format!("{name} is not at {}", path.display()));
+    }
+    let members: Vec<Value> = members
+        .iter()
+        .map(|(name, mode, path)| json!([format!("{top}/{name}"), mode, path]))
+        .collect();
+    let failed = |error: std::io::Error| format!("cannot write {}: {error}", out.display());
+    fs::create_dir_all(out).map_err(failed)?;
+    let path = out.join(&file);
+    let written = python()
+        .args(["-I", "-c", WRITE_ARCHIVE])
+        .arg(&path)
+        .arg(Value::from(members).to_string())
+        .status()
+        .map_err(failed)?;
+    if !written.success() {
+        return Err(format!("cannot write {}", path.display()));
+    }
+    Ok(path)
 }
 
 /// Writes `platform`'s package into `out` with the license files of the
@@ -813,8 +906,9 @@ fn npm_steps(
     };
     let built = build();
     let binary = root.join("target/release").join(platform.exe);
-    // Test hooks (`CALLGATE_TEST_KEYCHAIN` and the like, #32) exist only
-    // in builds with the `test-hooks` feature, which a release never has.
+    // Test hooks (`CALLGATE_TEST_KEYCHAIN` and the like, #32) and the taking
+    // of an unmeasured prompt (#703) exist only in builds with a feature that
+    // a release never has.
     let mut clean = built;
     for name in [
         platform.exe,
@@ -823,11 +917,12 @@ fn npm_steps(
         platform.typecheck,
     ] {
         let path = root.join("target/release").join(name);
-        match fs::read(&path).map(|bytes| has_test_hooks(&bytes)) {
-            Ok(true) => {
+        match fs::read(&path).map(|bytes| unshipped_features(&bytes)) {
+            Ok(features) if !features.is_empty() => {
                 eprintln!(
-                    "  {} contains `CALLGATE_TEST_`: a test hook is compiled in",
-                    path.display()
+                    "  {} was built with {}, which no shipped binary has",
+                    path.display(),
+                    features.join(" and ")
                 );
                 clean = false;
             }
@@ -835,11 +930,11 @@ fn npm_steps(
                 eprintln!("  cannot read {}: {error}", path.display());
                 clean = false;
             }
-            Ok(false) => {}
+            Ok(_) => {}
         }
     }
     steps.push((
-        "release binaries have no test hooks (no `CALLGATE_TEST_` string)".to_owned(),
+        "release binaries have neither `test-hooks` nor `unmeasured-prompts`".to_owned(),
         clean,
     ));
     let out = scratch.join("npm").join(platform.name);
@@ -963,7 +1058,8 @@ const VERIFY_READ_LIMIT: u64 = 16 * 1024 * 1024;
 /// the bytes of each `THIRD-PARTY-NOTICES` in it and of an npm package's
 /// `package/package.json` (`files`). A symbolic link (a tar's, or a zip
 /// member whose mode says so), a hard link or a directory is skipped; a
-/// zip's symbolic links are named (`links`). A zip
+/// zip's symbolic links are named (`links`), and so is each member of a tar
+/// that is no regular file or has the name of an earlier one. A zip
 /// (a wheel) or a tar.gz (the rest); Python reads both without another
 /// dependency here.
 const READ_ARCHIVE: &str = r#"
@@ -971,7 +1067,10 @@ import json, stat, sys, tarfile, zipfile
 path, limit = sys.argv[1], int(sys.argv[2])
 def wanted(name):
     return name.rsplit("/", 1)[-1] == "THIRD-PARTY-NOTICES" or name == "package/package.json"
-files, sizes, heads, links = {}, {}, {}, []
+marks = [bytes.fromhex(mark) for mark in sys.argv[3:]]
+def marked(body):
+    return [mark.hex() for mark in marks if mark in body]
+files, sizes, heads, held, links = {}, {}, {}, {}, []
 if zipfile.is_zipfile(path):
     with zipfile.ZipFile(path) as archive:
         for info in archive.infolist():
@@ -982,7 +1081,8 @@ if zipfile.is_zipfile(path):
                 continue
             sizes[info.filename] = info.file_size
             with archive.open(info) as member:
-                heads[info.filename] = member.read(4).hex()
+                body = member.read()
+            heads[info.filename], held[info.filename] = body[:4].hex(), marked(body)
             if wanted(info.filename):
                 if info.file_size > limit:
                     sys.exit(info.filename + " is too large to compare")
@@ -990,15 +1090,18 @@ if zipfile.is_zipfile(path):
 else:
     with tarfile.open(path) as archive:
         for member in archive.getmembers():
+            if not member.isreg() or member.name in sizes:
+                links.append(member.name)
             if not member.isfile():
                 continue
             sizes[member.name] = member.size
-            heads[member.name] = archive.extractfile(member).read(4).hex()
+            body = archive.extractfile(member).read()
+            heads[member.name], held[member.name] = body[:4].hex(), marked(body)
             if wanted(member.name):
                 if member.size > limit:
                     sys.exit(member.name + " is too large to compare")
                 files[member.name] = archive.extractfile(member).read().hex()
-json.dump({"files": files, "sizes": sizes, "heads": heads, "links": links}, sys.stdout)
+json.dump({"files": files, "sizes": sizes, "heads": heads, "marks": held, "links": links}, sys.stdout)
 "#;
 
 /// Reads the container image's archive: `argv[1]` is an OCI layout in a tar
@@ -1011,6 +1114,7 @@ json.dump({"files": files, "sizes": sizes, "heads": heads, "links": links}, sys.
 const READ_IMAGE: &str = r#"
 import hashlib, io, json, sys, tarfile
 path, limit = sys.argv[1], int(sys.argv[2])
+marks = [bytes.fromhex(mark) for mark in sys.argv[3:]]
 archive = tarfile.open(path, "r:")
 def member(name):
     try:
@@ -1091,14 +1195,18 @@ for entry in found[0]["layers"]:
             wanted = name == "THIRD-PARTY-NOTICES"
             if wanted and info.size > limit:
                 sys.exit(full + " is too large to compare")
-            head = body.read(4)
-            tree[full] = (info.size, head.hex(), (head + body.read()).hex() if wanted else None)
+            whole = body.read()
+            tree[full] = (
+                info.size, whole[:4].hex(), whole.hex() if wanted else None,
+                [mark.hex() for mark in marks if mark in whole],
+            )
 held = {name: file for name, file in tree.items() if isinstance(file, tuple)}
 json.dump({
     "platform": "%s/%s" % (config.get("os"), config.get("architecture")),
     "files": {name: file[2] for name, file in held.items() if file[2] is not None},
     "sizes": {name: file[0] for name, file in held.items()},
     "heads": {name: file[1] for name, file in held.items()},
+    "marks": {name: file[3] for name, file in held.items()},
 }, sys.stdout)
 "#;
 
@@ -1110,10 +1218,18 @@ struct ArchiveContents {
     files: std::collections::BTreeMap<String, Vec<u8>>,
     sizes: std::collections::BTreeMap<String, u64>,
     heads: std::collections::BTreeMap<String, Vec<u8>>,
-    /// The symbolic links of a zip, by name; a wheel's are looked at.
+    /// Which of [`BUILD_MARKS`] each file holds.
+    marks: std::collections::BTreeMap<String, Vec<Vec<u8>>>,
+    /// The symbolic links of a zip, and what a tar holds beside regular files
+    /// of different names; a wheel's and a release archive's are looked at.
     links: Vec<String>,
     /// `<os>/<architecture>`, of a container image only.
     platform: Option<String>,
+}
+
+/// `bytes` as text, two hex digits each.
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// `text` as bytes, two hex digits each.
@@ -1159,6 +1275,7 @@ fn read_archive(reader: &str, path: &Path) -> Result<ArchiveContents, String> {
         .args(["-I", "-c", reader])
         .arg(path)
         .arg(VERIFY_READ_LIMIT.to_string())
+        .args(BUILD_MARKS.map(|(mark, _)| to_hex(mark)))
         .output()
         .map_err(|error| format!("python: {error}"))?;
     if !output.status.success() {
@@ -1183,6 +1300,15 @@ fn contents(printed: &[u8]) -> Option<ArchiveContents> {
     for (name, hex) in read["heads"].as_object()? {
         heads.insert(name.clone(), from_hex(hex.as_str()?)?);
     }
+    let mut marks = std::collections::BTreeMap::new();
+    for (name, held) in read["marks"].as_object()? {
+        let held: Option<Vec<_>> = held
+            .as_array()?
+            .iter()
+            .map(|mark| from_hex(mark.as_str()?))
+            .collect();
+        marks.insert(name.clone(), held?);
+    }
     let links = match &read["links"] {
         Value::Null => Vec::new(),
         named => named
@@ -1195,6 +1321,7 @@ fn contents(printed: &[u8]) -> Option<ArchiveContents> {
         files,
         sizes,
         heads,
+        marks,
         links,
         platform: read["platform"].as_str().map(str::to_owned),
     })
@@ -1341,7 +1468,12 @@ fn verify_failures(root: &Path, path: &Path) -> Vec<String> {
         .filter_map(|name| name.strip_prefix(prefix))
         .filter(|name| !name.is_empty())
         .collect();
+    // A release archive (#538) says its target in its name.
+    let release = NPM_PLATFORMS
+        .iter()
+        .any(|platform| archive_name(VERSION, platform.target) == name);
     let binary = match kind {
+        _ if release => true,
         // An image is callgate's binaries and what they need.
         Artifact::Wheel | Artifact::Image => true,
         Artifact::Crate | Artifact::ReleaseArchive => false,
@@ -1363,6 +1495,23 @@ fn verify_failures(root: &Path, path: &Path) -> Vec<String> {
         wanted.push(THIRD_PARTY_NOTICES.to_owned());
     }
     let mut failures = Vec::new();
+    // A binary built for our tests or our rounds is not one to publish
+    // (CRD-001; DX-004, #703). Only an executable: a crate's source and the
+    // documents may name either feature.
+    for (member, held) in &contents.marks {
+        let head = contents.heads.get(member);
+        if !head.is_some_and(|head| is_executable(head)) {
+            continue;
+        }
+        for (mark, feature) in BUILD_MARKS {
+            if held.iter().any(|found| found == mark) {
+                failures.push(format!(
+                    "{shown}: its {member} was built with the feature `{feature}`, which no \
+                     shipped binary has"
+                ));
+            }
+        }
+    }
     if kind == Artifact::Wheel {
         for link in &contents.links {
             failures.push(format!(
@@ -1375,6 +1524,32 @@ fn verify_failures(root: &Path, path: &Path) -> Vec<String> {
                     "{shown} holds {member}, which no wheel of ours does: only the four \
                      binaries, METADATA, WHEEL and RECORD, and the license files"
                 ));
+            }
+        }
+    }
+    // It holds the four binaries, the license files, and nothing else.
+    if release {
+        let top = name.trim_end_matches(".tar.gz");
+        let licenses = wanted.iter().map(String::as_str);
+        let ours: std::collections::BTreeSet<String> = BINARIES
+            .iter()
+            .copied()
+            .chain(licenses)
+            .map(|file| format!("{top}/{file}"))
+            .collect();
+        for member in &contents.links {
+            failures.push(format!(
+                "{shown} holds {member} as a link, a directory or a second file of that name"
+            ));
+        }
+        for member in contents.sizes.keys().filter(|name| !ours.contains(*name)) {
+            failures.push(format!(
+                "{shown} holds {member}, which no release archive does"
+            ));
+        }
+        for file in BINARIES {
+            if !contents.sizes.contains_key(&format!("{top}/{file}")) {
+                failures.push(format!("{shown} has no {file}"));
             }
         }
     }
@@ -1446,14 +1621,22 @@ pub fn verify(root: &Path, artifacts: &[&str]) -> ExitCode {
     }
 }
 
-/// The prefix of every test hook's variable name (#32).
-const TEST_HOOK_MARKER: &[u8] = b"CALLGATE_TEST_";
+/// What a binary holds only when it was built with a feature that no
+/// shipped binary has, and that feature: the prefix of every test hook's
+/// variable name (#32), and the first words of what a build for prompt
+/// rounds says (DX-004; `UNMEASURED` in `crates/callgate/src/prompts.rs`).
+const BUILD_MARKS: [(&[u8], &str); 2] = [
+    (b"CALLGATE_TEST_", "test-hooks"),
+    (b"this is a build for prompt rounds", "unmeasured-prompts"),
+];
 
-/// Whether a binary has a test hook compiled in.
-fn has_test_hooks(binary: &[u8]) -> bool {
-    binary
-        .windows(TEST_HOOK_MARKER.len())
-        .any(|window| window == TEST_HOOK_MARKER)
+/// The features of [`BUILD_MARKS`] a binary was built with.
+fn unshipped_features(binary: &[u8]) -> Vec<&'static str> {
+    BUILD_MARKS
+        .iter()
+        .filter(|(mark, _)| binary.windows(mark.len()).any(|window| window == *mark))
+        .map(|(_, feature)| *feature)
+        .collect()
 }
 
 #[cfg(test)]
@@ -1462,10 +1645,11 @@ mod tests {
 
     #[test]
     fn crd_001_a_binary_with_a_test_hook_is_caught() {
-        assert!(has_test_hooks(b"\0\x7fELF..CALLGATE_TEST_KEYCHAIN\0mock"));
-        assert!(!has_test_hooks(
-            b"\0\x7fELF..CALLGATE_SECRET_GITHUB\0CALLGATE_TES"
-        ));
+        assert_eq!(
+            unshipped_features(b"\0\x7fELF..CALLGATE_TEST_KEYCHAIN\0mock"),
+            ["test-hooks"]
+        );
+        assert!(unshipped_features(b"\0\x7fELF..CALLGATE_SECRET_GITHUB\0CALLGATE_TES").is_empty());
     }
 
     fn root_manifest() -> Value {
@@ -2180,12 +2364,12 @@ mod tests {
         "crates/callgate-policy",
         "crates/callgate-gate",
         "crates/callgate-journal",
-        "crates/callgate-catalog",
         "crates/callgate-exec",
-        "crates/callgate-mcp",
         "crates/callgate-secrets",
+        "crates/callgate-mcp",
         "crates/callgate-worker",
         "crates/callgate-schema",
+        "crates/callgate-catalog",
         "crates/callgate-typecheck",
         "crates/callgate",
         "crates/callgate-cli",
@@ -2378,7 +2562,7 @@ mod tests {
             [
                 "npm pack --dry-run (callgate)",
                 "the npm package callgate holds NOTICE",
-                "release binaries have no test hooks (no `CALLGATE_TEST_` string)",
+                "release binaries have neither `test-hooks` nor `unmeasured-prompts`",
                 &format!("npm pack --dry-run ({})", platform.package()),
                 &format!("the npm package {} holds NOTICE", platform.package()),
             ]
@@ -2400,6 +2584,36 @@ mod tests {
         );
         let passed: Vec<bool> = failed.iter().map(|(_, ok)| *ok).collect();
         assert_eq!(passed, [false, false, true, false, false], "{failed:?}");
+
+        // DX-004 (#703, ruling 4) and #32: one binary of the four built with
+        // a feature that no shipped binary has fails its step alone.
+        for (mark, feature) in BUILD_MARKS {
+            for name in [
+                platform.exe,
+                platform.worker,
+                platform.schema_worker,
+                platform.typecheck,
+            ] {
+                let _ = fs::remove_dir_all(&out);
+                let steps = npm_steps(
+                    root.path(),
+                    "NOTICE",
+                    scratch.path(),
+                    Some(platform),
+                    || {
+                        build();
+                        fs::write(release.join(name), [b"..", mark, b".."].concat()).is_ok()
+                    },
+                    |_: &Path| Some("NOTICE\npackage.json\n".to_owned()),
+                );
+                let passed: Vec<bool> = steps.iter().map(|(_, ok)| *ok).collect();
+                assert_eq!(
+                    passed,
+                    [true, true, false, true, true],
+                    "{name}, {feature}: {steps:?}"
+                );
+            }
+        }
 
         // Off the 0.0.1 targets only the root package is packed.
         let packed = RefCell::new(Vec::new());
@@ -2920,6 +3134,52 @@ else:
             (Kind { ..KINDS[1] }, "callgate-0.0.1.data/scripts/callgate"),
             (Kind { ..KINDS[4] }, "package/bin/callgate"),
         ]
+    }
+
+    /// DX-004 (#703, ruling 4), and the same for test hooks (#32): an
+    /// artifact whose binary was built with a feature no shipped binary has
+    /// fails, naming the member and the feature. A document that names one
+    /// does not.
+    #[test]
+    fn dx_004_verify_refuses_a_binary_built_for_prompt_rounds() {
+        let root = verify_root();
+        let dir = tempfile::tempdir().expect("an artifact directory");
+        for (mark, feature) in BUILD_MARKS {
+            let mark = std::str::from_utf8(mark).expect("text");
+            for (kind, binary) in binary_archives() {
+                let license = ["LICENSE", "NOTICE", "licenses/MPL-2.0.txt"];
+                let notices = format!("{}THIRD-PARTY-NOTICES", kind.at);
+                // A wheel holds no file of another name (#575).
+                let document = if kind.name.ends_with(".whl") {
+                    "callgate-0.0.1.dist-info/METADATA"
+                } else {
+                    "docs.md"
+                };
+                let write = |held: &str, said: &str| {
+                    let members = [
+                        (binary, "file", held),
+                        (&notices, "file", ROOT_NOTICES),
+                        (document, "file", said),
+                    ];
+                    write_odd(&kind, root.path(), dir.path(), &license, &members)
+                };
+                let built = format!("{ELF_MEMBER}..{mark}..");
+                let failures = verify_failures(root.path(), &write(&built, ""));
+                assert!(
+                    failures.len() == 1
+                        && failures[0].contains(binary)
+                        && failures[0].contains(feature),
+                    "{}: {failures:?}",
+                    kind.name
+                );
+                let failures = verify_failures(root.path(), &write(ELF_MEMBER, mark));
+                assert_eq!(failures, Vec::<String>::new(), "{}", kind.name);
+            }
+            assert_eq!(
+                unshipped_features(format!("..{mark}..").as_bytes()),
+                [feature]
+            );
+        }
     }
 
     /// `verify` fails `path` once, as an artifact that has no `file`. A
@@ -4362,6 +4622,37 @@ with tarfile.open(path, "w") as archive:
             "a failure does not name the artifact: {failures:?}"
         );
         failures
+    }
+
+    /// DX-004 (#703, ruling 4), and #32: `verify` reads an image with a
+    /// script of its own, which looks for a build that nothing ships too.
+    #[test]
+    fn dx_004_verify_refuses_an_image_built_for_prompt_rounds() {
+        let root = verify_root();
+        let dir = tempfile::tempdir().expect("an artifact directory");
+        for (mark, feature) in BUILD_MARKS {
+            let mark = std::str::from_utf8(mark).expect("text");
+            let built = format!("{ELF_MEMBER}..{mark}..");
+            let mut layers = image_layers(root.path(), IMAGE_AT, &[]);
+            layers.push(vec![member("usr/local/bin/callgate", "file", &built)]);
+            let failures = image_failures(root.path(), dir.path(), &layers, "");
+            assert!(
+                failures.len() == 1
+                    && failures[0].contains("usr/local/bin/callgate")
+                    && failures[0].contains(feature),
+                "{failures:?}"
+            );
+            // A layer over it holds the binary that ships, and a document
+            // may name the feature.
+            layers.push(vec![
+                member("usr/local/bin/callgate", "file", ELF_MEMBER),
+                member(&format!("{IMAGE_AT}README.md"), "file", mark),
+            ]);
+            assert_eq!(
+                image_failures(root.path(), dir.path(), &layers, ""),
+                Vec::<String>::new()
+            );
+        }
     }
 
     /// #692, criterion 3: an image that holds each license file under

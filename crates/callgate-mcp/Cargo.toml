@@ -22,6 +22,8 @@ futures-util = { workspace = true, features = ["alloc"] }
 # system, as output handles have.
 getrandom.workspace = true
 reqwest.workspace = true
+# Whether the machine has CA roots, when a client cannot be made (#475).
+rustls-native-certs.workspace = true
 sse-stream.workspace = true
 callgate-gate.workspace = true
 # Errors written for models (DX-002), rendered as tool results.
@@ -44,6 +46,8 @@ rmcp = { workspace = true, features = [
     "transport-io",
     "transport-streamable-http-server",
 ] }
+# The walk for a float that is not finite in a parsed message (#742).
+serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 # Server starts and stops, and stdio servers' stderr, at `info` and `debug`

@@ -14,4 +14,4 @@ run calls:          0
 run taint:          -
 conversation taint: -
 policy:             ./callgate.toml
-policy hash:        ceee3d7ff855f89f306fa86f6886971d41eb6a61af5a3eb5aa8386c94bc9d50a
+policy hash:        7191a06fa3a91a2ce0701a4ed981b85b9d8d5d2480ecc1cbce704f8a641af2e3

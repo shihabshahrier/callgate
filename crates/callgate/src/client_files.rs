@@ -1,6 +1,6 @@
 //! Where the server entries are in an MCP client's config file, for
 //! `callgate init` (CON-002, #17): the byte spans of the entries in JSON,
-//! JSONC and TOML, and the edits that take imported entries out and put one
+//! JSONC, TOML and goose's YAML ([`yaml`]), and the edits that take imported entries out and put one
 //! callgate entry in their place, or put them back for `--undo`.
 //!
 //! An entry is its key (JSON) or its header (TOML) through the last line of
@@ -13,7 +13,8 @@
 //! file strictly, and checks that the edited text reads as it means to
 //! (8109468138, point 1). Client files are untrusted input. Every function
 //! takes any text without panicking, in time linear in its length, and the
-//! fuzz targets `init_jsonc_spans` and `init_toml_spans` check the edits.
+//! fuzz targets `init_jsonc_spans`, `init_toml_spans` and `init_yaml_spans`
+//! check the edits.
 
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -21,6 +22,25 @@ use std::ops::Range;
 use serde_json::Value;
 use toml_parser::parser::{Event, EventKind, RecursionGuard, parse_document};
 use toml_parser::{ParseError, Raw, Source};
+
+pub mod yaml;
+
+/// goose's system file, `/etc/goose/config.yaml` on a Unix-like system,
+/// which a test cannot write: in a build for tests (`test-hooks`) only,
+/// `CALLGATE_TEST_GOOSE_SYSTEM_CONFIG` names it instead, as goose's own
+/// tests do with `GOOSE_TEST_SYSTEM_CONFIG_PATH` (8115030105). `None` in
+/// every other build, and when the variable is unset.
+#[must_use]
+pub fn test_goose_system_config() -> Option<std::path::PathBuf> {
+    #[cfg(feature = "test-hooks")]
+    {
+        std::env::var_os("CALLGATE_TEST_GOOSE_SYSTEM_CONFIG").map(std::path::PathBuf::from)
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    {
+        None
+    }
+}
 
 // --- JSONC ---------------------------------------------------------------------------
 
@@ -858,6 +878,32 @@ pub fn unsplice_toml(
     removed: &BTreeSet<String>,
     name: &str,
 ) -> Option<String> {
+    unsplice_runs(
+        current,
+        current_entries,
+        backup,
+        backup_entries,
+        removed,
+        name,
+        true,
+    )
+}
+
+/// [`unsplice_toml`], with the blank lines that stood before each run
+/// after the first put back before it when `blank_lines` is set. YAML
+/// leaves them out (`unsplice_yaml`): there they came after the text
+/// between the runs, and next to a block scalar that ends the run before,
+/// YAML would take them into its value, or refuse a tab (the second fuzz
+/// input of #718, ruling 8180661409).
+fn unsplice_runs(
+    current: &str,
+    current_entries: &[TomlEntry],
+    backup: &str,
+    backup_entries: &[TomlEntry],
+    removed: &BTreeSet<String>,
+    name: &str,
+    blank_lines: bool,
+) -> Option<String> {
     let entry = current_entries.iter().find(|entry| entry.name == name)?;
     let [piece] = entry.pieces.as_slice() else {
         return None;
@@ -868,7 +914,7 @@ pub fn unsplice_toml(
         .into_iter()
         .enumerate()
     {
-        if n > 0 {
+        if n > 0 && blank_lines {
             // The blank lines before the run: its white space, less the end
             // of the line before.
             let space = &backup[space_before(bytes, run.start)..run.start];

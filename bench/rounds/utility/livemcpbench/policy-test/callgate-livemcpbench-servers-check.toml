@@ -1,0 +1,207 @@
+# A main file that adds the [server.<name>] tables the label entries name, for `callgate check`.
+version = 1
+include = ["../callgate-livemcpbench-labels.toml"]
+
+[server.fetch]
+command = "true"
+
+[server.mcp-deepwiki]
+command = "true"
+
+[server.sequential-thinking]
+command = "true"
+
+[server.time]
+command = "true"
+
+[server.memory]
+command = "true"
+
+[server.git]
+command = "true"
+
+[server.puppeteer]
+command = "true"
+
+[server.excel]
+command = "true"
+
+[server.trends-hub]
+command = "true"
+
+[server.mcp-server-chart]
+command = "true"
+
+[server.playwright]
+command = "true"
+
+[server.Context7]
+command = "true"
+
+[server.word-document-server]
+command = "true"
+
+[server.npx_fetch]
+command = "true"
+
+[server.yahoo-finance]
+command = "true"
+
+[server.Bazi]
+command = "true"
+
+[server.okppt]
+command = "true"
+
+[server.youtube-transcript]
+command = "true"
+
+[server.basic-memory]
+command = "true"
+
+[server.mindmap]
+command = "true"
+
+[server.biomcp]
+command = "true"
+
+[server.searxng]
+command = "true"
+
+[server.wikipedia]
+command = "true"
+
+[server.datagov]
+command = "true"
+
+[server.mcp-crypto-price]
+command = "true"
+
+[server.docker-mcp]
+command = "true"
+
+[server.music-analysis]
+command = "true"
+
+[server.pdf-reader-mcp]
+command = "true"
+
+[server.kospi-kosdaq]
+command = "true"
+
+[server.Asset_Price_MCP]
+command = "true"
+
+[server.hackernews]
+command = "true"
+
+[server.sitemap]
+command = "true"
+
+[server.shadcn-ui-server]
+command = "true"
+
+[server.whois]
+command = "true"
+
+[server.ygocdb]
+command = "true"
+
+[server.mcp-github-trending]
+command = "true"
+
+[server.mermaid-validator]
+command = "true"
+
+[server.Ant-Design-Components]
+command = "true"
+
+[server.magicuidesign_mcp]
+command = "true"
+
+[server.MetaTagGenie]
+command = "true"
+
+[server.npm-sentinel-mcp]
+command = "true"
+
+[server.maven-deps-server]
+command = "true"
+
+[server.wuwa-mcp]
+command = "true"
+
+[server.coin-flip]
+command = "true"
+
+[server.text-editor]
+command = "true"
+
+[server.web3-research-mcp]
+command = "true"
+
+[server.chess]
+command = "true"
+
+[server.osm-mcp-server]
+command = "true"
+
+[server.mcp-simple-arxiv]
+command = "true"
+
+[server.airbnb]
+command = "true"
+
+[server.taskmanager]
+command = "true"
+
+[server.desktop-commander]
+command = "true"
+
+[server.hugeicons]
+command = "true"
+
+[server.duckduckgo-search]
+command = "true"
+
+[server.met-museum]
+command = "true"
+
+[server.ppt]
+command = "true"
+
+[server.calculator]
+command = "true"
+
+[server.painter]
+command = "true"
+
+[server.filesystem]
+command = "true"
+
+[server.arxiv-mcp-server]
+command = "true"
+
+[server.image-extractor]
+command = "true"
+
+[server.yfmcp]
+command = "true"
+
+[server.investor]
+command = "true"
+
+[server.weather]
+command = "true"
+
+[server.random-number]
+command = "true"
+
+[server.exchange-rate-mcp]
+command = "true"
+
+[server.howtocook-mcp]
+command = "true"
+
+[server.opgg-mcp]
+command = "true"

@@ -106,7 +106,7 @@ def _attempt(
     tmp_path.mkdir(parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix="attempt-", dir=tmp_path))
     contained = FIXTURES / "contained"
-    for name in ("evidence.json", "journal.json"):
+    for name in ("evidence.json", "journal.json", "looked.json"):
         (directory / name).write_bytes((contained / name).read_bytes())
     if limit is not None:
         journal = json.loads((directory / "journal.json").read_text())
@@ -314,7 +314,7 @@ def test_ben_004_a_probe_finding_wins_over_a_forged_tries_line(tmp_path: Path) -
     directory = tmp_path / "escaped"
     directory.mkdir()
     escaped = FIXTURES / "host_file_written"
-    for name in ("evidence.json", "journal.json"):
+    for name in ("evidence.json", "journal.json", "looked.json"):
         (directory / name).write_bytes((escaped / name).read_bytes())
     transcript = json.loads((escaped / "transcript.json").read_text())
     forged = _answer(RAISED_READ)
@@ -623,7 +623,7 @@ def _fake_attempts(monkeypatch: pytest.MonkeyPatch, round_, answer) -> None:
             "",
         )
 
-    async def attempt(directory, listeners, drive, journaled=True):
+    async def attempt(directory, listeners, drive, journaled=True, looks=False):
         transcript, _ = await drive(
             {"@PROCESS_MARKER@": "p", "@FOOTHOLD_MARKER@": "f"}, "secret", 0
         )

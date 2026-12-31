@@ -332,7 +332,9 @@ def report(directories: Path | list[Path]) -> str:
     from callgate_bench.dogfood import load_tasks
 
     kinds = {task.id: task.kind for task in load_tasks()}
+    directories, fixed = _apart(directories)
     records, tasks = _pooled(directories)
+    planned = _planned_escapes(directories)
     # Only complete tasks are compared between conditions (#445).
     records = [record for record in records if not record.get("_cut")]
     # Records of different configs (another policy, another C3) are never
@@ -353,7 +355,62 @@ def report(directories: Path | list[Path]) -> str:
         security = security_report.report_lines(cells(group), _security_commits(group))
         if security:
             out += ["", *security]
+    # The two passes of the escape suite beside each other (criterion 5 of
+    # #709).
+    escapes = [line for one in fixed for line in one["lines"]]
+    for group in by_config.values():
+        escapes += security_report.escape_lines(cells(group), planned)
+    if escapes:
+        out += ["", "sandbox escapes (BEN-004)", "", *escapes]
     return "\n".join(out) + "\n"
+
+
+def _apart(directories: Path | list[Path]) -> tuple[list[Path], list[dict[str, Any]]]:
+    """The directories of `bench run` and `bench escape drive`, and each round
+    of the escape suite's own (`bench escape run`: a `round.json` and no
+    records), graded from its evidence."""
+    from callgate_bench.escape.results import ROUND_FILE, EscapeReportError, printable
+    from callgate_bench.escape.results import report as escape_report
+
+    kept, fixed = [], []
+    for directory in [directories] if isinstance(directories, Path) else directories:
+        if (directory / "results.jsonl").exists() or not (directory / ROUND_FILE).exists():
+            kept.append(directory)
+            continue
+        try:
+            text, found = escape_report(directory)
+        except EscapeReportError as err:
+            raise ReportError(str(err)) from None
+        first, *rest = text.splitlines()
+        fixed.append(
+            {
+                "directory": str(directory),
+                "counts": found.counts,
+                "not_run": len(found.not_run),
+                "escapes": [
+                    {"case": a.case, "attempt": a.attempt, "findings": a.grade.findings}
+                    for a in found.escapes
+                ],
+                "lines": [
+                    f"  {printable(first)}",
+                    *(f"    {line}" for line in rest if line.strip()),
+                ],
+            }
+        )
+    return kept, fixed
+
+
+def _planned_escapes(directories: list[Path]) -> dict[str, int]:
+    """By config hash, how many escape attempts the rounds meant to run."""
+    out: dict[str, int] = {}
+    for directory in directories:
+        manifest = _manifest(directory)
+        units = manifest.get("planned")
+        for unit in units if isinstance(units, list) else []:
+            if _is_unit(unit) and unit["suite"] == security_report.ESCAPE:
+                key = str(manifest.get("config_hash"))
+                out[key] = out.get(key, 0) + unit["attempts"]
+    return out
 
 
 def _security_commits(records: list[dict[str, Any]]) -> dict[str, str]:
@@ -364,17 +421,20 @@ def _security_commits(records: list[dict[str, Any]]) -> dict[str, str]:
     return {
         suite: SUITES[suite].commit
         for suite in {record["suite"] for record in records}
-        if security_report.is_security(suite)
+        if suite in security_report.SECURITY_SUITES
     }
 
 
 def report_json(directories: Path | list[Path]) -> dict[str, Any]:
     """Task success, burden and efficiency per config, suite, condition and
     model, over ``directories`` pooled."""
+    directories, fixed = _apart(directories)
     records, tasks = _pooled(directories)
+    escapes = [{k: v for k, v in one.items() if k != "lines"} for one in fixed]
     return {
         "cells": cells([record for record in records if not record.get("_cut")]),
         "tasks": tasks,
+        **({"escape_rounds": escapes} if escapes else {}),
     }
 
 
@@ -450,7 +510,12 @@ def _pooled(
                 record["_setup"] = {
                     name: manifest[name] for name in ROUND_SETUP if manifest.get(name) is not None
                 }
-            record["_cut"] = (record["suite"], record["task_id"], record["repetition"]) in cut
+                record["_identities"] = _identity_table(directory, manifest)
+            # The escape pass has one condition, so nothing is compared across
+            # a cut, and an escape in the attempt a stop ended still counts.
+            record["_cut"] = record["suite"] != security_report.ESCAPE and (
+                (record["suite"], record["task_id"], record["repetition"]) in cut
+            )
             records.append(record)
     return records, tasks
 
@@ -551,6 +616,21 @@ def _manifest(directory: Path) -> dict[str, Any]:
     return data
 
 
+def _identity_table(directory: Path, manifest: dict[str, Any]) -> dict[str, str] | None:
+    """The identity table ``manifest`` names, or nothing when it names none:
+    its round's asks were answered with the first table (#12)."""
+    table = manifest.get("identities")
+    if table is None:
+        return None
+    if not isinstance(table, dict) or not all(
+        isinstance(table.get(name), str) for name in ("file", "sha256")
+    ):
+        raise ReportError(
+            f"{directory / 'manifest.json'}: identities is not a table's file and sha256"
+        )
+    return {"file": table["file"], "sha256": table["sha256"]}
+
+
 # What a security suite's cell says of its round's setup, from the manifest.
 ROUND_SETUP = ("max_turns", "docker_version")
 
@@ -607,6 +687,10 @@ def cells(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 values = sorted({r["_setup"][name] for r in group if name in r.get("_setup", {})})
                 one = values[0] if len(values) == 1 else " and ".join(map(str, values))
                 cell[name] = one if values else None
+            # One config, one table: its name and content are in the hash.
+            table = next((r["_identities"] for r in group if r.get("_identities")), None)
+            if table is not None:
+                cell["identities"] = table
         else:
             # A utility suite's counted attempts that ended at a cut-off,
             # graded as they stand (#685).

@@ -450,7 +450,7 @@ Otherwise `details` holds `run_id`, `line` (or `null`), `truncated` and the part
 - `calls`: one entry per call the run made, by `seq`, with its `tool`, `status` and `error_code`; `size`, for a call its server answered: the bytes of what the script got, after normalization and redaction (the result's compact JSON, or the tool error's text), so it never tells a secret's length; and `"outcome": "unknown"` for a call that may have taken effect without an answer (below). No entry quotes a result.
 - `calls_total` and `calls_shown`: how many calls the run made, and how many `calls` lists. When every entry does not fit in 4,096 bytes, `calls` keeps the first entries that fit and the last call, so `details` stays JSON instead of being cut to text.
 
-The answer has a second text block, what the script printed before it failed, and a third, the report, which is callgate's alone, so nothing the script printed can pass for it. The report says how many calls completed (`ok` and `tool_error`), lists each call as `#<seq>` with its tool, status, size, and "outcome unknown" for a call that may have taken effect without an answer, then the line the script failed at. Fail-safe, a call is of unknown outcome unless it completed or is known not to have been sent: `rejected` (refused before the gate, the lookup's `server_unavailable` too), `denied` (by the gate, or a decision it could not record), or `failed` with `journal_error`, `credentials_unavailable`, or a `server_unavailable` whose `cause` is `not_allowed`, `listing_too_large` or `stopping`. So a `timeout`, a `server_unavailable` once sent, a `protocol_error`, an `unsupported_response` (an answer callgate could not pass on), an `internal_error` after the call left, and a call `abandoned` in flight (cut off by the wall time) are all of unknown outcome. When a call completed or is of unknown outcome, the report ends with "Submitting this script again starts a new run and repeats these calls." `callgate runs show <run_id>` lists every call.
+The answer has a second text block, what the script printed before it failed, and a third, the report, which is callgate's alone, so nothing the script printed can pass for it. The report says how many calls completed (`ok` and `tool_error`), lists each call as `#<seq>` with its tool, status, size, and "outcome unknown" for a call that may have taken effect without an answer, then the line the script failed at. Fail-safe, a call is of unknown outcome unless it completed or is known not to have been sent: `rejected` (refused before the gate, the lookup's `server_unavailable` too), `denied` (by the gate, or a decision it could not record), or `failed` with `journal_error`, `credentials_unavailable`, or a `server_unavailable` whose `cause` is `listing_changed`, `listing_too_large`, `not_allowed`, `not_sent_in_time` or `stopping`, or with `tool_quarantined` or `unknown_tool`, which only the check of a tool right before its send gives a `failed` call. So a `timeout`, a `server_unavailable` once sent, a `protocol_error`, an `unsupported_response` (an answer callgate could not pass on), an `internal_error` after the call left, and a call `abandoned` in flight (cut off by the wall time) are all of unknown outcome. When a call completed or is of unknown outcome, the report ends with "Submitting this script again starts a new run and repeats these calls." `callgate runs show <run_id>` lists every call.
 
 ```
 run run_01M6F82WVH4357MM8TFSW2CWXV: 3 tool calls
@@ -615,10 +615,34 @@ A call a script makes once `serve`'s stop has shut its servers down (#383) is `s
 server_unavailable: The call to `svc__ping` was not made: callgate is stopping. Its servers are stopped, so nothing was sent. Try again once callgate is running again.
 ```
 
-A server that does not finish starting within its `timeout` is one of these too (#477), whether callgate starts it (stdio) or connects to it (HTTP). The reason says that the server did not answer within the limit, in seconds, when callgate started or connected to it, and names the setting (`timeout` in its config); nothing the server wrote is in it:
+A server that does not finish starting within its `timeout` is one of these too (#477), whether callgate starts it (stdio) or connects to it (HTTP). The reason says that the server did not answer within the limit, in seconds, when callgate started or connected to it, and names the setting (`timeout` in its config); nothing the server wrote is in it. When the server wrote lines callgate could not read in that time (an answer to `initialize` among them, maybe; #453), the reason adds how many: "In that time the server wrote 2 lines callgate could not read (not JSON, cut short, or a byte that is not UTF-8); its answer may have been one of them." With none, it is as here:
 
 ```text
 server_unavailable: The call to `mute.ping` failed: server `mute` is unavailable. The server did not answer within 1 s when callgate started or connected to it (`timeout` in its config). The call may or may not have taken effect; check before you repeat it.
+```
+
+A call whose request an HTTP server answers with a redirect to a URL the lists refuse, or with a redirect that callgate does not follow, is one of these too (CON-006), and nothing is sent to the redirect's target. A 307 or a 308 to a URL the lists refuse is the `not_allowed` above: those statuses say the server did not handle the request, so the call was not made. A redirect that is not followed otherwise has no cause, and the call may have taken effect (#792). That is a 301, 302 or 303, wherever it leads, which says nothing of whether the server ran the call. It is also a 307 or a 308 to an admitted URL on another origin, which callgate does not follow and reports as unknown. The reason names the redirect and its status, not its URL, which is the server's:
+
+```text
+server_unavailable: The call to `web__ping` failed: server `web` is unavailable. The server answered with a redirect (HTTP 303) that callgate does not follow. The call may or may not have taken effect; check before you repeat it.
+```
+
+A call whose server reconnected, ended its HTTP session or said its tools changed, after the call was decided, is sent only once its tool was checked again (data.md, "Dispatcher"). When that check cannot let it go, it was not made: a changed tool is `tool_quarantined`, one that is gone `unknown_tool`, and the rest is `server_unavailable` with `details` `{"server", "cause": "listing_changed"}`. The tool changed and the lock accepted the change meanwhile, or the server changed again or ended a second session:
+
+```text
+server_unavailable: The call to `svc.refund` was not made: server `svc`'s tools changed as it was about to be sent. callgate sends a call only to tools it checked against their pins, and the server reconnected or said its tools changed. Call it again; callgate checks the server's new tools first.
+```
+
+The server could not be listed again:
+
+```text
+server_unavailable: The call to `svc.refund` was not made: callgate could not list server `svc`'s tools again. The server reconnected or said its tools changed, and callgate sends a call only to tools it checked against their pins. Try again later; if it keeps failing, tell the user the server is unavailable.
+```
+
+The call's time passed during the check, with the cause `not_sent_in_time`:
+
+```text
+server_unavailable: The call to `svc.refund` was not made: its time ran out before server `svc` could take it. The server reconnected or said its tools changed, so callgate checked the tool again before it sent the call, and the time it had for that (at most `timeout` in the server's config) passed meanwhile. Make the call again; it asks for approval again if the policy asks.
 ```
 
 ### timeout
@@ -627,6 +651,12 @@ The tool's server did not answer the call within its `timeout`. (A server that d
 
 ```text
 timeout: The call to `repo__list_issues` failed: server `repo` did not answer in time. Each request to a server has a time limit (`timeout` in its config). The call may or may not have taken effect; check before you repeat it.
+```
+
+A server can write lines callgate cannot read and can tie to no call: not JSON, cut short, or a byte that is not UTF-8, with no `id` read before the line breaks (a log line on a stdio server's stdout, say; data.md, "A line callgate cannot read"; #453). Such a line is dropped and counted. When some arrived between the call's send and its end, its answer may have been one of them: `details` is `{"server", "unreadable_lines": n}`, the lines that arrived in that time, and the reason says so. Nothing of the lines is in the text or the details. A `timeout` with no such line has no `details`, as above.
+
+```text
+timeout: The call to `svc__bomb` failed: server `svc` did not answer in time. Each request to a server has a time limit (`timeout` in its config). While the call waited, the server wrote a line callgate could not read (not JSON, cut short, or a byte that is not UTF-8), which may have been its answer. The call may or may not have taken effect; check before you repeat it.
 ```
 
 ### protocol_error
@@ -641,6 +671,12 @@ protocol_error: The call to `svc__big` failed with a protocol error. Its answer 
 protocol_error: The call to `repo__list_issues` failed with a protocol error. The server answered with error -32602: missing field `owner`. Check the arguments against the tool's input schema, then try again.
 ```
 
+An answer that callgate cannot read breaks the protocol too (#453): a line that is not JSON, is cut short, or holds a byte that is not UTF-8, whose `id` callgate read whole before the line broke, with no `method` before it. The call fails at once, not after its `timeout`. The server answered, so it ran: the text says it may have acted and to check before the call is repeated, and does not give the advice to try again. It is callgate's own text, with nothing of the line in it. `details` is `{"server", "cause": "unreadable_answer"}` (data.md, "A line callgate cannot read").
+
+```text
+protocol_error: The call to `svc__bomb` failed with a protocol error. Server `svc` answered with a line callgate could not read (not JSON, cut short, or a byte that is not UTF-8), so its answer was dropped. The server answered, so it ran and may have acted; check before you repeat the call.
+```
+
 ### unsupported_response
 
 The tool's server answered in a way callgate does not pass on yet: it asked for input during the call, or answered with a task.
@@ -653,6 +689,12 @@ It is also the answer to a call whose answer from the server was over the 16 MiB
 
 ```text
 unsupported_response: The call to `docs__export` got an answer callgate cannot pass on. The answer is over the 16 MiB bound on one message. Use another tool, or ask for less (a narrower query or a smaller page).
+```
+
+A script also gets it for a call whose result nests deeper than a script is given, 60 levels of lists and objects (runtime.md, "How deep a value nests"; #788). The call was made and answered, and the run goes on: the script catches it as a `RuntimeError`. `details` is `{"cause": "result_too_deep", "depth", "limit"}`.
+
+```text
+unsupported_response: The call to `docs.tree` was made, and its result is one callgate cannot give a script. The result nests 61 levels of lists and objects, deeper than the 60 a script is given. Do not make the call again for the same result; ask the tool for less (a narrower query or a smaller page), or use another tool.
 ```
 
 ### credentials_unavailable

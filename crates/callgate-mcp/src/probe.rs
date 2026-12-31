@@ -104,10 +104,11 @@ where
     let mut probe = Probe::new(transport);
     probe.warm(&config, patience(timeout)).await;
     let (lent, mut back) = Lent::new(probe);
-    let refusal = match config
-        .serve_with_lifecycle(wrap(lent), crate::connection::lifecycle())
-        .await
-    {
+    // Each handshake is boxed (#783): this start runs inside a call when
+    // the call finds its server stopped, and its frame holds them otherwise.
+    let first =
+        crate::boxed(|| config.serve_with_lifecycle(wrap(lent), crate::connection::lifecycle()));
+    let refusal = match first.await {
         Ok(running) => return Ok(running),
         Err(ClientInitializeError::JsonRpcError(refusal)) if serves_2026_07_28(&refusal) => refusal,
         Err(error) => return Err(Box::new(error)),
@@ -124,15 +125,16 @@ where
          `server/discover`"
     );
     probe.restart();
-    crate::connection::client_config()
-        .serve_with_lifecycle(
+    crate::boxed(|| {
+        crate::connection::client_config().serve_with_lifecycle(
             wrap(Lent::last(probe)),
             rmcp::service::ClientLifecycleMode::Discover {
                 preferred_versions: vec![ProtocolVersion::V_2026_07_28],
             },
         )
-        .await
-        .map_err(Box::new)
+    })
+    .await
+    .map_err(Box::new)
 }
 
 /// Whether a refusal of `initialize` says the server serves 2026-07-28

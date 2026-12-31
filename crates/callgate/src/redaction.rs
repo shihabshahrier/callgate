@@ -45,10 +45,34 @@ pub(crate) struct LoadedSecrets {
 
 struct Inner {
     secrets: BTreeMap<String, (SecretName, SecretString)>,
-    redactor: Redactor,
+    /// The redactor for `secrets`, built at its first use after a value is
+    /// added (`None` until then): adding values builds none, so `n` values
+    /// cost one build, not `n` (CRD-003).
+    redactor: Option<Redactor>,
     /// Bumped whenever a value is added, so what was redacted with fewer
     /// secrets can be redone.
     generation: u64,
+    /// The redactors built for this set, for the rows that hold how often
+    /// one is built.
+    builds: u64,
+}
+
+impl Inner {
+    /// The redactor for the values held now: the one built since the last
+    /// value was added, or one built now, once, over all of them.
+    fn built(&mut self) -> Redactor {
+        if let Some(redactor) = &self.redactor {
+            return redactor.clone();
+        }
+        let redactor = Redactor::new(
+            self.secrets
+                .values()
+                .map(|(name, value)| (name.clone(), value.clone())),
+        );
+        self.builds += 1;
+        self.redactor = Some(redactor.clone());
+        redactor
+    }
 }
 
 impl fmt::Debug for LoadedSecrets {
@@ -64,8 +88,9 @@ impl Default for LoadedSecrets {
         Self {
             inner: Mutex::new(Inner {
                 secrets: BTreeMap::new(),
-                redactor: Redactor::new(Vec::new()),
+                redactor: None,
                 generation: 0,
+                builds: 0,
             }),
         }
     }
@@ -175,11 +200,11 @@ pub fn redact_panic_message(text: &str) -> Option<String> {
         lock_soon(&LIVE)?.iter().filter_map(Weak::upgrade).collect();
     let mut text = text.to_owned();
     for secrets in live {
-        let inner = lock_soon(&secrets.inner)?;
+        let mut inner = lock_soon(&secrets.inner)?;
         if inner.secrets.is_empty() {
             continue;
         }
-        let redactor = inner.redactor.clone();
+        let redactor = inner.built();
         drop(inner);
         text = redactor.redact(&text);
     }
@@ -220,9 +245,21 @@ impl LoadedSecrets {
     /// has loaded its secrets: one `warn` event that holds the first of them
     /// in its message, in a `%` field and in a `?` field, which the log
     /// writer must redact whatever it escapes.
+    ///
+    /// With `CALLGATE_TEST_LOG=numbers` (#774), one for each way a number
+    /// reaches a field: the first secret, all digits, as an unsigned, a
+    /// signed and a floating-point number, in an array and an object that a
+    /// `?` and a `%` field print, and as a string field and a `%` field that
+    /// are wholly a number. Each stands beside a value of its kind that
+    /// holds no secret, and a boolean.
     pub(crate) fn test_log_after_loading(&self) {
         #[cfg(feature = "test-hooks")]
-        if std::env::var_os("CALLGATE_TEST_LOG").is_some_and(|hook| hook == "after_secrets") {
+        let hook = std::env::var_os("CALLGATE_TEST_LOG");
+        #[cfg(feature = "test-hooks")]
+        if hook
+            .as_ref()
+            .is_some_and(|hook| hook == "after_secrets" || hook == "numbers")
+        {
             let first = {
                 let inner = self.lock();
                 inner
@@ -232,6 +269,45 @@ impl LoadedSecrets {
                     .map(|(_, value)| value.expose_secret().to_owned())
             };
             if let Some(value) = first {
+                if hook.is_some_and(|hook| hook == "numbers") {
+                    const WHAT: &str = "CALLGATE_TEST_LOG numbers:";
+                    let unsigned: u64 = value.parse().expect("an all-digit secret");
+                    let signed: i64 = format!("-{value}").parse().expect("in range");
+                    let floating: f64 = value.parse().expect("an all-digit secret");
+                    tracing::warn!(
+                        held = unsigned,
+                        other = 7_u64,
+                        flag = true,
+                        "{WHAT} unsigned"
+                    );
+                    tracing::warn!(held = signed, other = -7_i64, flag = true, "{WHAT} signed");
+                    tracing::warn!(
+                        held = floating,
+                        other = 1.5_f64,
+                        flag = true,
+                        "{WHAT} floating"
+                    );
+                    tracing::warn!(
+                        held = ?[unsigned],
+                        other = ?[7_u64],
+                        flag = true,
+                        "{WHAT} array"
+                    );
+                    tracing::warn!(
+                        held = %format!("{{\"n\":{unsigned}}}"),
+                        other = %"{\"n\":7}",
+                        flag = true,
+                        "{WHAT} object"
+                    );
+                    tracing::warn!(
+                        held = unsigned.to_string().as_str(),
+                        other = "7",
+                        flag = true,
+                        "{WHAT} string"
+                    );
+                    tracing::warn!(held = %unsigned, other = %7, flag = true, "{WHAT} shown");
+                    return;
+                }
                 tracing::warn!(
                     shown = %value,
                     debugged = ?value,
@@ -247,7 +323,8 @@ impl LoadedSecrets {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Adds `value` as `name`'s, and rebuilds the redactor when it is new.
+    /// Adds `value` as `name`'s. When it is new, the redactor is built again
+    /// at its next use, over every value held then.
     pub(crate) fn add(&self, name: &SecretName, value: &SecretString) {
         let mut inner = self.lock();
         let known = inner
@@ -260,13 +337,7 @@ impl LoadedSecrets {
         inner
             .secrets
             .insert(name.to_string(), (name.clone(), value.clone()));
-        let redactor = Redactor::new(
-            inner
-                .secrets
-                .values()
-                .map(|(name, value)| (name.clone(), value.clone())),
-        );
-        inner.redactor = redactor;
+        inner.redactor = None;
         inner.generation += 1;
     }
 
@@ -279,8 +350,8 @@ impl LoadedSecrets {
     /// The redactor for the secrets loaded now, or `None` while there are
     /// none (nothing to redact, so nothing to copy).
     fn redactor(&self) -> Option<Redactor> {
-        let inner = self.lock();
-        (!inner.secrets.is_empty()).then(|| inner.redactor.clone())
+        let mut inner = self.lock();
+        (!inner.secrets.is_empty()).then(|| inner.built())
     }
 
     /// `text` with every loaded secret redacted.
@@ -693,6 +764,35 @@ mod tests {
     use rmcp::model::ContentBlock;
 
     use super::*;
+
+    /// CRD-003: adding values builds no redactor; the first use after
+    /// them builds one, over all of them, and a use with no value added
+    /// since builds none. Counted, not timed.
+    #[test]
+    fn crd_003_added_values_build_the_redactor_once_at_its_first_use() {
+        let loaded = LoadedSecrets::default();
+        for n in 0..50 {
+            loaded.add(
+                &SecretName::parse(&format!("s{n}")).expect("name"),
+                &SecretString::from(format!("value-number-{n}-xyz")),
+            );
+        }
+        assert_eq!(
+            loaded.lock().builds,
+            0,
+            "a redactor was built while values were added"
+        );
+        assert_eq!(loaded.text("a value-number-7-xyz b"), "a [REDACTED:s7] b");
+        assert_eq!(loaded.lock().builds, 1, "one use after the adds");
+        assert_eq!(loaded.text("value-number-9-xyz"), "[REDACTED:s9]");
+        assert_eq!(loaded.lock().builds, 1, "a use with nothing added since");
+        loaded.add(
+            &SecretName::parse("late").expect("name"),
+            &SecretString::from("late-value-xyz".to_owned()),
+        );
+        assert_eq!(loaded.text("late-value-xyz"), "[REDACTED:late]");
+        assert_eq!(loaded.lock().builds, 2, "one more value, one more build");
+    }
 
     /// #43: a panic's message is redacted with every set of secrets alive in
     /// the process, in every encoding; a set dropped no longer counts.

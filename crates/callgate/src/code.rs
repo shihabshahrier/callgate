@@ -31,7 +31,7 @@ use rmcp::ErrorData;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, JsonObject, Tool,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::approvals::{Replay, Resume};
 use crate::calls::{
@@ -40,6 +40,7 @@ use crate::calls::{
 };
 use crate::listing::Lookup;
 use crate::outputs::Scope;
+use crate::prompts::Prompt;
 use crate::redaction::LoadedSecrets;
 use crate::script::Scripts;
 use crate::sizes::{Keep, Shaped, text_answer};
@@ -48,10 +49,10 @@ use crate::sizes::{Keep, Shaped, text_answer};
 const MODE: &str = "direct";
 
 /// `search_tools`'s `limit` when none is given (as `callgate tools search`'s).
-const DEFAULT_LIMIT: u64 = crate::tools::DEFAULT_SEARCH_LIMIT as u64;
+pub(crate) const DEFAULT_LIMIT: u64 = crate::tools::DEFAULT_SEARCH_LIMIT as u64;
 
 /// Longest `search_tools` query, in characters (as `callgate tools search`'s).
-const MAX_QUERY_CHARS: usize = crate::tools::MAX_QUERY_CHARS;
+pub(crate) const MAX_QUERY_CHARS: usize = crate::tools::MAX_QUERY_CHARS;
 
 /// Longest query repeated back in a message, in characters.
 const MAX_ECHO_CHARS: usize = 100;
@@ -59,11 +60,11 @@ const MAX_ECHO_CHARS: usize = 100;
 /// What to do instead of naming a tool that is not offered.
 const NEXT: &str = "Find the tool with `search_tools`, then call it by its `server.tool` name.";
 
-const SEARCH_TOOLS: &str = "search_tools";
-const GET_TOOL: &str = "get_tool";
-const CALL_TOOL: &str = "call_tool";
-const EXECUTE_CODE: &str = "execute_code";
-const RESUME_RUN: &str = "resume_run";
+pub(crate) const SEARCH_TOOLS: &str = "search_tools";
+pub(crate) const GET_TOOL: &str = "get_tool";
+pub(crate) const CALL_TOOL: &str = "call_tool";
+pub(crate) const EXECUTE_CODE: &str = "execute_code";
+pub(crate) const RESUME_RUN: &str = "resume_run";
 
 /// Whether `name` is one of code mode's meta-tools (for `hybrid`, EXP-004).
 pub(crate) fn is_meta_tool(name: &str) -> bool {
@@ -79,6 +80,8 @@ pub(crate) struct CodeMode {
     calls: Arc<Calls>,
     scripts: Arc<Scripts>,
     tools: Vec<Tool>,
+    /// The variant's `instructions` (DX-004); a row sets others.
+    pub(crate) instructions: Option<&'static str>,
 }
 
 impl fmt::Debug for CodeMode {
@@ -90,17 +93,19 @@ impl fmt::Debug for CodeMode {
 }
 
 impl CodeMode {
-    pub(crate) fn new(calls: Arc<Calls>, scripts: Arc<Scripts>) -> Self {
-        let mut tools = meta_tools();
+    /// The surface, its tools told of as `prompt` has it (DX-004).
+    pub(crate) fn new(calls: Arc<Calls>, scripts: Arc<Scripts>, prompt: Prompt) -> Self {
+        let mut tools = prompt.meta_tools();
         // With an approval channel configured, a script can wait for a
         // person, and `resume_run` continues it (APP-006; Q4 on #280).
         if scripts.resumes() {
-            tools.push(resume_run_tool());
+            tools.push(prompt.resume_run_tool());
         }
         Self {
             calls,
             scripts,
             tools,
+            instructions: prompt.instructions(),
         }
     }
 
@@ -239,7 +244,7 @@ impl CodeMode {
             );
             return calls.reject(MODE, name, call_arguments, &error, from).await;
         };
-        let (found, listed_at) = match calls.lookup(server, tool).await {
+        let (found, listed_at) = match crate::stack::boxed(|| calls.lookup(server, tool)).await {
             Ok(Lookup::Offered(found, epoch)) => (found, epoch),
             Ok(Lookup::Quarantined(changed)) => {
                 let error = quarantined_tool(server, tool, &changed);
@@ -259,8 +264,8 @@ impl CodeMode {
         // there, so a name made up under a code-only pattern stays
         // `unknown_tool`.
         // Code mode forwards no server's progress (decision on #19).
-        calls
-            .run(
+        crate::stack::boxed(|| {
+            calls.run(
                 MODE,
                 name,
                 server,
@@ -270,13 +275,14 @@ impl CodeMode {
                 None,
                 self,
             )
-            .await
+        })
+        .await
     }
 
     /// A script's run belongs to its request's conversation, which the
     /// client names, never the model (ruling 1 on #209).
     async fn execute_code(&self, code: &str, from: &CallContext) -> CallToolResult {
-        self.scripts.run(&self.calls, code, from, self).await
+        crate::stack::boxed(|| self.scripts.run(&self.calls, code, from, self)).await
     }
 
     /// `server.tool`, split at the first dot, when the server is known.
@@ -296,6 +302,10 @@ impl CodeMode {
 
 #[async_trait]
 impl Surface for CodeMode {
+    fn instructions(&self) -> Option<&str> {
+        self.instructions
+    }
+
     async fn activity(&self, from: &CallContext) {
         self.calls.conversation_activity(from).await;
     }
@@ -326,18 +336,23 @@ impl Surface for CodeMode {
                 };
                 let mode = self.clone();
                 let retried = from.retry().map(|_| request.clone());
-                approver
-                    .respond(
+                crate::stack::boxed(|| {
+                    approver.respond(
                         from,
                         script.as_deref(),
                         retried.as_ref(),
                         Some(self),
                         &*self.calls,
-                        move |from| async move { Ok(mode.answer(request, &from).await) },
+                        move |from| async move {
+                            Ok(crate::stack::boxed(|| mode.answer(request, &from)).await)
+                        },
                     )
-                    .await
+                })
+                .await
             }
-            None => Ok(self.answer(request, from).await.into()),
+            None => Ok(crate::stack::boxed(|| self.answer(request, from))
+                .await
+                .into()),
         };
         crate::approvals::terminal::write_held_if_asked(&self.calls).await;
         answer
@@ -452,9 +467,10 @@ impl Resume for CodeMode {
                         if let Some(waits) = from.stored_waits() {
                             waits.set_has_run(true);
                         }
-                        mode.scripts
-                            .replay(&mode.calls, claimed, &from, &mode)
-                            .await
+                        crate::stack::boxed(|| {
+                            mode.scripts.replay(&mode.calls, claimed, &from, &mode)
+                        })
+                        .await
                     }
                     Err(answer) => answer,
                 };
@@ -482,7 +498,7 @@ impl CodeMode {
             }
             Ok(MetaToolCall::GetTool { name }) => self.get_tool(name).await,
             Ok(MetaToolCall::CallTool { tool, arguments }) => {
-                Ok(self.call_tool(tool, arguments, from).await)
+                Ok(crate::stack::boxed(|| self.call_tool(tool, arguments, from)).await)
             }
             Ok(MetaToolCall::ExecuteCode { code }) => Ok(self.execute_code(code, from).await),
             // Offered only where runs can wait for a person (APP-006).
@@ -493,7 +509,9 @@ impl CodeMode {
             )),
             Ok(MetaToolCall::ResumeRun {
                 run_id: Some(run_id),
-            }) => Ok(self.scripts.resume(&self.calls, run_id, from, self).await),
+            }) => Ok(
+                crate::stack::boxed(|| self.scripts.resume(&self.calls, run_id, from, self)).await,
+            ),
             Ok(MetaToolCall::ResumeRun { run_id: None }) => {
                 Ok(self.scripts.list(&self.calls, from).await)
             }
@@ -799,206 +817,10 @@ impl<'a> Args<'a> {
     }
 }
 
-/// The four meta-tools, with their closed input schemas and the descriptions
-/// that tell the model when to use each (EXP-008).
-/// `resume_run` (APP-006; APP-005's criterion 5), listed with the four
-/// meta-tools when runs can wait for a person: in code mode with an
-/// approval channel configured. Its input is closed.
-pub(crate) fn resume_run_tool() -> Tool {
-    serde_json::from_value(json!({
-        "name": RESUME_RUN,
-        "description": "Continue a script that `execute_code` reported as waiting for a person's \
-            approval (`approval_pending`). Call it with that answer's `run_id` once the user says \
-            the request is answered. If it is still waiting, you get `approval_pending` again and \
-            nothing is sent; this tool never approves anything. Once it is answered, the script runs on, \
-            and you get what `execute_code` gives for a finished script; calls it made before \
-            are not made again. Without a `run_id`, it lists this conversation's runs that wait \
-            for approval or have a kept answer.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "run_id": {
-                    "type": "string",
-                    "description": "The run, as `execute_code`'s answer named it. Leave it out to list this conversation's runs."
-                }
-            },
-            "additionalProperties": false
-        }
-    }))
-    .expect("resume_run is a valid tool")
-}
-
-pub(crate) fn meta_tools() -> Vec<Tool> {
-    [
-        json!({
-            "name": SEARCH_TOOLS,
-            "description": "Find tools by what they do, across every connected server. Returns \
-                the best matches, each as `server.tool` with its Python signature by default. \
-                Use it first when you do not know a tool's exact name; then call the tool with \
-                `call_tool` or from a script with `execute_code`.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "maxLength": MAX_QUERY_CHARS,
-                        "description": "What the tool should do, in a few words, such as `list open issues`."
-                    },
-                    "servers": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Search only these servers' tools."
-                    },
-                    "detail": {
-                        "type": "string",
-                        "enum": ["name", "signature", "full"],
-                        "default": "signature",
-                        "description": "`name`: `server.tool` only. `signature`: one line of Python per tool. `full`: each tool's whole stub with its types."
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "default": DEFAULT_LIMIT,
-                        "description": "The most tools to return; at most 50 are."
-                    }
-                },
-                "required": ["query"],
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": GET_TOOL,
-            "description": "Get one tool's Python stub: its parameters and their types, its \
-                return type and its description. Use it before calling a tool whose \
-                signature you have not seen.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "name": {
-                        "type": "string",
-                        "description": "The tool, as `server.tool`."
-                    },
-                    "language": {
-                        "type": "string",
-                        "enum": ["python"],
-                        "default": "python",
-                        "description": "The stub's language."
-                    }
-                },
-                "required": ["name"],
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": CALL_TOOL,
-            "description": "Call one tool and get its result. Use it for a single call. For \
-                loops, filtering, joining results or more than two calls, write a script \
-                with `execute_code` instead: only what it prints comes back. Every call is \
-                checked against the user's policy, and a refused call says why.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "tool": {
-                        "type": "string",
-                        "description": "The tool, as `server.tool`."
-                    },
-                    "arguments": {
-                        "type": "object",
-                        "description": "The tool's arguments, as its stub names them."
-                    }
-                },
-                "required": ["tool"],
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": EXECUTE_CODE,
-            "description": "Run a Python script that calls tools as functions, \
-                `server.tool(name=value)` (each server is a module; see `get_tool`), and \
-                prints what you need. Use it for loops, filtering, joining results or more \
-                than two calls: large results stay in the script, and only what it prints \
-                comes back, with the run id and each call's status. Every call in the script \
-                is checked against the user's policy. Independent calls can run at once: \
-                `a, b = await asyncio.gather(svc.x(), svc.y())`, at most 64 together, each \
-                call written inside `gather(...)`; a refused call raises at the `await` and \
-                the others' results are lost (no `return_exceptions`). The clock is frozen at \
-                the run's start.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "code": {
-                        "type": "string",
-                        "description": "The Python script."
-                    },
-                    "language": {
-                        "type": "string",
-                        "enum": ["python"],
-                        "default": "python",
-                        "description": "The script's language."
-                    }
-                },
-                "required": ["code"],
-                "additionalProperties": false
-            },
-            "outputSchema": {
-                "type": "object",
-                "properties": {
-                    "output": {
-                        "type": "string",
-                        "description": "What the script printed, and its final value."
-                    },
-                    "run_id": {
-                        "type": "string",
-                        "description": "The run, for `resume_run` and the journal."
-                    },
-                    "calls": {
-                        "type": "array",
-                        "description": "Each tool call the script made, in order.",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "seq": {"type": "integer"},
-                                "tool": {"type": "string"},
-                                "status": {"type": "string"},
-                                "error_code": {"type": "string"}
-                            },
-                            "required": ["seq", "tool", "status"],
-                            "additionalProperties": false
-                        }
-                    },
-                    "truncated": {
-                        "description": "`false`, or, when the output was cut at its limit, the \
-                                        handle `callgate.read_output` reads the whole output \
-                                        with (`null` if it could not be kept), its size and the \
-                                        size shown, in bytes.",
-                        "oneOf": [
-                            {"const": false},
-                            {
-                                "type": "object",
-                                "properties": {
-                                    "handle": {"type": ["string", "null"]},
-                                    "total_bytes": {"type": "integer"},
-                                    "returned_bytes": {"type": "integer"}
-                                },
-                                "required": ["handle", "total_bytes", "returned_bytes"],
-                                "additionalProperties": false
-                            }
-                        ]
-                    }
-                },
-                "required": ["output", "run_id", "calls", "truncated"],
-                "additionalProperties": false
-            }
-        }),
-    ]
-    .into_iter()
-    .map(|wire| serde_json::from_value(wire).expect("the meta-tools are valid tools"))
-    .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     /// F2 of the design review of #353: `get_tool`'s schema block is
     /// compact JSON in ASCII. Every character outside U+0020 to U+007E is
@@ -1031,7 +853,11 @@ mod tests {
 
     #[test]
     fn exp_002_the_meta_tools_are_valid_tools() {
-        let names: Vec<String> = meta_tools().iter().map(|t| t.name.to_string()).collect();
+        let names: Vec<String> = Prompt::Default
+            .meta_tools()
+            .iter()
+            .map(|t| t.name.to_string())
+            .collect();
         assert_eq!(names, [SEARCH_TOOLS, GET_TOOL, CALL_TOOL, EXECUTE_CODE]);
     }
 

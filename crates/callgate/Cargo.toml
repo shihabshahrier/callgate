@@ -66,6 +66,8 @@ tracing.workspace = true
 toml.workspace = true
 # The spans of the server entries in a client's TOML config (CON-002, #17).
 toml_parser.workspace = true
+# The events of goose's config.yaml, with their spans (CON-002, #17).
+saphyr-parser.workspace = true
 
 # The journal's file system type, so a lock file proves a stored run's
 # process gone only on a local one (#589, APP-006).
@@ -131,6 +133,10 @@ name = "counted"
 harness = false
 
 [features]
+# Takes a prompt variant that is not measured yet (DX-004, #703), for the
+# round that measures it. No shipped build has it: `cargo xtask package`
+# refuses a binary that does.
+unmeasured-prompts = []
 # OpenTelemetry export (JRN-006), on in release builds (ruling OQ1 on #223).
 # Without it, `check` refuses a set `[telemetry] otlp_endpoint`.
 default = ["telemetry"]

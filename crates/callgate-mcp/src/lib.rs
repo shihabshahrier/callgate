@@ -13,6 +13,7 @@ mod child;
 mod connection;
 mod dispatcher;
 mod error;
+mod finite;
 mod front;
 mod group;
 mod http;
@@ -21,18 +22,25 @@ mod line;
 mod listing;
 mod probe;
 mod progress;
+mod roots;
 mod server;
 mod server_lists;
 mod sse;
 mod stderr;
+mod syntax;
 #[doc(hidden)]
 pub mod test_hooks;
 
 pub use connection::{Health, INHERITED_ENV, Revision};
 pub use dispatcher::{
-    Answer, Dispatcher, Listed, NOT_PASSED_ON, Page, TtlHint, inheritable, page_of,
+    Answer, CallError, Checking, Dispatcher, Listed, NOT_PASSED_ON, Page, Recheck, TtlHint,
+    inheritable, page_of,
 };
 pub use error::DispatchError;
+pub use finite::parsed_refusal;
+// TRU-003's message fuzz targets check that a refusal holds what it says (#756).
+#[doc(hidden)]
+pub use finite::{ParsedMessage, RefusalStep, parsed_refusal_step, refusal_holds};
 pub use front::{
     CONVERSATION_HEADER, CONVERSATION_META_KEY, CallContext, ClientAsk, Conversation,
     ConversationSource, FrontEnd, FrontEndError, HTTP_PATH, HttpFrontEnd, InputSender,
@@ -49,12 +57,21 @@ pub use http::{BoundedBody, read_sse_events};
 pub use keys::{
     KeyScan, MAX_NESTING, Refusal, is_refused_answer, refusal, refuse_lines, repeated_key,
 };
-pub use line::scan_lines as scan_stdio_lines;
+// TRU-003's fuzz target `stdio_line_scan` scans lines as the reader does.
+#[doc(hidden)]
+pub use line::{
+    ScannedLines as ScannedStdioLines, keeps_id as stdio_scan_keeps_id,
+    scan_lines as scan_stdio_lines,
+};
 pub use listing::{ListingLimits, MAX_MESSAGE_BYTES};
 // TRU-003's fuzz target `tools_list_pages` counts pages as listings do.
 #[doc(hidden)]
 pub use listing::{Over as ListingOver, Tally};
 pub use progress::{MAX_MESSAGE_CHARS, MAX_PER_SECOND, ProgressSink, Update};
+// How callgate makes every HTTP client of its own (#475): for the facade's
+// callback, exporter and `doctor`, not an interface for others.
+#[doc(hidden)]
+pub use roots::HttpClient;
 pub use server::{Configured, DEFAULT_CONCURRENCY, DEFAULT_TIMEOUT, ServerConfig};
 pub use server_lists::{Admission, Entry as ServerEntry, ServerLists, UrlEntry};
 #[doc(hidden)]
@@ -72,3 +89,13 @@ pub enum Peer {}
 
 impl callgate_proto::UntrustedParser<Peer> for rmcp::model::ServerJsonRpcMessage {}
 impl callgate_proto::UntrustedParser<Peer> for rmcp::model::ClientJsonRpcMessage {}
+
+/// The future `make` returns, on the heap, made in a frame of its own that
+/// is gone before it is first polled (#783). A caller that wrote
+/// `Box::pin(f())` would hold `f()`'s future in its own frame, which every
+/// poll of the caller takes in a debug build; this holds a pointer.
+/// `callgate::stack::boxed` is the same for the crates above this one.
+#[inline(never)]
+pub(crate) fn boxed<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make())
+}
