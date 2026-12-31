@@ -4650,8 +4650,10 @@ mod tests {
     /// a claimer starts to let go of its run until the store answers, the
     /// run's new records are held. It stores the run again, gives its row
     /// back, ends its lease or removes the row; a call it sent beside the ask answers
-    /// meanwhile, and is journaled. The store lets go: the record is stored,
-    /// under no claim. Another claim had the row: the record is dropped, and
+    /// meanwhile, and is journaled. The run stored again, or its row removed:
+    /// the record is stored. The row given back or its lease ended: the store
+    /// still has it for the next claim, so the record is refused and the run
+    /// fails (8246666209 on #781). Another claim had the row: the record is dropped, and
     /// the claim is marked lost, so nothing of a stale claimer is stored
     /// behind the newer one's records.
     #[tokio::test]
@@ -4747,9 +4749,15 @@ mod tests {
                 let (gone, ()) = tokio::join!(lets_go, meanwhile);
                 assert_eq!(gone, !lost, "{what}: whether the store let go");
                 let _ = journal.flush().await;
+                let left = matches!(how, LetsGo::GivesBack | LetsGo::EndsLease);
+                assert_eq!(
+                    journal.flush_run(run).await.is_err(),
+                    lost || left,
+                    "{what}"
+                );
                 assert_eq!(
                     journal.entries(run).await.expect("entries").len(),
-                    usize::from(!lost),
+                    usize::from(!lost && !left),
                     "{what}: the record queued meanwhile"
                 );
                 assert_eq!(journal.claim_lost(run), lost, "{what}: the claim's mark");

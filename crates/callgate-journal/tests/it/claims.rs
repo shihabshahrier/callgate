@@ -210,7 +210,8 @@ async fn app_006_a_lost_claim_drops_no_other_runs_records_in_sqlite() {
 
 /// A claimer that let go of its run itself loses no record: one queued
 /// before it let go, and one after, are stored, whether the run was stored
-/// again, ended with its answer kept, or had its row removed.
+/// again or had its row removed. One whose row stays in the store writes
+/// nothing more (the row below).
 async fn keeps_its_own_records(store: Arc<impl Both>) {
     let a = journal(&store);
     let stray = |sequence| CallRecord::new("run_1", sequence, "svc.ping", json!({}));
@@ -221,27 +222,21 @@ async fn keeps_its_own_records(store: Arc<impl Both>) {
     };
     stored_run(&*store, &a, "run_1").await;
     // Stored again.
-    let (taken, runner) = claim(&*store, &a, "run_1", "a", 0).await;
+    let (mut taken, runner) = claim(&*store, &a, "run_1", "a", 0).await;
     let_go(&runner, &taken.held(), 1).await;
+    taken.live_until_ms = AFTER;
     assert!(store.put_suspended(&taken).await.expect("again"));
-    a.settle_claim("run_1", &taken.held(), LetGo::Released);
+    a.row_stored(&runner, &taken);
+    a.settle_claim("run_1", &taken.held(), LetGo::Left);
     a.as_runner(&runner, a.call(stray(2))).await;
-    // Its answer kept.
-    let (taken, runner) = claim(&*store, &a, "run_1", "a", 0).await;
-    let_go(&runner, &taken.held(), 3).await;
-    let held = taken.held();
-    assert!(
-        store
-            .put_answer("run_1", b"ANSWER", &held)
-            .await
-            .expect("answer")
-    );
-    a.settle_claim("run_1", &held, LetGo::Released);
-    a.as_runner(&runner, a.call(stray(4))).await;
-    a.flush_run("run_1").await.expect("after its answer");
+    a.flush_run("run_1").await.expect("under its own row");
     // Its row removed.
-    assert!(store.take_kept("run_1", b"ANSWER").await.expect("delete"));
-    a.as_runner(&runner, a.call(stray(5))).await;
+    let (taken, runner) = claim(&*store, &a, "run_1", "a", AFTER).await;
+    let held = taken.held();
+    let_go(&runner, &held, 3).await;
+    assert!(store.delete_suspended("run_1", &held).await.expect("gone"));
+    a.settle_claim("run_1", &held, LetGo::Removed);
+    a.as_runner(&runner, a.call(stray(4))).await;
     a.flush_run("run_1").await.expect("after its row went");
     let entries = store.entries("run_1").await.expect("entries");
     let calls: Vec<_> = entries
@@ -249,7 +244,7 @@ async fn keeps_its_own_records(store: Arc<impl Both>) {
         .filter(|entry| entry.kind == EntryKind::Call)
         .map(|entry| entry.data["sequence"].clone())
         .collect();
-    assert_eq!(calls, [1, 2, 3, 4, 5]);
+    assert_eq!(calls, [1, 2, 3, 4]);
     verify_chain(&entries).expect("the chain verifies");
 }
 
@@ -546,4 +541,130 @@ async fn app_006_a_run_with_no_row_and_a_scope_entered_twice_are_journaled() {
         since_stored(&*store).await,
         [call, decision, call, decision]
     );
+}
+
+/// A way a claimer lets go of its run's row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Way {
+    /// It gives the row back, untaken.
+    GivenBack,
+    /// It ends its claim's lease, the row still taken.
+    LeaseEnded,
+    /// It keeps its run's answer on the row.
+    AnswerKept,
+    /// Its run's end is stored; the row is there until it is removed.
+    EndStored,
+    /// It lets go of what the process keeps for the run, with its row.
+    LetGo,
+    /// A live run does, with the row it stored.
+    LiveLetGo,
+    /// It removes the row.
+    Removed,
+    /// It lets go of what the process keeps, then removes the row, as an end
+    /// does.
+    LetGoThenRemoved,
+    /// The run never had a row.
+    NoRow,
+}
+
+/// 8246666209 on #781, rule 1: a runner that let go of its row writes under
+/// no condition only when the store has no row of the run by its own doing.
+/// While the row is there another claim can take it, so a record the runner
+/// makes then is refused: nothing is stored, its call is not allowed, and
+/// the run is not writable. That holds with the row still free, and once a
+/// newer runner of this process holds it, whose claim it is never written
+/// under (the reviewer's case).
+#[tokio::test]
+async fn app_006_a_runner_that_let_go_of_a_row_still_stored_writes_nothing_more() {
+    for (way, writes, newer) in [
+        (Way::GivenBack, false, false),
+        (Way::GivenBack, false, true),
+        (Way::LeaseEnded, false, false),
+        (Way::LeaseEnded, false, true),
+        (Way::AnswerKept, false, false),
+        (Way::EndStored, false, false),
+        (Way::LetGo, false, false),
+        (Way::LetGo, false, true),
+        (Way::LiveLetGo, false, false),
+        (Way::LiveLetGo, false, true),
+        (Way::Removed, true, false),
+        (Way::LetGoThenRemoved, true, false),
+        (Way::NoRow, true, false),
+    ] {
+        let what = format!("{way:?}, a newer runner: {newer}");
+        let store = Arc::new(MemoryStore::new());
+        let a = journal(&store);
+        let gate = gate(&a);
+        let live = SuspendedRow {
+            live_until_ms: AFTER,
+            ..row("run_1")
+        };
+        a.run_started(RunRecord::new("run_1", "python")).await;
+        a.run_state("run_1", RunStateKind::Suspended).await;
+        a.flush().await.expect("stored");
+        let runner = if matches!(way, Way::NoRow | Way::LiveLetGo) {
+            let runner = a.claimer("run_1");
+            if way == Way::LiveLetGo {
+                assert!(store.put_suspended(&live).await.expect("put"));
+                a.row_stored(&runner, &live);
+            }
+            runner
+        } else {
+            assert!(store.put_suspended(&row("run_1")).await.expect("put"));
+            claim(&*store, &a, "run_1", "a", 0).await.1
+        };
+        let held = Held {
+            claimer: "a".to_owned(),
+            lease_until_ms: AFTER - 1,
+        };
+        let leaves = async |how: LetGo| {
+            let left = a.leave_claim("run_1", &held);
+            a.wait_leaving().await;
+            assert!(match how {
+                LetGo::Removed => store.delete_suspended("run_1", &held).await.expect("gone"),
+                _ if way == Way::GivenBack => store.give_back("run_1", &held).await.expect("back"),
+                _ => store.end_lease("run_1", &held).await.expect("ended"),
+            });
+            a.settle_claim("run_1", &held, how);
+            left
+        };
+        let lets_go = async {
+            match way {
+                Way::GivenBack | Way::LeaseEnded => assert!(leaves(LetGo::Left).await, "{what}"),
+                Way::Removed => assert!(leaves(LetGo::Removed).await, "{what}"),
+                Way::LetGoThenRemoved => {
+                    a.let_go("run_1");
+                    assert!(!leaves(LetGo::Removed).await, "{what}");
+                }
+                Way::AnswerKept => {
+                    let kept = store.put_answer("run_1", b"ANSWER", &held).await;
+                    assert!(kept.expect("answer"), "{what}");
+                    a.end_claim("run_1", &held);
+                }
+                Way::EndStored => {
+                    a.run_finished(RunFinished::new("run_1", RunEnd::Done))
+                        .await;
+                    a.flush_run("run_1").await.expect("the end");
+                }
+                Way::LetGo | Way::LiveLetGo | Way::NoRow => a.let_go("run_1"),
+            }
+        };
+        a.as_runner(&runner, lets_go).await;
+        let before = store.entries("run_1").await.expect("entries").len();
+        let newer = if newer {
+            Some(claim(&*store, &a, "run_1", "b", 10 * AFTER).await)
+        } else {
+            None
+        };
+        let late = async {
+            a.call(refund(1)).await;
+            allowed(&gate, 1).await
+        };
+        assert_eq!(a.as_runner(&runner, late).await, writes, "{what}: allowed");
+        assert_eq!(a.flush_run("run_1").await.is_ok(), writes, "{what}");
+        let entries = store.entries("run_1").await.expect("entries");
+        let more = if writes { 2 } else { 0 };
+        assert_eq!(entries.len() - before, more, "{what}: {entries:?}");
+        drop(newer);
+    }
 }

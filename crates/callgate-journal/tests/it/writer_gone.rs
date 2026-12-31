@@ -267,7 +267,7 @@ async fn jrn_001_a_writer_that_is_gone_frees_what_waits_for_a_claimer() {
         "a later held flush",
         within("a later held flush", journal.flush_run("run_2")).await,
     );
-    journal.settle_claim("run_2", &held, LetGo::Released);
+    journal.settle_claim("run_2", &held, LetGo::Removed);
     is_the_journals("after", within("after", journal.flush_run("run_2")).await);
 }
 

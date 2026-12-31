@@ -7819,11 +7819,12 @@ mod tests {
     /// claimer lets go of its run, a decision does not return, so no call is
     /// sent on it, and a flush of the run waits, while another run's records
     /// are stored. The store's answer then settles both: written in order,
-    /// or dropped with the decision refused, and every queue slot is free
-    /// again. A process that claimed the run anew meanwhile writes at once.
+    /// or dropped with the decision refused, as they are when the claimer
+    /// let go of a row that the store still has (8246666209 on #781), and
+    /// every queue slot is free again. A process that claimed the run anew meanwhile writes at once.
     #[tokio::test]
     async fn app_006_records_held_while_a_claimer_lets_go_are_settled_once() {
-        for how in [LetGo::Released, LetGo::Lost, LetGo::Kept] {
+        for how in [LetGo::Removed, LetGo::Left, LetGo::Lost, LetGo::Kept] {
             let store = Arc::new(MemoryStore::new());
             let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
             let slots = journal.shared.slots.available_permits();
@@ -7885,7 +7886,7 @@ mod tests {
             assert_eq!(journal.entries(run).await.expect("entries").len(), 1);
 
             journal.settle_claim(run, &held, how);
-            let lost = how == LetGo::Lost;
+            let lost = matches!(how, LetGo::Lost | LetGo::Left);
             let decided = decided.await;
             assert_eq!(matches!(decided, Outcome::Allowed(_)), !lost, "{how:?}");
             assert_eq!(flushed.await.is_err(), lost, "{how:?}");
@@ -7901,7 +7902,7 @@ mod tests {
             assert!(claims.leaving.is_empty(), "{how:?}");
             let under = claims.under.get(run).map(|claim| claim.lost);
             let want = match how {
-                LetGo::Released => None,
+                LetGo::Removed | LetGo::Left => None,
                 LetGo::Lost => Some(true),
                 LetGo::Kept => Some(false),
             };
@@ -7991,7 +7992,7 @@ mod tests {
             lease_until_ms,
         };
         for leaves in [false, true] {
-            for how in [LetGo::Released, LetGo::Lost, LetGo::Kept] {
+            for how in [LetGo::Removed, LetGo::Left, LetGo::Lost, LetGo::Kept] {
                 let what = format!("{how:?}, leaving: {leaves}");
                 let claimer = journal.claimer("run_1");
                 journal.under_claim(&claimer, &held(1));
@@ -8020,7 +8021,7 @@ mod tests {
     /// its claim is kept when the store did not answer.
     #[tokio::test]
     async fn app_006_an_older_claims_loss_is_not_a_newer_ones() {
-        for how in [LetGo::Released, LetGo::Kept] {
+        for how in [LetGo::Removed, LetGo::Kept] {
             let store = Arc::new(MemoryStore::new());
             let journal = Journal::new(store.clone(), JournalConfig::default());
             let run = "run_1";
@@ -8211,6 +8212,105 @@ mod tests {
         );
         assert_eq!(entries.last().map(|e| e.kind), Some(EntryKind::Call));
         verify_chain(&entries).expect("the chain holds");
+    }
+
+    /// 8246834866 on #781, the writer's part of (iv) of #396's C: a claimer
+    /// that was held past its lease goes on after a newer one of this process
+    /// ended the run. Whatever it still journals, alone or together, is
+    /// dropped or refused, and once it is written the writer keeps nothing
+    /// for the run: no chain state, no call and no ask, though the stale
+    /// claimer is still at work and forgets nothing. So also with a call it
+    /// made before the newer one took the run.
+    #[tokio::test]
+    async fn app_006_a_stale_claimer_of_an_ended_run_leaves_nothing_in_the_writer() {
+        #[derive(Clone, Copy, Debug)]
+        enum Late {
+            Nothing,
+            State,
+            Call,
+            Readmitted,
+            Decided,
+            End,
+        }
+        let lates = [
+            Late::Nothing,
+            Late::State,
+            Late::Call,
+            Late::Readmitted,
+            Late::Decided,
+            Late::End,
+        ];
+        for (late, call_before) in lates
+            .into_iter()
+            .flat_map(|late| [(late, false), (late, true)])
+        {
+            let what = format!("{late:?}, a call before: {call_before}");
+            let store = Arc::new(MemoryStore::new());
+            let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
+            let run = "run_1";
+            let args = json!({"n": 1});
+            let call = |sequence| CallRecord::new(run, sequence, "svc.fetch", args.clone());
+            assert!(store.put_suspended(&free_row(run)).await.expect("put"));
+            let claims = async |claimer: &str, now_ms| {
+                let runner = journal.claimer(run);
+                let claim = Claim {
+                    claimer: claimer.to_owned(),
+                    now_ms,
+                    ..Default::default()
+                };
+                let taken = store.take_suspended(run, "apr_1", &claim).await;
+                let held = taken.expect("claim").expect("the row").held();
+                journal.under_claim(&runner, &held);
+                runner
+            };
+            let stale = claims("srv_a", 0).await;
+            let start = journal.run_started(RunRecord::new(run, "python"));
+            journal.as_runner(&stale, start).await;
+            if call_before {
+                journal.as_runner(&stale, journal.call(call(1))).await;
+            }
+            journal.flush_run(run).await.expect("its own row");
+            let newer = claims("srv_b", 1_000_000_000).await;
+            let ends = journal.run_finished(RunFinished::new(run, RunEnd::Done));
+            journal.as_runner(&newer, ends).await;
+            journal.flush_run(run).await.expect("the newer one's end");
+            drop(newer);
+            let stored = journal.entries(run).await.expect("entries").len();
+
+            let policy = Policy::new(vec![Rule::new("all", Verdict::Allow)]).expect("policy");
+            let gate = Gate::new(policy, journal.clone());
+            let writes = async {
+                match late {
+                    Late::Nothing => {}
+                    Late::State => journal.run_state(run, RunStateKind::Running).await,
+                    Late::Call => journal.call(call(2)).await,
+                    Late::Readmitted => journal.readmit(call(2)).await,
+                    Late::Decided => {
+                        journal.call(call(2)).await;
+                        let checked = Call::new("svc.fetch", args.clone()).sequence(2);
+                        let decided = gate.check(&checked, &RunState::new(run)).await;
+                        assert!(!matches!(decided, Outcome::Allowed(_)), "{what}");
+                    }
+                    Late::End => {
+                        let end = RunFinished::new(run, RunEnd::Failed);
+                        journal.run_finished(end).await;
+                    }
+                }
+            };
+            journal.as_runner(&stale, writes).await;
+            assert_eq!(
+                journal.held_runs().await,
+                HeldRuns {
+                    chains: 0,
+                    failed_runs: 0,
+                    unmatched_calls: 0,
+                    asked: 0
+                },
+                "{what}"
+            );
+            let entries = journal.entries(run).await.expect("entries");
+            assert_eq!(entries.len(), stored, "{what}: {entries:?}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
