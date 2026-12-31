@@ -204,6 +204,57 @@ fn raw_project_with(writes: &Writes, timeout: &str) -> (Project, tempfile::TempD
     (project, scripts)
 }
 
+/// The secret [`raw_project_with_secret`]'s server is given, as `SVC_TOKEN`.
+const SVC_SECRET: &str = "uline-secret-5f3a9c";
+
+/// [`raw_project_with`], its server given [`SVC_SECRET`] from a `file`
+/// secret store (with the journal's MAC key, which a loaded secret needs).
+fn raw_project_with_secret(writes: &Writes, timeout: &str) -> (Project, tempfile::TempDir) {
+    let scripts = tempfile::tempdir().expect("dir");
+    let server = raw_server_with(scripts.path(), writes);
+    let secrets = scripts.path().join("secrets.toml");
+    std::fs::write(
+        &secrets,
+        format!(
+            "\"svc-token\" = \"{SVC_SECRET}\"\n\
+             \"callgate.journal-mac\" = \"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=\"\n"
+        ),
+    )
+    .expect("write the secrets");
+    std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    let project = Project::pinning(
+        "passthrough",
+        &format!(
+            "[secrets]\nbackend = \"file\"\nfile = {:?}\n\n[server.svc]\ncommand = {:?}\n\
+             env = {{ SVC_TOKEN = \"secret:svc-token\" }}\ntimeout = {timeout:?}\n",
+            secrets.display().to_string(),
+            server.display().to_string()
+        ),
+        &[("svc", &RawTools)],
+    );
+    (project, scripts)
+}
+
+/// Whether any journal entry's data holds `marker`.
+async fn journal_holds(dir: &Path, marker: &str) -> bool {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the journal");
+    let rows: Vec<Vec<u8>> = sqlx::query_scalar("SELECT CAST(data AS BLOB) FROM journal_entries")
+        .fetch_all(&pool)
+        .await
+        .expect("the journal's entries");
+    pool.close().await;
+    rows.iter()
+        .any(|row| String::from_utf8_lossy(row).contains(marker))
+}
+
 /// A `bomb` call answered with `result` fails as a `protocol_error` (the
 /// code a server's message callgate cannot read gets), at once; `serve`
 /// stays up and the same server's `ping` answers "pong" on the same
@@ -545,6 +596,10 @@ async fn tru_002_protocol_a_key_that_is_not_utf8_gets_an_answer_in_utf8() {
 /// (errors.md, `timeout`).
 const MAY_NOT_HAVE: &str = "may or may not have taken effect";
 
+/// A word in a line callgate cannot read, which nothing callgate writes for
+/// the model or in the journal may hold.
+const LINE_MARKER: &str = "uline-marker-31";
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tru_002_protocol_a_stdio_answer_callgate_cannot_read_fails_its_call_at_once() {
     // #453, found with #331's 0659 case; answer 1 and criterion 1 of the
@@ -554,8 +609,10 @@ async fn tru_002_protocol_a_stdio_answer_callgate_cannot_read_fails_its_call_at_
     // `protocol_error`), as an answer the scan refuses does: the call fails
     // with `protocol_error` at once, not after its `timeout` (60 s here) as
     // `timeout`. The server answered, so its text never says, in the words
-    // `timeout` uses, that the call may not have happened. The same
-    // server's next call answers.
+    // `timeout` uses, that the call may not have happened, nor gives
+    // `protocol_error`'s general advice to "try again": a model would repeat
+    // a write (8244720795). Neither the text nor the structured content holds
+    // any part of the line. The same server's next call answers.
     let mut not_utf8 =
         br#"{"content":[{"type":"text","text":"pong"}],"structuredContent":"#.to_vec();
     not_utf8.extend_from_slice(NOT_UTF8_KEY);
@@ -566,9 +623,7 @@ async fn tru_002_protocol_a_stdio_answer_callgate_cannot_read_fails_its_call_at_
         ("JSON cut short", br#"{"content":["#.to_vec()),
         (
             "UTF-8 that is not JSON",
-            "pong, and then «more» that is not JSON ✓"
-                .as_bytes()
-                .to_vec(),
+            format!("pong, and then «{LINE_MARKER}» that is not JSON ✓").into_bytes(),
         ),
     ] {
         let (project, _scripts) = raw_project(&result, "60s");
@@ -589,6 +644,18 @@ async fn tru_002_protocol_a_stdio_answer_callgate_cannot_read_fails_its_call_at_
                 text(&refused)
             ));
         }
+        if text(&refused).contains("try again") {
+            wrong.push(format!(
+                "{what}: the text says to try again: {}",
+                text(&refused)
+            ));
+        }
+        if text(&refused).contains(LINE_MARKER) || structured.to_string().contains(LINE_MARKER) {
+            wrong.push(format!(
+                "{what}: the answer holds part of the line: {} {structured}",
+                text(&refused)
+            ));
+        }
         if text(&clean) != "pong" {
             wrong.push(format!("{what}: the next call: {}", text(&clean)));
         }
@@ -599,14 +666,17 @@ async fn tru_002_protocol_a_stdio_answer_callgate_cannot_read_fails_its_call_at_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tru_002_protocol_a_stdio_line_with_no_id_to_read_is_dropped_and_said_once() {
-    // #453, answer 2 and criterion 3: a server writes two log lines on its
-    // stdout before its answer. Neither has an `id` callgate can read, so
-    // neither is tied to a call, and the call goes on to its answer. The
-    // session's first such line is logged once at `warn`, with its length
-    // and its first bytes escaped and cut, never raw (a server's stdout is
-    // untrusted); the second is only counted (`doctor` shows the count, the
-    // next test).
-    let mut first = b"boot-log \x1b]0;a title\x07 svc starting ".to_vec();
+    // #453, answer 2 and criterion 3, as 8244720795 rules it: a server writes
+    // two log lines on its stdout before each answer to `bomb`, called twice.
+    // Neither line has an `id` callgate can read, so neither is tied to a
+    // call, and each call goes on to its answer. The connection's first such
+    // line is logged once at `warn` (not once a call), with its length and
+    // its first bytes redacted, escaped and cut, never raw: a server's stdout
+    // is untrusted, and the first bytes hold a secret the server is given.
+    // The second line is only counted. When the connection ends (`serve`
+    // stops), one more line at `warn` gives the total, `unreadable_lines=4`.
+    let mut first =
+        format!("boot-log token={SVC_SECRET} \x1b]0;a title\x07 svc starting ").into_bytes();
     first.extend(std::iter::repeat_n(b'.', 4_000));
     first.extend_from_slice(b" first-tail");
     let second = b"second-log: svc ready";
@@ -614,7 +684,7 @@ async fn tru_002_protocol_a_stdio_line_with_no_id_to_read_is_dropped_and_said_on
     before.push(b'\n');
     before.extend_from_slice(second);
     before.push(b'\n');
-    let (project, _scripts) = raw_project_with(
+    let (project, _scripts) = raw_project_with_secret(
         &Writes {
             before_bomb: before,
             bomb: Some(br#"{"content":[{"type":"text","text":"answered"}]}"#.to_vec()),
@@ -624,21 +694,35 @@ async fn tru_002_protocol_a_stdio_line_with_no_id_to_read_is_dropped_and_said_on
     );
     let serve = Serve::start(&project).await;
     let (answer, took) = serve.call("svc__bomb").await;
+    let (again, _) = serve.call("svc__bomb").await;
     let (clean, _) = serve.call("svc__ping").await;
     let stderr = serve.stop().await;
     assert_no_crash("two log lines", &stderr);
     assert_ne!(answer.is_error, Some(true), "{}", text(&answer));
     assert_eq!(text(&answer), "answered");
+    assert_eq!(text(&again), "answered");
     assert!(took < AT_ONCE, "took {took:?}");
     assert_eq!(text(&clean), "pong");
+    assert!(
+        !stderr.contains(SVC_SECRET),
+        "serve's stderr holds the secret the line carried:\n{stderr}"
+    );
+    let totals: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains("WARN") && line.contains("unreadable_lines="))
+        .collect();
     let warned: Vec<&str> = stderr
         .lines()
-        .filter(|line| line.contains("WARN") && line.contains("boot-log"))
+        .filter(|line| {
+            line.contains("WARN")
+                && line.contains("boot-log")
+                && !line.contains("unreadable_lines=")
+        })
         .collect();
     assert_eq!(
         warned.len(),
         1,
-        "not one warning naming the first line:\n{stderr}"
+        "not one warning naming the first line, for the connection:\n{stderr}"
     );
     let warning = warned[0];
     assert!(
@@ -657,6 +741,10 @@ async fn tru_002_protocol_a_stdio_line_with_no_id_to_read_is_dropped_and_said_on
     assert!(
         !stderr.contains("second-log"),
         "the second line was logged too:\n{stderr}"
+    );
+    assert!(
+        totals.len() == 1 && totals[0].contains("unreadable_lines=4"),
+        "not one line at the connection's end with `unreadable_lines=4`:\n{stderr}"
     );
 }
 
@@ -692,7 +780,8 @@ fn tru_002_protocol_doctor_counts_the_lines_a_server_wrote_that_callgate_could_n
     // its stdout before it answers `initialize`. The server is up (`ok`),
     // and its entry counts the two lines as `unreadable_lines` (the name of
     // the timeout's detail; its place here is the tester's proposal on
-    // #453). A server that writes none has no such count.
+    // #453, ruled so in 8244720795). A server that writes none has
+    // `unreadable_lines: 0`: always a number.
     let (project, _scripts) = raw_project_with(
         &Writes {
             before_initialize: b"boot-log: svc starting\nsecond-log: svc ready\n".to_vec(),
@@ -706,8 +795,8 @@ fn tru_002_protocol_doctor_counts_the_lines_a_server_wrote_that_callgate_could_n
     let (quiet, _scripts) = raw_project_with(&Writes::default(), "10s");
     let svc = doctor_svc(&quiet);
     assert_eq!(svc["status"], "ok", "{svc}");
-    assert!(
-        svc.get("unreadable_lines").is_none_or(|n| n == 0),
+    assert_eq!(
+        svc["unreadable_lines"], 0,
         "a server that wrote no such line: {svc}"
     );
 }
@@ -717,44 +806,70 @@ async fn tru_002_protocol_a_call_that_times_out_after_an_unreadable_line_says_ho
     // #453, answer 2 and criterion 3: the server's only output for the call
     // is a line callgate cannot read, so the call ends as `timeout` (2 s
     // here). Its details count the line, `unreadable_lines: 1`, and its text
-    // says so: it is not the text of a server that wrote nothing, whose
-    // call ends as the same `timeout` with no such count.
-    let (project, _scripts) = raw_project_with(
-        &Writes {
-            before_bomb: b"svc: working on it\n".to_vec(),
-            ..Writes::default()
-        },
-        "2s",
-    );
-    let serve = Serve::start(&project).await;
-    let (ended, _) = serve.call("svc__bomb").await;
-    let (clean, _) = serve.call("svc__ping").await;
-    let stderr = serve.stop().await;
-    assert_no_crash("an unreadable line", &stderr);
+    // says so: it is not the text of a server that wrote nothing, whose call
+    // ends as the same `timeout` with no such key (8244720795). In the second
+    // case the server also wrote two such lines before it answered
+    // `initialize`: the count is of the lines that came while this call
+    // waited, so still 1. Neither the answer nor the journal holds any part
+    // of the line.
+    let cases = [
+        (
+            "one line during the call",
+            Writes {
+                before_bomb: format!("svc: working on {LINE_MARKER}\n").into_bytes(),
+                ..Writes::default()
+            },
+        ),
+        (
+            "two lines before `initialize`, one during the call",
+            Writes {
+                before_initialize: b"boot-log: svc starting\nsecond-log: svc ready\n".to_vec(),
+                before_bomb: format!("svc: working on {LINE_MARKER}\n").into_bytes(),
+                ..Writes::default()
+            },
+        ),
+    ];
     let (quiet, _scripts) = raw_project_with(&Writes::default(), "2s");
     let serve = Serve::start(&quiet).await;
     let (plain, _) = serve.call("svc__bomb").await;
     serve.stop().await;
-    let structured = ended.structured_content.clone().unwrap_or(Value::Null);
     let plain_structured = plain.structured_content.clone().unwrap_or(Value::Null);
-    assert_eq!(
-        (&structured["code"], &plain_structured["code"]),
-        (&json!("timeout"), &json!("timeout")),
-        "{structured} {plain_structured}"
-    );
-    assert_eq!(structured["details"]["unreadable_lines"], 1, "{structured}");
+    assert_eq!(plain_structured["code"], "timeout", "{plain_structured}");
     assert!(
         plain_structured["details"]
             .get("unreadable_lines")
-            .is_none_or(|n| n == 0),
+            .is_none(),
         "a server that wrote nothing: {plain_structured}"
     );
-    assert_ne!(
-        text(&ended),
-        text(&plain),
-        "the text does not say a line callgate could not read arrived"
-    );
-    assert_eq!(text(&clean), "pong");
+    for (what, writes) in cases {
+        let (project, _scripts) = raw_project_with(&writes, "2s");
+        let serve = Serve::start(&project).await;
+        let (ended, _) = serve.call("svc__bomb").await;
+        let (clean, _) = serve.call("svc__ping").await;
+        let stderr = serve.stop().await;
+        assert_no_crash(what, &stderr);
+        let structured = ended.structured_content.clone().unwrap_or(Value::Null);
+        assert_eq!(structured["code"], "timeout", "{what}: {structured}");
+        assert_eq!(
+            structured["details"]["unreadable_lines"], 1,
+            "{what}: {structured}"
+        );
+        assert_ne!(
+            text(&ended),
+            text(&plain),
+            "{what}: the text does not say a line callgate could not read arrived"
+        );
+        assert!(
+            !text(&ended).contains(LINE_MARKER) && !structured.to_string().contains(LINE_MARKER),
+            "{what}: the answer holds part of the line: {} {structured}",
+            text(&ended)
+        );
+        assert!(
+            !journal_holds(project.dir(), LINE_MARKER).await,
+            "{what}: the journal holds part of the line"
+        );
+        assert_eq!(text(&clean), "pong", "{what}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
