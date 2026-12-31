@@ -230,8 +230,8 @@ impl Dispatcher {
     }
 
     /// The server's listing epoch now (CON-005): it moves on with each new
-    /// connection and each `notifications/tools/list_changed` the server
-    /// sends, so a listing taken at an older epoch ([`Listed::epoch`]) is
+    /// connection, each HTTP session the server ends (#787) and each
+    /// `notifications/tools/list_changed` it sends, so a listing taken at an older epoch ([`Listed::epoch`]) is
     /// out of date.
     pub fn list_epoch(&self, server: &str) -> Result<u64, DispatchError> {
         Ok(self.server(server)?.epoch())
@@ -248,7 +248,10 @@ impl Dispatcher {
 
     /// [`list_tools`](Self::list_tools), with what the server said of how
     /// long the listing may be kept (`ttlMs`, SEP-2549; CON-005). rmcp's
-    /// own cache stays off: every call lists the server.
+    /// own cache stays off: every call lists the server. A listing that
+    /// finds the server's HTTP session ended fails with `listing_changed`
+    /// and is not asked for again here (#787): the next one goes out on a
+    /// new connection.
     pub async fn listing(&self, server: &str) -> Result<Listed, DispatchError> {
         let server = self.server(server)?;
         let lease = self.lease(server).await?;

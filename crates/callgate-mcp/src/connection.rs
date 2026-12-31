@@ -17,7 +17,8 @@ use rmcp::service::{
 };
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
-use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
+use tokio::sync::{Mutex, Semaphore, SemaphorePermit, watch};
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use callgate_secrets::{ExposeSecret, SecretName, SecretStore, SecretString};
@@ -26,6 +27,7 @@ use crate::child::ChildTransport;
 use crate::dispatcher::invalid_config;
 use crate::error::{DispatchError, bounded, init_error, quoted, unavailable};
 use crate::group::ProcessGroup;
+use crate::http::{Session, met_ended_session};
 use crate::line::Oversized;
 use crate::probe::Probe;
 use crate::progress::{Routes, Watched};
@@ -68,6 +70,8 @@ const CRASH_LOOP_EXITS: u32 = 3;
 /// further quick exit, up to [`MAX_BACKOFF`].
 const FIRST_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
+/// Why a connection whose HTTP session ended is replaced (#787).
+const SESSION_ENDED: &str = "the server ended its session (HTTP 404)";
 
 /// A running MCP client for one server.
 type Client = RunningService<RoleClient, ClientConfig>;
@@ -98,6 +102,9 @@ pub(crate) struct Server {
     /// a new connection, or its `notifications/tools/list_changed`. A
     /// listing taken at an older epoch is listed again.
     epoch: Arc<AtomicU64>,
+    /// Ends the wait of a connection whose session ended for the calls it
+    /// still has out, once the dispatcher's shutdown takes the server.
+    stopping: CancellationToken,
 }
 
 struct State {
@@ -143,6 +150,10 @@ pub(crate) struct Connection {
     /// The ids of this connection's answers over the bound on one message
     /// (#162), as the stdio reader saw them.
     oversized: Arc<Oversized>,
+    /// Whether the server ended this connection's HTTP session (#787).
+    session: Arc<Session>,
+    /// Its receivers are the leases in use ([`Lease`]).
+    in_use: watch::Sender<()>,
     started_at: Instant,
     generation: u64,
 }
@@ -158,6 +169,19 @@ impl Connection {
             None => drop(closing.await),
         }
     }
+
+    /// Stops a connection whose session ended, once the requests it still
+    /// has out ended, each within its own bound of `limit` at most: the
+    /// server may have taken them before it ended the session. At once when
+    /// `stopping`.
+    async fn retire(self, limit: Duration, stopping: CancellationToken) {
+        tokio::select! {
+            () = self.in_use.closed() => {}
+            () = tokio::time::sleep(limit) => {}
+            () = stopping.cancelled() => {}
+        }
+        self.stop().await;
+    }
 }
 
 /// What one request holds: a handle to the server, where its progress
@@ -167,17 +191,24 @@ pub(crate) struct Lease<'s> {
     pub(crate) peer: Peer<RoleClient>,
     pub(crate) routes: Arc<Routes>,
     pub(crate) oversized: Arc<Oversized>,
+    _in_use: watch::Receiver<()>,
     _slot: SemaphorePermit<'s>,
 }
 
 /// A running connection's handles, as [`Lease`] holds them.
-type Handles = (Peer<RoleClient>, Arc<Routes>, Arc<Oversized>);
+type Handles = (
+    Peer<RoleClient>,
+    Arc<Routes>,
+    Arc<Oversized>,
+    watch::Receiver<()>,
+);
 
 impl Server {
     pub(crate) fn new(config: ServerConfig) -> Self {
         Self {
             slots: Semaphore::new(config.concurrency),
             epoch: Arc::new(AtomicU64::new(0)),
+            stopping: CancellationToken::new(),
             config,
             state: Mutex::new(State {
                 connection: None,
@@ -216,11 +247,12 @@ impl Server {
             .acquire()
             .await
             .map_err(|_| unavailable(self.name(), "the dispatcher is shutting down"))?;
-        let (peer, routes, oversized) = self.peer(start).await?;
+        let (peer, routes, oversized, in_use) = self.peer(start).await?;
         Ok(Lease {
             peer,
             routes,
             oversized,
+            _in_use: in_use,
             _slot: slot,
         })
     }
@@ -236,12 +268,24 @@ impl Server {
         }
         if let Some(connection) = &state.connection
             && !is_closed(&connection.client)
+            && !connection.session.ended()
         {
             return Ok((
                 connection.client.peer().clone(),
                 Arc::clone(&connection.routes),
                 Arc::clone(&connection.oversized),
+                connection.in_use.subscribe(),
             ));
+        }
+        if let Some(ended) = state
+            .connection
+            .take_if(|connection| !is_closed(&connection.client))
+        {
+            state.stopped_because = Some(SESSION_ENDED.into());
+            tracing::info!(server = %self.name(), "{SESSION_ENDED}; callgate starts a new one");
+            start
+                .drains
+                .spawn(ended.retire(self.config.timeout, self.stopping.clone()));
         }
         if let Some(closed) = state.connection.take() {
             let lived = closed.started_at.elapsed();
@@ -263,12 +307,14 @@ impl Server {
         let routes = Arc::new(Routes::default());
         let oversized = Arc::new(Oversized::default());
         oversized.redacting(start.stderr);
+        let session = Arc::new(Session::new(Arc::clone(&self.epoch)));
         let connecting = connect(
             &self.config,
             start,
             Arc::clone(&routes),
             Arc::clone(&oversized),
             Arc::clone(&self.epoch),
+            Arc::clone(&session),
         );
         // Past it, the server is unavailable (#477): it did not answer within
         // its `timeout`. The code `timeout` is a call's.
@@ -282,17 +328,20 @@ impl Server {
                 state.generation += 1;
                 // A new process, or a new session, may offer other tools.
                 self.epoch.fetch_add(1, Ordering::SeqCst);
+                let (users, in_use) = watch::channel(());
                 state.connection = Some(Connection {
                     client,
                     group,
                     routes: Arc::clone(&routes),
                     oversized: Arc::clone(&oversized),
+                    session,
+                    in_use: users,
                     started_at,
                     generation: state.generation,
                 });
                 state.stopped_because = None;
                 tracing::info!(server = %self.name(), "the server started");
-                Ok((peer, routes, oversized))
+                Ok((peer, routes, oversized, in_use))
             }
             Err(error) => {
                 state.ended(self.is_stdio(), Duration::ZERO);
@@ -336,6 +385,15 @@ impl Server {
             Ok(Ok(())) => return Health::Healthy,
             // A JSON-RPC error is an answer: the server reads and replies.
             Ok(Err(ServiceError::McpError(_))) => return Health::Healthy,
+            // The server reads and replies, and a request it took before may
+            // still be out: the next request leaves the connection (#787).
+            Ok(Err(ServiceError::TransportSend(error)))
+                if met_ended_session(error.error.as_ref()) =>
+            {
+                return Health::Unhealthy {
+                    reason: SESSION_ENDED.into(),
+                };
+            }
             Ok(Err(error)) => format!(
                 "the health check failed: {}",
                 bounded(&error.to_string(), redactor)
@@ -387,6 +445,7 @@ impl Server {
     pub(crate) async fn take_for_shutdown(&self) -> Option<Connection> {
         let mut state = self.state.lock().await;
         state.shut_down = true;
+        self.stopping.cancel();
         let connection = state.connection.take()?;
         state.stopped_because = Some("callgate shut it down".into());
         tracing::info!(server = %self.name(), "the server stopped: callgate shut it down");
@@ -470,6 +529,7 @@ async fn connect(
     routes: Arc<Routes>,
     oversized: Arc<Oversized>,
     epoch: Arc<AtomicU64>,
+    session: Arc<Session>,
 ) -> Result<(Client, Option<ProcessGroup>), DispatchError> {
     let Start {
         secrets,
@@ -544,7 +604,10 @@ async fn connect(
             .map_err(|error| *error)
         }
         Transport::Http { url, auth, headers } => {
-            let mut transport_config = StreamableHttpClientTransportConfig::with_uri(url.as_str());
+            // An ended session is a new connection by callgate's own rules
+            // (#787): the library starts none itself and sends nothing again.
+            let mut transport_config = StreamableHttpClientTransportConfig::with_uri(url.as_str())
+                .reinit_on_expired_session(false);
             // `[server] headers` (#17): each `secret:` resolved before any request,
             // so a missing secret sends nothing.
             for (header, reference) in headers {
@@ -570,6 +633,7 @@ async fn connect(
                 Arc::clone(&oversized),
                 config.lists.clone(),
                 Arc::clone(&refused),
+                session,
             )
             .map_err(|error| {
                 unavailable(name, format!("could not set up the HTTP client: {error}"))

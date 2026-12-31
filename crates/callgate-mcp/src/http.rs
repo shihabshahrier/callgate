@@ -20,6 +20,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use futures_util::StreamExt as _;
 use futures_util::stream::BoxStream;
@@ -101,6 +102,48 @@ pub(crate) struct BoundedHttp {
     client: reqwest::Client,
     server: Arc<str>,
     oversized: Arc<Oversized>,
+    session: Arc<Session>,
+}
+
+/// Whether the server ended a connection's session (CON-005, #787): it
+/// answered a request that carried the session's id with 404. What it offers
+/// on a new session may differ, so its listing epoch moves then, and the
+/// connection is used for no further request.
+#[derive(Default)]
+pub(crate) struct Session {
+    ended: AtomicBool,
+    epoch: Arc<AtomicU64>,
+}
+
+impl Session {
+    /// A session of the server whose listing epoch is `epoch`.
+    pub(crate) fn new(epoch: Arc<AtomicU64>) -> Self {
+        Self {
+            ended: AtomicBool::new(false),
+            epoch,
+        }
+    }
+
+    pub(crate) fn ended(&self) -> bool {
+        self.ended.load(Ordering::SeqCst)
+    }
+
+    /// The server answered 404. The epoch moves once for the session,
+    /// however many requests met it.
+    fn end(&self) {
+        if !self.ended.swap(true, Ordering::SeqCst) {
+            self.epoch.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Whether `error` is a request the server answered with 404 for its
+/// session: it was not taken, on this session or another.
+pub(crate) fn met_ended_session(error: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(
+        error.downcast_ref::<StreamableHttpError<reqwest::Error>>(),
+        Some(StreamableHttpError::SessionExpired)
+    )
 }
 
 impl BoundedHttp {
@@ -108,12 +151,14 @@ impl BoundedHttp {
     /// no idle connections kept (a body left unread would stall the next
     /// request), and same-origin 307 and 308 redirects only; with `lists`,
     /// only to a URL they admit for the server, a refusal recorded in
-    /// `refused` (CON-006).
+    /// `refused` (CON-006). `session` is told when the server ends the
+    /// connection's session.
     pub(crate) fn new(
         server: &str,
         oversized: Arc<Oversized>,
         lists: Option<Arc<ServerLists>>,
         refused: Arc<Refused>,
+        session: Arc<Session>,
     ) -> Result<Self, reqwest::Error> {
         let client = reqwest::Client::builder()
             .pool_max_idle_per_host(0)
@@ -123,6 +168,7 @@ impl BoundedHttp {
             client,
             server: server.into(),
             oversized,
+            session,
         })
     }
 
@@ -552,6 +598,7 @@ impl StreamableHttpClient for BoundedHttp {
             return Ok(StreamableHttpPostResponse::Accepted);
         }
         if status == StatusCode::NOT_FOUND && session_was_attached {
+            self.session.end();
             return Err(StreamableHttpError::SessionExpired);
         }
         let new_session = response
@@ -848,7 +895,8 @@ mod tests {
             "web",
             Arc::new(Oversized::default()),
             None,
-            Arc::new(Refused::default()),
+            Arc::default(),
+            Arc::default(),
         )
         .expect("client");
         let notice: ClientJsonRpcMessage = serde_json::from_value(serde_json::json!(
@@ -899,9 +947,14 @@ mod tests {
                 let _ = stream.write_all(answer.as_bytes()).await;
             });
             let oversized = Arc::new(Oversized::default());
-            let client =
-                BoundedHttp::new("web", oversized.clone(), None, Arc::new(Refused::default()))
-                    .expect("client");
+            let client = BoundedHttp::new(
+                "web",
+                oversized.clone(),
+                None,
+                Arc::default(),
+                Arc::default(),
+            )
+            .expect("client");
             let request: ClientJsonRpcMessage = serde_json::from_value(serde_json::json!(
                 {"jsonrpc": "2.0", "id": 4, "method": "tools/list"}
             ))

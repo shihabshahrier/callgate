@@ -108,6 +108,9 @@ impl DispatchError {
     ///   `value_too_short`): a `secret:` reference in the server's settings
     ///   could not be resolved; the message names the secret and the backend,
     ///   never a value;
+    /// - `listing_changed`: the server's tools may have changed since they
+    ///   were checked (its listing epoch moved), or it ended the HTTP session
+    ///   the request was sent on (#787); the request was not taken;
     /// - `protocol_error`: the server answered with a JSON-RPC error or broke
     ///   the protocol;
     /// - `timeout`: the server did not answer in time;
@@ -187,6 +190,18 @@ pub(crate) fn service_error(
                 bounded(&data.message, redactor)
             ),
         ),
+        // The server took nothing: its session had ended (#787). A new one
+        // is a new connection, whose tools are checked first.
+        ServiceError::TransportSend(error)
+            if crate::http::met_ended_session(error.error.as_ref()) =>
+        {
+            DispatchError::new(
+                "listing_changed",
+                Some(server),
+                "the server ended its session (HTTP 404), so the request was not made; its tools \
+                 are checked again on a new one",
+            )
+        }
         // An HTTP error's whole body can be in it (rmcp's
         // `UnexpectedServerResponse`): the server's text, so redacted and
         // cut like any other (#146). The transport's own error only: the
