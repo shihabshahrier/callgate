@@ -555,6 +555,57 @@ async fn exe_001_the_journal_has_a_call_whose_result_was_too_deep_as_made_with_w
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_001_the_journal_has_a_result_at_the_limit_as_given_with_no_too_deep_mark() {
+    // The other side of the journal's mark (the architect, on the tester's
+    // live mutant of the mark's limit one lower): a result nested exactly
+    // [`VALUE_LIMIT`] levels is given to the script, so its result entry
+    // says `ok` with its size and no `too_deep`. One level over has the
+    // mark, which the row above holds at `VALUE_LIMIT + 1`.
+    let setup = Setup::new();
+    let session = setup.serve().await;
+    let answer = session
+        .execute(&format!("r = svc.deep_at()\n{}", print_depth("r")))
+        .await;
+    session.stop().await;
+    let text = answer.text();
+    assert!(text.contains(&format!("depth {VALUE_LIMIT}")), "{text}");
+    let run_id = answer
+        .value()
+        .and_then(|value| value["run_id"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| panic!("no run id: {text}"));
+    let dir = setup.dir.path();
+    let shown =
+        crate::support::callgate_with_env(dir, dir, &[], &["runs", "show", &run_id, "--json"]);
+    assert_eq!(shown.code, Some(0), "{}", shown.stderr);
+    let run: Value = serde_json::from_str(&shown.stdout).expect("runs show --json");
+    let calls = run["calls"].as_array().expect("calls");
+    let call = calls
+        .iter()
+        .find(|call| call["tool"] == "svc.deep_at")
+        .unwrap_or_else(|| panic!("no svc.deep_at call: {run}"));
+    let result = &call["result"];
+    assert_eq!(result["status"], "ok", "{result}");
+    assert!(
+        result["size"].as_u64().is_some_and(|size| size > 0),
+        "{result}"
+    );
+    assert!(
+        result.get("too_deep").is_none(),
+        "marked too deep: {result}"
+    );
+    assert!(result["error_code"].is_null(), "{result}");
+    // The text view's result line says nothing of depth.
+    let shown = crate::support::callgate_with_env(dir, dir, &[], &["runs", "show", &run_id]);
+    assert_eq!(shown.code, Some(0), "{}", shown.stderr);
+    let line = shown
+        .stdout
+        .lines()
+        .find(|line| line.trim_start().starts_with("result     ok"))
+        .unwrap_or_else(|| panic!("no result line: {}", shown.stdout));
+    assert!(!line.contains("deeper than"), "{line}");
+}
+
 /// A project like [`Setup`]'s whose `svc` has `deep_over`, `ping` and
 /// `refund`, the refund asked about at the terminal with a `short_wait` of
 /// 0 s, and the keys a stored run needs: a script that asks is stored, and
