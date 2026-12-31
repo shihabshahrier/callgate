@@ -450,7 +450,7 @@ Otherwise `details` holds `run_id`, `line` (or `null`), `truncated` and the part
 - `calls`: one entry per call the run made, by `seq`, with its `tool`, `status` and `error_code`; `size`, for a call its server answered: the bytes of what the script got, after normalization and redaction (the result's compact JSON, or the tool error's text), so it never tells a secret's length; and `"outcome": "unknown"` for a call that may have taken effect without an answer (below). No entry quotes a result.
 - `calls_total` and `calls_shown`: how many calls the run made, and how many `calls` lists. When every entry does not fit in 4,096 bytes, `calls` keeps the first entries that fit and the last call, so `details` stays JSON instead of being cut to text.
 
-The answer has a second text block, what the script printed before it failed, and a third, the report, which is callgate's alone, so nothing the script printed can pass for it. The report says how many calls completed (`ok` and `tool_error`), lists each call as `#<seq>` with its tool, status, size, and "outcome unknown" for a call that may have taken effect without an answer, then the line the script failed at. Fail-safe, a call is of unknown outcome unless it completed or is known not to have been sent: `rejected` (refused before the gate, the lookup's `server_unavailable` too), `denied` (by the gate, or a decision it could not record), or `failed` with `journal_error`, `credentials_unavailable`, or a `server_unavailable` whose `cause` is `not_allowed`, `listing_too_large` or `stopping`. So a `timeout`, a `server_unavailable` once sent, a `protocol_error`, an `unsupported_response` (an answer callgate could not pass on), an `internal_error` after the call left, and a call `abandoned` in flight (cut off by the wall time) are all of unknown outcome. When a call completed or is of unknown outcome, the report ends with "Submitting this script again starts a new run and repeats these calls." `callgate runs show <run_id>` lists every call.
+The answer has a second text block, what the script printed before it failed, and a third, the report, which is callgate's alone, so nothing the script printed can pass for it. The report says how many calls completed (`ok` and `tool_error`), lists each call as `#<seq>` with its tool, status, size, and "outcome unknown" for a call that may have taken effect without an answer, then the line the script failed at. Fail-safe, a call is of unknown outcome unless it completed or is known not to have been sent: `rejected` (refused before the gate, the lookup's `server_unavailable` too), `denied` (by the gate, or a decision it could not record), or `failed` with `journal_error`, `credentials_unavailable`, or a `server_unavailable` whose `cause` is `listing_changed`, `listing_too_large`, `not_allowed`, `not_sent_in_time` or `stopping`, or with `tool_quarantined` or `unknown_tool`, which only the check of a tool right before its send gives a `failed` call. So a `timeout`, a `server_unavailable` once sent, a `protocol_error`, an `unsupported_response` (an answer callgate could not pass on), an `internal_error` after the call left, and a call `abandoned` in flight (cut off by the wall time) are all of unknown outcome. When a call completed or is of unknown outcome, the report ends with "Submitting this script again starts a new run and repeats these calls." `callgate runs show <run_id>` lists every call.
 
 ```
 run run_01M6F82WVH4357MM8TFSW2CWXV: 3 tool calls
@@ -625,6 +625,24 @@ A call whose request an HTTP server answers with a redirect to a URL the lists r
 
 ```text
 server_unavailable: The call to `web__ping` failed: server `web` is unavailable. The server answered with a redirect (HTTP 303) that callgate does not follow. The call may or may not have taken effect; check before you repeat it.
+```
+
+A call whose server reconnected, ended its HTTP session or said its tools changed, after the call was decided, is sent only once its tool was checked again (data.md, "Dispatcher"). When that check cannot let it go, it was not made: a changed tool is `tool_quarantined`, one that is gone `unknown_tool`, and the rest is `server_unavailable` with `details` `{"server", "cause": "listing_changed"}`. The tool changed and the lock accepted the change meanwhile, or the server changed again or ended a second session:
+
+```text
+server_unavailable: The call to `svc.refund` was not made: server `svc`'s tools changed as it was about to be sent. callgate sends a call only to tools it checked against their pins, and the server reconnected or said its tools changed. Call it again; callgate checks the server's new tools first.
+```
+
+The server could not be listed again:
+
+```text
+server_unavailable: The call to `svc.refund` was not made: callgate could not list server `svc`'s tools again. The server reconnected or said its tools changed, and callgate sends a call only to tools it checked against their pins. Try again later; if it keeps failing, tell the user the server is unavailable.
+```
+
+The call's time passed during the check, with the cause `not_sent_in_time`:
+
+```text
+server_unavailable: The call to `svc.refund` was not made: its time ran out before server `svc` could take it. The server reconnected or said its tools changed, so callgate checked the tool again before it sent the call, and the time it had for that (at most `timeout` in the server's config) passed meanwhile. Make the call again; it asks for approval again if the policy asks.
 ```
 
 ### timeout

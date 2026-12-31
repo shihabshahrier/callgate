@@ -33,7 +33,8 @@ pub mod test_hooks;
 
 pub use connection::{Health, INHERITED_ENV, Revision};
 pub use dispatcher::{
-    Answer, Dispatcher, Listed, NOT_PASSED_ON, Page, TtlHint, inheritable, page_of,
+    Answer, CallError, Checking, Dispatcher, Listed, NOT_PASSED_ON, Page, Recheck, TtlHint,
+    inheritable, page_of,
 };
 pub use error::DispatchError;
 pub use finite::parsed_refusal;

@@ -756,6 +756,62 @@ async fn app_002_an_answer_within_the_short_wait_continues_the_call_live() {
     assert_eq!(waiting_runs, Some(0), "a run was stored: {listed}");
 }
 
+/// The ruling 8253056035 on #791: what moved the listing epoch while a call
+/// waited does not matter. Its tool is checked again and is what the person
+/// was asked about, so the call is made, once, on that approval.
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_an_approved_call_is_made_when_its_server_restarted_or_listed_again(
+    #[values(true, false)] restarted: bool,
+) {
+    let tool = |name: &str| {
+        json!({"name": name, "description": format!("The {name} tool."),
+               "inputSchema": {"type": "object"}})
+    };
+    let scenario = json!({
+        "name": "svc",
+        "revision": "2025-11-25",
+        "tools": [tool("ping"), tool("refund")],
+        "responses": {
+            "ping": {"notify": {"notices": ["list_changed"], "then": {"text": "pong"}}},
+            "refund": {"text": "refunded"}
+        }
+    });
+    let scenario = Scenario::from_json(&scenario.to_string()).expect("a valid scenario");
+    let setup = Setup::serving(&scenario, "code", "50s", "");
+    let (child, client) = setup.serve().await;
+    let peer = client.peer().clone();
+    let live = tokio::spawn(async move {
+        peer.call_tool(params(
+            "call_tool",
+            json!({"tool": "svc.refund", "arguments": {"order": "o-1"}}),
+            Some("c1"),
+        ))
+        .await
+    });
+    let pending = setup.wait_pending(1).await;
+    if restarted {
+        let pids = setup.svc.pids();
+        setup.svc.kill(*pids.last().expect("svc's process"));
+        // Lets callgate's transport see the process end.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+    } else {
+        call_tool(&client, Some("c2"), "svc.ping", json!({})).await;
+    }
+    setup
+        .approve(pending[0]["id"].as_str().expect("an id"))
+        .await;
+    let answer = tokio::time::timeout(LIMIT, live)
+        .await
+        .expect("the live call answered in time")
+        .expect("join")
+        .expect("call_tool");
+    stop(child, client).await;
+    let answer = serde_json::to_value(answer).expect("json");
+    assert!(refunded(&answer), "{answer}");
+    assert_eq!(setup.called("refund"), 1);
+}
+
 /// The identical call in `conversation`, sent while the test answers its
 /// request: what the live call answered, and the request's id.
 async fn live_refund(setup: &Setup, client: &Client, answer: &str) -> (Value, String) {
