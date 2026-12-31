@@ -365,8 +365,8 @@ const BUILTINS: [&str; 151] = [
 /// binary build before the list is there.
 const MISSING_LIST: &str = "MISSING_BUILTINS";
 
-/// A directory with a config whose server `svc` has the tool `ping`, which
-/// scripts may call.
+/// A directory with a config whose server `svc` has tools that scripts may
+/// call: `ping`, or the ones [`Setup::with_tools`] names.
 struct Setup {
     dir: tempfile::TempDir,
     _svc: StdioMock,
@@ -374,27 +374,33 @@ struct Setup {
 
 impl Setup {
     fn new() -> Setup {
+        Setup::with_tools(&["ping"])
+    }
+
+    fn with_tools(names: &[&str]) -> Setup {
         let dir = tempfile::tempdir().expect("dir");
+        let tools: Vec<Value> = names
+            .iter()
+            .map(|name| {
+                json!({"name": name, "description": "Answer.", "inputSchema": {"type": "object"}})
+            })
+            .collect();
+        let responses: serde_json::Map<String, Value> = names
+            .iter()
+            .map(|name| (name.to_string(), json!({"text": "answered"})))
+            .collect();
         let svc = StdioMock::new(
             &Scenario::from_json(
-                &json!({
-                    "name": "svc",
-                    "tools": [{
-                        "name": "ping",
-                        "description": "Answer.",
-                        "inputSchema": {"type": "object"}
-                    }],
-                    "responses": {"ping": {"text": "pong"}}
-                })
-                .to_string(),
+                &json!({"name": "svc", "tools": tools, "responses": responses}).to_string(),
             )
             .expect("a valid scenario"),
         );
+        let allowed: Vec<String> = names.iter().map(|name| format!("svc.{name}")).collect();
         let config = format!(
             "version = 1\n\n[expose]\nmode = \"code\"\n\n[journal]\nstore = {journal:?}\n\n\
              [secrets]\nbackend = \"env\"\n\n\
              [server.svc]\ncommand = {:?}\nargs = {:?}\n\n\
-             [[rule]]\nid = \"reads\"\ntools = [\"svc.ping\"]\nverdict = \"allow\"\n",
+             [[rule]]\nid = \"reads\"\ntools = {allowed:?}\nverdict = \"allow\"\n",
             svc.program().display().to_string(),
             svc.args(),
             journal = format!("sqlite:{}", dir.path().join("journal.db").display()),
@@ -811,6 +817,23 @@ async fn exe_004_a_builtin_this_python_lacks_is_said_to_be_one() {
                 "{code}: not the tool sentence {sentence:?}: {says:?}"
             ));
         }
+    }
+    // A missing built-in that a server has as a tool: a script that calls it
+    // bare is told both that it is a built-in this Python does not have, and
+    // the call it meant. With the type checker, which lets `help()` through as
+    // Python's.
+    let setup = Setup::with_tools(&["help"]);
+    let served = setup.serve(true).await;
+    let says = text(&served.run("help()").await).to_owned();
+    if says.contains("is not a tool")
+        || !says.contains("NameError")
+        || !says.contains("built-in")
+        || !says.contains("call it as `svc.help(...)`")
+    {
+        problems.push(format!(
+            "help(), with a tool `help`: not said to be a built-in this Python does not \
+             have, with the call it meant, `svc.help(...)`: {says:?}"
+        ));
     }
     assert!(
         problems.is_empty(),
