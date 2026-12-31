@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use callgate_gate::{Call, Gate, Outcome, RunState};
+use callgate_gate::{Call, Gate, InForce, Outcome, RunState};
 use callgate_journal::{
     CallRecord, Entry, Journal, JournalConfig, MemoryStore, RunRecord, Store, StoreError,
 };
@@ -92,7 +92,8 @@ async fn jrn_001_a_decision_is_stored_before_the_gate_returns() {
     let store = Arc::new(HeldStore::new());
     let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
     let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
-    let gate = Arc::new(Gate::new(policy, journal.clone()));
+    let in_force = InForce::of(policy);
+    let gate = Arc::new(Gate::new(journal.clone()));
 
     // The call record comes first (#58: call, decision, permit, dispatch, result).
     journal
@@ -102,6 +103,7 @@ async fn jrn_001_a_decision_is_stored_before_the_gate_returns() {
         let gate = gate.clone();
         async move {
             gate.check(
+                &in_force,
                 &Call::new("a.b", json!({})).sequence(1),
                 &RunState::new("run_1"),
             )

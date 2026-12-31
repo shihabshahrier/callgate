@@ -32,15 +32,20 @@ fn rules() -> callgate_policy::Policy {
 
 #[tokio::test]
 async fn gat_005_check_decides_with_the_conversation_taint_it_is_given_and_records_it() {
-    let (gate, log) = gate(rules());
+    let (gate, in_force, log) = gate(rules());
     // A call with no labels has the pessimistic default, `egress` among them.
     let clean = gate
-        .check(&call("mail.send", json!({})), &RunState::new("run_1"))
+        .check(
+            &in_force,
+            &call("mail.send", json!({})),
+            &RunState::new("run_1"),
+        )
         .await;
     assert!(matches!(clean, Outcome::Allowed(_)), "{clean:?}");
 
     let read = gate
         .check(
+            &in_force,
             &call("mail.send", json!({})),
             &RunState::new("run_2").conversation_taint(["untrusted"]),
         )
@@ -49,6 +54,7 @@ async fn gat_005_check_decides_with_the_conversation_taint_it_is_given_and_recor
 
     let both = gate
         .check(
+            &in_force,
             &call("mail.send", json!({})),
             &RunState::new("run_3").conversation_taint(["untrusted", "private"]),
         )
@@ -70,9 +76,10 @@ async fn gat_005_check_decides_with_the_conversation_taint_it_is_given_and_recor
 
 #[tokio::test]
 async fn gat_005_a_label_given_twice_is_recorded_once() {
-    let (gate, log) = gate(rules());
+    let (gate, in_force, log) = gate(rules());
     let _ = gate
         .check(
+            &in_force,
             &call("a.b", json!({})),
             &RunState::new("run_1").conversation_taint(["untrusted", "finance", "untrusted"]),
         )
@@ -94,9 +101,10 @@ async fn gat_005_every_form_of_conv_seen_reads_the_conversation_taint() {
         "size(conv.seen) == 1",
         r#""pii" in conv["seen"]"#,
     ] {
-        let (gate, log) = gate(policy(vec![Rule::new("r", Verdict::Allow).when(when)]));
+        let (gate, in_force, log) = gate(policy(vec![Rule::new("r", Verdict::Allow).when(when)]));
         let tainted = gate
             .check(
+                &in_force,
                 &call("a.b", json!({})),
                 &RunState::new("run_1").conversation_taint(["pii"]),
             )
@@ -106,7 +114,7 @@ async fn gat_005_every_form_of_conv_seen_reads_the_conversation_taint() {
             "{when}: {tainted:?}"
         );
         let clean = gate
-            .check(&call("a.b", json!({})), &RunState::new("run_2"))
+            .check(&in_force, &call("a.b", json!({})), &RunState::new("run_2"))
             .await;
         assert!(matches!(clean, Outcome::Denied(_)), "{when}: {clean:?}");
         let records = log.records();
@@ -124,12 +132,13 @@ async fn gat_005_run_taint_is_not_conversation_taint() {
     // the decision records the conversation taint it was given, not the
     // run's. (GAT-004 gives `RunState` the run's taint; until it lands, a
     // run with no taint is enough here.)
-    let (gate, log) = gate(policy(vec![
+    let (gate, in_force, log) = gate(policy(vec![
         Rule::new("base", Verdict::Allow),
         Rule::new("run-only", Verdict::Deny).when(r#"run.seen("untrusted")"#),
     ]));
     let outcome = gate
         .check(
+            &in_force,
             &call("a.b", json!({})),
             &RunState::new("run_1").conversation_taint(["untrusted"]),
         )
@@ -171,8 +180,8 @@ proptest! {
             taint.clone()
         };
         let decide = |labels: Vec<&'static str>| {
-            let (gate, log) = gate(rules());
-            let _ = runtime.block_on(gate.check(
+            let (gate, in_force, log) = gate(rules());
+            let _ = runtime.block_on(gate.check(&in_force,
                 &call(tool, json!({"n": 1})),
                 &RunState::new("run_p").conversation_taint(labels),
             ));

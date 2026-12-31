@@ -29,10 +29,11 @@ fn trifecta() -> callgate_policy::Policy {
 
 #[tokio::test]
 async fn gat_004_check_decides_with_the_run_taint_it_is_given_and_records_it() {
-    let (gate, log) = gate(trifecta());
+    let (gate, in_force, log) = gate(trifecta());
     // A call with no labels has the pessimistic default, `public` among them.
     let clean = gate
         .check(
+            &in_force,
             &call("repo.create_pull_request", json!({})),
             &RunState::new("run_1"),
         )
@@ -41,6 +42,7 @@ async fn gat_004_check_decides_with_the_run_taint_it_is_given_and_records_it() {
 
     let read = gate
         .check(
+            &in_force,
             &call("repo.create_pull_request", json!({})),
             &RunState::new("run_2").taint(["untrusted"]),
         )
@@ -49,6 +51,7 @@ async fn gat_004_check_decides_with_the_run_taint_it_is_given_and_records_it() {
 
     let both = gate
         .check(
+            &in_force,
             &call("repo.create_pull_request", json!({})),
             &RunState::new("run_3").taint(["untrusted", "private"]),
         )
@@ -70,9 +73,10 @@ async fn gat_004_check_decides_with_the_run_taint_it_is_given_and_records_it() {
 
 #[tokio::test]
 async fn gat_004_a_label_given_twice_is_recorded_once() {
-    let (gate, log) = gate(trifecta());
+    let (gate, in_force, log) = gate(trifecta());
     let _ = gate
         .check(
+            &in_force,
             &call("a.b", json!({})),
             &RunState::new("run_1").taint(["untrusted", "untrusted", "finance"]),
         )
@@ -112,8 +116,8 @@ proptest! {
             taint.clone()
         };
         let decide = |labels: Vec<&'static str>| {
-            let (gate, log) = gate(trifecta());
-            let _ = runtime.block_on(gate.check(
+            let (gate, in_force, log) = gate(trifecta());
+            let _ = runtime.block_on(gate.check(&in_force,
                 &call(tool, json!({"n": 1})),
                 &RunState::new("run_p").taint(labels),
             ));

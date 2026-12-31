@@ -716,6 +716,7 @@ dependencies = [
  "reqwest",
  "rmcp",
  "rustix",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "sse-stream",

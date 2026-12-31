@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use callgate_gate::{Call, Gate, Outcome, RunState};
+use callgate_gate::{Call, Gate, InForce, Outcome, RunState};
 use callgate_journal::{
     CallRecord, Entry, Held, Journal, JournalConfig, JournalError, LetGo, Store, StoreError,
 };
@@ -76,8 +76,10 @@ fn call(run_id: &str, sequence: u64) -> CallRecord {
 /// recorded in `journal`.
 async fn permitted(journal: Arc<Journal>, run_id: &'static str, sequence: u64) -> bool {
     let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
-    let outcome = Gate::new(policy, journal)
+    let in_force = InForce::of(policy);
+    let outcome = Gate::new(journal)
         .check(
+            &in_force,
             &Call::new("svc.refund", json!({})).sequence(sequence),
             &RunState::new(run_id),
         )

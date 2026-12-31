@@ -49,6 +49,7 @@ use monty_types::{
 };
 use serde_json::{Map, Value};
 
+use crate::builtins::{NOT_HERE, is_missing};
 use crate::gather::FutureCalls;
 use crate::serve::{Fatal, recv, send, write_frame};
 use crate::value::{json_form, to_json, to_monty};
@@ -381,12 +382,13 @@ impl Script<'_> {
         let _ = self.printer.flush();
         // A name Monty found undefined, but that a module has as a tool,
         // names the call it meant (the comments on #228): `f = list_issues`.
+        // A built-in Monty does not have is said to be one (#739).
         let hint = (exception.exc_type() == ExcType::NameError)
             .then(|| {
                 message
                     .strip_prefix("name '")
                     .and_then(|rest| rest.strip_suffix("' is not defined"))
-                    .map(|name| self.modules.bare_name_hint(name))
+                    .map(|name| self.modules.undefined_note(name))
             })
             .flatten()
             .unwrap_or_default();
@@ -416,11 +418,9 @@ impl Script<'_> {
         let name = call.function_name.clone();
         let host = name == READ_OUTPUT;
         let refusal = if !host && !self.modules.is_function(&name) {
-            // A bare tool name names the call it meant (the comments on #228).
-            let hint = self.modules.bare_name_hint(&name);
             Some(MontyException::new(
                 ExcType::NameError,
-                Some(format!("`{name}` is not a tool this script may call{hint}")),
+                Some(self.modules.uncallable(&name)),
             ))
         } else if !host && call.args.args().len() > 0 {
             Some(MontyException::new(
@@ -909,6 +909,31 @@ impl Modules {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
+        }
+    }
+
+    /// What a script that called `name`, which is no function of a module, is
+    /// told: that it is no tool, or that it is a built-in Monty does not have
+    /// (#739), which no tool stands for. A bare tool name names the call it
+    /// meant (the comments on #228).
+    fn uncallable(&self, name: &str) -> String {
+        let hint = self.bare_name_hint(name);
+        if is_missing(name) {
+            format!("`{name}` is {NOT_HERE}{hint}")
+        } else {
+            format!("`{name}` is not a tool this script may call{hint}")
+        }
+    }
+
+    /// What follows Monty's "name '`name`' is not defined": that it is a
+    /// built-in Monty does not have (#739), and the call a bare tool name
+    /// meant.
+    fn undefined_note(&self, name: &str) -> String {
+        let hint = self.bare_name_hint(name);
+        if is_missing(name) {
+            format!(": it is {NOT_HERE}{hint}")
+        } else {
+            hint
         }
     }
 
@@ -1486,6 +1511,44 @@ def get_customer(*, id: str) -> Any: ...
              # server: alpha · 1 tool\n\
              def lookup(*, key: str) -> Any: ...\n"
         )
+    }
+
+    /// #739: a built-in Monty does not have is said to be one, called or
+    /// only named, and a tool of that name is still hinted at after it. Any
+    /// other name keeps the words it had.
+    #[test]
+    fn exe_004_a_missing_builtin_keeps_the_hint_of_a_tool_of_its_name() {
+        let modules = Modules::parse(
+            "# server: docs · 2 tools\ndef help(*, topic: str) -> Any: ...\n\
+             def lookup(*, key: str) -> Any: ...\n",
+        );
+        let lacks = "a built-in of Python that this Python does not have";
+        for (name, called, named) in [
+            (
+                "super",
+                format!("`super` is {lacks}"),
+                format!(": it is {lacks}"),
+            ),
+            (
+                "help",
+                format!("`help` is {lacks}; call it as `docs.help(...)`"),
+                format!(": it is {lacks}; call it as `docs.help(...)`"),
+            ),
+            (
+                "lookup",
+                "`lookup` is not a tool this script may call; call it as `docs.lookup(...)`"
+                    .to_owned(),
+                "; call it as `docs.lookup(...)`".to_owned(),
+            ),
+            (
+                "nope",
+                "`nope` is not a tool this script may call".to_owned(),
+                String::new(),
+            ),
+        ] {
+            assert_eq!(modules.uncallable(name), called);
+            assert_eq!(modules.undefined_note(name), named);
+        }
     }
 
     /// Condition 2: both marks leave a function out of the hint. A bare name

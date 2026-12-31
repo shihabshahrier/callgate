@@ -932,6 +932,10 @@ pub struct Loaded {
     pub included: Vec<PathBuf>,
     /// The main config file, as it was given.
     pub path: PathBuf,
+    /// The bytes it was loaded from: the main file's, then each included
+    /// file's that was read, in the order they were read. `serve` watches
+    /// them for a change of policy (GAT-009).
+    pub sources: Vec<(PathBuf, Vec<u8>)>,
     /// What `check` would warn about.
     pub warnings: Vec<Diagnostic>,
 }
@@ -985,12 +989,15 @@ impl Loaded {
 
     /// Whether results are recorded (data.md, "Recorded results"): only for
     /// code-mode runs, so only when `[expose] mode` offers `execute_code`,
-    /// and then when approvals are in use or `[journal] record_results` is
-    /// set (rulings 2 on #221). Static, as
-    /// [`approvals_in_use`](Self::approvals_in_use) is.
+    /// and then when `[approvals] channels` names a channel or `[journal]
+    /// record_results` is set (rulings 2 on #221). Whatever the policy says:
+    /// a reload can make it ask while a run goes on, and a run stored then
+    /// resumes from the results of the calls it made before (Q4 (a) of the
+    /// ruling on #697's design note). Static, as
+    /// [`keeps_suspended_runs`](Self::keeps_suspended_runs) is.
     pub fn records_results(&self) -> bool {
         self.expose != ExposeMode::Passthrough
-            && (self.approvals_in_use() || self.journal.record_results)
+            && (self.keeps_suspended_runs() || self.journal.record_results)
     }
 
     /// Whether `serve` needs the result key, `callgate.result-key`: when
@@ -1332,7 +1339,15 @@ pub fn load_with(
     bytes: &[u8],
     read: &mut dyn FnMut(&Path) -> io::Result<Vec<u8>>,
 ) -> Result<Loaded, Vec<Diagnostic>> {
-    let (summary, policy, labels) = analyze(main, bytes, read)?;
+    let mut sources = vec![(main.to_path_buf(), bytes.to_vec())];
+    let mut recording = |path: &Path| {
+        let read = read(path);
+        if let Ok(bytes) = &read {
+            sources.push((path.to_path_buf(), bytes.clone()));
+        }
+        read
+    };
+    let (summary, policy, labels) = analyze(main, bytes, &mut recording)?;
     // `analyze` accepted the file, so every value below has its checked type.
     let source = decode(bytes).map_err(|d| vec![d])?;
     let root = DeTable::parse(source).map_err(|err| vec![syntax_error(source, &err)])?;
@@ -1615,6 +1630,7 @@ pub fn load_with(
         warnings: summary.warnings,
         included: summary.included,
         path: main.to_path_buf(),
+        sources,
     })
 }
 

@@ -165,6 +165,7 @@ pub async fn checks(flag: Option<&Path>, cwd: &Path, timeout: Duration) -> Vec<C
     checks.push(sandbox);
     match config {
         Config::Loaded { loaded } => {
+            warn_no_roots(&mut checks[0], &unreachable_without_roots(&loaded));
             // What the journal's store says; one of a newer format is not
             // read (#531).
             match store_newer(&loaded).await {
@@ -197,6 +198,63 @@ pub async fn checks(flag: Option<&Path>, cwd: &Path, timeout: Duration) -> Vec<C
         }
     }
     checks
+}
+
+/// The callback and the collector of `loaded` that `serve` could not reach,
+/// each with why: they are `https://` and the machine has no CA roots (#475).
+/// Each client is made as `serve` makes it; no request is sent. The servers
+/// check says the same of the servers.
+fn unreachable_without_roots(loaded: &Loaded) -> Vec<(&'static str, String)> {
+    let callback = loaded
+        .approvals
+        .callback
+        .as_ref()
+        .filter(|_| loaded.approvals.channels.iter().any(|c| c == "callback"))
+        .map(|callback| {
+            (
+                "the approval callback ([approvals.callback] url)",
+                callback.url.as_str(),
+                crate::approvals::Callback::http_client(),
+            )
+        });
+    #[cfg(feature = "telemetry")]
+    let collector = loaded.telemetry.as_ref().map(|telemetry| {
+        (
+            "the collector ([telemetry] otlp_endpoint)",
+            telemetry.endpoint.as_str(),
+            crate::telemetry::http_client(),
+        )
+    });
+    #[cfg(not(feature = "telemetry"))]
+    let collector = None;
+    callback
+        .into_iter()
+        .chain(collector)
+        .filter_map(|(what, url, client)| Some((what, client.ok()?.no_roots_for(url)?.to_owned())))
+        .collect()
+}
+
+/// Warns on `check`, the config check, of each of `unreachable`: `serve`
+/// starts, and nothing reaches them.
+fn warn_no_roots(check: &mut Check, unreachable: &[(&'static str, String)]) {
+    if unreachable.is_empty() {
+        return;
+    }
+    for (what, why) in unreachable {
+        let _ = write!(check.message, "; {what} cannot be reached: {why}");
+    }
+    if check.status == Status::Ok {
+        check.status = Status::Warn;
+    }
+    let fix = "give callgate a CA bundle, then restart `serve`";
+    check.fix = Some(match check.fix.take() {
+        Some(earlier) => format!("{earlier}; {fix}"),
+        None => fix.to_owned(),
+    });
+    if let Value::Object(details) = &mut check.details {
+        let names: Vec<&str> = unreachable.iter().map(|(what, _)| *what).collect();
+        details.insert("no_ca_roots".into(), json!(names));
+    }
 }
 
 /// Notes on `checks`, the config and sandbox checks, what the journal's

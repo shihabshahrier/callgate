@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use callgate_gate::{Call, Gate, Outcome, RunState};
+use callgate_gate::{Call, Gate, InForce, Outcome, RunState};
 use callgate_journal::{
     CallRecord, CallStatus, Claim, Claimer, EntryKind, Held, Journal, JournalConfig,
     LEASE_GRACE_MS, LetGo, MemoryStore, ResultRecord, RunEnd, RunFinished, RunRecord, RunStateKind,
@@ -95,12 +95,15 @@ async fn drops_a_lost_claims_records(store: Arc<impl Both>) {
     let call = CallRecord::new("run_1", 1, "svc.refund", args.clone());
     a.as_runner(&a_runner, a.call(call)).await;
     let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
-    let gate = Gate::new(policy, a.clone());
+    let in_force = InForce::of(policy);
+    let gate = Gate::new(a.clone());
     let (call, state) = (
         Call::new("svc.refund", args).sequence(1),
         RunState::new("run_1"),
     );
-    let decided = a.as_runner(&a_runner, gate.check(&call, &state)).await;
+    let decided = a
+        .as_runner(&a_runner, gate.check(&in_force, &call, &state))
+        .await;
     assert!(
         !matches!(decided, Outcome::Allowed(_)),
         "a call was allowed with its `allow` not stored"
@@ -336,16 +339,18 @@ async fn app_006_an_older_claimer_does_not_put_its_claim_over_a_newer_ones() {
     );
 }
 
-/// The gate, allowing every call, over `journal`.
+/// The gate over `journal`.
 fn gate(journal: &Arc<Journal>) -> Gate {
-    let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
-    Gate::new(policy, journal.clone())
+    Gate::new(journal.clone())
 }
 
-/// Whether `gate` allows call `sequence` of `run_1`, whose record it has.
+/// Whether `gate` allows call `sequence` of `run_1`, whose record it has,
+/// under a policy that allows every call.
 async fn allowed(gate: &Gate, sequence: u64) -> bool {
+    let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
+    let in_force = InForce::of(policy);
     let call = Call::new("svc.refund", json!({"n": 1})).sequence(sequence);
-    let decided = gate.check(&call, &RunState::new("run_1")).await;
+    let decided = gate.check(&in_force, &call, &RunState::new("run_1")).await;
     matches!(decided, Outcome::Allowed(_))
 }
 

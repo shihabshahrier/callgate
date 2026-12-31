@@ -254,7 +254,7 @@ impl Shop {
         );
         let calls = Calls::new(
             Arc::new(callgate_mcp::Dispatcher::new(vec![server]).expect("dispatcher")),
-            callgate_gate::Gate::new(policy, journal.clone()).approvals(true),
+            callgate_gate::Gate::new(journal.clone()).approvals(true),
             journal.clone(),
             vec!["svc".to_owned()],
             crate::calls::RunIds::new(Arc::new(crate::clock::SystemClock)).expect("run ids"),
@@ -268,7 +268,8 @@ impl Shop {
                 .expect("the lock"),
             ),
             Arc::new(callgate_schema::InProcess::new()),
-        );
+        )
+        .in_force(callgate_gate::InForce::of(policy));
         let suspensions = Arc::new(
             Suspensions::new(rows, Arc::new(key), journal.clone(), short_wait)
                 .scripts_keyed(Some([5; 32])),

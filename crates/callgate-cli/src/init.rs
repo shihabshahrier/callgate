@@ -15,8 +15,9 @@
 mod fields;
 mod formats;
 mod paths;
+mod printed;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write as _};
@@ -47,6 +48,10 @@ const MAX_CLIENT_FILE: u64 = 64 * 1024 * 1024;
 const MAX_SERVERS: usize = 1000;
 /// The longest command, argument, URL or value accepted from a client.
 const MAX_TEXT: usize = 64 * 1024;
+/// What `init` holds as secrets in one run, every client file's values in
+/// all (CON-002): each value is at most [`MAX_TEXT`], and every value held
+/// is redacted from a panic's message, so their total is bounded too.
+const MAX_HELD: u64 = 1024 * 1024;
 /// The longest server or secret name callgate writes.
 const MAX_NAME: usize = 64;
 
@@ -147,6 +152,9 @@ impl Store {
 struct Failure {
     code: &'static str,
     message: String,
+    /// Lines after the message, each printed on a line of its own: what to
+    /// add to a secret store.
+    lines: Vec<String>,
 }
 
 impl Failure {
@@ -154,7 +162,27 @@ impl Failure {
         Self {
             code,
             message: message.into(),
+            lines: Vec::new(),
         }
+    }
+
+    /// A failure whose message is followed by `lines`, each on a line of its
+    /// own.
+    fn listing(code: &'static str, message: impl Into<String>, lines: Vec<String>) -> Self {
+        Self {
+            lines,
+            ..Self::new(code, message)
+        }
+    }
+
+    /// The message with its lines, as the `--json` document gives it.
+    fn whole(&self) -> String {
+        let mut whole = self.message.clone();
+        for line in &self.lines {
+            whole.push_str("\n  ");
+            whole.push_str(line);
+        }
+        whole
     }
 
     /// A file or directory cannot be read, or one of callgate's own files
@@ -203,11 +231,7 @@ pub fn run(options: &Options, output: Output) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(failure) => {
-            errln!(
-                "callgate init: {}: {}",
-                output.label("error"),
-                failure.message
-            );
+            printed::failure(output.label("error"), &failure.message, &failure.lines);
             report.finish(Some(&failure));
             ExitCode::FAILURE
         }
@@ -233,13 +257,13 @@ impl Report {
     /// A line for people, on stdout.
     fn line(&self, text: impl std::fmt::Display) {
         if !self.output.json && !self.output.quiet {
-            outln!("{text}");
+            printed::line(&text.to_string());
         }
     }
 
     /// A warning, on stderr, and in the document's `warnings`.
     fn warn(&mut self, text: String) {
-        errln!("callgate init: {}: {text}", self.output.label("warning"));
+        printed::warning(self.output.label("warning"), &text);
         self.push("warnings", Value::String(text));
     }
 
@@ -264,10 +288,10 @@ impl Report {
         if let Some(failure) = error {
             self.set(
                 "error",
-                json!({ "code": failure.code, "message": failure.message }),
+                json!({ "code": failure.code, "message": failure.whole() }),
             );
         }
-        outln!("{}", Value::Object(self.document));
+        printed::document(&Value::Object(self.document));
     }
 }
 
@@ -600,22 +624,52 @@ fn callgate_entry(entry: &Value) -> Option<Option<&str>> {
 }
 
 /// `${VAR}` and `${VAR:-default}` in `text` replaced from the environment
-/// (`lookup`), as Claude Code does. An unset variable without a default stops
-/// the import.
+/// (`lookup`), as Claude Code does, on its own: as one field of a file of
+/// its own. An unset variable without a default stops the import.
+#[cfg(test)]
 fn expand_with(
     text: &str,
     server: &str,
     what: &str,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<String, Failure> {
+    expand_within(text, server, what, lookup, &fields::Expansion::new(None))
+}
+
+/// [`expand_into`] a new string: the `what` of `server`, expanded, counted
+/// against `expansion`.
+fn expand_within(
+    text: &str,
+    server: &str,
+    what: &str,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    expansion: &fields::Expansion<'_>,
+) -> Result<String, Failure> {
     let mut out = String::new();
+    expand_into(&mut out, text, server, what, lookup, expansion)?;
+    Ok(out)
+}
+
+/// `${VAR}` and `${VAR:-default}` in `text` replaced from the environment
+/// (`lookup`), as Claude Code does, onto `out`. Each piece goes through
+/// `expansion`, which refuses one that takes `out` past the field's bound
+/// or the file's text past its own, before it is added: so the text never
+/// grows past either. An unset variable without a default stops the
+/// import.
+fn expand_into(
+    out: &mut String,
+    text: &str,
+    server: &str,
+    what: &str,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    expansion: &fields::Expansion<'_>,
+) -> Result<(), Failure> {
     let mut rest = text;
     while let Some(start) = rest.find("${") {
-        out.push_str(&rest[..start]);
+        expansion.push(out, &rest[..start], server, what)?;
         let after = &rest[start + 2..];
         let Some(end) = after.find('}') else {
-            out.push_str(&rest[start..]);
-            return Ok(out);
+            return expansion.push(out, &rest[start..], server, what);
         };
         let inner = &after[..end];
         let (variable, default) = match inner.split_once(":-") {
@@ -623,12 +677,12 @@ fn expand_with(
             None => (inner, None),
         };
         if !is_env_name(variable) {
-            out.push_str(&rest[start..start + 2 + end + 1]);
+            expansion.push(out, &rest[start..start + 2 + end + 1], server, what)?;
         } else {
             match lookup(variable).filter(|value| !value.is_empty()) {
-                Some(value) => out.push_str(&value),
+                Some(value) => expansion.push(out, &value, server, what)?,
                 None => match default {
-                    Some(default) => out.push_str(default),
+                    Some(default) => expansion.push(out, default, server, what)?,
                     None => {
                         return Err(Failure::server(format!(
                             "server `{server}` refers to the variable `{variable}` in its {what}, \
@@ -640,8 +694,7 @@ fn expand_with(
         }
         rest = &after[end + 1..];
     }
-    out.push_str(rest);
-    Ok(out)
+    expansion.push(out, rest, server, what)
 }
 
 fn is_env_name(name: &str) -> bool {
@@ -742,6 +795,14 @@ fn read_clients(options: &Options, home: &Path, project: &Path) -> Result<Client
         };
         let loaded = formats::load(&source.path, source.format, &bytes)?;
         let mut cuts = Vec::new();
+        // The text the other clients' variables expand to over this file,
+        // every section of it (`~/.claude.json` has a user one and a local
+        // one): each field within its bound, the file within a client
+        // file's, counted as it is built.
+        let expansion = fields::Expansion::new(Some(&source.path));
+        // The file whose values are held as secrets from now on, for the
+        // refusal of the run's count.
+        secret_names.reading(&source.path);
         for (keys, scope) in &source.places {
             let map = match value_at(&loaded.json, keys) {
                 None | Some(Value::Null) => continue,
@@ -833,7 +894,9 @@ fn read_clients(options: &Options, home: &Path, project: &Path) -> Result<Client
                 let secrets = &mut secret_names;
                 let read = match source.dialect {
                     Dialect::Claude => fields::Read {
-                        transport: transport_with_lookup(original, &name, entry, secrets, &lookup)?,
+                        transport: transport_with_lookup(
+                            original, &name, entry, secrets, &lookup, &expansion,
+                        )?,
                         warnings: Vec::new(),
                     },
                     Dialect::Vscode { workspace } => {
@@ -842,12 +905,22 @@ fn read_clients(options: &Options, home: &Path, project: &Path) -> Result<Client
                             home: dirs.home.clone(),
                             lookup: &lookup,
                         };
+                        let variables = fields::InFile {
+                            variables: &variables,
+                            expansion: &expansion,
+                        };
                         fields::vscode(original, &name, entry, secrets, &variables)?
                     }
                     Dialect::Copilot => {
-                        fields::copilot(original, &name, entry, secrets, &fields::Copilot(&lookup))?
+                        let variables = fields::InFile {
+                            variables: &fields::Copilot(&lookup),
+                            expansion: &expansion,
+                        };
+                        fields::copilot(original, &name, entry, secrets, &variables)?
                     }
-                    Dialect::Codex => fields::codex(original, &name, entry, secrets, &lookup)?,
+                    Dialect::Codex => {
+                        fields::codex(original, &name, entry, secrets, &lookup, &expansion)?
+                    }
                     Dialect::Goose => fields::goose(original, &name, entry, secrets, &mut filled)?,
                 };
                 clients.warnings.extend(read.warnings);
@@ -1034,9 +1107,14 @@ fn transport(
     entry: &Value,
     secrets: &mut Names,
 ) -> Result<Transport, Failure> {
-    transport_with_lookup(original, name, entry, secrets, &|name| {
-        std::env::var(name).ok()
-    })
+    transport_with_lookup(
+        original,
+        name,
+        entry,
+        secrets,
+        &|name| std::env::var(name).ok(),
+        &fields::Expansion::new(None),
+    )
 }
 
 /// One server entry as Claude Code, Cursor and Claude Desktop write it,
@@ -1047,13 +1125,17 @@ fn transport_with_lookup(
     entry: &Value,
     secrets: &mut Names,
     lookup: fields::Lookup<'_>,
+    expansion: &fields::Expansion<'_>,
 ) -> Result<Transport, Failure> {
     fields::transport_with(
         original,
         name,
         entry,
         secrets,
-        &fields::Claude(lookup),
+        &fields::InFile {
+            variables: &fields::Claude(lookup),
+            expansion,
+        },
         fields::Types { local: false },
     )
 }
@@ -1084,28 +1166,86 @@ fn bearer_token(value: &str) -> Option<String> {
         .then(|| token.trim().to_owned())
 }
 
-/// Names already used, compared without case, so `a` and `A` do not both appear.
+/// Names already used, compared without case, so `a` and `A` do not both appear;
+/// for secrets, also the values `init` holds from the client file being read.
 #[derive(Default)]
-struct Names(BTreeSet<String>);
+struct Names {
+    used: BTreeSet<String>,
+    /// For a stem and a number of digits, the number the next try with
+    /// them takes: a try is the stem a suffix of so many digits cuts a base
+    /// to, and the suffix, so bases that share a stem share their numbers,
+    /// and a claim takes a few tries however many names share either
+    /// (CON-002).
+    next: BTreeMap<(String, usize), usize>,
+    /// The candidates tried, for the rows that count them.
+    tries: u64,
+    /// The client file being read, for a refusal of the values held as
+    /// secrets.
+    file: Option<PathBuf>,
+    /// The bytes of the values held as secrets in this run, every file's
+    /// (CON-002).
+    held: u64,
+}
 
 impl Names {
-    /// `base`, or `base-2`, `base-3` and so on, whichever is free.
+    /// `base`, or `base-2`, `base-3` and so on, whichever is free, each
+    /// stem cut so the name is at most [`MAX_NAME`]. A base not in use is
+    /// taken in one try; past it, the tries go on from the number kept for
+    /// the cut stem and the suffix's number of digits.
     fn claim(&mut self, base: &str) -> String {
-        let mut n = 1;
-        loop {
-            let candidate = if n == 1 {
-                base.to_owned()
-            } else {
-                let suffix = format!("-{n}");
-                let mut stem = base.to_owned();
-                stem.truncate(MAX_NAME - suffix.len());
-                format!("{stem}{suffix}")
-            };
-            if self.0.insert(candidate.to_lowercase()) {
-                return candidate;
-            }
-            n += 1;
+        self.tries += 1;
+        if self.used.insert(base.to_lowercase()) {
+            return base.to_owned();
         }
+        let mut digits = 1;
+        loop {
+            let mut stem = base.to_owned();
+            stem.truncate(MAX_NAME - 1 - digits);
+            let key = (stem.to_lowercase(), digits);
+            let first = if digits == 1 {
+                2
+            } else {
+                10usize.pow(digits as u32 - 1)
+            };
+            let mut n = self.next.get(&key).copied().unwrap_or(first);
+            while n < 10usize.pow(digits as u32) {
+                self.tries += 1;
+                let candidate = format!("{stem}-{n}");
+                n += 1;
+                if self.used.insert(candidate.to_lowercase()) {
+                    self.next.insert(key, n);
+                    return candidate;
+                }
+            }
+            self.next.insert(key, n);
+            digits += 1;
+        }
+    }
+
+    /// The client file whose values are read from now on.
+    fn reading(&mut self, file: &Path) {
+        self.file = Some(file.to_path_buf());
+    }
+
+    /// Counts `value`, one more value `init` holds as a secret, against
+    /// [`MAX_HELD`], what it holds in the whole run: past it, the refusal
+    /// names the file being read and no value, before the value is held.
+    fn hold(&mut self, value: &str) -> Result<(), Failure> {
+        self.held = self
+            .held
+            .saturating_add(u64::try_from(value.len()).unwrap_or(u64::MAX));
+        if self.held > MAX_HELD {
+            let at = self
+                .file
+                .as_ref()
+                .map(|file| format!(" (reading {})", file.display()))
+                .unwrap_or_default();
+            return Err(Failure::client_file(format!(
+                "the values callgate init would keep as secrets come to more than 1 MiB in all{at}, \
+                 so callgate init changed nothing"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -1793,14 +1933,11 @@ fn check_secrets(
             if lines.is_empty() {
                 return Ok(());
             }
-            let mut message = format!(
+            let message = format!(
                 "the `env` store needs these variables; export them (each secret with its \
                  value from your client config), then run `{again}` again:"
             );
-            for line in lines {
-                let _ = write!(message, "\n  {line}");
-            }
-            Err(Failure::new(codes::SECRET_MISSING, message))
+            Err(Failure::listing(codes::SECRET_MISSING, message, lines))
         }
         Store::File => {
             let path = settings.file.ok_or_else(|| {
@@ -1839,16 +1976,13 @@ fn check_secrets(
             if lines.is_empty() {
                 return Ok(());
             }
-            let mut message = format!(
+            let message = format!(
                 "the `file` store needs these lines in {} (each secret with its value from your \
                  client config; the file must be readable only by you, `chmod 600`), then run \
                  `{again}` again:",
                 path.display()
             );
-            for line in lines {
-                let _ = write!(message, "\n  {line}");
-            }
-            Err(Failure::new(codes::SECRET_MISSING, message))
+            Err(Failure::listing(codes::SECRET_MISSING, message, lines))
         }
         Store::Keychain => {
             if inputs.is_empty() {
@@ -1865,14 +1999,11 @@ fn check_secrets(
             if absent.is_empty() {
                 return Ok(());
             }
-            let mut message = format!(
+            let message = format!(
                 "the keychain needs these secrets, which a client file holds no value for; \
                  set each, then run `{again}` again:"
             );
-            for line in absent {
-                let _ = write!(message, "\n  {line}");
-            }
-            Err(Failure::new(codes::SECRET_MISSING, message))
+            Err(Failure::listing(codes::SECRET_MISSING, message, absent))
         }
     }
 }
@@ -3032,6 +3163,176 @@ fn parse_undo(bytes: &[u8]) -> Option<Vec<Changed>> {
 mod tests {
     use super::*;
 
+    /// CON-002: `init` prints only through `init/printed.rs`, which escapes
+    /// what it prints (`escape::line`, `escape::json`). The row is a rule on
+    /// what the rest of `init`'s code may name, so a new way to print fails
+    /// it until someone has decided that it does not print (the architect's
+    /// 6561248829, point 3, and 6561566842, finding 1):
+    /// - every macro it uses is on `MACROS`;
+    /// - every `crate` is `crate::` and a name on `ITEMS`, or `crate::{…}`
+    ///   closed on the same line with only names on `ITEMS`, or the
+    ///   visibility `pub(crate)`; what the row cannot read this way fails it
+    ///   (the architect's 6562748336);
+    /// - the word `super` does not stand in `init.rs`, nor `super::super` in
+    ///   the files of `init/`;
+    /// - the words `stdout` and `stderr` do not stand in it at all;
+    /// - `io::Write` is named in `init.rs` alone, and `write!` and
+    ///   `writeln!` write into a plain local name.
+    ///
+    /// A line is cut at `//` only when it holds no `"` at all; the rows, after
+    /// `mod tests`, are not read.
+    #[test]
+    fn con_002_init_prints_only_through_its_printer() {
+        const MACROS: [&str; 9] = [
+            "format",
+            "json",
+            "write",
+            "vec",
+            "format_args",
+            "writeln",
+            "matches",
+            "cfg",
+            "unreachable",
+        ];
+        const ITEMS: [&str; 5] = ["escape", "runtime", "Output", "block_on", "codes"];
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let printer = src.join("init/printed.rs");
+        assert!(printer.is_file(), "init has no printer, init/printed.rs");
+        let mut files = vec![src.join("init.rs")];
+        for entry in std::fs::read_dir(src.join("init")).expect("src/init") {
+            files.push(entry.expect("an entry").path());
+        }
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let mut found = Vec::new();
+        for file in files.iter().filter(|file| **file != printer) {
+            let text = std::fs::read_to_string(file).expect("a source file");
+            let code_end = text.find("#[cfg(test)]\nmod tests {").unwrap_or(text.len());
+            let main = file.ends_with("init.rs");
+            // The code of each line: cut at `//` only when the line holds no
+            // `"` at all, so what is dropped is a comment and never code; a
+            // line of a string over lines is read whole, `//` in it or not
+            // (the architect's 6562880643).
+            let lines: Vec<&str> = text[..code_end]
+                .lines()
+                .map(|line| match line.find("//") {
+                    Some(at) if !line.contains('"') => &line[..at],
+                    _ => line,
+                })
+                .collect();
+            for (number, code) in lines.iter().enumerate() {
+                let at = format!("{}:{}: {}", file.display(), number + 1, code.trim());
+                let mut fail = |why: String| found.push(format!("{at}\n  {why}"));
+                // Macros: a name, `!`, then `(`, `[` or `{`.
+                for (bang, _) in code.match_indices('!') {
+                    let after = code[bang + 1..].trim_start();
+                    if !after.starts_with(['(', '[', '{']) {
+                        continue;
+                    }
+                    let before = &code[..bang];
+                    let name = &before[before.rfind(|c: char| !word(c)).map_or(0, |i| i + 1)..];
+                    if !name.is_empty() && !MACROS.contains(&name) {
+                        fail(format!(
+                            "uses `{name}!`, which this row does not allow: decide first whether \
+                             it prints, and add it to MACROS only if it does not"
+                        ));
+                    }
+                }
+                // The CLI's own items, by their spelling: every `crate` is
+                // `crate::` and an allowed name, or `crate::{…}` closed on
+                // the same line with only allowed names; anything else
+                // (a group over lines, `crate as`, `crate::*`) the row
+                // cannot read, and fails.
+                for (start, _) in code.match_indices("crate") {
+                    let before = code[..start].chars().next_back();
+                    let rest = &code[start + "crate".len()..];
+                    if before.is_some_and(word) || rest.starts_with(word) {
+                        continue;
+                    }
+                    // `pub(crate)`, a visibility, names no item of the CLI.
+                    if code[..start].ends_with("pub(") && rest.starts_with(')') {
+                        continue;
+                    }
+                    let allowed = if let Some(list) = rest.strip_prefix("::{") {
+                        list.split_once('}').is_some_and(|(names, _)| {
+                            names
+                                .split(',')
+                                .map(str::trim)
+                                .filter(|name| !name.is_empty())
+                                .all(|name| ITEMS.contains(&name))
+                        })
+                    } else if let Some(path) = rest.strip_prefix("::") {
+                        ITEMS.contains(&path.split(|c: char| !word(c)).next().unwrap_or_default())
+                    } else {
+                        false
+                    };
+                    if !allowed {
+                        fail(
+                            "names `crate` in a way this row does not allow: put a `use` of the \
+                             CLI's items on one line, and decide first whether a new item \
+                             prints, adding it to ITEMS only if it does not"
+                                .to_owned(),
+                        );
+                    }
+                }
+                // `super`: in init.rs the crate's root, and `super::super` in
+                // the files of init/.
+                for (start, _) in code.match_indices("super") {
+                    let before = code[..start].chars().next_back();
+                    let rest = &code[start + "super".len()..];
+                    if before.is_some_and(word) || rest.starts_with(word) {
+                        continue;
+                    }
+                    if main || rest.starts_with("::super") {
+                        fail(
+                            "names the crate's root by `super`: name it as `crate::` and an \
+                             allowed item"
+                                .to_owned(),
+                        );
+                    }
+                }
+                // `stdout` and `stderr`, as words.
+                for name in ["stdout", "stderr"] {
+                    for (start, _) in code.match_indices(name) {
+                        let before = code[..start].chars().next_back();
+                        let after = code[start + name.len()..].chars().next();
+                        if !before.is_some_and(word) && !after.is_some_and(word) {
+                            fail(format!("names `{name}`"));
+                        }
+                    }
+                }
+                if !main && code.contains("io::Write") {
+                    fail("names `io::Write` outside init.rs".to_owned());
+                }
+                // `write!` and `writeln!` into a plain local name; the name may
+                // stand on the next line.
+                for call in ["write!(", "writeln!("] {
+                    for (start, _) in code.match_indices(call) {
+                        let mut rest = code[start + call.len()..].trim();
+                        if rest.is_empty() {
+                            rest = lines.get(number + 1).map_or("", |next| next.trim());
+                        }
+                        let target = rest.split(',').next().unwrap_or_default().trim();
+                        let plain = target
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+                            && target.chars().all(word);
+                        if !plain {
+                            fail(format!(
+                                "`{call}` writes into `{target}`, not a plain local name"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "init prints around its printer:\n{}",
+            found.join("\n")
+        );
+    }
+
     /// `init --help` with its lines joined, as a reader takes it.
     fn init_help() -> String {
         crate::INIT_HELP
@@ -3085,6 +3386,57 @@ mod tests {
         );
     }
 
+    /// CON-002: a name is claimed in a few tries however many names share
+    /// its base or the stem a suffix cuts it to (the architect's 6561566842
+    /// and 6562002589). Two shapes, for server names and for secret names:
+    /// one base used n times, and n bases of 64 characters that differ in
+    /// their last characters, each used twice. For n, 2n and 4n claims, the
+    /// tries made are at most 2.2 and 4.4 times the first. Counted, not
+    /// timed.
+    #[test]
+    fn con_002_a_name_is_claimed_in_a_few_tries_however_many_share_its_base() {
+        fn tries(bases: &[String], uses: usize) -> f64 {
+            let mut names = Names::default();
+            for base in bases {
+                for _ in 0..uses {
+                    names.claim(base);
+                }
+            }
+            names.tries as f64
+        }
+        type Shape = fn(usize) -> (Vec<String>, usize);
+        let shapes: [(&str, Shape); 4] = [
+            ("server names, one base", |n| {
+                (vec![server_name("my server")], n)
+            }),
+            ("secret names, one base", |n| {
+                (vec![secret_base("srv", "TOKEN")], n)
+            }),
+            ("server names, bases of 64 characters", |n| {
+                let bases = (0..n)
+                    .map(|i| server_name(&format!("{}{i:05}", "a".repeat(59))))
+                    .collect();
+                (bases, 2)
+            }),
+            ("secret names, bases of 64 characters", |n| {
+                let bases = (0..n)
+                    .map(|i| secret_base(&"a".repeat(57), &format!("K{i:05}")))
+                    .collect();
+                (bases, 2)
+            }),
+        ];
+        for (what, shape) in shapes {
+            let count = |n: usize| {
+                let (bases, uses) = shape(n);
+                assert!(bases.iter().all(|base| base.len() <= MAX_NAME), "{what}");
+                tries(&bases, uses)
+            };
+            let (one, two, four) = (count(200), count(400), count(800));
+            assert!(two / one <= 2.2, "{what}: 2x: {two} tries of {one}");
+            assert!(four / one <= 4.4, "{what}: 4x: {four} tries of {one}");
+        }
+    }
+
     #[test]
     fn con_002_server_names_follow_the_rule_and_collisions_get_a_suffix() {
         let mut names = Names::default();
@@ -3109,6 +3461,42 @@ mod tests {
         assert!(SecretName::parse(&long).is_ok(), "{long}");
     }
 
+    /// CON-002: `${VAR}` references are expanded within the field's bound,
+    /// checked while the text is built: a field of thousands of references
+    /// to a long variable stops at 64 KiB, having taken from the
+    /// environment no more than the bound and one value, and the refusal
+    /// names the field and not the value.
+    #[test]
+    fn con_002_variables_stop_at_the_fields_bound_while_they_expand() {
+        let value = "v".repeat(1024);
+        let built = std::cell::Cell::new(0usize);
+        let lookup = |name: &str| {
+            (name == "LONG").then(|| {
+                built.set(built.get() + value.len());
+                value.clone()
+            })
+        };
+        let text = "${LONG}".repeat(5000);
+        let Err(failure) = expand_with(&text, "s", "args", &lookup) else {
+            panic!("past the bound, and not refused");
+        };
+        assert!(
+            built.get() <= MAX_TEXT + value.len(),
+            "{} bytes built before the refusal",
+            built.get()
+        );
+        assert!(
+            failure.message.contains("`args`") && failure.message.contains("64 KiB"),
+            "{}",
+            failure.message
+        );
+        assert!(
+            !failure.message.contains(&value[..64]),
+            "{}",
+            failure.message
+        );
+    }
+
     #[test]
     fn con_002_variables_expand_with_defaults_and_an_unset_one_stops() {
         let lookup = |name: &str| (name == "SET").then(|| "value".to_owned());
@@ -3119,7 +3507,8 @@ mod tests {
             expanded("$HOME ${not-a-name} ${open").as_deref(),
             Some("$HOME ${not-a-name} ${open")
         );
-        let Err(Failure { code, message }) = expand_with("${UNSET}", "shop", "env", &lookup) else {
+        let Err(Failure { code, message, .. }) = expand_with("${UNSET}", "shop", "env", &lookup)
+        else {
             panic!("an unset variable expanded");
         };
         assert!(
@@ -3209,7 +3598,7 @@ mod tests {
         let refused = |entry: Value| {
             let mut secrets = Names::default();
             match transport("s", "s", &entry, &mut secrets) {
-                Err(Failure { code, message }) => {
+                Err(Failure { code, message, .. }) => {
                     assert_eq!(code, codes::INVALID_SERVER, "{message}");
                     message
                 }

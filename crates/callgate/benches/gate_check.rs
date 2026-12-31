@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use callgate_gate::{Call, Decision, DecisionLog, Gate, LogError, Outcome, RunState};
+use callgate_gate::{Call, Decision, DecisionLog, Gate, InForce, LogError, Outcome, RunState};
 use callgate_policy::labels::{Kind, LabelRule, LabelUse, Labels, Origin};
 use callgate_policy::{Caller, Policy, Rule, Verdict};
 use criterion::{Criterion, criterion_group, criterion_main};
@@ -152,8 +152,10 @@ fn gate_check(c: &mut Criterion) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("a runtime");
-    let gate = Gate::new(policy(), Arc::new(Discard));
-    let gate_presets = Gate::new(policy_with_presets(), Arc::new(Discard));
+    let in_force = InForce::of(policy());
+    let gate = Gate::new(Arc::new(Discard));
+    let in_force_presets = InForce::of(policy_with_presets());
+    let gate_presets = Gate::new(Arc::new(Discard));
     let call = Call::new(
         "server7.get_issue",
         json!({"owner": "acme", "repo": "docs", "database": "dev"}),
@@ -164,7 +166,7 @@ fn gate_check(c: &mut Criterion) {
         .taint(["untrusted", "finance"]);
     let check_once = || async {
         let begun = Instant::now();
-        let outcome = gate.check(&call, &run).await;
+        let outcome = gate.check(&in_force, &call, &run).await;
         let took = begun.elapsed();
         assert!(
             matches!(outcome, Outcome::Allowed(_)),
@@ -174,7 +176,7 @@ fn gate_check(c: &mut Criterion) {
     };
     let check_presets_once = || async {
         let begun = Instant::now();
-        let outcome = gate_presets.check(&call, &run).await;
+        let outcome = gate_presets.check(&in_force_presets, &call, &run).await;
         let took = begun.elapsed();
         assert!(
             matches!(outcome, Outcome::Denied(_)),

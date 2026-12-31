@@ -22,6 +22,8 @@ futures-util = { workspace = true, features = ["alloc"] }
 # system, as output handles have.
 getrandom.workspace = true
 reqwest.workspace = true
+# Whether the machine has CA roots, when a client cannot be made (#475).
+rustls-native-certs.workspace = true
 sse-stream.workspace = true
 callgate-gate.workspace = true
 # Errors written for models (DX-002), rendered as tool results.

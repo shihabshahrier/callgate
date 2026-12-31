@@ -3710,7 +3710,8 @@ mod tests {
             JournalConfig::default(),
         ));
         let policy = callgate_policy::Policy::new(Vec::new()).expect("policy");
-        let gate = callgate_gate::Gate::new(policy, journal.clone());
+        let in_force = callgate_gate::InForce::of(policy);
+        let gate = callgate_gate::Gate::new(journal.clone());
         let dispatcher = Arc::new(callgate_mcp::Dispatcher::new(Vec::new()).expect("dispatcher"));
         let calls = crate::calls::Calls::new(
             dispatcher,
@@ -3729,7 +3730,8 @@ mod tests {
             ),
             // The schema work in this process: a unit test has no worker.
             Arc::new(callgate_schema::InProcess::new()),
-        );
+        )
+        .in_force(in_force);
         (calls, journal)
     }
 
@@ -4990,7 +4992,7 @@ mod tests {
                 callgate_mcp::Dispatcher::new(vec![callgate_mcp::ServerConfig::http("svc", url)]);
             let calls = Calls::new(
                 Arc::new(dispatcher.expect("dispatcher")),
-                callgate_gate::Gate::new(policy, journal.clone()),
+                callgate_gate::Gate::new(journal.clone()),
                 journal.clone(),
                 vec!["svc".to_owned()],
                 crate::calls::RunIds::new(Arc::new(crate::clock::SystemClock)).expect("run ids"),
@@ -5004,7 +5006,8 @@ mod tests {
                     .expect("the lock"),
                 ),
                 Arc::new(callgate_schema::InProcess::new()),
-            );
+            )
+            .in_force(callgate_gate::InForce::of(policy));
             let Ok(crate::listing::Lookup::Offered(tool, _)) = calls.lookup("svc", "refund").await
             else {
                 panic!("svc offers refund");

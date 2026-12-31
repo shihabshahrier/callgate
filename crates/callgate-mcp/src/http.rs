@@ -99,6 +99,9 @@ impl std::error::Error for NotAllowed {}
 #[derive(Clone)]
 pub(crate) struct BoundedHttp {
     client: reqwest::Client,
+    /// The client as it was made: without CA roots it reaches no `https://`
+    /// host (#475).
+    made: crate::roots::HttpClient,
     server: Arc<str>,
     oversized: Arc<Oversized>,
 }
@@ -115,15 +118,27 @@ impl BoundedHttp {
         lists: Option<Arc<ServerLists>>,
         refused: Arc<Refused>,
     ) -> Result<Self, reqwest::Error> {
-        let client = reqwest::Client::builder()
-            .pool_max_idle_per_host(0)
-            .redirect(same_origin_redirects(server.into(), lists, refused))
-            .build()?;
+        let made = crate::roots::HttpClient::build(|| {
+            reqwest::Client::builder()
+                .pool_max_idle_per_host(0)
+                .redirect(same_origin_redirects(
+                    server.into(),
+                    lists.clone(),
+                    Arc::clone(&refused),
+                ))
+        })?;
         Ok(Self {
-            client,
+            client: made.client().clone(),
+            made,
             server: server.into(),
             oversized,
         })
+    }
+
+    /// Why the server at `url` cannot be reached, when it needs CA roots and
+    /// the machine has none (#475).
+    pub(crate) fn no_roots_for(&self, url: &str) -> Option<&str> {
+        self.made.no_roots_for(url)
     }
 
     /// `body` over the bound, for `message`: an answer is recorded and

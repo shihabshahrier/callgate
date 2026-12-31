@@ -426,6 +426,12 @@ impl Policy {
     /// rule's patterns sorted. Two policies with the same rules, in any order,
     /// give the same text; any change to a rule changes it.
     pub fn canonical(&self) -> String {
+        self.canonical_json().to_string()
+    }
+
+    /// [`canonical`](Self::canonical) before it is written as text, for a
+    /// hash that covers more than the policy (GAT-009).
+    pub fn canonical_json(&self) -> Json {
         let rules: Vec<Json> = self
             .rules
             .iter()
@@ -443,7 +449,7 @@ impl Policy {
             })
             .collect();
         if self.budgets.is_empty() {
-            return Json::Array(rules).to_string();
+            return Json::Array(rules);
         }
         // Budgets decide calls too (step 5), so they are part of the hash;
         // a policy without them hashes as before.
@@ -452,7 +458,7 @@ impl Policy {
             .iter()
             .map(budgets::Budget::canonical)
             .collect();
-        serde_json::json!({"rules": rules, "budgets": budgets}).to_string()
+        serde_json::json!({"rules": rules, "budgets": budgets})
     }
 
     /// The policy with `budgets` (GAT-007), which must have unique ids.
