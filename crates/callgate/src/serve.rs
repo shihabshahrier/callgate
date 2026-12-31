@@ -261,6 +261,10 @@ pub(crate) struct Parts {
     /// stopped when these parts are dropped (R3 of the architect's read of
     /// #562): a start that fails after it listens leaves nothing listening.
     pub(crate) listener: Option<Aborting>,
+    /// The load of the catalog begun as `serve` starts (CON-001, #485),
+    /// when `[servers] load = "start"`: stopped before the servers, and when
+    /// these parts are dropped.
+    pub(crate) load: Option<Aborting>,
     /// The span exporter, stopped after the servers (JRN-006).
     pub(crate) telemetry: Telemetry,
     /// Observed types (TYP-004): every sample queued is stored before the
@@ -519,6 +523,11 @@ impl Service {
         }
         if let Some(listener) = &parts.listener {
             listener.abort();
+        }
+        // The load stops before the servers do: nothing it started is left,
+        // since the dispatcher stops every server it has (#469, #441).
+        if let Some(load) = &parts.load {
+            load.abort();
         }
         parts.dispatcher.shutdown().await;
         // Released only now (#383, criterion 3): the front end has stopped
@@ -959,12 +968,22 @@ pub(crate) async fn open(
     // Every mode's: a one-call run is a run task too (criterion 8 of #390),
     // passthrough's included.
     let run_tasks = Some(calls.run_tasks());
+    let calls = Arc::new(calls);
+    // CON-001 (#485): every server the config allows is started and listed
+    // now, at once, in the background; `initialize` and `tools/list` do not
+    // wait for it, and the first call that needs the catalog waits only for
+    // what is still loading.
+    let load = (loaded.server_load == crate::config::ServerLoad::Start).then(|| {
+        let calls = calls.clone();
+        Aborting::new(tokio::spawn(async move { calls.load().await }))
+    });
     Ok((
-        Arc::new(calls),
+        calls,
         Parts {
             dispatcher,
             journal,
             listener,
+            load,
             telemetry,
             observations,
             pending,

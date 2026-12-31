@@ -179,7 +179,7 @@ pub(crate) struct Listings {
     kept: Mutex<BTreeMap<Key, Kept>>,
     /// One listing of a server at a time: a listing and its keeping go
     /// together, so two cannot cross (#243 review).
-    listing: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    listing: HashMap<String, One>,
     /// Pending tools are written one at a time, each with the state kept
     /// when it runs, so the store ends as the last listing left it.
     recording: tokio::sync::Mutex<()>,
@@ -215,6 +215,28 @@ pub(crate) struct Listings {
     keeps: std::sync::atomic::AtomicU64,
 }
 
+/// A server's listing lock, and how many of its listings were kept
+/// (CON-001, #485): a request that waited while another listing of the
+/// server was kept, the load at `serve`'s start or another request's, uses
+/// that one while it is fresh, instead of listing the server again.
+#[derive(Clone)]
+struct One {
+    lock: Arc<tokio::sync::Mutex<()>>,
+    kept: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl One {
+    /// How many listings of the server were kept so far.
+    fn keeps(&self) -> u64 {
+        self.kept.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// One more listing of the server was kept.
+    fn kept_one(&self) {
+        self.kept.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -230,7 +252,13 @@ impl Listings {
     ) -> Self {
         let listing = servers
             .iter()
-            .map(|server| (server.clone(), Arc::new(tokio::sync::Mutex::new(()))))
+            .map(|server| {
+                let one = One {
+                    lock: Arc::new(tokio::sync::Mutex::new(())),
+                    kept: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                };
+                (server.clone(), one)
+            })
             .collect();
         Self {
             dispatcher,
@@ -535,18 +563,41 @@ impl Listings {
     /// kept: it is not served (criterion 7 on #225).
     async fn relist(&self, principal: &str, server: &str) -> Result<Kept, DispatchError> {
         let one = self.listing.get(server).cloned();
-        let _one = match &one {
-            Some(one) => Some(one.lock().await),
+        let before = one.as_ref().map(One::keeps);
+        let _held = match &one {
+            Some(one) => Some(one.lock.lock().await),
             None => None,
         };
+        // Kept while this request waited (CON-001): used while fresh.
+        if let (Some(one), Some(before)) = (&one, before)
+            && one.keeps() != before
+            && let Some(kept) = self.fresh_kept(principal, server)
+        {
+            return Ok(kept);
+        }
         let started = self.now_ms().unwrap_or(0);
         match self.dispatcher.listing(server).await {
-            Ok(listed) => Ok(self.kept_listing(principal, server, listed, started).await),
+            Ok(listed) => {
+                let kept = self.kept_listing(principal, server, listed, started).await;
+                if let Some(one) = &one {
+                    one.kept_one();
+                }
+                Ok(kept)
+            }
             Err(error) => {
                 self.forget(principal, server);
                 Err(error)
             }
         }
+    }
+
+    /// `server`'s listing kept for `principal`, while it is fresh.
+    fn fresh_kept(&self, principal: &str, server: &str) -> Option<Kept> {
+        let now = self.now_ms();
+        lock(&self.kept)
+            .get(&(principal.to_owned(), server.to_owned()))
+            .filter(|entry| self.fresh(server, entry, now))
+            .cloned()
     }
 
     /// Keeps `listed`, listed for `principal` at `started`, with the
@@ -610,7 +661,7 @@ impl Listings {
     /// ruling 2 on #225). A server whose listing fails is left out.
     pub(crate) async fn current(&self) -> Vec<(String, Result<Vec<Tool>, DispatchError>)> {
         self.refresh().await;
-        self.snapshot(LOCAL_USER)
+        self.snapshot(LOCAL_USER, false)
             .await
             .into_iter()
             .map(|(server, kept)| (server, kept.map(|k| offered(k.tools, &k.quarantined))))
@@ -619,8 +670,13 @@ impl Listings {
 
     /// Each server's listing for `principal`, in config order: kept while
     /// fresh, else listed now, all at once; a server whose listing failed
-    /// is an error.
-    async fn snapshot(&self, principal: &str) -> Vec<(String, Result<Kept, DispatchError>)> {
+    /// is an error. `quiet`: a failure is logged at `debug` only (the load
+    /// at `serve`'s start, CON-001).
+    async fn snapshot(
+        &self,
+        principal: &str,
+        quiet: bool,
+    ) -> Vec<(String, Result<Kept, DispatchError>)> {
         let now = self.now_ms();
         let mut fresh = BTreeMap::new();
         let mut stale = Vec::new();
@@ -635,8 +691,11 @@ impl Listings {
                 }
             }
         }
-        let mut listed: HashMap<String, Result<Kept, DispatchError>> =
-            self.listed(principal, &stale).await.into_iter().collect();
+        let mut listed: HashMap<String, Result<Kept, DispatchError>> = self
+            .listed_as(principal, &stale, quiet)
+            .await
+            .into_iter()
+            .collect();
         self.servers
             .iter()
             .filter_map(|server| {
@@ -651,28 +710,56 @@ impl Listings {
 
     /// `servers` listed now for `principal`, all at once, and kept, in the
     /// order given. One that could not be listed is an error, and its kept
-    /// listing is dropped.
+    /// listing is dropped. A server whose listing another request kept while
+    /// this one waited for it takes that listing, while fresh (CON-001).
     async fn listed(
         &self,
         principal: &str,
         servers: &[String],
+    ) -> Vec<(String, Result<Kept, DispatchError>)> {
+        self.listed_as(principal, servers, false).await
+    }
+
+    /// [`listed`](Self::listed); `quiet`: a failure is logged at `debug`
+    /// only (the load at `serve`'s start).
+    async fn listed_as(
+        &self,
+        principal: &str,
+        servers: &[String],
+        quiet: bool,
     ) -> Vec<(String, Result<Kept, DispatchError>)> {
         let mut listing = JoinSet::new();
         for server in servers {
             let dispatcher = self.dispatcher.clone();
             let server = server.clone();
             let one = self.listing.get(&server).cloned();
+            let before = one.as_ref().map(One::keeps);
             let clock = self.clock.clone();
             listing.spawn(async move {
                 // Held until this listing is kept: one listing of a server
                 // at a time.
-                let held = match one {
-                    Some(one) => Some(one.lock_owned().await),
+                let held = match &one {
+                    Some(one) => Some(one.lock.clone().lock_owned().await),
                     None => None,
                 };
+                // Kept while this waited: taken below, while fresh.
+                if let (Some(one), Some(before)) = (&one, before)
+                    && one.keeps() != before
+                {
+                    return (server, None, 0, held);
+                }
                 let started = crate::clock::unix_ms(clock.now().unwrap_or(std::time::UNIX_EPOCH));
-                let tools = dispatcher.listing(&server).await;
-                (server, tools, u64::try_from(started).unwrap_or(0), held)
+                let tools = if quiet {
+                    callgate_mcp::quietly(dispatcher.listing(&server)).await
+                } else {
+                    dispatcher.listing(&server).await
+                };
+                (
+                    server,
+                    Some(tools),
+                    u64::try_from(started).unwrap_or(0),
+                    held,
+                )
             });
         }
         // Every warning here that leaves a server's tools out, its whole
@@ -690,14 +777,45 @@ impl Listings {
             let Ok((server, tools, started, held)) = joined else {
                 continue;
             };
+            let one = self.listing.get(&server);
+            let (tools, started) = match tools {
+                Some(tools) => (tools, started),
+                None => match self.fresh_kept(principal, &server) {
+                    Some(kept) => {
+                        drop(held);
+                        outcomes.insert(server, Ok(kept));
+                        continue;
+                    }
+                    // Kept meanwhile, but not fresh any more (`ttlMs: 0`, or
+                    // it expired): listed now, still under the guard.
+                    None => {
+                        let started = self.now_ms().unwrap_or(0);
+                        (self.dispatcher.listing(&server).await, started)
+                    }
+                },
+            };
             let outcome = match tools {
-                Ok(listed) => Ok(self.kept_listing(principal, &server, listed, started).await),
+                Ok(listed) => {
+                    let kept = self.kept_listing(principal, &server, listed, started).await;
+                    if let Some(one) = one {
+                        one.kept_one();
+                    }
+                    Ok(kept)
+                }
                 Err(error) => {
-                    tracing::warn!(
-                        server = %server,
-                        error = %error,
-                        "the server's tools could not be listed; they are left out",
-                    );
+                    if quiet {
+                        tracing::debug!(
+                            server = %server,
+                            error = %error,
+                            "the server's tools could not be listed at the load; they are left out",
+                        );
+                    } else {
+                        tracing::warn!(
+                            server = %server,
+                            error = %error,
+                            "the server's tools could not be listed; they are left out",
+                        );
+                    }
                     self.forget(principal, &server);
                     Err(error)
                 }
@@ -795,6 +913,20 @@ impl Listings {
     /// loaded secret (CRD-003). Servers whose listing is out of date, or
     /// not listed yet, are listed first.
     pub(crate) async fn catalog(&self) -> Arc<Catalog> {
+        self.catalog_quietly(false).await
+    }
+
+    /// Begins `serve`'s catalog as it starts (CON-001, #485): every server
+    /// listed at once and kept, and the catalog built, so the first call
+    /// that needs it waits only for what is still loading. A server that
+    /// fails here is logged at `debug` only, and is tried again by the first
+    /// call that needs it, which reports it.
+    pub(crate) async fn load(&self) {
+        let _ = self.catalog_quietly(true).await;
+    }
+
+    /// [`catalog`](Self::catalog); `quiet`: a failure is logged at `debug`.
+    async fn catalog_quietly(&self, quiet: bool) -> Arc<Catalog> {
         self.refresh().await;
         let generation = self.secrets.generation();
         let now = self.now_ms();
@@ -812,7 +944,7 @@ impl Listings {
             return catalog;
         }
         let listed: Vec<(String, Kept)> = self
-            .snapshot(LOCAL_USER)
+            .snapshot(LOCAL_USER, quiet)
             .await
             .into_iter()
             .filter_map(|(server, kept)| Some((server, kept.ok()?)))
@@ -885,7 +1017,7 @@ impl Listings {
     pub(crate) async fn script_tools_named(&self) -> ScriptTools {
         self.refresh().await;
         let listed: BTreeMap<String, Kept> = self
-            .snapshot(LOCAL_USER)
+            .snapshot(LOCAL_USER, false)
             .await
             .into_iter()
             .filter_map(|(server, kept)| Some((server, kept.ok()?)))

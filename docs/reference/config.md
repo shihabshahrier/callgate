@@ -63,6 +63,7 @@ Which configured servers may start (CON-006; rulings on #226). Use it to exclude
 |---|---|---|---|---|
 | `allow` | array of entries | none | each `{ name = "<glob>" }`, `{ command = "<absolute path>" }` or `{ url = "<url>" }` | With an allow list, a server no entry matches is excluded. Without one, every server not denied is allowed. |
 | `deny` | array of entries | `[]` | the same | A server any entry matches is excluded, even when an allow entry matches too. |
+| `load` | string | `"start"` | `"start"`, `"first_use"` | When `serve` starts and lists its servers (CON-001). `start`: every server the lists allow, all at once, in the background as `serve` starts; `initialize` and `tools/list` do not wait for it, and the first call that needs a server waits only for what is still loading. A server that fails at the load is logged at `debug` and reported at the first call that needs it. It costs every allowed server's start at `serve`'s start, and its secrets resolved then. `first_use`: a server starts at the first call that needs it, as before. |
 
 ```toml
 [servers]

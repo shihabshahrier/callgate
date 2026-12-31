@@ -29,7 +29,7 @@ mod stderr;
 #[doc(hidden)]
 pub mod test_hooks;
 
-pub use connection::{Health, INHERITED_ENV, Revision};
+pub use connection::{Health, INHERITED_ENV, Revision, quietly};
 pub use dispatcher::{
     Answer, Dispatcher, Listed, NOT_PASSED_ON, Page, TtlHint, inheritable, page_of,
 };
