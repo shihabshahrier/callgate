@@ -62,6 +62,13 @@ pub(crate) enum Ended {
 /// redacted, as for a refused key.
 pub(crate) const HEAD_BYTES: usize = 1_024;
 
+/// The methods of the requests whose answers the dispatcher waits for
+/// through [`Oversized::answered`] (`list_page`, `call_once`,
+/// `call_followed`): a line callgate cannot read that answers one ends it
+/// (#453). An answer to another (`initialize`, `ping`) is counted, and its
+/// request ends at its `timeout`.
+const WAITED: [&str; 2] = ["tools/call", "tools/list"];
+
 /// The ids of requests the transport ended on one connection (answers over
 /// the bound, and POSTs whose redirect `[servers]` refused), each with why,
 /// and the requests waiting for theirs.
@@ -74,6 +81,13 @@ pub(crate) struct Oversized {
     empty_scopes: Mutex<VecDeque<RequestId>>,
     /// How many waits there are for each id.
     waiting: Mutex<HashMap<RequestId, usize>>,
+    /// The requests callgate's transport took to send whose answers the
+    /// dispatcher waits for ([`WAITED`]), from before their first byte is
+    /// written until their wait ends, their send fails or their answer
+    /// comes (#453; point 1 of the architect's 8245698866 on #782): a line
+    /// callgate cannot read that names one ends it, though its wait has not
+    /// begun. At most [`KEPT`], oldest dropped.
+    open: Mutex<VecDeque<RequestId>>,
     /// Whether a refused message was logged for this connection already:
     /// it is logged once (#336).
     logged_repeat: AtomicBool,
@@ -149,17 +163,70 @@ impl Oversized {
         waited
     }
 
-    /// Ends request `id` for `why` only when a request waits for it, and
-    /// says whether one did (#453): a line that is ended for no request is
-    /// counted instead, never both. The wait's count is held while the end
-    /// is recorded, so a request that stops waiting in between still finds
-    /// it, or no request does and the line is counted.
+    /// The request `message` is, as callgate's transport takes it to send,
+    /// before any byte of it is written (#453): one whose answer the
+    /// dispatcher waits for ([`WAITED`]) is open from now until it ends, and
+    /// its id is returned. Its wait begins only once rmcp has sent it, so a
+    /// line that answers it before then still finds it.
+    pub(crate) fn sending(&self, message: &rmcp::model::ClientJsonRpcMessage) -> Option<RequestId> {
+        let rmcp::model::JsonRpcMessage::Request(request) = message else {
+            return None;
+        };
+        let method = request.request.method();
+        if !WAITED.contains(&method) {
+            return None;
+        }
+        let mut open = self.open.lock().unwrap_or_else(|p| p.into_inner());
+        if !open.contains(&request.id) {
+            if open.len() == KEPT {
+                open.pop_front();
+            }
+            open.push_back(request.id.clone());
+        }
+        Some(request.id.clone())
+    }
+
+    /// Request `id`'s send failed: it is no longer open.
+    pub(crate) fn not_sent(&self, id: &RequestId) {
+        self.close(id);
+    }
+
+    /// The answer `message` came through rmcp: its request is no longer
+    /// open.
+    pub(crate) fn received(&self, message: &rmcp::service::RxJsonRpcMessage<rmcp::RoleClient>) {
+        match message {
+            rmcp::model::JsonRpcMessage::Response(response) => self.close(&response.id),
+            rmcp::model::JsonRpcMessage::Error(rmcp::model::JsonRpcError {
+                id: Some(id), ..
+            }) => {
+                self.close(id);
+            }
+            _ => {}
+        }
+    }
+
+    fn close(&self, id: &RequestId) {
+        let mut open = self.open.lock().unwrap_or_else(|p| p.into_inner());
+        open.retain(|open| open != id);
+    }
+
+    /// Ends request `id` for `why` only when it is open or waits, and says
+    /// whether it was (#453): a line that is ended for no request is counted
+    /// instead, never both. The waits are held while the end is recorded,
+    /// so a request that stops waiting in between still finds it, or no
+    /// request does and the line is counted.
     fn end_if_waiting(&self, id: RequestId, why: Ended) -> bool {
         {
             let waiting = self.waiting.lock().unwrap_or_else(|p| p.into_inner());
-            if !waiting.contains_key(&id) {
+            let mut open = self.open.lock().unwrap_or_else(|p| p.into_inner());
+            let at = open.iter().position(|open| *open == id);
+            if !waiting.contains_key(&id) && at.is_none() {
                 return false;
             }
+            if let Some(at) = at {
+                open.remove(at);
+            }
+            drop(open);
             let mut ids = self.ids.lock().unwrap_or_else(|p| p.into_inner());
             if ids.len() == KEPT {
                 ids.pop_front();
@@ -293,6 +360,13 @@ impl Drop for Waiting<'_> {
             *count -= 1;
             if *count == 0 {
                 waiting.remove(&self.id);
+                // Its last wait ended: so did the request (#453).
+                let mut open = self
+                    .oversized
+                    .open
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                open.retain(|open| *open != self.id);
             }
         }
     }
@@ -475,6 +549,29 @@ impl<T> CheckedAfterParse<T> {
     }
 }
 
+/// Sends `item` with `send`, a transport's, the request it is open on
+/// `oversized` first ([`Oversized::sending`]), and no longer open if the
+/// send fails (#453).
+pub(crate) fn sent_through<F, E>(
+    oversized: &Arc<Oversized>,
+    item: rmcp::service::TxJsonRpcMessage<rmcp::RoleClient>,
+    send: impl FnOnce(rmcp::service::TxJsonRpcMessage<rmcp::RoleClient>) -> F,
+) -> impl Future<Output = Result<(), E>> + Send + 'static
+where
+    F: Future<Output = Result<(), E>> + Send + 'static,
+{
+    let open = oversized.sending(&item);
+    let oversized = Arc::clone(oversized);
+    let sending = send(item);
+    async move {
+        let sent = sending.await;
+        if let (Err(_), Some(id)) = (&sent, &open) {
+            oversized.not_sent(id);
+        }
+        sent
+    }
+}
+
 /// The transport goes when the connection ends: the lines of its SSE
 /// streams callgate could not read are counted in the log (#453).
 impl<T> Drop for CheckedAfterParse<T> {
@@ -488,16 +585,19 @@ impl<T: rmcp::transport::Transport<rmcp::RoleClient>> rmcp::transport::Transport
 {
     type Error = T::Error;
 
+    /// A request is open to the reader of its answers before any byte of
+    /// it is sent (#453; [`Oversized::sending`]).
     fn send(
         &mut self,
         item: rmcp::service::TxJsonRpcMessage<rmcp::RoleClient>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
-        self.inner.send(item)
+        sent_through(&self.oversized, item, |item| self.inner.send(item))
     }
 
     async fn receive(&mut self) -> Option<rmcp::service::RxJsonRpcMessage<rmcp::RoleClient>> {
         loop {
             let message = self.inner.receive().await?;
+            self.oversized.received(&message);
             if !refused_after_parse(&self.server, &self.oversized, &message) {
                 return Some(message);
             }
@@ -689,6 +789,15 @@ impl LineScan {
         self.syntax.byte(byte)
     }
 
+    /// The stream ended inside a line: what the line was, when callgate
+    /// could not read it (#453; point 4 of the architect's 8245698866 on
+    /// #782), as at its `\n`. rmcp reads nothing of a line its stream ends
+    /// in, so nothing passes on.
+    pub(crate) fn end_of_stream(&mut self) -> Option<Seen> {
+        let (_, seen) = self.end_line();
+        seen.filter(|seen| matches!(seen, Seen::Unreadable { .. }))
+    }
+
     /// The line's `\n`: what passes on, and what the line was.
     fn end_line(&mut self) -> (Option<u8>, Option<Seen>) {
         // rmcp ends a message at every `\n`, inside a string or not.
@@ -762,10 +871,15 @@ impl<R: AsyncRead + Unpin> AsyncRead for Lines<R> {
         let this = &mut *self;
         let start = buf.filled().len();
         loop {
+            let room = buf.remaining() > 0;
             ready!(Pin::new(&mut this.inner).poll_read(cx, buf))?;
             let read = buf.filled().len() - start;
             if read == 0 {
-                // The end of the stream.
+                // The end of the stream: a line begun in it is accounted
+                // for (#453).
+                if room && let Some(seen) = this.scan.end_of_stream() {
+                    handle(&this.server, &this.oversized, seen);
+                }
                 return Poll::Ready(Ok(()));
             }
             // Each byte read passes on as at most one byte, so the bytes
@@ -837,6 +951,9 @@ pub fn scan_lines(bytes: &[u8], bound: usize) -> ScannedLines {
         if byte == b'\n' {
             line += 1;
         }
+    }
+    if let Some(Seen::Unreadable { id, .. }) = scan.end_of_stream() {
+        scanned.unreadable.push((line, id));
     }
     scanned
 }
@@ -1947,12 +2064,24 @@ mod tests {
     #[tokio::test]
     async fn tru_002_an_unreadable_answer_read_before_its_request_waits_ends_it() {
         let oversized = Arc::new(Oversized::default());
-        assert_eq!(oversized.sending(&request(5, "tools/call")), Some(RequestId::Number(5)));
-        assert_eq!(oversized.sending(&request(6, "tools/list")), Some(RequestId::Number(6)));
-        assert_eq!(oversized.sending(&request(7, "tools/call")), Some(RequestId::Number(7)));
+        assert_eq!(
+            oversized.sending(&request(5, "tools/call")),
+            Some(RequestId::Number(5))
+        );
+        assert_eq!(
+            oversized.sending(&request(6, "tools/list")),
+            Some(RequestId::Number(6))
+        );
+        assert_eq!(
+            oversized.sending(&request(7, "tools/call")),
+            Some(RequestId::Number(7))
+        );
         oversized.not_sent(&RequestId::Number(7));
         assert_eq!(oversized.sending(&request(0, "initialize")), None);
-        assert_eq!(oversized.sending(&request(8, "tools/call")), Some(RequestId::Number(8)));
+        assert_eq!(
+            oversized.sending(&request(8, "tools/call")),
+            Some(RequestId::Number(8))
+        );
         // Request 8's wait begins and ends before its answer comes.
         {
             let wait = oversized.answered(&RequestId::Number(8));
@@ -1979,7 +2108,11 @@ mod tests {
         // Ids 9 (never sent), 7 (its send failed), 0 (`initialize`), 8 (its
         // wait ended), and the log line.
         assert_eq!(oversized.unreadable_lines(), 5);
-        assert!(oversized.recorded().is_empty(), "{:?}", oversized.recorded());
+        assert!(
+            oversized.recorded().is_empty(),
+            "{:?}",
+            oversized.recorded()
+        );
     }
 
     /// #453, point 4 of the architect's 8245698866 on #782: a line begun and
@@ -1990,12 +2123,20 @@ mod tests {
     #[tokio::test]
     async fn tru_002_a_line_begun_and_not_ended_at_the_streams_end_is_accounted() {
         let oversized = Arc::new(Oversized::default());
-        read_through(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\nsvc: exiting", &oversized).await;
+        read_through(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\nsvc: exiting",
+            &oversized,
+        )
+        .await;
         assert_eq!(oversized.unreadable_lines(), 1);
         assert!(oversized.warned_unreadable());
         let oversized = Arc::new(Oversized::default());
         oversized.sending(&request(3, "tools/call"));
-        read_through(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[", &oversized).await;
+        read_through(
+            b"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[",
+            &oversized,
+        )
+        .await;
         assert_eq!(oversized.unreadable_lines(), 0);
         assert_eq!(oversized.recorded(), [RequestId::Number(3)]);
         let oversized = Arc::new(Oversized::default());

@@ -20,6 +20,18 @@
 //! (a BOM before the first field, for one) are a bypass by construction (F1
 //! of the architect's review of #339). An event over the bound is never
 //! scanned, so the scan's memory stays within the bound (F2).
+//!
+//! rmcp drops a message event whose data serde_json cannot parse with a
+//! `debug` line only (its issue #938), and `sse-stream` ends the stream at
+//! a byte that is not UTF-8, so the request such an event answered waited
+//! out its timeout (#453). Such an event is never passed on. It is
+//! accounted for as a stdio line callgate cannot read is: it ends the
+//! request that waits for the `id` read whole before the byte that broke
+//! its data, with no `method` before it, and that request gets an error in
+//! its place; otherwise it is counted for the connection. An event with no
+//! data, or white space alone (a priming event), is no message. Data is
+//! judged as `sse-stream` reads it; bytes it cannot read are judged as this
+//! splitter read their `data` lines.
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -30,8 +42,9 @@ use bytes::Bytes;
 use futures_util::Stream;
 use rmcp::model::{ErrorData, RequestId, ServerJsonRpcMessage};
 
-use crate::line::{Message, Oversized, Seen, handle};
+use crate::line::{HEAD_BYTES, Message, Oversized, Seen, handle};
 use crate::listing::MAX_MESSAGE_BYTES;
+use crate::syntax::Syntax;
 
 /// What the error for an answer over the bound says, in its place.
 pub(crate) const TOO_LARGE: &str = "callgate dropped the answer: it is over the 16 MiB bound on \
@@ -48,12 +61,62 @@ pub(crate) fn refused(id: RequestId) -> ServerJsonRpcMessage {
     ServerJsonRpcMessage::error(ErrorData::internal_error(REFUSED, None), Some(id))
 }
 
-/// The refusal of the first message `sse-stream` reads from `bytes`, the
-/// bytes of whole events about to be passed on, and the id of the answer
-/// it is, if it is one. `first`: they are the first bytes of the response,
+/// What a request gets in place of an answer callgate could not read
+/// (#453); the request's own error says so ([`crate::DispatchError`]).
+pub(crate) const UNREADABLE: &str = "callgate dropped the answer: it is not JSON, is cut short, \
+                                     or holds a byte that is not UTF-8";
+
+/// The answer to request `id` callgate could not read, as an error rmcp
+/// reads for it, so rmcp lets the request go.
+pub(crate) fn unreadable(id: RequestId) -> ServerJsonRpcMessage {
+    ServerJsonRpcMessage::error(ErrorData::internal_error(UNREADABLE, None), Some(id))
+}
+
+/// What the first message `sse-stream` reads from an event's bytes is, when
+/// it is not passed on as it came.
+#[derive(Debug)]
+enum Verdict {
+    /// Refused before rmcp reads it (#336), with the id of the answer it
+    /// is, if it is one.
+    Refused(crate::keys::Refusal, Option<RequestId>),
+    /// A message event whose data is not JSON (#453): the id of the answer
+    /// read whole before the byte that broke it, the data's length, and its
+    /// first bytes.
+    Unreadable {
+        id: Option<RequestId>,
+        bytes: usize,
+        head: Vec<u8>,
+    },
+    /// Bytes `sse-stream` cannot read: a byte that is not UTF-8.
+    NotRead,
+}
+
+/// Where `data`, a message event's data as `sse-stream` reads it, stops
+/// being JSON as serde_json reads it (#453): `None` when it is JSON, or
+/// white space alone; otherwise the index of the byte that broke it (its
+/// length when it is cut short) and the id of the answer read whole before
+/// that byte, with no `method` before it. rmcp drops no BOM from an event's
+/// data.
+fn unreadable_data(data: &[u8]) -> Option<(usize, Option<RequestId>)> {
+    let mut syntax = Syntax::new();
+    let mut message = Message::default();
+    for (at, &byte) in data.iter().enumerate() {
+        if !syntax.byte(byte) {
+            return Some((at, message.answer().cloned()));
+        }
+        message.byte(byte);
+    }
+    (!syntax.whole() && !syntax.blank()).then(|| (data.len(), message.answer().cloned()))
+}
+
+/// What the first message `sse-stream` reads from `bytes`, the bytes of
+/// whole events about to be passed on, is when it is not passed on as it
+/// came ([`Verdict`]). `first`: they are the first bytes of the response,
 /// whose first line `sse-stream` reads after a BOM; else a leading empty
 /// line stands for the lines before them, so it reads them as rmcp will.
-fn refusal_in(bytes: &Bytes, first: bool) -> Option<(crate::keys::Refusal, Option<RequestId>)> {
+/// A refusal found at the byte that breaks the data (its nesting, which
+/// breaks both) is the refusal, as on stdio.
+fn verdict_in(bytes: &Bytes, first: bool) -> Option<Verdict> {
     use futures_util::{FutureExt as _, StreamExt as _};
     let before = if first { "" } else { "\n" };
     let chunks = futures_util::stream::iter([
@@ -62,20 +125,38 @@ fn refusal_in(bytes: &Bytes, first: bool) -> Option<(crate::keys::Refusal, Optio
     ]);
     let mut events = sse_stream::SseStream::from_bytes_stream(chunks);
     // The chunks are all here: every event is ready at once.
-    while let Some(Some(Ok(event))) = events.next().now_or_never() {
+    loop {
+        let event = match events.next().now_or_never() {
+            Some(Some(Ok(event))) => event,
+            Some(Some(Err(_))) => return Some(Verdict::NotRead),
+            _ => return None,
+        };
         let Some(data) = event.data else {
             continue;
         };
+        let data = data.as_bytes();
+        // rmcp reads the data of a message event only.
+        let message = matches!(event.event.as_deref(), None | Some("" | "message"));
+        let unreadable = message.then(|| unreadable_data(data)).flatten();
+        let scanned = unreadable
+            .as_ref()
+            .map_or(data.len(), |(at, _)| at.saturating_add(1).min(data.len()));
         let mut scan = crate::keys::KeyScan::new();
-        for &byte in data.as_bytes() {
+        for &byte in &data[..scanned] {
             scan.byte(byte);
         }
         if let Some(refusal) = scan.refused().cloned() {
             let id = (!scan.has_method()).then(|| scan.top_level_id()).flatten();
-            return Some((refusal, id));
+            return Some(Verdict::Refused(refusal, id));
+        }
+        if let Some((_, id)) = unreadable {
+            return Some(Verdict::Unreadable {
+                id,
+                bytes: data.len(),
+                head: data[..data.len().min(HEAD_BYTES)].to_vec(),
+            });
         }
     }
-    None
 }
 
 /// The answer to request `id` over the bound, as an error rmcp reads for
@@ -125,6 +206,11 @@ pub(crate) struct Events {
     over: bool,
     /// The event's data, scanned.
     message: Message,
+    /// The event's data, checked as JSON as this splitter reads it (#453),
+    /// and the id of the answer read whole before the byte that broke it,
+    /// once one did: for bytes `sse-stream` cannot read.
+    syntax: Syntax,
+    broken: Option<Option<RequestId>>,
     data_lines: usize,
     /// Whether bytes of this response were passed on already: `sse-stream`
     /// drops a BOM only before the first line it reads.
@@ -154,6 +240,8 @@ impl Events {
             previous_cr: false,
             over: false,
             message: Message::default(),
+            syntax: Syntax::new(),
+            broken: None,
             data_lines: 0,
             passed: false,
             answered: None,
@@ -170,27 +258,52 @@ impl Events {
 
     /// The response ended: an event it left unfinished is passed on as it
     /// is, for the SSE parser to treat as it does, once what that parser
-    /// reads of it is scanned.
+    /// reads of it is scanned. One whose data, as this splitter read it, is
+    /// not JSON is accounted for as an event callgate cannot read (#453),
+    /// as a stdio line the stream ends in is: the SSE parser drops it, as
+    /// SSE drops an event its stream ends in.
     pub(crate) fn finish(&mut self, out: &mut VecDeque<Bytes>) {
-        if !self.over && !self.event.is_empty() {
-            let event = std::mem::take(&mut self.event);
-            self.pass(event, out);
+        if self.over || self.event.is_empty() {
+            return;
+        }
+        let event = std::mem::take(&mut self.event);
+        let broken = self.broken.clone().or_else(|| {
+            (self.data_lines > 0 && !self.syntax.whole() && !self.syntax.blank())
+                .then(|| self.message.answer().cloned())
+        });
+        match broken {
+            Some(id) => {
+                let head = event[..event.len().min(HEAD_BYTES)].to_vec();
+                self.unreadable(id, event.len(), head, out);
+            }
+            None => self.pass(event, out),
         }
     }
 
     /// Passes `event`, whole events' bytes, on, unless what `sse-stream`
-    /// reads of them is refused (#336; F1 of the review of #339): then an
-    /// answer's request gets an error in its place, and anything else is
-    /// dropped.
+    /// reads of them is refused (#336; F1 of the review of #339) or cannot
+    /// be read (#453): then an answer's request gets an error in its place,
+    /// and anything else is dropped, and counted when it could not be read.
     fn pass(&mut self, event: Vec<u8>, out: &mut VecDeque<Bytes>) {
         let first = !self.passed;
         let event = Bytes::from(event);
-        match refusal_in(&event, first) {
+        match verdict_in(&event, first) {
             None => {
                 self.passed = true;
                 out.push_back(event);
             }
-            Some((refusal, id)) => {
+            Some(Verdict::Unreadable { id, bytes, head }) => self.unreadable(id, bytes, head, out),
+            Some(Verdict::NotRead) => {
+                // Judged as this splitter read the event's data: up to the
+                // byte that broke it, or whole.
+                let id = self
+                    .broken
+                    .clone()
+                    .unwrap_or_else(|| self.message.answer().cloned());
+                let head = event[..event.len().min(HEAD_BYTES)].to_vec();
+                self.unreadable(id, event.len(), head, out);
+            }
+            Some(Verdict::Refused(refusal, id)) => {
                 handle(
                     &self.server,
                     &self.oversized,
@@ -207,6 +320,48 @@ impl Events {
                 }
             }
         }
+    }
+
+    /// An event callgate could not read (#453), of `bytes` bytes starting
+    /// with `head`: it ends the request that waits for `id`, which gets an
+    /// error in its place, or it is counted.
+    fn unreadable(
+        &mut self,
+        id: Option<RequestId>,
+        bytes: usize,
+        head: Vec<u8>,
+        out: &mut VecDeque<Bytes>,
+    ) {
+        let ended = id
+            .clone()
+            .is_some_and(|id| handle(&self.server, &self.oversized, Seen::UnreadableAnswer(id)));
+        match id.filter(|_| ended) {
+            Some(id) => {
+                let error =
+                    serde_json::to_string(&unreadable(id)).unwrap_or_else(|_| String::from("{}"));
+                self.passed = true;
+                out.push_back(Bytes::from(format!("data: {error}\n\n")));
+            }
+            None => {
+                handle(
+                    &self.server,
+                    &self.oversized,
+                    Seen::Unreadable {
+                        id: None,
+                        bytes,
+                        head,
+                    },
+                );
+            }
+        }
+    }
+
+    /// One byte of an event's data, as the SSE parser joins its lines.
+    fn data_byte(&mut self, byte: u8) {
+        if self.broken.is_none() && !self.syntax.byte(byte) {
+            self.broken = Some(self.message.answer().cloned());
+        }
+        self.message.byte(byte);
     }
 
     fn byte(&mut self, byte: u8, out: &mut VecDeque<Bytes>) {
@@ -252,8 +407,9 @@ impl Events {
                 None
             }
             Field::Data { first } => {
+                // A single space at the value's start is not part of it.
                 if !std::mem::take(first) || byte != b' ' {
-                    self.message.byte(byte);
+                    self.data_byte(byte);
                 }
                 None
             }
@@ -273,7 +429,7 @@ impl Events {
     /// `\n`.
     fn data_line(&mut self) {
         if self.data_lines > 0 {
-            self.message.byte(b'\n');
+            self.data_byte(b'\n');
         }
         self.data_lines = self.data_lines.saturating_add(1);
     }
@@ -357,6 +513,8 @@ impl Events {
         self.retained = 0;
         self.over = false;
         self.message = Message::default();
+        self.syntax = Syntax::new();
+        self.broken = None;
         self.data_lines = 0;
         self.answered = None;
     }
@@ -649,7 +807,10 @@ mod tests {
                 ([id], 0) if Some(id) == sent.map(RequestId::Number).as_ref() => {
                     let error = serde_json::to_string(&unreadable(id.clone())).expect("JSON");
                     if passed != format!("data: {error}\n\n").into_bytes() {
-                        wrong.push(format!("{what}: passed {:?}", String::from_utf8_lossy(&passed)));
+                        wrong.push(format!(
+                            "{what}: passed {:?}",
+                            String::from_utf8_lossy(&passed)
+                        ));
                     }
                     Ends
                 }

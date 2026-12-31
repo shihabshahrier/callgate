@@ -1419,14 +1419,18 @@ const SECRET_IN_DEFINITION_FIX: &str = ". A tool whose definition holds a loaded
 /// architect's ruling 8110163100).
 const MOST_NOT_PASSED_ON_NAMED: usize = 5;
 
-/// What the `servers` check says of the servers that declare resources,
-/// prompts or completions, which callgate does not pass on (#381, the
-/// architect's ruling 8110163100): one sentence a server, in `declaring`'s
-/// order, with its name and what it declares; at most
-/// [`MOST_NOT_PASSED_ON_NAMED`] servers named, then how many more. `None`
-/// when no server declares any. The words are callgate's own
-/// ([`callgate_mcp::NOT_PASSED_ON`]), never a server's. The note changes no
-/// status and asks no fix: not passing them on is the design.
+/// `doctor`'s entry for server `name`, which failed with `error`, said as
+/// `doctor` says it; with `unreadable_lines` when callgate could not read
+/// that many of the lines it wrote (#453; point 3 of the architect's
+/// 8245698866 on #782).
+fn failed_report(name: &str, error: &str, unreadable_lines: u64) -> Value {
+    let mut report = json!({"name": name, "status": "fail", "error": error});
+    if unreadable_lines > 0 {
+        report["unreadable_lines"] = json!(unreadable_lines);
+    }
+    report
+}
+
 /// The note on the servers that wrote lines callgate could not read, with
 /// how many each, while `doctor` started and listed them (#453, the
 /// architect's ruling 8244720795): such a line is dropped, so the server
@@ -1462,6 +1466,14 @@ fn unreadable_note(unreadable: &[(String, u64)]) -> Option<String> {
     ))
 }
 
+/// What the `servers` check says of the servers that declare resources,
+/// prompts or completions, which callgate does not pass on (#381, the
+/// architect's ruling 8110163100): one sentence a server, in `declaring`'s
+/// order, with its name and what it declares; at most
+/// [`MOST_NOT_PASSED_ON_NAMED`] servers named, then how many more. `None`
+/// when no server declares any. The words are callgate's own
+/// ([`callgate_mcp::NOT_PASSED_ON`]), never a server's. The note changes no
+/// status and asks no fix: not passing them on is the design.
 fn not_passed_on_note(declaring: &[(String, Vec<&'static str>)]) -> Option<String> {
     if declaring.is_empty() {
         return None;
@@ -1642,9 +1654,10 @@ async fn servers_check(
                 }));
             }
             Some(Ok(Err(error))) => {
+                let lines = error.unreadable_lines();
                 let error = said(&error.to_string());
                 failed.push(format!("{name}: {error}"));
-                reports.push(json!({"name": name, "status": "fail", "error": error}));
+                reports.push(failed_report(name, &error, lines));
             }
             Some(Err(_)) | None => {
                 let error = format!("no answer within {}", took(timeout * 2));

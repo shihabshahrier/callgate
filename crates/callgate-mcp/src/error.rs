@@ -62,18 +62,23 @@ impl DispatchError {
 
     /// A server that did not answer within `limit` of its start (#477):
     /// it is unavailable, and [`start_timeout`](Self::start_timeout) gives
-    /// the limit, so the model can be told it without the message.
-    pub(crate) fn start_timed_out(server: &str, limit: Duration) -> Self {
+    /// the limit, so the model can be told it without the message. It
+    /// wrote `unreadable_lines` lines callgate could not read in that time
+    /// (#453; point 3 of the architect's 8245698866 on #782).
+    pub(crate) fn start_timed_out(server: &str, limit: Duration, unreadable_lines: u64) -> Self {
+        let mut message = format!(
+            "it did not answer within {} s (`timeout`)",
+            limit.as_secs_f64()
+        );
+        if unreadable_lines > 0 {
+            message.push_str(&format!(
+                "; it wrote {unreadable_lines} line(s) callgate could not read in that time"
+            ));
+        }
         Self {
             start_limit: Some(limit),
-            ..Self::new(
-                "server_unavailable",
-                Some(server),
-                format!(
-                    "it did not answer within {} s (`timeout`)",
-                    limit.as_secs_f64()
-                ),
-            )
+            unreadable_lines,
+            ..Self::new("server_unavailable", Some(server), message)
         }
     }
 
@@ -508,7 +513,11 @@ mod tests {
         assert_eq!(plain.unreadable_lines(), 0);
         let counted = DispatchError::start_timed_out("svc", limit, 2);
         assert_eq!(
-            (counted.code(), counted.start_timeout(), counted.unreadable_lines()),
+            (
+                counted.code(),
+                counted.start_timeout(),
+                counted.unreadable_lines()
+            ),
             ("server_unavailable", Some(limit), 2)
         );
         assert_eq!(

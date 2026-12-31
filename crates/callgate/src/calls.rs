@@ -5315,7 +5315,12 @@ pub(crate) fn dispatch_error(name: &str, error: &DispatchError) -> ModelError {
     if error.code() == "server_unavailable"
         && let Some(limit) = error.start_timeout()
     {
-        return start_timed_out(name, error.server().unwrap_or("?"), limit);
+        return start_timed_out(
+            name,
+            error.server().unwrap_or("?"),
+            limit,
+            error.unreadable_lines(),
+        );
     }
     if error.unreadable_answer() {
         return unreadable_answer(name, error.server().unwrap_or("?"));
@@ -5386,18 +5391,32 @@ fn timed_out_after_unreadable_lines(name: &str, server: &str, lines: u64) -> Mod
 /// starts and an HTTP one it connects to, so the reason is true of both
 /// (finding 1 of 8138075864). Every other `server_unavailable` keeps the
 /// one fixed reason ([`shown_error`]).
-fn start_timed_out(name: &str, server: &str, limit: Duration) -> ModelError {
+fn start_timed_out(name: &str, server: &str, limit: Duration, unreadable_lines: u64) -> ModelError {
+    let mut reason = format!(
+        "The server did not answer within {} s when callgate started or connected to it \
+         (`timeout` in its config).",
+        limit.as_secs_f64()
+    );
+    // What came instead, when callgate could not read it (#453; point 3 of
+    // the architect's 8245698866 on #782): never a part of it.
+    match unreadable_lines {
+        0 => {}
+        1 => reason.push_str(
+            " In that time the server wrote a line callgate could not read (not JSON, cut \
+             short, or a byte that is not UTF-8), which may have been its answer.",
+        ),
+        n => reason.push_str(&format!(
+            " In that time the server wrote {n} lines callgate could not read (not JSON, cut \
+             short, or a byte that is not UTF-8); its answer may have been one of them."
+        )),
+    }
     ModelError::new(
         ErrorCode::ServerUnavailable,
         format!(
             "{} failed: server `{server}` is unavailable.",
             the_call(name)
         ),
-        format!(
-            "The server did not answer within {} s when callgate started or \
-             connected to it (`timeout` in its config).",
-            limit.as_secs_f64()
-        ),
+        reason,
         "The call may or may not have taken effect; check before you repeat it.",
     )
 }
@@ -5774,7 +5793,7 @@ mod tests {
     /// last: no eighth follows it.
     #[test]
     fn con_001_a_start_past_its_timeout_is_errors_md_golden() {
-        let error = start_timed_out("mute.ping", "mute", Duration::from_secs(1));
+        let error = start_timed_out("mute.ping", "mute", Duration::from_secs(1), 0);
         assert_eq!(
             error.text(),
             crate::suspend::errors_md_example("server_unavailable", 7)

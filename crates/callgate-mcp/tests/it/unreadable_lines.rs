@@ -184,7 +184,9 @@ async fn tru_002_a_start_that_ends_at_its_timeout_says_how_many_lines_came() {
     assert_eq!(error.start_timeout(), Some(limit), "{error}");
     assert_eq!(error.unreadable_lines(), 1, "{error}");
     assert!(
-        error.message().contains("1 line(s) callgate could not read"),
+        error
+            .message()
+            .contains("1 line(s) callgate could not read"),
         "{error}"
     );
     within(dispatcher.shutdown()).await;

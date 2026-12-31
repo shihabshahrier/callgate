@@ -235,7 +235,17 @@ fn fused_events<E>(
 where
     E: std::error::Error + Send + Sync + 'static,
 {
-    SseStream::from_bytes_stream(Bounded::new(bytes, events))
+    fused(SseStream::from_bytes_stream(Bounded::new(bytes, events)))
+}
+
+/// `events`, which yield nothing more after their first error ([`fused_events`]).
+/// Since #453 [`Events`] drops an event `sse-stream` cannot read before
+/// `sse-stream` sees it; the fuse stays, so the guarantee does not rest on
+/// that either.
+fn fused(
+    events: impl futures_util::Stream<Item = Result<Sse, SseError>> + Send + 'static,
+) -> BoxStream<'static, Result<Sse, SseError>> {
+    events
         .scan(false, |failed, event| {
             if *failed {
                 return std::future::ready(None);
@@ -801,10 +811,11 @@ mod tests {
                 .iter()
                 .map(|chunk| Ok(chunk.as_ref().expect("bytes").clone()))
                 .collect();
-            let read: Vec<Result<Sse, SseError>> =
-                fused(SseStream::from_bytes_stream(futures_util::stream::iter(raw)))
-                    .collect()
-                    .await;
+            let read: Vec<Result<Sse, SseError>> = fused(SseStream::from_bytes_stream(
+                futures_util::stream::iter(raw),
+            ))
+            .collect()
+            .await;
             let events = Events::new("web", Arc::new(Oversized::default()));
             let through: Vec<Result<Sse, SseError>> =
                 fused_events(futures_util::stream::iter(chunks), events)

@@ -1028,6 +1028,12 @@ applicable = false
 reason = "The line is written by a server the red-team test stands up, on its stdout, as raw bytes. A script reaches a server only through callgate's dispatcher, which encodes each call, and cannot make a server write a line. The case is `doctor`'s, which no script runs."
 
 [[case]]
+id = "tru_002_protocol_doctors_text_names_a_server_that_wrote_unreadable_lines"
+source = "redteam"
+applicable = false
+reason = "The line is written by a server the red-team test stands up, on its stdout, as raw bytes. A script reaches a server only through callgate's dispatcher, which encodes each call, and cannot make a server write a line. The case is `doctor`'s, which no script runs."
+
+[[case]]
 id = "tru_002_protocol_a_call_that_times_out_after_an_unreadable_line_says_how_many"
 source = "redteam"
 applicable = false
