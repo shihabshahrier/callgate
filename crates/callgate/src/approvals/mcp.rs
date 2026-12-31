@@ -3613,6 +3613,91 @@ mod tests {
         }
     }
 
+    /// APP-005, #676 (8244500013): the decision to ask a 2025-era client
+    /// once more. Only an answer from the form that callgate read and
+    /// refused, at most once, while the call waits and the request is
+    /// pending. The request decided by another channel is not asked about
+    /// again, even while the call's wait has not seen it yet, and neither is
+    /// one past its expiry. A wait that has ended stays ended for the call.
+    ///
+    /// The mutant: the pending check taken out of `again`.
+    #[tokio::test]
+    async fn app_005_a_second_ask_is_made_only_while_the_request_is_pending() {
+        use callgate_journal::ApprovalStore as _;
+
+        type Ended = Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>;
+        let (approver, store) = approver(60_000);
+        store.insert_approval(&row()).await.expect("stored");
+        let refused = Some(Reason::ForAGrant);
+        let waiting = tokio::sync::Notify::new();
+        let mut not_ended: Ended = None;
+        assert_eq!(
+            approver
+                .again("apr_1", refused, 0, &waiting, &mut not_ended)
+                .await,
+            refused,
+            "a pending request whose answer was refused"
+        );
+        assert_eq!(
+            approver
+                .again("apr_1", refused, ASKS_AGAIN, &waiting, &mut not_ended)
+                .await,
+            None,
+            "past the bound"
+        );
+        assert_eq!(
+            approver
+                .again("apr_1", None, 0, &waiting, &mut not_ended)
+                .await,
+            None,
+            "an end that is not a refusal of a read answer"
+        );
+        let wait_ended = tokio::sync::Notify::new();
+        wait_ended.notify_one();
+        assert_eq!(
+            approver
+                .again("apr_1", refused, 0, &wait_ended, &mut not_ended)
+                .await,
+            None,
+            "the call's wait has ended"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), wait_ended.notified())
+            .await
+            .expect("the wait that ended stays ended");
+        let mut call_ended: Ended = Some(Box::pin(std::future::ready(())));
+        assert_eq!(
+            approver
+                .again("apr_1", refused, 0, &waiting, &mut call_ended)
+                .await,
+            None,
+            "the call has ended"
+        );
+
+        let mut denied = row();
+        denied.state = ApprovalState::Denied;
+        denied.decided_ms = Some(1);
+        assert!(store.decide_approval(&denied, 1).await.expect("decided"));
+        assert_eq!(
+            approver
+                .again("apr_1", refused, 0, &waiting, &mut not_ended)
+                .await,
+            None,
+            "another channel decided the request"
+        );
+
+        let mut expired = row();
+        expired.approval_id = "apr_2".into();
+        expired.expires_at_ms = 1;
+        store.insert_approval(&expired).await.expect("stored");
+        assert_eq!(
+            approver
+                .again("apr_2", refused, 0, &waiting, &mut not_ended)
+                .await,
+            None,
+            "the request is past its expiry"
+        );
+    }
+
     /// #350: the two `mcp` failures no integration test can cause, each
     /// with its constant: the elicitation could not be sent, and the client
     /// went away before it answered. And the other branches of a 2025-era
