@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use callgate_mcp::{Dispatcher, ServerConfig};
+use callgate_mcp::{Checking, DispatchError, Dispatcher, ServerConfig};
 use callgate_testkit::{Outcome, Request};
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -152,23 +152,24 @@ async fn con_001_http_session_is_created_reused_and_recreated_after_expiry() {
     );
 
     // #787: a renewed session is a new connection. The call that meets the
-    // 404 is not sent again on it, and the listing epoch has moved before
-    // anything else is sent.
+    // 404 is sent on it once its tool was checked there: the check is asked
+    // for once, after the listing epoch moved, and lists the server.
     let epoch = dispatcher.list_epoch("github").expect("a server");
     assert_eq!(http.expire_sessions().await, 1);
-    let met = get_issue();
-    let met = within(dispatcher.call(permit(&met).await, met))
-        .await
-        .expect_err("the call that met the 404 was sent again");
-    assert_eq!(met.code(), "listing_changed", "{met}");
-    let moved = dispatcher.list_epoch("github").expect("a server");
-    assert!(moved > epoch, "{moved}, was {epoch}");
+    let checks = AtomicUsize::new(0);
+    let recheck = || -> Checking<'_, DispatchError> {
+        checks.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(dispatcher.listing("github").await?.epoch_after) })
+    };
     let call = get_issue();
     let permit = permit(&call).await;
-    let result = within(dispatcher.call(permit, call))
+    let result = within(dispatcher.call_sending(permit, call, None, None, Some(&recheck)))
         .await
-        .expect("the next call");
+        .expect("call after expiry");
     assert_eq!(result.structured_content, Some(issue()));
+    assert_eq!(checks.load(Ordering::SeqCst), 1);
+    let moved = dispatcher.list_epoch("github").expect("a server");
+    assert!(moved > epoch, "{moved}, was {epoch}");
 
     let after = server.recorder().requests();
     assert_eq!(
@@ -193,10 +194,38 @@ async fn con_001_http_session_is_created_reused_and_recreated_after_expiry() {
     assert_eq!(answered_after_expiry, 1, "{calls:#?}");
 }
 
-/// #787: a listing that meets the 404 fails and is not asked for again; the
-/// next one goes out on a new connection, and its epoch is that one's. A
-/// health check that meets it says so, and the next request goes out on a
+/// #787: a call with nothing to check its tool is not sent again on a new
+/// session. It fails, the epoch has moved, and the next call goes out on the
 /// new session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_005_a_call_with_no_check_is_not_sent_again() {
+    let server = github_mock(true);
+    let http = server.serve_http().await.expect("serve");
+    let dispatcher =
+        Dispatcher::new(vec![ServerConfig::http("github", http.url())]).expect("a valid config");
+    let send = async || {
+        let call = call("github.get_issue", issue_args());
+        let permit = permit(&call).await;
+        within(dispatcher.call(permit, call)).await
+    };
+    send().await.expect("call before expiry");
+    let epoch = dispatcher.list_epoch("github").expect("a server");
+    assert_eq!(http.expire_sessions().await, 1);
+    let met = send().await.expect_err("sent again");
+    assert_eq!(met.code(), "listing_changed", "{met}");
+    let moved = dispatcher.list_epoch("github").expect("a server");
+    assert!(moved > epoch, "{moved}, was {epoch}");
+    send().await.expect("the next call");
+    let requests = server.recorder().requests();
+    let answered = requests
+        .iter()
+        .filter(|r| r.method == "tools/call" && r.outcome == Some(Outcome::Result));
+    assert_eq!(answered.count(), 2, "{requests:#?}");
+}
+
+/// #787: a listing that meets the 404 is asked for once more, on a new
+/// connection, and its epoch is that one's. A health check that meets it
+/// says what a new connection says.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn con_005_a_listing_and_a_health_check_meet_an_ended_session() {
     let server = github_mock(true);
@@ -206,8 +235,6 @@ async fn con_005_a_listing_and_a_health_check_meet_an_ended_session() {
     let first = within(dispatcher.listing("github")).await.expect("listed");
 
     assert_eq!(http.expire_sessions().await, 1);
-    let met = within(dispatcher.listing("github")).await;
-    assert_eq!(met.expect_err("sent again").code(), "listing_changed");
     let second = within(dispatcher.listing("github"))
         .await
         .expect("listed on the new session");
@@ -217,11 +244,8 @@ async fn con_005_a_listing_and_a_health_check_meet_an_ended_session() {
 
     assert_eq!(http.expire_sessions().await, 1);
     let health = within(dispatcher.health("github")).await.expect("a server");
-    let reason = "the server ended its session (HTTP 404)".to_owned();
-    assert_eq!(health, callgate_mcp::Health::Unhealthy { reason });
-    list_and_call(&dispatcher).await;
-    let health = within(dispatcher.health("github")).await.expect("a server");
     assert_eq!(health, callgate_mcp::Health::Healthy);
+    list_and_call(&dispatcher).await;
 }
 
 /// A 2025-era server over HTTP that ends its first session while it still

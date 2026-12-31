@@ -15496,6 +15496,23 @@ mod tests {
                     Some("listing_too_large"),
                 )),
             ),
+            (
+                "failed",
+                Some(error(ErrorCode::ServerUnavailable, Some("listing_changed"))),
+            ),
+            (
+                "failed",
+                Some(error(
+                    ErrorCode::ServerUnavailable,
+                    Some("not_sent_in_time"),
+                )),
+            ),
+            (
+                "failed",
+                Some(error(ErrorCode::ServerUnavailable, Some("stopping"))),
+            ),
+            ("failed", Some(error(ErrorCode::ToolQuarantined, None))),
+            ("failed", Some(error(ErrorCode::UnknownTool, None))),
         ];
         for (status, error) in &known {
             assert!(
@@ -15521,6 +15538,63 @@ mod tests {
             assert!(
                 outcome_unknown(status, error.as_ref()),
                 "{status} {error:?}"
+            );
+        }
+    }
+
+    /// The texts of a call its check did not let go are in errors.md as they
+    /// are sent.
+    #[test]
+    fn dx_002_errors_md_shows_the_texts_of_a_call_its_check_refused() {
+        let errors = crate::calls::not_made_by_the_check("svc.refund", "svc");
+        for (n, error) in (8..).zip(errors) {
+            let shown = crate::suspend::errors_md_example("server_unavailable", n);
+            assert_eq!(error.text(), shown);
+            assert!(known_not_sent(&error), "{error:?}");
+        }
+    }
+
+    /// The read 8253056035 on #791: a `failed` call with `tool_quarantined`
+    /// or `unknown_tool` was not made, since only the check before its send
+    /// gives them. No error of the dispatcher becomes one, whatever its code.
+    #[test]
+    fn jrn_003_no_dispatch_error_reads_as_a_tool_refused_by_its_check() {
+        for code in [
+            "args_mismatch",
+            "backend_unavailable",
+            "insecure_file",
+            "internal_error",
+            "invalid_arguments",
+            "invalid_config",
+            "invalid_entry",
+            "invalid_file",
+            "invalid_name",
+            "listing_changed",
+            "listing_too_large",
+            "message_too_large",
+            "not_allowed",
+            "not_sent_in_time",
+            "protocol_error",
+            "read_only",
+            "secret_missing",
+            "server_unavailable",
+            "stopping",
+            "timeout",
+            "tool_mismatch",
+            "tool_quarantined",
+            "unknown_server",
+            "unknown_tool",
+            "unreadable_file",
+            "unsupported_response",
+            "value_too_short",
+        ] {
+            let error = crate::calls::shown_error("svc.ping", code, Some("svc"), "m");
+            assert!(
+                !matches!(
+                    error.code(),
+                    ErrorCode::ToolQuarantined | ErrorCode::UnknownTool
+                ),
+                "{code}: {error:?}"
             );
         }
     }

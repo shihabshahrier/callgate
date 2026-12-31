@@ -5833,9 +5833,9 @@ mod tests {
     }
 
     /// #477 (the architect's delta read of #612): a start past its
-    /// `timeout`, as errors.md's last `server_unavailable` example shows it,
-    /// the golden file's text. That block is the section's seventh, and the
-    /// last: no eighth follows it.
+    /// `timeout`, as errors.md's seventh `server_unavailable` example shows
+    /// it, the golden file's text. Three follow it, of a call whose tool was
+    /// checked again (#787), and no eleventh.
     #[test]
     fn con_001_a_start_past_its_timeout_is_errors_md_golden() {
         let error = start_timed_out("mute.ping", "mute", Duration::from_secs(1));
@@ -5843,11 +5843,12 @@ mod tests {
             error.text(),
             crate::suspend::errors_md_example("server_unavailable", 7)
         );
-        let last =
-            std::panic::catch_unwind(|| crate::suspend::errors_md_example("server_unavailable", 8));
+        let last = std::panic::catch_unwind(|| {
+            crate::suspend::errors_md_example("server_unavailable", 11)
+        });
         assert!(
             last.is_err(),
-            "errors.md's server_unavailable has an eighth example"
+            "errors.md's server_unavailable has an eleventh example"
         );
     }
 

@@ -1845,10 +1845,10 @@ impl Way {
                 let arguments = json!({"tool": "alpha.echo", "arguments": {}});
                 call(client, "call_tool", arguments).await
             }
+            // Not caught, so the answer holds the run's report.
             Way::Script => {
-                let code = "try:\n    print(alpha.echo())\nexcept Exception as error:\n    \
-                            print('refused', error)\n";
-                call(client, "execute_code", json!({"code": code})).await
+                let arguments = json!({"code": "print(alpha.echo())\n"});
+                call(client, "execute_code", arguments).await
             }
             Way::Passthrough => call(client, "alpha__echo", json!({})).await,
         };
@@ -1866,11 +1866,10 @@ fn echo_over_http(description: &str, answer: &str) -> MockTool {
 
 /// #787: `alpha` keeps sessions, and its listing holds for ten minutes. Its
 /// sessions end, as when a server is restarted or updated behind its URL,
-/// and the new one may offer a changed `echo`. The next call meets the 404:
-/// it is not sent on the new session behind the pin check, but ends
-/// `server_unavailable` with cause `listing_changed`. The call after it
-/// lists alpha again first: a changed tool is quarantined, an unchanged one
-/// is called.
+/// and the new one may offer a changed `echo`. The next call meets the 404.
+/// It never goes out on the new session behind the pin check: alpha is
+/// listed again first. An unchanged tool is then called, once, and a changed
+/// one is quarantined, for this call and for the next.
 #[rstest::rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn con_005_a_call_after_a_renewed_session_is_pin_checked_before_it_is_sent(
@@ -1924,15 +1923,15 @@ async fn con_005_a_call_after_a_renewed_session_is_pin_checked_before_it_is_sent
     let requests = alpha.recorder().requests();
     let calls = requests.iter().filter(answered).count();
     let log: Vec<_> = requests.iter().map(|r| (&r.method, &r.outcome)).collect();
-    assert!(
-        met.contains("server_unavailable") && met.contains("tools changed"),
-        "the call that met the 404 was not refused: {met}\nalpha: {log:?}"
-    );
-    if changed {
-        assert!(next.contains("tool_quarantined"), "{next}\nalpha: {log:?}");
-        assert_eq!(calls, 1, "alpha: {log:?}");
-    } else {
-        assert!(next.contains("echoed"), "{next}\nalpha: {log:?}");
-        assert_eq!(calls, 2, "alpha: {log:?}");
+    // A script's report counts a refused one as not made.
+    assert!(!met.contains("outcome unknown"), "{met}");
+    for answer in [met, next] {
+        let expected = if changed {
+            "tool_quarantined"
+        } else {
+            "echoed"
+        };
+        assert!(answer.contains(expected), "{answer}\nalpha: {log:?}");
     }
+    assert_eq!(calls, if changed { 1 } else { 3 }, "alpha: {log:?}");
 }
