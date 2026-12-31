@@ -405,3 +405,83 @@ async fn tru_002_an_sse_answer_asked_for_again_that_does_not_come_is_accounted_o
     );
     within(dispatcher.shutdown()).await;
 }
+
+/// #453, the reviewer's 8248180788 on #782, row 1 of the architect's
+/// 8248077471 as a client sees it: a server that polls answers the POST
+/// with an event with an id and a `retry` and no data (`e1`, `retry: 50`),
+/// and closes the response before the answer. The response rmcp asks for
+/// again with `Last-Event-ID: e1` ends inside the answer's event; the next
+/// one gives it whole. The call gets the whole answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tru_002_an_answer_cut_in_a_response_asked_for_again_is_read_on_the_next() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("s.py");
+    std::fs::write(&path, r#"
+import json, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+last = {}
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def body(self, status, kind, data):
+        self.send_response(status)
+        if kind: self.send_header("content-type", kind)
+        self.send_header("content-length", str(len(data))); self.send_header("mcp-session-id", "s1")
+        self.end_headers(); self.wfile.write(data)
+    def sse(self, data):
+        # No length: the body ends when the connection closes.
+        self.send_response(200); self.send_header("content-type", "text/event-stream")
+        self.send_header("connection", "close"); self.end_headers()
+        self.wfile.write(data); self.wfile.flush(); self.close_connection = True
+    def do_DELETE(self): self.body(200, None, b"")
+    def do_GET(self):
+        at = self.headers.get("last-event-id")
+        print("GET", at, file=sys.stderr, flush=True)
+        if at is None: return self.body(405, None, b"")
+        last["gets"] = last.get("gets", 0) + 1
+        if last["gets"] == 1: return self.sse(b"id: e2\ndata: " + last["answer"][:-20])
+        self.sse(b"id: e2\ndata: " + last["answer"] + b"\n\n")
+    def do_POST(self):
+        m = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        if "id" not in m or "method" not in m: return self.body(202, None, b"")
+        def ok(r): return json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}).encode()
+        k = m["method"]
+        if k == "initialize": return self.body(200, "application/json", ok({"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "x", "version": "1"}}))
+        if k == "tools/list": return self.body(200, "application/json", ok({"tools": [{"name": "slow", "inputSchema": {"type": "object"}}]}))
+        if k == "tools/call":
+            last["answer"] = ok({"content": [{"type": "text", "text": "the whole answer"}]})
+            return self.sse(b"id: e1\nretry: 50\ndata:\n\n")
+        self.body(200, "application/json", json.dumps({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32601, "message": "no"}}).encode())
+s = ThreadingHTTPServer(("127.0.0.1", 0), H)
+open(sys.argv[1] + ".tmp", "w").write(str(s.server_port))
+import os; os.rename(sys.argv[1] + ".tmp", sys.argv[1])
+s.serve_forever()
+"#).expect("write");
+    let port = dir.path().join("port");
+    let mut child = std::process::Command::new("python3")
+        .arg("-I")
+        .arg(&path)
+        .arg(&port)
+        .spawn()
+        .expect("python3 on PATH");
+    within(async {
+        while !port.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let url = format!(
+        "http://127.0.0.1:{}/mcp",
+        std::fs::read_to_string(&port).expect("port")
+    );
+    let server = ServerConfig::http("svc", url).timeout(Duration::from_secs(5));
+    let dispatcher = Dispatcher::new(vec![server]).expect("config");
+    let call = call("svc.slow", json!({}));
+    let permit = permit(&call).await;
+    let got = within(dispatcher.call(permit, call)).await;
+    within(dispatcher.shutdown()).await;
+    child.kill().expect("kill");
+    let _ = child.wait();
+    let answer = serde_json::to_value(got.expect("the whole answer")).expect("JSON");
+    assert_eq!(answer["content"][0]["text"], "the whole answer", "{answer}");
+}
