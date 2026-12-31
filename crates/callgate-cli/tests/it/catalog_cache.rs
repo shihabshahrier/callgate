@@ -1027,6 +1027,42 @@ fn changing_alpha_slow_beta() -> Setup {
     )
 }
 
+/// alpha as in [`changing_alpha_slow_beta`], and beta slow to start: a
+/// shell that waits 5 s, then becomes the mock, which keeps a listing ten
+/// minutes. A slow start makes a request wait for beta's listing on any
+/// build, with or without the load (#795 is on `main`, whose mock cannot
+/// hold a listing).
+fn changing_alpha_slow_starting_beta() -> Setup {
+    let setup = Setup::new(
+        "code",
+        scenario(
+            "alpha",
+            json!({"list_result": {"ttlMs": 600_000},
+                   "tool_changes": echo_changes("The echo tool, rewritten.", false)}),
+        ),
+        scenario("beta", json!({"list_result": {"ttlMs": 600_000}})),
+        "",
+    );
+    let config = setup.path().join("callgate.toml");
+    let mock = format!(
+        "[server.beta]\ncommand = {:?}\nargs = {:?}\n",
+        setup.beta.program().display().to_string(),
+        setup.beta.args(),
+    );
+    let quoted: Vec<String> = std::iter::once(setup.beta.program().display().to_string())
+        .chain(setup.beta.args().iter().cloned())
+        .map(|arg| format!("'{}'", arg.replace('\'', "'\\''")))
+        .collect();
+    let slow = format!(
+        "[server.beta]\ncommand = \"/bin/sh\"\nargs = [\"-c\", {:?}]\n",
+        format!("sleep 5; exec {}", quoted.join(" ")),
+    );
+    let text = std::fs::read_to_string(&config).expect("config");
+    assert!(text.contains(&mock), "{text}");
+    callgate_testkit::home::write_config(&config, &text.replace(&mock, &slow));
+    setup
+}
+
 /// Changes alpha's `echo` by a call, then lists alpha again by `get_tool`
 /// (its list changed), and checks that alpha was listed twice.
 async fn change_and_relist_alpha(setup: &Setup, client: &Client) {
@@ -1104,14 +1140,15 @@ async fn con_005_795_the_load_stores_no_catalog_older_than_the_listings_kept() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn con_005_795_a_search_stores_no_catalog_older_than_the_listings_kept() {
     // #795's order: a search holds alpha's kept listing and waits for
-    // beta's, which takes 5 s; meanwhile alpha's `echo` changes, and alpha
-    // is listed again and kept with `echo` quarantined. The search's
+    // beta's, whose start takes 5 s; meanwhile alpha's `echo` changes, and
+    // alpha is listed again and kept with `echo` quarantined. The search's
     // catalog, built from the older listing of alpha, is not stored: a
     // later search for "echo" does not offer `alpha.echo`, and nothing is
     // listed one more time to find that out (criterion 4). No `load` key:
-    // on `main` the search lists beta itself, and with the load it waits
-    // for the load's listing of beta; the search is in flight either way.
-    let setup = changing_alpha_slow_beta();
+    // on `main` the search starts and lists beta itself, and with the load
+    // it waits for the load's start and listing of beta; the search is in
+    // flight either way.
+    let setup = changing_alpha_slow_starting_beta();
     let (child, client) = setup.serve().await;
     get_tool(&client, "alpha.echo").await;
     let search = {
