@@ -1937,8 +1937,15 @@ mod tests {
             drop(turn);
             let found = check.await;
             let after = servers.listed(0);
+            // A listing begun for nothing is stopped at once, before the
+            // server hears of it: it is counted where it begins.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let begun = listings.ends["svc"]
+                .begun
+                .load(std::sync::atomic::Ordering::SeqCst);
             servers.dispatcher.shutdown().await;
             assert_eq!(after, before, "{ended}: the check listed the server");
+            assert_eq!(begun, number, "{ended}: the check began a listing");
             if ended == "failed" {
                 assert_eq!(found.err(), Some(failure));
             } else {
