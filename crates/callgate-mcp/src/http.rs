@@ -935,4 +935,70 @@ mod tests {
         assert_eq!(scope("Bearer realm=x"), None);
         assert_eq!(scope("Bearer scope="), None);
     }
+
+    /// #453, criterion 5 of the architect's 8013890575, as it is: a JSON
+    /// answer body that does not parse fails its request at once, before
+    /// any timeout, as an answer the server sent that is not a JSON-RPC
+    /// message (`server_unavailable` once the dispatcher has it). It is not
+    /// dropped and does not wait. The SSE events of an answer are
+    /// `sse::tests::tru_002_an_sse_event_callgate_cannot_read_ends_its_request_or_is_counted`.
+    #[tokio::test]
+    async fn tru_002_a_json_answer_body_that_does_not_parse_fails_its_request_at_once() {
+        for body in [
+            &b"{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"a\":\"caf\xe9\"}}"[..],
+            b"{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"tools\":[",
+            b"{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":tools}",
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listen");
+            let url = format!("http://{}/mcp", listener.local_addr().expect("address"));
+            let body = body.to_vec();
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut chunk).await.expect("read");
+                    if n == 0 {
+                        break;
+                    }
+                    head.extend_from_slice(&chunk[..n]);
+                }
+                let mut answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\n\r\n",
+                    body.len()
+                )
+                .into_bytes();
+                answer.extend_from_slice(&body);
+                let _ = stream.write_all(&answer).await;
+            });
+            let client = BoundedHttp::new(
+                "web",
+                Arc::new(Oversized::default()),
+                None,
+                Arc::new(Refused::default()),
+            )
+            .expect("client");
+            let request: ClientJsonRpcMessage = serde_json::from_value(serde_json::json!(
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/list"}
+            ))
+            .expect("a request");
+            let answer = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                client.post_message(url.into(), request, None, None, HashMap::new()),
+            )
+            .await
+            .expect("at once");
+            assert!(
+                matches!(
+                    answer,
+                    Err(StreamableHttpError::UnexpectedServerResponse(ref text))
+                        if text.starts_with("the answer is not a JSON-RPC message")
+                ),
+                "{answer:?}"
+            );
+        }
+    }
 }

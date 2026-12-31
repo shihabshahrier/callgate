@@ -148,3 +148,44 @@ fn tru_002_the_unreadable_seeds_are_given_once_with_their_id() {
     seen.sort_unstable();
     assert_eq!(on_disk, seen);
 }
+
+/// A `/bin/sh` MCP server in `dir` whose answer to `initialize` is cut
+/// short, and which answers nothing more.
+fn cut_short_start(dir: &Path) -> PathBuf {
+    let script = [
+        "#!/bin/sh",
+        "while read -r line; do",
+        r#"  id=$(printf '%s' "$line" | sed -nE 's/^\{"jsonrpc":"2\.0","id":("[^"]*"|[0-9]+).*/\1/p')"#,
+        r#"  [ -z "$id" ] && continue"#,
+        r#"  printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{"protocolVersion":"2025-11-25","capabilities":'"#,
+        "done",
+        "",
+    ]
+    .join("\n");
+    let path = dir.join("cut-short-start.sh");
+    std::fs::write(&path, script).expect("write the server");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    path
+}
+
+/// #453, point 3 of the architect's 8245698866 on #782: an answer to
+/// `initialize` callgate cannot read is counted, and the start ends at its
+/// `timeout`, saying how many such lines came in that time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tru_002_a_start_that_ends_at_its_timeout_says_how_many_lines_came() {
+    let dir = tempfile::tempdir().expect("dir");
+    let limit = Duration::from_secs(2);
+    let server = ServerConfig::stdio("svc", cut_short_start(dir.path())).timeout(limit);
+    let dispatcher = Dispatcher::new(vec![server]).expect("a valid config");
+    let error = within(dispatcher.probe("svc"))
+        .await
+        .expect_err("the start ends at its timeout");
+    assert_eq!(error.code(), "server_unavailable", "{error}");
+    assert_eq!(error.start_timeout(), Some(limit), "{error}");
+    assert_eq!(error.unreadable_lines(), 1, "{error}");
+    assert!(
+        error.message().contains("1 line(s) callgate could not read"),
+        "{error}"
+    );
+    within(dispatcher.shutdown()).await;
+}

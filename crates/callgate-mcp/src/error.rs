@@ -495,4 +495,26 @@ mod tests {
             "no answer within 2000 ms; it wrote 3 line(s) callgate could not read in that time"
         );
     }
+
+    /// #453, point 3 of the architect's 8245698866 on #782: a start that
+    /// ends at its `timeout` says how many lines callgate could not read
+    /// arrived in that time, as a call's `timeout` does, when there were
+    /// some; otherwise it is as it was.
+    #[test]
+    fn tru_002_a_start_that_ends_at_its_timeout_says_how_many_lines_came() {
+        let limit = Duration::from_secs(3);
+        let plain = DispatchError::start_timed_out("svc", limit, 0);
+        assert_eq!(plain.message(), "it did not answer within 3 s (`timeout`)");
+        assert_eq!(plain.unreadable_lines(), 0);
+        let counted = DispatchError::start_timed_out("svc", limit, 2);
+        assert_eq!(
+            (counted.code(), counted.start_timeout(), counted.unreadable_lines()),
+            ("server_unavailable", Some(limit), 2)
+        );
+        assert_eq!(
+            counted.message(),
+            "it did not answer within 3 s (`timeout`); it wrote 2 line(s) callgate could not \
+             read in that time"
+        );
+    }
 }

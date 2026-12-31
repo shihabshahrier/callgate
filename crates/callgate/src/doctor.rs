@@ -2913,4 +2913,21 @@ mod tests {
         );
         assert!(!note.contains("`f`"), "{note}");
     }
+
+    /// #453, point 3 of the architect's 8245698866 on #782: `doctor`'s entry
+    /// for a server that failed carries `unreadable_lines` when callgate
+    /// could not read some of the lines it wrote, as an answered server's
+    /// does; otherwise it is as it was.
+    #[test]
+    fn tru_002_doctor_gives_a_failed_servers_unreadable_lines() {
+        assert_eq!(
+            failed_report("svc", "it did not answer within 3 s", 0),
+            json!({"name": "svc", "status": "fail", "error": "it did not answer within 3 s"})
+        );
+        assert_eq!(
+            failed_report("svc", "it did not answer within 3 s", 2),
+            json!({"name": "svc", "status": "fail", "error": "it did not answer within 3 s",
+                   "unreadable_lines": 2})
+        );
+    }
 }

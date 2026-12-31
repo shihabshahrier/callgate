@@ -526,4 +526,145 @@ mod tests {
             "nothing was over the bound"
         );
     }
+
+    /// #453, criterion 5 of the architect's 8013890575: an SSE message event
+    /// whose data does not parse (a byte that is not UTF-8, JSON cut short,
+    /// or anything else that is not JSON) is never passed on, where rmcp
+    /// would drop it with a `debug` line, or `sse-stream` end the stream at
+    /// a byte that is not UTF-8, and the request it answered would wait out
+    /// its timeout. It is accounted for as a stdio line is: it ends the sent
+    /// request whose `id` was read whole before the break, with no `method`
+    /// before it, and that request gets an error in its place for rmcp;
+    /// otherwise it is counted. An event with no data, with data of white
+    /// space alone (a priming event), or of another type than a message,
+    /// passes as it came, and is not counted.
+    #[test]
+    fn tru_002_an_sse_event_callgate_cannot_read_ends_its_request_or_is_counted() {
+        #[derive(Debug, PartialEq)]
+        enum Then {
+            Ends,
+            Counted,
+            Passes,
+        }
+        use Then::{Counted, Ends, Passes};
+        let cases: [(&str, &[u8], Option<i64>, Then); 16] = [
+            (
+                "a byte that is not UTF-8",
+                b"data: {\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"a\":\"caf\xe9\"}}\n\n",
+                Some(5),
+                Ends,
+            ),
+            (
+                "JSON cut short",
+                b"data: {\"jsonrpc\":\"2.0\",\"id\":6,\"result\":{\"content\":[\n\n",
+                Some(6),
+                Ends,
+            ),
+            (
+                "UTF-8 that is not JSON",
+                b"data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":pong}\n\n",
+                Some(7),
+                Ends,
+            ),
+            (
+                "data on two lines, broken on the second",
+                b"data: {\"jsonrpc\":\"2.0\",\"id\":8,\ndata: \"result\":x}\n\n",
+                Some(8),
+                Ends,
+            ),
+            (
+                "a byte that is not UTF-8 in the event's id",
+                b"id: \xff\ndata: {\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{}}\n\n",
+                Some(9),
+                Ends,
+            ),
+            (
+                "the last event, not ended",
+                b"data: {\"jsonrpc\":\"2.0\",\"id\":14,\"result\":x}",
+                Some(14),
+                Ends,
+            ),
+            (
+                "an id no request sent has",
+                b"data: {\"jsonrpc\":\"2.0\",\"id\":10,\"result\":x}\n\n",
+                None,
+                Counted,
+            ),
+            (
+                "the id after the break",
+                b"data: {\"jsonrpc\":\"2.0\",\"result\":x,\"id\":11}\n\n",
+                Some(11),
+                Counted,
+            ),
+            (
+                "a method before the break",
+                b"data: {\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"m\",\"params\":x}\n\n",
+                Some(12),
+                Counted,
+            ),
+            ("a log line", b"data: svc: starting\n\n", None, Counted),
+            (
+                "a byte that is not UTF-8, and no id",
+                b"data: caf\xe9\n\n",
+                None,
+                Counted,
+            ),
+            ("a priming event", b"id: 1\ndata:\n\n", None, Passes),
+            ("data of white space", b"data:  \t\n\n", None, Passes),
+            ("no data", b"id: 2\nretry: 10\n\n", None, Passes),
+            (
+                "another type of event",
+                b"event: endpoint\ndata: /mcp?x\n\n",
+                None,
+                Passes,
+            ),
+            (
+                "a whole answer",
+                b"data: {\"jsonrpc\":\"2.0\",\"id\":13,\"result\":{}}\n\n",
+                Some(13),
+                Passes,
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (what, stream, sent, then) in cases {
+            let oversized = Arc::new(Oversized::default());
+            if let Some(id) = sent {
+                let request: rmcp::model::ClientJsonRpcMessage = serde_json::from_value(
+                    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                           "params": {"name": "x", "arguments": {}}}),
+                )
+                .expect("a request");
+                oversized.sending(&request);
+            }
+            let mut events = Events::new("web", Arc::clone(&oversized));
+            let mut out = VecDeque::new();
+            events.chunk(stream, &mut out);
+            events.finish(&mut out);
+            let passed: Vec<u8> = out.into_iter().flat_map(|bytes| bytes.to_vec()).collect();
+            let ended = oversized.recorded();
+            let counted = oversized.unreadable_lines();
+            let got = match (&ended[..], counted) {
+                ([id], 0) if Some(id) == sent.map(RequestId::Number).as_ref() => {
+                    let error = serde_json::to_string(&unreadable(id.clone())).expect("JSON");
+                    if passed != format!("data: {error}\n\n").into_bytes() {
+                        wrong.push(format!("{what}: passed {:?}", String::from_utf8_lossy(&passed)));
+                    }
+                    Ends
+                }
+                ([], 1) if passed.is_empty() => Counted,
+                ([], 0) if passed == stream => Passes,
+                _ => {
+                    wrong.push(format!(
+                        "{what}: ended {ended:?}, counted {counted}, passed {:?}",
+                        String::from_utf8_lossy(&passed)
+                    ));
+                    continue;
+                }
+            };
+            if got != then {
+                wrong.push(format!("{what}: {got:?}, not {then:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
 }

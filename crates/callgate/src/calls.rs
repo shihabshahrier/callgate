@@ -8807,4 +8807,25 @@ mod tests {
             );
         }
     }
+
+    /// #453, point 3 of the architect's 8245698866 on #782: a call whose
+    /// server's start ended at its `timeout` is told how many lines callgate
+    /// could not read arrived while it waited, when some did, so "did not
+    /// answer" is not all it hears; and nothing of the lines.
+    #[test]
+    fn tru_002_a_start_that_ended_at_its_timeout_says_how_many_lines_came() {
+        let limit = Duration::from_secs(3);
+        let plain = start_timed_out("svc__bomb", "svc", limit, 0).text();
+        assert!(!plain.contains("could not read"), "{plain}");
+        for (lines, says) in [
+            (1, "the server wrote a line callgate could not read"),
+            (2, "the server wrote 2 lines callgate could not read"),
+        ] {
+            let error = start_timed_out("svc__bomb", "svc", limit, lines);
+            assert_eq!(error.code(), ErrorCode::ServerUnavailable);
+            let text = error.text();
+            assert!(text.contains("did not answer within 3 s"), "{text}");
+            assert!(text.contains(says), "{text}");
+        }
+    }
 }

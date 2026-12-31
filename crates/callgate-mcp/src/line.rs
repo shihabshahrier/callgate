@@ -1924,4 +1924,90 @@ mod tests {
         let named = named_head(b"log \xff\xfe end", 12, None);
         assert_eq!(named, "log \u{fffd}\u{fffd} end");
     }
+
+    /// A request callgate's transport takes from rmcp to send, as JSON.
+    fn request(id: i64, method: &str) -> rmcp::model::ClientJsonRpcMessage {
+        serde_json::from_value(json!({
+            "jsonrpc": "2.0", "id": id, "method": method,
+            "params": {"name": "x", "arguments": {}},
+        }))
+        .expect("a request")
+    }
+
+    /// #453, point 1 and 2 of the architect's 8245698866 on #782 (the
+    /// reviewer's finding 1, 8245658519): a request is known to the line
+    /// reader from the moment callgate's transport takes it to send, before
+    /// any byte of it is written. Its unreadable answer, read through
+    /// [`Lines`] before the request waits, ends it: `answered` returns at
+    /// once, and the line is not counted. A line whose `id` no request sent
+    /// has is still counted, as is one whose request's send failed or whose
+    /// wait ended, and one answering `initialize`, which callgate's own
+    /// requests do not wait for through [`Oversized::answered`]. No line both
+    /// ends a request and is counted.
+    #[tokio::test]
+    async fn tru_002_an_unreadable_answer_read_before_its_request_waits_ends_it() {
+        let oversized = Arc::new(Oversized::default());
+        assert_eq!(oversized.sending(&request(5, "tools/call")), Some(RequestId::Number(5)));
+        assert_eq!(oversized.sending(&request(6, "tools/list")), Some(RequestId::Number(6)));
+        assert_eq!(oversized.sending(&request(7, "tools/call")), Some(RequestId::Number(7)));
+        oversized.not_sent(&RequestId::Number(7));
+        assert_eq!(oversized.sending(&request(0, "initialize")), None);
+        assert_eq!(oversized.sending(&request(8, "tools/call")), Some(RequestId::Number(8)));
+        // Request 8's wait begins and ends before its answer comes.
+        {
+            let wait = oversized.answered(&RequestId::Number(8));
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(10), wait).await;
+        }
+        let stream = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"content\":[\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"result\":tools\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":x\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":x\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"protocolVersion\":\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":x\n",
+            "svc: log\n",
+        );
+        read_through(stream.as_bytes(), &oversized).await;
+        for id in [5, 6] {
+            let ended = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                oversized.answered(&RequestId::Number(id)),
+            )
+            .await;
+            assert_eq!(ended.ok(), Some(Ended::Unreadable), "request {id}");
+        }
+        // Ids 9 (never sent), 7 (its send failed), 0 (`initialize`), 8 (its
+        // wait ended), and the log line.
+        assert_eq!(oversized.unreadable_lines(), 5);
+        assert!(oversized.recorded().is_empty(), "{:?}", oversized.recorded());
+    }
+
+    /// #453, point 4 of the architect's 8245698866 on #782: a line begun and
+    /// not ended when the stream ends, which does not parse, is accounted
+    /// for as any other line: counted, and logged if it is the first, or the
+    /// end of the request its `id` names. rmcp reads nothing of such a line.
+    /// One that is JSON, or blank, is neither.
+    #[tokio::test]
+    async fn tru_002_a_line_begun_and_not_ended_at_the_streams_end_is_accounted() {
+        let oversized = Arc::new(Oversized::default());
+        read_through(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\nsvc: exiting", &oversized).await;
+        assert_eq!(oversized.unreadable_lines(), 1);
+        assert!(oversized.warned_unreadable());
+        let oversized = Arc::new(Oversized::default());
+        oversized.sending(&request(3, "tools/call"));
+        read_through(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[", &oversized).await;
+        assert_eq!(oversized.unreadable_lines(), 0);
+        assert_eq!(oversized.recorded(), [RequestId::Number(3)]);
+        let oversized = Arc::new(Oversized::default());
+        read_through(b"svc: broken \xff at the end", &oversized).await;
+        assert_eq!(oversized.unreadable_lines(), 1);
+        for whole in [&b"{\"jsonrpc\":\"2.0\",\"method\":\"m\"}"[..], b"  \t", b""] {
+            let oversized = Arc::new(Oversized::default());
+            read_through(whole, &oversized).await;
+            assert_eq!(oversized.unreadable_lines(), 0, "{whole:?}");
+        }
+        // `scan_lines` gives it too.
+        let ScannedLines { unreadable, .. } = scan_lines(b"a\nb", BOUND);
+        assert_eq!(unreadable, [(0, None), (1, None)]);
+    }
 }
