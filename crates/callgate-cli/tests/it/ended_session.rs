@@ -60,6 +60,9 @@ struct State {
     /// How long a listing may be kept, in milliseconds: 0, and each request
     /// lists the server again.
     ttl_ms: u64,
+    /// How long it takes over a listing, and over the 404 of a call.
+    list_takes: Duration,
+    ended_takes: Duration,
     /// No session at all: no answer names one.
     sessionless: bool,
     /// The session it knows, and how many it has given.
@@ -161,7 +164,18 @@ async fn one_request(stream: tokio::net::TcpStream, state: Arc<Mutex<State>>) {
             .strip_prefix("mcp-session-id: s")
             .and_then(|id| id.trim().parse::<usize>().ok())
     });
-    let Some((status, kind, session, body)) = answer(&request, session, &state) else {
+    let (answer, takes) = {
+        let answer = answer(&request, session, &state);
+        let state = state.lock().expect("the state");
+        let takes = match (request["method"].as_str(), &answer) {
+            (Some("tools/list"), _) => state.list_takes,
+            (Some("tools/call"), Some((404, ..))) => state.ended_takes,
+            _ => Duration::ZERO,
+        };
+        (answer, takes)
+    };
+    tokio::time::sleep(takes).await;
+    let Some((status, kind, session, body)) = answer else {
         // Held open, unanswered, until the client goes.
         let mut rest = Vec::new();
         let _ = stream.read_to_end(&mut rest).await;
@@ -609,6 +623,184 @@ async fn con_005_a_script_that_ends_during_a_calls_check_sends_it_no_more() {
         .collect();
     assert_eq!(abandoned.len(), 1, "{results:?}");
     assert_eq!(abandoned[0]["reason"], "run_ended", "{results:?}");
+}
+
+// --- one check for the calls that wait together (the ruling 8254491410) --------------------------
+
+/// Calls sent together.
+const TOGETHER: usize = 12;
+
+/// The answered listings of every session but the first.
+fn listed_again(svc: &Svc) -> usize {
+    svc.posts("tools/list") - svc.logged("tools/list s1")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Batch {
+    /// Direct calls.
+    Direct,
+    /// Direct calls, and one that waited for a person.
+    Approved,
+    /// A script's `gather`.
+    Gather,
+}
+
+/// Points 1 and 2: more calls meet one ended session than its server could
+/// list for one after another within their `timeout`. Each is made once: a
+/// call's wait for the check is one connection and two listings at most,
+/// however many calls wait.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_005_calls_that_meet_one_ended_session_share_a_listing(
+    #[values(Batch::Direct, Batch::Approved, Batch::Gather)] batch: Batch,
+    #[values(600_000, 0)] ttl_ms: u64,
+) {
+    let setup = Setup::new("code", "50s", "timeout = \"3s\"").await;
+    setup.svc.with(|state| state.ttl_ms = ttl_ms);
+    let (child, client) = setup.serve().await;
+    direct(&client, "ping").await;
+    let approved = if batch == Batch::Approved {
+        let waiting = send(&client, "call_tool", to("refund"));
+        Some((setup.pending().await, waiting))
+    } else {
+        None
+    };
+    setup.svc.with(|state| {
+        state.list_takes = Duration::from_millis(500);
+        // Each call's POST is out before the first 404 comes back.
+        state.ended_takes = Duration::from_millis(300);
+        state.calls.push_back(Fate::Ends);
+    });
+    let mut answers = Vec::new();
+    if batch == Batch::Gather {
+        let calls = vec!["svc.ping()"; TOGETHER].join(", ");
+        let code = format!("import asyncio\nprint(await asyncio.gather({calls}))\n");
+        let answer = call(&client, "execute_code", json!({"code": code})).await;
+        assert!(answer.to_string().contains("ping done"), "{answer}");
+    } else {
+        let pings = TOGETHER - usize::from(approved.is_some());
+        let sent: Vec<_> = (0..pings)
+            .map(|_| send(&client, "call_tool", to("ping")))
+            .collect();
+        if let Some((id, waiting)) = approved {
+            setup.approve(&id);
+            let answer = waiting.await.expect("the call");
+            assert!(answer.to_string().contains("refund done"), "{answer}");
+        }
+        for sent in sent {
+            answers.push(sent.await.expect("the call"));
+        }
+    }
+    stop(child, client).await;
+
+    let log = setup.svc.log();
+    for answer in &answers {
+        assert!(
+            answer.to_string().contains("ping done"),
+            "{answer}\nsvc: {log:?}"
+        );
+    }
+    let ran = setup.svc.logged("ran ping") + setup.svc.logged("ran refund");
+    assert_eq!(ran, 1 + TOGETHER, "svc: {log:?}");
+    // With `ttlMs` 0, a direct call's own lookup lists the server as well.
+    let lookups = if ttl_ms == 0 && batch != Batch::Gather {
+        TOGETHER
+    } else {
+        0
+    };
+    let listed = listed_again(&setup.svc);
+    assert!(listed <= 2 + lookups, "{listed} listings: {log:?}");
+}
+
+/// Point 3: a listing that failed is shared as that failure. Every call that
+/// waited on it is refused as not made, and the next call lists again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_005_calls_that_share_a_failed_listing_are_all_not_made() {
+    let setup = Setup::new("code", "50s", "timeout = \"5s\"").await;
+    setup.svc.with(|state| state.ttl_ms = 600_000);
+    let (child, client) = setup.serve().await;
+    direct(&client, "ping").await;
+    setup.svc.with(|state| {
+        state.list_takes = Duration::from_millis(500);
+        state.ended_takes = Duration::from_millis(300);
+        state.calls.push_back(Fate::Ends);
+        state.lists.push_back(Fate::Status(500));
+    });
+    let sent: Vec<_> = (0..5)
+        .map(|_| send(&client, "call_tool", to("ping")))
+        .collect();
+    let mut answers = Vec::new();
+    for sent in sent {
+        answers.push(sent.await.expect("the call"));
+    }
+    let listed = listed_again(&setup.svc);
+    let next = direct(&client, "ping").await;
+    let after = listed_again(&setup.svc);
+    stop(child, client).await;
+    let log = setup.svc.log();
+    for answer in &answers {
+        assert_eq!(
+            details(answer)["cause"],
+            "listing_changed",
+            "{answer}\nsvc: {log:?}"
+        );
+    }
+    assert_eq!(listed, 1, "svc: {log:?}");
+    assert!(
+        next.to_string().contains("ping done"),
+        "{next}\nsvc: {log:?}"
+    );
+    assert_eq!(after, 2, "svc: {log:?}");
+    assert_eq!(setup.svc.logged("ran ping"), 2, "svc: {log:?}");
+}
+
+/// Point 4: the call whose check lists the server is dropped during that
+/// listing, as its script runs out of time. The calls that waited on it
+/// still get a listing, and are made once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_005_a_call_dropped_in_its_check_takes_nothing_from_the_others() {
+    let keys = "timeout = \"8s\"\n\n[execute.limits]\nwall_ms = 2000";
+    let setup = Setup::new("code", "50s", keys).await;
+    setup.svc.with(|state| state.ttl_ms = 600_000);
+    let (child, client) = setup.serve().await;
+    direct(&client, "ping").await;
+    setup.svc.with(|state| {
+        state.list_takes = Duration::from_secs(3);
+        state.ended_takes = Duration::from_millis(1500);
+        state.calls.push_back(Fate::Ends);
+    });
+    // These wait for their 404 until the script's call has begun its check.
+    let sent: Vec<_> = (0..4)
+        .map(|_| send(&client, "call_tool", to("ping")))
+        .collect();
+    let deadline = Instant::now() + LIMIT;
+    while setup.svc.logged("ping s1") < 5 {
+        assert!(Instant::now() < deadline, "svc: {:?}", setup.svc.log());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    setup.svc.with(|state| state.ended_takes = Duration::ZERO);
+    let script = call(
+        &client,
+        "execute_code",
+        json!({"code": "print(svc.ping())\n"}),
+    )
+    .await;
+    let mut answers = Vec::new();
+    for sent in sent {
+        answers.push(sent.await.expect("the call"));
+    }
+    stop(child, client).await;
+    let log = setup.svc.log();
+    assert!(script.to_string().contains("wall_ms"), "{script}");
+    for answer in &answers {
+        assert!(
+            answer.to_string().contains("ping done"),
+            "{answer}\nsvc: {log:?}"
+        );
+    }
+    assert_eq!(setup.svc.logged("ran ping"), 5, "svc: {log:?}");
+    // The dropped call's, and one more for all the others.
+    assert_eq!(listed_again(&setup.svc), 2, "svc: {log:?}");
 }
 
 /// A server that takes one request at a time: the call gives its slot back
