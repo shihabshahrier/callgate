@@ -212,9 +212,13 @@ impl Bench {
         self.checks.probe().await
     }
 
-    /// Stops the downstream servers, sends the spans queued (with
-    /// telemetry on), and waits for the journal.
+    /// Stops the load of the catalog begun at the open, then the downstream
+    /// servers, as `serve`'s stop does (CON-001); sends the spans queued
+    /// (with telemetry on), and waits for the journal.
     pub async fn close(self) -> Result<(), String> {
+        if let Some(load) = &self.parts.load {
+            load.abort();
+        }
         self.parts.dispatcher.shutdown().await;
         self.parts.telemetry.stop().await;
         // Every run of the bench: a failure of any of them is told here.
