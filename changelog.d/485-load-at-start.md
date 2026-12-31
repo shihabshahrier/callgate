@@ -9,3 +9,7 @@
   the load's listing of it once, whatever its `ttlMs`, while it is current.
 - `[servers] load = "start"` (the default) or `"first_use"`, which keeps the old behaviour: a server
   starts at the first call that needs it.
+
+### Fixed
+
+- Search no longer offers a tool from an older listing than the one kept (CON-005, #795).

@@ -423,14 +423,18 @@ impl Listings {
     }
 
     /// Drops `principal`'s listing of `server`: listing it again failed, so
-    /// it is not served (criterion 7 on #225).
-    fn forget(&self, principal: &str, server: &str) {
+    /// it is not served (criterion 7 on #225). Returns how far it moved the
+    /// count of changes: 1 when a listing was kept, else 0.
+    fn forget(&self, principal: &str, server: &str) -> u64 {
         let mut kept = lock(&self.kept);
         if kept
             .remove(&(principal.to_owned(), server.to_owned()))
             .is_some()
         {
             self.changed(&kept);
+            1
+        } else {
+            0
         }
     }
 
@@ -665,7 +669,7 @@ impl Listings {
                 .kept_listing(principal, server, listed, started, false)
                 .await),
             Err(error) => {
-                self.forget(principal, server);
+                let _ = self.forget(principal, server);
                 Err(error)
             }
         }
@@ -783,7 +787,7 @@ impl Listings {
         &self,
         principal: &str,
         quiet: bool,
-    ) -> (Vec<(String, Result<Kept, DispatchError>)>, u64) {
+    ) -> (Vec<(String, Result<Kept, DispatchError>)>, u64, u64) {
         let now = self.now_ms();
         let ((mut fresh, stale), before) = self.look(|kept, _| {
             let mut fresh = BTreeMap::new();
@@ -805,11 +809,8 @@ impl Listings {
         if !quiet {
             crate::script::hold_if_asked("catalog_looked").await;
         }
-        let mut listed: HashMap<String, Result<Kept, DispatchError>> = self
-            .listed_as(principal, &stale, quiet, before)
-            .await
-            .into_iter()
-            .collect();
+        let (listed, own) = self.listed_as(principal, &stale, quiet, before).await;
+        let mut listed: HashMap<String, Result<Kept, DispatchError>> = listed.into_iter().collect();
         let all = self
             .servers
             .iter()
@@ -821,7 +822,7 @@ impl Listings {
                 Some((server.clone(), entry))
             })
             .collect();
-        (all, before)
+        (all, before, own)
     }
 
     /// `servers` listed now for `principal`, all at once, and kept, in the
@@ -834,18 +835,21 @@ impl Listings {
         servers: &[String],
     ) -> Vec<(String, Result<Kept, DispatchError>)> {
         let ((), before) = self.look(|_, _| ());
-        self.listed_as(principal, servers, false, before).await
+        self.listed_as(principal, servers, false, before).await.0
     }
 
     /// [`listed`](Self::listed); `quiet`: a failure is logged at `debug`
-    /// only (the load at `serve`'s start).
+    /// only (the load at `serve`'s start). With the outcomes, how far this
+    /// call's own listings moved the count of changes: each listing it
+    /// kept, and each it dropped when listing failed. A listing it took
+    /// over from another request is not its own (8257895581 on #786).
     async fn listed_as(
         &self,
         principal: &str,
         servers: &[String],
         quiet: bool,
         before: u64,
-    ) -> Vec<(String, Result<Kept, DispatchError>)> {
+    ) -> (Vec<(String, Result<Kept, DispatchError>)>, u64) {
         let mut listing = JoinSet::new();
         for server in servers {
             let dispatcher = self.dispatcher.clone();
@@ -906,6 +910,7 @@ impl Listings {
         // while it waits for another's, so two requests listing the same
         // servers cannot deadlock (C1 of the review of #275).
         let mut outcomes: HashMap<String, Result<Kept, DispatchError>> = HashMap::new();
+        let mut own = 0;
         while let Some(joined) = listing.join_next().await {
             let Ok((server, got, started, held)) = joined else {
                 continue;
@@ -927,6 +932,7 @@ impl Listings {
                     let kept = self
                         .kept_listing(principal, &server, listed, started, quiet)
                         .await;
+                    own += 1;
                     if quiet {
                         crate::script::hold_if_asked("load_kept").await;
                     }
@@ -946,7 +952,7 @@ impl Listings {
                             "the server's tools could not be listed; they are left out",
                         );
                     }
-                    self.forget(principal, &server);
+                    own += self.forget(principal, &server);
                     Err(error)
                 }
             };
@@ -966,11 +972,11 @@ impl Listings {
                         error = "the listing task ended with no outcome",
                         "listing the server's tools stopped; they are left out",
                     );
-                    self.forget(principal, server);
+                    own += self.forget(principal, server);
                 }
             }
         }
-        out
+        (out, own)
     }
 
     /// `server`'s tool `tool`: from its fresh listing, or, when that is out
@@ -1093,26 +1099,29 @@ impl Listings {
         if let Some(catalog) = stored {
             return catalog;
         }
-        let (snapshot, count) = self.snapshot(LOCAL_USER, quiet).await;
+        let (snapshot, count, own) = self.snapshot(LOCAL_USER, quiet).await;
         let listed: Vec<(String, Kept)> = snapshot
             .into_iter()
             .filter_map(|(server, kept)| Some((server, kept.ok()?)))
             .collect();
         let catalog = self.build_catalog(&listed);
-        self.store_catalog(generation, count, &catalog);
+        self.store_catalog(generation, count + own, &catalog);
         catalog
     }
 
-    /// Stores `catalog`, built at the secrets' `generation` from what was
-    /// kept at `count`, if nothing it is built from changed since (rule 2
-    /// of 8255847934 on #786). A build that finds the count moved stores
-    /// nothing; its own request is answered with what it built, as a
-    /// request answered just before the change would have been. The next
-    /// request builds again from what is kept then.
-    fn store_catalog(&self, generation: u64, count: u64, catalog: &Arc<Catalog>) {
+    /// Stores `catalog`, built at the secrets' `generation`, if nothing but
+    /// its own build's listings changed what is kept since its look: the
+    /// count now is `expected`, the count at its look plus the moves its own
+    /// listings made, each keep and each drop (rule 2 as corrected in
+    /// 8257895581 on #786). It is stored with that count. Anything else in
+    /// between, a listing taken over from another request included, and it
+    /// stores nothing: its own request is answered with what it built, as
+    /// a request answered just before the change would have been, and the
+    /// next request builds again from what is kept then.
+    fn store_catalog(&self, generation: u64, expected: u64, catalog: &Arc<Catalog>) {
         self.look(|_, now| {
-            if now == count {
-                *lock(&self.catalog) = Some((generation, count, catalog.clone()));
+            if now == expected {
+                *lock(&self.catalog) = Some((generation, now, catalog.clone()));
             }
         });
     }
