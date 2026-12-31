@@ -718,6 +718,97 @@ fn con_003_a_huge_listing_keeps_memory_bounded() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn con_003_the_load_stops_a_huge_listing_at_its_second_page() {
+    // CON-001 (#485; 8250416638 on #786): the bound of
+    // `con_003_a_huge_listing_keeps_memory_bounded` holds at the load at
+    // `serve`'s start as at a request. The same flood; `serve` with
+    // `load = "start"`, the default, and no request: the load asks for two
+    // pages and stops, and `serve`'s peak memory grows by no more than the
+    // same 128 MiB over the idle peak of a `serve` that loads nothing
+    // (`first_use`) on the same config.
+    const BOUND: u64 = 128 * 1_048_576;
+    let flood = mock(json!({"name": "flood", "tools_page_size": 250,
+        "generated_tools": {"count": 25_000, "description_bytes": 65_000}}));
+    let start = |load: &str| {
+        let project = Project::without_lock(
+            "passthrough",
+            "",
+            &[
+                format!("[servers]\nload = {load:?}\n"),
+                server_entry("flood", &flood),
+            ],
+        );
+        let mut serve = std::process::Command::new(env!("CARGO_BIN_EXE_callgate"))
+            .args(["serve", "--stdio"])
+            .current_dir(project.dir.path())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", project.home.path())
+            .env("TMPDIR", project.home.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("serve");
+        let mut stdin = serve.stdin.take().expect("stdin");
+        let mut stdout = std::io::BufReader::new(serve.stdout.take().expect("stdout"));
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                   "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                              "clientInfo": {"name": "memory", "version": "1"}}})
+        )
+        .expect("write");
+        let mut line = String::new();
+        stdout.read_line(&mut line).expect("the initialize answer");
+        (project, serve, stdin, stdout)
+    };
+    // The idle peak of a `serve` that loads nothing.
+    let (_idle_project, mut idle_serve, _idle_in, _idle_out) = start("first_use");
+    std::thread::sleep(Duration::from_secs(2));
+    let idle = peak_memory(idle_serve.id());
+    let _ = idle_serve.kill();
+    let _ = idle_serve.wait();
+    assert_eq!(listings(&flood), 0, "a `first_use` serve listed the flood");
+    // The load's: two pages, then nothing more while it is watched.
+    let (_project, mut serve, _stdin, _stdout) = start("start");
+    let pid = serve.id();
+    let deadline = std::time::Instant::now() + Duration::from_secs(300);
+    let mut peak = idle;
+    let mut settled = None;
+    let result = loop {
+        peak = peak.max(peak_memory(pid));
+        if peak.saturating_sub(idle) > BOUND {
+            break Err(format!(
+                "serve's peak memory grew by {} MiB at the load, past the {} MiB bound",
+                (peak - idle) / 1_048_576,
+                BOUND / 1_048_576
+            ));
+        }
+        let pages = listings(&flood);
+        if pages >= 2 {
+            let since = *settled.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() >= Duration::from_secs(2) {
+                break Ok(pages);
+            }
+        }
+        if std::time::Instant::now() > deadline {
+            break Err(format!("the load asked for {pages} pages within 300 s"));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let _ = serve.kill();
+    let _ = serve.wait();
+    let pages = result.unwrap_or_else(|why| panic!("{why}"));
+    assert_eq!(
+        pages, 2,
+        "the load asked for {pages} pages; the second passes `listing_mb`"
+    );
+}
+
 // --- docs ----------------------------------------------------------------------------
 
 #[test]
