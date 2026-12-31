@@ -74,7 +74,7 @@ fn reaches(p: &str, cwd: &str) -> bool {
 
 /// Percent-decoding as lenient servers do it: bytes that are not UTF-8
 /// become U+FFFD.
-fn lossy(text: &str) -> String {
+pub fn lossy(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
