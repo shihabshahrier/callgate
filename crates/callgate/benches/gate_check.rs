@@ -304,7 +304,8 @@ async fn timed(
     allowed: bool,
 ) -> Duration {
     let begun = Instant::now();
-    let outcome = gate.check(in_force, call, run).await;
+    let paths = gate.read_paths(in_force, call.shared_args()).await;
+    let outcome = gate.check(in_force, call, &paths, run).await;
     let took = begun.elapsed();
     match (&outcome, allowed) {
         (Outcome::Allowed(_), true) => {}
@@ -363,7 +364,8 @@ fn gate_check(c: &mut Criterion) {
         .taint(["untrusted", "finance"]);
     let check_once = || async {
         let begun = Instant::now();
-        let outcome = gate.check(&in_force, &call, &run).await;
+        let paths = gate.read_paths(&in_force, call.shared_args()).await;
+        let outcome = gate.check(&in_force, &call, &paths, &run).await;
         let took = begun.elapsed();
         assert!(
             matches!(outcome, Outcome::Allowed(_)),
@@ -373,7 +375,12 @@ fn gate_check(c: &mut Criterion) {
     };
     let check_presets_once = || async {
         let begun = Instant::now();
-        let outcome = gate_presets.check(&in_force_presets, &call, &run).await;
+        let paths = gate_presets
+            .read_paths(&in_force_presets, call.shared_args())
+            .await;
+        let outcome = gate_presets
+            .check(&in_force_presets, &call, &paths, &run)
+            .await;
         let took = begun.elapsed();
         assert!(
             matches!(outcome, Outcome::Denied(_)),

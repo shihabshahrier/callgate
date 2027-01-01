@@ -5104,6 +5104,7 @@ mod tests {
                     suspend: Some(suspend),
                     resume: None,
                     recorded: None,
+                    paths: None,
                 };
                 let end = calls.call(call, json!({"n": 1}), crate::sizes::Shaped::whole);
                 let end = journal.as_runner(&c1, end).await;

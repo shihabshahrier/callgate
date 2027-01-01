@@ -149,6 +149,8 @@ impl Bench {
     ) -> Result<Duration, String> {
         let from = CallContext::new().with_conversation(conversation);
         let begun = Instant::now();
+        let arguments = Arc::new(arguments);
+        let paths = self.calls.read_paths_here(&arguments);
         let run_id = self.calls.start("direct", &from, None).await;
         let name = format!("{server}.{}", tool.name);
         let dispatch = Dispatch {
@@ -165,6 +167,7 @@ impl Bench {
             suspend: None,
             resume: None,
             recorded: None,
+            paths,
         };
         let end = self.calls.call(dispatch, arguments, Shaped::whole).await;
         let took = begun.elapsed();
@@ -361,6 +364,7 @@ mod tests {
             suspend: None,
             resume: None,
             recorded: None,
+            paths: None,
         };
         match bench.calls.call(dispatch, json!({}), Shaped::whole).await {
             CallEnd::Rejected(error) => {

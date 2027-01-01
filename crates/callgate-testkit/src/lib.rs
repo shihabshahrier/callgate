@@ -15,6 +15,7 @@
 //!   process group, for a server child that escapes it.
 //! - [`refuse_sockets`]: a helper that runs a program where chosen families
 //!   of sockets are refused, as a container's filter refuses them.
+//! - [`gate`]: a gate's decision with a run's state that a test gives.
 //! - [`home`]: a config a test writes, with the lock and secrets callgate
 //!   needs beside it.
 //! - [`otlp`]: a test OpenTelemetry collector (OTLP/HTTP, protobuf).
@@ -26,6 +27,7 @@
 pub mod balancer;
 mod capture;
 pub mod fake_worker;
+pub mod gate;
 pub mod home;
 mod mock;
 pub mod model;
