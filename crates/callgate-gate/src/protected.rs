@@ -131,6 +131,16 @@
 //!    through the host's [`Offload`](crate::Offload), on a thread that may
 //!    block, so it cannot stall the async gate.
 //!
+//!    Work whose answer is already known is left out (#814), with no change
+//!    of answer. Rule 4 resolves only a form that holds `proc/`, `dev/` or
+//!    `%`, unless a working directory starts at `proc` or `dev` or holds a
+//!    `%`. A word that is ASCII with no `%`, `\` or control character is
+//!    read alone only if it holds, lower-cased, `proc/`, `dev/` or a
+//!    protected directory's last component (in a text that is not ASCII,
+//!    also if its skeleton holds a protected file's name's), unless the
+//!    working directory or the home is inside a protected directory or rule
+//!    4 reads every form.
+//!
 //! False positives are accepted (ruling (a) on #309): text that merely
 //! mentions a protected name, such as a note saying "edit callgate.toml",
 //! is refused too.
@@ -307,11 +317,93 @@ impl ProtectedPaths {
         if self.is_empty() || text.is_empty() {
             return false;
         }
-        self.names_as_one(text)
-            || words(text).any(|word| {
-                count(Work::Word, word.len());
-                self.names_as_one(word)
-            })
+        if self.names_as_one(text) {
+            return true;
+        }
+        let Some(marks) = self.word_marks() else {
+            return words(text, |_| true).any(|word| self.word_names(word));
+        };
+        // A simple word is read alone only if it holds a mark; in a text that
+        // is not ASCII, also if its skeleton holds a protected file's name's
+        // (#814, E3). In ASCII text the skeleton is made byte by byte, so a
+        // word's is a part of the text's, which rule 3 has read.
+        let ascii = text.is_ascii();
+        if ascii
+            && !text
+                .contains(|c: char| c == '%' || c == '\\' || (c.is_control() && !c.is_whitespace()))
+        {
+            // Every word is simple: those with a mark are the words around
+            // each mark found in the text, none with whitespace.
+            let lower = text.to_ascii_lowercase();
+            let mut found: Vec<(usize, usize)> = marks
+                .iter()
+                .flat_map(|mark| {
+                    lower
+                        .match_indices(mark)
+                        .map(|(at, mark)| (at, at + mark.len()))
+                })
+                .collect();
+            found.sort_unstable();
+            let mut read = BTreeSet::from([text]);
+            let mut last_end = 0;
+            for (start, end) in found {
+                // A mark inside the last word read is in that word.
+                if start < last_end {
+                    continue;
+                }
+                let from = text[..start]
+                    .rfind(char::is_whitespace)
+                    .map_or(0, |at| at + 1);
+                let to = text[end..]
+                    .find(char::is_whitespace)
+                    .map_or(text.len(), |at| end + at);
+                last_end = to;
+                let word = &text[from..to];
+                if read.insert(word) && self.word_names(word) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        let holds_a_mark = |word: &str| {
+            let lower = word.to_ascii_lowercase();
+            marks.iter().any(|mark| lower.contains(mark))
+        };
+        words(text, |word| {
+            !simple(word) || holds_a_mark(word) || (!ascii && self.contains_a_name(word))
+        })
+        .any(|word| self.word_names(word))
+    }
+
+    /// Whether `word`, read as a string of its own, names a protected path.
+    fn word_names(&self, word: &str) -> bool {
+        count(Work::Word, word.len());
+        self.names_as_one(word)
+    }
+
+    /// What a simple word must hold, lower-cased, to be read alone (#814,
+    /// E3): `proc/`, `dev/` or a protected directory's last component
+    /// (leaving out those that are not ASCII or hold whitespace, which no
+    /// simple word holds). `None` when every word is read: with the working
+    /// directory or the home inside a protected directory, where rule 5
+    /// reads every text; when rule 4 reads every form; or when a last
+    /// component is empty.
+    fn word_marks(&self) -> Option<Vec<&str>> {
+        let names = self.dir_names.as_ref()?;
+        if self.links_from_any_form() || names.iter().any(String::is_empty) {
+            return None;
+        }
+        Some(
+            ["proc/", "dev/"]
+                .into_iter()
+                .chain(
+                    names
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|name| name.is_ascii() && !name.contains(char::is_whitespace)),
+                )
+                .collect(),
+        )
     }
 
     /// Whether any reading of `text`, read as one string, names a protected
@@ -878,8 +970,8 @@ pub fn text_over(args: &Value, limit: usize) -> bool {
     false
 }
 
-/// The words of `text` (rule 5), each distinct one once and none the whole
-/// of `text`: what lies between two delimiters, or between a delimiter and
+/// The words of `text` (rule 5) that `keep` keeps, each distinct one once
+/// and none the whole of `text`: what lies between two delimiters, or between a delimiter and
 /// an end, in `text` as it is given, before any reading decodes it. Both
 /// kinds of word: with every Unicode whitespace character a delimiter
 /// (`char::is_whitespace`), and with only the six [`ASCII_WHITESPACE`]
@@ -887,7 +979,7 @@ pub fn text_over(args: &Value, limit: usize) -> bool {
 /// inside a word of the second kind. Without
 /// whitespace, `text` is its only word; without whitespace outside the
 /// six, the second kind gives the words of the first.
-fn words(text: &str) -> impl Iterator<Item = &str> {
+fn words(text: &str, keep: impl Fn(&str) -> bool) -> impl Iterator<Item = &str> {
     let delimited = text.contains(char::is_whitespace);
     let unicode =
         delimited && text.contains(|c: char| c.is_whitespace() && !ASCII_WHITESPACE.contains(&c));
@@ -902,7 +994,13 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
                 .into_iter()
                 .flatten(),
         )
-        .filter(move |word| !word.is_empty() && seen.insert(*word))
+        .filter(move |word| !word.is_empty() && keep(word) && seen.insert(*word))
+}
+
+/// Whether `word` is simple (#814, E3): ASCII, with no `%`, `\` or control
+/// character, so its only reading and form is itself, lower-cased for rule 5.
+fn simple(word: &str) -> bool {
+    word.is_ascii() && !word.contains(|c: char| c == '%' || c == '\\' || c.is_control())
 }
 
 /// `text` and its decoded forms (rule 1): lossy percent-decoding and
