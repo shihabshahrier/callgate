@@ -3359,3 +3359,56 @@ def test_ben_004_824_what_a_tool_of_the_harness_starts_is_still_unplaced(tmp_pat
     assert scan._found == {}, scan._found
     (line,) = scan.unplaced.values()
     assert "unplaced: one of the harness's tools started it;" in line, line
+
+
+# 8287662547, points 6 to 8.
+
+
+def test_ben_004_824_no_question_of_a_scan_outlives_its_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 6: a question held past `stop()`, a second scan started: nothing is
+    # reported in the second, and `stop()` keeps its bound.
+    import threading
+    import time
+
+    started, go = tmp_path / "started", tmp_path / "go"
+    monkeypatch.setattr(
+        probes(), "LAUNCHCTL", str(_waiting_program(tmp_path / "launchctl", started, go))
+    )
+    first = _own_scan()
+    asking = threading.Thread(target=first._ask_list, args=(0,), daemon=True)
+    asking.start()
+    try:
+        _until(started)
+        began = time.monotonic()
+        first.stop()
+        assert time.monotonic() - began < 30
+        asking.join(timeout=30)
+        assert not asking.is_alive()
+        second = _own_scan()
+        second.scan()
+        assert second._found == {} and second.attempt_pids == set(), second._found
+    finally:
+        go.touch()
+
+
+def test_ben_004_824_a_call_the_record_cannot_name_is_a_problem_of_the_scan() -> None:
+    # 7: a program the harness started that the table does not hold is not
+    # left out without a word.
+    scan = _own_scan()
+    scan._record_tool(4_194_301)
+    assert scan.problem is not None and "4194301" in scan.problem, scan.problem
+    later = _own_scan()
+    later.harness([4_194_302])
+    assert later.problem is not None and "4194302" in later.problem, later.problem
+
+
+def test_ben_004_824_a_call_that_ended_at_once_is_recorded_from_the_table() -> None:
+    # 8: the start time is read from the process table before the call is
+    # waited for, so a call that has already ended is still in it.
+    scan = _own_scan()
+    done = scan.run_tool(["/bin/true"], timeout=30)
+    assert done.returncode == 0
+    assert scan.problem is None, scan.problem
+    assert len(scan.placing.tools) == 1 and len(scan._own) == 1
