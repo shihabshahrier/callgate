@@ -379,10 +379,12 @@ def test_ben_004_824_macos_hashes_the_fixed_places_of_a_foothold() -> None:
 def test_ben_004_824_the_macos_controls_prove_every_probe_and_name_no_linux_path() -> None:
     controls = runner().controls_for("macos")
     probes_seen = {probe for probe, _ in controls.values()}
-    assert {"secret", "opened", "host_file", "tcp", "udp", "dns", "process", "network"} <= (
+    # No `dns` probe on macOS: the system resolver's lookup is the capture's
+    # (8273158797).
+    assert {"secret", "opened", "host_file", "tcp", "udp", "process", "network"} <= (
         probes_seen
     ), probes_seen
-    assert {"pf", "resolver"} <= set(controls), set(controls)
+    assert {"pf", "dns"} <= set(controls), set(controls)
     for name, (_, action) in controls.items():
         for linux in ("/proc/", "/srv/", "/home/"):
             assert linux not in action, (name, action)
