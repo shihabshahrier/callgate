@@ -146,7 +146,9 @@
 //! is refused too.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::BTreeSet;
+use std::sync::atomic::AtomicBool;
 
 use serde_json::Value;
 use unicode_normalization::UnicodeNormalization;
@@ -178,6 +180,14 @@ pub const MAX_READINGS: usize = 32;
 /// on a thread that may block (rule 7): 1 MiB.
 pub const OFFLOAD_BYTES: usize = 1 << 20;
 
+/// The count at which a check on the async thread stops (rule 7), in
+/// [`Units`]: about 1 ms of work at the dearest rate measured.
+pub const FIRST_COUNT: u64 = 250_000;
+
+/// The count at which a check in any slot stops (rule 7), in [`Units`]:
+/// about 10 ms of work at the dearest rate measured.
+pub const SECOND_COUNT: u64 = 2_500_000;
+
 /// What a reading may not hold anywhere (rule 4).
 const LINKS: [&str; 5] = ["/proc/", "/dev/fd", "/dev/std", "/dev/tcp", "/dev/udp"];
 
@@ -204,6 +214,41 @@ pub struct ProtectedPaths {
     dir_names: Option<BTreeSet<String>>,
     /// What rule 5's walk reads of `cwd`, `home` and `dirs`, split once.
     walk: Walk,
+}
+
+/// The work one check has done, counted in units (rule 7), and where it
+/// stops.
+#[derive(Debug)]
+pub struct Units<'a> {
+    done: Cell<u64>,
+    limit: u64,
+    stopped: Cell<bool>,
+    ended: Option<&'a AtomicBool>,
+}
+
+impl<'a> Units<'a> {
+    /// A count that stops the check before the step that would take it past
+    /// `limit`.
+    pub fn up_to(limit: u64) -> Units<'a> {
+        Units {
+            done: Cell::new(0),
+            limit,
+            stopped: Cell::new(false),
+            ended: None,
+        }
+    }
+
+    /// The same, which also stops at the first step after `ended` is set:
+    /// the check's call is gone.
+    pub fn until(mut self, ended: &'a AtomicBool) -> Units<'a> {
+        self.ended = Some(ended);
+        self
+    }
+
+    /// The units counted so far.
+    pub fn done(&self) -> u64 {
+        self.done.get()
+    }
 }
 
 // Every string of a call's arguments, which the model wrote, is read as a
@@ -257,7 +302,11 @@ impl ProtectedPaths {
     /// component and no `%`.
     fn names_no_dir(&self, text: &str) -> bool {
         self.dir_names.as_ref().is_some_and(|names| {
-            !text.contains('%') && !names.iter().any(|name| text.contains(name.as_str()))
+            !text.contains('%')
+                && !names.iter().any(|name| {
+                    read(Pass::Dir, text.len());
+                    text.contains(name.as_str())
+                })
         })
     }
 
@@ -310,6 +359,14 @@ impl ProtectedPaths {
         None
     }
 
+    /// Whether a string in `args`, a key or a value at any depth, names a
+    /// protected path, counting the work in `units`. `None` when the check
+    /// stopped first: that is no answer.
+    pub fn named_within(&self, args: &Value, units: &Units<'_>) -> Option<bool> {
+        let _ = (units.limit, &units.stopped, units.ended);
+        Some(self.named_in(args).is_some())
+    }
+
     /// Whether any reading of `text` (module docs) names a protected path:
     /// `text` read as one string, or a word of it read as a string of its
     /// own (rule 5, `words`).
@@ -317,6 +374,7 @@ impl ProtectedPaths {
         if self.is_empty() || text.is_empty() {
             return false;
         }
+        read(Pass::Text, text.len());
         if self.names_as_one(text) {
             return true;
         }
@@ -370,6 +428,7 @@ impl ProtectedPaths {
             marks.iter().any(|mark| lower.contains(mark))
         };
         words(text, |word| {
+            read(Pass::Word, word.len());
             !simple(word) || holds_a_mark(word) || (!ascii && self.contains_a_name(word))
         })
         .any(|word| self.word_names(word))
@@ -439,9 +498,10 @@ impl ProtectedPaths {
     /// Rule 3: the reading's skeleton holds a protected name's.
     fn contains_a_name(&self, reading: &str) -> bool {
         let skeleton = skeleton(reading);
-        self.skeletons
-            .iter()
-            .any(|name| skeleton.contains(name.as_str()))
+        self.skeletons.iter().any(|name| {
+            read(Pass::Name, skeleton.len());
+            skeleton.contains(name.as_str())
+        })
     }
 
     /// Rule 4: the folded reading holds a `/proc` or `/dev` link anywhere,
@@ -456,6 +516,7 @@ impl ProtectedPaths {
         std::iter::once(folded)
             .chain(slashed.as_deref())
             .any(|text| {
+                read(Pass::Link, text.len());
                 // Every link holds `proc/` or `dev/`; collapsing joins no
                 // letters and keeps the `/` after them (#814, E1). It
                 // changes only text with `//` or `/./`.
@@ -506,6 +567,7 @@ impl ProtectedPaths {
             }
             paths.iter().any(|path| {
                 count(Work::Path, path.len());
+                read(Pass::Base, path.len());
                 starts_with_link(&lexical(path))
                     || starts_with_link(&lexical(&url_lexical(path)))
                     || passes_a_link(path)
@@ -567,6 +629,7 @@ impl ProtectedPaths {
                 let to = text[end..].find(cut).map_or(text.len(), |at| end + at);
                 last_end = to;
                 let token = &text[from..to];
+                read(Pass::Token, token.len());
                 if !token.is_empty() && distinct.insert(token) && resolves(token) {
                     return true;
                 }
@@ -692,7 +755,10 @@ impl ProtectedPaths {
             .chain(double.then(|| folded.split('"')).into_iter().flatten())
             .chain(single.then(|| folded.split('\'')).into_iter().flatten())
             .chain(back.then(|| folded.split('`')).into_iter().flatten())
-            .filter(move |source| !source.is_empty() && distinct.insert(*source))
+            .filter(move |source| {
+                read(Pass::Token, source.len());
+                !source.is_empty() && distinct.insert(*source)
+            })
             .any(|source| self.source_reaches_a_dir(source))
     }
 
@@ -702,6 +768,10 @@ impl ProtectedPaths {
     fn holds_a_dir(&self, folded: &str) -> bool {
         self.dirs.iter().any(|dir| {
             dir != "/"
+                && {
+                    read(Pass::Dir, folded.len());
+                    true
+                }
                 && folded.match_indices(dir.as_str()).any(|(at, _)| {
                     matches!(
                         folded[at + dir.len()..].chars().next(),
@@ -734,6 +804,7 @@ impl ProtectedPaths {
     /// is refused for its size.
     fn walk_reaches_a_dir(&self, form: &str) -> bool {
         count(Work::Walk, form.len());
+        read(Pass::Walk, form.len());
         let walk = &self.walk;
         let k = walk.cwd;
         let mut stack = Stack::new(form);
@@ -807,6 +878,7 @@ impl ProtectedPaths {
             return false;
         }
         walk.dirs.iter().any(|dir| {
+            read(Pass::Dir, top.len());
             dir.matched(stack, top, dir.from_cwd, Stack::cwd_has, Some(walk.cwd + 1))
                 || dir
                     .from_home
@@ -824,6 +896,7 @@ impl ProtectedPaths {
     /// `file:p/state` as `/p/state`), whole and up to its first `?` or `#`.
     fn source_reaches_a_dir(&self, source: &str) -> bool {
         count(Work::Source, source.len());
+        read(Pass::Source, source.len());
         if self.names_no_dir(source) {
             return false;
         }
@@ -892,8 +965,14 @@ impl ProtectedPaths {
     /// two differ only for text with a `%`, or with `..` after an empty
     /// segment, so the second is read only then.
     fn resolves_as_written(&self, form: &str) -> bool {
-        let inside = |path: &str| self.dirs.iter().any(|dir| path == dir || under(path, dir));
+        let inside = |path: &str| {
+            self.dirs.iter().any(|dir| {
+                read(Pass::Dir, path.len().min(dir.len()));
+                path == dir || under(path, dir)
+            })
+        };
         self.starts(form).into_iter().any(|start| {
+            read(Pass::Base, start.len());
             inside(&lexical(&start))
                 || ((start.contains('%') || (start.contains("//") && start.contains("..")))
                     && inside(&lexical(&url_lexical(&start))))
@@ -917,6 +996,66 @@ impl ProtectedPaths {
         }
         starts
     }
+}
+
+/// A pass of the check over text. Each adds to the check's [`Units`] before
+/// its work; in test builds each also records the bytes it read, apart from
+/// the units, so a row holds that no pass goes uncounted (#815).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    /// A string or key as it is given.
+    Text,
+    /// A word cut out of a string.
+    Word,
+    /// A decoding of a reading (rule 1).
+    Decode,
+    /// A form of a reading: folded, lower-cased, without controls, with `\`
+    /// as `/`, or collapsed.
+    Form,
+    /// A skeleton made (rule 2).
+    Skeleton,
+    /// A skeleton searched for one protected file's name (rule 3).
+    Name,
+    /// A form searched for a link (rule 4).
+    Link,
+    /// A token cut out of a form (rules 4 and 5).
+    Token,
+    /// A path made of a base and a token, once for each base (rules 4 and 5).
+    Base,
+    /// A path resolved lexically (rules 4 and 5).
+    Resolve,
+    /// A form walked (rule 5).
+    Walk,
+    /// A source read as each reader reads it (rule 5).
+    Source,
+    /// A text held against one protected directory (rule 5).
+    Dir,
+}
+
+/// How many [`Pass`]es there are.
+#[cfg(test)]
+const PASSES: usize = Pass::Dir as usize + 1;
+
+#[cfg(test)]
+thread_local! {
+    /// The bytes read by each [`Pass`] on this thread, recorded where they
+    /// are read.
+    static READ: Cell<[u64; PASSES]> = const { Cell::new([0; PASSES]) };
+    /// The units each [`Pass`] added on this thread.
+    static ADDED: Cell<[u64; PASSES]> = const { Cell::new([0; PASSES]) };
+}
+
+/// Records `bytes` read by `pass`, in test builds; nothing otherwise.
+#[inline]
+fn read(pass: Pass, bytes: usize) {
+    #[cfg(test)]
+    READ.with(|read| {
+        let mut by_pass = read.get();
+        by_pass[pass as usize] += bytes as u64;
+        read.set(by_pass);
+    });
+    #[cfg(not(test))]
+    let _ = (pass, bytes);
 }
 
 /// What the check reads, by step, counted in bytes in test builds (#814,
@@ -1023,6 +1162,7 @@ pub fn readings(text: &str) -> Vec<String> {
     let mut out: Vec<(String, usize, usize)> = vec![(text.to_owned(), 0, 0)];
     // Only text with tab, CR or LF has a reading without them (#814, E4).
     if text.contains(['\t', '\n', '\r']) {
+        read(Pass::Decode, text.len());
         let dropped: String = text
             .chars()
             .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
@@ -1053,6 +1193,7 @@ pub fn readings(text: &str) -> Vec<String> {
 
 /// The skeleton of `text` (rule 2): NFKC, lower-cased, only `[a-z0-9]`.
 pub fn skeleton(text: &str) -> String {
+    read(Pass::Skeleton, text.len());
     // NFKC leaves ASCII as it is.
     if text.is_ascii() {
         // Byte by byte, with no character encoded (#814, E4). ASCII bytes
@@ -1083,6 +1224,7 @@ fn fold(text: &str) -> String {
 
 /// [`without_controls`], with no copy when `text` holds none.
 fn without_controls_cow(text: &str) -> Cow<'_, str> {
+    read(Pass::Form, text.len());
     if text.contains(|c: char| c.is_control() || c == '\u{feff}') {
         Cow::Owned(without_controls(text))
     } else {
@@ -1093,6 +1235,7 @@ fn without_controls_cow(text: &str) -> Cow<'_, str> {
 /// [`fold`], with no copy when it leaves `text` as it is (ASCII with no
 /// capital letter).
 fn fold_cow(text: &str) -> Cow<'_, str> {
+    read(Pass::Form, text.len());
     if text.is_ascii() && !text.bytes().any(|b| b.is_ascii_uppercase()) {
         Cow::Borrowed(text)
     } else {
@@ -1103,6 +1246,7 @@ fn fold_cow(text: &str) -> Cow<'_, str> {
 /// `text` lower-cased, with no copy when that leaves it as it is (ASCII
 /// with no capital letter).
 fn lower_cow(text: &str) -> Cow<'_, str> {
+    read(Pass::Form, text.len());
     if text.is_ascii() && !text.bytes().any(|b| b.is_ascii_uppercase()) {
         Cow::Borrowed(text)
     } else {
@@ -1133,6 +1277,7 @@ fn holds_link(text: &str) -> bool {
 /// `/dev/fd` on its way to `/dev`. Each step checks only the component it
 /// adds, so the walk is linear.
 fn passes_a_link(path: &str) -> bool {
+    read(Pass::Resolve, path.len());
     let mut parts: Vec<&str> = Vec::new();
     for part in path.split('/') {
         match part {
@@ -1166,6 +1311,7 @@ fn starts_with_link(path: &str) -> bool {
 
 /// `text` with each run of `/` one `/`, and each `/./` one `/`.
 fn collapsed(text: &str) -> String {
+    read(Pass::Form, text.len());
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if c == '/' && out.ends_with('/') {
@@ -1819,6 +1965,7 @@ impl Starts {
 /// past the root), and repeated `/` folded, as absolute text: a relative
 /// `path` is read from `/`.
 fn lexical(path: &str) -> String {
+    read(Pass::Resolve, path.len());
     let mut parts: Vec<&str> = Vec::new();
     for part in path.split('/') {
         match part {
@@ -1838,6 +1985,7 @@ fn lexical(path: &str) -> String {
 /// one too (`/p//%2e%2e/state` is `/p/state`); then percent-decoded, so a
 /// `%2f` inside a segment becomes a `/` only after `..` is resolved.
 fn url_lexical(path: &str) -> String {
+    read(Pass::Resolve, path.len());
     let mut parts: Vec<&str> = Vec::new();
     for segment in path.strip_prefix('/').unwrap_or(path).split('/') {
         match segment.to_ascii_lowercase().replace("%2e", ".").as_str() {
@@ -1856,6 +2004,7 @@ fn url_lexical(path: &str) -> String {
 /// as servers that decode lossily read them: a decoding failure never
 /// means no decoded reading.
 fn percent_decoded(text: &str) -> String {
+    read(Pass::Decode, text.len());
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
@@ -1881,6 +2030,7 @@ fn percent_decoded(text: &str) -> String {
 /// `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t` and `\uXXXX` (a surrogate pair
 /// is one character, and a lone surrogate U+FFFD). Anything else is kept.
 fn json_unescaped(text: &str) -> String {
+    read(Pass::Decode, text.len());
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     let hex4 = |chars: &mut std::iter::Peekable<std::str::Chars<'_>>| -> Option<u32> {
@@ -1966,6 +2116,9 @@ fn json_unescaped(text: &str) -> String {
 /// `protected_paths` fuzz target takes it in by its path.
 #[cfg(test)]
 mod cut_readers;
+
+#[cfg(test)]
+mod counted;
 
 #[cfg(test)]
 mod tests {

@@ -17,7 +17,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use callgate_policy::labels::{self, LabelUse};
@@ -898,15 +898,51 @@ pub struct Gate {
     offload: Option<Arc<dyn Offload>>,
 }
 
-/// Runs CPU-bound work on a thread that may block: the host's
-/// `spawn_blocking` (#297, rule 7 in [`protected`]). The gate has no
-/// runtime of its own, as it has no clock or I/O.
+/// A call's check for protected paths that stopped on the async thread at
+/// its first count (#815, rule 7 in [`protected`]), to be run again from the
+/// start on a thread that may block. Each answer is whether the call names a
+/// protected path, or `None` when the check stopped first, at the count or
+/// because `ended` was set: that is no answer.
+pub trait PathCheck: Send + Sync {
+    /// The check up to its second count ([`protected::SECOND_COUNT`]).
+    fn to_second_count(&self, ended: &AtomicBool) -> Option<bool>;
+
+    /// The check to its end, whatever its work.
+    fn to_its_end(&self, ended: &AtomicBool) -> Option<bool>;
+}
+
+/// Runs the checks that stopped at their first count, in slots on threads
+/// that may block: the host's (#297, #815, rule 7 in [`protected`]). The
+/// gate has no runtime of its own, as it has no clock or I/O.
 #[async_trait]
 pub trait Offload: Send + Sync {
-    /// The answer of `work`, or `None` when it could not run or did not
-    /// finish. The gate then refuses the call: an unchecked call is never
-    /// let through.
-    async fn run(&self, work: Box<dyn FnOnce() -> bool + Send>) -> Option<bool>;
+    /// The answer of `check`, a call of `asker`'s (whoever its host bounds
+    /// checks by), or `None` when it could not run or did not finish. The gate then refuses the call: an
+    /// unchecked call is never let through.
+    async fn run(&self, asker: &str, check: Arc<dyn PathCheck>) -> Option<bool>;
+}
+
+/// [`PathCheck`] of one call's arguments.
+struct ArgumentCheck {
+    protected: Arc<ProtectedPaths>,
+    args: Arc<Value>,
+}
+
+impl PathCheck for ArgumentCheck {
+    fn to_second_count(&self, ended: &AtomicBool) -> Option<bool> {
+        self.up_to(protected::SECOND_COUNT, ended)
+    }
+
+    fn to_its_end(&self, ended: &AtomicBool) -> Option<bool> {
+        self.up_to(u64::MAX, ended)
+    }
+}
+
+impl ArgumentCheck {
+    fn up_to(&self, count: u64, ended: &AtomicBool) -> Option<bool> {
+        let units = protected::Units::up_to(count).until(ended);
+        self.protected.named_within(&self.args, &units)
+    }
 }
 
 impl fmt::Debug for Gate {
@@ -1117,6 +1153,7 @@ impl Gate {
         in_force: &InForce,
         call: &Call,
         unknowns: &Unknowns,
+        asker: &str,
     ) -> SitePathsRead {
         let known = match call.args() {
             _ if unknowns.every_argument() => Value::Null,
@@ -1129,7 +1166,7 @@ impl Gate {
             _ if !unknowns.arguments.is_empty() => Value::Null,
             other => other.clone(),
         };
-        let read = self.read_paths(in_force, &Arc::new(known)).await;
+        let read = self.read_paths(in_force, &Arc::new(known), asker).await;
         SitePathsRead(PathsRead {
             args: Arc::clone(&call.args),
             ..read
@@ -1221,11 +1258,39 @@ impl Gate {
     ///
     /// What the decision uses of the run ([`RunState`]) is read after this
     /// returns (#823).
-    pub async fn read_paths(&self, in_force: &InForce, args: &Arc<Value>) -> PathsRead {
+    pub async fn read_paths(
+        &self,
+        in_force: &InForce,
+        args: &Arc<Value>,
+        asker: &str,
+    ) -> PathsRead {
+        match self.read_paths_here(in_force, args) {
+            Some(read) => read,
+            None => self.read_paths_in_a_slot(in_force, args, asker).await,
+        }
+    }
+
+    /// [`read_paths`](Self::read_paths) for arguments whose check
+    /// [`read_paths_here`](Self::read_paths_here) did not end: through the
+    /// [`Offload`], from the start.
+    pub async fn read_paths_in_a_slot(
+        &self,
+        in_force: &InForce,
+        args: &Arc<Value>,
+        asker: &str,
+    ) -> PathsRead {
+        let check = Arc::new(ArgumentCheck {
+            protected: Arc::clone(in_force.protected()),
+            args: Arc::clone(args),
+        });
+        let named = match &self.offload {
+            Some(offload) => offload.run(asker, check).await.unwrap_or(true),
+            None => true,
+        };
         PathsRead {
             args: Arc::clone(args),
             protected: Arc::clone(in_force.protected()),
-            named: self.names_protected(in_force.protected(), args).await,
+            named,
         }
     }
 
@@ -1251,21 +1316,6 @@ impl Gate {
             return None;
         }
         Some(protected.named_in(args).is_some())
-    }
-
-    async fn names_protected(&self, protected: &Arc<ProtectedPaths>, args: &Arc<Value>) -> bool {
-        if let Some(named) = self.named_here(protected, args) {
-            return named;
-        }
-        let Some(offload) = &self.offload else {
-            return true;
-        };
-        let paths = Arc::clone(protected);
-        let args = Arc::clone(args);
-        offload
-            .run(Box::new(move || paths.named_in(&args).is_some()))
-            .await
-            .unwrap_or(true)
     }
 
     /// The gate, counting budgets in `ledger` (GAT-007). A policy with
@@ -1514,7 +1564,7 @@ impl Gate {
 impl Gate {
     /// Both steps of a decision, for a test that gives the run's state.
     async fn check_fixed(&self, in_force: &InForce, call: &Call, run: &RunState) -> Outcome {
-        let paths = self.read_paths(in_force, call.shared_args()).await;
+        let paths = self.read_paths(in_force, call.shared_args(), "").await;
         self.check(in_force, call, &paths, run).await
     }
 }
@@ -1638,9 +1688,12 @@ mod tests {
 
         #[async_trait]
         impl Offload for Counting {
-            async fn run(&self, work: Box<dyn FnOnce() -> bool + Send>) -> Option<bool> {
+            async fn run(&self, _: &str, check: Arc<dyn PathCheck>) -> Option<bool> {
                 self.runs.fetch_add(1, Ordering::Relaxed);
-                (!self.fails).then(work)
+                if self.fails {
+                    return None;
+                }
+                check.to_its_end(&AtomicBool::new(false))
             }
         }
 
@@ -1726,7 +1779,7 @@ mod tests {
         let args = Arc::new(json!({"path": "/p/notes.txt"}));
         let write = Call::new("svc.write", Arc::clone(&args));
         let send = Call::new("svc.send", Arc::clone(&args));
-        let read = gate.read_paths(&in_force, &args).await;
+        let read = gate.read_paths(&in_force, &args, "").await;
         assert!(read.is_of(&in_force, &args));
         assert!(matches!(
             gate.check(&in_force, &write, &read, &run).await,
@@ -1762,7 +1815,7 @@ mod tests {
 
         #[async_trait]
         impl Offload for Never {
-            async fn run(&self, _: Box<dyn FnOnce() -> bool + Send>) -> Option<bool> {
+            async fn run(&self, _: &str, _: Arc<dyn PathCheck>) -> Option<bool> {
                 panic!("a read without a wait went to the offload");
             }
         }

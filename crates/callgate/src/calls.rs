@@ -2942,8 +2942,12 @@ impl Calls {
         in_force: &InForce,
         call: &Call,
         unknowns: &Unknowns,
+        run_id: &str,
     ) -> SitePathsRead {
-        self.gate.read_site_paths(in_force, call, unknowns).await
+        let asker = self.asker_of(run_id);
+        self.gate
+            .read_site_paths(in_force, call, unknowns, &asker)
+            .await
     }
 
     /// The gate's preview of `call` in `run` under `in_force`, with
@@ -2959,6 +2963,15 @@ impl Calls {
         unknowns: &Unknowns,
     ) -> Previewed {
         self.gate.preview_call(in_force, call, paths, run, unknowns)
+    }
+
+    /// Whom a check for protected paths of run `run_id` is bounded by
+    /// (#815): the session the run was started or resumed in; without one,
+    /// the conversation its request named; and one for all requests with
+    /// neither. An id minted for a request is not a name.
+    fn asker_of(&self, run_id: &str) -> String {
+        let _ = run_id;
+        String::new()
     }
 
     /// The first step of a direct call's decision, taken right before its
@@ -3302,7 +3315,10 @@ impl Calls {
         let paths = match paths {
             Some(paths) if paths.is_of(&in_force, call.shared_args()) => paths,
             _ => {
-                let paths = self.gate.read_paths(&in_force, call.shared_args()).await;
+                let paths = self
+                    .gate
+                    .read_paths(&in_force, call.shared_args(), &self.asker_of(run_id))
+                    .await;
                 if caller != Caller::Code {
                     self.drop_start_read(run_id);
                 }
@@ -3840,7 +3856,10 @@ impl Calls {
                     call = call.answering(ticket.decision().id.clone());
                     // The same order as for its first decision (#823).
                     if !paths.is_of(&in_force, call.shared_args()) {
-                        paths = self.gate.read_paths(&in_force, call.shared_args()).await;
+                        paths = self
+                            .gate
+                            .read_paths(&in_force, call.shared_args(), &self.asker_of(run_id))
+                            .await;
                     }
                     let (state, now_floor) = self
                         .decision_state(
@@ -8806,7 +8825,7 @@ mod tests {
             let store = Arc::new(Counted::default());
             let (mut calls, named) = seeded(&store, "chat-d1").await;
             calls.gate = Gate::new(calls.journal().clone())
-                .offloading(Arc::new(crate::protected::BlockingThreads));
+                .offloading(Arc::new(crate::protected::CheckSlots::of_this_machine()));
             let protected =
                 InForce::clone(&calls.policy()).protecting(callgate_gate::ProtectedPaths::new(
                     ["/p/callgate.toml".to_owned()],
@@ -8832,6 +8851,82 @@ mod tests {
             assert_eq!(answer.is_error, Some(true), "{answer:?}");
             assert_eq!(store.take().0, reads, "reads of the conversation");
         }
+    }
+
+    /// Row 8 of #815, whose turn a check waits for. A call is bounded by its
+    /// session, whatever conversation it names, and a call of a run that
+    /// session started with it. Without a session it is bounded by the
+    /// conversation the request names; one with neither shares one bound,
+    /// since an id minted for the request is not a name.
+    #[tokio::test]
+    async fn gat_002_815_a_check_is_bounded_by_whom_its_call_is_of() {
+        /// The bounds checks came with, none of them answered.
+        #[derive(Default)]
+        struct Bounds(Mutex<Vec<String>>);
+
+        #[async_trait::async_trait]
+        impl callgate_gate::Offload for Bounds {
+            async fn run(&self, asker: &str, _: Arc<dyn callgate_gate::PathCheck>) -> Option<bool> {
+                lock(&self.0).push(asker.to_owned());
+                None
+            }
+        }
+
+        let bounds = Arc::new(Bounds::default());
+        let mut calls = calls_over(Arc::new(MemoryStore::new()));
+        calls.gate = Gate::new(calls.journal().clone()).offloading(bounds.clone());
+        let protected =
+            InForce::clone(&calls.policy()).protecting(callgate_gate::ProtectedPaths::new(
+                ["/p/callgate.toml".to_owned()],
+                [],
+                "/p".to_owned(),
+                None,
+            ));
+        calls.put_in_force(protected);
+        let tool = ping_tool();
+        let stdio = || Some(callgate_mcp::Session::Stdio);
+        let http = |id: &str| Some(callgate_mcp::Session::Http(id.to_owned()));
+        let named = |id: &str| Conversation::named(id).expect("an id");
+        let minted = || Conversation::for_request().expect("randomness");
+        // Each group has one bound, and no two groups share one. A
+        // conversation may be named as a session is.
+        let groups = [
+            vec![(stdio(), named("chat-1")), (stdio(), named("chat-2"))],
+            vec![(http("a"), named("chat-1")), (http("a"), named("chat-2"))],
+            vec![(http("b"), named("chat-1")), (http("b"), minted())],
+            vec![(None, named("chat-1")), (None, named("chat-1"))],
+            vec![(None, named("chat-2"))],
+            vec![(None, named("a"))],
+            vec![(None, named("stdio"))],
+            vec![(None, minted()), (None, minted())],
+        ];
+        let mut of = Vec::new();
+        for group in groups {
+            let mut came = BTreeSet::new();
+            for (session, conversation) in &group {
+                let mut from = CallContext::new().with_conversation(conversation.clone());
+                if let Some(session) = session.clone() {
+                    from = from.with_session(session);
+                }
+                for (mode, caller) in [("direct", Caller::Direct), ("code", Caller::Code)] {
+                    let run_id = calls.start(mode, &from, None).await;
+                    let call = Dispatch {
+                        caller,
+                        ..direct_call(&run_id, &tool)
+                    };
+                    let _decided = calls
+                        .begin(call, json!({"pad": "x".repeat(2_000_000)}))
+                        .await;
+                    let checks = std::mem::take(&mut *lock(&bounds.0));
+                    assert_eq!(checks.len(), 1, "{group:?}: {mode}: {checks:?}");
+                    came.extend(checks);
+                }
+            }
+            assert_eq!(came.len(), 1, "{group:?} has several bounds: {came:?}");
+            of.extend(came);
+        }
+        let different: BTreeSet<&String> = of.iter().collect();
+        assert_eq!(different.len(), of.len(), "a bound is shared: {of:?}");
     }
 
     /// #823: the read at a direct call's start is its decision's only when

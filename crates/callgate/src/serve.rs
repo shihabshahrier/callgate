@@ -999,7 +999,7 @@ pub(crate) async fn open(
     let gate = Gate::new(journal.clone())
         .with_ledger(Arc::new(ledger))
         .approvals(approvals)
-        .offloading(Arc::new(crate::protected::BlockingThreads))
+        .offloading(Arc::new(crate::protected::CheckSlots::of_this_machine()))
         .instance(&instance);
     // GAT-009: the rules, the labels, the trusted servers and the
     // protected paths, as the one value calls are decided under.

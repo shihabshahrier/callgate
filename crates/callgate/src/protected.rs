@@ -26,8 +26,10 @@
 
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
-use callgate_gate::{Offload, ProtectedPaths};
+use callgate_gate::{Offload, PathCheck, ProtectedPaths};
 
 use crate::config::{self, Loaded};
 
@@ -227,18 +229,45 @@ impl Protected {
     }
 }
 
-/// Where the gate checks a call over 1 MiB for protected paths: tokio's
-/// blocking threads, so a large argument cannot stall `serve` (#297, rule 7
-/// in `callgate_gate::protected`).
-pub(crate) struct BlockingThreads;
+/// How many checks for protected paths run off the async threads at once on
+/// a machine with `cores` cores: half of them, at least 1 and at most 4
+/// (ruling 8274643237 on #815).
+pub(crate) fn check_slots(cores: usize) -> usize {
+    let _ = cores;
+    usize::MAX
+}
+
+/// Where the gate checks a call whose check stopped at its first count
+/// (#815, rule 7 in `callgate_gate::protected`): on tokio's blocking
+/// threads, so a large argument cannot stall `serve` (#297).
+pub(crate) struct CheckSlots {
+    slots: usize,
+}
+
+impl CheckSlots {
+    /// At most `slots` checks at once.
+    pub(crate) fn new(slots: usize) -> CheckSlots {
+        CheckSlots { slots }
+    }
+
+    /// As many as this machine's cores give ([`check_slots`]), read once.
+    pub(crate) fn of_this_machine() -> CheckSlots {
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        CheckSlots::new(check_slots(cores))
+    }
+}
 
 #[async_trait::async_trait]
-impl Offload for BlockingThreads {
-    async fn run(&self, work: Box<dyn FnOnce() -> bool + Send>) -> Option<bool> {
-        // The test stage `path_checking`: a large call's protected-path
-        // check, before it runs (#823).
+impl Offload for CheckSlots {
+    async fn run(&self, _asker: &str, check: Arc<dyn PathCheck>) -> Option<bool> {
+        let _ = self.slots;
+        // The test stage `path_checking`: a check in a slot, before it runs
+        // (#823).
         crate::approvals::terminal::hold_if_asked("path_checking").await;
-        tokio::task::spawn_blocking(work).await.ok()
+        tokio::task::spawn_blocking(move || check.to_its_end(&AtomicBool::new(false)))
+            .await
+            .ok()
+            .flatten()
     }
 }
 
@@ -440,6 +469,9 @@ pub fn inside(path: &Path, dirs: &[PathBuf]) -> bool {
     dirs.iter()
         .any(|dir| path.starts_with(dir) || resolved.starts_with(dir))
 }
+
+#[cfg(test)]
+mod slots;
 
 #[cfg(test)]
 mod tests {

@@ -446,7 +446,9 @@ pub(crate) async fn analyze(
             run_calls: true,
             run_taint: Vec::new(),
         };
-        let paths = calls.read_site_paths(&in_force, &call, &unknowns).await;
+        let paths = calls
+            .read_site_paths(&in_force, &call, &unknowns, run_id)
+            .await;
         labelled.push(Labelled {
             site,
             tool: name,
