@@ -1306,6 +1306,32 @@ mod tests {
         assert_eq!(after, vec!["KILL-NOW"], "a group that left was signalled");
     }
 
+    /// Rule 5 of #850 (8286965335): a group registered once an exit with no
+    /// stop has begun is killed by its registration, since the exit's read may
+    /// have been before it; and no other spawn begins. nextest gives each test
+    /// a process of its own, so the registry closed here is closed for no
+    /// other.
+    #[tokio::test]
+    async fn dx_001_850_a_group_registered_after_the_close_is_killed_at_once() {
+        let _serial = SERIAL.lock().await;
+        let (a, b) = (900_000_850, 900_000_851);
+        fake_set(a, true, Some(true));
+        fake_set(b, true, Some(true));
+        let before = group(a, owner());
+        let sent_before = fake_sent(a);
+        let under_way = starting();
+        start_no_more();
+        let after = group(b, owner());
+        let sent_after = fake_sent(b);
+        let refused = starting().is_none();
+        fake_clear(&[a, b]);
+        drop((before, after));
+        assert!(under_way.is_some(), "an open registry refused a spawn");
+        assert_eq!(sent_before, Vec::<&str>::new(), "before the exit began");
+        assert_eq!(sent_after, vec!["KILL-NOW"], "after it began");
+        assert!(refused, "a spawn began after the close");
+    }
+
     /// A leader reaped while children remain (ESRCH from `getpgid`) is
     /// still signalled, which #138's wrapper case needs.
     #[tokio::test]

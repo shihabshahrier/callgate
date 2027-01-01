@@ -2259,6 +2259,25 @@ exit 3
         assert_eq!(sent(pid), 1, "a child that left was killed again");
     }
 
+    #[tokio::test]
+    async fn dx_001_850_a_child_entered_after_the_close_is_killed_at_once() {
+        // Rule 5 of #850 (8286965335): a child entered once an exit with no
+        // stop has begun is killed by its entry, since the exit's read may
+        // have been before it. Here one that was out to be probed, which
+        // passes the same entry as a spawn. And no other child starts.
+        // nextest gives each test a process of its own, so the registry
+        // closed here is closed for no other.
+        let mut child = owned("exec sleep 30");
+        let pid = child.id().expect("pid");
+        assert!(child.is_alive());
+        assert_eq!(sent(pid), 0, "before the exit began");
+        start_no_more();
+        assert!(child.is_alive());
+        assert_eq!(sent(pid), 1, "after it began");
+        let started = Owned::spawn(Command::new("/bin/sh").args(["-c", "exit 0"]));
+        assert!(started.is_err(), "a child was started after the close");
+    }
+
     // --- #629: every child the executor starts leads a group of its own ---
 
     /// A binary the nextest setup script `worker` built next to this test
