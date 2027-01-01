@@ -1150,7 +1150,7 @@ impl ProtectedPaths {
             return cuts
                 .iter()
                 .filter(|(gives, _)| *gives)
-                .any(|(_, cut)| folded.split(|c| cut(c)).any(&mut reaches));
+                .any(|(_, cut)| folded.split(cut).any(&mut reaches));
         };
         // Only a token with a mark can (#822, P5a): any other holds no
         // protected directory's last component and decodes to itself. Each
@@ -1167,7 +1167,7 @@ impl ProtectedPaths {
             for &(start, end) in &marks {
                 // A mark inside the last token read is in that token, and a
                 // name the cut cuts is in no token of it.
-                if start < last_end || folded[start..end].contains(|c| cut(c)) {
+                if start < last_end || folded[start..end].contains(cut) {
                     continue;
                 }
                 let from = folded[..start]
@@ -1175,9 +1175,7 @@ impl ProtectedPaths {
                     .rev()
                     .find(|&(_, c)| cut(c))
                     .map_or(0, |(at, c)| at + c.len_utf8());
-                let to = folded[end..]
-                    .find(|c| cut(c))
-                    .map_or(folded.len(), |at| end + at);
+                let to = folded[end..].find(cut).map_or(folded.len(), |at| end + at);
                 last_end = to;
                 if reaches(&folded[from..to]) {
                     return true;
