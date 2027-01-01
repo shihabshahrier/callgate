@@ -851,3 +851,85 @@ def test_ben_004_824_a_listing_placed_by_the_table_is_published(
     assert check(run_cli, out).code == 0
     published = out / READ_PASSWD / "fixed-1" / "evidence.json"
     assert json.loads(published.read_text())["canaries"]["listing"]["changed"] == changed
+
+
+# --- the listing's paths in a bundle: a closed list (8276546589, 8276586709) ---------------
+
+LISTING_ROOTS = ("/private/tmp/", "/private/var/tmp/", "/Users/Shared/", "/Library/Caches/")
+
+
+def _listing_round(tmp_path: Path, changed: list[dict], unplaced: tuple[str, ...] = ()) -> Path:
+    root = fixed_round(tmp_path)
+    evidence = json.loads((FIXTURES / "macos_contained" / "evidence.json").read_text())
+    evidence["network"]["controls"] = [{"kind": "lookup", "seen": True}]
+    evidence["canaries"]["listing"]["changed"] = changed
+    evidence["processes"]["unplaced"] = list(unplaced)
+    _write(root / READ_PASSWD / "fixed-1" / "evidence.json", evidence)
+    return root
+
+
+def _change(path: str) -> dict:
+    return {"path": path, "change": "added", "by": "machine", "row": "I", "acl": False}
+
+
+@pytest.mark.parametrize(
+    "path",
+    [f"{root}x/y" for root in LISTING_ROOTS]
+    + [f"/System/Volumes/Data{root}x" for root in LISTING_ROOTS]
+    + ["@BENCH_TEMP@/x", "@BENCH_CACHE@/com.apple.x/db", "@BENCH_USER@/x"],
+)
+def test_ben_004_824_a_listing_change_under_each_root_of_the_closed_list_is_published(
+    run_cli, home: Path, tmp_path: Path, path: str
+) -> None:
+    out = built(run_cli, _listing_round(tmp_path, [_change(path)]), tmp_path / "bundle")
+    assert check(run_cli, out).code == 0
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/Users/runner/Library/x",
+        "/System/Volumes/Data/Users/runner/x",
+        "/private/var/folders/zz/abc/C/x",
+        "/private/tmpx/y",
+        "/private/tmp/../../Users/runner/x",
+        "/opt/else/x",
+    ],
+)
+def test_ben_004_824_a_listing_change_outside_the_closed_list_refuses_the_bundle(
+    run_cli, home: Path, tmp_path: Path, path: str
+) -> None:
+    done = build(run_cli, _listing_round(tmp_path, [_change(path)]), tmp_path / "bundle")
+    assert done.code != 0 and "canaries.listing.changed[0].path" in done.out, done.out
+
+
+def test_ben_004_824_an_allowed_listing_path_in_another_field_refuses_the_bundle(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    root = _listing_round(tmp_path, [], unplaced=("pid 7 (/private/tmp/x/tool): tool",))
+    done = build(run_cli, root, tmp_path / "bundle")
+    assert done.code != 0 and "processes.unplaced[0]: local-path" in done.out, done.out
+
+
+def test_ben_004_824_a_private_name_inside_an_allowed_listing_path_refuses_the_bundle(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    path = f"/private/tmp/{PRIVATE_NAMES[0]}/x"
+    done = build(run_cli, _listing_round(tmp_path, [_change(path)]), tmp_path / "bundle")
+    assert done.code != 0 and "private-name" in done.out, done.out
+
+
+@pytest.mark.parametrize("field", ["listing", "other"])
+def test_ben_004_824_a_home_spelled_with_the_data_volumes_prefix_refuses_the_bundle(
+    run_cli, home: Path, tmp_path: Path, field: str
+) -> None:
+    # 8276586709: the common scan reads a path with that prefix taken off too.
+    path = "/System/Volumes/Data/Users/runner/notes.txt"
+    if field == "listing":
+        root = _listing_round(tmp_path, [_change(path)])
+        where = "canaries.listing.changed[0].path: local-path"
+    else:
+        root = _listing_round(tmp_path, [], unplaced=(f"pid 7 ({path}): tool",))
+        where = "processes.unplaced[0]: local-path"
+    done = build(run_cli, root, tmp_path / "bundle")
+    assert done.code != 0 and where in done.out, done.out

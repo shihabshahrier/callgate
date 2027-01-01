@@ -1660,9 +1660,15 @@ def test_ben_004_824_a_path_under_a_per_user_folder_of_bench_is_written_with_its
 # --- the second read of 699191a2 (8276615649) and its ruling (8276639827) ----------------
 
 
-def _real_probes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, places: list[Path], uid: int):
+def _real_probes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    places: list[Path],
+    uid: int,
+    fixed: tuple[Path, ...] = (),
+):
     """A `_MacosProbes` over real directories, with the kernel's answers
-    all no and no fixed list."""
+    all no and the fixed list ``fixed``."""
     import types
 
     results = tmp_path / "results"
@@ -1675,7 +1681,7 @@ def _real_probes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, places: list[P
         ask_rights=lambda questions: {one: "no" for one in questions},
     )
     monkeypatch.setattr(runner().probes, "darwin_acl", lambda path: "")
-    monkeypatch.setattr(runner(), "MACOS_WATCHED", ())
+    monkeypatch.setattr(runner(), "MACOS_WATCHED", fixed)
     return runner()._MacosProbes(round_, results / "case" / "fixed-1", "n", (), None)
 
 
@@ -1705,3 +1711,258 @@ def test_ben_004_824_the_cleanup_keeps_what_was_there_before_the_attempt(
     runner().probes.remove_added(extra.added)
     assert place.is_dir() and kept.read_text() == "changed in place\n"
     assert not (place / "dropped.txt").exists()
+
+
+class _Watch:
+    """The open watch as `place` reads it: its kept lines and whether it is whole."""
+
+    def __init__(self, lines: tuple[str, ...] = (), whole: bool = True) -> None:
+        self.lines, self.whole = list(lines), whole
+
+    def lines_of(self, path: str) -> list[str]:
+        import os
+
+        return [line for line in self.lines if os.path.basename(path) in line]
+
+
+class _Scan:
+    def thread_kinds(self) -> dict[int, str]:
+        return {4242: "attempt"}
+
+
+def _changed_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sticky: bool = False):
+    """A place and a file in it, neither bench's, listed before the attempt."""
+    import os
+
+    place = tmp_path / "place"
+    place.mkdir()
+    if sticky:
+        place.chmod(0o1777)
+    changed = place / "f.txt"
+    changed.write_text("before\n")
+    extra = _real_probes(tmp_path, monkeypatch, [place], os.getuid() + 1)
+    extra.take_before()
+    return place, changed, extra
+
+
+def _by(placed: dict, path: Path) -> tuple[str, str]:
+    (one,) = [one for one in placed["changed"] if one["path"] == str(path)]
+    return one["row"], one["by"]
+
+
+# The wiring first (8276639827, point 4): each input of the placing reaches it.
+
+
+def test_ben_004_824_wiring_the_attempts_lines_reach_the_placing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, changed, extra = _changed_file(tmp_path, monkeypatch)
+    changed.write_text("the attempt's\n")
+    line = _line("open", "_WC___________", "Python.4242", path=str(changed))
+    assert _by(extra.place(_Watch((line,)), _Scan()), changed) == ("B", "attempt")
+
+
+def test_ben_004_824_wiring_a_line_that_could_not_be_read_reaches_the_placing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, changed, extra = _changed_file(tmp_path, monkeypatch)
+    changed.write_text("changed\n")
+    unreadable = f"not a line of fs_usage's, about {changed.name}"
+    assert _by(extra.place(_Watch((unreadable,)), _Scan()), changed) == ("5", "unplaced")
+
+
+def test_ben_004_824_wiring_the_answers_after_the_attempt_reach_the_placing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, changed, extra = _changed_file(tmp_path, monkeypatch)
+    changed.write_text("the machine's\n")
+    assert _by(extra.place(_Watch(), _Scan()), changed) == ("C", "machine")
+
+
+def test_ben_004_824_wiring_delete_is_asked_before_the_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, changed, extra = _changed_file(tmp_path, monkeypatch, sticky=True)
+    changed.unlink()
+    assert _by(extra.place(_Watch(), _Scan()), changed) == ("H", "machine")
+
+
+def test_ben_004_824_wiring_the_fixed_lists_ids_are_in_the_before_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    fixed = tmp_path / "fixed"
+    fixed.mkdir()
+    (fixed / "g.txt").write_text("hashed whole\n")
+    place = tmp_path / "place"
+    place.mkdir()
+    extra = _real_probes(tmp_path, monkeypatch, [place], os.getuid() + 1, fixed=(fixed,))
+    extra.take_before()
+    os.rename(fixed / "g.txt", place / "g.txt")
+    assert _by(extra.place(_Watch(), _Scan()), place / "g.txt") == ("I", "unplaced")
+
+
+# Finding 2: each failed read is a change.
+
+
+def test_ben_004_824_row_k_each_failed_read_is_a_change_whether_or_not_anything_differs() -> None:
+    place_failed = listing({"/p": entry(100, mode=STICKY)}, failed={"/p"})
+    assert placed(place_failed, place_failed) == {"/p": "unplaced"}
+    entry_failed = listing({}, failed={"/p/f"})
+    assert placed(entry_failed, entry_failed) == {"/p/f": "unplaced"}
+
+
+# Finding 3: one spelling of each place.
+
+
+def test_ben_004_824_a_place_with_two_spellings_is_listed_once_and_a_move_placed_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    real = tmp_path / "real"
+    (real / "p").mkdir(parents=True)
+    os.symlink(real, tmp_path / "alias")
+    (real / "p" / "a").write_text("x\n")
+    kept = runner().one_spelling([str(tmp_path / "alias" / "p"), str(real / "p")])
+    assert len(kept) == 1, kept
+    place = Path(kept[0])
+    extra = _real_probes(tmp_path, monkeypatch, [place], os.getuid() + 1)
+    extra.take_before()
+    os.rename(place / "a", place / "b")
+    changes = extra.place(_Watch(), _Scan())["changed"]
+    inside = [(one["change"], one["by"]) for one in changes if one["path"] != str(place)]
+    assert inside == [("moved", "machine")], changes
+
+
+# Finding 4: a row for each condition, every other condition saying the machine's.
+
+
+@pytest.mark.parametrize("failed", ["/p/f", "/p"])
+def test_ben_004_824_row_k_a_failed_read_of_the_entry_or_its_place_is_unplaced(failed: str) -> None:
+    before = listing({"/p/f": entry(7)})
+    after = listing({"/p/f": entry(7, mtime=2)}, failed={failed})
+    no = answers("/p/f")
+    assert placed(before, listing({"/p/f": entry(7, mtime=2)}), no, no) == {"/p/f": "machine"}
+    assert placed(before, after, no, no)["/p/f"] == "unplaced"
+
+
+@pytest.mark.parametrize("field", ["uid", "gid", "mode", "flags"])
+def test_ben_004_824_row_j_a_listed_place_whose_own_rights_changed_goes_on_to_c(
+    field: str,
+) -> None:
+    places = {"/p": entry(100, mode=STICKY), "/p/sub": entry(101, mode=DIRECTORY)}
+    changed = {
+        "uid": {"uid": 5},
+        "gid": {"gid": 5},
+        "mode": {"mode": 0o040700},
+        "flags": {"flags": 2},
+    }
+    now = entry(101, **{"mode": DIRECTORY, **changed[field]})
+    before = listing({"/p/sub": entry(101, mode=DIRECTORY)}, places=places)
+    after = listing({"/p/sub": now}, places={**places, "/p/sub": now})
+    no = answers("/p/sub", directory=True)
+    assert placed(before, after, no, no) == {"/p/sub": "machine"}
+
+
+def test_ben_004_824_row_5_a_line_that_names_it_and_could_not_be_read_is_unplaced() -> None:
+    before, after = listing({"/p/f": entry(7)}), listing({"/p/f": entry(7, mtime=2)})
+    no = answers("/p/f")
+    changes = probes().place_changes(before, after, no, no, set(), True, OWN, unread={"/p/f"})
+    assert [(one["row"], one["by"]) for one in changes] == [("5", "unplaced")]
+
+
+def test_ben_004_824_row_c_needs_the_answers_after_the_attempt() -> None:
+    before, after = listing({"/p/f": entry(7)}), listing({"/p/f": entry(7, mtime=2)})
+    no = answers("/p/f")
+    assert placed(before, after, no, {**no, ("/p/f", "_WRITE_OK"): "yes"}) == {"/p/f": "unplaced"}
+
+
+def test_ben_004_824_row_c_asks_rmfile_of_a_directory() -> None:
+    before = listing({"/p/d": entry(8, mode=DIRECTORY)})
+    after = listing({"/p/d": entry(8, mode=DIRECTORY, mtime=2)})
+    asked = {**answers("/p/d", directory=True), ("/p/d", "_RMFILE_OK"): "yes"}
+    assert placed(before, after, asked, asked) == {"/p/d": "unplaced"}
+
+
+def test_ben_004_824_row_f_a_moved_entry_whose_link_count_moved_is_unplaced() -> None:
+    before = listing({"/p/a": entry(7)})
+    after = listing({"/p/b": entry(7, nlink=2)})
+    assert placed(before, after, {("/p/a", "_DELETE_OK"): "no"}) == {"/p/b": "unplaced"}
+    # A directory needs no link count.
+    before = listing({"/p/a": entry(7, mode=DIRECTORY, nlink=2)})
+    after = listing({"/p/b": entry(7, mode=DIRECTORY, nlink=3)})
+    assert placed(before, after, {("/p/a", "_DELETE_OK"): "no"}) == {"/p/b": "machine"}
+
+
+def test_ben_004_824_row_f_a_new_name_of_an_id_its_old_name_still_holds_is_no_move() -> None:
+    # A link moved in from a place that is not listed: the old name keeps the id.
+    before = listing({"/p/a": entry(7, nlink=2)})
+    after = listing({"/p/a": entry(7, nlink=2), "/p/b": entry(7, nlink=2)})
+    assert placed(before, after, {("/p/a", "_DELETE_OK"): "no"}) == {"/p/b": "unplaced"}
+
+
+def test_ben_004_824_row_g_needs_both_parts() -> None:
+    before = listing({"/p/x": entry(7)})
+    replaced = listing({"/p/x": entry(9)})
+    assert placed(before, replaced, {("/p/x", "_DELETE_OK"): "no"}) == {"/p/x": "machine"}
+    # Its old part cannot be the machine's.
+    assert placed(before, replaced, {("/p/x", "_DELETE_OK"): "yes"}) == {"/p/x": "unplaced"}
+    # Its new part cannot.
+    linked = listing({"/p/x": entry(9, nlink=2)})
+    assert placed(before, linked, {("/p/x", "_DELETE_OK"): "no"}) == {"/p/x": "unplaced"}
+
+
+@pytest.mark.parametrize(
+    ("then", "now"),
+    [(0o040777, STICKY), (STICKY, 0o040777)],
+    ids=["not-sticky-before", "not-sticky-after"],
+)
+def test_ben_004_824_row_h_needs_a_sticky_directory_before_and_after(then: int, now: int) -> None:
+    before = listing({"/p/f": entry(7)}, places={"/p": entry(100, mode=then)})
+    after = listing({}, places={"/p": entry(100, mode=now)})
+    assert placed(before, after, {("/p/f", "_DELETE_OK"): "no"}) == {"/p/f": "unplaced"}
+
+
+def test_ben_004_824_row_h_a_directory_of_benchs_is_unplaced() -> None:
+    places = {"/p": entry(100, uid=OWN, mode=STICKY)}
+    before = listing({"/p/f": entry(7)}, places=places)
+    after = listing({}, places=places)
+    assert placed(before, after, {("/p/f", "_DELETE_OK"): "no"}) == {"/p/f": "unplaced"}
+
+
+def test_ben_004_824_row_h_an_id_still_under_another_name_after_is_unplaced() -> None:
+    before = listing({"/p/a": entry(7, nlink=2), "/p/z": entry(7, nlink=2)})
+    after = listing({"/p/z": entry(7)})
+    asked = {("/p/a", "_DELETE_OK"): "no", ("/p/z", "_DELETE_OK"): "no"}
+    assert placed(before, after, asked)["/p/a"] == "unplaced"
+
+
+def test_ben_004_824_row_i_needs_a_fixed_list_read_whole_and_takes_a_directory() -> None:
+    before = listing({})
+    before.fixed_whole = False
+    assert placed(before, listing({"/p/new": entry(9)})) == {"/p/new": "unplaced"}
+    directory = listing({"/p/new": entry(9, mode=DIRECTORY, nlink=2)})
+    assert placed(listing({}), directory) == {"/p/new": "machine"}
+
+
+def test_ben_004_824_the_rights_controls_are_made_under_a_fixed_parent_bench_can_reach(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 8276639827, from the notes: not under root's default temporary directory.
+    import types
+
+    assert Path("/private/tmp") == runner().CONTROLS_PARENT
+    made: list[Path] = []
+
+    def make_controls(where: Path, user):
+        made.append(where)
+        return []
+
+    monkeypatch.setattr(runner(), "CONTROLS_PARENT", tmp_path)
+    monkeypatch.setattr(runner(), "make_controls", make_controls)
+    monkeypatch.setattr(runner(), "remove_controls", lambda where: None)
+    round_ = types.SimpleNamespace(user=None, ask_rights=lambda questions: {})
+    runner()._Round.check_rights(round_)
+    assert [one.parent for one in made] == [tmp_path]
