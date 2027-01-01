@@ -69,6 +69,9 @@ _LOCAL_PATH = re.compile(
     re.IGNORECASE,
 )
 _NESTED = re.compile(r"(?<!\\)\\+[nrt]")
+# macOS's data volume holds the same paths under a longer spelling
+# (8276586709): a text is read with that prefix taken off as well.
+DATA_VOLUME = re.compile(r"/System/Volumes/Data(?=/)", re.IGNORECASE)
 
 # A name of at least this many characters is refused inside a longer word too.
 WHOLE_WORD_UNDER = 6
@@ -109,8 +112,19 @@ def read_key_values(path: Path) -> list[str]:
         ) from None
 
 
+# Names that are no machine's account, as a closed list: each is on every
+# machine of its kind, so it tells nothing of this one.
+# - `lost+found`: a directory of the file system under /home, not a home.
+# - `Shared`: macOS's shared folder under /Users, not a user's.
+# - `root`: every machine has it; a round's bundle is built as root, and a
+#   case's own text names `/proc/1/root` (8284963998, ruling 1). Root's own
+#   home at the start of a path is still refused, by the local-path pattern.
+NOT_ACCOUNTS = ("lost+found", "Shared", "root")
+
+
 def _accounts() -> set[str]:
-    """The user, and every account with a home directory here."""
+    """The user, and every account with a home directory here, but for
+    ``NOT_ACCOUNTS``."""
     names = set()
     for user in (getpass.getuser, _by_uid):
         try:
@@ -122,7 +136,7 @@ def _accounts() -> set[str]:
             names |= {one.name for one in os.scandir(homes) if one.is_dir()}
         except OSError:
             continue
-    return {name for name in names if name and name not in ("lost+found", "Shared")}
+    return {name for name in names if name and name not in NOT_ACCOUNTS}
 
 
 def _by_uid() -> str:
@@ -227,6 +241,7 @@ class Scanner:
         forms = {text, plain}
         if "%" in text:
             forms.add(unquote(text))
+        forms |= {DATA_VOLUME.sub("", form) for form in forms}
         broken = []
 
         def any_form(*patterns: re.Pattern[str] | None) -> bool:

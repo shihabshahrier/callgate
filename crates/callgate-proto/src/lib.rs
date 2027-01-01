@@ -21,6 +21,8 @@ pub mod private_key;
 pub mod python;
 pub mod schema;
 pub mod slots;
+#[cfg(feature = "test-hooks")]
+pub mod test_exit;
 pub mod text;
 pub mod trace;
 pub mod tree;

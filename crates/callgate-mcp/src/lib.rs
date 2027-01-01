@@ -48,7 +48,9 @@ pub use front::{
     error_result, is_conversation_id, random_id,
 };
 pub use group::{
-    GRACE as SERVER_STOP_GRACE, kill_all_now as kill_all_servers_now, stop_all as stop_all_servers,
+    GRACE as SERVER_STOP_GRACE, kill_all_now as kill_all_servers_now,
+    start_no_more as start_no_more_servers, stop_all as stop_all_servers,
+    wait_for_spawns as wait_for_server_spawns,
 };
 // TRU-003's fuzz target `http_body` reads bodies as the HTTP client does.
 #[doc(hidden)]

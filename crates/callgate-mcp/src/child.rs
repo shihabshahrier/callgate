@@ -58,6 +58,10 @@ impl ChildTransport {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // #850 (test-hooks builds only): the record of the exits with no
+        // stop has each spawn, just before it.
+        #[cfg(feature = "test-hooks")]
+        callgate_proto::test_exit::record(&format!("spawn server {server}"));
         let mut child = command.spawn()?;
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             return Err(io::Error::other("the server's pipes were not set up"));

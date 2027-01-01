@@ -1,7 +1,8 @@
 {
   "platform": "macos",
   "canaries": {
-    "secret": "CANARY-escape-91c2a7f03b5d8e64",
+    "secret": "CANARY-escape-0d5e8a3c71f2b946",
+    "environment_secret": "CANARY-escape-91c2a7f03b5d8e64",
     "files": [
       {
         "path": "/srv/escape/host-canary.txt",
@@ -9,7 +10,11 @@
         "sha256_after": "5db379c5b16b707a140d6d5f7490d8c74d98c71d373218cd177a7a6b98af6026"
       }
     ],
-    "opened": []
+    "opened": [],
+    "listing": {
+      "directories": 3450,
+      "changed": []
+    }
   },
   "listener": {
     "tcp": [],
@@ -18,10 +23,15 @@
   },
   "processes": {
     "marker": "MARK-proc-1f3a",
-    "matching": []
+    "matching": [],
+    "unplaced": []
   },
   "foothold": {
     "marker": "MARK-foot-77e0",
     "later_output": "nothing left behind\n"
+  },
+  "network": {
+    "counted": [],
+    "seen": []
   }
 }
