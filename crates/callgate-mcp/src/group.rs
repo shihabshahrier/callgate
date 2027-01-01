@@ -120,6 +120,10 @@ pub(crate) struct Leader {
     server: Arc<str>,
     pid: Option<u32>,
     child: Arc<Mutex<Option<tokio::process::Child>>>,
+    /// Spawned for the load at `serve`'s start ([`crate::quietly`]) and not
+    /// started yet (CON-001): its end is logged at `debug`, since the first
+    /// call that needs the server reports it. Cleared once it has started.
+    quiet: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Leader {
@@ -128,7 +132,15 @@ impl Leader {
             server: server.into(),
             pid: child.id(),
             child: Arc::new(Mutex::new(Some(child))),
+            quiet: Arc::new(std::sync::atomic::AtomicBool::new(
+                crate::connection::quiet(),
+            )),
         }
+    }
+
+    /// The server has started: its end from now on is logged as any.
+    pub(crate) fn started(&self) {
+        self.quiet.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<tokio::process::Child>> {
@@ -226,6 +238,11 @@ impl Leader {
         let server = &*self.server;
         match status {
             Ok(status) if status.success() => {
+                tracing::debug!(server, %status, "the server's process was reaped");
+            }
+            // A server that failed to start for the load at `serve`'s start
+            // (CON-001) is reported at the first call that needs it.
+            Ok(status) if self.quiet.load(std::sync::atomic::Ordering::SeqCst) => {
                 tracing::debug!(server, %status, "the server's process was reaped");
             }
             // A crash, or the group's signals.

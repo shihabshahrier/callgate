@@ -360,7 +360,13 @@ impl Server {
             Err(error) => {
                 state.ended(self.is_stdio(), Duration::ZERO);
                 state.stopped_because = Some(error.to_string());
-                tracing::warn!(server = %self.name(), error = %error, "the server did not start");
+                // Started for the load at `serve`'s start (CON-001), it is
+                // reported at the first call that needs it: `debug` only here.
+                if quiet() {
+                    tracing::debug!(server = %self.name(), error = %error, "the server did not start");
+                } else {
+                    tracing::warn!(server = %self.name(), error = %error, "the server did not start");
+                }
                 Err(error)
             }
         }
@@ -611,6 +617,7 @@ async fn connect(
             // The group holds the server's process, and reaps it only after
             // the group's last signal (#152).
             let leader = transport.leader();
+            let started = leader.clone();
             group = ProcessGroup::of(leader.pid(), owner).map(|group| group.holding(leader));
             if let Some(pipe) = pipe {
                 drains.spawn(crate::stderr::drain(name.to_owned(), pipe, stderr.cloned()));
@@ -630,6 +637,7 @@ async fn connect(
             })
             .await
             .map_err(|error| *error)
+            .inspect(|_| started.started())
         }
         Transport::Http { url, auth, headers } => {
             // An ended session is a new connection by callgate's own rules
@@ -889,4 +897,23 @@ fn header_value(
     })?;
     value.set_sensitive(true);
     Ok(value)
+}
+
+tokio::task_local! {
+    /// Set inside [`quietly`]: a server that does not start is logged at
+    /// `debug`.
+    static QUIET: bool;
+}
+
+/// Runs `future`, in which a server that does not start is logged at
+/// `debug` only (CON-001, #485): `serve`'s load at its start, whose
+/// failures are reported at the first call that needs the server, as
+/// before.
+pub async fn quietly<F: std::future::Future>(future: F) -> F::Output {
+    QUIET.scope(true, future).await
+}
+
+/// Whether this runs inside [`quietly`].
+pub(crate) fn quiet() -> bool {
+    QUIET.try_with(|quiet| *quiet).unwrap_or(false)
 }
