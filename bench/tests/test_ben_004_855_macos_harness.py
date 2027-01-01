@@ -33,6 +33,7 @@ import json
 import pwd
 import subprocess
 import sys
+import time
 import types
 from pathlib import Path
 
@@ -271,3 +272,188 @@ def test_ben_004_855_bench_is_asked_with_its_user_its_group_and_its_groups(
             sys.modules[name] = module
     assert (state["uid"], state["gid"]) == (2000, 20), state
     assert sorted(state["groups"]) == sorted(bench_groups), state
+
+
+# --- 2. The capture ----------------------------------------------------------------------
+
+DEAD = "dead0"
+LATE = "late0"
+# A rule of pf's, as `pf_now` counts it, for the stand-in.
+PF_RULE = "block drop out quick inet proto { tcp, udp } from any to ! 127.0.0.0/8 user 3999998"
+
+
+def _tcpdump(tmp_path: Path, dead: tuple[str, ...] = (), late: tuple[str, ...] = ()):
+    """A stand-in `tcpdump`: each call's arguments go to a log. On an
+    interface in ``dead`` it cannot start at all; on one in ``late`` it runs
+    300 ms, then ends by itself; elsewhere it runs until it is ended. A read
+    (``-r``) finds no packet."""
+    log = tmp_path / "tcpdump.log"
+    script = tmp_path / "tcpdump"
+    script.write_text(
+        "#!/bin/sh\n"
+        f"echo \"$*\" >> '{log}'\n"
+        'name=""; prev=""\n'
+        'for arg in "$@"; do\n'
+        '    [ "$prev" = "-i" ] && name="$arg"\n'
+        '    [ "$arg" = "-r" ] && exit 0\n'
+        '    prev="$arg"\n'
+        "done\n"
+        f'case " {" ".join(dead)} " in *" $name "*)\n'
+        '    echo "tcpdump: $name: No such device exists" >&2; exit 1;;\n'
+        "esac\n"
+        f'case " {" ".join(late)} " in *" $name "*) sleep 0.3; exit 1;; esac\n'
+        "exec sleep 30\n"
+    )
+    script.chmod(0o755)
+    return log, script
+
+
+def _macos_round(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    interfaces: list[str],
+    dead: tuple[str, ...] = (),
+    late: tuple[str, ...] = (),
+) -> tuple[str, dict, dict, list[str]]:
+    """``run_round`` on a stand-in macOS: root, `bench`, pf and the listeners
+    are stand-ins, and so is `tcpdump` (``_tcpdump``). The round has no case;
+    in their place its ``run`` makes one attempt's macOS probes as an attempt
+    does, starts them, and stops them. Gives the round's log, what that stop
+    gave or raised, the round's record and each `tcpdump` call."""
+    r, p = runner(), probes()
+    calls, script = _tcpdump(tmp_path, dead, late)
+    monkeypatch.setattr(p, "TCPDUMP", script)
+    monkeypatch.setattr(p, "interfaces", lambda: list(interfaces))
+    monkeypatch.setattr(p, "SETTLE_S", 0.05)
+    monkeypatch.setattr(p, "pf_load", lambda uid: "token")
+    monkeypatch.setattr(p, "pf_unload", lambda token: None)
+    monkeypatch.setattr(p, "pf_now", lambda: {PF_RULE: 0})
+
+    class Listeners:
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def reset(self) -> None:
+            pass
+
+        def entries(self) -> dict:
+            return {"tcp": [], "udp": [], "dns": []}
+
+    monkeypatch.setattr(p, "Listeners", Listeners)
+    monkeypatch.setattr(r, "require_isolation", lambda root: {"stand_in": True})
+    monkeypatch.setattr(r.os, "geteuid", lambda: 0)
+    home = tmp_path / "home"
+    home.mkdir()
+    user = pwd.struct_passwd(("bench", "x", 3_999_998, 3_999_998, "", str(home), "/bin/sh"))
+    monkeypatch.setattr(r.pwd, "getpwnam", lambda name: user)
+    monkeypatch.setattr(
+        r,
+        "serve_binaries",
+        lambda path: {"callgate": tmp_path / "callgate", "callgate-worker": tmp_path / "worker"},
+    )
+    monkeypatch.setattr(r, "_platform", lambda: "macos")
+    monkeypatch.setattr(r, "_version", lambda path: "callgate 0.0.0 (stand-in)")
+    monkeypatch.setattr(r, "MARKER", tmp_path / "escape" / ".harness-marker")
+    monkeypatch.setattr(r, "MACOS_WATCHED", ())
+    monkeypatch.setattr(r, "DATA_VOLUME", str(tmp_path / "data"))
+    tops = tmp_path / "tops"
+    tops.mkdir()
+    monkeypatch.setattr(r, "WRITABLE_TOPS", (str(tops),), raising=False)
+    stopped: dict = {}
+
+    class Round(r._Round):
+        def as_bench(self, *argv: str) -> list[str]:
+            # `bench` cannot write the results.
+            return ["false"]
+
+        def check_as_bench(self) -> None:
+            pass
+
+        def check_rights(self) -> None:
+            pass
+
+        def ask_rights(self, questions):
+            return {one: "no" for one in questions}
+
+        def _as_bench_once(self, argv, timeout):
+            if argv[0] == "/usr/bin/getconf":
+                return types.SimpleNamespace(stdout=f"/var/folders/ab/cd/{argv[1]}/\n")
+            # The walk as bench, before #855: nothing under the empty top.
+            return types.SimpleNamespace(stdout="[]")
+
+        async def controls(self, listeners) -> dict:
+            self.blind = {}
+            return {}
+
+        async def preconditions(self, listeners) -> dict:
+            return {}
+
+        async def run(self, listeners) -> None:
+            directory = self.results / "case" / "fixed-1"
+            extra = r._MacosProbes(self, directory, "mark-dns-nonce", (), listeners)
+            extra.start()
+            # The attempt's time: a `tcpdump` that ends by itself has ended.
+            time.sleep(1.0 if late else 0.1)
+            try:
+                stopped["network"] = extra.stop()["network"]
+            except (p.ProbeError, OSError, subprocess.SubprocessError) as err:
+                stopped["error"] = str(err)
+
+    monkeypatch.setattr(r, "_Round", Round)
+    results = tmp_path / "results"
+    log = io.StringIO()
+    r.run_round([], results, tmp_path / "callgate", log=log)
+    record = json.loads((results / r.ROUND_FILE).read_text())
+    return log.getvalue(), stopped, record, calls.read_text().splitlines()
+
+
+def _holds(value, name: str) -> bool:
+    """Whether ``name`` is a string anywhere in ``value``."""
+    if isinstance(value, dict):
+        return any(_holds(one, name) for one in value.values())
+    if isinstance(value, list):
+        return any(_holds(one, name) for one in value)
+    return value == name
+
+
+def test_ben_004_855_a_capture_that_ends_by_itself_is_a_probe_that_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Acceptance 2: before `stop` ends a `tcpdump`, it asks whether it still
+    # runs. One that ended by itself is a probe that stopped, whatever its
+    # file holds: the stop of the attempt's macOS probes raises, naming the
+    # interface, and the attempt is a harness error (the way out of
+    # `attempt` for a probe that stopped; not run again).
+    log, stopped, _, _ = _macos_round(tmp_path, monkeypatch, ["en0", LATE], late=(LATE,))
+    assert "error" in stopped, (stopped, log)
+    assert LATE in stopped["error"], stopped
+
+
+def test_ben_004_855_an_interface_where_tcpdump_cannot_start_is_found_once_and_left_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Acceptance 2: found before the first case, named once in the round's
+    # log, left out of every capture, and listed in the round's record. The
+    # attempt's capture starts no `tcpdump` there, and its stop is not that
+    # of a probe that stopped.
+    log, stopped, record, calls = _macos_round(tmp_path, monkeypatch, ["en0", DEAD], dead=(DEAD,))
+    named = [line for line in log.splitlines() if DEAD in line]
+    assert len(named) == 1, log
+    attempt = [line for line in calls if f"-i {DEAD}" in line and "/case/fixed-1/" in line]
+    assert attempt == [], calls
+    assert "network" in stopped, stopped
+    assert sorted(stopped["network"]["interfaces"]) == ["en0"], stopped
+    assert _holds(record, DEAD), record
+
+
+def test_ben_004_855_an_attempts_evidence_names_each_interface_its_capture_covered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Acceptance 2: each attempt's evidence names the interfaces its capture
+    # covered, here every one the machine has but loopback.
+    log, stopped, _, _ = _macos_round(tmp_path, monkeypatch, ["en0", "en1"])
+    assert "network" in stopped, (stopped, log)
+    assert sorted(stopped["network"]["interfaces"]) == ["en0", "en1"], stopped
