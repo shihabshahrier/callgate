@@ -19,11 +19,15 @@
 //!   `gate_check_presets`, `Gate::check` with all four presets loaded beside
 //!   the 200 rules (GAT-006, criterion 9).
 //! - `gate_check` and `gate_check_presets` run with no protected paths set.
-//!   The same checks with the protected paths `serve` sets, and a call with
-//!   just under 1 MiB of text in three shapes, are reported with no budget
-//!   (#801): `gate_check_protected`, `gate_check_presets_protected`,
-//!   `gate_check_large` (no protected paths) and
-//!   `gate_check_protected_large_{long_word,short_words,separators}`.
+//!   The same checks with the protected paths `serve` sets are reported with
+//!   no budget (#801): `gate_check_protected` and
+//!   `gate_check_presets_protected`. So is a call with just under 1 MiB of
+//!   text whose every word holds what a path needs,
+//!   `gate_check_protected_large_steps` (#814), and the long word with no
+//!   protected paths, `gate_check_large`. The same call with its text one
+//!   long word, many short words or short tokens between separators,
+//!   `gate_check_protected_large_{long_word,short_words,separators}`, is
+//!   held to p50 and p99 under 25 ms (#814).
 //! - Timing on shared runners is noise, so CI does not run it; the box
 //!   nightly does.
 //!
@@ -39,7 +43,8 @@
 //!               | "gate_check_protected" | "gate_check_presets_protected"
 //!               | "gate_check_large" | "gate_check_protected_large_long_word"
 //!               | "gate_check_protected_large_short_words"
-//!               | "gate_check_protected_large_separators",
+//!               | "gate_check_protected_large_separators"
+//!               | "gate_check_protected_large_steps",
 //!               "p50_ms": <ms>, "p99_ms": <ms> | null,
 //!               "budget": {"p50_ms": <ms>, "p99_ms": <ms> | null} | null,
 //!               "pass": <bool> | null,
@@ -175,8 +180,10 @@ pub const BUDGETS: &[Budget] = &[
         }),
     },
     // #801: the checks above with the protected paths `serve` sets, and a
-    // call with just under 1 MiB of text, reported with no budget until one
-    // is set on the numbers.
+    // call with just under 1 MiB of text. The three large shapes are held to
+    // 25 ms, p50 and p99 (#814, criteria 3 and 6, from a quiet run at
+    // 3099ef2c: medians 8.55, 11.20 and 18.70 ms, p99 9.14, 11.48 and
+    // 19.18 ms, measured locally); the others are reported only.
     Budget {
         name: "gate_check_protected",
         group: "gate_check",
@@ -203,19 +210,35 @@ pub const BUDGETS: &[Budget] = &[
         group: "gate_check",
         measured: "check_protected_large_long_word",
         baseline: "noop",
-        limits: None,
+        limits: Some(Limits {
+            p50_ms: 25.0,
+            p99_ms: Some(25.0),
+        }),
     },
     Budget {
         name: "gate_check_protected_large_short_words",
         group: "gate_check",
         measured: "check_protected_large_short_words",
         baseline: "noop",
-        limits: None,
+        limits: Some(Limits {
+            p50_ms: 25.0,
+            p99_ms: Some(25.0),
+        }),
     },
     Budget {
         name: "gate_check_protected_large_separators",
         group: "gate_check",
         measured: "check_protected_large_separators",
+        baseline: "noop",
+        limits: Some(Limits {
+            p50_ms: 25.0,
+            p99_ms: Some(25.0),
+        }),
+    },
+    Budget {
+        name: "gate_check_protected_large_steps",
+        group: "gate_check",
+        measured: "check_protected_large_steps",
         baseline: "noop",
         limits: None,
     },
@@ -668,7 +691,9 @@ mod tests {
     #[test]
     fn gat_003_801_the_cases_with_protected_paths_are_reported_with_no_budget() {
         // #801, criterion 4: the budgets held today are unchanged, and the
-        // new cases of `gate_check` are reported only.
+        // new cases of `gate_check` are reported only; #814's criterion 5
+        // adds the text that holds what a path needs at every step, and its
+        // criterion 6 holds the three large shapes to 25 ms.
         let new: Vec<&Budget> = BUDGETS
             .iter()
             .filter(|budget| {
@@ -685,12 +710,27 @@ mod tests {
                 "gate_check_protected_large_long_word",
                 "gate_check_protected_large_short_words",
                 "gate_check_protected_large_separators",
+                "gate_check_protected_large_steps",
             ]
         );
+        let large = Some(Limits {
+            p50_ms: 25.0,
+            p99_ms: Some(25.0),
+        });
+        let held_large = [
+            "gate_check_protected_large_long_word",
+            "gate_check_protected_large_short_words",
+            "gate_check_protected_large_separators",
+        ];
         for budget in new {
+            let limits = if held_large.contains(&budget.name) {
+                large
+            } else {
+                None
+            };
             assert_eq!(
                 (budget.group, budget.baseline, budget.limits),
-                ("gate_check", "noop", None),
+                ("gate_check", "noop", limits),
                 "{}",
                 budget.name
             );
@@ -730,8 +770,44 @@ mod tests {
                 ),
                 ("gate_overhead_telemetry", overhead),
                 ("gate_check_presets", gate),
+                ("gate_check_protected_large_long_word", large),
+                ("gate_check_protected_large_short_words", large),
+                ("gate_check_protected_large_separators", large),
             ]
         );
+    }
+
+    #[test]
+    fn gat_002_814_bench_check_holds_the_three_large_shapes_to_25_ms() {
+        // #814, criterion 6: the check of a call with just under 1 MiB of
+        // text, with the protected paths `serve` sets, is held to criterion
+        // 3's 25 ms, p50 and p99, in each of the three shapes; the text of
+        // criterion 5 and the long word with no protected paths stay
+        // reported only.
+        let limits = |name: &str| {
+            BUDGETS
+                .iter()
+                .find(|budget| budget.name == name)
+                .map(|budget| (budget.group, budget.baseline, budget.limits))
+        };
+        let large = Some(Limits {
+            p50_ms: 25.0,
+            p99_ms: Some(25.0),
+        });
+        for shape in ["long_word", "short_words", "separators"] {
+            assert_eq!(
+                limits(&format!("gate_check_protected_large_{shape}")),
+                Some(("gate_check", "noop", large)),
+                "{shape}"
+            );
+        }
+        for reported in ["gate_check_protected_large_steps", "gate_check_large"] {
+            assert_eq!(
+                limits(reported),
+                Some(("gate_check", "noop", None)),
+                "{reported}"
+            );
+        }
     }
 
     #[test]
