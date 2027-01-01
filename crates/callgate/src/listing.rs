@@ -82,6 +82,11 @@ pub(crate) enum Lookup {
 /// One server's last listing, and what it is against the lock in force.
 #[derive(Debug, Clone)]
 struct Kept {
+    /// Taken by the load at `serve`'s start and not used by a request yet
+    /// (CON-001; ruling 8249259727): it serves the first request that needs
+    /// its server, once, whatever its `ttlMs`, while still current
+    /// ([`Listings::usable`]).
+    from_load: bool,
     /// The tools listed, quarantined ones included.
     tools: Vec<Tool>,
     /// The quarantined tools, by name.
@@ -176,7 +181,7 @@ pub(crate) struct Listings {
     /// Each server's last listing with its quarantine, kept together, by
     /// principal and server: a reader never sees a listing without the
     /// quarantine computed for it.
-    kept: Mutex<BTreeMap<Key, Kept>>,
+    kept: Arc<Mutex<BTreeMap<Key, Kept>>>,
     /// One listing of a server at a time: a listing and its keeping go
     /// together, so two cannot cross (#243 review).
     listing: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
@@ -190,10 +195,11 @@ pub(crate) struct Listings {
     recorded: Mutex<BTreeMap<String, Vec<PendingTool>>>,
     /// The lock, and the store pending tools are recorded in.
     pins: Arc<Pins>,
-    /// The catalog of `tools`, redacted, built when first needed after they
-    /// changed or a secret was loaded, with the secrets' generation it was
-    /// built at.
-    catalog: Mutex<Option<(u64, Arc<Catalog>)>>,
+    /// The catalog of `tools`, redacted, as stored: the secrets' generation
+    /// and the count of changes to what is kept ([`keeps`](Self::keeps))
+    /// it was built at, and the catalog. It is served only while both still
+    /// hold (rule 2 of 8255847934 on #786).
+    catalog: Mutex<Option<(u64, u64, Arc<Catalog>)>>,
     /// What is redacted from every tool list and catalog (CRD-003).
     secrets: Arc<LoadedSecrets>,
     /// Each tool's calling mode, which its stub states (EXP-004).
@@ -213,8 +219,68 @@ pub(crate) struct Listings {
     /// The servers whose `cacheScope` that is neither `public` nor
     /// `private` was warned of, once (C4 of the review of #275).
     warned_scope: Mutex<HashSet<String>>,
-    /// Listings kept so far, numbering each keep ([`Taken::generation`]).
+    /// The count of changes to what is kept, which numbers each listing
+    /// kept ([`Taken::generation`]): a listing kept or dropped, the kept
+    /// listings checked again against new pins, and the calling modes set.
+    /// It moves only under `kept`'s lock ([`changed`](Self::changed)), and
+    /// is read only with a look at what is kept ([`look`](Self::look)).
     keeps: std::sync::atomic::AtomicU64,
+}
+
+/// `clock`'s time, in milliseconds since 1970, when it can be read.
+fn ms_now(clock: &dyn Clock) -> Option<u64> {
+    clock
+        .now()
+        .ok()
+        .and_then(|at| at.duration_since(std::time::SystemTime::UNIX_EPOCH).ok())
+        .map(|since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Whether `kept`, `server`'s listing, may still be served at `now_ms`:
+/// a clock that could be read, no earlier than the listing was taken (C6),
+/// before its expiry, and the server's epoch unchanged since.
+fn fresh_at(dispatcher: &Dispatcher, server: &str, kept: &Kept, now_ms: Option<u64>) -> bool {
+    let Taken {
+        epoch,
+        taken_at_ms,
+        expires_at_ms,
+        ..
+    } = kept.taken;
+    now_ms.is_some_and(|now| taken_at_ms <= now && now < expires_at_ms)
+        && dispatcher.list_epoch(server).ok() == Some(epoch)
+}
+
+/// Whether `kept` may serve a request now: fresh, or the load's listing
+/// that no request has used yet, still current (CON-001; ruling
+/// 8249259727): nothing made it out of date (no
+/// `notifications/tools/list_changed` and no new connection since it was
+/// taken) and it is not older than `cap` (`[limits] listing_ttl_max`),
+/// whatever its `ttlMs`. A request that takes it spends that one use.
+fn usable_at(
+    dispatcher: &Dispatcher,
+    cap: Duration,
+    server: &str,
+    kept: &Kept,
+    now_ms: Option<u64>,
+) -> bool {
+    if fresh_at(dispatcher, server, kept, now_ms) {
+        return true;
+    }
+    let cap_ms = u64::try_from(cap.as_millis()).unwrap_or(u64::MAX);
+    kept.from_load
+        && now_ms.is_some_and(|now| {
+            kept.taken.taken_at_ms <= now && now < kept.taken.taken_at_ms.saturating_add(cap_ms)
+        })
+        && dispatcher.list_epoch(server).ok() == Some(kept.taken.epoch)
+}
+
+/// What a listing task of [`Listings::listed_as`] got for its server.
+enum Got {
+    /// A listing kept for the principal while the task waited for the
+    /// server's guard (CON-001), which a request may use.
+    Kept(Kept),
+    /// A listing it took itself.
+    Listed(Result<callgate_mcp::Listed, DispatchError>),
 }
 
 /// How one listing of a server ended, as the checks that wait are told.
@@ -278,7 +344,7 @@ impl Listings {
         Self {
             dispatcher,
             servers,
-            kept: Mutex::new(BTreeMap::new()),
+            kept: Arc::new(Mutex::new(BTreeMap::new())),
             listing,
             ends,
             recording: tokio::sync::Mutex::new(()),
@@ -316,31 +382,19 @@ impl Listings {
     /// it cannot be read, so nothing kept passes for fresh (C5 of the
     /// review of #275).
     fn now_ms(&self) -> Option<u64> {
-        self.clock
-            .now()
-            .ok()
-            .and_then(|at| at.duration_since(std::time::SystemTime::UNIX_EPOCH).ok())
-            .map(|since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
+        ms_now(self.clock.as_ref())
     }
 
-    /// Whether `kept`, `server`'s listing, may still be served at `now_ms`:
-    /// a clock that could be read, no earlier than the listing was taken
-    /// (C6), before its expiry, and the server's epoch unchanged since.
-    fn fresh(&self, server: &str, kept: &Kept, now_ms: Option<u64>) -> bool {
-        let Taken {
-            epoch,
-            taken_at_ms,
-            expires_at_ms,
-            ..
-        } = kept.taken;
-        now_ms.is_some_and(|now| taken_at_ms <= now && now < expires_at_ms)
-            && self.dispatcher.list_epoch(server).ok() == Some(epoch)
+    /// [`usable_at`], with this listing's dispatcher and cap.
+    fn usable(&self, server: &str, kept: &Kept, now_ms: Option<u64>) -> bool {
+        usable_at(&self.dispatcher, self.cap, server, kept, now_ms)
     }
 
     /// Sets each tool's calling mode, which stubs and the catalog state.
     pub(crate) fn set_modes(&self, modes: Arc<CallingModes>) {
         *lock(&self.modes) = modes;
-        *lock(&self.catalog) = None;
+        let kept = lock(&self.kept);
+        self.changed(&kept);
     }
 
     /// What the stub of `server`'s tool `tool` says besides its
@@ -362,33 +416,58 @@ impl Listings {
     /// Keeps `tools` as `server`'s listing, checked against the lock in
     /// force, and records what an operator would accept. Returns the
     /// quarantine it computed, which the listing is filtered by.
-    async fn keep(&self, principal: &str, server: &str, tools: Vec<Tool>, taken: Taken) -> Kept {
+    /// `from_load`: the load's listing (CON-001). Everything a request
+    /// reads of the listing is set before it is visible, under the one lock
+    /// (8255664912 on #786): its generation, which is the count of changes
+    /// a stored catalog is checked against, and its mark as the load's.
+    /// Only the record of what an operator would accept follows, which no
+    /// request reads.
+    async fn keep_marked(
+        &self,
+        principal: &str,
+        server: &str,
+        tools: Vec<Tool>,
+        taken: Taken,
+        from_load: bool,
+    ) -> Kept {
         let assessed = {
             let mut kept = lock(&self.kept);
             // Under the same lock as a reload's checks, with the pins in
             // force now: whichever runs last uses the newest pins.
             let mut assessed = self.assess(server, tools, &self.pins.lock());
             assessed.taken = Taken {
-                generation: self
-                    .keeps
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                    + 1,
+                generation: self.changed(&kept),
                 ..taken
             };
+            assessed.from_load = from_load;
             kept.insert((principal.to_owned(), server.to_owned()), assessed.clone());
             assessed
         };
-        *lock(&self.catalog) = None;
         self.record(principal, server).await;
         assessed
     }
 
+    /// [`keep_marked`](Self::keep_marked), for a listing that is not the
+    /// load's: the form the unit rows keep a listing by.
+    #[cfg(test)]
+    async fn keep(&self, principal: &str, server: &str, tools: Vec<Tool>, taken: Taken) -> Kept {
+        self.keep_marked(principal, server, tools, taken, false)
+            .await
+    }
+
     /// Drops `principal`'s listing of `server`: listing it again failed, so
-    /// it is not served (criterion 7 on #225).
-    fn forget(&self, principal: &str, server: &str) {
-        let removed = lock(&self.kept).remove(&(principal.to_owned(), server.to_owned()));
-        if removed.is_some() {
-            *lock(&self.catalog) = None;
+    /// it is not served (criterion 7 on #225). Returns how far it moved the
+    /// count of changes: 1 when a listing was kept, else 0.
+    fn forget(&self, principal: &str, server: &str) -> u64 {
+        let mut kept = lock(&self.kept);
+        if kept
+            .remove(&(principal.to_owned(), server.to_owned()))
+            .is_some()
+        {
+            self.changed(&kept);
+            1
+        } else {
+            0
         }
     }
 
@@ -402,13 +481,14 @@ impl Listings {
             let mut kept = lock(&self.kept);
             let pinned = self.pins.lock();
             for ((_, server), entry) in kept.iter_mut() {
-                let taken = entry.taken;
+                let (taken, from_load) = (entry.taken, entry.from_load);
                 *entry = self.assess(server, std::mem::take(&mut entry.tools), &pinned);
                 entry.taken = taken;
+                entry.from_load = from_load;
             }
+            self.changed(&kept);
             kept.keys().cloned().collect()
         };
-        *lock(&self.catalog) = None;
         for (principal, server) in keys {
             self.record(&principal, &server).await;
         }
@@ -445,6 +525,7 @@ impl Listings {
         }
         pending.sort_by(|a, b| a.tool.cmp(&b.tool));
         Kept {
+            from_load: false,
             tools,
             quarantined,
             pending,
@@ -577,12 +658,26 @@ impl Listings {
     /// `server`'s offered tools, listed now for `principal`, and kept. One
     /// listing of a server at a time. A listing that fails drops the one
     /// kept: it is not served (criterion 7 on #225).
-    async fn relist(&self, principal: &str, server: &str) -> Result<Kept, DispatchError> {
+    /// `before`: the count of keeps the request read before it first
+    /// looked at what is kept (8255664912 on #786): a listing kept after
+    /// that is kept while this request waited, not only one kept after its
+    /// look.
+    async fn relist(
+        &self,
+        principal: &str,
+        server: &str,
+        before: u64,
+    ) -> Result<Kept, DispatchError> {
         let one = self.listing.get(server).cloned();
-        let _one = match &one {
+        let _held = match &one {
             Some(one) => Some(one.lock().await),
             None => None,
         };
+        // Kept for this principal while this request waited (CON-001):
+        // used while a request may use it.
+        if let Some(kept) = self.kept_since(principal, server, before) {
+            return Ok(kept);
+        }
         crate::stack::boxed(|| self.list_held(principal, server, false)).await
     }
 
@@ -600,7 +695,7 @@ impl Listings {
         let kept = match self.dispatcher.listing(server).await {
             Ok(listed) => Ok(self.kept_listing(principal, server, listed, started).await),
             Err(error) => {
-                self.forget(principal, server);
+                let _ = self.forget(principal, server);
                 Err(error)
             }
         };
@@ -610,14 +705,61 @@ impl Listings {
         kept
     }
 
+    /// Looks at what is kept with `look`, under its lock, and reads the
+    /// count of changes to it in the same section, which `look` is given
+    /// too (rule 1 of 8255847934 on #786). A listing kept after that count
+    /// is one the look did not see. Every look at what is kept that a wait
+    /// for a server's listing can follow goes through here, so no request
+    /// reads the count after its look; the count is not read any other way.
+    fn look<R>(&self, look: impl FnOnce(&mut BTreeMap<Key, Kept>, u64) -> R) -> (R, u64) {
+        let mut kept = lock(&self.kept);
+        let count = self.keeps.load(std::sync::atomic::Ordering::SeqCst);
+        (look(&mut kept, count), count)
+    }
+
+    /// Moves the count of changes to what is kept, whose lock the caller
+    /// holds (`_kept`): returns the new count.
+    fn changed(&self, _kept: &BTreeMap<Key, Kept>) -> u64 {
+        self.keeps.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+    }
+
+    /// `server`'s listing kept for `principal` after `before` keeps, the
+    /// count read when the request began to wait (CON-001; point 1 of
+    /// 8250185462: listings are kept per principal), while a request may use
+    /// it ([`usable`](Self::usable)); taking it spends the load's one use.
+    fn kept_since(&self, principal: &str, server: &str, before: u64) -> Option<Kept> {
+        let now = self.now_ms();
+        let mut kept = lock(&self.kept);
+        let entry = kept
+            .get_mut(&(principal.to_owned(), server.to_owned()))
+            .filter(|entry| entry.taken.generation > before)
+            .filter(|entry| self.usable(server, entry, now))?;
+        entry.from_load = false;
+        Some(entry.clone())
+    }
+
     /// Keeps `listed`, listed for `principal` at `started`, with the
-    /// epoch it was taken at.
+    /// epoch it was taken at: a listing that is not the load's.
     async fn kept_listing(
         &self,
         principal: &str,
         server: &str,
         listed: callgate_mcp::Listed,
         started: u64,
+    ) -> Kept {
+        self.kept_listing_as(principal, server, listed, started, false)
+            .await
+    }
+
+    /// [`kept_listing`](Self::kept_listing); `from_load`: the load's
+    /// listing (CON-001), marked so as it is kept.
+    async fn kept_listing_as(
+        &self,
+        principal: &str,
+        server: &str,
+        listed: callgate_mcp::Listed,
+        started: u64,
+        from_load: bool,
     ) -> Kept {
         if listed.ttl == TtlHint::Invalid && lock(&self.warned).insert(server.to_owned()) {
             tracing::warn!(
@@ -651,7 +793,8 @@ impl Listings {
             expires_at_ms,
             generation: 0,
         };
-        self.keep(principal, server, tools, taken).await
+        self.keep_marked(principal, server, tools, taken, from_load)
+            .await
     }
 
     /// Every server's offered tools, listed now and at once, in config
@@ -671,8 +814,9 @@ impl Listings {
     /// ruling 2 on #225). A server whose listing fails is left out.
     pub(crate) async fn current(&self) -> Vec<(String, Result<Vec<Tool>, DispatchError>)> {
         self.refresh().await;
-        self.snapshot(LOCAL_USER)
+        self.snapshot(LOCAL_USER, false)
             .await
+            .0
             .into_iter()
             .map(|(server, kept)| (server, kept.map(|k| offered(k.tools, &k.quarantined))))
             .collect()
@@ -680,25 +824,38 @@ impl Listings {
 
     /// Each server's listing for `principal`, in config order: kept while
     /// fresh, else listed now, all at once; a server whose listing failed
-    /// is an error.
-    async fn snapshot(&self, principal: &str) -> Vec<(String, Result<Kept, DispatchError>)> {
+    /// is an error. `quiet`: a failure is logged at `debug` only (the load
+    /// at `serve`'s start, CON-001).
+    async fn snapshot(
+        &self,
+        principal: &str,
+        quiet: bool,
+    ) -> (Vec<(String, Result<Kept, DispatchError>)>, u64, u64) {
         let now = self.now_ms();
-        let mut fresh = BTreeMap::new();
-        let mut stale = Vec::new();
-        {
-            let kept = lock(&self.kept);
+        let ((mut fresh, stale), before) = self.look(|kept, _| {
+            let mut fresh = BTreeMap::new();
+            let mut stale = Vec::new();
             for server in &self.servers {
-                match kept.get(&(principal.to_owned(), server.clone())) {
-                    Some(entry) if self.fresh(server, entry, now) => {
+                match kept.get_mut(&(principal.to_owned(), server.clone())) {
+                    Some(entry) if self.usable(server, entry, now) => {
+                        // The load's own pass spends no use (CON-001).
+                        if !quiet {
+                            entry.from_load = false;
+                        }
                         fresh.insert(server.clone(), entry.clone());
                     }
                     _ => stale.push(server.clone()),
                 }
             }
+            (fresh, stale)
+        });
+        if !quiet {
+            crate::script::hold_if_asked("catalog_looked").await;
         }
-        let mut listed: HashMap<String, Result<Kept, DispatchError>> =
-            self.listed(principal, &stale).await.into_iter().collect();
-        self.servers
+        let (listed, own) = self.listed_as(principal, &stale, quiet, before).await;
+        let mut listed: HashMap<String, Result<Kept, DispatchError>> = listed.into_iter().collect();
+        let all = self
+            .servers
             .iter()
             .filter_map(|server| {
                 let entry = match fresh.remove(server) {
@@ -707,17 +864,35 @@ impl Listings {
                 };
                 Some((server.clone(), entry))
             })
-            .collect()
+            .collect();
+        (all, before, own)
     }
 
     /// `servers` listed now for `principal`, all at once, and kept, in the
     /// order given. One that could not be listed is an error, and its kept
-    /// listing is dropped.
+    /// listing is dropped. A server whose listing another request kept while
+    /// this one waited for it takes that listing, while fresh (CON-001).
     async fn listed(
         &self,
         principal: &str,
         servers: &[String],
     ) -> Vec<(String, Result<Kept, DispatchError>)> {
+        let ((), before) = self.look(|_, _| ());
+        self.listed_as(principal, servers, false, before).await.0
+    }
+
+    /// [`listed`](Self::listed); `quiet`: a failure is logged at `debug`
+    /// only (the load at `serve`'s start). With the outcomes, how far this
+    /// call's own listings moved the count of changes: each listing it
+    /// kept, and each it dropped when listing failed. A listing it took
+    /// over from another request is not its own (8257895581 on #786).
+    async fn listed_as(
+        &self,
+        principal: &str,
+        servers: &[String],
+        quiet: bool,
+        before: u64,
+    ) -> (Vec<(String, Result<Kept, DispatchError>)>, u64) {
         let mut listing = JoinSet::new();
         for server in servers {
             let dispatcher = self.dispatcher.clone();
@@ -725,6 +900,9 @@ impl Listings {
             let one = self.listing.get(&server).cloned();
             let ends = self.ends.get(&server).cloned();
             let clock = self.clock.clone();
+            let kept = Arc::clone(&self.kept);
+            let owner = principal.to_owned();
+            let cap = self.cap;
             listing.spawn(async move {
                 // Held until this listing is kept: one listing of a server
                 // at a time.
@@ -732,11 +910,35 @@ impl Listings {
                     Some(one) => Some(one.lock_owned().await),
                     None => None,
                 };
+                // Kept for this principal while this waited (CON-001; point
+                // 1 of 8250185462), while a request may use it; the load's
+                // own pass spends no use. No listing begins, so no end is
+                // told.
+                let since = {
+                    let now = ms_now(clock.as_ref());
+                    let mut kept = lock(&kept);
+                    kept.get_mut(&(owner, server.clone()))
+                        .filter(|entry| entry.taken.generation > before)
+                        .filter(|entry| usable_at(&dispatcher, cap, &server, entry, now))
+                        .map(|entry| {
+                            if !quiet {
+                                entry.from_load = false;
+                            }
+                            entry.clone()
+                        })
+                };
+                if let Some(since) = since {
+                    return (server, Got::Kept(since), 0, None, held);
+                }
                 let begun = ends.map(|ends| (ends.begin(), ends));
                 let started = crate::clock::unix_ms(clock.now().unwrap_or(std::time::UNIX_EPOCH));
-                let tools = dispatcher.listing(&server).await;
+                let tools = if quiet {
+                    callgate_mcp::quietly(dispatcher.listing(&server)).await
+                } else {
+                    dispatcher.listing(&server).await
+                };
                 let started = u64::try_from(started).unwrap_or(0);
-                (server, tools, started, begun, held)
+                (server, Got::Listed(tools), started, begun, held)
             });
         }
         // Every warning here that leaves a server's tools out, its whole
@@ -750,19 +952,49 @@ impl Listings {
         // while it waits for another's, so two requests listing the same
         // servers cannot deadlock (C1 of the review of #275).
         let mut outcomes: HashMap<String, Result<Kept, DispatchError>> = HashMap::new();
+        let mut own = 0;
         while let Some(joined) = listing.join_next().await {
-            let Ok((server, tools, started, begun, held)) = joined else {
+            let Ok((server, got, started, begun, held)) = joined else {
                 continue;
             };
+            let tools = match got {
+                Got::Kept(kept) => {
+                    drop(held);
+                    outcomes.insert(server, Ok(kept));
+                    continue;
+                }
+                Got::Listed(tools) => tools,
+            };
             let outcome = match tools {
-                Ok(listed) => Ok(self.kept_listing(principal, &server, listed, started).await),
+                Ok(listed) => {
+                    // The load's listing serves the first request that needs
+                    // the server, once (CON-001; ruling 8249259727): marked
+                    // as the load's as it is kept, so no request sees it
+                    // otherwise (8255664912 on #786).
+                    let kept = self
+                        .kept_listing_as(principal, &server, listed, started, quiet)
+                        .await;
+                    own += 1;
+                    if quiet {
+                        crate::script::hold_if_asked("load_kept").await;
+                    }
+                    Ok(kept)
+                }
                 Err(error) => {
-                    tracing::warn!(
-                        server = %server,
-                        error = %error,
-                        "the server's tools could not be listed; they are left out",
-                    );
-                    self.forget(principal, &server);
+                    if quiet {
+                        tracing::debug!(
+                            server = %server,
+                            error = %error,
+                            "the server's tools could not be listed at the load; they are left out",
+                        );
+                    } else {
+                        tracing::warn!(
+                            server = %server,
+                            error = %error,
+                            "the server's tools could not be listed; they are left out",
+                        );
+                    }
+                    own += self.forget(principal, &server);
                     Err(error)
                 }
             };
@@ -785,11 +1017,11 @@ impl Listings {
                         error = "the listing task ended with no outcome",
                         "listing the server's tools stopped; they are left out",
                     );
-                    self.forget(principal, server);
+                    own += self.forget(principal, server);
                 }
             }
         }
-        out
+        (out, own)
     }
 
     /// `server`'s tool `tool`: from its fresh listing, or, when that is out
@@ -842,18 +1074,22 @@ impl Listings {
         take: impl FnOnce(&Kept) -> R,
     ) -> Result<R, DispatchError> {
         self.refresh().await;
-        {
-            let now = self.now_ms();
-            let kept = lock(&self.kept);
-            if let Some(entry) = kept
-                .get(&(principal.to_owned(), server.to_owned()))
-                .filter(|entry| self.fresh(server, entry, now))
-                .filter(|entry| entry.tools.iter().any(|t| t.name == tool))
-            {
-                return Ok(take(entry));
-            }
+        let now = self.now_ms();
+        let mut take = Some(take);
+        let (taken, before) = self.look(|kept, _| {
+            let entry = kept
+                .get_mut(&(principal.to_owned(), server.to_owned()))
+                .filter(|entry| self.usable(server, entry, now))
+                .filter(|entry| entry.tools.iter().any(|t| t.name == tool))?;
+            entry.from_load = false;
+            take.take().map(|take| take(entry))
+        });
+        if let Some(taken) = taken {
+            return Ok(taken);
         }
-        let kept = self.relist(principal, server).await?;
+        crate::script::hold_if_asked("lookup_looked").await;
+        let kept = self.relist(principal, server, before).await?;
+        let take = take.expect("not taken by the look");
         Ok(take(&kept))
     }
 
@@ -862,49 +1098,103 @@ impl Listings {
     /// loaded secret (CRD-003). Servers whose listing is out of date, or
     /// not listed yet, are listed first.
     pub(crate) async fn catalog(&self) -> Arc<Catalog> {
+        self.catalog_quietly(false).await
+    }
+
+    /// Begins `serve`'s catalog once its start is done (CON-001, #485): every server
+    /// listed at once and kept, and the catalog built, so the first call
+    /// that needs it waits only for what is still loading. A server that
+    /// fails here is logged at `debug` only, and is tried again by the first
+    /// call that needs it, which reports it.
+    pub(crate) async fn load(&self) {
+        let _ = self.catalog_quietly(true).await;
+    }
+
+    /// [`catalog`](Self::catalog); `quiet`: a failure is logged at `debug`.
+    async fn catalog_quietly(&self, quiet: bool) -> Arc<Catalog> {
         self.refresh().await;
         let generation = self.secrets.generation();
         let now = self.now_ms();
-        let all_fresh = {
-            let kept = lock(&self.kept);
-            self.servers.iter().all(|server| {
+        // The stored catalog is served only while it was built from what is
+        // kept now: the count of changes it was stored with still holds
+        // (rule 2 of 8255847934 on #786), and every listing is usable.
+        let (stored, _) = self.look(|kept, count| {
+            let (secrets, built, catalog) = lock(&self.catalog).clone()?;
+            if secrets != generation || built != count {
+                return None;
+            }
+            let all_usable = self.servers.iter().all(|server| {
                 kept.get(&(LOCAL_USER.to_owned(), server.clone()))
-                    .is_some_and(|entry| self.fresh(server, entry, now))
-            })
-        };
-        if all_fresh
-            && let Some((built, catalog)) = lock(&self.catalog).clone()
-            && built == generation
-        {
+                    .is_some_and(|entry| self.usable(server, entry, now))
+            });
+            if !all_usable {
+                return None;
+            }
+            // Each server's use of the load's listing is spent by the
+            // request that takes it, not by the load (CON-001).
+            if !quiet {
+                for server in &self.servers {
+                    if let Some(entry) = kept.get_mut(&(LOCAL_USER.to_owned(), server.clone())) {
+                        entry.from_load = false;
+                    }
+                }
+            }
+            Some(catalog)
+        });
+        if let Some(catalog) = stored {
             return catalog;
         }
-        let listed: Vec<(String, Kept)> = self
-            .snapshot(LOCAL_USER)
-            .await
+        let (snapshot, count, own) = self.snapshot(LOCAL_USER, quiet).await;
+        let listed: Vec<(String, Kept)> = snapshot
             .into_iter()
             .filter_map(|(server, kept)| Some((server, kept.ok()?)))
             .collect();
         let catalog = self.build_catalog(&listed);
-        *lock(&self.catalog) = Some((generation, catalog.clone()));
+        self.store_catalog(generation, count + own, &catalog);
         catalog
+    }
+
+    /// Stores `catalog`, built at the secrets' `generation`, if nothing but
+    /// its own build's listings changed what is kept since its look: the
+    /// count now is `expected`, the count at its look plus the moves its own
+    /// listings made, each keep and each drop (rule 2 as corrected in
+    /// 8257895581 on #786). It is stored with that count. Anything else in
+    /// between, a listing taken over from another request included, and it
+    /// stores nothing: its own request is answered with what it built, as
+    /// a request answered just before the change would have been, and the
+    /// next request builds again from what is kept then.
+    fn store_catalog(&self, generation: u64, expected: u64, catalog: &Arc<Catalog>) {
+        self.look(|_, now| {
+            if now == expected {
+                *lock(&self.catalog) = Some((generation, now, catalog.clone()));
+            }
+        });
     }
 
     /// The catalog of the tools listed so far, redacted, without listing
     /// any server again (one that failed stays left out).
     pub(crate) fn listed_catalog(&self) -> Arc<Catalog> {
         let generation = self.secrets.generation();
-        if let Some((built, catalog)) = lock(&self.catalog).clone()
-            && built == generation
-        {
+        let ((stored, listed), count) = self.look(|kept, count| {
+            let stored = lock(&self.catalog)
+                .clone()
+                .filter(|(secrets, built, _)| *secrets == generation && *built == count)
+                .map(|(_, _, catalog)| catalog);
+            let listed: Vec<(String, Kept)> = match stored {
+                Some(_) => Vec::new(),
+                None => kept
+                    .iter()
+                    .filter(|((principal, _), _)| principal == LOCAL_USER)
+                    .map(|((_, server), kept)| (server.clone(), kept.clone()))
+                    .collect(),
+            };
+            (stored, listed)
+        });
+        if let Some(catalog) = stored {
             return catalog;
         }
-        let listed: Vec<(String, Kept)> = lock(&self.kept)
-            .iter()
-            .filter(|((principal, _), _)| principal == LOCAL_USER)
-            .map(|((_, server), kept)| (server.clone(), kept.clone()))
-            .collect();
         let catalog = self.build_catalog(&listed);
-        *lock(&self.catalog) = Some((generation, catalog.clone()));
+        self.store_catalog(generation, count, &catalog);
         catalog
     }
 
@@ -952,8 +1242,9 @@ impl Listings {
     pub(crate) async fn script_tools_named(&self) -> ScriptTools {
         self.refresh().await;
         let listed: BTreeMap<String, Kept> = self
-            .snapshot(LOCAL_USER)
+            .snapshot(LOCAL_USER, false)
             .await
+            .0
             .into_iter()
             .filter_map(|(server, kept)| Some((server, kept.ok()?)))
             .collect();
@@ -1117,11 +1408,12 @@ impl Listings {
         tool: &str,
     ) -> Result<Lookup, DispatchError> {
         let (Some(ends), Some(turn)) = (self.ends.get(server), self.listing.get(server)) else {
-            let kept = self.relist(LOCAL_USER, server).await?;
+            let ((), before) = self.look(|_, _| ());
+            let kept = self.relist(LOCAL_USER, server, before).await?;
             return Ok(found_in(&kept, tool).unwrap_or(Lookup::NotListed));
         };
         self.refresh().await;
-        let (mut last, came, mut found) = self.look(ends, server, tool);
+        let (mut last, came, mut found) = self.look_ends(ends, server, tool);
         let mut begun: Option<tokio::task::JoinHandle<()>> = None;
         loop {
             // It is current while the next request would use the connection it
@@ -1215,7 +1507,7 @@ impl Listings {
     /// kept or dropped, then its end is told, then its guard is let go. So
     /// what this look does not find is told after it, or, when the listing's
     /// call was dropped before it told, found once the check has its turn.
-    fn look(
+    fn look_ends(
         &self,
         ends: &Ends,
         server: &str,
@@ -1235,8 +1527,9 @@ impl Listings {
     }
 
     /// Tool `tool` in the listing kept of `server`, if one is, and the epoch
-    /// that listing began at. A wait that began at a [`look`](Self::look)
-    /// goes on: what is told since then is still to be read.
+    /// that listing began at. A wait that began at a
+    /// [`look_ends`](Self::look_ends) goes on: what is told since then is
+    /// still to be read.
     fn kept_tool(&self, server: &str, tool: &str) -> Option<(u64, Lookup)> {
         kept_tool_in(&lock(&self.kept), server, tool)
     }
@@ -1245,9 +1538,8 @@ impl Listings {
     /// one (C3 of the review of #275, ruling (a)): it passed the pin check,
     /// so a quarantine found by any request applies to the run's next call.
     /// No listing is made for it.
-    fn adopt_newer(&self, run: &RunListing, server: &str) {
-        let shared = lock(&self.kept);
-        let Some(newer) = shared.get(&(LOCAL_USER.to_owned(), server.to_owned())) else {
+    fn adopt_newer(&self, kept: &BTreeMap<Key, Kept>, run: &RunListing, server: &str) {
+        let Some(newer) = kept.get(&(LOCAL_USER.to_owned(), server.to_owned())) else {
             return;
         };
         let mut servers = lock(&run.servers);
@@ -1273,7 +1565,7 @@ impl Listings {
     ) -> Result<Lookup, DispatchError> {
         self.refresh().await;
         self.recheck(run);
-        self.adopt_newer(run, server);
+        let ((), before) = self.look(|kept, _| self.adopt_newer(kept, run, server));
         let epoch = self.dispatcher.list_epoch(server).ok();
         let held = match lock(&run.servers).get(server) {
             Some(kept) if Some(kept.taken.epoch) == epoch => Some(found_in(kept, tool)),
@@ -1289,7 +1581,7 @@ impl Listings {
             }
             Some(None) | None => {}
         }
-        let kept = self.relist(LOCAL_USER, server).await?;
+        let kept = self.relist(LOCAL_USER, server, before).await?;
         let found = found_in(&kept, tool).unwrap_or(Lookup::NotListed);
         lock(&run.servers).insert(server.to_owned(), kept);
         Ok(found)
@@ -1747,6 +2039,476 @@ mod tests {
             std::fs::write(&next, lock.text()).expect("write the lock");
             std::fs::rename(&next, &path).expect("replace the lock");
         }
+    }
+
+    /// CON-001, finding 1 of the reviewer's read 8250569205 (its row, as
+    /// written): two requests at once, each listing four servers that hold
+    /// their listing 2 s with `ttlMs: 0`, wait for the slowest, not the sum:
+    /// a server is listed only in its own task (8250601740).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn con_001_two_requests_at_once_wait_for_the_slowest_not_the_sum() {
+        let servers = Servers::new(
+            &["a", "b", "c", "d"],
+            r#"{"ttlMs": 0}, "list_delay_ms": 2000"#,
+            SetClock::at(NOW),
+        );
+        // Every server is running, so only its listing is timed.
+        let _ = servers.listings.list_all().await;
+        let at = std::time::Instant::now();
+        let one = async {
+            servers.listings.current().await;
+            at.elapsed()
+        };
+        let two = async {
+            servers.listings.current().await;
+            at.elapsed()
+        };
+        let (one, two) = tokio::join!(one, two);
+        servers.dispatcher.shutdown().await;
+        // One after another is 10 s; two rounds, all at once, are 4 s.
+        assert!(one.max(two) < Duration::from_secs(7), "{one:?} {two:?}");
+    }
+
+    /// CON-001 (point 1 of 8250185462): a request that waited while another
+    /// listing of its server was kept takes only a listing kept for its own
+    /// principal since it began to wait (OQ1 on #225: listings are kept per
+    /// principal). `alice`'s listing lacks `u`; while `bob`'s listing of the
+    /// same server is in flight, `alice` looks `u` up: she waits for `bob`'s
+    /// listing, and then lists the server herself, rather than take her own
+    /// older listing, which lacks the tool.
+    ///
+    /// The mutant: any listing of the server kept meanwhile taken as hers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn con_001_a_listing_kept_meanwhile_for_another_principal_is_not_taken() {
+        let servers = Arc::new(Servers::new(
+            &["svc"],
+            r#"{"ttlMs": 600000}, "list_delay_ms": 500"#,
+            SetClock::at(NOW),
+        ));
+        servers
+            .listings
+            .lookup_as("alice", "svc", "t")
+            .await
+            .expect("t");
+        assert_eq!(servers.listed(0), 1);
+        let bob = {
+            let listings = servers.listings.clone();
+            tokio::spawn(async move { listings.lookup_as("bob", "svc", "t").await })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while servers.listed(0) < 2 {
+            assert!(std::time::Instant::now() < deadline, "bob did not list");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let looked = servers.listings.lookup_as("alice", "svc", "u").await;
+        bob.await.expect("bob").expect("t");
+        let listed = servers.listed(0);
+        servers.dispatcher.shutdown().await;
+        assert!(matches!(looked, Ok(Lookup::NotListed)), "{looked:?}");
+        assert_eq!(
+            listed, 3,
+            "alice took her own older listing, kept before she waited, for a tool it lacks"
+        );
+    }
+
+    /// CON-001 (finding 1 of 8251936045 on #786): a lookup dropped while
+    /// its server's listing is in flight leaves no listing in flight: the
+    /// listing's future is dropped with the lookup, so the server is told
+    /// at once (`notifications/cancelled`), not left to answer nobody while
+    /// the next request lists. The server holds each listing 20 s; three
+    /// lookups, each dropped once the server has its listing's request.
+    /// Within 5 s the server has a cancellation for each of the three.
+    ///
+    /// The mutant: the listing outlives the lookup that asked for it (as
+    /// a task not stopped with it would): none is cancelled, three are in
+    /// flight.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn con_001_a_dropped_lookup_leaves_no_listing_in_flight() {
+        let servers = Servers::new(
+            &["svc"],
+            r#"{"ttlMs": 0}, "list_delay_ms": 20000"#,
+            SetClock::at(NOW),
+        );
+        let cancelled = |servers: &Servers| {
+            servers.mocks[0]
+                .requests()
+                .iter()
+                .filter(|request| request.method == "notifications/cancelled")
+                .count()
+        };
+        for sent in 1..=3 {
+            let mut lookup = Box::pin(servers.listings.lookup("svc", "t"));
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while servers.listed(0) < sent {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "listing {sent} was not sent"
+                );
+                tokio::select! {
+                    looked = &mut lookup => panic!("the lookup ended in the hold: {looked:?}"),
+                    () = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+            }
+            drop(lookup);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while cancelled(&servers) < 3 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (listed, told) = (servers.listed(0), cancelled(&servers));
+        servers.dispatcher.shutdown().await;
+        assert_eq!(listed, 3, "one listing for each lookup");
+        assert_eq!(
+            told, 3,
+            "{told} of the 3 listings of dropped lookups were cancelled: the rest are in flight"
+        );
+    }
+
+    /// The definition of `svc.t` as `servers` keeps it.
+    fn kept_t(servers: &Servers) -> Tool {
+        lock(&servers.listings.kept)[&(LOCAL_USER.to_owned(), "svc".to_owned())].tools[0].clone()
+    }
+
+    /// #795, criterion 3, and rule 2 of 8255847934 on #786: the kept
+    /// listings checked again against reloaded pins change what the catalog
+    /// is built from. `svc.t` has no pin, so the stored catalog leaves it
+    /// out; once a lock pins it, the next catalog offers it, with no listing
+    /// of `svc` (criterion 4).
+    ///
+    /// The mutant: `refresh` without moving the count, so the stored
+    /// catalog is still served.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn con_005_795_a_catalog_is_not_served_past_a_pins_reload() {
+        let servers = Servers::new(&["svc"], r#"{"ttlMs": 600000}"#, SetClock::at(NOW));
+        // The first catalog lists svc, so it is not stored (its own keep
+        // moved the count); the second is built from what is kept, and
+        // stored.
+        let _ = servers.listings.catalog().await;
+        let before = servers.listings.catalog().await;
+        assert!(before.tool("svc.t").is_none(), "svc.t has no pin yet");
+        servers.write_lock(&[("svc.t", &kept_t(&servers))]);
+        let after = servers.listings.catalog().await;
+        let listed = servers.listed(0);
+        servers.dispatcher.shutdown().await;
+        assert!(
+            after.tool("svc.t").is_some(),
+            "the catalog stored before the pins were reloaded was served"
+        );
+        assert_eq!(listed, 1, "svc was listed one more time");
+    }
+
+    /// #795, criterion 3, and rule 2 of 8255847934 on #786: the calling
+    /// modes set change what the catalog states. Once `svc.t` is code only,
+    /// the next catalog says so, with no listing of `svc`.
+    ///
+    /// The mutant: `set_modes` without moving the count.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn con_005_795_a_catalog_is_not_served_past_new_calling_modes() {
+        let servers = Servers::new(&["svc"], r#"{"ttlMs": 600000}"#, SetClock::at(NOW));
+        let _ = servers.listings.catalog().await;
+        servers.write_lock(&[("svc.t", &kept_t(&servers))]);
+        let full = callgate_catalog::Detail::parse("full").expect("full");
+        let before = servers.listings.catalog().await.describe(&["svc.t"], full);
+        assert!(!before.contains("code only"), "{before}");
+        servers
+            .listings
+            .set_modes(Arc::new(crate::calling::CallingModes::new(
+                &["svc.t".to_owned()],
+                &[],
+                &[],
+            )));
+        let after = servers.listings.catalog().await.describe(&["svc.t"], full);
+        let listed = servers.listed(0);
+        servers.dispatcher.shutdown().await;
+        assert!(
+            after.contains("code only"),
+            "the catalog stored before the modes were set was served: {after}"
+        );
+        assert_eq!(listed, 1, "svc was listed one more time");
+    }
+
+    /// #795, criterion 3: a secret loaded changes what the catalog is
+    /// built from, its redaction. A kept listing whose tool's description
+    /// holds a value; once the value is loaded as a secret, the catalog no
+    /// longer shows it.
+    ///
+    /// The mutant: the secrets' generation not checked when the stored
+    /// catalog is served.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn con_005_795_a_catalog_is_not_served_past_a_secret_loaded() {
+        const VALUE: &str = "tok-CANARY-catalog-0123456789";
+        let described = tool(&format!("The t tool. Key: {VALUE}."));
+        let dir = tempfile::tempdir().expect("dir");
+        let mut pinned = callgate_catalog::lock::Lock::new();
+        pinned.insert("svc.t", definition(&described));
+        std::fs::write(dir.path().join("callgate.lock"), pinned.text()).expect("write");
+        let pins = Pins::load(
+            dir.path().join("callgate.lock"),
+            1 << 20,
+            Arc::new(PendingTools::memory()),
+        )
+        .expect("pins");
+        let secrets = Arc::new(LoadedSecrets::default());
+        let listings = Listings::new(
+            Arc::new(Dispatcher::new(Vec::new()).expect("dispatcher")),
+            vec!["svc".to_owned()],
+            secrets.clone(),
+            Arc::new(pins),
+        );
+        listings
+            .keep(
+                LOCAL_USER,
+                "svc",
+                vec![described],
+                Taken {
+                    expires_at_ms: u64::MAX,
+                    ..Taken::default()
+                },
+            )
+            .await;
+        let full = callgate_catalog::Detail::parse("full").expect("full");
+        let before = listings.listed_catalog().describe(&["svc.t"], full);
+        assert!(before.contains(VALUE), "{before}");
+        secrets.add(
+            &callgate_secrets::SecretName::parse("key").expect("name"),
+            &callgate_secrets::SecretString::from(VALUE),
+        );
+        let after = listings.listed_catalog().describe(&["svc.t"], full);
+        assert!(
+            !after.contains(VALUE),
+            "the catalog stored before the secret was loaded was served: {after}"
+        );
+    }
+
+    /// Rule 2 as corrected in 8257895581 on #786: a build stores its
+    /// catalog when nothing but its own listings changed what is kept since
+    /// its look. A catalog that listed `svc` is stored, and the next request
+    /// is served that same catalog, with no second build and no listing.
+    ///
+    /// The mutant: a build that listed stores nothing (rule 2 as first
+    /// written, at `bd2139f1`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn con_005_795_a_catalog_whose_build_listed_is_stored() {
+        let servers = Servers::new(&["svc"], r#"{"ttlMs": 600000}"#, SetClock::at(NOW));
+        let first = servers.listings.catalog().await;
+        let next = servers.listings.catalog().await;
+        let listed = servers.listed(0);
+        servers.dispatcher.shutdown().await;
+        assert_eq!(listed, 1, "svc was listed other than once");
+        assert!(
+            Arc::ptr_eq(&first, &next),
+            "the next request built the catalog again: the first, which listed svc, was not \
+             stored"
+        );
+    }
+
+    /// The same at `serve`'s start (8257895581 on #786): the load's catalog
+    /// is stored, and the first request is served it, with no build of its
+    /// own and no listing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn con_001_the_first_request_is_served_the_loads_catalog() {
+        let servers = Servers::new(&["svc"], r#"{"ttlMs": 600000}"#, SetClock::at(NOW));
+        servers.listings.load().await;
+        let stored = lock(&servers.listings.catalog)
+            .clone()
+            .map(|(_, _, catalog)| catalog);
+        let first = servers.listings.catalog().await;
+        let listed = servers.listed(0);
+        servers.dispatcher.shutdown().await;
+        assert_eq!(listed, 1, "svc was listed other than once");
+        let stored = stored.expect("the load's catalog was not stored");
+        assert!(
+            Arc::ptr_eq(&stored, &first),
+            "the first request built the catalog again instead of the load's"
+        );
+    }
+
+    /// The reviewer's row of 8257999589 on #786, as written: a listing
+    /// dropped changes what `listed_catalog` is built from, and it checks
+    /// the stored catalog by the counts alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn con_005_795_a_catalog_is_not_served_past_a_listing_dropped() {
+        let servers = Servers::new(&["svc"], r#"{"ttlMs": 600000}"#, SetClock::at(NOW));
+        let _ = servers.listings.catalog().await;
+        servers.write_lock(&[("svc.t", &kept_t(&servers))]);
+        let _ = servers.listings.catalog().await;
+        let before = servers.listings.listed_catalog();
+        servers.listings.forget(LOCAL_USER, "svc");
+        let after = servers.listings.listed_catalog();
+        servers.dispatcher.shutdown().await;
+        assert!(before.tool("svc.t").is_some(), "svc.t was not offered");
+        assert!(
+            after.tool("svc.t").is_none(),
+            "the catalog stored before svc was dropped was served"
+        );
+    }
+
+    /// 8257895581 on #786: the same, with the drop made by a listing that
+    /// fails. `svc` says `ttlMs: 0`, so each catalog lists it; it starts
+    /// only while the file `up` exists. Once its tool is pinned, the stored
+    /// catalog offers `svc.t`. Then `svc` is stopped and cannot start
+    /// again: the next catalog's listing of it fails and drops it, and
+    /// `listed_catalog` no longer has its tools.
+    ///
+    /// The mutant: `forget` without moving the count.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn con_005_795_a_listing_that_fails_drops_its_tools_from_the_catalog() {
+        let dir = tempfile::tempdir().expect("dir");
+        let up = dir.path().join("up");
+        std::fs::write(&up, "").expect("up");
+        let scenario = callgate_testkit::stdio::Scenario::from_json(
+            r#"{"name": "svc", "tools": [{"name": "t", "inputSchema": {"type": "object"}}],
+                "list_result": {"ttlMs": 0}}"#,
+        )
+        .expect("a scenario");
+        let mock = callgate_testkit::stdio::StdioMock::new(&scenario);
+        let quoted: Vec<String> = std::iter::once(mock.program().display().to_string())
+            .chain(mock.args().iter().cloned())
+            .map(|arg| format!("'{}'", arg.replace('\'', "'\\''")))
+            .collect();
+        let script = format!(
+            "[ -f '{}' ] || exit 3; exec {}",
+            up.display(),
+            quoted.join(" ")
+        );
+        let dispatcher = Arc::new(
+            Dispatcher::new(vec![
+                callgate_mcp::ServerConfig::stdio("svc", "/bin/sh").args(["-c".to_owned(), script]),
+            ])
+            .expect("dispatcher"),
+        );
+        let lock_path = dir.path().join("callgate.lock");
+        let pins =
+            Pins::load(lock_path.clone(), 1 << 20, Arc::new(PendingTools::memory())).expect("pins");
+        let listings = Listings::new(
+            dispatcher.clone(),
+            vec!["svc".to_owned()],
+            Arc::new(LoadedSecrets::default()),
+            Arc::new(pins),
+        )
+        .expiring(SetClock::at(NOW), DEFAULT_LISTING_TTL_MAX);
+        let _ = listings.catalog().await;
+        let listed_t =
+            lock(&listings.kept)[&(LOCAL_USER.to_owned(), "svc".to_owned())].tools[0].clone();
+        let mut pinned = callgate_catalog::lock::Lock::new();
+        pinned.insert("svc.t", definition(&listed_t));
+        let next = dir.path().join("callgate.lock.new");
+        std::fs::write(&next, pinned.text()).expect("write the lock");
+        std::fs::rename(&next, &lock_path).expect("replace the lock");
+        let _ = listings.catalog().await;
+        let before = listings.listed_catalog();
+        std::fs::remove_file(&up).expect("down");
+        let pids = mock.pids();
+        assert_eq!(pids.len(), 1, "svc started other than once: {pids:?}");
+        mock.kill(pids[0]);
+        let failed = listings.catalog().await;
+        let after = listings.listed_catalog();
+        let kept = lock(&listings.kept).contains_key(&(LOCAL_USER.to_owned(), "svc".to_owned()));
+        dispatcher.shutdown().await;
+        assert!(before.tool("svc.t").is_some(), "svc.t was not offered");
+        assert!(!kept, "svc's listing failed, and it is still kept");
+        assert!(
+            failed.tool("svc.t").is_none(),
+            "the failed listing's catalog offers svc.t"
+        );
+        assert!(
+            after.tool("svc.t").is_none(),
+            "listed_catalog offers svc.t from the catalog stored before svc was dropped"
+        );
+    }
+
+    /// CON-001 (8249259727, rule 2): after the load at `serve`'s start, the
+    /// first request that needs a server uses the load's listing of it,
+    /// whatever its `ttlMs`, 0 included, once; the second is under ruling 5
+    /// on #225 again, and lists. Through a lookup and through the catalog.
+    ///
+    /// The mutant: the exception taken out, so the first request lists.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn con_001_the_loads_listing_serves_the_first_request_once() {
+        for first in ["a lookup", "the catalog"] {
+            let servers = Servers::new(&["svc"], r#"{"ttlMs": 0}"#, SetClock::at(NOW));
+            servers.listings.load().await;
+            assert_eq!(servers.listed(0), 1, "{first}: the load listed");
+            for _ in 0..2 {
+                if first == "a lookup" {
+                    servers.listings.lookup("svc", "t").await.expect("t");
+                } else {
+                    let _ = servers.listings.catalog().await;
+                }
+            }
+            let listed = servers.listed(0);
+            servers.dispatcher.shutdown().await;
+            assert_eq!(
+                listed, 2,
+                "{first}: the first request after the load listed, or the second did not"
+            );
+        }
+    }
+
+    /// CON-001 (8249259727, rule 2): two requests at once after the load:
+    /// one takes the load's listing, the other lists. One listing is made,
+    /// not none and not two.
+    ///
+    /// The mutant: the one use never spent, so both take it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn con_001_two_requests_at_once_after_the_load_make_one_listing() {
+        let servers = Servers::new(&["svc"], r#"{"ttlMs": 0}"#, SetClock::at(NOW));
+        servers.listings.load().await;
+        let (one, two) = tokio::join!(
+            servers.listings.lookup("svc", "t"),
+            servers.listings.lookup("svc", "t")
+        );
+        one.expect("t");
+        two.expect("t");
+        let listed = servers.listed(0);
+        servers.dispatcher.shutdown().await;
+        assert_eq!(listed, 2, "the load's, and one more");
+    }
+
+    /// CON-001 (8249259727, rule 3): the load's listing serves no request
+    /// once something else made it out of date: a `list_changed` since it
+    /// was taken (here sent with it), its age past `listing_ttl_max` (by the
+    /// clock), or a tool it lacks. The request lists again, as today.
+    ///
+    /// The mutant: the exception that does not ask whether the listing is
+    /// still current.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn con_001_the_loads_listing_serves_nothing_once_out_of_date() {
+        for case in ["list_changed", "past listing_ttl_max", "a tool it lacks"] {
+            let clock = SetClock::at(NOW);
+            let hints = if case == "list_changed" {
+                r#"{"ttlMs": 0}, "list_changed_with_each_listing": true"#
+            } else {
+                r#"{"ttlMs": 0}"#
+            };
+            let servers = Servers::new(&["svc"], hints, clock.clone());
+            servers.listings.load().await;
+            let tool = match case {
+                "past listing_ttl_max" => {
+                    let past = DEFAULT_LISTING_TTL_MAX.as_secs() + 1;
+                    clock.set(Ok(since_1970(NOW + past)));
+                    "t"
+                }
+                "a tool it lacks" => "u",
+                _ => "t",
+            };
+            let _ = servers.listings.lookup("svc", tool).await;
+            let listed = servers.listed(0);
+            servers.dispatcher.shutdown().await;
+            assert_eq!(listed, 2, "{case}: the first request did not list again");
+        }
+    }
+
+    /// CON-001 (8249259727, rule 5): with no load (`load = "first_use"`), a
+    /// `ttlMs: 0` server is listed on every request, as today.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn con_001_with_no_load_a_ttl_0_server_is_listed_on_every_request() {
+        let servers = Servers::new(&["svc"], r#"{"ttlMs": 0}"#, SetClock::at(NOW));
+        servers.listings.lookup("svc", "t").await.expect("t");
+        servers.listings.lookup("svc", "t").await.expect("t");
+        let listed = servers.listed(0);
+        servers.dispatcher.shutdown().await;
+        assert_eq!(listed, 2);
     }
 
     /// Waits until server 0 has had `count` listings asked of it.

@@ -3210,6 +3210,14 @@ async fn panic_loop_if_asked() {}
 ///   between (item 4 of the delta read of #444 at `4d07f52c`).
 /// - `plan_read`: a script's plan read, on its thread, in its slot, before
 ///   it parses ([`PlanReads`]; #567), so a test can hold every slot.
+/// - `lookup_looked`: a lookup of a server's tool that found no listing it
+///   may use, after its look and before it waits for the server's listing
+///   (CON-001, #485), so a test can have the load keep one meanwhile.
+/// - `catalog_looked`: the same for a request's catalog, after its look at
+///   every server and before it waits for those it found no listing of;
+///   the load's own pass is not held.
+/// - `load_kept`: the load, once it has kept a server's listing, before it
+///   goes on (CON-001, #485), so a test can make a request meanwhile.
 #[cfg(feature = "test-hooks")]
 pub(crate) async fn hold_if_asked(stage: &str) {
     let Ok(named) = std::env::var("CALLGATE_TEST_STORE") else {
