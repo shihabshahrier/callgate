@@ -956,6 +956,11 @@ impl PathCheck for ArgumentCheck {
 }
 
 impl ArgumentCheck {
+    /// The check of `args` for the paths `protected` holds.
+    fn new(protected: Arc<ProtectedPaths>, args: Arc<Value>) -> ArgumentCheck {
+        ArgumentCheck { protected, args }
+    }
+
     fn up_to(&self, count: u64, ended: &AtomicBool) -> Option<bool> {
         let units = protected::Units::up_to(count).until(ended);
         self.protected.named_within(&self.args, &units)
@@ -1346,10 +1351,10 @@ impl Gate {
         args: &Arc<Value>,
         asker: &str,
     ) -> PathsRead {
-        let check = Arc::new(ArgumentCheck {
-            protected: Arc::clone(in_force.protected()),
-            args: Arc::clone(args),
-        });
+        let check = Arc::new(ArgumentCheck::new(
+            Arc::clone(in_force.protected()),
+            Arc::clone(args),
+        ));
         let named = match &self.offload {
             Some(offload) => offload.run(asker, check).await.unwrap_or(true),
             None => true,
