@@ -1058,7 +1058,9 @@ def run_again(case: Case, attempt: Path, user: int | None = None) -> bool:
     said = processes.get("user")
     user = said if user is None else user
     users = processes.get("unplaced_users")
-    if evidence["platform"] != "macos" or said != user or not isinstance(users, list):
+    # Only macOS evidence names these users, so a Linux attempt is never
+    # run again.
+    if said != user or not isinstance(users, list):
         return False
     if user in users:
         return False

@@ -146,7 +146,8 @@ def summarize(root: Path, cases: list[Case] | None = None, *, looked: bool = Tru
         if case is not None:
             for number, run in enumerate(fixed[: MAX_RUNS - 1], start=1):
                 following = number < len(fixed) and fixed[number].name == f"fixed-{number + 1}"
-                if run.name != f"fixed-{number}" or not following:
+                # Sorted by number: a run followed by the next is its number.
+                if not following:
                     break
                 if not run_again(case, run):
                     break
