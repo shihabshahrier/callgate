@@ -59,7 +59,12 @@ pub fn made_pad(len: usize) -> String {
 }
 
 /// The paths a `serve` protects whose home and working directory are `dir`,
-/// with its journal there, and its secrets file in `secrets`.
+/// with its journal there, and its secrets file in `secrets`. The working
+/// directory, and the config and the lock found from it, have the system's
+/// name for `dir`, as in `serve`; the home and what the config names have
+/// `dir`'s own. The two differ where `dir` is reached through a link, as the
+/// temporary directory is on macOS, and a relative text costs more from a
+/// longer directory.
 fn protected(dir: &Path, secrets: Option<&str>) -> callgate_gate::ProtectedPaths {
     let state = callgate::config::user_data_dir(&|name| match name {
         "HOME" => Some(dir.into()),
@@ -68,9 +73,8 @@ fn protected(dir: &Path, secrets: Option<&str>) -> callgate_gate::ProtectedPaths
     })
     .map(|data| data.join("callgate"))
     .expect("the state directory");
+    let cwd = std::fs::canonicalize(dir).expect("the working directory");
     let mut files: Vec<_> = [
-        "callgate.toml",
-        "callgate.lock",
         "journal.db",
         "journal.db-wal",
         "journal.db-shm",
@@ -81,13 +85,14 @@ fn protected(dir: &Path, secrets: Option<&str>) -> callgate_gate::ProtectedPaths
     .chain(secrets)
     .map(|name| dir.join(name))
     .collect();
+    files.extend(["callgate.toml", "callgate.lock"].map(|name| cwd.join(name)));
     files.extend(["keychain-names", "init-undo.json"].map(|name| state.join(name)));
     callgate::protected::Protected {
         files,
         dirs: vec![state],
         shared: Vec::new(),
     }
-    .gate_paths(dir, Some(dir.to_path_buf()))
+    .gate_paths(&cwd, Some(dir.to_path_buf()))
 }
 
 /// The longest text whose check, as the one argument `pad`, ends at
@@ -114,8 +119,11 @@ pub fn a_byte_apart(dir: &Path, secrets: Option<&str>) -> (usize, usize) {
         }
     }
     let (near, beyond) = (cost(under), cost(over));
+    // A byte costs more from a longer or deeper directory, and a thousandth of
+    // the count is above that for any temporary directory, and far under the
+    // distance between the check's counts.
     assert!(
-        beyond - near < 200,
+        beyond - near < COUNT / 1_000,
         "{under} bytes cost {near} units and {over} bytes {beyond}: the pair is no edge"
     );
     (under, over)
