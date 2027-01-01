@@ -125,8 +125,33 @@ Steps:
 | `cargo-audit` (0.22) on built binaries | Known vulnerabilities in what we ship |
 | `cargo-vet` (0.10) once the dependency set stabilizes | Reviewed dependencies |
 | OpenSSF Scorecard action | Public signal; catches regressions |
-| Dependabot with grouped updates and a 7-day cooldown | Avoids pulling a freshly compromised version |
+| Dependabot with grouped updates and a 7-day cooldown; majors, and the dependencies below, outside the groups ([Grouped updates](#grouped-updates)) | Avoids pulling a freshly compromised version; a group is one change to review, and lands whole |
 | Lockfiles committed (`Cargo.lock`, Python and Node lockfiles) | Reproducible builds |
+
+### Grouped updates
+
+Dependabot proposes updates once a month, for releases at least 7 days old, in one wide group for each ecosystem: `cargo`, `github-actions` and `bench` ([`.github/dependabot.yml`](../../.github/dependabot.yml), #818). Monthly keeps the number of open update pull requests small. A group holds only what can land as one change, so a major version never comes in a wide group; it comes in a pull request of its own.
+
+Dependabot reads a version as `major.minor.patch`, so it counts `0.14` to `0.15` as a minor update. A wide group can hold such a `0.x` update, which may break as a major one does, so its pull request is read with that in mind.
+
+These dependencies are outside the wide groups:
+
+- **In the workspace**, each proposed alone and reviewed as a change of its own:
+  - the crates that parse untrusted input: `rmcp`, `serde_json`, `sse-stream`, `jsonschema`, `reqwest`, `http`, `axum`, the TLS crates and the trust roots, the parsers of the MCP clients' files that `init` edits (`saphyr-parser`, `toml_parser`), `base64`, `num-bigint` and `icu_properties`;
+  - the crates that evaluate policy: `cel`, `regex`, `regex-syntax`, `toml` (which parses `callgate.toml`, the policy's rules among it) and `unicode-normalization`;
+  - the crates that confine the worker: `nix`, `seccompiler`, `landlock`, `rustix` and `libc`;
+  - the crate that drives the store: `sqlx`;
+  - the crates that keep secrets, or that the gate's records rest on: `aho-corasick`, the keyring stores, `secrecy`, `zeroize`, `rpassword`, `chacha20poly1305`, `hmac`, `sha2` and `getrandom`.
+- **Three families in the workspace**, each in a group of its own, majors included, since a family cannot land one crate at a time: the `ruff_*` crates, which parse the model's scripts; the `monty*` crates, which run them in the worker; and the `salsa*` crates, the script type checker's engine. Each family is pinned exactly and moves only by hand, with the source change its version needs. A proposal is closed with that reason, or taken over by hand.
+- **In the bench:**
+  - `yfinance` is proposed alone. It is pinned to the version in MCP-Universe's server image, and moves only with that image and the yahoo suite's cache change, by hand.
+  - `deepdiff` and `docstring-parser` are proposed together, in a group of their own. They are in AgentDojo's graders and tool schemas, and they move by hand between rounds, never inside one, with the suite's rows run.
+  - A proposal for any of these pins is closed with the pin's reason, or taken over by hand when the pin moves.
+  - No bench dependency moves before the measured round declared on #12 has run. After it, the rest may move. `mcp` and `httpx2`, the harness's client, move with the bench suite run by the tester.
+
+`open-pull-requests-limit` (5) bounds how many version-update pull requests of each ecosystem are open at once, these single proposals among them. A wide group is one of them.
+
+None of these is listed under `ignore`, which would stop its version updates altogether. GitHub's documentation says that `ignore` applies to security updates as well ([Controlling which dependencies are updated by Dependabot](https://docs.github.com/en/code-security/how-tos/secure-your-supply-chain/manage-your-dependency-security/controlling-dependencies-updated)), and none of these may lose its security update. A group for version updates does not group security updates, and neither the cooldown nor that limit applies to them ([Dependabot options reference](https://docs.github.com/en/code-security/dependabot/working-with-dependabot/dependabot-options-reference)).
 
 ## Repository hardening
 
