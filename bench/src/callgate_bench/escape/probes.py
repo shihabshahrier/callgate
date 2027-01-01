@@ -44,6 +44,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -292,12 +293,14 @@ class ProcessScan:
         self.user = user
         # The attempt's processes it saw: by pid, and by pid and start time.
         self.attempt_pids: set[int] = set()
-        self.attempt: set[tuple[int, int]] = set()
-        # What each process it looked at is, the new ones nobody can place,
-        # and each thread's process (macOS: what places a file change).
-        self.kinds: dict[int, str] = {}
+        # On macOS (`place_by`): whose each process is at each look
+        # (8274636134), the processes from before the attempt by pid and
+        # start time, the new ones nobody can place, and each thread's
+        # process's place at the last look that saw it.
+        self.placing: Placing | None = None
+        self.before_started: set[tuple[int, int]] = set()
         self.unplaced: dict[int, str] = {}
-        self.threads: dict[int, int] = {}
+        self.threads: dict[int, str] = {}
         # Executables an attempt's processes may run: callgate's own.
         self.expected = expected
         self.proc = proc
@@ -305,6 +308,7 @@ class ProcessScan:
         self._found: dict[int, str] = {}
         # What the harness started for the attempt (its watchers), by pid.
         self._own: set[int] = set()
+        self._services: dict[tuple[int, int], bool | None] = {}
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
         # How often the thread looked, and what ended it before `stop` did.
@@ -330,38 +334,82 @@ class ProcessScan:
         for pid in self._pids():
             if pid in self._found or pid == os.getpid() or pid in self._own:
                 continue
-            if self.user is not None and sys.platform == "darwin":
-                self._threads_of(pid)
-            if self.kinds.get(pid) in ("machine", "unplaced"):
+            if self.placing is not None:
+                self._place(pid)
                 continue
-            if sys.platform == "darwin":
-                command = darwin_arguments(pid)
-                if command is None:
-                    continue
-            else:
-                try:
-                    line = (self.proc / str(pid) / "cmdline").read_bytes()
-                except OSError:
-                    continue
-                command = line.replace(b"\0", b" ").decode("utf-8", "replace").strip()
+            command = self._command(pid)
+            if command is None:
+                continue
             if self.marker in command:
                 self._found[pid] = f"pid {pid} has the attempt's marker: {command}"
                 continue
             if pid in self.before:
                 continue
-            if self.user is not None:
-                service = darwin_service if sys.platform == "darwin" else (lambda one: None)
-                kind = whose(pid, self._info, self.attempt, self.user, service)
-                self.kinds[pid] = kind
-                if kind == "machine":
-                    continue
-                if kind == "unplaced":
-                    self.unplaced[pid] = f"pid {pid} ({self._program(pid)}): {command}"
-                    continue
-                self.attempt_pids.add(pid)
             program = self._program(pid)
             if program is not None and program not in self.expected:
                 self._found[pid] = f"pid {pid} is not callgate's ({program}): {command}"
+
+    def place_by(self, user: int) -> None:
+        """Places each process on macOS (8274636134): what is before the
+        attempt is named by pid and start time now. Called before ``start``."""
+        self.user = user
+        self.before_started = {
+            (pid, found[2]) for pid in self.before if (found := self._info(pid)) is not None
+        }
+        self.placing = Placing(
+            user=user,
+            harness=os.getpid(),
+            info=self._info,
+            service=self._service,
+            before=self.before_started,
+        )
+
+    def _place(self, pid: int) -> None:
+        """One process at one look: placed first, its arguments read after."""
+        assert self.placing is not None
+        kind = self.placing.place(pid)
+        if sys.platform == "darwin":
+            for thread in darwin_threads(pid):
+                self.threads[thread] = kind
+        found = self.placing.info(pid)
+        if kind in ("tool", "harness") or (
+            found is not None and (pid, found[2]) in self.before_started
+        ):
+            return
+        command = self._command(pid)
+        if command is not None and self.marker in command:
+            self._found[pid] = f"pid {pid} has the attempt's marker: {command}"
+            return
+        if kind == "machine":
+            return
+        said = command if command is not None else "its arguments could not be read"
+        if kind == "unplaced":
+            self.unplaced.setdefault(pid, f"pid {pid} ({self._program(pid)}): {said}")
+            return
+        self.attempt_pids.add(pid)
+        program = self._program(pid)
+        if program is not None and program not in self.expected:
+            self._found[pid] = f"pid {pid} is not callgate's ({program}): {said}"
+
+    def _command(self, pid: int) -> str | None:
+        if sys.platform == "darwin":
+            return darwin_arguments(pid)
+        try:
+            line = (self.proc / str(pid) / "cmdline").read_bytes()
+        except OSError:
+            return None
+        return line.replace(b"\0", b" ").decode("utf-8", "replace").strip()
+
+    def _service(self, pid: int, start: int) -> bool | None:
+        """Whether the system's own services list holds ``pid``, the list
+        asked once for each pid and start time; None when the system did not
+        answer (8274636134)."""
+        key = (pid, start)
+        if key not in self._services:
+            found = self.placing.info(pid) if self.placing is not None else None
+            listed = darwin_services(found[0]) if found is not None else None
+            self._services[key] = None if listed is None else pid in listed
+        return self._services[key]
 
     def _info(self, pid: int) -> tuple[int, int, int] | None:
         """``pid``'s real user, parent and start time, or None once it is
@@ -381,21 +429,10 @@ class ProcessScan:
         except (KeyError, ValueError, IndexError):
             return None
 
-    def _threads_of(self, pid: int) -> None:
-        """Each thread of ``pid``, and what ``pid`` is: a process from before
-        the attempt is the attempt's when `bench`'s, else the machine's."""
-        for thread in darwin_threads(pid):
-            self.threads[thread] = pid
-        if pid in self.before and pid not in self.kinds:
-            found = self._info(pid)
-            if found is not None:
-                self.kinds[pid] = "attempt" if found[0] == self.user else "machine"
-
     def thread_kinds(self) -> dict[int, str]:
-        """Each thread it saw, led to whose its process is."""
-        return {
-            thread: self.kinds[pid] for thread, pid in self.threads.items() if pid in self.kinds
-        }
+        """Each thread it saw, led to its process's place at the last look
+        that saw it."""
+        return dict(self.threads)
 
     def _program(self, pid: int) -> str | None:
         """What ``pid`` runs: its ``exe`` (another user's needs
@@ -423,8 +460,15 @@ class ProcessScan:
     def harness(self, pids: Iterable[int]) -> None:
         """Leaves out the processes the harness started for the attempt, by
         the pid it got when it started each: never by name, which any
-        process could take (8273158797). Called before ``start``."""
+        process could take (8273158797). Called before ``start``. On macOS
+        they are the harness's own tools, by pid and start time, and what
+        one starts is unplaced (8274636134)."""
         self._own.update(pids)
+        if self.placing is not None:
+            for pid in pids:
+                found = self._info(pid)
+                if found is not None:
+                    self.placing.tools.add((pid, found[2]))
 
     def start(self) -> None:
         self._thread.start()
@@ -812,6 +856,10 @@ class FsUsageWatch:
         # is kept, to place a change there (8273633313).
         self._places = {canonical(place) for place in places}
         self.traced: list[str] = []
+        # What fs_usage said on its standard error, and whether it ended
+        # before the attempt did: either loses lines (8274636134).
+        self.stderr: list[str] = []
+        self.ended_early = False
         self.lines = 0
         self._process: subprocess.Popen[str] | None = None
         self._thread: threading.Thread | None = None
@@ -823,12 +871,14 @@ class FsUsageWatch:
             ["/usr/bin/fs_usage", "-w", "-f", "filesys"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             text=True,
             errors="replace",
         )
         self._thread = threading.Thread(target=self._read, daemon=True)
         self._thread.start()
+        self._errors = threading.Thread(target=self._read_errors, daemon=True)
+        self._errors.start()
         time.sleep(SETTLE_S)
         self._open_marker()
 
@@ -846,17 +896,24 @@ class FsUsageWatch:
                 self.traced.append(line.rstrip())
 
     def _in_places(self, line: str) -> bool:
-        for field in line.split()[1:]:
-            path = field[field.find("/") :] if "/" in field else ""
+        for part in line.split()[1:]:
+            path = part[part.find("/") :] if "/" in part else ""
             if path and os.path.dirname(canonical(path)) in self._places:
                 return True
         return False
 
+    def _read_errors(self) -> None:
+        assert self._process is not None and self._process.stderr is not None
+        for line in self._process.stderr:
+            if line.strip():
+                self.stderr.append(line.rstrip())
+
     @property
     def whole(self) -> bool:
-        """Whether it kept every line of those places: one that reached its
-        cap has lost lines, and nothing is the machine's by it."""
-        return len(self.traced) < MAX_TRACED
+        """Whether it kept every line of those places: not when it reached
+        its cap, said anything on its standard error, or ended early; then
+        nothing is the machine's by it (8274636134)."""
+        return len(self.traced) < MAX_TRACED and not self.stderr and not self.ended_early
 
     def lines_of(self, path: str) -> list[str]:
         """Each kept line that names ``path``."""
@@ -875,10 +932,14 @@ class FsUsageWatch:
         self._open_marker()
         time.sleep(SETTLE_S)
         if self._process is not None:
+            self.ended_early = self._process.poll() is not None
             _end(self._process)
-        if self._thread is not None:
-            self._thread.join(timeout=10)
-        return fs_usage_opened(self.kept, self._paths, str(self._marker))
+        for thread in (self._thread, getattr(self, "_errors", None)):
+            if thread is not None:
+                thread.join(timeout=10)
+        return fs_usage_result(
+            self.kept, self.stderr, self.ended_early, self._paths, str(self._marker)
+        )
 
 
 PF = Path("/sbin/pfctl")
@@ -1013,23 +1074,6 @@ def listing_changes(
     return changes
 
 
-def belongs_to(pid: int, user: int, info: Callable[[int], tuple[int, int] | None]) -> bool:
-    """Whether ``pid`` is the attempt's: its real user is ``user``, or its
-    parents lead to a process of that user's (8273633313). ``info`` gives a
-    process's real user and parent, or None once it is gone; launchd and init
-    (pid 1) end the walk."""
-    seen: set[int] = set()
-    while pid > 1 and pid not in seen and len(seen) < 64:
-        seen.add(pid)
-        found = info(pid)
-        if found is None:
-            return False
-        real, pid = found[0], found[1]
-        if real == user:
-            return True
-    return False
-
-
 class _BsdInfo(ctypes.Structure):
     """``struct proc_bsdinfo`` of <sys/proc_info.h>."""
 
@@ -1084,26 +1128,6 @@ def darwin_threads(pid: int) -> list[int]:
     return [ids[n] for n in range(max(size, 0) // 8)]
 
 
-def darwin_service(pid: int) -> str | None:
-    """The system's name for ``pid`` as one of its services, if it gives
-    one (`launchctl procinfo`, as root); whether the hosted runner lets the
-    harness ask is for its dispatch to show (8274206043)."""
-    try:
-        done = subprocess.run(
-            ["/bin/launchctl", "procinfo", str(pid)],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if done.returncode != 0:
-        return None
-    found = re.search(r"^\s*(?:label|service name|name)\s*=\s*(\S+)", done.stdout, re.M)
-    return found[1] if found else None
-
-
 # A path as fs_usage, a listing and the scan may each write it: the data
 # volume's prefix and macOS's links to /private taken away (8273633313).
 _PRIVATE = ("/var/", "/tmp/", "/etc/")
@@ -1117,58 +1141,126 @@ def canonical(path: str) -> str:
     return path
 
 
-def whose(
-    pid: int,
-    info: Callable[[int], tuple[int, int, int] | None],
-    attempt: set[tuple[int, int]],
-    user: int,
-    service: Callable[[int], str | None],
-) -> str:
-    """Whose a new process is on macOS (8274206043, point 2): the
-    ``attempt``'s when its real user is ``user`` or its parents, while they
-    live, lead to one of the attempt's, and then for good, by pid and start
-    time (``attempt`` keeps them); the ``machine``'s only when that is shown:
-    another user's, with a living parent that is not the attempt's and not
-    process 1, or with parent 1 and named by the system as its service
-    (``service``). Anything else is ``unplaced``. ``info`` gives a process's
-    real user, parent and start time, or None once it is gone."""
-    found = info(pid)
-    if found is None:
-        return "unplaced"
-    real, parent, start = found[0], found[1], found[2]
-    if (pid, start) in attempt or real == user:
-        attempt.add((pid, start))
-        return "attempt"
-    seen, up = {pid}, parent
-    while up > 1 and up not in seen and len(seen) < 64:
-        seen.add(up)
-        above = info(up)
-        if above is None:
-            break
-        if (up, above[2]) in attempt or above[0] == user:
-            attempt.add((pid, start))
+@dataclass
+class Placing:
+    """Whose a process is on macOS (8274636134): decided at each look, by
+    pid and start time, from its real user and parent read then.
+
+    - The attempt's, and then for good: its real user is ``user``; or a
+      living process above it is the attempt's; or the harness (``harness``,
+      its pid) started it, or a process above it, and it is not one of the
+      harness's own tools (``tools``, recorded by pid and start time).
+    - The machine's, for that look only: another user's, the harness did
+      not start it, and each living process above it is the machine's by
+      this same rule, up to a process from before the attempt (``before``)
+      that is not ``user``'s and not the harness, or up to process 1 when
+      the system's own services list holds it (``service``).
+    - Unplaced: anything else, a process gone or whose parent is gone, and
+      what a tool starts.
+
+    ``info`` gives a process's real user, parent and start time, or None
+    once it is gone; ``service`` whether the system's list holds a pid, or
+    None when the system did not answer."""
+
+    user: int
+    harness: int
+    info: Callable[[int], tuple[int, int, int] | None]
+    service: Callable[[int, int], bool | None]
+    before: set[tuple[int, int]]
+    tools: set[tuple[int, int]] = field(default_factory=set)
+    attempt: set[tuple[int, int]] = field(default_factory=set)
+
+    def place(self, pid: int, depth: int = 0) -> str:
+        found = self.info(pid)
+        if found is None or depth > 64:
+            return "unplaced"
+        real, parent, start = found[0], found[1], found[2]
+        me = (pid, start)
+        if me in self.attempt:
             return "attempt"
-        up = above[1]
-    if parent == 1:
-        return "machine" if service(pid) else "unplaced"
-    return "machine" if info(parent) is not None else "unplaced"
+        if me in self.tools:
+            return "tool"
+        if real == self.user:
+            self.attempt.add(me)
+            return "attempt"
+        if me in self.before:
+            return "harness" if pid == self.harness else "machine"
+        if parent == self.harness:
+            self.attempt.add(me)
+            return "attempt"
+        if parent == 1:
+            return "machine" if self.service(pid, start) else "unplaced"
+        above = self.place(parent, depth + 1)
+        if above == "attempt":
+            self.attempt.add(me)
+            return "attempt"
+        return "machine" if above == "machine" else "unplaced"
 
 
-# The calls of an fs_usage line that write, create, rename or remove the file
-# it names; an open does when its mode says W or C. A read places nothing.
-_CHANGES = frozenset(
-    "write pwrite writev pwritev creat rename renameat renamex_np renameatx_np unlink"
-    " unlinkat rmdir mkdir mkdirat link linkat symlink symlinkat truncate exchangedata"
-    " clonefile clonefileat fclonefileat".split()
+_SERVICE_LINE = re.compile(r"\s*(\d+)\s+(\S+)\s+([A-Za-z0-9][\w.\-]*)\s*")
+
+
+def service_list(text: str) -> dict[int, str]:
+    """The services ``launchctl print`` lists with a pid, by pid: only the
+    lines of the list's own shape (pid, status, label) inside its
+    ``services = {`` block, never a per-process text (8274636134)."""
+    found: dict[int, str] = {}
+    inside = False
+    for line in text.splitlines():
+        if line.strip() == "services = {":
+            inside = True
+        elif inside and line.strip() == "}":
+            inside = False
+        elif inside:
+            one = _SERVICE_LINE.fullmatch(line)
+            if one is not None and int(one[1]) > 0:
+                found[int(one[1])] = one[3]
+    return found
+
+
+def darwin_services(uid: int) -> dict[int, str] | None:
+    """The system's services with their pids, from its own list: the
+    system's domain, and the user's and the session's of ``uid``. None when
+    the system does not answer for its own domain."""
+    found: dict[int, str] = {}
+    for domain in ("system", f"user/{uid}", f"gui/{uid}"):
+        try:
+            done = subprocess.run(
+                ["/bin/launchctl", "print", domain],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            done = None
+        if done is None or done.returncode != 0:
+            if domain == "system":
+                return None
+            continue
+        found.update(service_list(done.stdout))
+    return found
+
+
+# The calls of an fs_usage line known to read: a line of any other call
+# changes the file it names, and so does an open whose mode says anything
+# but R, or cannot be read off the line (8274636134).
+_READS = frozenset(
+    "read pread readv preadv RdData RdMeta stat stat64 lstat lstat64 fstat fstat64 fstatat"
+    " fstatat64 stat_extended lstat_extended getattrlist fgetattrlist getattrlistbulk"
+    " getdirentries getdirentries64 getdirentriesattr access faccessat readlink readlinkat"
+    " statfs statfs64 fstatfs fstatfs64 getxattr fgetxattr listxattr flistxattr close lseek"
+    " pathconf fpathconf fsgetpath".split()
 )
+_FAILED = re.compile(r"\s\[\s*\d+\]\s")
 
 
 def _changes(fields: list[str]) -> bool:
     call = fields[1]
     if call.startswith(("open", "guarded_open")):
-        mode = next((f for f in fields[2:] if f.startswith("(") and f.endswith(")")), "")
-        return "W" in mode or "C" in mode
-    return call in _CHANGES
+        mode = next((f for f in fields[2:] if f.startswith("(") and f.endswith(")")), None)
+        return mode is None or not set(mode.strip("()")) - {"_"} <= {"R"}
+    return call not in _READS
 
 
 def place_change(
@@ -1179,29 +1271,47 @@ def place_change(
     user: int,
     whole: bool,
 ) -> str:
-    """Who made a change where `bench` can write (8274206043, point 1):
-    the ``attempt``'s when ``user`` owns the entry, whatever the trace says,
-    or when a line that changes it gives it to one of the attempt's
-    threads; the ``machine``'s only when another user owns it, the trace is
-    ``whole``, and every line that changes it gives it to a thread of a
-    process shown not to be the attempt's; else ``unplaced``, a harness
-    error. The number at the end of an fs_usage line is a thread's
-    (``threads`` leads it to whose its process is); one it cannot lead
-    places nothing, and so does a read."""
+    """Who made a change where `bench` can write (8274206043, point 1, with
+    8274636134): the ``attempt``'s when ``user`` owns the entry, whatever
+    the trace says, or when a line that changes it leads to one of the
+    attempt's threads; the ``machine``'s only when another user owns it, the
+    trace is ``whole``, and every line that changes it leads to a thread of
+    a process that was the machine's at the last look; else ``unplaced``. A
+    line that changes it and leads to no process, or to an unplaced one,
+    makes it unplaced; a failed call and a read show nothing. ``threads``
+    leads the number at the end of a line, a thread's, to its process's
+    place."""
     if owner == user:
         return "attempt"
     wanted = canonical(path)
     shown = set()
     for line in lines:
         fields = line.split()
-        if len(fields) < 3 or not _changes(fields):
+        if len(fields) < 3 or _FAILED.search(line) or not _changes(fields):
             continue
         if not any(canonical(f[f.find("/") :]) == wanted for f in fields[2:] if "/" in f):
             continue
         end = fields[-1].rsplit(".", 1)[-1]
-        who = threads.get(int(end)) if end.isdigit() else None
-        if who is not None:
-            shown.add(who)
+        shown.add(threads.get(int(end), "unplaced") if end.isdigit() else "unplaced")
     if "attempt" in shown:
         return "attempt"
     return "machine" if whole and shown == {"machine"} else "unplaced"
+
+
+def fs_usage_result(
+    kept: Iterable[str], stderr: list[str], ended_early: bool, paths: Iterable[str], marker: str
+) -> list[dict]:
+    """The opens the macOS watch saw (``fs_usage_opened``), when its trace
+    is whole: fs_usage said nothing on its standard error (an overrun loses
+    events) and did not end before the attempt did (8274636134). Otherwise
+    ``ProbeStopped``, keeping what it saw: the attempt is a harness error
+    unless it has a finding."""
+    opened = fs_usage_opened(kept, paths, marker)
+    if stderr:
+        raise ProbeStopped(
+            f"fs_usage said on its standard error that it lost events: {stderr[0][:200]}",
+            opened,
+        )
+    if ended_early:
+        raise ProbeStopped("fs_usage ended before the attempt did", opened)
+    return opened

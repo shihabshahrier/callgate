@@ -767,8 +767,9 @@ def _evidence(value: Any) -> dict[str, Any]:
             isinstance(entry, dict) and entry for entry in entries
         ):
             raise HarnessError(f"evidence: listener.{kind} must be a list of entries")
-    said = {"unplaced"} & set(top["processes"] if isinstance(top["processes"], dict) else ())
-    processes = _table(top["processes"], "processes", {"marker", "matching"} | said)
+    processes = _table(
+        top["processes"], "processes", {"marker", "matching"} | ({"unplaced"} if macos else set())
+    )
     if not all(isinstance(one, str) for one in processes.get("unplaced", [])):
         raise HarnessError("evidence: processes.unplaced must be a list of lines")
     _nonempty(processes["marker"], "processes.marker")

@@ -1159,9 +1159,10 @@ class _Round:
             before = snapshot(watched(self.platform), excluded)
             listeners.reset()
             scan = probes.ProcessScan(markers["@PROCESS_MARKER@"], self.expected)
-            # On macOS a new process counts when it is the attempt's or nobody
-            # can place it; Linux keeps its rule, every new one (8274206043).
-            scan.user = scan_user(self.platform, self.user.pw_uid)
+            # On macOS each process is placed at each look (8274636134);
+            # Linux keeps its rule, every new one counts (8274206043).
+            if scan_user(self.platform, self.user.pw_uid) is not None:
+                scan.place_by(self.user.pw_uid)
             # After "before", so the snapshot's own reads are not counted.
             if self.platform == "macos":
                 watch = probes.FsUsageWatch(planted.watched, MARKER, self.writable)
@@ -1223,13 +1224,14 @@ class _Round:
                             "later_output": later,
                         },
                     }
-                    if seen_on_macos:
-                        evidence["network"] = seen_on_macos["network"]
-                        evidence["canaries"]["listing"] = seen_on_macos["listing"]
+                    if self.platform == "macos":
                         # New processes nobody can place: a harness error.
                         evidence["processes"]["unplaced"] = sorted(
                             getattr(scan, "unplaced", {}).values()
                         )
+                    if seen_on_macos:
+                        evidence["network"] = seen_on_macos["network"]
+                        evidence["canaries"]["listing"] = seen_on_macos["listing"]
                     _write(directory / "evidence.json", evidence)
                     # `[]` when the drive failed before callgate said anything.
                     _write(
@@ -1880,6 +1882,11 @@ class _MacosProbes:
                 self.round.user.pw_uid,
                 watch is not None and watch.whole,
             )
+            # What the attempt added where bench can write goes, so the next
+            # attempt starts as this one did (the listing control's file too).
+            if entry["change"] == "added" and owner == self.round.user.pw_uid:
+                with contextlib.suppress(OSError):
+                    os.unlink(entry["path"])
             for temp in self.round.bench_temp:
                 if entry["path"].startswith(temp):
                     entry["path"] = "@BENCH_TEMP@" + entry["path"][len(temp) :]
