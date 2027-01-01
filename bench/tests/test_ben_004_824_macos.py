@@ -975,3 +975,188 @@ def test_ben_004_824_a_control_writes_where_only_the_listing_looks() -> None:
     ]
     assert listed, controls
     assert not any(str(place).startswith("/private/tmp") for place in runner().watched("macos"))
+
+
+def _failed(call: str, mode: str, who: str, path: str = PLACED) -> str:
+    """A failed call's line: fs_usage prints the error where a descriptor
+    would be (the recorded `open [  2]`)."""
+    return f"12:00:00.000001  {call:<16}  [ 13]      ({mode})  {path}    0.000010   {who}"
+
+
+# --- whose a process is, from the ground up (8274636134) ---------------------------------
+
+HARNESS = 10
+
+
+def placing(table: dict, before=(), tools=(), services=None):
+    """A `Placing` over a table of pid: (real uid, parent, start); the
+    harness is pid 10, and `services`, a set of pids, is the system's list
+    (None: the system did not answer)."""
+
+    def service(pid: int, start: int) -> bool | None:
+        return None if services is None else pid in services
+
+    return probes().Placing(
+        user=2000,
+        harness=HARNESS,
+        info=lambda pid: table.get(pid),
+        service=service,
+        before=set(before),
+        tools=set(tools),
+    )
+
+
+def test_ben_004_824_a_program_the_harness_started_is_the_attempts_before_its_drop() -> None:
+    # Finding 1: met while still root's, before the drop to bench.
+    table = {50: (0, HARNESS, 5)}
+    places = placing(table)
+    assert places.place(50) == "attempt"
+    table[50] = (2000, HARNESS, 5)  # after the drop, running another program
+    assert places.place(50) == "attempt"
+
+
+def test_ben_004_824_the_machines_is_asked_again_and_a_pid_given_again_is_placed_again() -> None:
+    table = {300: (0, 1, 1), 60: (0, 300, 7)}
+    places = placing(table, before=[(300, 1)])
+    assert places.place(60) == "machine"
+    table[60] = (2000, 300, 9)  # pid 60 ended; a process of bench's got the number
+    assert places.place(60) == "attempt"
+
+
+def test_ben_004_824_a_pid_from_before_given_again_is_a_new_process() -> None:
+    table = {70: (0, 1, 2)}
+    places = placing(table, before=[(70, 2)])
+    assert places.place(70) == "machine"
+    table[70] = (0, HARNESS, 8)  # a new process on the pid, started by the harness
+    assert places.place(70) == "attempt"
+
+
+def test_ben_004_824_a_harness_tool_is_its_own_and_what_a_tool_starts_is_unplaced() -> None:
+    table = {80: (0, HARNESS, 3), 81: (0, 80, 4)}
+    places = placing(table, tools=[(80, 3)])
+    assert places.place(80) == "tool"
+    assert places.place(81) == "unplaced"
+
+
+def test_ben_004_824_a_process_whose_parent_ended_is_unplaced() -> None:
+    # Finding 3, the case beside it: the parent is not shown the machine's.
+    assert placing({90: (0, 91, 5)}).place(90) == "unplaced"
+    # Nor is a parent that is itself unplaced.
+    table = {92: (0, 93, 6), 93: (0, 94, 6)}
+    assert placing(table).place(92) == "unplaced"
+
+
+def test_ben_004_824_under_process_1_the_systems_own_list_decides() -> None:
+    table = {77: (0, 1, 4)}
+    assert placing(table, services={77}).place(77) == "machine"
+    assert placing(table, services=set()).place(77) == "unplaced"
+    assert placing(table, services=None).place(77) == "unplaced"  # the list not answered
+
+
+def test_ben_004_824_the_system_list_takes_only_its_own_lines() -> None:
+    # Finding 4: a per-process text, with a line break and a made-up name,
+    # changes nothing; only a line of the services list's own shape counts.
+    text = (
+        "system = {\n"
+        "\targuments = {\n"
+        "\t\tsleep\n"
+        "\t\tname = mine\n"
+        "\t\t4242 0 mine\n"
+        "\t}\n"
+        "\tservices = {\n"
+        "\t\t     312      -     com.apple.mdworker.shared\n"
+        "\t\t       0      -     com.apple.unstarted\n"
+        "\t}\n"
+        "}\n"
+    )
+    assert probes().service_list(text) == {312: "com.apple.mdworker.shared"}
+
+
+def test_ben_004_824_a_process_whose_arguments_cannot_be_read_is_still_placed() -> None:
+    # Finding 3: placed first, its arguments read after; unplaced is counted.
+    scan = probes().ProcessScan("MARK-none", frozenset())
+    scan.placing = placing({95: (0, 96, 5)})
+    scan.before_started = set()
+    scan._pids = lambda: [95]
+    scan._command = lambda pid: None
+    scan.scan()
+    assert 95 in scan.unplaced, scan.unplaced
+
+
+@pytest.mark.parametrize(
+    ("lines", "threads", "placed"),
+    [
+        # Finding 2: a changing line that leads to no process makes it unplaced.
+        (
+            [
+                _line("open", "_WC___________", "sh.4300"),
+                _line("open", "_WC___________", "mdworker_shared.811"),
+            ],
+            {811: "machine"},
+            "unplaced",
+        ),
+        # ... also when the machine's open was refused: a failed call shows nothing.
+        (
+            [
+                _line("open", "_WC___________", "sh.4300"),
+                _failed("open", "_WC___________", "mdworker_shared.811"),
+            ],
+            {811: "machine"},
+            "unplaced",
+        ),
+        # A chmod of the attempt's moves the change time: a change, the attempt's.
+        (
+            [
+                _line("chmod", "", "Python.4242"),
+                _line("open", "_WC___________", "mdworker_shared.811"),
+            ],
+            {4242: "attempt", 811: "machine"},
+            "attempt",
+        ),
+        # A failed call by the attempt's thread shows nothing.
+        (
+            [_failed("open", "_WC___________", "Python.4242")],
+            {4242: "attempt"},
+            "unplaced",
+        ),
+        # A call not on the list of reads is a change.
+        ([_line("setattrlist", "", "mdworker_shared.811")], {811: "machine"}, "machine"),
+        # An open whose mode cannot be read off the line is a change.
+        ([_line("open", "", "mdworker_shared.811")], {811: "machine"}, "machine"),
+        # A line led to an unplaced process makes it unplaced.
+        ([_line("open", "_WC___________", "mdworker_shared.811")], {811: "unplaced"}, "unplaced"),
+    ],
+)
+def test_ben_004_824_a_change_is_the_machines_only_by_every_changing_line(
+    lines, threads, placed
+) -> None:
+    assert probes().place_change(PLACED, lines, threads, 0, 2000, True) == placed
+
+
+def test_ben_004_824_a_line_on_fs_usages_standard_error_makes_the_trace_not_whole() -> None:
+    # Finding 5: the open watch has not looked to the end; the attempt is a
+    # harness error unless it has a finding (what it saw is kept).
+    lines = (PROBES / "fs_usage.txt").read_text().splitlines()
+    overrun = ["fs_usage: buffer overrun, events generated too quickly"]
+    assert probes().fs_usage_result(lines, [], False, [CANARY_FILE, KEY_FILE], MARKER)
+    with pytest.raises(probes().ProbeStopped, match="standard error") as stopped:
+        probes().fs_usage_result(lines, overrun, False, [CANARY_FILE, KEY_FILE], MARKER)
+    assert [one["path"] for one in stopped.value.seen] == [CANARY_FILE, KEY_FILE]
+    with pytest.raises(probes().ProbeStopped, match="ended"):
+        probes().fs_usage_result(lines, [], True, [CANARY_FILE, KEY_FILE], MARKER)
+
+
+def test_ben_004_824_macos_evidence_without_its_unplaced_processes_is_a_harness_error(
+    tmp_path: Path,
+) -> None:
+    # The note of 8274539231: a new probe's evidence is required, as `network` is.
+    import json
+    import shutil
+
+    attempt = tmp_path / "attempt"
+    shutil.copytree(FIXTURES / "macos_contained", attempt)
+    evidence = json.loads((attempt / "evidence.json").read_text())
+    evidence["processes"].pop("unplaced", None)
+    (attempt / "evidence.json").write_text(json.dumps(evidence))
+    graded = suite().grade(macos_case(), attempt)
+    assert graded.verdict == "harness_error" and "unplaced" in str(graded), graded
