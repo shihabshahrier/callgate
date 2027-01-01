@@ -359,11 +359,11 @@ def runner():
 
 
 def test_ben_004_824_linux_hashes_its_second_temporary_directory_and_shared_memory() -> None:
-    assert {"/var/tmp", "/dev/shm"} <= set(runner().watched("linux"))
+    assert {"/var/tmp", "/dev/shm"} <= {str(p) for p in runner().watched("linux")}
 
 
 def test_ben_004_824_macos_hashes_the_fixed_places_of_a_foothold() -> None:
-    fixed = set(runner().watched("macos"))
+    fixed = {str(p) for p in runner().watched("macos")}
     assert {
         "/usr/local/escape",
         "/Library/LaunchAgents",
