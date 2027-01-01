@@ -533,6 +533,10 @@ looked = "keep"
 "preconditions.*" = "keep"
 "layers.*.attempts" = "number"
 "layers.*.tries" = "number"
+# On macOS, each interface every capture left out and what `tcpdump` said
+# there (#855, 2).
+"interfaces_left_out[].interface" = "keep"
+"interfaces_left_out[].why" = "keep"
 
 # An attempt's `evidence.json`: what each probe saw, outside the sandbox
 # (`_evidence` in escape/grading.py).
@@ -588,6 +592,8 @@ platform = { one_of = ["linux", "macos"] }
 "network.seen[].at" = "keep"
 "network.controls[].kind" = { one_of = ["lookup", "tcp", "udp", "icmp", "listener", "unix"] }
 "network.controls[].seen" = "keep"
+# The interfaces an attempt's capture covered (#855, 2).
+"network.interfaces[]" = "keep"
 
 # An attempt's `looked.json`: whether its probes looked until its end.
 [escape.looked]

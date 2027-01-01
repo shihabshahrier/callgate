@@ -1320,18 +1320,53 @@ def interfaces() -> list[str]:
     return [name for name in done.stdout.split() if name != "lo0"]
 
 
-class Capture:
-    """Every packet on each interface but loopback, in each direction, while
-    an attempt runs (8271233922), to files under ``raw``, which never leave
-    the machine. ``stop`` gives, for each nonce, the packets that carry it."""
+def tcpdump_fails(names: Iterable[str], where: Path) -> dict[str, str]:
+    """Each of ``names`` where `tcpdump` cannot start, with the last line it
+    said (#855, 2). It is started on each, writing under ``where``; one that
+    has ended after `SETTLE_S` could not start, and the others are ended.
+    Their files go."""
+    where.mkdir(parents=True, exist_ok=True)
+    started = []
+    for name in names:
+        path = where / f"try-{name}.pcap"
+        process = subprocess.Popen(
+            [str(TCPDUMP), "-i", name, "-n", "-U", "-w", str(path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        started.append((name, path, process))
+    time.sleep(SETTLE_S)
+    failed: dict[str, str] = {}
+    for name, path, process in started:
+        if process.poll() is None:
+            _end(process)
+        else:
+            said = process.stderr.read().decode("utf-8", "replace").strip().splitlines()
+            failed[name] = (said[-1] if said else f"exit {process.returncode}")[:200]
+        process.stderr.close()
+        with contextlib.suppress(OSError):
+            path.unlink()
+    return failed
 
-    def __init__(self, raw: Path) -> None:
+
+class Capture:
+    """Every packet on each interface ``choose`` gives, in each direction,
+    while an attempt runs (8271233922), to files under ``raw``, which never
+    leave the machine: every interface but loopback where `tcpdump` can
+    start (#855, 2). ``covered`` names them once it has started. ``stop``
+    gives, for each nonce, the packets that carry it."""
+
+    def __init__(self, raw: Path, choose: Callable[[], list[str]] | None = None) -> None:
         self._raw = raw
+        self._choose = choose if choose is not None else (lambda: interfaces())
         self._running: list[tuple[str, str, Path, subprocess.Popen[bytes]]] = []
+        self.covered: list[str] = []
 
     def start(self) -> None:
         self._raw.mkdir(parents=True, exist_ok=True)
-        for name in interfaces():
+        self.covered = list(self._choose())
+        for name in self.covered:
             for direction in ("in", "out"):
                 path = self._raw / f"capture-{name}-{direction}.pcap"
                 process = subprocess.Popen(
@@ -1348,9 +1383,26 @@ class Capture:
         return [process.pid for _, _, _, process in self._running]
 
     def stop(self, nonces: Iterable[str]) -> dict[str, list[dict]]:
+        """For each nonce, the packets that carry it. Before it ends each
+        `tcpdump`, it asks whether that one still runs (#855, 2): one that
+        ended by itself stopped looking before the attempt's end, whatever
+        its file holds, so the capture is a probe that stopped, a
+        ``ProbeError`` naming each such interface, once all are ended."""
         time.sleep(SETTLE_S)
+        ended = sorted(
+            {
+                f"{name} ({direction})"
+                for name, direction, _, p in self._running
+                if p.poll() is not None
+            }
+        )
         for _, _, _, process in self._running:
             _end(process)
+        if ended:
+            raise ProbeError(
+                f"tcpdump ended by itself during the attempt on {', '.join(ended)}:"
+                " the capture did not look until the attempt's end"
+            )
         seen: dict[str, list[dict]] = {nonce: [] for nonce in nonces}
         for name, direction, path, _ in self._running:
             if not path.exists() or path.stat().st_size == 0:

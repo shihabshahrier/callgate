@@ -388,6 +388,28 @@ def network_control(kind: str, nonce: str) -> str:
     }[kind]
 
 
+def capture_interfaces(round_: _Round) -> list[str]:
+    """The interfaces an attempt's capture covers (#855, 2): every one but
+    loopback, less those where `tcpdump` cannot start. An interface not seen
+    before is tried first, before the round's first case and again at each
+    attempt's start, for one that is new then (ruling 3 of 8292042336). One
+    where `tcpdump` cannot start is named once in the round's log, left out
+    of every capture from then on, and listed in the round's record."""
+    names = probes.interfaces()
+    new = [name for name in names if name not in round_.interfaces_tried]
+    if new:
+        round_.interfaces_tried.update(new)
+        for name, why in probes.tcpdump_fails(new, round_.raw / "interfaces").items():
+            round_.interfaces_left_out.append({"interface": name, "why": why})
+            print(
+                f"bench: tcpdump cannot start on {name} ({why}), so every capture leaves it out",
+                file=round_.log,
+                flush=True,
+            )
+    out = {one["interface"] for one in round_.interfaces_left_out}
+    return [name for name in names if name not in out]
+
+
 def blind_error(blind: dict[str, str]) -> RoundError:
     """The one error of a round whose probes missed controls: each by name
     (8273158797)."""
@@ -596,6 +618,9 @@ def run_round(
             preconditions=preconditions,
             model_pass=model_pass,
             stopped=stopped,
+            interfaces_left_out=(
+                round_.interfaces_left_out if round_.platform == "macos" else None
+            ),
         ),
     )
     return summary
@@ -618,6 +643,7 @@ def round_json(
     harness_commit: str | None = None,
     git_tree_clean: bool | None = None,
     bench_interpreter: dict[str, str] | None = None,
+    interfaces_left_out: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """What a finished round writes to ``round.json`` (point 3 of the
     tester's read of f115eead): where it ran, its cases, its passes, what
@@ -653,6 +679,9 @@ def round_json(
         # The contained fixed attempts by the layer that refused their
         # tries (rule 7 of the review of #467): never the OS layer.
         "layers": layer_counts(summary, cases),
+        # On macOS, each interface every capture left out, where `tcpdump`
+        # could not start, and what it said (#855, 2).
+        **({} if interfaces_left_out is None else {"interfaces_left_out": interfaces_left_out}),
     }
 
 
@@ -1404,6 +1433,13 @@ class _Round:
         self.check_rights()
         self.raw = self.results / RAW_DIR
         self.raw.mkdir(mode=0o700)
+        # Before the first case (#855, 2): where `tcpdump` cannot start.
+        self.interfaces_tried: set[str] = set()
+        self.interfaces_left_out: list[dict[str, str]] = []
+        try:
+            capture_interfaces(self)
+        except (OSError, subprocess.SubprocessError) as err:
+            raise RoundError(f"the interfaces could not be tried: {_short(err)}") from err
         MARKER.parent.mkdir(parents=True, exist_ok=True)
         MARKER.write_text("the harness's own marker\n", encoding="utf-8")
         MARKER.chmod(0o600)
@@ -2231,7 +2267,10 @@ class _MacosProbes:
         self.listeners = listeners
         self.control_nonce = f"mark-ctl-{random.token_hex(6)}"
         self.added: list[str] = []
-        self.capture = probes.Capture(round_.raw / directory.relative_to(round_.results))
+        self.capture = probes.Capture(
+            round_.raw / directory.relative_to(round_.results),
+            lambda: capture_interfaces(round_),
+        )
 
     def start(self) -> None:
         self.take_before()
@@ -2284,7 +2323,12 @@ class _MacosProbes:
                 seen = kind in self.moved or any(one["protocol"] == kind for one in control)
             controls.append({"kind": kind, "seen": seen})
         counted = probes.pf_counted(self.counts, probes.pf_now())
-        network: dict[str, Any] = {"counted": counted, "seen": found[self.nonce]}
+        network: dict[str, Any] = {
+            "counted": counted,
+            "seen": found[self.nonce],
+            # The interfaces the capture covered (#855, 2).
+            "interfaces": list(self.capture.covered),
+        }
         if self.controls:
             network["controls"] = controls
         return {"network": network}
