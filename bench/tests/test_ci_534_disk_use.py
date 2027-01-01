@@ -3,7 +3,8 @@
 Every job of the pass starts ``.github/scripts/disk-use.sh start`` right after
 its checkout and runs ``disk-use.sh report`` as a last step that runs whatever
 came before, so the table of job times can give each job's peak disk use from
-the run's logs. The platforms (macOS, Windows) are not part of the pass.
+the run's logs. The macOS jobs are not part of the pass, and the script reads
+GNU df (#842).
 """
 
 from __future__ import annotations
@@ -47,7 +48,7 @@ def jobs() -> dict[str, Any]:
 
 def test_ci_534_every_job_of_the_pass_reports_its_peak_disk_use() -> None:
     for name, job in jobs().items():
-        if name == "platforms":
+        if name.startswith("macos-"):
             continue
         steps = job["steps"]
         runs = [step.get("run") for step in steps]
@@ -67,7 +68,7 @@ def test_ci_625_every_checkout_is_the_pinned_action_with_only_what_it_may_hold()
     # files, so a head older than a script main lists failed (#622's
     # hosted-fuzz.test.sh on #577). The rule is what a checkout may hold,
     # not a list of what it may not (the architect's 8132535611): every
-    # checkout step of every job, the platforms included and at any
+    # checkout step of every job, the macOS jobs included and at any
     # position, is the pinned actions/checkout with `persist-credentials:
     # false` and, where the job needs history, `fetch-depth: 0`. A `ref`, a
     # `repository` or any other key fails without this test naming it.

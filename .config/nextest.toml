@@ -68,8 +68,13 @@ slow-timeout = { period = "60s", terminate-after = 33 }
 path = "junit.xml"
 
 # #534: a CI test shard runs the build job's archive on another runner, with
-# no setup script (they run cargo build). The archive carries what the setup
-# scripts build, beside the test binaries, where the tests look for them.
+# no setup script (they run cargo build). The archive carries the binaries the
+# setup scripts build, beside the test binaries, where the tests look for them,
+# as the archive's own build leaves them in target/debug. That build links each
+# of the seven again with the workspace's features, on Linux and on macOS: the
+# test hooks on (`callgate`'s and the crates' own), and on macOS the testkit's
+# binaries link CoreFoundation through rmcp's reqwest. So a shard starts those
+# builds, not the ones the setup scripts make of each package alone (#842).
 [profile.ci.archive]
 include = [
     { path = "debug/mock-mcp-server", relative-to = "target", on-missing = "error" },
