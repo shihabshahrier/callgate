@@ -452,6 +452,7 @@ impl ProtectedPaths {
     /// and as rule 5 reads directories.
     fn links(&self, folded: &str) -> bool {
         let slashed = folded.contains('\\').then(|| folded.replace('\\', "/"));
+        let every_form = self.links_from_any_form();
         std::iter::once(folded)
             .chain(slashed.as_deref())
             .any(|text| {
@@ -459,11 +460,15 @@ impl ProtectedPaths {
                 // letters and keeps the `/` after them (#814, E1). It
                 // changes only text with `//` or `/./`.
                 let linked = text.contains("proc/") || text.contains("dev/");
+                // Unless it reads every form, `resolves_to_link` resolves
+                // only a text with `proc/`, `dev/` or `%`: with neither of
+                // the first two, one search for `%` answers for it, and the
+                // text is searched for its marks once (#814).
                 (linked
                     && (holds_link(text)
                         || ((text.contains("//") || text.contains("/./"))
                             && holds_link(&collapsed(text)))))
-                    || self.resolves_to_link(text)
+                    || ((every_form || linked || text.contains('%')) && self.resolves_to_link(text))
             })
     }
 
