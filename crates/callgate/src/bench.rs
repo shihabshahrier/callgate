@@ -75,6 +75,12 @@ impl Bench {
         // script pays the checker's start.
         let checks = Arc::new(crate::typecheck::TypeChecks::new(typecheck, 1));
         checks.warm().await;
+        // The bench loads its catalog as `serve` does (CON-001, #485), and
+        // its open waits for the load to end (8251936045 on #786): a bench
+        // has no client to answer meanwhile, so no timed call pays the
+        // servers' cold start or waits for the load, and nothing of it is
+        // in flight while calls are timed.
+        parts.load_now().await;
         Ok(Self {
             passthrough: Passthrough::new(calls.clone()),
             code: CodeMode::new(
@@ -215,8 +221,8 @@ impl Bench {
         self.checks.probe().await
     }
 
-    /// Stops the downstream servers, sends the spans queued (with
-    /// telemetry on), and waits for the journal.
+    /// Stops the downstream servers (the load ended in the open); sends the
+    /// spans queued (with telemetry on), and waits for the journal.
     pub async fn close(self) -> Result<(), String> {
         self.parts.dispatcher.shutdown().await;
         self.parts.telemetry.stop().await;
@@ -420,6 +426,89 @@ mod tests {
         .await
         .expect("callgate's calls");
         (bench, http)
+    }
+
+    /// The `callgate-schema-worker` the nextest setup script `worker` built
+    /// beside this test.
+    fn built_schema_worker() -> std::path::PathBuf {
+        std::env::current_exe()
+            .expect("the test executable")
+            .ancestors()
+            .skip(1)
+            .take(2)
+            .map(|dir| {
+                dir.join(format!(
+                    "callgate-schema-worker{}",
+                    std::env::consts::EXE_SUFFIX
+                ))
+            })
+            .find(|path| path.is_file())
+            .expect("callgate-schema-worker is built (cargo nextest run)")
+    }
+
+    /// CON-001 (point 2 of 8251936045 on #786): the bench's open waits
+    /// for its load. A bench has no client to answer meanwhile, so a timed
+    /// call must find the load ended, not wait for it. A server that holds
+    /// its listing 2 s: `open` returns no sooner than the load's listing
+    /// arrived plus the hold, by order (the server's record of the arrival
+    /// against the wall clock at the return), and the load listed it once.
+    ///
+    /// The mutant: the load begun in the background, as `serve` begins it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn con_001_the_bench_opens_once_its_load_has_ended() {
+        const HOLD_MS: u64 = 2_000;
+        let unix_ms = || {
+            let now = crate::clock::Clock::now(&crate::clock::SystemClock).expect("the clock");
+            u64::try_from(crate::clock::unix_ms(now)).expect("after 1970")
+        };
+        let dir = tempfile::tempdir().expect("dir");
+        let scenario = callgate_testkit::stdio::Scenario::from_json(&format!(
+            r#"{{"name": "svc", "tools": [{{"name": "t", "inputSchema": {{"type": "object"}}}}],
+                "list_delay_ms": {HOLD_MS}}}"#
+        ))
+        .expect("a scenario");
+        let mock = callgate_testkit::stdio::StdioMock::new(&scenario);
+        let config = format!(
+            "version = 1\n\n[journal]\nstore = {store:?}\n\n\
+             [server.svc]\ncommand = {command:?}\nargs = {args:?}\n\n\
+             [[rule]]\nid      = \"all\"\nverdict = \"allow\"\n",
+            store = format!("sqlite:{}", dir.path().join("journal.db").display()),
+            command = mock.program().display().to_string(),
+            args = mock.args(),
+        );
+        let path = dir.path().join("callgate.toml");
+        callgate_testkit::home::write_config(&path, &config);
+        let loaded = crate::config::load(&path, config.as_bytes())
+            .unwrap_or_else(|problems| panic!("the config: {problems:?}"));
+        let bench = Bench::open(
+            loaded,
+            dir.path().join("no-worker"),
+            built_schema_worker(),
+            dir.path().join("no-typecheck"),
+        )
+        .await
+        .expect("callgate's calls");
+        let opened = unix_ms();
+        let listed = || -> Vec<u64> {
+            mock.requests()
+                .iter()
+                .filter(|request| request.method == "tools/list")
+                .map(|request| request.received_unix_ms.expect("its arrival"))
+                .collect()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while listed().is_empty() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let arrived = listed();
+        bench.close().await.expect("close");
+        assert_eq!(arrived.len(), 1, "the load listed svc once: {arrived:?}");
+        assert!(
+            opened >= arrived[0] + HOLD_MS,
+            "the bench opened {} ms after the load's listing arrived, before its \
+             {HOLD_MS} ms hold could end: it did not wait for the load",
+            i128::from(opened) - i128::from(arrived[0])
+        );
     }
 
     /// #661, criterion 6: a script through [`Bench::execute_code`] is

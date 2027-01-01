@@ -82,6 +82,12 @@ pub struct Request {
     /// When the request arrived, on tokio's clock, measured from the
     /// recorder's creation.
     pub received_at: Duration,
+    /// When the request arrived, in milliseconds since 1970 by the wall
+    /// clock: comparable across mock processes, so a test can order one
+    /// server's request against another's (CON-001, #485). `None` in a
+    /// record written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received_unix_ms: Option<u64>,
     /// When the request arrived, on tokio's clock, comparable across
     /// recorders (and so across servers): for tests that ask whether two
     /// servers' calls overlapped (#151). Not in the record file.
@@ -115,6 +121,7 @@ impl Request {
             headers: BTreeMap::new(),
             channel: Channel::Pipe,
             received_at: Duration::ZERO,
+            received_unix_ms: None,
             arrived: None,
             answered: None,
             outcome: None,
@@ -217,10 +224,14 @@ impl Recorder {
         }
     }
 
-    /// Records `request` as arriving now and returns its index. `index` and
-    /// `received_at` are overwritten.
+    /// Records `request` as arriving now and returns its index. `index`,
+    /// `received_at` and `received_unix_ms` are overwritten.
     pub fn record(&self, mut request: Request) -> usize {
         request.received_at = self.inner.started.elapsed();
+        request.received_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|since| u64::try_from(since.as_millis()).ok());
         let now = Instant::now();
         request.arrived = Some(now);
         if request.outcome.is_some() {

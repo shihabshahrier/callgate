@@ -260,6 +260,13 @@ pub(crate) struct Parts {
     /// stopped when these parts are dropped (R3 of the architect's read of
     /// #562): a start that fails after it listens leaves nothing listening.
     pub(crate) listener: Option<Aborting>,
+    /// The calls whose catalog is loaded once the start is done (CON-001,
+    /// #485), when `[servers] load = "start"`; taken by
+    /// [`begin_load`](Self::begin_load). `open` starts nothing.
+    pub(crate) to_load: std::sync::Mutex<Option<Arc<Calls>>>,
+    /// The load, once begun: stopped before the servers, and when these
+    /// parts are dropped.
+    pub(crate) load: std::sync::Mutex<Option<Aborting>>,
     /// The span exporter, stopped after the servers (JRN-006).
     pub(crate) telemetry: Telemetry,
     /// Observed types (TYP-004): every sample queued is stored before the
@@ -333,6 +340,41 @@ impl Redaction {
     /// string of that secret's marker, so the value is still JSON.
     pub fn redact_json(&self, value: &serde_json::Value) -> serde_json::Value {
         callgate_journal::SecretValues::redact(self.0.as_ref(), value)
+    }
+}
+
+impl Parts {
+    /// Begins the load of the catalog, when `[servers] load = "start"` and
+    /// it has not begun yet (CON-001; [`Service::begin_load`]).
+    pub(crate) fn begin_load(&self) {
+        let Some(calls) = self
+            .to_load
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        else {
+            return;
+        };
+        let task = Aborting::new(tokio::spawn(async move { calls.load().await }));
+        *self
+            .load
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(task);
+    }
+
+    /// The load of [`begin_load`](Self::begin_load), awaited here: it
+    /// returns once the load has ended (the bench's open, 8251936045 on
+    /// #786), or at once when there is none to make.
+    #[cfg(feature = "bench")]
+    pub(crate) async fn load_now(&self) {
+        let calls = self
+            .to_load
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(calls) = calls {
+            calls.load().await;
+        }
     }
 }
 
@@ -482,6 +524,17 @@ impl Service {
         self.front.clone()
     }
 
+    /// Begins loading the catalog, with `[servers] load = "start"` (CON-001,
+    /// #485): every server the config allows started and listed at once, in
+    /// the background. The caller calls it once the start is done and its
+    /// stop paths are in place, a signal's handler among them, so any stop
+    /// from then on stops the load before the servers (8250601740).
+    pub fn begin_load(&self) {
+        if let Some(parts) = &self.parts {
+            parts.begin_load();
+        }
+    }
+
     /// Says that `serve` is beginning its own shutdown, before it stops
     /// serving: the calls it then cancels are not clients going away, so
     /// an approval request one of them asked records no failure (#350).
@@ -551,6 +604,16 @@ impl Service {
         }
         if let Some(listener) = &parts.listener {
             listener.abort();
+        }
+        // The load stops before the servers do: nothing it started is left,
+        // since the dispatcher stops every server it has (#469, #441).
+        if let Some(load) = parts
+            .load
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            load.abort();
         }
         parts.dispatcher.shutdown().await;
         // Released only now (#383, criterion 3): the front end has stopped
@@ -996,6 +1059,10 @@ pub(crate) async fn open(
     // passthrough's included.
     let run_tasks = Some(calls.run_tasks());
     let calls = Arc::new(calls);
+    // CON-001 (#485): the load begins only once the start's last step is
+    // done and the stop paths are in place ([`Parts::begin_load`]); `open`
+    // starts nothing (8250601740).
+    let to_load = (loaded.server_load == crate::config::ServerLoad::Start).then(|| calls.clone());
     // GAT-009: the policy files are polled from now on, until the stop.
     let reload = crate::reload::spawn(Arc::downgrade(&calls), reload_start, stopping.clone())
         .map_err(|error| ServeError(format!("the policy reload thread cannot start: {error}")))?;
@@ -1005,6 +1072,8 @@ pub(crate) async fn open(
             dispatcher,
             journal,
             listener,
+            to_load: std::sync::Mutex::new(to_load),
+            load: std::sync::Mutex::new(None),
             telemetry,
             observations,
             pending,

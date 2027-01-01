@@ -2470,6 +2470,12 @@ impl Calls {
         self.listings.catalog().await
     }
 
+    /// Loads the catalog once `serve`'s start is done ([`Listings::load`];
+    /// CON-001).
+    pub(crate) async fn load(&self) {
+        self.listings.load().await;
+    }
+
     /// What a script may call, with the renaming its stubs were written
     /// with ([`Listings::script_tools_named`]; #399).
     pub(crate) async fn script_tools_named(&self) -> crate::listing::ScriptTools {
