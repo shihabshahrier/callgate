@@ -262,7 +262,7 @@ async fn jrn_001_a_call_cut_off_during_its_path_check_is_in_the_journal() {
     let serve = setup
         .serve_with(&setup.conf(policy(&[])), &[stage.env()])
         .await;
-    let (n, answer) = serve.begin("cut off", "svc.send", large());
+    let (n, answer) = serve.begin("cut-off", "svc.send", large());
     stage.held().await;
     // Its client leaves, so no answer comes.
     answer.abort();
