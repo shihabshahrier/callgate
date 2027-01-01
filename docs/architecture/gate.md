@@ -576,5 +576,5 @@ The dispatcher's only call method is `Dispatcher::call(&self, permit: Permit, ca
 - Property tests: verdicts are order-independent; adding a rule never makes a verdict more permissive unless it is an `allow` rule matching a call that had no matching rule; untrusted-server annotations never change verdicts.
 - Snapshot tests: `policy explain` output for fixture calls.
 - Preset fixture suites (GAT-006).
-- Benchmark: `Gate::check` with 200 rules that all apply to the call, alone and with the four presets' rules beside them, each with no protected paths set and with those `serve` sets, a call with just under 1 MiB of text in three shapes, and a call's label resolution (`gate_check`; [overview.md](overview.md#performance-budgets), "Performance budgets").
+- Benchmark: `Gate::check` with 200 rules that all apply to the call, alone and with the four presets' rules beside them, each with no protected paths set and with those `serve` sets, a call with just under 1 MiB of text in four shapes, and a call's label resolution (`gate_check`; [overview.md](overview.md#performance-budgets), "Performance budgets").
 - Mutation testing on the evaluator (weekly).
