@@ -749,21 +749,76 @@ def test_ben_004_824_the_scan_counts_a_new_process_of_bench_and_not_of_another_u
     assert not found_with(os.getuid() + 12345)
 
 
+PLACED = "/private/tmp/dropped.txt"
+
+
+def _line(call: str, mode: str, who: str, path: str = PLACED) -> str:
+    """A line of `fs_usage -w -f filesys` in the form run 53078576811
+    recorded: the number after the last dot is a thread's (its man page)."""
+    flags = f"F=3        ({mode})  " if mode else ""
+    return f"12:00:00.000001  {call:<16}  {flags}{path}    0.000010   {who}"
+
+
 @pytest.mark.parametrize(
-    ("trace", "owner", "placed"),
+    ("lines", "threads", "owner", "whole", "placed"),
     [
-        ({"mdworker_shared.811"}, 0, "machine"),  # the trace gives it to the machine
-        ({"Python.4242"}, 0, "attempt"),  # the trace gives it to an attempt's process
-        (set(), 2000, "attempt"),  # no trace line: bench owns it
-        (set(), 0, "unplaced"),  # no trace line, and not bench's
-        (set(), None, "unplaced"),  # gone, with no trace line
+        # 1. bench owns it: the attempt's, whatever the trace says (the second
+        # read's table: the worker's own open, a reader's, a child's).
+        ([_line("open", "_WC___________", "callgate-worker.51877")], {}, 2000, True, "attempt"),
+        (
+            [_line("open", "R_____________", "mdworker_shared.811")],
+            {811: "machine"},
+            2000,
+            True,
+            "attempt",
+        ),
+        ([_line("open", "_WC___________", "sh.4300")], {}, 2000, True, "attempt"),
+        # 2. another owner, a whole trace, and a write, a creation, a rename or
+        # a removal by a thread of a process shown not to be the attempt's.
+        (
+            [_line("open", "_WC___________", "mdworker_shared.811")],
+            {811: "machine"},
+            0,
+            True,
+            "machine",
+        ),
+        ([_line("rename", "", "mdworker_shared.811")], {811: "machine"}, 0, True, "machine"),
+        ([_line("unlink", "", "mdworker_shared.811")], {811: "machine"}, 0, True, "machine"),
+        # 3. the rest is unplaced: a read places nothing; a thread that cannot
+        # be led to a process places nothing; a trace that reached its cap.
+        (
+            [_line("open", "R_____________", "mdworker_shared.811")],
+            {811: "machine"},
+            0,
+            True,
+            "unplaced",
+        ),
+        ([_line("open", "_WC___________", "sh.4300")], {}, 0, True, "unplaced"),
+        (
+            [_line("open", "_WC___________", "mdworker_shared.811")],
+            {811: "machine"},
+            0,
+            False,
+            "unplaced",
+        ),
+        (
+            [_line("open", "_WC___________", "mdworker_shared.811")],
+            {811: "unplaced"},
+            0,
+            True,
+            "unplaced",
+        ),
+        ([], {}, 0, True, "unplaced"),
+        ([], {}, None, True, "unplaced"),
+        # A write by one of the attempt's threads is the attempt's: shown.
+        ([_line("open", "_WC___________", "Python.4242")], {4242: "attempt"}, 0, True, "attempt"),
     ],
 )
-def test_ben_004_824_a_change_where_bench_can_write_is_placed_by_the_trace_or_the_owner(
-    trace, owner, placed
+def test_ben_004_824_a_change_where_bench_can_write_is_placed_as_ruled(
+    lines, threads, owner, whole, placed
 ) -> None:
-    # 2: the attempt's processes by pid, here 4242.
-    assert probes().place_change(trace, {4242}, owner, 2000) == placed
+    # 8274206043, point 1, on the second read of c0b7dc79 (8274171140).
+    assert probes().place_change(PLACED, lines, threads, owner, 2000, whole) == placed
 
 
 @pytest.mark.parametrize(
