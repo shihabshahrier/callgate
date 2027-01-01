@@ -919,13 +919,22 @@ impl Listings {
                 // Kept for this principal while this waited (CON-001; point
                 // 1 of 8250185462), while a request may use it; the load's
                 // own pass spends no use. No listing begins, so no end is
-                // told.
+                // told. The load is no request (#848, ruling 8285983577): its
+                // work for the server is done by any listing kept since its
+                // look and taken at the server's epoch now, whatever its
+                // `ttlMs`, and it gives that listing no use.
                 let since = {
                     let now = ms_now(clock.as_ref());
                     let mut kept = lock(&kept);
                     kept.get_mut(&(owner, server.clone()))
                         .filter(|entry| entry.taken.generation > before)
-                        .filter(|entry| usable_at(&dispatcher, cap, &server, entry, now))
+                        .filter(|entry| {
+                            if quiet {
+                                dispatcher.list_epoch(&server).ok() == Some(entry.taken.epoch)
+                            } else {
+                                usable_at(&dispatcher, cap, &server, entry, now)
+                            }
+                        })
                         .map(|entry| {
                             if !quiet {
                                 entry.from_load = false;
