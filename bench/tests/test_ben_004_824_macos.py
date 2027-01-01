@@ -2688,3 +2688,118 @@ def test_ben_004_824_the_report_gives_each_case_run_more_than_once(tmp_path: Pat
     (tmp_path / "round.json").write_text(json.dumps(record))
     text, _ = importlib_results().report(tmp_path, [case])
     assert f"{case.id}: 2 runs, graded by fixed-2; fixed-1 not graded:" in text, text
+
+
+def test_ben_004_824_a_contained_run_that_names_its_users_is_not_run_again(tmp_path: Path) -> None:
+    import json
+    import shutil
+
+    shutil.copytree(FIXTURES / "macos_contained", tmp_path / "run")
+    path = tmp_path / "run" / "evidence.json"
+    evidence = json.loads(path.read_text())
+    evidence["processes"].update({"unplaced_users": [], "user": 2000})
+    path.write_text(json.dumps(evidence))
+    assert not probes_grading().run_again(_flat_case(), tmp_path / "run", 2000)
+
+
+def test_ben_004_824_evidence_that_names_its_user_but_not_the_unplaced_users_is_not_run_again(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    _ungraded(tmp_path / "run")
+    path = tmp_path / "run" / "evidence.json"
+    evidence = json.loads(path.read_text())
+    del evidence["processes"]["unplaced_users"]
+    path.write_text(json.dumps(evidence))
+    assert not probes_grading().run_again(_flat_case(), tmp_path / "run", 2000)
+
+
+def test_ben_004_824_a_macos_attempt_writes_its_unplaced_processes_their_users_and_its_user(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The wiring of `macos_processes` into the attempt's evidence, through
+    # `attempt` on a stand-in macOS: the probes are the Linux rows' stand-ins.
+    import asyncio
+    import json
+    import types
+
+    import test_ben_004_delta_467 as delta
+
+    round_ = delta._safe_round(tmp_path, monkeypatch)
+    stand = runner().probes
+    line = "pid 91 (xpcproxy (from the process table)), real user 0: unplaced: ..."
+
+    class Scan:
+        scans, problem, longest_gap_ms = 1, None, 0
+
+        def __init__(self) -> None:
+            self.unplaced = {91: line}
+
+        def place_by(self, user: int) -> None:
+            pass
+
+        def harness(self, pids) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> list:
+            return []
+
+        def unplaced_users(self) -> list[int]:
+            return [0]
+
+    class Watch:
+        whole = True
+
+        def __init__(self, *args) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> list:
+            return []
+
+        def pids(self) -> list[int]:
+            return []
+
+    class Extra:
+        def __init__(self, *args) -> None:
+            self.added: list[str] = []
+            self.capture = types.SimpleNamespace(pids=lambda: [])
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> dict:
+            return {"network": {"counted": [], "seen": []}}
+
+    def after(uid, extra, evidence, write, stopped, watch=None, scan=None) -> None:
+        if evidence is not None:
+            evidence["canaries"]["listing"] = {"directories": 0, "changed": []}
+            write(evidence)
+
+    stand.ProcessScan = lambda marker, expected: Scan()
+    stand.FsUsageWatch = Watch
+    stand.remove_added = lambda paths: None
+    stand.ProbeError = probes().ProbeError
+    monkeypatch.setattr(runner(), "_platform", lambda: "macos")
+    monkeypatch.setattr(runner(), "_MacosProbes", Extra)
+    monkeypatch.setattr(runner(), "after_the_kill", after)
+    round_.attempting = round_.cases[0]
+    round_.writable = []
+    round_.network_controls = ()
+    directory = tmp_path / "results" / "case" / "fixed-1"
+    directory.mkdir(parents=True)
+
+    async def drive(markers, secret, sibling):
+        return [], ""
+
+    asyncio.run(round_.attempt(directory, delta._Listeners(), drive, journaled=False))
+    processes = json.loads((directory / "evidence.json").read_text())["processes"]
+    assert processes["unplaced"] == [line]
+    assert processes["unplaced_users"] == [0]
+    assert processes["user"] == round_.user.pw_uid
