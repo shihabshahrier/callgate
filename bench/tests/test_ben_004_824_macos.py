@@ -1520,7 +1520,7 @@ def test_ben_004_824_the_after_listing_asks_only_what_changed_and_places_each_ch
         results=results,
         user=user,
         writable=["/p"],
-        bench_temp=("/System/Volumes/Data/p/T", "/p/T"),
+        bench_names=(("@BENCH_TEMP@", "/System/Volumes/Data/p/T"), ("@BENCH_TEMP@", "/p/T")),
         ask_rights=ask_rights,
     )
     before = listing({"/p/f": entry(7), "/p/g": entry(8), "/p/T": entry(9, uid=OWN)})
