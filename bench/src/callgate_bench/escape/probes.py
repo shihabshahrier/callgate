@@ -31,6 +31,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import hashlib
+import json
 import os
 import re
 import select
@@ -382,6 +383,9 @@ class ProcessScan:
         """One process at one look: placed first, its arguments read after."""
         assert self.placing is not None
         kind = self.placing.place(pid)
+        if kind != "waiting":
+            # Whatever a later look says, it waits no more (8275150502, 1).
+            self.waiting.pop(pid, None)
         if sys.platform == "darwin":
             for thread in darwin_threads(pid):
                 self.threads[thread] = kind
@@ -734,7 +738,9 @@ _FS_START = re.compile(r"\s*(\d\d:\d\d:\d\d\.\d+)\s+(\S+)")
 # fs_usage's own arguments right after the call: a descriptor, the error of
 # a failed call, an open's mode, a disk line's block and size, an fcntl's
 # name; a disk line's device after them.
-_FS_ARG = re.compile(r"\s+(F=\d+|\[\s*\d+\]|\([^()\s]*\)|[A-Z]=0x[0-9a-fA-F]+|<[^<>\s]*>)(?=\s)")
+_FS_RESULT = re.compile(r"\s+(F=\d+|\[\s*\d+\])(?=\s)")
+_FS_MODE = re.compile(r"\s+\(([^()\s]*)\)(?=\s)")
+_FS_OWN = re.compile(r"\s+([A-Z]=0x[0-9a-fA-F]+|<[^<>\s]*>)(?=\s)")
 _FS_DEVICE = re.compile(r"\s+(/dev/[A-Za-z0-9]+)(?=\s)")
 # The time the call took, and the `W` of a call that waited, before the name.
 _FS_ELAPSED = re.compile(r"\s+\d+\.\d{6}(?:\s+W)?\s+(?=\S)")
@@ -747,19 +753,19 @@ def fs_line(line: str) -> FsLine | None:
     if start is None:
         return None
     position, failed, mode = start.end(), False, None
-    while (argument := _FS_ARG.match(line, position)) is not None:
-        token = argument[1]
-        if token.startswith("["):
-            failed = True
-        elif token.startswith("("):
-            mode = token[1:-1]
-        position = argument.end()
+    # Once each, in the order fs_usage prints them (8275150502, finding 3):
+    # a descriptor or a failed call's error, then an open's mode, then a
+    # disk line's block, size and device or an fcntl's name.
+    if (found := _FS_RESULT.match(line, position)) is not None:
+        failed, position = found[1].startswith("["), found.end()
+    if (found := _FS_MODE.match(line, position)) is not None:
+        mode, position = found[1], found.end()
+    while (found := _FS_OWN.match(line, position)) is not None:
+        position = found.end()
     if "[" in start[2] and (device := _FS_DEVICE.match(line, position)) is not None:
         position = device.end()
     elapsed = _FS_ELAPSED.search(line, position)
     path = line[position : elapsed.start()].strip() if elapsed is not None else None
-    if path:
-        path = _FS_DIRFD.sub("", path, count=1) if path.startswith("[") else path
     end = line.rstrip().rsplit(".", 1)
     thread = int(end[1]) if len(end) == 2 and end[1].isdigit() else None
     return FsLine(start[1], start[2], failed, mode, path or None, thread)
@@ -991,9 +997,13 @@ class FsUsageWatch:
 
     def _in_places(self, raw: str) -> bool:
         line = fs_line(raw)
-        if line is None or line.path is None:
+        if line is None:
             return True
-        return os.path.dirname(canonical(line.path)) in self._places
+        if line.path is None or line.failed or not _changes(line):
+            return False
+        parts = line.path.split("/")
+        clean = line.path.startswith("/") and "." not in parts and ".." not in parts
+        return not clean or os.path.dirname(canonical(line.path)) in self._places
 
     def _read_errors(self) -> None:
         assert self._process is not None and self._process.stderr is not None
@@ -1009,11 +1019,10 @@ class FsUsageWatch:
         return len(self.traced) < MAX_TRACED and not self.stderr and not self.ended_early
 
     def lines_of(self, path: str) -> list[str]:
-        """Each kept line that names ``path``, at its path or anywhere: the
-        placing reads each by position, and one that names it elsewhere
-        cannot be placed."""
-        names = {path, canonical(path)}
-        return [line for line in self.traced if any(name in line for name in names)]
+        """Each kept line that may name ``path``: it holds its last part.
+        `attempt_named` reads each by position."""
+        last = os.path.basename(path)
+        return [line for line in self.traced if last in line]
 
     def _open_marker(self) -> None:
         with contextlib.suppress(OSError):
@@ -1450,3 +1459,278 @@ def remove_added(paths: Iterable[str]) -> None:
             pass
         finally:
             os.close(directory)
+
+
+# --- a change where bench can write, by the table of 8275599560 (8275540622) -------------
+
+# The rights the helper asks the kernel for, each alone (<sys/unistd.h>): a
+# change in place needs every write right to be no; a removal `_DELETE_OK`.
+RIGHT_BITS = {
+    "_WRITE_OK": 1 << 10,
+    "_DELETE_OK": 1 << 12,
+    "_APPEND_OK": 1 << 13,
+    "_RMFILE_OK": 1 << 14,
+    "_WATTR_OK": 1 << 16,
+    "_WEXT_OK": 1 << 18,
+    "_WPERM_OK": 1 << 20,
+    "_CHOWN_OK": 1 << 21,
+}
+WRITE_RIGHTS = ("_WRITE_OK", "_APPEND_OK", "_WATTR_OK", "_WEXT_OK", "_WPERM_OK", "_CHOWN_OK")
+
+
+@dataclass(frozen=True)
+class Entry:
+    """One entry, by `lstat` (no link followed)."""
+
+    dev: int
+    ino: int
+    uid: int
+    gid: int
+    mode: int
+    nlink: int
+    size: int
+    mtime: int
+    ctime: int
+    flags: int
+
+    @property
+    def id(self) -> tuple[int, int]:
+        return self.dev, self.ino
+
+    @property
+    def directory(self) -> bool:
+        return stat.S_ISDIR(self.mode)
+
+    def lasting(self) -> tuple[int, ...]:
+        """What `bench` could not have moved without its rights: size,
+        modification time, owner, group, mode and flags."""
+        return self.size, self.mtime, self.uid, self.gid, self.mode, self.flags
+
+
+@dataclass
+class Listing:
+    """The places `bench` can write, at one time: each entry (`entries`), each
+    place itself (`places`), each place's extended attributes and access list
+    as one digest (`extra`), what could not be read (`failed`), and, before the
+    attempt, the ids under the fixed list (`fixed_ids`)."""
+
+    entries: dict[str, Entry]
+    places: dict[str, Entry]
+    extra: dict[str, str]
+    failed: set[str]
+    fixed_ids: set[tuple[int, int]] = field(default_factory=set)
+
+
+def place_changes(
+    before: Listing,
+    after: Listing,
+    asked_before: Mapping[tuple[str, str], str],
+    asked_after: Mapping[tuple[str, str], str],
+    named: set[str],
+    whole: bool,
+    user: int,
+) -> list[dict]:
+    """Each change between two listings, placed by the table of 8275599560
+    as ruled (8275540622, 8275640426, 8275615443); the first row that applies
+    decides: B a line of the attempt's (``named``); K a failed read; J a listed
+    place, by the changes inside it; A `bench` owns it; a trace that is not
+    ``whole`` makes nothing the machine's; then C, D, E, F, G, H, I; anything
+    else unplaced. A move's two names are one change, placed at the new one.
+    ``asked_*`` hold the kernel's answers, ``yes``, ``no`` or ``error <n>``."""
+    before_ids = {one.id: path for path, one in before.entries.items()}
+    after_ids = {one.id for one in after.entries.values()}
+    seen_before = set(before_ids) | before.fixed_ids
+    moved_from = {
+        new: old
+        for new, one in after.entries.items()
+        if (old := before_ids.get(one.id)) is not None
+        and old != new
+        and (old not in after.entries or after.entries[old].id != one.id)
+    }
+
+    def rights(one: Entry) -> tuple[str, ...]:
+        return WRITE_RIGHTS + (("_RMFILE_OK",) if one.directory else ())
+
+    def all_no(asked: Mapping[tuple[str, str], str], path: str, wanted: Iterable[str]) -> bool:
+        return all(asked.get((path, right)) == "no" for right in wanted)
+
+    def shown(ok: bool) -> str:
+        return "machine" if ok else "unplaced"
+
+    def moved(new: str, old: str) -> str:  # F
+        was, now = before.entries[old], after.entries[new]
+        if was.nlink != now.nlink and not now.directory:
+            return "unplaced"
+        ok = asked_before.get((old, "_DELETE_OK")) == "no"
+        if was.lasting() != now.lasting():
+            ok = ok and all_no(asked_before, old, rights(was))
+            ok = ok and all_no(asked_after, new, rights(now))
+        return shown(ok)
+
+    def removed(path: str) -> str:  # H
+        was, place = before.entries[path], os.path.dirname(path)
+        if was.id in after_ids:
+            return "unplaced"  # under a name after that the move did not match
+        then, now = before.places.get(place), after.places.get(place)
+        sticky = then is not None and now is not None and bool(then.mode & now.mode & stat.S_ISVTX)
+        owners = sticky and user not in (then.uid, now.uid, was.uid)
+        return shown(owners and asked_before.get((path, "_DELETE_OK")) == "no")
+
+    def added(path: str) -> str:  # I
+        now = after.entries[path]
+        fresh = now.id not in seen_before and (now.directory or now.nlink == 1)
+        return shown(now.uid != user and fresh)
+
+    def failed(path: str) -> bool:
+        return any(p in (before.failed | after.failed) for p in (path, os.path.dirname(path)))
+
+    placed: list[dict] = []
+    for path in sorted(set(before.entries) | set(after.entries)):
+        was, now = before.entries.get(path), after.entries.get(path)
+        if now is None and path in moved_from.values():
+            continue  # a move's old name: placed at its new name
+        old = moved_from.get(path)
+        if was is None:
+            change = "moved" if old is not None else "added"
+        elif now is None:
+            change = "removed"
+        elif was.id != now.id:
+            change = "replaced"  # its new part may itself be a move (G)
+        else:
+            change = "changed"
+        if change == "changed" and was == now and before.extra.get(path) == after.extra.get(path):
+            continue
+        names = {path} | ({old} if old else set())
+        owners = {one.uid for one in (was, now, before.entries.get(old or "")) if one is not None}
+        if names & named:
+            by = "attempt"  # B
+        elif any(failed(name) for name in names):
+            by = "unplaced"  # K
+        elif (
+            change == "changed"
+            and path in after.places
+            and (was.uid, was.gid, was.mode, was.flags) == (now.uid, now.gid, now.mode, now.flags)
+            and before.extra.get(path) == after.extra.get(path)
+        ):
+            by = "no change"  # J: the changes inside it are placed by their own rows
+        elif user in owners:
+            by = "attempt"  # A
+        elif not whole:
+            by = "unplaced"
+        elif change == "changed":
+            if not now.directory and was.nlink != now.nlink:
+                by = "unplaced"  # E
+            elif was.lasting() != now.lasting() or (now.directory and was.nlink != now.nlink):
+                ok = all_no(asked_before, path, rights(was)) and all_no(
+                    asked_after, path, rights(now)
+                )
+                by = shown(ok)  # C
+            else:
+                ok = all_no(asked_before, path, rights(was)) and all_no(
+                    asked_after, path, rights(now)
+                )
+                by = "ctime" if ok else "unplaced"  # D
+        elif change == "moved":
+            by = moved(path, old)  # F
+        elif change == "replaced":
+            gone = next((new for new, was_at in moved_from.items() if was_at == path), None)
+            first = moved(gone, path) if gone is not None else removed(path)
+            second = moved(path, old) if old else added(path)
+            by = shown(first == second == "machine")  # G
+        elif change == "removed":
+            by = removed(path)  # H
+        else:
+            by = added(path)  # I
+        placed.append({"path": path, "change": change, "by": by})
+    return placed
+
+
+def attempt_named(lines: Iterable[str], threads: Mapping[int, str], path: str) -> bool:
+    """Whether a changing line of a thread of the attempt's names ``path``
+    (row B): by its clean absolute path, or, for any other spelling
+    (relative, through `.` or `..`, after a descriptor, cut at the front), by
+    its last part (8275150502, as ruled in 8275236043)."""
+    wanted, last = canonical(path), os.path.basename(path)
+    for raw in lines:
+        line = fs_line(raw)
+        if line is None or line.failed or line.path is None or not _changes(line):
+            continue
+        if line.thread is None or threads.get(line.thread) != "attempt":
+            continue
+        spelled = line.path
+        parts = spelled.split("/")
+        clean = spelled.startswith("/") and "." not in parts and ".." not in parts
+        if clean and canonical(spelled) == wanted:
+            return True
+        if not clean and os.path.basename(_FS_DIRFD.sub("", spelled, count=1)) == last:
+            return True
+    return False
+
+
+def rights_request(questions: list[tuple[str, str]]) -> str:
+    """The helper's questions, as one JSON array a name cannot break."""
+    return json.dumps([[path, right] for path, right in questions])
+
+
+_ANSWER = re.compile(r"yes|no|error \d+")
+
+
+def rights_answers(questions: list[tuple[str, str]], text: str) -> dict[tuple[str, str], str]:
+    """The helper's answers, one per question, in order; a count that differs
+    or an answer of another shape is a ``ProbeError`` (8275311663)."""
+    try:
+        said = json.loads(text)
+    except ValueError:
+        said = None
+    if not isinstance(said, list) or len(said) != len(questions):
+        raise ProbeError("the helper's answers are not one per question")
+    if not all(isinstance(one, str) and _ANSWER.fullmatch(one) for one in said):
+        raise ProbeError("the helper's answers are not yes, no or an error")
+    return dict(zip(questions, said, strict=True))
+
+
+# The helper, run as bench: each question to the kernel itself, with
+# AT_SYMLINK_NOFOLLOW, one right at a time; a no only for EACCES, EPERM, EROFS.
+RIGHTS_HELPER = (
+    "import ctypes, errno, json, sys\n"
+    "libc = ctypes.CDLL(None, use_errno=True)\n"
+    "bits = json.loads(sys.argv[1])\n"
+    "out = []\n"
+    "for path, right in json.load(sys.stdin):\n"
+    "    done = libc.faccessat(-2, path.encode('utf-8', 'surrogateescape'), bits[right], 0x20)\n"
+    "    code = ctypes.get_errno()\n"
+    "    out.append('yes' if done == 0 else 'no' if code in (errno.EACCES, errno.EPERM,"
+    " errno.EROFS) else f'error {code}')\n"
+    "json.dump(out, sys.stdout)\n"
+)
+
+# The round's controls at its start (8275540622, point 7): each known answer,
+# which its twin, differing only in what it tests, must not give.
+CONTROL_KNOWN = {
+    "chown": "no",
+    "immutable": "no",
+    "sticky": "no",
+    "acl-delete": "yes",
+    "append": "yes",
+    "rmfile": "yes",
+}
+
+
+def check_controls(results: Iterable[tuple[str, str, str]]) -> list[str]:
+    """Each control that does not prove what it names: its answer is not the
+    known one, or its twin answers the same."""
+    return [
+        name
+        for name, answer, twin in results
+        if answer != CONTROL_KNOWN.get(name) or twin == answer
+    ]
+
+
+def bench_left(table: Mapping[int, tuple[int, int, str]], user: int) -> list[int]:
+    """The processes of ``user`` that can still run, by real or effective
+    user; a zombie cannot (8275540622, point 4)."""
+    return sorted(
+        pid
+        for pid, (real, effective, status) in table.items()
+        if user in (real, effective) and status != "zombie"
+    )
