@@ -3940,8 +3940,9 @@ mod tests {
                 retrying.abort();
                 let _ = retrying.await;
                 release.notify_one();
-                // Its store runs on, and fails.
-                for _ in 0..200 {
+                // Its store runs on, and fails: 5 s at most, the margin of
+                // the other waits of these rows.
+                for _ in 0..500 {
                     if store.failed.load(Ordering::SeqCst) {
                         break;
                     }
@@ -3979,7 +3980,10 @@ mod tests {
 
     /// #851, rule 2: a store here that is refused while the plan's wait
     /// closes waiting for it (another process stored its answer on `mcp`
-    /// first) ends the wait as elsewhere, as today.
+    /// first) ends the wait as elsewhere, as today. The order it names is
+    /// held with no timing by
+    /// `app_005_851_a_close_that_waits_for_a_refused_store_is_not_answered_here`;
+    /// this row holds the plan's end for it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn app_005_851_a_plans_wait_whose_close_waits_for_a_store_refused_ends_elsewhere() {
         let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
