@@ -3316,13 +3316,14 @@ def test_ben_004_824_a_look_waits_for_the_harness_to_record_a_tool_it_starts(
     record = scan._record_tool
     looked: list[bool] = []
 
-    def record_after_a_look_tries(pid: int) -> None:
+    def record_after_a_look_tries(pid: int) -> bool:
         look = threading.Thread(target=lambda: (scan.scan(), looked.append(True)))
         look.start()
         time.sleep(0.3)
         looked.append(look.is_alive())  # the look waits for the record
-        record(pid)
+        recorded = record(pid)
         threading.Thread(target=look.join).start()
+        return recorded
 
     scan._record_tool = record_after_a_look_tries
     running = threading.Thread(target=scan.run_tool, args=([str(program)],), kwargs={"timeout": 60})
