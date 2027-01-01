@@ -749,6 +749,12 @@ mod tests {
             p50_ms: 1.0,
             p99_ms: Some(5.0),
         });
+        let under = |ms| {
+            Some(Limits {
+                p50_ms: ms,
+                p99_ms: Some(ms),
+            })
+        };
         assert_eq!(
             held,
             [
@@ -773,6 +779,9 @@ mod tests {
                 ("gate_check_protected_large_long_word", large),
                 ("gate_check_protected_large_short_words", large),
                 ("gate_check_protected_large_separators", large),
+                // #815: what the two counts of the path check stand for.
+                ("gate_check_stopped_at_first", under(1.0)),
+                ("gate_check_stopped_at_second", under(10.0)),
             ]
         );
     }
