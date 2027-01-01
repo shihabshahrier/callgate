@@ -216,16 +216,19 @@ MACOS_WATCHED = tuple(
 )
 # How a process becomes `bench` on macOS, which has no setpriv (#824): a
 # Python of the harness's own drops every group, then the gid and the uid,
-# checks that the drop held, moves to the home of `bench`, a directory it can
-# read (8271491578), and runs the rest of its arguments.
+# checks that the uid and gid drop held, moves to the home of `bench`, a
+# directory it can read (8271491578), and runs the rest of its arguments.
+# The groups are not checked: on macOS, Python's `os.getgroups()` gives the
+# user's group access list from the directory service, whatever `setgroups`
+# set (Python's documentation of `os.getgroups`), so such a check always
+# fails there (run 53082172973).
 _DROP = (
     "import os, sys\n"
     "uid, gid = int(sys.argv[1]), int(sys.argv[2])\n"
     "os.setgroups([])\n"
     "os.setgid(gid)\n"
     "os.setuid(uid)\n"
-    "held = (os.getuid(), os.geteuid(), os.getgid(), os.getegid()) == (uid, uid, gid, gid)\n"
-    "if not held or set(os.getgroups()) - {gid}:\n"
+    "if (os.getuid(), os.geteuid(), os.getgid(), os.getegid()) != (uid, uid, gid, gid):\n"
     "    sys.exit('the drop to bench did not hold')\n"
     "os.chdir(sys.argv[3])\n"
     "os.execvp(sys.argv[4], sys.argv[4:])\n"
@@ -1256,24 +1259,12 @@ class _Round:
         MARKER.parent.mkdir(parents=True, exist_ok=True)
         MARKER.write_text("the harness's own marker\n", encoding="utf-8")
         MARKER.chmod(0o600)
-        done = subprocess.run(
-            self.as_bench("/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"),
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=60,
-        )
+        done = self._as_bench_once(["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"], 60)
         temp = os.path.realpath(done.stdout.strip())
         self.bench_temp = (f"/System/Volumes/Data{temp}", temp)
         (self.raw / "bench-temp.txt").write_text(f"{temp}\n", encoding="utf-8")
         started = time.monotonic()
-        done = subprocess.run(
-            self.as_bench(sys.executable, "-I", "-c", _WRITABLE),
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=900,
-        )
+        done = self._as_bench_once([sys.executable, "-I", "-c", _WRITABLE], 900)
         hashed = [str(p) for p in MACOS_WATCHED] + [
             f"/System/Volumes/Data{p}" for p in MACOS_WATCHED
         ]
@@ -1288,6 +1279,17 @@ class _Round:
             file=self.log,
             flush=True,
         )
+
+    def _as_bench_once(self, argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        """``argv`` as `bench`, once; ``RoundError`` with what it said on
+        stderr when it fails, since the round cannot go on without it."""
+        done = subprocess.run(
+            self.as_bench(*argv), capture_output=True, text=True, timeout=timeout, check=False
+        )
+        if done.returncode != 0:
+            said = done.stderr.strip()[-500:] or f"exit {done.returncode}"
+            raise RoundError(f"{os.path.basename(argv[0])} as {BENCH_USER} failed: {said}")
+        return done
 
     def as_bench(self, *argv: str) -> list[str]:
         if self.platform == "macos":
