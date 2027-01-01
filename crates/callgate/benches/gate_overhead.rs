@@ -13,24 +13,50 @@
 //! `fsync`; both are reported, not budgeted (#260, finding 7d).
 //! `calls_call_telemetry` is `calls_call` with telemetry on, exporting to a
 //! collector that answers: the same budget holds (JRN-006, criterion 6).
-//! `calls_call` has no arguments. `calls_call_small` has four short ones, and
-//! `calls_call_slot` 40,000 bytes of words, whose check for protected paths
-//! stops at its first count and is made again in a slot (#815): both are
-//! reported, not budgeted. `svc` reads the larger call too, so the second is
-//! callgate's time and the longer request's.
+//! `calls_call` has no arguments. `calls_call_under_count` and
+//! `calls_call_over_count` have one text of words each, a byte apart, on the
+//! two sides of the first count of the check for protected paths (#815): the
+//! first's check ends on the async thread, and the second's stops there and
+//! is made again in a slot. Their difference is what a slot costs a call.
+//! Both are reported, not budgeted, and the bench prints their sizes and
+//! units.
 
 use std::time::{Duration, Instant};
 
+use callgate::bench::Bench;
 use callgate_testkit::{Revision, connect_http};
 use criterion::{Criterion, criterion_group, criterion_main};
 use rmcp::model::CallToolRequestParams;
-use serde_json::json;
+use serde_json::{Value, json};
 
 mod support;
 
 /// A rate the bench never spends, so every call counts and is allowed.
 const BUDGET: &str = "\n[[budget]]\nid = \"bench\"\nscope = \"user\"\ntools = [\"svc.*\"]\n\
                       per = \"1000000/d\"\n";
+
+/// Two calls' arguments, each one text of the same words, a byte apart: the
+/// first's check for protected paths ends at the first count, and the
+/// second's stops there.
+fn at_the_count(bench: &Bench) -> (Value, Value) {
+    let words = "the plan says when each part ships ".repeat(4_000);
+    let text = |len: usize| json!({"text": &words[..len]});
+    let (mut ends, mut stops) = (0, words.len());
+    assert!(!bench.path_check(&text(stops)).1, "the longest text stops");
+    while stops - ends > 1 {
+        let len = ends.midpoint(stops);
+        if bench.path_check(&text(len)).1 {
+            ends = len;
+        } else {
+            stops = len;
+        }
+    }
+    for (side, len) in [("under", ends), ("over", stops)] {
+        let (units, _) = bench.path_check(&text(len));
+        println!("just {side} the first count: {len} bytes of words, {units} units");
+    }
+    (text(ends), text(stops))
+}
 
 fn gate_overhead(c: &mut Criterion) {
     let runtime = support::runtime();
@@ -64,9 +90,7 @@ fn gate_overhead(c: &mut Criterion) {
             .await
             .expect("an allowed call")
     };
-    let small = json!({"owner": "acme", "repo": "docs", "database": "dev",
-                       "note": "see the release plan"});
-    let slot = json!({"text": "the plan says when each part ships ".repeat(40_000 / 35)});
+    let (under, over) = at_the_count(bench);
     let call_with = |arguments: &serde_json::Value| {
         let arguments = arguments.clone();
         let (bench, tool) = (&bench, &tool);
@@ -77,7 +101,10 @@ fn gate_overhead(c: &mut Criterion) {
                 .expect("an allowed call")
         }
     };
-    let sized = [("calls_call_small", &small), ("calls_call_slot", &slot)];
+    let sized = [
+        ("calls_call_under_count", &under),
+        ("calls_call_over_count", &over),
+    ];
     let durable_once = || async {
         durable
             .bench

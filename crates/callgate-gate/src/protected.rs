@@ -293,8 +293,9 @@ impl<'a> Units<'a> {
 
     /// Adds `units` for a step of `pass`, before the step's work. Whether
     /// the check stops instead: then the step is not done and adds nothing,
-    /// nor does any after it. A step that stops answers that the text names
-    /// a protected path, so every step above it ends at once, and
+    /// nor does any after it. What a step gives back once the check stopped
+    /// (that a path is named, that none is, or an empty text) means nothing:
+    /// the steps above it stop at their own next count, and
     /// [`ProtectedPaths::named_within`] gives no answer.
     fn over(&self, pass: Pass, units: usize) -> bool {
         if self.stopped.get() {

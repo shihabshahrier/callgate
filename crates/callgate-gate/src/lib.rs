@@ -924,6 +924,11 @@ pub trait Offload: Send + Sync {
     /// Gives the async thread back to the host's runtime once, before the
     /// gate goes on with more work on it ([`Gate::read_sites`]).
     async fn give_back(&self);
+
+    /// How many checks it runs at once, when that is bounded.
+    fn slots(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// A check for protected paths stopped at its first count
@@ -1292,6 +1297,12 @@ impl Gate {
     pub fn offloading(mut self, offload: Arc<dyn Offload>) -> Gate {
         self.offload = Some(offload);
         self
+    }
+
+    /// How many checks for protected paths this gate's [`Offload`] runs at
+    /// once; `None` without one, or when it says no number.
+    pub fn check_slots(&self) -> Option<usize> {
+        self.offload.as_ref()?.slots()
     }
 
     /// The first step of a decision: a call's arguments read for the paths

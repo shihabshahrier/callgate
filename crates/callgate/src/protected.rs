@@ -260,6 +260,8 @@ pub(crate) fn check_slots(cores: usize) -> usize {
 ///   and its slot is counted as taken until then. One that waits never
 ///   starts.
 pub(crate) struct CheckSlots {
+    /// How many there are.
+    count: usize,
     /// A permit for each slot.
     slots: Arc<Semaphore>,
     /// A permit for each slot a check past its second count may take.
@@ -271,16 +273,21 @@ impl CheckSlots {
     /// At most `slots` checks at once, which is at least 1.
     pub(crate) fn new(slots: usize) -> CheckSlots {
         CheckSlots {
+            count: slots,
             slots: Arc::new(Semaphore::new(slots)),
             long: Arc::new(Semaphore::new(slots.saturating_sub(1).max(1))),
             turns: Arc::default(),
         }
     }
 
-    /// As many as this machine's cores give ([`check_slots`]), read once.
-    pub(crate) fn of_this_machine() -> CheckSlots {
-        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    /// As many as `cores` cores give ([`check_slots`]).
+    fn of_cores(cores: usize) -> CheckSlots {
         CheckSlots::new(check_slots(cores))
+    }
+
+    /// As many as this machine's cores give, read once.
+    pub(crate) fn of_this_machine() -> CheckSlots {
+        CheckSlots::of_cores(std::thread::available_parallelism().map_or(1, usize::from))
     }
 
     /// How many askers hold or wait for a turn.
@@ -383,6 +390,10 @@ impl Offload for CheckSlots {
 
     async fn give_back(&self) {
         tokio::task::yield_now().await;
+    }
+
+    fn slots(&self) -> Option<usize> {
+        Some(self.count)
     }
 }
 

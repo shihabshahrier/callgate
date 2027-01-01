@@ -30,9 +30,9 @@
 //!   held to p50 and p99 under 25 ms (#814).
 //! - `gate_check_stopped_at_first` and `gate_check_stopped_at_second` hold
 //!   what the two counts of the check for protected paths stand for: p50 and
-//!   p99 under 1 ms and under 10 ms (#815). `gate_overhead_small` and
-//!   `gate_overhead_slot`, a call with four short arguments and one whose
-//!   check is made again in a slot, are reported with no budget.
+//!   p99 under 1 ms and under 10 ms (#815). `gate_overhead_under_count`
+//!   and `gate_overhead_over_count`, two calls a byte apart whose checks end
+//!   just under the first count and stop at it, are reported with no budget.
 //! - Timing on shared runners is noise, so CI does not run it; the box
 //!   nightly does.
 //!
@@ -51,7 +51,7 @@
 //!               | "gate_check_protected_large_separators"
 //!               | "gate_check_protected_large_steps"
 //!               | "gate_check_stopped_at_first" | "gate_check_stopped_at_second"
-//!               | "gate_overhead_small" | "gate_overhead_slot",
+//!               | "gate_overhead_under_count" | "gate_overhead_over_count",
 //!               "p50_ms": <ms>, "p99_ms": <ms> | null,
 //!               "budget": {"p50_ms": <ms>, "p99_ms": <ms> | null} | null,
 //!               "pass": <bool> | null,
@@ -163,19 +163,19 @@ pub const BUDGETS: &[Budget] = &[
         baseline: "mock_alone",
         limits: None,
     },
-    // A call with four short arguments, and one whose check for protected
-    // paths is made again in a slot (#815): reported only.
+    // Two calls a byte apart, whose checks for protected paths end just under
+    // the first count and stop at it (#815): reported only.
     Budget {
-        name: "gate_overhead_small",
+        name: "gate_overhead_under_count",
         group: "gate_overhead",
-        measured: "calls_call_small",
+        measured: "calls_call_under_count",
         baseline: "mock_alone",
         limits: None,
     },
     Budget {
-        name: "gate_overhead_slot",
+        name: "gate_overhead_over_count",
         group: "gate_overhead",
-        measured: "calls_call_slot",
+        measured: "calls_call_over_count",
         baseline: "mock_alone",
         limits: None,
     },
@@ -889,8 +889,11 @@ mod tests {
                 "gate_check_stopped_at_second",
                 ("stopped_at_second", under(10.0)),
             ),
-            ("gate_overhead_small", ("calls_call_small", None)),
-            ("gate_overhead_slot", ("calls_call_slot", None)),
+            (
+                "gate_overhead_under_count",
+                ("calls_call_under_count", None),
+            ),
+            ("gate_overhead_over_count", ("calls_call_over_count", None)),
         ] {
             assert_eq!(limits(name), wanted, "{name}");
         }

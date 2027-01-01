@@ -219,6 +219,9 @@ fn long(started: &[String]) -> usize {
 fn gat_002_815_the_slots_are_half_the_cores() {
     for (cores, slots) in [(1, 1), (2, 1), (3, 1), (4, 2), (6, 3), (8, 4), (64, 4)] {
         assert_eq!(check_slots(cores), slots, "{cores} cores");
+        let made = CheckSlots::of_cores(cores);
+        assert_eq!(made.slots.available_permits(), slots, "{cores} cores");
+        assert_eq!(made.slots(), Some(slots), "{cores} cores");
     }
 }
 
