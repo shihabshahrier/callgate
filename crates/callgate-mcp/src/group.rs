@@ -1332,6 +1332,28 @@ mod tests {
         assert!(refused, "a spawn began after the close");
     }
 
+    /// Rule 5 of #850 for a registry that is full: a group that found no slot
+    /// is read by no exit, so its registration kills it once one has begun.
+    #[tokio::test]
+    async fn dx_001_850_a_group_that_found_no_slot_after_the_close_is_killed() {
+        let _serial = SERIAL.lock().await;
+        let id = 900_000_852;
+        fake_set(id, true, Some(true));
+        // Numbers no process has; nothing here reads the registry to kill.
+        for n in 0..SLOTS {
+            let _ = ENTERED.enter(1_900_000_000 + i32::try_from(n).expect("small"));
+        }
+        start_no_more();
+        let late = group(id, owner());
+        let sent = fake_sent(id);
+        let mut entered = false;
+        ENTERED.each(|number| entered |= number == id);
+        fake_clear(&[id]);
+        drop(late);
+        assert!(!entered, "the full registry took the group");
+        assert_eq!(sent, vec!["KILL-NOW"], "a group in no slot was left");
+    }
+
     /// A leader reaped while children remain (ESRCH from `getpgid`) is
     /// still signalled, which #138's wrapper case needs.
     #[tokio::test]

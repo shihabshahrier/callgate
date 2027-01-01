@@ -2278,6 +2278,24 @@ exit 3
         assert!(started.is_err(), "a child was started after the close");
     }
 
+    #[tokio::test]
+    async fn dx_001_850_a_child_that_found_no_slot_after_the_close_is_killed() {
+        // Rule 5 of #850 for a registry that is full: a child that found no
+        // slot is read by no exit, so its entry kills it once one has begun.
+        let mut child = owned("exec sleep 30");
+        let pid = child.id().expect("pid");
+        let (id, _) = child.leave();
+        // Numbers no process has; nothing here reads the registry to kill.
+        for n in 0..SLOTS {
+            let _ = CHILDREN.enter(1_900_000_000 + i32::try_from(n).expect("small"));
+        }
+        start_no_more();
+        assert_eq!(sent(pid), 0, "before its entry");
+        child.enter(id, None);
+        assert!(child.entered.is_none(), "the full registry took the child");
+        assert_eq!(sent(pid), 1, "a child in no slot was left");
+    }
+
     // --- #629: every child the executor starts leads a group of its own ---
 
     /// A binary the nextest setup script `worker` built next to this test

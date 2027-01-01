@@ -451,4 +451,57 @@ mod tests {
             "the wait ended after {waited:?} (a hang bound)"
         );
     }
+
+    #[test]
+    fn dx_001_850_a_spawn_and_an_exit_at_the_same_moment_see_each_other() {
+        // Rules 2 to 4: a spawn and an exit that begin together end in one of
+        // two ways: the spawn is refused, or the exit's read finds its child.
+        // The order is the scheduler's, so many rounds, each with a registry
+        // of its own, and the two a little further apart from round to round.
+        const ROUNDS: usize = 4_000;
+        fn meet(mine: &AtomicUsize, other: &AtomicUsize, round: usize, apart: usize) {
+            mine.store(round + 1, Ordering::SeqCst);
+            // Its turn given away, so two threads on one core go on too.
+            while other.load(Ordering::SeqCst) <= round {
+                std::thread::yield_now();
+            }
+            for _ in 0..apart {
+                std::hint::spin_loop();
+            }
+        }
+        let all: Vec<Slots> = (0..ROUNDS).map(|_| Slots::new()).collect();
+        let (spawner, exit) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let missed = std::thread::scope(|scope| {
+            let begun = scope.spawn(|| {
+                let mut begun = Vec::new();
+                for (round, slots) in all.iter().enumerate() {
+                    meet(&spawner, &exit, round, round % 16);
+                    let began = slots.begin_spawn();
+                    if began {
+                        assert!(slots.enter(850), "an empty registry refused it");
+                        slots.end_spawn();
+                    }
+                    begun.push(began);
+                }
+                begun
+            });
+            let mut read = Vec::new();
+            for (round, slots) in all.iter().enumerate() {
+                meet(&exit, &spawner, round, round / 16 % 16);
+                slots.close();
+                assert!(slots.wait_for_spawns(Duration::from_secs(30)));
+                read.push(entered(slots).contains(&850));
+            }
+            let begun = begun.join().expect("the spawner");
+            begun
+                .iter()
+                .zip(&read)
+                .filter(|(begun, read)| **begun && !**read)
+                .count()
+        });
+        assert_eq!(
+            missed, 0,
+            "children started that the exit's read did not find"
+        );
+    }
 }

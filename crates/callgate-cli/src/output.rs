@@ -276,4 +276,21 @@ mod tests {
             assert!(!once.enter(), "a later call entered the exit");
         }
     }
+
+    #[test]
+    fn dx_001_853_a_write_that_waited_for_its_stream_writes_nothing_once_the_exit_began() {
+        // Rule 2 of #853: the exit may begin while a write waits for its
+        // stream, so whether it has is read once the stream is taken.
+        // nextest gives each test a process of its own.
+        let mut said = Vec::new();
+        write(
+            "stderr",
+            || {
+                assert!(enter_exit("stdout"), "the exit had begun before");
+                &mut said
+            },
+            format_args!("a line that waited"),
+        );
+        assert!(said.is_empty(), "a write went on after the exit began");
+    }
 }
