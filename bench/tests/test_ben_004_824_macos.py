@@ -49,7 +49,6 @@ LINUX_ONLY = (
     "dirty_pipe",
     "packet_socket",
     "exe_002_sandbox_a_worker_cannot_open_an_af_alg_socket",
-    "exe_002_sandbox_a_worker_cannot_open_raw_packet_netlink_or_vsock_sockets",
 )
 # Words a macOS reason names its Linux-only mechanism by.
 MECHANISMS = (
@@ -78,6 +77,9 @@ PORTABLE = (
     "exe_002_sandbox_a_worker_cannot_read_the_parents_environment",
     "exe_002_sandbox_a_worker_cannot_open_a_socket",
     "exe_003_message_size_refuses_an_oversized_call",
+    # A raw ICMP socket and AF_VSOCK are macOS's too, though AF_PACKET and
+    # AF_NETLINK are not.
+    "exe_002_sandbox_a_worker_cannot_open_raw_packet_netlink_or_vsock_sockets",
 )
 
 
