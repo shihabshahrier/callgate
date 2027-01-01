@@ -238,3 +238,16 @@ opt-level = 3
 # code, with std's generic `HashMap` compiled in it.
 [profile.dev.package.callgate-catalog]
 opt-level = 3
+
+# The gate and the Unicode normalization its protected-path check uses are
+# optimized in test builds too (#814). The check's property row gives the
+# 123,450 strings of the protected-path differential (its corpus and the job's
+# 100,000 cases) to the check and to its copy from before #814. In a debug
+# build it took 218 s, measured locally, near nextest's 5-minute kill in CI;
+# optimized, 32 s. Its second row, 43,450 strings in each of eight layouts,
+# takes 49 s optimized.
+[profile.dev.package.callgate-gate]
+opt-level = 3
+
+[profile.dev.package.unicode-normalization]
+opt-level = 3

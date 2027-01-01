@@ -131,6 +131,16 @@
 //!    through the host's [`Offload`](crate::Offload), on a thread that may
 //!    block, so it cannot stall the async gate.
 //!
+//!    Work whose answer is already known is left out (#814), with no change
+//!    of answer. Rule 4 resolves only a form that holds `proc/`, `dev/` or
+//!    `%`, unless a working directory starts at `proc` or `dev` or holds a
+//!    `%`. A word that is ASCII with no `%`, `\` or control character is
+//!    read alone only if it holds, lower-cased, `proc/`, `dev/` or a
+//!    protected directory's last component (in a text that is not ASCII,
+//!    also if its skeleton holds a protected file's name's), unless the
+//!    working directory or the home is inside a protected directory or rule
+//!    4 reads every form.
+//!
 //! False positives are accepted (ruling (a) on #309): text that merely
 //! mentions a protected name, such as a note saying "edit callgate.toml",
 //! is refused too.
@@ -307,7 +317,93 @@ impl ProtectedPaths {
         if self.is_empty() || text.is_empty() {
             return false;
         }
-        self.names_as_one(text) || words(text).any(|word| self.names_as_one(word))
+        if self.names_as_one(text) {
+            return true;
+        }
+        let Some(marks) = self.word_marks() else {
+            return words(text, |_| true).any(|word| self.word_names(word));
+        };
+        // A simple word is read alone only if it holds a mark; in a text that
+        // is not ASCII, also if its skeleton holds a protected file's name's
+        // (#814, E3). In ASCII text the skeleton is made byte by byte, so a
+        // word's is a part of the text's, which rule 3 has read.
+        let ascii = text.is_ascii();
+        if ascii
+            && !text
+                .contains(|c: char| c == '%' || c == '\\' || (c.is_control() && !c.is_whitespace()))
+        {
+            // Every word is simple: those with a mark are the words around
+            // each mark found in the text, none with whitespace.
+            let lower = text.to_ascii_lowercase();
+            let mut found: Vec<(usize, usize)> = marks
+                .iter()
+                .flat_map(|mark| {
+                    lower
+                        .match_indices(mark)
+                        .map(|(at, mark)| (at, at + mark.len()))
+                })
+                .collect();
+            found.sort_unstable();
+            let mut read = BTreeSet::from([text]);
+            let mut last_end = 0;
+            for (start, end) in found {
+                // A mark inside the last word read is in that word.
+                if start < last_end {
+                    continue;
+                }
+                let from = text[..start]
+                    .rfind(char::is_whitespace)
+                    .map_or(0, |at| at + 1);
+                let to = text[end..]
+                    .find(char::is_whitespace)
+                    .map_or(text.len(), |at| end + at);
+                last_end = to;
+                let word = &text[from..to];
+                if read.insert(word) && self.word_names(word) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        let holds_a_mark = |word: &str| {
+            let lower = word.to_ascii_lowercase();
+            marks.iter().any(|mark| lower.contains(mark))
+        };
+        words(text, |word| {
+            !simple(word) || holds_a_mark(word) || (!ascii && self.contains_a_name(word))
+        })
+        .any(|word| self.word_names(word))
+    }
+
+    /// Whether `word`, read as a string of its own, names a protected path.
+    fn word_names(&self, word: &str) -> bool {
+        count(Work::Word, word.len());
+        self.names_as_one(word)
+    }
+
+    /// What a simple word must hold, lower-cased, to be read alone (#814,
+    /// E3): `proc/`, `dev/` or a protected directory's last component
+    /// (leaving out those that are not ASCII or hold whitespace, which no
+    /// simple word holds). `None` when every word is read: with the working
+    /// directory or the home inside a protected directory, where rule 5
+    /// reads every text; when rule 4 reads every form; or when a last
+    /// component is empty.
+    fn word_marks(&self) -> Option<Vec<&str>> {
+        let names = self.dir_names.as_ref()?;
+        if self.links_from_any_form() || names.iter().any(String::is_empty) {
+            return None;
+        }
+        Some(
+            ["proc/", "dev/"]
+                .into_iter()
+                .chain(
+                    names
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|name| name.is_ascii() && !name.contains(char::is_whitespace)),
+                )
+                .collect(),
+        )
     }
 
     /// Whether any reading of `text`, read as one string, names a protected
@@ -324,6 +420,7 @@ impl ProtectedPaths {
 
     /// Whether one reading names a protected path (rules 3 to 6).
     fn reading_names(&self, reading: &str) -> bool {
+        count(Work::Reading, reading.len());
         // A C reader stops at the first NUL (rule 6); without one, the cut
         // is the reading itself.
         let cut = reading.split('\0').next().unwrap_or("");
@@ -355,14 +452,23 @@ impl ProtectedPaths {
     /// and as rule 5 reads directories.
     fn links(&self, folded: &str) -> bool {
         let slashed = folded.contains('\\').then(|| folded.replace('\\', "/"));
+        let every_form = self.links_from_any_form();
         std::iter::once(folded)
             .chain(slashed.as_deref())
             .any(|text| {
-                // Collapsing changes only text with `//` or `/./`.
-                holds_link(text)
-                    || ((text.contains("//") || text.contains("/./"))
-                        && holds_link(&collapsed(text)))
-                    || self.resolves_to_link(text)
+                // Every link holds `proc/` or `dev/`; collapsing joins no
+                // letters and keeps the `/` after them (#814, E1). It
+                // changes only text with `//` or `/./`.
+                let linked = text.contains("proc/") || text.contains("dev/");
+                // Unless it reads every form, `resolves_to_link` resolves
+                // only a text with `proc/`, `dev/` or `%`: with neither of
+                // the first two, one search for `%` answers for it, and the
+                // text is searched for its marks once (#814).
+                (linked
+                    && (holds_link(text)
+                        || ((text.contains("//") || text.contains("/./"))
+                            && holds_link(&collapsed(text)))))
+                    || ((every_form || linked || text.contains('%')) && self.resolves_to_link(text))
             })
     }
 
@@ -384,13 +490,7 @@ impl ProtectedPaths {
         // only, as a reader that strips them cuts, keeping `=` or `,` inside
         // a path (`'/dev/=/../fd`).
         let separator = |c: char| c != ':' && DIR_SEPARATORS.contains(&c);
-        let mut distinct = BTreeSet::new();
-        let tokens = text
-            .split(move |c: char| c.is_whitespace() || separator(c))
-            .chain(text.split(separator))
-            .chain(text.split(QUOTES))
-            .filter(move |token| !token.is_empty() && distinct.insert(*token));
-        std::iter::once(text).chain(tokens).any(|form| {
+        let resolves = |form: &str| {
             let mut paths = Vec::new();
             if let Some(rest) = without_scheme(form) {
                 paths.push(if rest.starts_with('/') {
@@ -405,10 +505,86 @@ impl ProtectedPaths {
                 paths.extend(self.work_dirs.iter().map(|dir| format!("{dir}/{form}")));
             }
             paths.iter().any(|path| {
+                count(Work::Path, path.len());
                 starts_with_link(&lexical(path))
                     || starts_with_link(&lexical(&url_lexical(path)))
                     || passes_a_link(path)
             })
+        };
+        // From a working directory that starts at `proc` or `dev`, or holds a
+        // `%`, any form may resolve to a link, the text whole too when nothing
+        // is left of it (from `/proc/1/cwd` the empty path is `/proc/1/cwd`):
+        // every form is read.
+        if self.links_from_any_form() {
+            // The text is not read again as a token of itself (#814, E4).
+            let mut distinct = BTreeSet::from([text]);
+            let tokens = text
+                .split(move |c: char| c.is_whitespace() || separator(c))
+                .chain(text.split(separator))
+                .chain(text.split(QUOTES))
+                .filter(move |token| !token.is_empty() && distinct.insert(*token));
+            return std::iter::once(text).chain(tokens).any(resolves);
+        }
+        // Otherwise only a form that holds `proc/`, `dev/` or `%` can (#814,
+        // E1): the paths are split on `/` alone, and their components kept,
+        // dropped or popped whole, so a link's `proc` or `dev` is a component
+        // written in the form with another after it, and only a `%` decodes
+        // into one. None of the three cuts cuts at `/`, `%` or a letter, so
+        // each such form is the text or the token around one of those in each
+        // cut, found from it, once per cut.
+        let mut marks: Vec<(usize, usize)> = ["proc/", "dev/", "%"]
+            .iter()
+            .flat_map(|mark| {
+                text.match_indices(mark)
+                    .map(|(at, found)| (at, at + found.len()))
+            })
+            .collect();
+        if marks.is_empty() {
+            return false;
+        }
+        marks.sort_unstable();
+        if resolves(text) {
+            return true;
+        }
+        let mut distinct = BTreeSet::from([text]);
+        let cuts: [&dyn Fn(char) -> bool; 3] = [
+            &|c: char| c.is_whitespace() || separator(c),
+            &separator,
+            &|c: char| QUOTES.contains(&c),
+        ];
+        for cut in cuts {
+            let mut last_end = 0;
+            for &(start, end) in &marks {
+                // A mark inside the last token read is in that token.
+                if start < last_end {
+                    continue;
+                }
+                let from = text[..start]
+                    .char_indices()
+                    .rev()
+                    .find(|&(_, c)| cut(c))
+                    .map_or(0, |(at, c)| at + c.len_utf8());
+                let to = text[end..].find(cut).map_or(text.len(), |at| end + at);
+                last_end = to;
+                let token = &text[from..to];
+                if !token.is_empty() && distinct.insert(token) && resolves(token) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether rule 4 reads every form (#814, E1): a working directory, of
+    /// all callgate knows when the check runs, `working_in`'s too, starts at
+    /// `proc` or `dev`, or holds a `%`.
+    fn links_from_any_form(&self) -> bool {
+        self.work_dirs.iter().any(|dir| {
+            dir.contains('%')
+                || matches!(
+                    dir.split('/').find(|part| !part.is_empty()),
+                    Some("proc" | "dev")
+                )
         })
     }
 
@@ -436,6 +612,11 @@ impl ProtectedPaths {
             folded_kept,
             lowered_kept,
         ] {
+            // A case read already had its copy with `\` read as `/` read too
+            // (#814, E4).
+            if seen.contains(&case) {
+                continue;
+            }
             let slashed = case
                 .contains('\\')
                 .then(|| Cow::Owned(case.replace('\\', "/")));
@@ -460,11 +641,14 @@ impl ProtectedPaths {
         if self.dirs.is_empty() {
             return false;
         }
-        if self.holds_a_dir(folded) {
-            return true;
-        }
+        // Where `names_no_dir` holds, `holds_a_dir` cannot: a protected
+        // directory's whole path holds its last component, and `/` is
+        // skipped (#814, E2).
         if self.names_no_dir(folded) {
             return false;
+        }
+        if self.holds_a_dir(folded) {
+            return true;
         }
         if self.walk_reaches_a_dir(folded) {
             return true;
@@ -549,6 +733,7 @@ impl ProtectedPaths {
     /// written for them. So the work is linear, as rule 7 says, and nothing
     /// is refused for its size.
     fn walk_reaches_a_dir(&self, form: &str) -> bool {
+        count(Work::Walk, form.len());
         let walk = &self.walk;
         let k = walk.cwd;
         let mut stack = Stack::new(form);
@@ -638,6 +823,7 @@ impl ProtectedPaths {
     /// its rest as it is and as an absolute path (WHATWG reads
     /// `file:p/state` as `/p/state`), whole and up to its first `?` or `#`.
     fn source_reaches_a_dir(&self, source: &str) -> bool {
+        count(Work::Source, source.len());
         if self.names_no_dir(source) {
             return false;
         }
@@ -733,6 +919,42 @@ impl ProtectedPaths {
     }
 }
 
+/// What the check reads, by step, counted in bytes in test builds (#814,
+/// criterion 4): a row holds the check's work to the size of its text with
+/// no clock.
+#[derive(Debug, Clone, Copy)]
+enum Work {
+    /// A reading, read by rules 3 to 6.
+    Reading,
+    /// A path rule 4 resolves.
+    Path,
+    /// A source, the reading or a token of it, rule 5 reads.
+    Source,
+    /// A form rule 5's walk reads.
+    Walk,
+    /// A word read as a string of its own.
+    Word,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The bytes read by each [`Work`] on this thread.
+    static WORK: std::cell::Cell<[usize; 5]> = const { std::cell::Cell::new([0; 5]) };
+}
+
+/// Counts `bytes` read by `step`, in test builds; nothing otherwise.
+#[inline]
+fn count(step: Work, bytes: usize) {
+    #[cfg(test)]
+    WORK.with(|work| {
+        let mut counts = work.get();
+        counts[step as usize] += bytes;
+        work.set(counts);
+    });
+    #[cfg(not(test))]
+    let _ = (step, bytes);
+}
+
 /// Whether the strings and keys of `args`, at any depth, hold more than
 /// `limit` bytes in all (rule 7). Numbers, booleans and nulls are not
 /// counted: the check reads only text. It stops counting past `limit`.
@@ -759,8 +981,8 @@ pub fn text_over(args: &Value, limit: usize) -> bool {
     false
 }
 
-/// The words of `text` (rule 5), each distinct one once and none the whole
-/// of `text`: what lies between two delimiters, or between a delimiter and
+/// The words of `text` (rule 5) that `keep` keeps, each distinct one once
+/// and none the whole of `text`: what lies between two delimiters, or between a delimiter and
 /// an end, in `text` as it is given, before any reading decodes it. Both
 /// kinds of word: with every Unicode whitespace character a delimiter
 /// (`char::is_whitespace`), and with only the six [`ASCII_WHITESPACE`]
@@ -768,7 +990,7 @@ pub fn text_over(args: &Value, limit: usize) -> bool {
 /// inside a word of the second kind. Without
 /// whitespace, `text` is its only word; without whitespace outside the
 /// six, the second kind gives the words of the first.
-fn words(text: &str) -> impl Iterator<Item = &str> {
+fn words(text: &str, keep: impl Fn(&str) -> bool) -> impl Iterator<Item = &str> {
     let delimited = text.contains(char::is_whitespace);
     let unicode =
         delimited && text.contains(|c: char| c.is_whitespace() && !ASCII_WHITESPACE.contains(&c));
@@ -783,7 +1005,13 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
                 .into_iter()
                 .flatten(),
         )
-        .filter(move |word| !word.is_empty() && seen.insert(*word))
+        .filter(move |word| !word.is_empty() && keep(word) && seen.insert(*word))
+}
+
+/// Whether `word` is simple (#814, E3): ASCII, with no `%`, `\` or control
+/// character, so its only reading and form is itself, lower-cased for rule 5.
+fn simple(word: &str) -> bool {
+    word.is_ascii() && !word.contains(|c: char| c == '%' || c == '\\' || c.is_control())
 }
 
 /// `text` and its decoded forms (rule 1): lossy percent-decoding and
@@ -793,27 +1021,31 @@ pub fn readings(text: &str) -> Vec<String> {
     // (reading, percent rounds used, JSON rounds used). URL readers drop
     // tab, CR and LF before they decode, so that is a start too.
     let mut out: Vec<(String, usize, usize)> = vec![(text.to_owned(), 0, 0)];
-    let dropped: String = text
-        .chars()
-        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
-        .collect();
-    if dropped != text {
+    // Only text with tab, CR or LF has a reading without them (#814, E4).
+    if text.contains(['\t', '\n', '\r']) {
+        let dropped: String = text
+            .chars()
+            .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+            .collect();
         out.push((dropped, 0, 0));
     }
     let mut at = 0;
     while at < out.len() && out.len() < MAX_READINGS {
-        let (reading, percent, json) = out[at].clone();
+        // Both decodings are made from the reading before either is kept,
+        // with no copy of the reading (#814, E4).
+        let (reading, percent, json) = &out[at];
+        let (percent, json) = (*percent, *json);
+        let decoded = [
+            (percent < DECODE_ROUNDS && reading.contains('%'))
+                .then(|| (percent_decoded(reading), percent + 1, json)),
+            (json < DECODE_ROUNDS && reading.contains('\\'))
+                .then(|| (json_unescaped(reading), percent, json + 1)),
+        ];
         at += 1;
-        let mut push = |next: String, percent: usize, json: usize| {
+        for (next, percent, json) in decoded.into_iter().flatten() {
             if out.len() < MAX_READINGS && !out.iter().any(|(seen, _, _)| *seen == next) {
                 out.push((next, percent, json));
             }
-        };
-        if percent < DECODE_ROUNDS && reading.contains('%') {
-            push(percent_decoded(&reading), percent + 1, json);
-        }
-        if json < DECODE_ROUNDS && reading.contains('\\') {
-            push(json_unescaped(&reading), percent, json + 1);
         }
     }
     out.into_iter().map(|(reading, _, _)| reading).collect()
@@ -823,11 +1055,17 @@ pub fn readings(text: &str) -> Vec<String> {
 pub fn skeleton(text: &str) -> String {
     // NFKC leaves ASCII as it is.
     if text.is_ascii() {
-        return text
+        // Byte by byte, with no character encoded (#814, E4). ASCII bytes
+        // are always UTF-8; were they not, the way below, right for any
+        // text, would make the skeleton, never an empty one.
+        let bytes: Vec<u8> = text
             .bytes()
             .filter(u8::is_ascii_alphanumeric)
-            .map(|byte| char::from(byte.to_ascii_lowercase()))
+            .map(|byte| byte.to_ascii_lowercase())
             .collect();
+        if let Ok(ascii) = String::from_utf8(bytes) {
+            return ascii;
+        }
     }
     text.nfkc()
         .flat_map(char::to_lowercase)
@@ -2729,5 +2967,128 @@ mod tests {
             ],
             &["%6\t3allgate.txt", "notes/%2\t0ok.txt"],
         );
+    }
+
+    /// The bytes each [`Work`] read on this thread since the last call.
+    fn work() -> [usize; 5] {
+        WORK.with(|work| work.replace([0; 5]))
+    }
+
+    /// `len` bytes of ASCII text of one of `gate_check`'s three large shapes
+    /// (`crates/callgate/benches/gate_check.rs`), made as it makes them: a
+    /// long word of letters and digits, short words of 1 to 8 letters, or
+    /// runs of 1 to 4 letters after one of rule 5's separators, `/` or `\`.
+    fn large_shape(shape: &str, len: usize) -> String {
+        const SEPARATORS: &[u8] = b"/,;=|:?#\"'`{}[]()<>\\";
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state % below as u64).expect("a small number")
+        };
+        let letter = |n: usize| char::from(b"abcdefghijklmnopqrstuvwxyz"[n]);
+        let mut text = String::with_capacity(len + 8);
+        while text.len() < len {
+            match shape {
+                "long word" => {
+                    text.push(char::from(
+                        b"abcdefghijklmnopqrstuvwxyz0123456789"[next(36)],
+                    ));
+                }
+                "short words" => {
+                    if !text.is_empty() {
+                        text.push(' ');
+                    }
+                    for _ in 0..=next(8) {
+                        text.push(letter(next(26)));
+                    }
+                }
+                _ => {
+                    text.push(char::from(SEPARATORS[next(SEPARATORS.len())]));
+                    for _ in 0..=next(4) {
+                        text.push(letter(next(26)));
+                    }
+                }
+            }
+        }
+        text.truncate(len);
+        text
+    }
+
+    /// #814, criterion 4: on `gate_check`'s three large shapes, at 1 MiB, the
+    /// check reads at most three bytes for each byte of the text, counted by what
+    /// each step reads (its readings, the paths rule 4 resolves, the sources
+    /// and forms rule 5 reads, the words read alone), with no clock. The
+    /// paths are a project's as `serve` sets them, with the working
+    /// directory's canonical form a second working directory. Before #814,
+    /// once the text held `proc` or `dev` anywhere, rule 4 resolved the text
+    /// and every token of it from each working directory, and each of the
+    /// short words was read again as a string of its own.
+    #[test]
+    fn gat_002_814_the_check_reads_at_most_three_bytes_for_each_byte_of_the_large_shapes() {
+        let state = "/home/u/.local/share/callgate";
+        let paths = ProtectedPaths::new(
+            [
+                "/home/u/work/acme/callgate.toml".to_owned(),
+                "/home/u/work/acme/callgate.lock".to_owned(),
+                format!("{state}/journal.db"),
+                format!("{state}/journal.db-wal"),
+                format!("{state}/journal.db-shm"),
+                format!("{state}/journal.db-journal"),
+                format!("{state}/keychain-names"),
+                format!("{state}/init-undo.json"),
+            ],
+            [state.to_owned()],
+            "/home/u/work/acme".to_owned(),
+            Some("/home/u".to_owned()),
+        )
+        .working_in(["/srv/acme".to_owned()]);
+        let mut over = Vec::new();
+        for shape in ["long word", "short words", "separators"] {
+            let text = large_shape(shape, 1 << 20);
+            work();
+            assert!(!paths.names(&text), "the {shape} shape names nothing");
+            let [readings, path, source, walk, word] = work();
+            let read = readings + path + source + walk + word;
+            if read > 3 * text.len() {
+                over.push(format!(
+                    "{shape}, {} bytes: {read} bytes read (readings {readings}, rule 4's \
+                     paths {path}, rule 5's sources {source} and walk {walk}, words {word})",
+                    text.len()
+                ));
+            }
+        }
+        assert!(over.is_empty(), "{}", over.join("\n"));
+    }
+
+    /// #814, criterion 4, the words: on `gate_check`'s three large shapes, at
+    /// 1 MiB, no word is read as a string of its own, with the paths of the
+    /// row above. Each word of them is ASCII with no `%`, `\` or control
+    /// character, and none holds `proc/`, `dev/` or the protected
+    /// directory's last component, so none can name what the text read
+    /// whole did not. Before #814, each of the short words was read again.
+    #[test]
+    fn gat_002_814_no_word_of_the_large_shapes_is_read_alone() {
+        let state = "/home/u/.local/share/callgate";
+        let paths = ProtectedPaths::new(
+            [
+                "/home/u/work/acme/callgate.toml".to_owned(),
+                "/home/u/work/acme/callgate.lock".to_owned(),
+                format!("{state}/journal.db"),
+                format!("{state}/keychain-names"),
+            ],
+            [state.to_owned()],
+            "/home/u/work/acme".to_owned(),
+            Some("/home/u".to_owned()),
+        )
+        .working_in(["/srv/acme".to_owned()]);
+        for shape in ["long word", "short words", "separators"] {
+            let text = large_shape(shape, 1 << 20);
+            work();
+            assert!(!paths.names(&text), "the {shape} shape names nothing");
+            let [.., word] = work();
+            assert_eq!(word, 0, "{shape}: bytes of words read alone");
+        }
     }
 }
