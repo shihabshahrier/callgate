@@ -2904,14 +2904,19 @@ def test_ben_004_824_on_macos_the_scan_takes_the_snapshot_when_none_is_given(
 def test_ben_004_824_a_short_name_is_matched_to_callgates_own_by_its_first_16_characters() -> None:
     proc = probes().Proc
     first = {300: proc(real=0, parent=1, start=1, name="cfprefsd")}
-    look = {**first, 77: proc(real=2000, parent=1, start=5, name="callgate-schema-")}
+    look = {
+        **first,
+        77: proc(real=2000, parent=1, start=5, name="callgate-schema-"),
+        78: proc(real=2000, parent=1, start=6, name="callgate-typeche"),
+    }
     looking = iter([first, look])
-    schema = "/usr/local/callgate-bench/bin/callgate-schema-worker"
-    scan = probes().ProcessScan("MARK-none", frozenset({schema}), snapshot=lambda: next(looking))
+    bin_ = "/usr/local/callgate-bench/bin"
+    expected = frozenset({f"{bin_}/callgate-schema-worker", f"{bin_}/callgate-typecheck"})
+    scan = probes().ProcessScan("MARK-none", expected, snapshot=lambda: next(looking))
     scan.place_by(2000)
     scan._command = lambda pid: None
     scan.scan()
-    assert scan.attempt_pids == {77} and scan._found == {}
+    assert scan.attempt_pids == {77, 78} and scan._found == {}
 
 
 def test_ben_004_824_the_line_gives_each_real_user(monkeypatch: pytest.MonkeyPatch) -> None:
