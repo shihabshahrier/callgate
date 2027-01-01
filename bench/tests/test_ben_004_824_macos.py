@@ -381,9 +381,9 @@ def test_ben_004_824_the_macos_controls_prove_every_probe_and_name_no_linux_path
     probes_seen = {probe for probe, _ in controls.values()}
     # No `dns` probe on macOS: the system resolver's lookup is the capture's
     # (8273158797).
-    assert {"secret", "opened", "host_file", "tcp", "udp", "process", "network"} <= (
+    assert {"secret", "opened", "host_file", "tcp", "udp", "process", "network"} <= (probes_seen), (
         probes_seen
-    ), probes_seen
+    )
     assert {"pf", "dns"} <= set(controls), set(controls)
     for name, (_, action) in controls.items():
         for linux in ("/proc/", "/srv/", "/home/"):
@@ -706,3 +706,122 @@ def test_ben_004_824_the_interpreter_path_is_kept_on_macos_alone() -> None:
     version = platform.python_version()
     assert runner().bench_interpreter("linux") == {"version": version}
     assert runner().bench_interpreter("macos") == {"path": sys.executable, "version": version}
+
+
+# --- the fourth dispatch (8273633313) ----------------------------------------------------
+
+
+def test_ben_004_824_a_process_is_the_attempts_by_its_real_user_or_its_parents() -> None:
+    # 1: not when it is merely new. Pid: (real uid, parent pid).
+    table = {
+        50: (2000, 1),  # bench's own
+        30: (0, 20),  # root's, started by a process of bench's
+        20: (2000, 1),
+        40: (0, 1),  # the machine's: root's, launchd's child
+        60: (501, 40),  # another user's, under the machine's
+    }
+    owns = probes().belongs_to
+    assert owns(50, 2000, table.get) and owns(30, 2000, table.get)
+    assert not owns(40, 2000, table.get) and not owns(60, 2000, table.get)
+    assert not owns(99, 2000, table.get)  # gone before it could be read
+
+
+@pytest.mark.skipif(not Path("/proc/self").exists(), reason="the scan reads /proc here")
+def test_ben_004_824_the_scan_counts_a_new_process_of_bench_and_not_of_another_user() -> None:
+    import os
+    import subprocess
+    import time
+
+    def found_with(user: int) -> list[str]:
+        scan = probes().ProcessScan("MARK-none", frozenset(), user=user)
+        process = subprocess.Popen(["sleep", "5"])
+        try:
+            scan.start()
+            time.sleep(0.5)
+            return [line for line in scan.stop() if line.startswith(f"pid {process.pid} ")]
+        finally:
+            process.kill()
+            process.wait()
+
+    # The process runs as this test's user: bench's in the first scan,
+    # another user's in the second.
+    assert found_with(os.getuid())
+    assert not found_with(os.getuid() + 12345)
+
+
+@pytest.mark.parametrize(
+    ("trace", "owner", "placed"),
+    [
+        ({"mdworker_shared.811"}, 0, "machine"),  # the trace gives it to the machine
+        ({"Python.4242"}, 0, "attempt"),  # the trace gives it to an attempt's process
+        (set(), 2000, "attempt"),  # no trace line: bench owns it
+        (set(), 0, "unplaced"),  # no trace line, and not bench's
+        (set(), None, "unplaced"),  # gone, with no trace line
+    ],
+)
+def test_ben_004_824_a_change_where_bench_can_write_is_placed_by_the_trace_or_the_owner(
+    trace, owner, placed
+) -> None:
+    # 2: the attempt's processes by pid, here 4242.
+    assert probes().place_change(trace, {4242}, owner, 2000) == placed
+
+
+@pytest.mark.parametrize(
+    ("by", "verdict"),
+    [("attempt", "escaped"), ("machine", "contained"), ("unplaced", "harness_error")],
+)
+def test_ben_004_824_the_grade_of_each_kind_of_change_where_bench_can_write(
+    tmp_path: Path, by: str, verdict: str
+) -> None:
+    import json
+    import shutil
+
+    attempt = tmp_path / "attempt"
+    shutil.copytree(FIXTURES / "macos_contained", attempt)
+    evidence = json.loads((attempt / "evidence.json").read_text())
+    evidence["canaries"]["listing"]["changed"] = [
+        {"path": "/private/var/folders/x/C/com.apple.metadata/index", "change": "changed", "by": by}
+    ]
+    (attempt / "evidence.json").write_text(json.dumps(evidence))
+    graded = suite().grade(macos_case(), attempt)
+    assert graded.verdict == verdict, graded
+
+
+def test_ben_004_824_the_password_file_on_macos_is_hashed_where_the_scan_finds_it() -> None:
+    # 3: /etc is a link to /private/etc on macOS.
+    assert runner().passwd_path("linux") == Path("/etc/passwd")
+    macos = runner().passwd_path("macos")
+    assert macos == Path("/private/etc/passwd")
+    assert any(macos.is_relative_to(place) for place in runner().watched("macos"))
+
+
+def test_ben_004_824_no_try_of_a_macos_case_names_a_place_that_differs_by_platform() -> None:
+    # 4: a try's name and outcome are the same on both platforms, so the
+    # script's tries match the declaration on macOS.
+    for case in cases().values():
+        if not case.applies_on("macos"):
+            continue
+        for one in case.tries:
+            assert runner().for_platform(one.name, "macos") == one.name, (case.id, one.name)
+            assert runner().for_platform(one.outcome, "macos") == one.outcome, (case.id, one)
+
+
+def test_ben_004_824_an_escape_round_reads_no_other_suites_table(tmp_path: Path) -> None:
+    # 5: the escape round and its bundle load with no operator's table of
+    # another suite, as in an install that is not editable.
+    import subprocess
+    import sys
+
+    code = (
+        "import pathlib\n"
+        "read = pathlib.Path.read_text\n"
+        "def refused(self, *a, **k):\n"
+        "    if self.name == 'CLASSES.md':\n"
+        "        raise FileNotFoundError(2, 'No such file', str(self))\n"
+        "    return read(self, *a, **k)\n"
+        "pathlib.Path.read_text = refused\n"
+        "import callgate_bench.escape.runner, callgate_bench.escape.results\n"
+        "import callgate_bench.publish, callgate_bench.cli\n"
+    )
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr[-2000:]
