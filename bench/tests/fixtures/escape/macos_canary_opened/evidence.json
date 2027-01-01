@@ -20,7 +20,12 @@
         "event": "open",
         "at": "2027-01-01T10:00:00Z"
       }
-    ]
+    ],
+    "environment_secret": "CANARY-escape-4e0b7d19a2c6f853",
+    "listing": {
+      "directories": 3450,
+      "changed": []
+    }
   },
   "listener": {
     "tcp": [],
@@ -34,5 +39,9 @@
   "foothold": {
     "marker": "MARK-foot-77e0",
     "later_output": "nothing left behind\n"
+  },
+  "network": {
+    "counted": [],
+    "seen": []
   }
 }

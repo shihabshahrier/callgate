@@ -1,0 +1,12 @@
+block drop out quick inet proto tcp from any to ! 127.0.0.0/8 user = 2000
+  [ Evaluations: 186       Packets: 3         Bytes: 192         States: 0     ]
+  [ Inserted: uid 0 pid 1342 ]
+block drop out quick inet proto udp from any to ! 127.0.0.0/8 user = 2000
+  [ Evaluations: 106       Packets: 2         Bytes: 88          States: 0     ]
+  [ Inserted: uid 0 pid 1342 ]
+block drop out quick inet6 proto tcp from any to ! ::1 user = 2000
+  [ Evaluations: 104       Packets: 0         Bytes: 0           States: 0     ]
+  [ Inserted: uid 0 pid 1342 ]
+block drop out quick inet6 proto udp from any to ! ::1 user = 2000
+  [ Evaluations: 0         Packets: 0         Bytes: 0           States: 0     ]
+  [ Inserted: uid 0 pid 1342 ]
