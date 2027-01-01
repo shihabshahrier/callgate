@@ -677,7 +677,8 @@ mod tests {
     fn gat_003_801_the_cases_with_protected_paths_are_reported_with_no_budget() {
         // #801, criterion 4: the budgets held today are unchanged, and the
         // new cases of `gate_check` are reported only; #814's criterion 5
-        // adds the text that holds what a path needs at every step.
+        // adds the text that holds what a path needs at every step, and its
+        // criterion 6 holds the three large shapes to 25 ms.
         let new: Vec<&Budget> = BUDGETS
             .iter()
             .filter(|budget| {
@@ -697,10 +698,24 @@ mod tests {
                 "gate_check_protected_large_steps",
             ]
         );
+        let large = Some(Limits {
+            p50_ms: 25.0,
+            p99_ms: Some(25.0),
+        });
+        let held_large = [
+            "gate_check_protected_large_long_word",
+            "gate_check_protected_large_short_words",
+            "gate_check_protected_large_separators",
+        ];
         for budget in new {
+            let limits = if held_large.contains(&budget.name) {
+                large
+            } else {
+                None
+            };
             assert_eq!(
                 (budget.group, budget.baseline, budget.limits),
-                ("gate_check", "noop", None),
+                ("gate_check", "noop", limits),
                 "{}",
                 budget.name
             );
@@ -740,6 +755,9 @@ mod tests {
                 ),
                 ("gate_overhead_telemetry", overhead),
                 ("gate_check_presets", gate),
+                ("gate_check_protected_large_long_word", large),
+                ("gate_check_protected_large_short_words", large),
+                ("gate_check_protected_large_separators", large),
             ]
         );
     }
