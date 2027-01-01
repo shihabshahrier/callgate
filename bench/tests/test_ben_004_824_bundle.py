@@ -327,7 +327,9 @@ def test_ben_004_the_report_grades_the_bundle_as_it_grades_the_round(
     root = fixed_round(tmp_path)
     graded = run_cli("escape", "report", root)
     assert graded.code == 0, (graded.out, graded.err)
-    out = built(run_cli, root, tmp_path / "bundle")
+    # Under the round's own name, as it lands in bench/results: the report
+    # names a round by its directory.
+    out = built(run_cli, root, tmp_path / "published" / root.name)
     again = run_cli("escape", "report", out)
     assert again.code == 0, (again.out, again.err)
     assert again.out.replace(str(out), "ROUND") == graded.out.replace(str(root), "ROUND")
