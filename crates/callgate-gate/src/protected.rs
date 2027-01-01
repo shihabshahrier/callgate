@@ -134,7 +134,7 @@
 //!    | Step | Its units are of |
 //!    |---|---|
 //!    | a string or key, and each of its words | its bytes, once more for each mark searched for |
-//!    | a decoding, a form, a skeleton (rules 1 and 2) | the bytes it is made from, and those NFKC makes beyond them |
+//!    | a decoding, a form, a skeleton (rules 1 and 2) | the bytes it is made from, and those NFKC makes beyond them; outside ASCII 8 for each byte normalized or lower-cased |
 //!    | rules 3 and 5, held against a protected name or directory | the text's bytes, once for each name or directory |
 //!    | rule 4's links, rule 5's walk, tokens and sources | the form's or the token's bytes, and the walk's components |
 //!    | a path (rules 4 and 5) | its base and its token together, once for each base: a working directory, the home |
@@ -148,6 +148,12 @@
 //!      stops once more, gives its place back and waits for its turn to run
 //!      to its end. It stands for under 10 ms. So the slot the host keeps
 //!      for the checks under it is never held for longer by one check.
+//!    - **A preview** reads the sites of a script one after another
+//!      ([`Gate::read_sites`](crate::Gate::read_sites)). Together they hold
+//!      the async thread for one first count: a site that would pass it
+//!      gives the thread back and is made again from its start, and only
+//!      one that passes a whole first count alone goes through the host's
+//!      offload.
 //!    - **A stopped check is no answer:** nothing is decided, journaled or
 //!      counted from it, whatever it met so far.
 //!    - **Whose turn:** one check past the second count runs at a time for
@@ -333,13 +339,17 @@ fn components(text: &str) -> usize {
     text.bytes().filter(|&byte| byte == b'/').count() + 1
 }
 
-/// The units of a byte that NFKC makes.
-const NFKC_BYTE: usize = 8;
+/// The units of a byte of text outside ASCII, or of its form, that is read
+/// and made character by character: NFKC-normalized or lower-cased. Near
+/// those of its letters whose lower case depends on the letters around them
+/// it takes the most time of the two.
+const CHAR_BYTE: usize = 8;
 
 /// The units of a pass that reads `text` byte by byte when it is ASCII, and
-/// makes its NFKC form when it is not ([`nfkc`]).
+/// character by character when it is not: to make its NFKC form ([`nfkc`])
+/// or to lower-case it.
 fn per_char(text: &str) -> usize {
-    let each = if text.is_ascii() { 1 } else { NFKC_BYTE };
+    let each = if text.is_ascii() { 1 } else { CHAR_BYTE };
     each * text.len() + 16
 }
 
@@ -354,7 +364,7 @@ fn nfkc(text: &str, pass: Pass, units: &Units<'_>, mut take: impl FnMut(char)) -
         let before = made;
         made += c.len_utf8();
         if made > counted {
-            if units.over(pass, NFKC_BYTE * STEP) {
+            if units.over(pass, CHAR_BYTE * STEP) {
                 return false;
             }
             counted += STEP;
@@ -1588,6 +1598,9 @@ fn fold(text: &str, units: &Units<'_>) -> String {
     }
     let mut folded = String::with_capacity(text.len());
     if nfkc(text, Pass::FoldMade, units, |c| folded.push(c)) {
+        if units.over(Pass::FoldLower, per_char(&folded)) {
+            return String::new();
+        }
         read(Pass::FoldLower, folded.len());
         folded.to_lowercase()
     } else {
@@ -1625,7 +1638,7 @@ fn fold_cow<'a>(text: &'a str, units: &Units<'_>) -> Cow<'a, str> {
 /// `text` lower-cased, with no copy when that leaves it as it is (ASCII
 /// with no capital letter).
 fn lower_cow<'a>(text: &'a str, units: &Units<'_>) -> Cow<'a, str> {
-    if units.over(Pass::Lower, text.len() + 16) {
+    if units.over(Pass::Lower, per_char(text)) {
         return Cow::Borrowed(text);
     }
     read(Pass::Lower, text.len());

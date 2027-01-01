@@ -69,12 +69,33 @@ fn setups(own: ProtectedPaths) -> Vec<(&'static str, ProtectedPaths)> {
     ]
 }
 
-/// Characters and pairs whose work lies apart from a sentence's: one NFKC
-/// joins, one whose lower case is
-/// longer, whitespace, controls, and each mark the rules search for.
-const APART: [&str; 19] = [
-    "\u{1100}", "\u{995}", "\u{130}", "\u{ff0f}", "\u{2028}", "\u{301}", "\u{1}", "%", "\\", "/",
-    "../", "~/", ":", "?", "\"", " ", "a ", "dev/", "S",
+/// Characters and pairs whose work lies apart from a sentence's: letters
+/// whose lower case depends on those around them, alone and with marks; one
+/// NFKC joins, one whose lower case is longer, whitespace, controls, and each
+/// mark the rules search for.
+const APART: [&str; 22] = [
+    "\u{3a3}",
+    "\u{3a3}\u{301}",
+    "\u{3a3}\u{20dd}",
+    "\u{1100}",
+    "\u{995}",
+    "\u{130}",
+    "\u{ff0f}",
+    "\u{2028}",
+    "\u{301}",
+    "\u{1}",
+    "%",
+    "\\",
+    "/",
+    "../",
+    "~/",
+    ":",
+    "?",
+    "\"",
+    " ",
+    "a ",
+    "dev/",
+    "S",
 ];
 
 /// The strings, none of which ends the check by naming a path: the names

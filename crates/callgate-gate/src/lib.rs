@@ -1159,16 +1159,40 @@ impl Gate {
     /// [`read_paths`](Self::read_paths) reads a call's. Arguments not known
     /// are not judged for this: the runtime check stands for them. One read
     /// for each site, in order.
+    ///
+    /// The sites together hold this thread for no more than the first count
+    /// ([`protected::FIRST_COUNT`]), however many there are: then it is
+    /// given back before the next is read (rule 7 in [`protected`]).
     pub async fn read_sites(
         &self,
         in_force: &InForce,
         sites: &[(&Call, &Unknowns)],
         asker: &str,
     ) -> Vec<SitePathsRead> {
-        let mut reads = Vec::new();
+        let mut reads = Vec::with_capacity(sites.len());
+        // The units added since this thread was last given back.
+        let mut held = 0;
         for &(call, unknowns) in sites {
             let known = Arc::new(Self::known_arguments(call, unknowns));
-            let read = self.read_paths(in_force, &known, asker).await;
+            let mut here = self.read_within(in_force, &known, held);
+            if here.is_err()
+                && held > 0
+                && let Some(host) = &self.offload
+            {
+                host.give_back().await;
+                held = 0;
+                here = self.read_within(in_force, &known, held);
+            }
+            let read = match here {
+                Ok((read, units)) => {
+                    held += units;
+                    read
+                }
+                Err(NotEnded) => {
+                    held = 0;
+                    self.read_paths_in_a_slot(in_force, &known, asker).await
+                }
+            };
             reads.push(SitePathsRead(PathsRead {
                 args: Arc::clone(&call.args),
                 ..read
@@ -1322,8 +1346,19 @@ impl Gate {
         in_force: &InForce,
         args: &Arc<Value>,
     ) -> Result<PathsRead, NotEnded> {
+        self.read_within(in_force, args, 0).map(|(read, _)| read)
+    }
+
+    /// [`read_paths_here`](Self::read_paths_here) with what is left of the
+    /// first count after `held` units of it, and the units this read added.
+    fn read_within(
+        &self,
+        in_force: &InForce,
+        args: &Arc<Value>,
+        held: u64,
+    ) -> Result<(PathsRead, u64), NotEnded> {
         let count = match self.offload {
-            Some(_) => protected::FIRST_COUNT,
+            Some(_) => protected::FIRST_COUNT.saturating_sub(held),
             None => u64::MAX,
         };
         let units = protected::Units::up_to(count);
@@ -1331,11 +1366,12 @@ impl Gate {
             .protected()
             .named_within(args, &units)
             .ok_or(NotEnded)?;
-        Ok(PathsRead {
+        let read = PathsRead {
             args: Arc::clone(args),
             protected: Arc::clone(in_force.protected()),
             named,
-        })
+        };
+        Ok((read, units.done()))
     }
 
     /// The gate, counting budgets in `ledger` (GAT-007). A policy with
