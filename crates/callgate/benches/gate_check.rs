@@ -34,7 +34,9 @@
 //! protected directory's last component, a `%` and a `\`) and name nothing
 //! (#814, criterion 5). `check_large` times the long word with no protected
 //! paths set, so what the protected paths add to a large call can be read
-//! beside it. These cases have no budget yet.
+//! beside it. `bench-check` holds the long word, the short words and the
+//! separators with protected paths to p50 and p99 under 25 ms (#814); the
+//! other cases have no budget.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

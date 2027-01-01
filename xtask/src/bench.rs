@@ -19,11 +19,15 @@
 //!   `gate_check_presets`, `Gate::check` with all four presets loaded beside
 //!   the 200 rules (GAT-006, criterion 9).
 //! - `gate_check` and `gate_check_presets` run with no protected paths set.
-//!   The same checks with the protected paths `serve` sets, and a call with
-//!   just under 1 MiB of text in three shapes, are reported with no budget
-//!   (#801): `gate_check_protected`, `gate_check_presets_protected`,
-//!   `gate_check_large` (no protected paths) and
-//!   `gate_check_protected_large_{long_word,short_words,separators}`.
+//!   The same checks with the protected paths `serve` sets are reported with
+//!   no budget (#801): `gate_check_protected` and
+//!   `gate_check_presets_protected`. So is a call with just under 1 MiB of
+//!   text whose every word holds what a path needs,
+//!   `gate_check_protected_large_steps` (#814), and the long word with no
+//!   protected paths, `gate_check_large`. The same call with its text one
+//!   long word, many short words or short tokens between separators,
+//!   `gate_check_protected_large_{long_word,short_words,separators}`, is
+//!   held to p50 and p99 under 25 ms (#814).
 //! - Timing on shared runners is noise, so CI does not run it; the box
 //!   nightly does.
 //!
@@ -176,8 +180,10 @@ pub const BUDGETS: &[Budget] = &[
         }),
     },
     // #801: the checks above with the protected paths `serve` sets, and a
-    // call with just under 1 MiB of text, reported with no budget until one
-    // is set on the numbers.
+    // call with just under 1 MiB of text. The three large shapes are held to
+    // 25 ms, p50 and p99 (#814, criteria 3 and 6, from a quiet run at
+    // 3099ef2c: medians 8.55, 11.20 and 18.70 ms, p99 9.14, 11.48 and
+    // 19.18 ms, measured locally); the others are reported only.
     Budget {
         name: "gate_check_protected",
         group: "gate_check",
@@ -204,21 +210,30 @@ pub const BUDGETS: &[Budget] = &[
         group: "gate_check",
         measured: "check_protected_large_long_word",
         baseline: "noop",
-        limits: None,
+        limits: Some(Limits {
+            p50_ms: 25.0,
+            p99_ms: Some(25.0),
+        }),
     },
     Budget {
         name: "gate_check_protected_large_short_words",
         group: "gate_check",
         measured: "check_protected_large_short_words",
         baseline: "noop",
-        limits: None,
+        limits: Some(Limits {
+            p50_ms: 25.0,
+            p99_ms: Some(25.0),
+        }),
     },
     Budget {
         name: "gate_check_protected_large_separators",
         group: "gate_check",
         measured: "check_protected_large_separators",
         baseline: "noop",
-        limits: None,
+        limits: Some(Limits {
+            p50_ms: 25.0,
+            p99_ms: Some(25.0),
+        }),
     },
     Budget {
         name: "gate_check_protected_large_steps",
