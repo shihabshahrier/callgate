@@ -144,9 +144,9 @@ monty-type-checking = { version = "=1.7.0", default-features = false }
 # does not build against 0.28.6 (`cycle_initial` takes a fourth argument),
 # so the three salsa crates are pinned at 0.28.5 for the checker alone.
 # 0.28.5 is the first release without RUSTSEC-2026-0308.
-salsa = { version = "=0.28.5", default-features = false }
-salsa-macros = "=0.28.5"
-salsa-macro-rules = "=0.28.5"
+salsa = { version = "=0.29.0", default-features = false }
+salsa-macros = "=0.29.0"
+salsa-macro-rules = "=0.29.0"
 # A stack of a named size on a confined process's main thread, allocated
 # before it is confined: the worker's (#495) and the type checker's (ruling
 # 8044945570 on #251). Already in the lockfile, through the parser's
