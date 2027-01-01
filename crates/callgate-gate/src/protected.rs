@@ -371,6 +371,9 @@ const KEPT_TOKEN: usize = 256;
 
 /// What a check keeps at most in [`Answered`], in bytes: each token's own and
 /// [`KEPT_ENTRY`]. Past it nothing more is kept, and a token is read again.
+/// A check under the first count keeps less: a token of `n` bytes adds at
+/// least `4 * n + 48` units before it is kept as `n + KEPT_ENTRY` bytes, so
+/// fewer than 2 bytes are kept for each unit, under 500,000 in all.
 const KEPT_BYTES: usize = 4 << 20;
 
 /// What one kept token takes beside its bytes, no less than it is: its

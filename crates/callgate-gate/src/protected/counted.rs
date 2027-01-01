@@ -516,6 +516,20 @@ fn gat_002_822_a_percent_sign_that_decodes_to_nothing_costs_no_path_and_no_word(
     let [paths_read, readings] = read_by(&paths, text, [Pass::LinkBase, Pass::Reading]);
     assert_eq!(paths_read, 0, "bytes of paths rule 4 resolved");
     assert_eq!(readings, text.len(), "bytes read as one string or a word");
+    // In a text that is not ASCII each word is asked whether it is simple:
+    // only the one that is not ASCII is read.
+    let text = "\u{e9} took %d of %s";
+    let [readings] = read_by(&paths, text, [Pass::Reading]);
+    assert_eq!(readings, text.len() + "\u{e9}".len(), "{text:?}");
+}
+
+/// #822, P2: an escape that decodes to something else than `proc/` or `dev/`
+/// makes rule 4 resolve no path, also in a text that holds `proc`.
+#[test]
+fn gat_002_822_an_escape_that_makes_no_link_costs_no_path() {
+    let paths = as_serve_sets_them();
+    let [paths_read] = read_by(&paths, "process a%20b c%2fd", [Pass::LinkBase]);
+    assert_eq!(paths_read, 0, "bytes of paths rule 4 resolved");
 }
 
 /// #822, P4: a form's copy with `\\` read as `/`, and the form without control

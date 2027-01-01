@@ -503,6 +503,11 @@ fn gat_002_822_rule_5_decodes_once_and_no_cut_or_trim_takes_part_of_an_escape() 
             true,
             "a `/` ends the character before it",
         ),
+        (
+            deep("/p/st%61te,xstate"),
+            true,
+            "the tokens are read in order, an escape's before a later name's",
+        ),
         (deep("%c3/%a9t"), false, "no character is made across a `/`"),
     ];
     for (text, refused, fact) in cases {
