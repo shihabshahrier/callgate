@@ -8,7 +8,6 @@ the switch (#534, the architect's answer of 2026-12-26).
 from __future__ import annotations
 
 import fnmatch
-import itertools
 import json
 import re
 import shutil
@@ -360,10 +359,8 @@ def test_ci_842_the_macos_build_runs_each_part_that_runs_once() -> None:
     steps = jobs["macos-build"]["steps"]
     runs = [s.get("run", "") for s in steps]
     scripts = next(i for i, r in enumerate(runs) if r.startswith('export PATH="/bin:$PATH"\n'))
-    build = next(i for i, r in enumerate(runs) if r.startswith("cargo build "))
     order = [
         scripts,
-        build,
         runs.index(archive),
         runs.index(config),
         runs.index(compile_fail),
@@ -382,14 +379,18 @@ def test_ci_842_the_macos_build_runs_each_part_that_runs_once() -> None:
     every = [s.get("run", "") for name in MACOS for s in jobs[name]["steps"]]
     for once in (runs[scripts], compile_fail, doctests, keychain, archive):
         assert every.count(once) == 1, once
-    # The build makes each binary the archive carries beside the tests
-    # ([profile.ci.archive]), which nextest's setup scripts build in a run
-    # from the sources and which a shard has no cargo build for.
+    # No `cargo build` of the binaries the archive carries (the architect's
+    # 8276369568): the archive's own build links each of them again, and the
+    # archive takes those (nextest.toml), so an earlier build would add
+    # nothing it keeps and would hide a binary its build stopped making.
+    # Every entry of [profile.ci.archive] fails the archive when its file is
+    # missing.
+    assert not [r for r in every if r.startswith("cargo build")], every
     nextest = tomllib.loads((REPO / ".config/nextest.toml").read_text())
-    carried = [Path(i["path"]).name for i in nextest["profile"]["ci"]["archive"]["include"]]
-    words = runs[build].split()
-    for name in carried:
-        assert any(pair == ("--bin", name) for pair in itertools.pairwise(words)), name
+    include = nextest["profile"]["ci"]["archive"]["include"]
+    assert include, nextest["profile"]["ci"]["archive"]
+    for entry in include:
+        assert entry.get("on-missing") == "error", entry
     upload = next(
         s for s in steps if s.get("with", {}).get("path") == "nextest-archive.tar.zst"
     )
