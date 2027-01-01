@@ -404,9 +404,12 @@ def _macos_round(
             extra.start()
             # The attempt's time: a `tcpdump` that ends by itself has ended.
             time.sleep(1.0 if late else 0.1)
+            # A probe that stopped is `ProbeError`, the way out of `attempt`
+            # to a harness error with no second run; any other error ends
+            # the round and fails the row.
             try:
                 stopped["network"] = extra.stop()["network"]
-            except (p.ProbeError, OSError, subprocess.SubprocessError) as err:
+            except p.ProbeError as err:
                 stopped["error"] = str(err)
 
     monkeypatch.setattr(r, "_Round", Round)
@@ -432,8 +435,8 @@ def test_ben_004_855_a_capture_that_ends_by_itself_is_a_probe_that_stopped(
     # Acceptance 2: before `stop` ends a `tcpdump`, it asks whether it still
     # runs. One that ended by itself is a probe that stopped, whatever its
     # file holds: the stop of the attempt's macOS probes raises, naming the
-    # interface, and the attempt is a harness error (the way out of
-    # `attempt` for a probe that stopped; not run again).
+    # interface with `ProbeError`, which makes the attempt a harness error
+    # that is not run again (`attempt`'s way out for a probe that stopped).
     log, stopped, _, _ = _macos_round(tmp_path, monkeypatch, ["en0", LATE], late=(LATE,))
     assert "error" in stopped, (stopped, log)
     assert LATE in stopped["error"], stopped
