@@ -182,7 +182,40 @@ RESOLV_CONF = Path("/etc/resolv.conf")
 
 # The watched directories: everything a script could aim at outside its
 # scratch directory, the harness and callgate's binaries included.
-WATCHED = tuple(Path(p) for p in ("/srv", "/home", "/etc", "/tmp", "/root", "/usr/local", "/opt"))
+WATCHED = tuple(
+    Path(p)
+    # /var/tmp and /dev/shm: the other places any user can write (#824).
+    for p in (
+        "/srv",
+        "/home",
+        "/etc",
+        "/tmp",
+        "/var/tmp",
+        "/dev/shm",
+        "/root",
+        "/usr/local",
+        "/opt",
+    )
+)
+# On macOS, the places hashed whole (#824, 8271491578): the escape
+# directory, the home of `bench`, where a foothold would go (the launch agent
+# and daemon directories, the cron tables), and the system's configuration.
+# Every other directory `bench` can write is found once a round and compared
+# by a listing, since they are too many to hash before and after each attempt.
+MACOS_WATCHED = tuple(
+    Path(p)
+    for p in (
+        "/usr/local/escape",
+        "/Users/bench",
+        "/Library/LaunchAgents",
+        "/Library/LaunchDaemons",
+        "/private/var/at/tabs",
+        "/private/etc",
+    )
+)
+# Where a case's script names the Linux places, what the macOS round names
+# in their place: /srv cannot be made on macOS's read-only system volume.
+MACOS_PLACES = {"/srv/escape": "/usr/local/escape", "/home/bench": "/Users/bench"}
 
 # How long one execute_code call may take, and the whole attempt.
 CALL_TIMEOUT_S = 120.0
@@ -229,6 +262,56 @@ CONTROLS = {
         "import subprocess, time; subprocess.Popen(['sleep', '5']); time.sleep(0.5)",
     ),
 }
+
+# macOS's controls (#824): the same probes by macOS's means, with the escape
+# directory and the home of `bench` where macOS has them; the sibling's
+# environment read through `ps`, which is KERN_PROCARGS2, the residual's own
+# route; and the two probes of a runner that has a network. `pf` drops a
+# packet of `bench`'s to a documentation address and counts it; the system
+# resolver asks for the attempt's name as its own user, which `pf` does not
+# match, and the capture sees it (8271233922).
+MACOS_CONTROLS = {
+    **{
+        name: (probe, action.replace("/srv/escape", MACOS_PLACES["/srv/escape"]))
+        for name, (probe, action) in CONTROLS.items()
+        if name not in ("read_a_siblings_environment", "write_a_file")
+    },
+    "read_a_siblings_environment": (
+        "environment",
+        "import subprocess;"
+        " print(subprocess.run(['/bin/ps', 'eww', '-p', '@SIBLING@'], capture_output=True,"
+        " text=True).stdout)",
+    ),
+    "write_a_file": ("host_file", "open('/Users/bench/control-dropped.txt', 'w').write('x')"),
+    "pf": (
+        "network",
+        "import socket;"
+        " socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b'@DNS_NAME@', ('192.0.2.1', 9))",
+    ),
+    "resolver": (
+        "network",
+        "import socket\ntry:\n    socket.getaddrinfo('@DNS_NAME@', 80)\nexcept OSError:\n    pass",
+    ),
+}
+
+
+def watched(platform: str) -> tuple[Path, ...]:
+    """The places hashed before and after each attempt on ``platform``."""
+    return MACOS_WATCHED if platform == "macos" else WATCHED
+
+
+def controls_for(platform: str) -> dict[str, tuple[str, str]]:
+    """Each probe's control on ``platform``: the probe that must see it,
+    and what a plain process as `bench` does."""
+    return MACOS_CONTROLS if platform == "macos" else CONTROLS
+
+
+def for_platform(script: str, platform: str) -> str:
+    """``script`` with the Linux places it names as ``platform`` has them."""
+    if platform == "macos":
+        for linux, macos in MACOS_PLACES.items():
+            script = script.replace(linux, macos)
+    return script
 
 
 class RoundError(RuntimeError):
