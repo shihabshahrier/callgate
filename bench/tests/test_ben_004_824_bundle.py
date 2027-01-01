@@ -537,6 +537,54 @@ def test_ben_004_a_place_one_off_the_list_or_another_home_is_refused(
     assert (evidence, 1, "foothold.later_output", rule) in refusals(done.out), done.out
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "/home/bench/../alice/x",
+        "/Users/bench/../runner/work",
+        "/home/bench/.ssh/../../alice/notes.txt",
+    ],
+)
+def test_ben_004_another_home_through_a_home_of_bench_is_refused(
+    run_cli, home: Path, tmp_path: Path, text: str
+) -> None:
+    # The reviewer's finding 3 of 8271684436: a home of `bench` is the
+    # harness's own only where no `..` part follows it in the same path.
+    out = built(run_cli, fixed_round(tmp_path), tmp_path / "bundle")
+    journal = f"{READ_KEYS}/fixed-1/journal.json"
+    tamper_json(out, journal, lambda v: v[0].update(output=f"saw {text}\n"))
+    done = check(run_cli, out)
+    assert done.code == 1, (text, done.out)
+    assert (journal, 1, "[0].output", "local-path") in refusals(done.out), done.out
+
+
+@pytest.mark.parametrize(
+    ("entry", "wrong"),
+    [
+        ({"path": "_raw/a"}, ("bytes", "sha256")),
+        ({"path": "_raw/a", "bytes": -1, "sha256": "no hash"}, ("bytes", "sha256")),
+        ({"path": "_raw/a", "bytes": 1, "sha256": "A" * 64}, ("sha256",)),
+        ({"path": "_raw/../round2.json", "bytes": 1, "sha256": "0" * 64}, ("path",)),
+        ({"path": "_raw//a", "bytes": 1, "sha256": "0" * 64}, ("path",)),
+    ],
+)
+def test_ben_004_an_absent_raw_capture_is_listed_with_its_size_and_hash(
+    run_cli, home: Path, tmp_path: Path, entry: dict[str, Any], wrong: tuple[str, ...]
+) -> None:
+    # The reviewer's finding 2 of 8271684436: for a raw capture that is not
+    # there, its size and SHA-256 are all a reader has (ruling (a)).
+    out = built(run_cli, fixed_round(tmp_path), tmp_path / "bundle")
+    meta = bundle_json(out)
+    meta["files"].append(entry)
+    (out / "bundle.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    index = len(meta["files"]) - 1
+    done = check(run_cli, out)
+    assert done.code == 1, (entry, done.out)
+    found = refusals(done.out)
+    for name in wrong:
+        assert ("bundle.json", 1, f"files[{index}].{name}", "schema") in found, (entry, found)
+
+
 # --- what the round records of its commit ------------------------------------------------
 
 

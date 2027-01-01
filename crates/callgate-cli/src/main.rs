@@ -743,6 +743,11 @@ fn serve(
             prompt,
             "callgate serve started",
         );
+        // The stop signals' handlers are in place before the load begins
+        // (CON-001, 8250601740): a signal from now on stops `serve`, and its
+        // stop stops the load before the servers it started.
+        let mut signals = StopSignals::install();
+        service.begin_load();
         let front = service.front_end();
         let mut first_end = service.first_end();
         // A task `serve` keeps for its whole life that ends before the stop
@@ -759,7 +764,7 @@ fn serve(
                 callgate::secrets::test_panic_serving().await;
                 match first_end.as_mut() {
                     Some(first) => tokio::select! {
-                        _ = stop_signal() => {}
+                        _ = signals.wait() => {}
                         (name, panicked) = first.wait() => {
                             errln!(
                                 "callgate serve: {label}: {}",
@@ -770,7 +775,7 @@ fn serve(
                         }
                     },
                     None => {
-                        stop_signal().await;
+                        signals.wait().await;
                     }
                 }
                 service.begin_stop();
@@ -873,6 +878,42 @@ impl Stop {
             Stop::Interrupt => "Ctrl-C",
             Stop::Terminate => "SIGTERM",
         }
+    }
+}
+
+/// Ctrl-C and SIGTERM, with their handlers registered when this is made
+/// (CON-001, #485): `serve` makes it before it begins the load, so a signal
+/// that comes from then on is waited for, not the default that ends the
+/// process at once.
+struct StopSignals {
+    #[cfg(unix)]
+    signals: Option<(tokio::signal::unix::Signal, tokio::signal::unix::Signal)>,
+}
+
+impl StopSignals {
+    fn install() -> StopSignals {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let signals = signal(SignalKind::interrupt())
+                .and_then(|interrupt| Ok((interrupt, signal(SignalKind::terminate())?)))
+                .ok();
+            StopSignals { signals }
+        }
+        #[cfg(not(unix))]
+        StopSignals {}
+    }
+
+    /// Resolves on Ctrl-C, or on SIGTERM where there is one.
+    async fn wait(&mut self) -> Stop {
+        #[cfg(unix)]
+        if let Some((interrupt, terminate)) = self.signals.as_mut() {
+            return tokio::select! {
+                _ = interrupt.recv() => Stop::Interrupt,
+                _ = terminate.recv() => Stop::Terminate,
+            };
+        }
+        stop_signal().await
     }
 }
 

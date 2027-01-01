@@ -20,6 +20,7 @@ mod budgets;
 mod calling_modes;
 mod cancelled_server;
 mod catalog_cache;
+mod catalog_load;
 mod check;
 #[cfg(unix)]
 mod checkpoints;

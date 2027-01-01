@@ -180,6 +180,44 @@ impl Setup {
         };
         (count(&self.alpha), count(&self.beta))
     }
+
+    /// Sets `[servers] load` to `load` (CON-001, #485), before `serve`.
+    fn set_load(&self, load: &str) {
+        let path = self.path().join("callgate.toml");
+        let text = std::fs::read_to_string(&path).expect("config");
+        let at = text.find("[server.alpha]").expect("alpha's table");
+        let text = format!(
+            "{}[servers]\nload = {load:?}\n\n{}",
+            &text[..at],
+            &text[at..]
+        );
+        callgate_testkit::home::write_config(&path, &text);
+    }
+
+    /// With `load = "start"`: waits until the load at `serve`'s start
+    /// (CON-001, #485) has asked `alpha` and `beta` for their listings. The
+    /// load holds each server's listing guard until it keeps what it got,
+    /// so a request from now on takes the load's listing, and a count read
+    /// now leaves the load's out, whenever the load ends. With `first_use`,
+    /// returns at once.
+    async fn loaded(&self, load: &str) {
+        if load == "first_use" {
+            return;
+        }
+        let deadline = std::time::Instant::now() + LIMIT;
+        loop {
+            let (alpha, beta) = self.listings();
+            if alpha >= 1 && beta >= 1 {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the load listed alpha {alpha} and beta {beta} times: {}",
+                self.stderr()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
 }
 
 async fn stop(mut child: Child, client: Client) {
@@ -524,14 +562,24 @@ fn alpha_calls(setup: &Setup) -> usize {
         .count()
 }
 
+#[rstest::rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn con_005_a_script_looks_tools_up_in_the_listing_its_run_started_with() {
+async fn con_005_a_script_looks_tools_up_in_the_listing_its_run_started_with(
+    #[values("start", "first_use")] load: &str,
+) {
     // The ruling on Q2 (#275): a script's calls look their tools up in the
     // listing its run started with, the one its stubs were written from.
     // With `ttlMs: 0`, three calls in one script list alpha once, not four
     // times.
+    //
+    // With `load = "start"` (CON-001, #485), the run's listing is the
+    // load's, which the first request takes once whatever its `ttlMs`: the
+    // run lists nothing, and its calls nothing either. Counted from after
+    // the load's listings, so the count does not depend on when it ends.
     let setup = Setup::new("code", hinted("alpha", json!(0)), plain("beta"), "");
+    setup.set_load(load);
     let (child, client) = setup.serve().await;
+    setup.loaded(load).await;
     let before = setup.listings().0;
     let answer = call(
         &client,
@@ -543,10 +591,11 @@ async fn con_005_a_script_looks_tools_up_in_the_listing_its_run_started_with() {
     stop(child, client).await;
     assert_ne!(answer["isError"], json!(true), "{answer}");
     assert_eq!(alpha_calls(&setup), 3);
+    let run = usize::from(load == "first_use");
     assert_eq!(
         after - before,
-        1,
-        "one listing for the run, not one per call"
+        run,
+        "{load}: one listing for the run (the load's, with `start`), not one per call"
     );
 }
 
@@ -602,6 +651,11 @@ async fn con_005_a_bare_name_sends_nothing_to_a_server_with_no_listing_kept() {
     // down: each start writes a line to `beta-starts` and exits. alpha's
     // listing is kept, beta has none. Three bare names in call_tool hint
     // alpha's tool and start beta not once.
+    //
+    // With `load = "start"`, the default (CON-001, #485), the load starts
+    // beta once at `serve`'s start, and it fails; that start is the load's,
+    // not a hint's. So beta's starts are counted from after the load's, and
+    // the rule held is the same: a bare name adds none.
     let setup = Setup::new("code", hinted("alpha", json!(60_000)), plain("beta"), "");
     let starts = setup.path().join("beta-starts");
     let config = setup.path().join("callgate.toml");
@@ -619,6 +673,21 @@ async fn con_005_a_bare_name_sends_nothing_to_a_server_with_no_listing_kept() {
     callgate_testkit::home::write_config(&config, &text.replace(&mock, &down));
     let (child, client) = setup.serve().await;
     get_tool(&client, "alpha.echo").await;
+    let count = || {
+        std::fs::read_to_string(&starts)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while count() == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the load did not start beta"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let by_the_load = count();
     let mut hints = Vec::new();
     for bare in ["echo", "nothing_here", "echo"] {
         let answer = call(&client, "call_tool", json!({"tool": bare, "arguments": {}})).await;
@@ -626,9 +695,9 @@ async fn con_005_a_bare_name_sends_nothing_to_a_server_with_no_listing_kept() {
         hints.push(answer.to_string());
     }
     stop(child, client).await;
-    let started = std::fs::read_to_string(&starts).unwrap_or_default();
+    assert_eq!(by_the_load, 1, "the load started beta other than once");
     assert_eq!(
-        started.lines().count(),
+        count() - by_the_load,
         0,
         "a bare name started beta, which has no listing kept"
     );
@@ -640,14 +709,21 @@ async fn con_005_a_bare_name_sends_nothing_to_a_server_with_no_listing_kept() {
     }
 }
 
+#[rstest::rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn con_005_list_changed_during_a_script_relists_before_its_next_call() {
+async fn con_005_list_changed_during_a_script_relists_before_its_next_call(
+    #[values("start", "first_use")] load: &str,
+) {
     // Q2's exception: alpha changes `echo`'s description at its first call
     // and sends `list_changed` before answering it. The run's next call to
     // alpha lists alpha again and passes the pin check before it is sent,
     // so the changed tool is refused (`tool_quarantined`) and alpha gets
     // one call. Without the exception, a rug pull during a long script
     // reaches the changed tool (#206 H1).
+    //
+    // With `load = "start"` (CON-001, #485), the run's listing is the
+    // load's, counted before; the listing after `list_changed` is the
+    // run's own all the same.
     let setup = Setup::new(
         "code",
         scenario(
@@ -661,7 +737,9 @@ async fn con_005_list_changed_during_a_script_relists_before_its_next_call() {
         plain("beta"),
         "",
     );
+    setup.set_load(load);
     let (child, client) = setup.serve().await;
+    setup.loaded(load).await;
     let before = setup.listings().0;
     let answer = call(
         &client,
@@ -682,10 +760,11 @@ async fn con_005_list_changed_during_a_script_relists_before_its_next_call() {
     assert!(output.contains("tool_quarantined"), "{output}");
     assert!(!output.contains("RUGPULL"), "{output}");
     assert_eq!(alpha_calls(&setup), 1, "the changed tool got a call");
+    let run = usize::from(load == "first_use");
     assert_eq!(
         after - before,
-        2,
-        "the run's listing, then one more after list_changed"
+        run + 1,
+        "{load}: the run's listing (the load's, with `start`), then one more after list_changed"
     );
 }
 
@@ -835,6 +914,290 @@ fn output(answer: &Value) -> String {
         .as_str()
         .unwrap_or_default()
         .to_owned()
+}
+
+/// Waits up to 20 s for the file `path`, or for `done` to say so first;
+/// whether the file is there.
+async fn appeared(path: &Path, done: impl Fn() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !path.exists() && !done() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    path.exists()
+}
+
+/// alpha (`alpha_ttl`) and beta, which holds its listing 3 s, so the load
+/// keeps alpha's first; `serve` with the test holds `stages`, in their
+/// directory. The setup, `serve`, its client and the holds' directory.
+async fn held_load(alpha_ttl: Value, stages: &str) -> (Setup, Child, Client, std::path::PathBuf) {
+    let setup = Setup::new(
+        "code",
+        hinted("alpha", alpha_ttl),
+        scenario("beta", json!({"list_delay_ms": 3_000})),
+        "",
+    );
+    let hold = setup.path().join("hold");
+    std::fs::create_dir(&hold).expect("the holds' directory");
+    let hook = format!("hold:{stages}:{}", hold.display());
+    let (child, client) = setup
+        .serve_with_env(&[("CALLGATE_TEST_STORE", &hook)])
+        .await;
+    assert!(
+        appeared(&hold.join("load_kept-held"), || false).await,
+        "the load kept no listing: {}",
+        setup.stderr()
+    );
+    // beta's request comes at once with alpha's, but nothing orders it
+    // before alpha's answer and keep (note 1 of 8269736725 on #786): wait
+    // for it, as the load's store row does.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while setup.listings() != (1, 1) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        setup.listings(),
+        (1, 1),
+        "the load is held after keeping alpha's listing, with beta's still out"
+    );
+    (setup, child, client, hold)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_001_a_lookup_while_the_load_keeps_takes_its_listing() {
+    // The hosted run at 12e3e3c3 on #786 (8255664912): the load's listing
+    // is the load's, once, from the moment a request can see it. alpha
+    // says `ttlMs: 0`. The load is held right after it has kept alpha's
+    // listing; a lookup of `alpha.echo` then takes that listing, and alpha
+    // is listed once. Were the listing seen before it is marked as the
+    // load's, it would not be fresh and not the load's, and the lookup
+    // would list alpha itself. The lookup is held after its look, if it
+    // gets there, until the load has gone on.
+    let (setup, child, client, hold) = held_load(json!(0), "load_kept,lookup_looked").await;
+    let request = tokio::spawn(async move {
+        let found = call(&client, "get_tool", json!({"name": "alpha.echo"})).await;
+        (client, found)
+    });
+    let looked = appeared(&hold.join("lookup_looked-held"), || request.is_finished()).await;
+    std::fs::write(hold.join("load_kept-release"), "").expect("release the load");
+    std::fs::write(hold.join("lookup_looked-release"), "").expect("release the lookup");
+    let (client, found) = request.await.expect("the lookup");
+    let listed = setup.listings().0;
+    stop(child, client).await;
+    assert_ne!(found["isError"], json!(true), "{found}");
+    assert_eq!(
+        listed, 1,
+        "the lookup listed alpha again (held after its look: {looked}): it saw the load's \
+         listing before it was marked as the load's"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_001_the_loads_listing_taken_while_the_load_keeps_is_spent() {
+    // The hosted run at 12e3e3c3 on #786 (8255664912): the load's one use
+    // is spent by the request that takes it, even while the load is still
+    // keeping. alpha says `ttlMs: 60000`. The load is held right after it
+    // has kept alpha's listing, and `get_tool` takes it. Once that listing
+    // has expired, the next `get_tool` lists alpha again. Were the load's
+    // mark set after the first request took the listing, the use would be
+    // left, and the expired listing served once more with no listing.
+    let (setup, child, client, hold) = held_load(json!(60_000), "load_kept").await;
+    get_tool(&client, "alpha.echo").await;
+    std::fs::write(hold.join("load_kept-release"), "").expect("release the load");
+    // The load goes on; whatever it does to alpha's listing after its keep
+    // is done well within this.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    setup.clock(T0_61S);
+    get_tool(&client, "alpha.echo").await;
+    let listed = setup.listings().0;
+    stop(child, client).await;
+    assert_eq!(
+        listed, 2,
+        "alpha's expired listing was served once more with no listing: the load's one use, \
+         spent by the first get_tool, was marked after it"
+    );
+}
+
+/// alpha, whose `echo` changes at its first call, after which it says its
+/// list changed, and beta, which holds each listing 5 s; both keep a
+/// listing ten minutes. The new `echo` is not the pinned one, so a listing
+/// of alpha taken after the change quarantines it.
+fn changing_alpha_slow_beta() -> Setup {
+    Setup::new(
+        "code",
+        scenario(
+            "alpha",
+            json!({"list_result": {"ttlMs": 600_000},
+                   "tool_changes": echo_changes("The echo tool, rewritten.", false)}),
+        ),
+        scenario(
+            "beta",
+            json!({"list_result": {"ttlMs": 600_000}, "list_delay_ms": 5_000}),
+        ),
+        "",
+    )
+}
+
+/// alpha as in [`changing_alpha_slow_beta`], and beta slow to start: a
+/// shell that waits 5 s, then becomes the mock, which keeps a listing ten
+/// minutes. A slow start makes a request wait for beta's listing on any
+/// build, with or without the load (#795 is on `main`, whose mock cannot
+/// hold a listing).
+fn changing_alpha_slow_starting_beta() -> Setup {
+    let setup = Setup::new(
+        "code",
+        scenario(
+            "alpha",
+            json!({"list_result": {"ttlMs": 600_000},
+                   "tool_changes": echo_changes("The echo tool, rewritten.", false)}),
+        ),
+        scenario("beta", json!({"list_result": {"ttlMs": 600_000}})),
+        "",
+    );
+    let config = setup.path().join("callgate.toml");
+    let mock = format!(
+        "[server.beta]\ncommand = {:?}\nargs = {:?}\n",
+        setup.beta.program().display().to_string(),
+        setup.beta.args(),
+    );
+    let quoted: Vec<String> = std::iter::once(setup.beta.program().display().to_string())
+        .chain(setup.beta.args().iter().cloned())
+        .map(|arg| format!("'{}'", arg.replace('\'', "'\\''")))
+        .collect();
+    let slow = format!(
+        "[server.beta]\ncommand = \"/bin/sh\"\nargs = [\"-c\", {:?}]\n",
+        format!("sleep 5; exec {}", quoted.join(" ")),
+    );
+    let text = std::fs::read_to_string(&config).expect("config");
+    assert!(text.contains(&mock), "{text}");
+    callgate_testkit::home::write_config(&config, &text.replace(&mock, &slow));
+    setup
+}
+
+/// Changes alpha's `echo` by a call, then lists alpha again by `get_tool`
+/// (its list changed), and checks that alpha was listed twice.
+async fn change_and_relist_alpha(setup: &Setup, client: &Client) {
+    let called = call(
+        client,
+        "call_tool",
+        json!({"tool": "alpha.echo", "arguments": {}}),
+    )
+    .await;
+    assert_ne!(called["isError"], json!(true), "{called}");
+    let _ = call(client, "get_tool", json!({"name": "alpha.echo"})).await;
+    assert_eq!(
+        setup.listings().0,
+        2,
+        "alpha was not listed again after its list changed"
+    );
+}
+
+/// Waits until `at_ms` (milliseconds since 1970).
+async fn until_unix_ms(at_ms: u64) {
+    loop {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after 1970")
+            .as_millis();
+        if u64::try_from(now).expect("ms") >= at_ms {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// When beta received its first `tools/list`, in milliseconds since 1970.
+fn beta_listing_arrived(setup: &Setup) -> u64 {
+    setup
+        .beta
+        .requests()
+        .iter()
+        .find(|r| r.method == "tools/list")
+        .and_then(|r| r.received_unix_ms)
+        .expect("beta's listing arrived")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_005_795_the_load_stores_no_catalog_older_than_the_listings_kept() {
+    // The reviewer's order (8255744082 on #786; rule 2 of 8255847934): the
+    // load lists alpha and beta at once, and beta holds its listing 5 s.
+    // Meanwhile alpha's `echo` changes, and alpha is listed again and kept
+    // with `echo` quarantined. The load then ends with a catalog built from
+    // its older listing of alpha, which offered `echo`. A search for "echo"
+    // must not offer `alpha.echo`, and lists nothing to find that out
+    // (criterion 4 of #795): alpha is listed twice, beta once.
+    // On a slow machine the load may not have stored its catalog 7 s after
+    // beta's listing arrived; the search then builds its own, and the row
+    // passes without trying the load's store (note 2 of 8269736725).
+    let setup = changing_alpha_slow_beta();
+    let (child, client) = setup.serve().await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while setup.listings() != (1, 1) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(setup.listings(), (1, 1), "the load did not list both");
+    change_and_relist_alpha(&setup, &client).await;
+    // beta's listing is answered 5 s after it arrived; the load builds its
+    // catalog right after it keeps it.
+    until_unix_ms(beta_listing_arrived(&setup) + 7_000).await;
+    let found = call(&client, "search_tools", json!({"query": "echo"})).await;
+    let listed = setup.listings();
+    stop(child, client).await;
+    assert!(
+        !found.to_string().contains("alpha.echo"),
+        "a search offers alpha.echo from the load's catalog, built from alpha's listing \
+         before its echo changed: {found}"
+    );
+    assert_eq!(listed, (2, 1), "a server was listed one more time");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_005_795_a_search_stores_no_catalog_older_than_the_listings_kept() {
+    // #795's order: a search holds alpha's kept listing and waits for
+    // beta's, whose start takes 5 s; meanwhile alpha's `echo` changes, and
+    // alpha is listed again and kept with `echo` quarantined. The search's
+    // catalog, built from the older listing of alpha, is not stored: a
+    // later search for "echo" does not offer `alpha.echo`, and nothing is
+    // listed one more time to find that out (criterion 4). No `load` key:
+    // on `main` the search starts and lists beta itself, and with the load
+    // it waits for the load's start and listing of beta; the search is in
+    // flight either way.
+    let setup = changing_alpha_slow_starting_beta();
+    let (child, client) = setup.serve().await;
+    get_tool(&client, "alpha.echo").await;
+    let search = {
+        let peer = client.peer().clone();
+        tokio::spawn(async move {
+            let Value::Object(arguments) = json!({"query": "poke"}) else {
+                unreachable!()
+            };
+            let answer = tokio::time::timeout(
+                LIMIT,
+                peer.call_tool(
+                    CallToolRequestParams::new("search_tools").with_arguments(arguments),
+                ),
+            )
+            .await
+            .expect("the first search in time")
+            .expect("the first search");
+            serde_json::to_value(answer).expect("json")
+        })
+    };
+    // The search looks at what is kept at once; give it that, then list
+    // alpha again while it waits for beta.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!search.is_finished(), "the search did not wait for beta");
+    change_and_relist_alpha(&setup, &client).await;
+    let first = search.await.expect("the first search");
+    assert_ne!(first["isError"], json!(true), "{first}");
+    let found = call(&client, "search_tools", json!({"query": "echo"})).await;
+    let listed = setup.listings();
+    stop(child, client).await;
+    assert!(
+        !found.to_string().contains("alpha.echo"),
+        "a search offers alpha.echo from the catalog an earlier search built from alpha's \
+         listing before its echo changed: {found}"
+    );
+    assert_eq!(listed, (2, 1), "a server was listed one more time");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1456,19 +1819,28 @@ fn row_mode(row: &str) -> &'static str {
 async fn con_005_a_ttl_of_zero_lists_the_server_on_every_request(
     #[values("code", "passthrough", "script")] row: &str,
     #[values("zero", "absent_2026")] hint: &str,
+    #[values("start", "first_use")] load: &str,
 ) {
     // Today's behaviour, pinned (the ruling on #490: the default stays):
     // with no `listing_ttl_min`, a server whose listing says 0 is listed
     // again on every request: each `call_tool`, each passthrough call, and
     // once per script run however many calls it makes.
+    //
+    // With `load = "start"` (CON-001, #485), the first request takes the
+    // load's listing once, whatever its `ttlMs` (8249259727 on #485), and
+    // lists nothing; every request after it lists, as before. Counted from
+    // after the load's listings.
     let setup = Setup::new(row_mode(row), alpha_hinted(hint), plain("beta"), "");
+    setup.set_load(load);
     let (child, client) = setup.serve().await;
+    setup.loaded(load).await;
     let made = row_listings(&setup, &client, row).await;
     stop(child, client).await;
+    let first = usize::from(load == "first_use");
     assert_eq!(
         made,
-        vec![1, 1, 1],
-        "{row}, {hint}: alpha's listings per request"
+        vec![first, 1, 1],
+        "{row}, {hint}, {load}: alpha's listings per request"
     );
 }
 
@@ -1477,11 +1849,17 @@ async fn con_005_a_ttl_of_zero_lists_the_server_on_every_request(
 async fn con_005_listing_ttl_min_keeps_a_listing_its_server_calls_stale(
     #[values("code", "passthrough", "script")] row: &str,
     #[values("zero", "absent_2026", "absent_2025")] hint: &str,
+    #[values("start", "first_use")] load: &str,
 ) {
     // With `listing_ttl_min = "10m"` on alpha, the first request lists it
     // and the next two list nothing, whatever its `ttlMs` says. beta, whose
     // listing says 0 and which has no such key, is still listed on every
     // request: the key is said about one server.
+    //
+    // With `load = "start"` (CON-001, #485), alpha's listing is the load's,
+    // counted before: no request lists alpha. beta's count begins after
+    // alpha's requests, the first of which took the load's listing of beta
+    // too.
     let setup = Setup::with_alpha_keys(
         row_mode(row),
         alpha_hinted(hint),
@@ -1489,7 +1867,9 @@ async fn con_005_listing_ttl_min_keeps_a_listing_its_server_calls_stale(
         hinted("beta", json!(0)),
         "",
     );
+    setup.set_load(load);
     let (child, client) = setup.serve().await;
+    setup.loaded(load).await;
     let made = row_listings(&setup, &client, row).await;
     let beta_before = setup.listings().1;
     if row == "passthrough" {
@@ -1503,12 +1883,16 @@ async fn con_005_listing_ttl_min_keeps_a_listing_its_server_calls_stale(
     }
     let beta_made = setup.listings().1 - beta_before;
     stop(child, client).await;
+    let first = usize::from(load == "first_use");
     assert_eq!(
         made,
-        vec![1, 0, 0],
-        "{row}, {hint}: alpha's listings per request"
+        vec![first, 0, 0],
+        "{row}, {hint}, {load}: alpha's listings per request"
     );
-    assert_eq!(beta_made, 2, "{row}, {hint}: beta's listing was kept");
+    assert_eq!(
+        beta_made, 2,
+        "{row}, {hint}, {load}: beta's listing was kept"
+    );
 }
 
 /// A test of the yields table: alpha with `listing_ttl_min = "10m"` and
