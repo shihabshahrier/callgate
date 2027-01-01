@@ -320,6 +320,43 @@ async fn gat_002_815_a_session_has_one_check_over_the_second_count_at_a_time() {
     }
 }
 
+/// Row 8, two askers beside one that waits: a check that waits for its own
+/// session's turn holds no place that another session's could use. With 4
+/// slots, 3 of them for such checks, the two of one session and those of two
+/// others run three at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gat_002_815_a_check_that_waits_for_its_turn_keeps_no_other_session_out() {
+    let (floor, offload) = (Floor::room(), CheckSlots::new(4));
+    let mut calls = Waiting::default();
+    for _ in 0..2 {
+        calls.call(&offload, "a", made(&floor, "long", Size::Long));
+    }
+    // One is past its second count, and the other waits for its turn.
+    calls.until(&floor, |started| started.len() == 3).await;
+    for session in ["b", "c"] {
+        calls.call(&offload, session, made(&floor, "long", Size::Long));
+    }
+    calls
+        .until(&floor, |started| started.len() == 7 && long(started) == 3)
+        .await;
+    floor.open();
+    assert_eq!(calls.all().await, vec![Some(false); 4]);
+}
+
+/// The thread a preview holds is given back: another task that is ready
+/// runs before the preview goes on.
+#[tokio::test]
+async fn gat_002_815_another_task_runs_when_the_thread_is_given_back() {
+    let offload = CheckSlots::new(1);
+    let ran = Arc::new(AtomicBool::new(false));
+    let other = Arc::clone(&ran);
+    let task = tokio::spawn(async move { other.store(true, Ordering::SeqCst) });
+    assert!(!ran.load(Ordering::SeqCst), "one thread, held by this row");
+    offload.give_back().await;
+    assert!(ran.load(Ordering::SeqCst));
+    task.await.expect("the other task");
+}
+
 /// Row 9: a call dropped while its check runs. The check is told, and its
 /// slot is counted until it ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

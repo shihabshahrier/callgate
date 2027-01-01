@@ -922,7 +922,7 @@ pub trait Offload: Send + Sync {
     async fn run(&self, asker: &str, check: Arc<dyn PathCheck>) -> Option<bool>;
 
     /// Gives the async thread back to the host's runtime once, before the
-    /// gate goes on with more work on it.
+    /// gate goes on with more work on it ([`Gate::read_sites`]).
     async fn give_back(&self);
 }
 
@@ -1153,19 +1153,33 @@ impl Gate {
         in_force.policy().preview(&facts, unknowns)
     }
 
-    /// The first step of a plan site's preview (APP-001): the arguments of
-    /// `call` that are not in `unknowns`, read for the paths `in_force`
-    /// protects as [`read_paths`](Self::read_paths) reads a call's.
-    /// Arguments in `unknowns` are not judged for this: the runtime check
-    /// stands for them.
-    pub async fn read_site_paths(
+    /// The first step of the preview of a plan's `sites` (APP-001), each its
+    /// call and what is not known of it: the arguments of the call that are
+    /// known, read for the paths `in_force` protects as
+    /// [`read_paths`](Self::read_paths) reads a call's. Arguments not known
+    /// are not judged for this: the runtime check stands for them. One read
+    /// for each site, in order.
+    pub async fn read_sites(
         &self,
         in_force: &InForce,
-        call: &Call,
-        unknowns: &Unknowns,
+        sites: &[(&Call, &Unknowns)],
         asker: &str,
-    ) -> SitePathsRead {
-        let known = match call.args() {
+    ) -> Vec<SitePathsRead> {
+        let mut reads = Vec::new();
+        for &(call, unknowns) in sites {
+            let known = Arc::new(Self::known_arguments(call, unknowns));
+            let read = self.read_paths(in_force, &known, asker).await;
+            reads.push(SitePathsRead(PathsRead {
+                args: Arc::clone(&call.args),
+                ..read
+            }));
+        }
+        reads
+    }
+
+    /// The arguments of `call`, a plan's site, that are not in `unknowns`.
+    fn known_arguments(call: &Call, unknowns: &Unknowns) -> Value {
+        match call.args() {
             _ if unknowns.every_argument() => Value::Null,
             Value::Object(map) => Value::Object(
                 map.iter()
@@ -1175,12 +1189,7 @@ impl Gate {
             ),
             _ if !unknowns.arguments.is_empty() => Value::Null,
             other => other.clone(),
-        };
-        let read = self.read_paths(in_force, &Arc::new(known), asker).await;
-        SitePathsRead(PathsRead {
-            args: Arc::clone(&call.args),
-            ..read
-        })
+        }
     }
 
     /// A plan site's preview (APP-001): the question [`check`](Self::check)

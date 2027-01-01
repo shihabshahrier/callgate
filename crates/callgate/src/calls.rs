@@ -2953,21 +2953,17 @@ impl Calls {
         )
     }
 
-    /// The arguments of `call`, a plan's site, that are not in `unknowns`,
-    /// read for the paths `in_force` protects: what
-    /// [`preview`](Self::preview) takes, and ended before the taint it is
-    /// previewed with is read (#823).
-    pub(crate) async fn read_site_paths(
+    /// The known arguments of each of `sites`, a plan's, read for the paths
+    /// `in_force` protects: what [`preview`](Self::preview) takes, in order,
+    /// and ended before the taint they are previewed with is read (#823).
+    pub(crate) async fn read_sites(
         &self,
         in_force: &InForce,
-        call: &Call,
-        unknowns: &Unknowns,
+        sites: &[(&Call, &Unknowns)],
         run_id: &str,
-    ) -> SitePathsRead {
+    ) -> Vec<SitePathsRead> {
         let asker = self.asker_of(run_id);
-        self.gate
-            .read_site_paths(in_force, call, unknowns, &asker)
-            .await
+        self.gate.read_sites(in_force, sites, &asker).await
     }
 
     /// The gate's preview of `call` in `run` under `in_force`, with
@@ -8883,6 +8879,20 @@ mod tests {
         }
     }
 
+    /// The bounds checks came with, none of which names a path.
+    #[derive(Default)]
+    struct Bounds(Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl callgate_gate::Offload for Bounds {
+        async fn run(&self, asker: &str, _: Arc<dyn callgate_gate::PathCheck>) -> Option<bool> {
+            lock(&self.0).push(asker.to_owned());
+            Some(false)
+        }
+
+        async fn give_back(&self) {}
+    }
+
     /// Row 8 of #815, whose turn a check waits for. A call is bounded by its
     /// session, whatever conversation it names, and a call of a run that
     /// session started with it. Without a session it is bounded by the
@@ -8890,20 +8900,6 @@ mod tests {
     /// since an id minted for the request is not a name.
     #[tokio::test]
     async fn gat_002_815_a_check_is_bounded_by_whom_its_call_is_of() {
-        /// The bounds checks came with, none of them answered.
-        #[derive(Default)]
-        struct Bounds(Mutex<Vec<String>>);
-
-        #[async_trait::async_trait]
-        impl callgate_gate::Offload for Bounds {
-            async fn run(&self, asker: &str, _: Arc<dyn callgate_gate::PathCheck>) -> Option<bool> {
-                lock(&self.0).push(asker.to_owned());
-                None
-            }
-
-            async fn give_back(&self) {}
-        }
-
         let bounds = Arc::new(Bounds::default());
         let mut calls = calls_over(Arc::new(MemoryStore::new()));
         calls.gate = Gate::new(calls.journal().clone()).offloading(bounds.clone());
@@ -8946,11 +8942,19 @@ mod tests {
                         caller,
                         ..direct_call(&run_id, &tool)
                     };
-                    let _decided = calls
-                        .begin(call, json!({"pad": "x".repeat(2_000_000)}))
-                        .await;
+                    let _decided = calls.begin(call, json!({"pad": "x".repeat(300_000)})).await;
                     let checks = std::mem::take(&mut *lock(&bounds.0));
                     assert_eq!(checks.len(), 1, "{group:?}: {mode}: {checks:?}");
+                    came.extend(checks);
+                    // The preview of a script's site, in the same run.
+                    let site = Call::new("svc.ping", json!({"pad": "x".repeat(300_000)}));
+                    let none = Unknowns::default();
+                    let read = calls
+                        .read_sites(&calls.policy(), &[(&site, &none)], &run_id)
+                        .await;
+                    assert_eq!(read.len(), 1);
+                    let checks = std::mem::take(&mut *lock(&bounds.0));
+                    assert_eq!(checks.len(), 1, "{group:?}: a preview: {checks:?}");
                     came.extend(checks);
                 }
             }
@@ -9361,10 +9365,22 @@ mod tests {
         rules: &[(&str, &str, &str)],
         context: &CallContext,
     ) -> (Calls, Arc<FailsARead>, String, String) {
+        approved_with(rules, context, json!({})).await
+    }
+
+    /// [`approved_under`], the call's arguments `arguments`.
+    async fn approved_with(
+        rules: &[(&str, &str, &str)],
+        context: &CallContext,
+        arguments: Value,
+    ) -> (Calls, Arc<FailsARead>, String, String) {
         let (calls, requests) = asking_calls(rules);
         let run_id = calls.start("direct", context, None).await;
         let tool = ping_tool();
-        let begun = match calls.begin(direct_call(&run_id, &tool), json!({})).await {
+        let begun = match calls
+            .begin(direct_call(&run_id, &tool), arguments.clone())
+            .await
+        {
             Started::Begun(begun) => begun,
             Started::Ended(end) => panic!("ended before its decision: {end:?}"),
         };
@@ -9374,7 +9390,7 @@ mod tests {
         assert_eq!(begun.asking, ["refunds"]);
         let asked = crate::approvals::Asked {
             tool: begun.namespaced.clone(),
-            arguments: json!({}),
+            arguments,
             labels: Vec::new(),
             verdict: "ask".to_owned(),
             rules: ticket.decision().rules.clone(),
@@ -9546,6 +9562,49 @@ mod tests {
             Resolved::Ready(_) => None,
         };
         (ended, decisions_of(&calls, &run_id).await, first)
+    }
+
+    /// #815: a call decided again when its answer is taken, since the policy
+    /// and the protected paths changed, has its arguments read again in the
+    /// turn of whoever it is of, as its first read was.
+    #[tokio::test]
+    async fn gat_002_815_a_read_after_an_approval_waits_for_its_own_askers_turn() {
+        let rules = [("refunds", "true", "ask")];
+        let arguments = json!({"pad": "x".repeat(300_000)});
+        let context =
+            CallContext::new().with_conversation(Conversation::named("chat-7").expect("an id"));
+        let (mut calls, _requests, run_id, request) =
+            approved_with(&rules, &context, arguments.clone()).await;
+        let bounds = Arc::new(Bounds::default());
+        calls.gate = Gate::new(calls.journal().clone())
+            .approvals(true)
+            .offloading(bounds.clone());
+        let protecting = |policy: InForce, file: &str| {
+            let files = [file.to_owned()];
+            policy.protecting(callgate_gate::ProtectedPaths::new(
+                files,
+                [],
+                "/p".to_owned(),
+                None,
+            ))
+        };
+        let second = policy_of(&[("second", "true", "ask")]);
+        calls.put_in_force(protecting(second, "/p/callgate.toml"));
+        let tool = ping_tool();
+        let begun = match calls
+            .begin(resumed_call(&run_id, &tool, &request), arguments)
+            .await
+        {
+            Started::Begun(begun) => begun,
+            Started::Ended(end) => panic!("ended before its decision: {end:?}"),
+        };
+        let first = std::mem::take(&mut *lock(&bounds.0));
+        assert_eq!(first, [calls.asker_of(&run_id)], "at its decision");
+        calls.put_in_force(protecting(policy_of(&rules), "/p/other.toml"));
+        let _resolved = calls.resolve(*begun, None).await;
+        let again = std::mem::take(&mut *lock(&bounds.0));
+        assert_eq!(again, first, "when its answer is taken");
+        assert_ne!(first, [""], "the conversation it names bounds it");
     }
 
     /// GAT-009 (finding 7 of the read 8233240177; the ruling 8233327618): an

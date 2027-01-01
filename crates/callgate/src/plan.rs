@@ -430,8 +430,6 @@ pub(crate) async fn analyze(
                 });
             }
         }
-        // Its known arguments, read for protected paths before any taint
-        // is read below (#823).
         let mut labels: Vec<String> = uses.iter().map(|used| used.label.clone()).collect();
         labels.sort();
         labels.dedup();
@@ -446,19 +444,22 @@ pub(crate) async fn analyze(
             run_calls: true,
             run_taint: Vec::new(),
         };
-        let paths = calls
-            .read_site_paths(&in_force, &call, &unknowns, run_id)
-            .await;
         labelled.push(Labelled {
             site,
             tool: name,
             labels,
             call,
             unknowns,
-            paths,
             tool_hash,
         });
     }
+    // Their known arguments, read for protected paths before any taint is
+    // read below (#823).
+    let sites: Vec<(&Call, &Unknowns)> = labelled
+        .iter()
+        .map(|site| (&site.call, &site.unknowns))
+        .collect();
+    let reads = calls.read_sites(&in_force, &sites, run_id).await;
     // The run's taint now, and the labels the script's own calls may add
     // to it. Every source site counts as run before every sink site, so a
     // site is decided with all of them. But the analysis does not know the
@@ -490,9 +491,9 @@ pub(crate) async fn analyze(
     };
     // Pass 2: each site, decided with that taint.
     let mut decided = Vec::with_capacity(labelled.len());
-    for labelled in labelled {
+    for (labelled, paths) in labelled.into_iter().zip(&reads) {
         let taints = (&taint, &added[..], &conversation[..]);
-        decided.push(decide(calls, &in_force, run_id, taints, labelled));
+        decided.push(decide(calls, &in_force, run_id, taints, labelled, paths));
     }
     decided.sort_by_key(|d| (d.site.line, d.site.column));
     let policy_hash = in_force.hash().to_string();
@@ -566,8 +567,7 @@ fn position_names(site: &Site, table: Option<&Vec<String>>) -> Vec<Option<String
         .collect()
 }
 
-/// One site with its labels and the read of its known arguments for
-/// protected paths, before any taint is read.
+/// One site with its labels, before any taint is read.
 struct Labelled {
     site: Site,
     tool: String,
@@ -576,7 +576,6 @@ struct Labelled {
     call: Call,
     /// What is not known of it before it runs.
     unknowns: Unknowns,
-    paths: SitePathsRead,
     /// Its tool's pinned definition hash.
     tool_hash: String,
 }
@@ -590,6 +589,7 @@ fn decide(
     run_id: &str,
     (taint, added, conversation): (&BTreeSet<String>, &[String], &[String]),
     labelled: Labelled,
+    paths: &SitePathsRead,
 ) -> Decision {
     let Labelled {
         site,
@@ -597,7 +597,6 @@ fn decide(
         labels,
         call,
         mut unknowns,
-        paths,
         tool_hash,
     } = labelled;
     let arguments = call.args().clone();
@@ -605,7 +604,7 @@ fn decide(
         .taint(taint.iter().cloned())
         .conversation_taint(conversation.iter().cloned());
     let dynamic = site.dynamic_keys();
-    let mut previewed = calls.preview(in_force, &call, &paths, &run, &unknowns);
+    let mut previewed = calls.preview(in_force, &call, paths, &run, &unknowns);
     // A certain deny on the simulated taint is certain only if it is one
     // without the labels the script's own calls may add: else it is
     // decided when it runs (finding 4 of the review of #288).
@@ -615,7 +614,7 @@ fn decide(
         && !added.is_empty()
     {
         unknowns.run_taint = added.to_vec();
-        if let Previewed::Policy(known) = calls.preview(in_force, &call, &paths, &run, &unknowns) {
+        if let Previewed::Policy(known) = calls.preview(in_force, &call, paths, &run, &unknowns) {
             if known.evaluation.verdict != Verdict::Deny || known.depends {
                 preview.depends = true;
             } else {

@@ -21,18 +21,54 @@ use crate::{ArgumentCheck, PathCheck as _};
 /// Every pass, by its number.
 const NAMES: [Pass; PASSES] = [
     Pass::Text,
+    Pass::Items,
+    Pass::Key,
     Pass::Word,
-    Pass::Decode,
-    Pass::Form,
+    Pass::Marks,
+    Pass::Found,
+    Pass::MarkedWord,
+    Pass::WordMarks,
+    Pass::Dropped,
+    Pass::Percent,
+    Pass::Json,
+    Pass::Reading,
+    Pass::Controls,
+    Pass::Fold,
+    Pass::FoldMade,
+    Pass::FoldLower,
+    Pass::Lower,
+    Pass::Slashed,
+    Pass::Collapsed,
+    Pass::Case,
     Pass::Skeleton,
+    Pass::SkeletonMade,
     Pass::Name,
     Pass::Link,
-    Pass::Token,
-    Pass::Base,
-    Pass::Resolve,
+    Pass::HeldLink,
+    Pass::LinkWords,
+    Pass::LinkMarks,
+    Pass::LinkCut,
+    Pass::LinkToken,
+    Pass::EveryToken,
+    Pass::Below,
+    Pass::LinkBase,
+    Pass::LinkPath,
+    Pass::Slashes,
+    Pass::Lexical,
+    Pass::Url,
+    Pass::UrlParts,
+    Pass::DirName,
+    Pass::Escape,
+    Pass::DirPath,
     Pass::Walk,
+    Pass::WalkParts,
+    Pass::WalkDir,
+    Pass::DirCuts,
+    Pass::DirToken,
     Pass::Source,
-    Pass::Dir,
+    Pass::SourceForm,
+    Pass::DirBase,
+    Pass::Under,
 ];
 
 /// `/` and a path of `len` bytes in names of 50.
@@ -104,6 +140,11 @@ fn strings() -> Vec<String> {
         .map(|text| text.repeat(16))
         .collect();
     strings.extend(repeated);
+    // Forms longer than their text, and letters whose lower case depends on
+    // those around them, each under several setups.
+    for text in ["\u{bd}", "\u{bd} A", "\u{3a3}", "\u{391}\u{3a3}\u{301} "] {
+        strings.extend([20, 21, 22, 23, 24, 25, 26].map(|times| text.repeat(times)));
+    }
     strings
 }
 
@@ -160,15 +201,17 @@ fn gat_002_815_a_check_that_stops_has_no_answer() {
     });
 }
 
-/// Row 3: every pass adds at least a unit for each byte it reads, a path
-/// its base and its token together. The bytes are recorded where they are
-/// read, apart from the units.
+/// Row 3: every step adds at least a unit for each byte it reads, a path
+/// its base and its token together. Each step that adds units is a pass of
+/// its own, so none is covered by another's. The bytes are recorded where
+/// they are read, apart from the units.
 #[test]
 fn gat_002_815_every_pass_adds_what_it_reads() {
     let every = std::cell::Cell::new([0; PASSES]);
     over_the_strings(|paths, args| {
         taken();
-        let (done, _) = whole(paths, args);
+        // In an object and an array, whose entries are counted too.
+        let (done, _) = whole(paths, &json!({"text": [args]}));
         let (read, added) = taken();
         let mut all = every.get();
         for (sum, bytes) in all.iter_mut().zip(read) {
@@ -194,6 +237,89 @@ fn gat_002_815_every_pass_adds_what_it_reads() {
         .filter(|&&pass| every.get()[pass as usize] == 0)
         .collect();
     assert!(unread.is_empty(), "no string reached {unread:?}");
+}
+
+/// A step that lower-cases text outside ASCII goes character by character,
+/// as NFKC does, and adds the same 8 units a byte; over the normalized form
+/// it is that form's bytes.
+#[test]
+fn gat_002_815_lower_casing_adds_what_it_takes() {
+    let (_, paths) = setups().swap_remove(0);
+    for text in [
+        "\u{c9}",
+        "\u{3a3}",
+        "\u{391}\u{3a3}\u{301} ",
+        "\u{bd}\u{c9}",
+    ] {
+        taken();
+        let (_, named) = whole(&paths, &json!(text.repeat(100)));
+        assert!(!named, "{text:?}");
+        let (read, added) = taken();
+        for pass in [Pass::Lower, Pass::FoldLower] {
+            let (read, added) = (read[pass as usize], added[pass as usize]);
+            assert!(read > 0, "{text:?}: {pass:?} read nothing");
+            assert!(
+                added >= 8 * read,
+                "{text:?}: {pass:?} read {read} bytes for {added} units"
+            );
+        }
+    }
+}
+
+/// A preview reads a script's sites one after another. Together they hold
+/// the thread for one first count, not for one each: then it is given back,
+/// once, and the site that did not fit is read from its start. None of these
+/// takes a slot, since each ends under a count of its own.
+#[cfg(test)]
+#[tokio::test]
+async fn gat_002_815_a_previews_sites_hold_the_thread_for_one_count() {
+    /// The units added before each time the thread is given back, by a host
+    /// with no slot to give.
+    #[derive(Default)]
+    struct Held(std::sync::Mutex<Vec<u64>>);
+
+    impl Held {
+        fn note(&self) {
+            let units = taken().1.iter().sum();
+            self.0.lock().expect("the units").push(units);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::Offload for Held {
+        async fn run(&self, _: &str, _: Arc<dyn crate::PathCheck>) -> Option<bool> {
+            panic!("a site under the first count took a slot");
+        }
+
+        async fn give_back(&self) {
+            self.note();
+        }
+    }
+
+    let (_, paths) = setups().swap_remove(0);
+    let text = json!({"text": "abc def ".repeat(500)});
+    let (one, _) = whole(&paths, &text);
+    assert!(one * 2 < FIRST_COUNT, "{one} units a site");
+    let policy = callgate_policy::Policy::new(Vec::new()).expect("a policy");
+    let in_force = crate::InForce::of(policy).protecting(paths);
+    let held = Arc::new(Held::default());
+    let gate = crate::Gate::new(Arc::new(crate::MemoryDecisionLog::new())).offloading(held.clone());
+    let site = crate::Call::new("svc.ping", text);
+    let unknowns = crate::Unknowns::default();
+    let many = usize::try_from(3 * FIRST_COUNT / one).expect("a small number");
+    taken();
+    let read = gate
+        .read_sites(&in_force, &vec![(&site, &unknowns); many], "")
+        .await;
+    held.note();
+    assert_eq!(read.len(), many);
+    let held = held.0.lock().expect("the units");
+    assert!(
+        held.iter().all(|units| *units <= FIRST_COUNT),
+        "units each time the thread was held: {held:?}"
+    );
+    // Nor is it given back for every site.
+    assert!(held.len() <= 5, "{held:?} for {many} sites");
 }
 
 /// Row 4: a check that stopped read no more bytes than its count.
