@@ -77,7 +77,7 @@ pub enum ReviewError {
     /// The store's format is newer than this callgate reads (#531).
     StoreNewer(String),
     /// Another process held the store's write lock for longer than this
-    /// command waits (#638; `store_busy`). Nothing was changed.
+    /// command waits (#638; `store_busy`). Nothing in it was changed.
     StoreBusy(String),
     /// No pending tool, and no pinned one, has that name.
     NoSuchTool(String),

@@ -12,7 +12,7 @@ pub(crate) const IO_ERROR: &str = "io_error";
 /// Shared: the store's format is newer than this callgate reads (#531).
 pub(crate) const STORE_NEWER: &str = "store_newer";
 /// Shared: another process held the store's write lock for longer than the
-/// command waits, and nothing was changed (#638).
+/// command waits, and nothing in it was changed (#638).
 pub(crate) const STORE_BUSY: &str = "store_busy";
 /// Shared: Ctrl-C or SIGTERM stopped the command, which cleaned up first
 /// (`doctor`; `serve` exits 0 on them).

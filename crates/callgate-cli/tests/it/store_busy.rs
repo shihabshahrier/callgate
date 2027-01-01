@@ -1,8 +1,8 @@
 //! #638 (APP-006): a command that writes the store while another process
 //! holds its write lock for longer than the store waits is answered
-//! `store_busy`, exit status 1: the store was busy, nothing was changed, and
-//! the same command can be run again. It is not `io_error`, which reads like
-//! a broken disk.
+//! `store_busy`, exit status 1: the store was busy, nothing in it was
+//! changed, and the same command can be run again. It is not `io_error`,
+//! which reads like a broken disk.
 //!
 //! The other process is a connection of the test's that began a write and
 //! does not end it, as a `serve` suspended in the middle of one. Each command
@@ -90,7 +90,7 @@ fn not_busy(run: &Run, json: bool) -> Option<String> {
     };
     let says = [
         "the store was busy",
-        "Nothing was changed",
+        "Nothing in it was changed",
         "run the same command again",
     ]
     .iter()
@@ -177,7 +177,7 @@ async fn app_006_each_command_that_writes_the_store_says_it_was_busy() {
     assert!(
         refused.is_some_and(|line| line["message"]
             .as_str()
-            .is_some_and(|text| text.contains("Nothing was changed"))),
+            .is_some_and(|text| text.contains("Nothing in it was changed"))),
         "watch: {}{}",
         watched.stdout,
         watched.stderr

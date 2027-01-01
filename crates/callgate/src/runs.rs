@@ -65,7 +65,8 @@ pub(crate) fn store_failure(
         (
             "store_busy",
             "the store was busy: another process, such as `callgate serve`, was writing to it \
-             for longer than this command waits. Nothing was changed: run the same command again"
+             for longer than this command waits. Nothing in it was changed: run the same command \
+             again"
                 .to_owned(),
         )
     } else {
