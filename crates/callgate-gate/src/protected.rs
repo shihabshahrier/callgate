@@ -594,8 +594,8 @@ impl ProtectedPaths {
         // word's is a part of the text's, which rule 3 has read.
         let ascii = text.is_ascii();
         if ascii
-            && !text
-                .contains(|c: char| c == '%' || c == '\\' || (c.is_control() && !c.is_whitespace()))
+            && !text.contains(|c: char| c == '\\' || (c.is_control() && !c.is_whitespace()))
+            && !self.may_decode(text)
         {
             // Every word is simple: those with a mark are the words around
             // each mark found in the text, none with whitespace.
@@ -651,7 +651,9 @@ impl ProtectedPaths {
             marks.iter().any(|mark| lower.contains(mark))
         };
         words(text, units, |word| {
-            !simple(word) || holds_a_mark(word) || (!ascii && self.contains_a_name(word, units))
+            !self.simple(word)
+                || holds_a_mark(word)
+                || (!ascii && self.contains_a_name(word, units))
         })
         .any(|word| self.word_names(word, units))
     }
@@ -660,6 +662,18 @@ impl ProtectedPaths {
     fn word_names(&self, word: &str, units: &Units<'_>) -> bool {
         count(Work::Word, word.len());
         self.names_as_one(word, units)
+    }
+
+    /// Whether `word` is simple (#814, E3): ASCII, with no `\`, control
+    /// character or `%` that may decode, so its only reading and form is
+    /// itself, lower-cased for rule 5. A `%` that decodes to nothing, as in
+    /// a format or a remainder, leaves it so (#822, P3), unless a base holds a
+    /// `%`; that decides for the home only, since rule 4 then reads every word
+    /// for the working directory.
+    fn simple(&self, word: &str) -> bool {
+        word.is_ascii()
+            && !word.contains(|c: char| c == '\\' || c.is_control())
+            && !self.may_decode(word)
     }
 
     /// What a simple word must hold, lower-cased, to be read alone (#814,
@@ -1530,12 +1544,6 @@ fn words<'a>(
             read(Pass::Word, word.len());
             keep(word) && seen.insert(*word)
         })
-}
-
-/// Whether `word` is simple (#814, E3): ASCII, with no `%`, `\` or control
-/// character, so its only reading and form is itself, lower-cased for rule 5.
-fn simple(word: &str) -> bool {
-    word.is_ascii() && !word.contains(|c: char| c == '%' || c == '\\' || c.is_control())
 }
 
 /// `text` and its decoded forms (rule 1): lossy percent-decoding and
