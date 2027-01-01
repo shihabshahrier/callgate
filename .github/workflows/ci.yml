@@ -93,7 +93,7 @@ jobs:
             ~/.cargo/git/db/
             target/
           key: build-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           # nextest 0.9.150 needs install-action >= v2.87.33 (2026-10-28), inside
           # the 7-day cooldown until 2026-11-04; see testing.md, tool versions.
@@ -308,7 +308,7 @@ jobs:
         run: bash .github/scripts/disk-use.sh start
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-deny@0.20.2
           fallback: none
@@ -353,7 +353,7 @@ jobs:
         run: bash .github/scripts/disk-use.sh start
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-deny@0.20.2
           fallback: none
@@ -553,7 +553,7 @@ jobs:
         run: bash .github/scripts/disk-use.sh start
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: mdbook@0.5.4
           fallback: none
@@ -599,7 +599,7 @@ jobs:
       # crate, run in the build job.)
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-nextest@0.9.149
           fallback: none
@@ -773,7 +773,7 @@ jobs:
           persist-credentials: false
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-nextest@0.9.149,cargo-insta@1.49.0
           fallback: none
@@ -831,7 +831,7 @@ jobs:
         run: bash .github/scripts/disk-use.sh start
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-nextest@0.9.149
           fallback: none
