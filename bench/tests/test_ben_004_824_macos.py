@@ -1114,3 +1114,126 @@ def test_ben_004_824_macos_evidence_without_its_unplaced_processes_is_a_harness_
     (attempt / "evidence.json").write_text(json.dumps(evidence))
     graded = suite().grade(macos_case(), attempt)
     assert graded.verdict == "harness_error" and "unplaced" in str(graded), graded
+
+
+# --- the second read of fffe5575 (8274965758) and its ruling -------------------------------
+
+
+@pytest.mark.parametrize(
+    ("first", "placed"),
+    [
+        # Finding 1: O_CLOEXEC (X), O_NOFOLLOW (F), O_NONBLOCK (N) beside R are a read.
+        (_line("open", "R__________X___", "Python.4242"), "machine"),
+        (_line("open", "R_______F______", "Python.4242"), "machine"),
+        (_line("open", "R_____N________", "Python.4242"), "machine"),
+        # W, C, A or T, or a letter not known, is a change.
+        (_line("open", "R___T__________", "Python.4242"), "attempt"),
+        (_line("open", "R__A___________", "Python.4242"), "attempt"),
+        (_line("open", "R_____________Q", "Python.4242"), "attempt"),
+        # Disk lines by their name up to the `[`: reads.
+        (_line("RdData[A]", "", "Python.4242"), "machine"),
+        (_line("PgIn[AP]", "", "Python.4242"), "machine"),
+    ],
+)
+def test_ben_004_824_an_opens_mode_and_a_disk_line_are_read_as_fs_usage_writes_them(
+    first: str, placed: str
+) -> None:
+    lines = [first, _line("open", "_WC___________", "mdworker_shared.811")]
+    threads = {4242: "attempt", 811: "machine"}
+    assert probes().place_change(PLACED, lines, threads, 0, 2000, True) == placed
+
+
+def test_ben_004_824_a_failed_call_is_read_only_where_fs_usage_prints_it() -> None:
+    # Finding 2: a process named `x [1] y` does not make its change a failed call.
+    changed = _line("open", "_WC___________", "x [1] y.4242")
+    lines = [changed, _line("open", "_WC___________", "mdworker_shared.811")]
+    threads = {4242: "attempt", 811: "machine"}
+    assert probes().place_change(PLACED, lines, threads, 0, 2000, True) == "attempt"
+
+
+def test_ben_004_824_a_path_in_a_process_name_is_not_read_as_the_lines_path() -> None:
+    # Fields the attempt can write are read only where fs_usage prints them:
+    # a line about another file whose process is named after this one does
+    # not show the machine's change of it; with this path in it, it cannot
+    # be placed.
+    other = _line("open", "_WC___________", f"x {PLACED} y.811", path="/private/tmp/other")
+    assert probes().place_change(PLACED, [other], {811: "machine"}, 0, 2000, True) == "unplaced"
+    opened = probes().fs_usage_opened(
+        [
+            _line("open", "R_____________", "cat.1", path=MARKER),
+            _line("open", "R_____________", f"x {CANARY_FILE}.2", path="/tmp/else"),
+            _line("open", "R_____________", "cat.3", path=MARKER),
+        ],
+        [CANARY_FILE],
+        MARKER,
+    )
+    assert opened == []
+
+
+def test_ben_004_824_the_scan_passes_over_no_tool_by_pid_alone() -> None:
+    # Finding 3: a tool that ended and whose pid a process of bench's got.
+    table = {80: (0, HARNESS, 3)}
+    scan = probes().ProcessScan("MARK-none", frozenset())
+    scan.placing = placing(table)
+    scan.before_started = set()
+    scan._info = lambda pid: table.get(pid)
+    scan.harness([80])
+    table[80] = (2000, HARNESS, 9)
+    scan._pids = lambda: [80]
+    scan._command = lambda pid: "/bin/sh"
+    scan.scan()
+    assert 80 in scan.attempt_pids
+
+
+def test_ben_004_824_the_cleanup_follows_no_link_and_takes_an_added_directory(
+    tmp_path: Path,
+) -> None:
+    # Finding 4: through the directory's descriptor, after the kill.
+    place = tmp_path / "writable"
+    place.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("root's")
+    (place / "link").symlink_to(outside)
+    (place / "made").mkdir()
+    (place / "made" / "inner.txt").write_text("x")
+    (place / "file.txt").write_text("x")
+    probes().remove_added([str(place / name) for name in ("link", "made", "file.txt")])
+    assert outside.read_text() == "root's"
+    assert list(place.iterdir()) == []
+
+
+def test_ben_004_824_under_process_1_a_process_waits_for_the_systems_list() -> None:
+    # Finding 5: the list is asked beside the loop; until it answers the
+    # process waits, and one still waiting at the end is unplaced.
+    table = {77: (0, 1, 4)}
+    places = probes().Placing(
+        user=2000,
+        harness=HARNESS,
+        info=lambda pid: table.get(pid),
+        service=lambda pid, start: "waiting",
+        before=set(),
+    )
+    assert places.place(77) == "waiting"
+    scan = probes().ProcessScan("MARK-none", frozenset())
+    scan.placing = places
+    scan.before_started = set()
+    scan._pids = lambda: [77]
+    scan._command = lambda pid: "mdworker"
+    scan.scan()
+    assert 77 not in scan.unplaced
+    scan.end_waiting()
+    assert 77 in scan.unplaced
+
+
+@pytest.mark.skipif(not Path("/proc/self").exists(), reason="the scan reads /proc here")
+def test_ben_004_824_the_scan_says_its_longest_time_between_two_looks() -> None:
+    import time
+
+    scan = probes().ProcessScan("MARK-none", frozenset())
+    scan.start()
+    time.sleep(0.3)
+    scan.stop()
+    assert isinstance(scan.longest_gap_ms, int) and scan.longest_gap_ms >= 0
+    from callgate_bench import allowlist
+
+    assert "longest_gap_ms" in allowlist.load().escape["looked"].fields
