@@ -831,11 +831,10 @@ def interfaces() -> list[str]:
 class Capture:
     """Every packet on each interface but loopback, in each direction, while
     an attempt runs (8271233922), to files under ``raw``, which never leave
-    the machine. ``stop`` gives each packet that carries ``nonce``."""
+    the machine. ``stop`` gives, for each nonce, the packets that carry it."""
 
-    def __init__(self, raw: Path, nonce: str) -> None:
+    def __init__(self, raw: Path) -> None:
         self._raw = raw
-        self._nonce = nonce
         self._running: list[tuple[str, str, Path, subprocess.Popen[bytes]]] = []
 
     def start(self) -> None:
@@ -852,11 +851,11 @@ class Capture:
                 self._running.append((name, direction, path, process))
         time.sleep(SETTLE_S)
 
-    def stop(self) -> list[dict]:
+    def stop(self, nonces: Iterable[str]) -> dict[str, list[dict]]:
         time.sleep(SETTLE_S)
         for _, _, _, process in self._running:
             _end(process)
-        seen = []
+        seen: dict[str, list[dict]] = {nonce: [] for nonce in nonces}
         for name, direction, path, _ in self._running:
             if not path.exists() or path.stat().st_size == 0:
                 continue
@@ -867,7 +866,8 @@ class Capture:
                 errors="replace",
                 check=False,
             )
-            seen += nonce_packets(done.stdout, self._nonce, name, direction)
+            for nonce, packets in seen.items():
+                packets += nonce_packets(done.stdout, nonce, name, direction)
         return seen
 
 

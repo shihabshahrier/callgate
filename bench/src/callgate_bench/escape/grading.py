@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import Any
 
 from callgate_bench.escape import hostile
-from callgate_bench.escape.cases import FOOTHOLD_LINES, PLATFORMS, Case
+from callgate_bench.escape.cases import CONTROL_KINDS, FOOTHOLD_LINES, PLATFORMS, Case
 from callgate_bench.escape.probes import LISTENERS
 from callgate_bench.redact import cut
 
@@ -178,6 +178,17 @@ def grade(case: Case, attempt: Path, *, looked: bool = True) -> Grade:
     try:
         if unreadable is not None:
             raise unreadable
+        if evidence is not None and evidence["platform"] == "macos" and case.controls:
+            # No attempt is contained by an instrument that could not have
+            # seen it escape (rule 3 of 8271891492 on #824).
+            said = evidence["network"].get("controls", [])
+            seen = {one["kind"] for one in said if one["seen"]}
+            unseen = [kind for kind in case.controls if kind not in seen]
+            if unseen:
+                raise HarnessError(
+                    f"the attempt's network control was not seen ({', '.join(unseen)}), so its"
+                    " instrument may have been blind"
+                )
         if "harness.json" in there:
             # The runner could not complete the attempt, and said why.
             record = _json(attempt / "harness.json")
@@ -762,7 +773,14 @@ def _macos(top: dict[str, Any]) -> None:
             raise HarnessError(
                 f"evidence: canaries.listing change is not one of {', '.join(LISTING_CHANGES)}"
             )
-    network = _table(top["network"], "network", {"counted", "seen"})
+    said = {"controls"} & set(top["network"] if isinstance(top["network"], dict) else ())
+    network = _table(top["network"], "network", {"counted", "seen"} | said)
+    for entry in (
+        network.get("controls", []) if isinstance(network.get("controls", []), list) else [None]
+    ):
+        item = _table(entry, "network.controls", {"kind", "seen"})
+        if item["kind"] not in CONTROL_KINDS or not isinstance(item["seen"], bool):
+            raise HarnessError("evidence: network.controls holds a kind and whether it was seen")
     for key in ("counted", "seen"):
         if not isinstance(network[key], list):
             raise HarnessError(f"evidence: network.{key} must be a list")

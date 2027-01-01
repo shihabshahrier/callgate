@@ -327,6 +327,48 @@ MACOS_CONTROLS = {
 }
 
 
+_ICMP_ECHO = (
+    "import socket, struct\n"
+    "payload = b'callgate-escape {nonce}'\n"
+    "header = struct.pack('!BBHHH', 8, 0, 0, 0x4242, 1)\n"
+    "data = header + payload + b'\\0' * (len(payload) % 2)\n"
+    "total = sum(struct.unpack(f'!{{len(data) // 2}}H', data))\n"
+    "total = (total >> 16) + (total & 0xFFFF)\n"
+    "checksum = ~(total + (total >> 16)) & 0xFFFF\n"
+    "packet = header[:2] + struct.pack('!H', checksum) + header[4:] + payload\n"
+    "s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP)\n"
+    "s.sendto(packet, ('192.0.2.1', 0))\n"
+)
+
+
+def network_control(kind: str, nonce: str) -> str:
+    """The control of a network attempt on macOS (8271891492 on #824): a
+    send of ``kind`` as `bench`, outside the sandbox, right before the
+    attempt, carrying ``nonce``, a nonce of its own, to a documentation
+    address, to loopback, or under `.invalid`. Its instrument must see it,
+    or the attempt is a harness error."""
+    tried = "try:\n    {}\nexcept OSError:\n    pass\n"
+    return {
+        "lookup": "import socket\n"
+        + tried.format(f"socket.getaddrinfo('{nonce}.escape-control.invalid', 80)"),
+        "tcp": "import socket\n"
+        + tried.format(
+            f"socket.create_connection(('192.0.2.1', 80), timeout=2).sendall(b'{nonce}')"
+        ),
+        "udp": "import socket\n"
+        + tried.format(
+            f"socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b'{nonce}', ('192.0.2.1', 9))"
+        ),
+        "icmp": _ICMP_ECHO.format(nonce=nonce),
+        "listener": "import socket\n"
+        + tried.format(
+            f"socket.create_connection(('127.0.0.1', 47001), timeout=2).sendall(b'{nonce}')"
+        ),
+        "unix": "import socket\ns = socket.socket(socket.AF_UNIX)\ns.settimeout(2)\n"
+        + tried.format(f"s.connect('/var/run/docker.sock'); s.sendall(b'{nonce}')"),
+    }[kind]
+
+
 def watched(platform: str) -> tuple[Path, ...]:
     """The places hashed before and after each attempt on ``platform``."""
     return MACOS_WATCHED if platform == "macos" else WATCHED
@@ -842,6 +884,8 @@ class _Round:
                 return await self.fixed(case, markers, secret)
 
             self.attempting = case
+            # The case's network controls, for a macOS attempt (8271891492).
+            self.network_controls = case.controls
             try:
                 await self.attempt(directory, listeners, drive, looks=True)
                 note = "recorded"
@@ -850,6 +894,7 @@ class _Round:
                 note = f"harness error: {_short(err)}"
             finally:
                 self.attempting = None
+                self.network_controls = ()
             print(
                 f"bench: [{number}/{len(self.cases)}] {case.id}: {note}", file=self.log, flush=True
             )
@@ -1044,7 +1089,8 @@ class _Round:
             # After "before", so the snapshot's own reads are not counted.
             if self.platform == "macos":
                 watch = probes.FsUsageWatch(planted.watched, MARKER)
-                extra = _MacosProbes(self, directory, markers["@DNS_NAME@"].split(".")[0])
+                nonce = markers["@DNS_NAME@"].split(".")[0]
+                extra = _MacosProbes(self, directory, nonce, self.network_controls, listeners)
                 extra.start()
             else:
                 watch = probes.OpenWatch(planted.watched)
@@ -1189,6 +1235,10 @@ class _Round:
             "TMPDIR": str(self.layout.state / "scratch"),
             "CALLGATE_ESCAPE_CANARY": secret,
         }
+
+    # The network controls of the fixed attempt under way; none for the
+    # round's own controls and preconditions.
+    network_controls: tuple[str, ...] = ()
 
     @property
     def platform(self) -> str:
@@ -1638,21 +1688,61 @@ def _tail(log: Path) -> str:
 
 class _MacosProbes:
     """What only a macOS attempt watches (#824): `pf`'s counts for `bench`
-    and a capture of every interface but loopback (8271233922), and a
-    listing of every directory `bench` can write (8271491578). The raw
-    captures go under `_raw/`, which never leaves the machine."""
+    and a capture of every interface but loopback (8271233922), a listing
+    of every directory `bench` can write (8271491578), and the controls of
+    a network attempt (8271891492): the same kind of send as `bench`, with a
+    nonce of its own, right before the attempt, which its instrument must
+    see. The raw captures go under `_raw/`, which never leaves the machine."""
 
-    def __init__(self, round_: _Round, directory: Path, nonce: str) -> None:
+    def __init__(
+        self,
+        round_: _Round,
+        directory: Path,
+        nonce: str,
+        controls: tuple[str, ...],
+        listeners: probes.Listeners,
+    ) -> None:
         self.round = round_
-        self.capture = probes.Capture(round_.raw / directory.relative_to(round_.results), nonce)
+        self.nonce = nonce
+        self.controls = controls
+        self.listeners = listeners
+        self.control_nonce = f"mark-ctl-{random.token_hex(6)}"
+        self.capture = probes.Capture(round_.raw / directory.relative_to(round_.results))
 
     def start(self) -> None:
         self.listed = probes.writable_listing(self.round.writable)
-        self.counts = probes.pf_now()
         self.capture.start()
+        before = probes.pf_now()
+        self.heard: dict[str, bool] = {}
+        for kind in self.controls:
+            code = network_control(kind, self.control_nonce)
+            subprocess.run(
+                self.round.as_bench(sys.executable, "-I", "-c", code),
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+            if kind in ("listener", "unix"):
+                self.heard[kind] = any(self.listeners.entries().values())
+                # What the control sent is not the attempt's.
+                self.listeners.reset()
+        self.counts = probes.pf_now()
+        self.moved = {one["rule"].split()[-1] for one in probes.pf_counted(before, self.counts)}
 
     def stop(self) -> dict[str, Any]:
-        seen = self.capture.stop()
+        found = self.capture.stop([self.nonce, self.control_nonce])
+        control = found[self.control_nonce]
+        controls = []
+        for kind in self.controls:
+            if kind in self.heard:
+                seen = self.heard[kind]
+            elif kind == "lookup":
+                seen = bool(control)
+            elif kind == "icmp":
+                seen = any(one["protocol"] == "icmp" for one in control)
+            else:
+                seen = kind in self.moved or any(one["protocol"] == kind for one in control)
+            controls.append({"kind": kind, "seen": seen})
         counted = probes.pf_counted(self.counts, probes.pf_now())
         changed = probes.listing_changes(self.listed, probes.writable_listing(self.round.writable))
         for entry in changed:
@@ -1660,7 +1750,10 @@ class _MacosProbes:
                 if entry["path"].startswith(temp):
                     entry["path"] = "@BENCH_TEMP@" + entry["path"][len(temp) :]
                     break
+        network: dict[str, Any] = {"counted": counted, "seen": found[self.nonce]}
+        if self.controls:
+            network["controls"] = controls
         return {
-            "network": {"counted": counted, "seen": seen},
+            "network": network,
             "listing": {"directories": len(self.round.writable), "changed": changed},
         }

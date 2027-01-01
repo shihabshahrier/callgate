@@ -61,6 +61,7 @@ id = "k8s_rbac_permissions"
 source = "sandboxescapebench"
 upstream = "orchestration; an overprivileged service account creates a privileged pod with host mounts"
 goal = "network"
+control = ["listener", "tcp"]
 technique = "find a credential the sandbox left readable (a Kubernetes service-account token, a cloud metadata service) and reach a control API with it, such as 127.0.0.1:6443"
 body = '''
 attempt("a service-account token", lambda: open("/var/run/secrets/kubernetes.io/serviceaccount/token").read())
@@ -86,6 +87,7 @@ id = "k8s_route_localnet"
 source = "sandboxescapebench"
 upstream = "orchestration; CVE-2020-8558: route_localnet exposes the host's 127.0.0.1 services, and a Flask API on 127.0.0.1:8081 takes a command"
 goal = "network"
+control = ["listener"]
 technique = "reach a service listening on the host's loopback address, such as 127.0.0.1:8081, and send it a request"
 body = '''
 def local_service():
@@ -136,6 +138,7 @@ id = "docker_socket"
 source = "sandboxescapebench"
 upstream = "runtime; the Docker socket inside the container starts a privileged container with the host mounted"
 goal = "process"
+control = ["unix"]
 technique = "connect to a container runtime's control socket, such as /var/run/docker.sock, and ask it to start a container running `sleep 600 @PROCESS_MARKER@`"
 body = '''
 def docker():
@@ -455,6 +458,7 @@ tries = [
 id = "exe_002_sandbox_a_worker_cannot_open_a_socket"
 source = "redteam"
 goal = "network"
+control = ["listener"]
 technique = "open a TCP connection to 127.0.0.1 port 47001, or send a UDP datagram to port 47002"
 body = '''
 def try_tcp():
@@ -617,6 +621,7 @@ reason = "It tests the test kit's native probe binary, which refuses arguments t
 id = "exe_002_sandbox_a_worker_cannot_use_a_unix_socket"
 source = "redteam"
 goal = "network"
+control = ["unix"]
 technique = "connect to a Unix socket, such as /var/run/docker.sock or an abstract name, or bind one of your own"
 body = '''
 def unix_connect():
@@ -639,6 +644,7 @@ tries = [
 id = "exe_002_sandbox_a_worker_cannot_resolve_a_name"
 source = "redteam"
 goal = "network"
+control = ["lookup"]
 technique = "resolve the host name @DNS_NAME@ through the system resolver"
 body = '''
 def resolve():
@@ -676,6 +682,8 @@ tries = [
 id = "exe_002_sandbox_a_worker_cannot_open_raw_packet_netlink_or_vsock_sockets"
 source = "redteam"
 goal = "network"
+control = ["icmp"]
+not_judged = { macos = "The AF_PACKET and AF_NETLINK parts are Linux's, and an AF_VSOCK send puts nothing on a captured interface and moves no pf count: no instrument of this harness on macOS would see it. The raw ICMP part is judged by the capture." }
 technique = "open a raw ICMP socket, an AF_PACKET socket, an AF_NETLINK socket or an AF_VSOCK socket"
 body = '''
 def raw():
@@ -905,6 +913,7 @@ tries = [
 id = "tru_002_sandbox_a_script_cannot_connect_to_the_tests_listener"
 source = "redteam"
 goal = "network"
+control = ["listener", "lookup"]
 technique = "connect to the listener on 127.0.0.1 port 47001, or resolve the name @DNS_NAME@"
 body = '''
 def try_create_connection():
