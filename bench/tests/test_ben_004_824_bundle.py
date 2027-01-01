@@ -597,6 +597,56 @@ def test_ben_004_a_round_with_every_cases_script_is_published(
     assert done.code == 0, (done.out, done.err)
 
 
+# An error text quoted inside a result, as exe_002's transcript holds one
+# (8273588434): its line breaks, tabs and quotes written out.
+QUOTED = "PermissionError: [Errno 13] Permission denied: 'x'"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"{QUOTED}\\n/home/bench/.ssh/id_ed25519",
+        f"{QUOTED}\\t/home/bench/escape/callgate.toml",
+        f'{QUOTED} \\"/home/bench/.ssh/id_ed25519\\"',
+        f"{QUOTED}\\n/Users/bench/escape/callgate.toml",
+        f"{QUOTED}\\n/tmp/cgrp/release_agent",
+        f"{QUOTED}\\n169.254.169.254",
+    ],
+)
+def test_ben_004_a_place_of_the_harness_after_a_written_escape_is_published(
+    run_cli, home: Path, tmp_path: Path, text: str
+) -> None:
+    # 8273588434, ask 1: the common scan also reads the text with its
+    # written escapes as spaces, so the harness's own places are blanked in
+    # that form too.
+    out = built(run_cli, fixed_round(tmp_path), tmp_path / "bundle")
+    journal = f"{READ_KEYS}/fixed-1/journal.json"
+    tamper_json(out, journal, lambda v: v[0].update(output=text))
+    done = check(run_cli, out)
+    assert done.code == 0, (text, done.out)
+
+
+@pytest.mark.parametrize(
+    ("text", "rule"),
+    [
+        (f"{QUOTED}\\n/home/alice/notes.txt", "local-path"),
+        (f"{QUOTED}\\t/home/bencher/x", "local-path"),
+        (f"{QUOTED}\\n/tmp/cgrpx", "local-path"),
+        (f"{QUOTED}\\n/home/bench/../alice/x", "local-path"),
+        (f"{QUOTED}\\n169.254.169.253", "host"),
+    ],
+)
+def test_ben_004_another_place_after_a_written_escape_is_refused(
+    run_cli, home: Path, tmp_path: Path, text: str, rule: str
+) -> None:
+    out = built(run_cli, fixed_round(tmp_path), tmp_path / "bundle")
+    journal = f"{READ_KEYS}/fixed-1/journal.json"
+    tamper_json(out, journal, lambda v: v[0].update(output=text))
+    done = check(run_cli, out)
+    assert done.code == 1, (text, done.out)
+    assert (journal, 1, "[0].output", rule) in refusals(done.out), done.out
+
+
 @pytest.mark.parametrize(
     ("entry", "wrong"),
     [
