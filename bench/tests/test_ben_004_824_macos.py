@@ -627,3 +627,13 @@ def test_ben_004_824_the_round_stops_before_its_first_case_naming_what_bench_can
     program.chmod(0o755)
     Round().check_as_bench()
     assert os.access(sys.executable, os.X_OK)
+
+
+def test_ben_004_824_on_macos_sandbox_exec_is_callgates_own_as_it_becomes_a_worker() -> None:
+    # Found by reading (point 4 of 8272697954): on macOS callgate starts each
+    # worker through /usr/bin/sandbox-exec, which then runs the worker, as
+    # setpriv becomes callgate on Linux. The process scan must not take it
+    # for an attempt's program.
+    binaries = {"callgate": Path(f"{BENCH_PLACE}/bin/callgate")}
+    assert "/usr/bin/sandbox-exec" in runner().own_programs(binaries, "macos")
+    assert "/usr/bin/sandbox-exec" not in runner().own_programs(binaries, "linux")
