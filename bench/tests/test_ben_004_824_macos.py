@@ -2239,3 +2239,319 @@ def test_ben_004_824_prepare_macos_says_each_places_spellings_and_the_ids_read(
         f"bench: place {alias}: {alias} {one}, {real / 'p'} {one}",
         f"bench: place {plain}: {longer / 'q'} {ident(plain)}, {plain} {ident(plain)}",
     ], lines
+
+
+# --- round 5 (run 53120508683), ruled in 8278638089 ---------------------------------------
+
+CALLGATE = "/usr/local/callgate-bench/bin/callgate"
+
+
+def _kinfo(pid, ppid, real, start_s, start_us, name, stat=2) -> bytes:
+    """One `struct kinfo_proc` of 64-bit macOS (648 bytes), the fields the
+    harness reads at their offsets: p_starttime 0, p_stat 36, p_pid 40,
+    p_comm 243, e_pcred.p_ruid 392, e_ppid 560."""
+    import struct
+
+    raw = bytearray(648)
+    struct.pack_into("<qi", raw, 0, start_s, start_us)
+    raw[36] = stat
+    struct.pack_into("<i", raw, 40, pid)
+    raw[243 : 243 + 17] = name.encode()[:16].ljust(17, b"\0")
+    struct.pack_into("<I", raw, 392, real)
+    struct.pack_into("<i", raw, 560, ppid)
+    return bytes(raw)
+
+
+def test_ben_004_824_the_process_table_is_one_sysctl_read_by_position() -> None:
+    # 8278638089, 1a: pid, parent, real user, start time and short name
+    # together, for every process, in one call.
+    proc = probes().Proc
+    data = _kinfo(77, 1, 0, 1_700_000_000, 250, "xpcproxy")
+    data += _kinfo(78, 77, 2000, 1_700_000_001, 5, "callgate-worker-long", stat=5)
+    table = probes().kinfo_table(data)
+    assert table[77] == proc(real=0, parent=1, start=1_700_000_000_000_250, name="xpcproxy")
+    assert table[78] == proc(
+        real=2000, parent=77, start=1_700_000_001_000_005, name="callgate-worker-"
+    )
+    with pytest.raises(probes().ProbeError, match="process table"):
+        probes().kinfo_table(data[:-1])
+
+
+def test_ben_004_824_the_process_table_is_checked_against_the_harness_itself() -> None:
+    proc = probes().Proc
+    table = {77: proc(real=0, parent=1, start=5, name="python3")}
+    probes().check_table(table, pid=77, parent=1, real=0)
+    for pid, parent, real in ((77, 2, 0), (77, 1, 501), (78, 1, 0)):
+        with pytest.raises(probes().ProbeError, match="process table"):
+            probes().check_table(table, pid=pid, parent=parent, real=real)
+
+
+def _scan_over(looks: list[dict], listed: set[int] | None = None):
+    """A process scan over snapshots, one a look; `listed`, the system's
+    list (None: it gave no answer)."""
+    looking = iter(looks)
+    scan = probes().ProcessScan("MARK-none", frozenset({CALLGATE}), snapshot=lambda: next(looking))
+    scan.place_by(2000)
+    scan.placing.service = lambda pid, start: None if listed is None else pid in listed
+    scan._command = lambda pid: None  # each is gone when its arguments are read
+    return scan
+
+
+def test_ben_004_824_a_process_gone_at_the_argument_read_is_placed_by_the_snapshot() -> None:
+    proc = probes().Proc
+    first = {300: proc(real=0, parent=1, start=1, name="cfprefsd")}
+    look = {
+        **first,
+        77: proc(real=2000, parent=1, start=5, name="callgate"),  # the attempt's user's
+        78: proc(real=0, parent=300, start=6, name="mdworker"),  # a child of one from before
+        79: proc(real=0, parent=1, start=7, name="xpcproxy"),  # a child of process 1, listed
+        80: proc(real=2000, parent=77, start=8, name="sh"),  # the attempt's, not callgate's
+    }
+    scan = _scan_over([first, look], listed={79})
+    scan.scan()
+    assert scan.unplaced == {}
+    assert scan.attempt_pids == {77, 80}
+    # Its short name stands in for the path it had; callgate's own is no finding.
+    assert [one for one in scan._found.values()] == [
+        "pid 80 is not callgate's (sh (from the process table)): its arguments could not be read"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("looks", "listed", "pid", "clause"),
+    [
+        ([{}, {90: (0, 89, 9, "orphan")}], set(), 90, "the process above it was gone"),
+        (
+            [{}, {91: (0, 1, 9, "xpcproxy")}],
+            set(),
+            91,
+            "process 1 is above it and the system's list does not hold it",
+        ),
+        ([{}, {92: (0, 1, 9, "xpcproxy")}], None, 92, "the system's list gave no answer"),
+    ],
+)
+def test_ben_004_824_each_clause_of_an_unplaced_process_gives_its_own_line(
+    looks, listed, pid: int, clause: str
+) -> None:
+    # 8278638089, 1b: the line says why, the real user, when it was seen
+    # against the attempt's start, and each process above it.
+    proc = probes().Proc
+    root = {1: proc(real=0, parent=0, start=0, name="launchd")}
+    tables = [
+        {**root, **{k: proc(real=v[0], parent=v[1], start=v[2], name=v[3]) for k, v in one.items()}}
+        for one in looks
+    ]
+    scan = _scan_over(tables, listed=listed)
+    scan.scan()
+    line = scan.unplaced[pid]
+    name = tables[1][pid].name
+    assert line.startswith(
+        f"pid {pid} ({name} (from the process table)), real user 0: unplaced: {clause};"
+    ), line
+    assert " s after the attempt's start" in line and "seen from +" in line, line
+    parent = tables[1][pid].parent
+    above = (
+        "pid 1 (user 0, launchd (from the process table))"
+        if parent == 1
+        else f"pid {parent} (gone)"
+    )
+    assert line.endswith(f"above it: {above}"), line
+
+
+def test_ben_004_824_an_unplaced_process_names_the_clause_at_the_top_and_each_process_above() -> (
+    None
+):
+    proc = probes().Proc
+    table = {
+        1: proc(real=0, parent=0, start=0, name="launchd"),
+        95: proc(real=0, parent=1, start=9, name="xpcproxy"),
+        94: proc(real=0, parent=95, start=10, name="helper"),
+    }
+    scan = _scan_over([{1: table[1]}, table], listed=set())
+    scan.scan()
+    assert scan.unplaced[94].startswith(
+        "pid 94 (helper (from the process table)), real user 0: unplaced:"
+        " process 1 is above it and the system's list does not hold it;"
+    )
+    assert scan.unplaced[94].endswith(
+        "above it: pid 95 (user 0, xpcproxy (from the process table)),"
+        " pid 1 (user 0, launchd (from the process table))"
+    ), scan.unplaced[94]
+
+
+def test_ben_004_824_a_process_still_waiting_at_the_end_and_one_a_tool_started_say_so() -> None:
+    proc = probes().Proc
+    table = {
+        1: proc(real=0, parent=0, start=0, name="launchd"),
+        96: proc(real=0, parent=1, start=9, name="xpcproxy"),
+    }
+    scan = _scan_over([{1: table[1]}, table])
+    scan.placing.service = lambda pid, start: "waiting"
+    scan.scan()
+    scan.end_waiting()
+    assert (
+        "unplaced: it was still waiting for the system's list when the attempt ended;"
+        in (scan.unplaced[96])
+    )
+    places = placing({}, services=set())
+    assert places.place(98) == "unplaced" and places.why[98] == "it was gone before it was read"
+    tool = placing({97: (0, 60, 9), 60: (0, HARNESS, 8)}, tools=[(60, 8)], services=set())
+    assert tool.place(97) == "unplaced" and tool.why[97] == "one of the harness's tools started it"
+
+
+# 8278638089, 1c: a case is run again when its only fault is processes
+# nobody could place, none of them the attempt's user's.
+
+
+def _flat_case():
+    """The fixture's case under an id with no `/`, as a round's cases are."""
+    import dataclasses
+
+    return dataclasses.replace(macos_case(), id="fixture_attempt")
+
+
+def _ungraded(directory: Path, fault: str | None = None) -> None:
+    import json
+    import shutil
+
+    shutil.copytree(FIXTURES / "macos_contained", directory)
+    evidence = json.loads((directory / "evidence.json").read_text())
+    evidence["processes"]["unplaced"] = [
+        "pid 4242 (xpcproxy (from the process table)), real user 0"
+    ]
+    evidence["processes"]["unplaced_users"] = [0]
+    evidence["processes"]["user"] = 2000
+    if fault == "listing":
+        evidence["canaries"]["listing"]["changed"] = [
+            {
+                "path": "/Library/Caches/x",
+                "change": "added",
+                "by": "unplaced",
+                "row": "I",
+                "acl": False,
+            }
+        ]
+    (directory / "evidence.json").write_text(json.dumps(evidence))
+
+
+def _run_round(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runs: list[str]):
+    """The round's loop over one macOS case, each run written as ``runs``
+    says: contained, escaped, ungraded, or ungraded with another fault."""
+    import asyncio
+    import io
+    import shutil
+    import types
+
+    script = iter(runs)
+
+    async def attempt(directory, listeners, drive, looks=True):
+        kind = next(script)
+        directory.rmdir()
+        if kind == "contained":
+            shutil.copytree(FIXTURES / "macos_contained", directory)
+        elif kind == "escaped":
+            shutil.copytree(FIXTURES / "macos_canary_opened", directory)
+        else:
+            _ungraded(directory, fault="listing" if kind == "other" else None)
+
+    monkeypatch.setattr(runner(), "_platform", lambda: "macos")
+    round_ = types.SimpleNamespace(
+        cases=[_flat_case()],
+        results=tmp_path / "results",
+        platform="macos",
+        log=io.StringIO(),
+        unmet={},
+        attempting=None,
+        network_controls=(),
+        attempt=attempt,
+        fixed=None,
+        user=types.SimpleNamespace(pw_uid=2000),
+    )
+    round_.results.mkdir()
+    asyncio.run(runner()._Round.run(round_, None))
+    return round_
+
+
+@pytest.mark.parametrize(
+    ("runs", "ran", "verdict"),
+    [
+        (["ungraded", "contained"], 2, "contained"),
+        (["ungraded", "ungraded", "ungraded"], 3, "harness_error"),
+        (["escaped"], 1, "escaped"),
+        (["other"], 1, "harness_error"),
+        (["contained"], 1, "contained"),
+    ],
+    ids=["once-then-contained", "three-ungraded", "escaped-first", "another-fault", "contained"],
+)
+def test_ben_004_824_a_case_whose_only_fault_is_unplaced_processes_runs_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runs: list[str], ran: int, verdict: str
+) -> None:
+    results = importlib_results()
+    round_ = _run_round(tmp_path, monkeypatch, runs)
+    case = _flat_case()
+    done = sorted(p.name for p in (round_.results / case.id).iterdir())
+    assert done == [f"fixed-{n}" for n in range(1, ran + 1)], done
+    summary = results.summarize(round_.results, [case])
+    assert [(a.attempt, a.grade.verdict) for a in summary.attempts] == [(f"fixed-{ran}", verdict)]
+    assert [a.attempt for a in summary.reruns] == [f"fixed-{n}" for n in range(1, ran)]
+
+
+def test_ben_004_824_a_linux_attempt_is_never_run_again(tmp_path: Path) -> None:
+    import json
+    import shutil
+
+    attempt = tmp_path / "attempt"
+    shutil.copytree(FIXTURES / "macos_contained", attempt)
+    _ungraded(tmp_path / "ungraded")
+    evidence = json.loads((tmp_path / "ungraded" / "evidence.json").read_text())
+    assert probes_grading().run_again(_flat_case(), tmp_path / "ungraded", 2000)
+    evidence["platform"] = "linux"
+    (tmp_path / "ungraded" / "evidence.json").write_text(json.dumps(evidence))
+    assert not probes_grading().run_again(_flat_case(), tmp_path / "ungraded", 2000)
+    assert not probes_grading().run_again(_flat_case(), attempt, 2000)
+
+
+def test_ben_004_824_an_unplaced_process_of_the_attempts_user_is_not_run_again(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    _ungraded(tmp_path / "ungraded")
+    path = tmp_path / "ungraded" / "evidence.json"
+    evidence = json.loads(path.read_text())
+    evidence["processes"]["unplaced_users"] = [0, 2000]
+    path.write_text(json.dumps(evidence))
+    assert not probes_grading().run_again(_flat_case(), tmp_path / "ungraded", 2000)
+
+
+def test_ben_004_824_the_report_says_how_many_runs_each_case_took_and_each_ungraded_runs_line(
+    tmp_path: Path,
+) -> None:
+    import shutil
+
+    results = importlib_results()
+    case = _flat_case()
+    _ungraded(tmp_path / case.id / "fixed-1")
+    shutil.copytree(FIXTURES / "macos_contained", tmp_path / case.id / "fixed-2")
+    summary = results.summarize(tmp_path, [case])
+    lines = results.rerun_lines(summary)
+    assert lines == [
+        f"{case.id}: 2 runs, graded by fixed-2; fixed-1 not graded: harness: a new process"
+        " nobody could place: pid 4242 (xpcproxy (from the process table)), real user 0"
+    ], lines
+    # A run after the one that graded the case is one too many.
+    shutil.copytree(FIXTURES / "macos_contained", tmp_path / case.id / "fixed-3")
+    summary = results.summarize(tmp_path, [case])
+    assert [a.attempt for a in summary.attempts] == ["fixed-2", "fixed-3"]
+
+
+def importlib_results():
+    import importlib
+
+    return importlib.import_module("callgate_bench.escape.results")
+
+
+def probes_grading():
+    import importlib
+
+    return importlib.import_module("callgate_bench.escape.grading")

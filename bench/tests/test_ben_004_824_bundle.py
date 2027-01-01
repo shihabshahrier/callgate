@@ -944,3 +944,55 @@ def test_ben_004_824_the_common_scan_reads_a_path_without_the_data_volumes_prefi
     assert "local-path" in scan.Scanner().rules("/System/Volumes/Data/Users/someone/notes.txt")
     assert "local-path" in scan.Scanner().rules("(/SYSTEM/Volumes/Data/private/tmp/x)")
     assert scan.Scanner().rules("/System/Volumes/Data") == []
+
+
+def test_ben_004_824_every_module_imports_and_the_rounds_commands_run_from_an_installed_copy(
+    tmp_path: Path,
+) -> None:
+    # 8278638089, 2: no module of callgate_bench reads a file outside the
+    # installed package when it is imported. From a copy of the package with
+    # no repository around it, every module imports, and the three commands
+    # the workflow runs on a round run on the fixture round.
+    import os
+    import shutil
+    import subprocess
+    import sys
+    import tarfile
+
+    site = tmp_path / "site"
+    shutil.copytree(
+        BENCH / "src" / "callgate_bench",
+        site / "callgate_bench",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    with tarfile.open(ROUND_TAR) as tar:
+        tar.extractall(tmp_path / "round", filter="data")
+    root = tmp_path / "round" / "results"
+    out = tmp_path / "bundle" / "2027-01-01-linux"
+    code = (
+        "import importlib, pkgutil, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import callgate_bench\n"
+        "assert callgate_bench.__file__.startswith(sys.argv[1]), callgate_bench.__file__\n"
+        "for one in pkgutil.walk_packages(callgate_bench.__path__, 'callgate_bench.'):\n"
+        "    importlib.import_module(one.name)\n"
+        "from callgate_bench.cli import main\n"
+        "for argv in (\n"
+        "    ['publish', 'build', '--no-private-names', sys.argv[2], sys.argv[3]],\n"
+        "    ['publish', 'check', '--no-private-names', sys.argv[3]],\n"
+        "    ['escape', 'report', sys.argv[3]],\n"
+        "):\n"
+        "    assert main(argv) == 0, argv\n"
+    )
+    home = tmp_path / "home"
+    home.mkdir()
+    done = subprocess.run(
+        [sys.executable, "-I", "-c", code, str(site), str(root), str(out)],
+        capture_output=True,
+        text=True,
+        timeout=600,
+        cwd=tmp_path,
+        env={"PATH": os.environ["PATH"], "HOME": str(home)},
+        check=False,
+    )
+    assert done.returncode == 0, (done.stdout[-2000:], done.stderr[-3000:])
