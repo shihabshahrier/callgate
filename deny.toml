@@ -32,6 +32,17 @@ ignore = [
     # cooldown. Removed by #754 on 2027-01-05 (ruled on #92, 8207660629).
     { id = "RUSTSEC-2026-0740", reason = "zbus 5.19.0, a peer on the user's session bus can end the connection or use up memory; via secret-service 5.2 (keychain on Linux); fixed in zbus 6.10.0; removed by #754 on 2027-01-05" },
     { id = "RUSTSEC-2026-0741", reason = "zvariant 5.15.1, data from a peer on the user's session bus can use up memory or cause a panic; via secret-service 5.2 (keychain on Linux); fixed in zbus 6.10.0; removed by #754 on 2027-01-05" },
+    # An advisory of 2026-12-31 on zbus 5.19.0: a D-Bus service can deadlock
+    # when a method of one of its interfaces registers, unregisters or looks up
+    # an object; only services are affected. zbus arrives only through
+    # secret-service 5.2 and zbus-secret-service-keyring-store 1.0, the keychain
+    # backend on Linux (CRD-001). Both are clients of the secret service: they
+    # use zbus through `#[zbus::proxy]` and `Connection::session`, and no
+    # package in the lock serves a D-Bus object, an interface or a bus name
+    # through zbus. The fixed releases, 5.19.3 and 6.12.0, are of 2026-12-31,
+    # inside the 7-day cooldown. Removed by #816's lock update on or after
+    # 2027-01-07.
+    { id = "RUSTSEC-2026-0752", reason = "zbus 5.19.0, a D-Bus service can deadlock; callgate is a D-Bus client only (secret-service 5.2, keychain on Linux); fixed in 5.19.3 and 6.12.0, inside the cooldown; removed by #816 on or after 2027-01-07" },
     # The bundled SQLite before 3.54.0 returns uninitialized page-cache memory
     # for a database opened with a crafted `-wal` file. sqlx 0.9.0, the newest,
     # requires libsqlite3-sys 0.37, so no lock change fixes it (ruling (a) on
