@@ -157,8 +157,8 @@ impl OpenError {
     }
 
     /// `config_invalid`, or `store_newer` when the journal's store has a
-    /// newer format than this callgate reads (#531; cli.md, "Shared
-    /// conventions").
+    /// newer format than this callgate reads (#531) and `store_busy` when it
+    /// was busy (#638; cli.md, "Shared conventions").
     pub fn code(&self) -> &'static str {
         self.code
     }
@@ -395,14 +395,10 @@ impl Tools {
                 crate::journal_store::migrate(path).map_err(OpenError::config)?;
                 serve::journal_dir(path, &loaded.path).map_err(OpenError::config)?;
                 PendingTools::open(path).await.map_err(|error| {
-                    let message = format!("cannot open the journal at {}: {error}", path.display());
-                    if error.is_newer() {
-                        OpenError {
-                            message,
-                            code: "store_newer",
-                        }
-                    } else {
-                        OpenError::config(message)
+                    let shown = format!("cannot open the journal at {}: {error}", path.display());
+                    match crate::runs::store_failure(&error, shown) {
+                        ("io_error", message) => OpenError::config(message),
+                        (code, message) => OpenError { message, code },
                     }
                 })?
             }

@@ -314,6 +314,7 @@ async fn open(loaded: config::Loaded) -> Result<Tools, Failure> {
     Tools::open(loaded).await.map_err(|error| {
         let code = match error.code() {
             "store_newer" => code::STORE_NEWER,
+            "store_busy" => code::STORE_BUSY,
             _ => code::CONFIG_INVALID,
         };
         Failure::new(code, error.to_string())
@@ -697,6 +698,7 @@ fn review_failure(error: ReviewError) -> Failure {
         ReviewError::Lock(_) => code::LOCK_INVALID,
         ReviewError::Io(_) => code::IO_ERROR,
         ReviewError::StoreNewer(_) => code::STORE_NEWER,
+        ReviewError::StoreBusy(_) => code::STORE_BUSY,
         ReviewError::NoSuchTool(_) => code::NO_SUCH_TOOL,
         ReviewError::NotQuarantined(_) => code::NOT_QUARANTINED,
         ReviewError::StaleHash(_) => code::STALE_PIN,

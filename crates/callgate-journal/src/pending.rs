@@ -19,6 +19,7 @@ use sqlx::Row;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 
 use crate::StoreError;
+use crate::store::sql;
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS pending_tools (
     server     TEXT NOT NULL,
@@ -100,10 +101,6 @@ pub struct PendingTools {
 enum Inner {
     Memory(Mutex<BTreeMap<(String, String), PendingTool>>),
     Sqlite(SqlitePool),
-}
-
-fn sql(error: sqlx::Error) -> StoreError {
-    StoreError::new(error.to_string())
 }
 
 impl PendingTools {

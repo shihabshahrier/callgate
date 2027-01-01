@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use callgate::config;
 use callgate::runs::stats::{Spread, Stats, Tally, Window};
-use callgate::runs::{self, Detail, Filter, Listed, Lookup, Reader, Status};
+use callgate::runs::{self, Detail, Filter, Listed, Lookup, Reader, RunsError, Status};
 use callgate::terminal::Unreadable;
 use clap::{Arg, ArgMatches, Command, value_parser};
 use serde_json::{Value, json};
@@ -218,6 +218,19 @@ impl Failure {
     }
 }
 
+/// The one code of the journal's every failure, at the open and after it: a
+/// busy store is busy at either (#638).
+impl From<RunsError> for Failure {
+    fn from(error: RunsError) -> Self {
+        let code = match error.code() {
+            "store_newer" => code::STORE_NEWER,
+            "store_busy" => code::STORE_BUSY,
+            _ => code::IO_ERROR,
+        };
+        Failure::new(code, error.to_string())
+    }
+}
+
 /// `callgate runs list|stats|show`.
 pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
     let (name, sub) = args.subcommand().expect("clap requires a subcommand");
@@ -300,15 +313,7 @@ async fn open(args: &ArgMatches, output: Output) -> Result<(Reader, PathBuf), Fa
             ),
         ));
     }
-    let reader = runs::open(&path, config.as_deref())
-        .await
-        .map_err(|error| {
-            let code = match error.code() {
-                "store_newer" => code::STORE_NEWER,
-                _ => code::IO_ERROR,
-            };
-            Failure::new(code, error.to_string())
-        })?;
+    let reader = runs::open(&path, config.as_deref()).await?;
     Ok((reader, path))
 }
 
@@ -367,9 +372,7 @@ async fn list(reader: &Reader, args: &ArgMatches, output: Output) -> Result<(), 
             .and_then(|status| Status::parse(status)),
         limit: args.get_one::<u32>("limit").copied().unwrap_or(20),
     };
-    let listed = runs::list(reader, &filter, now_ms())
-        .await
-        .map_err(|error| Failure::new(code::IO_ERROR, error.to_string()))?;
+    let listed = runs::list(reader, &filter, now_ms()).await?;
     if output.json {
         let runs: Vec<Value> = listed.iter().map(|run| run.summary.json()).collect();
         outln!("{}", escape::json(&json!({ "runs": runs }).to_string()));
@@ -454,9 +457,7 @@ async fn stats(reader: &Reader, args: &ArgMatches, output: Output) -> Result<Exi
         since_ms: when("since"),
         until_ms: when("until"),
     };
-    let stats = runs::stats::stats(reader, window)
-        .await
-        .map_err(|error| Failure::new(code::IO_ERROR, error.to_string()))?;
+    let stats = runs::stats::stats(reader, window).await?;
     if output.json {
         outln!("{}", escape::json(&stats.json().to_string()));
     } else if !output.quiet {
@@ -638,10 +639,7 @@ fn indented(text: &str) -> String {
 /// verify, which is exit 1 (#425).
 async fn show(reader: &Reader, args: &ArgMatches, output: Output) -> Result<ExitCode, Failure> {
     let prefix = args.get_one::<String>("id").expect("clap requires an id");
-    let id = match runs::find(reader, prefix)
-        .await
-        .map_err(|error| Failure::new(code::IO_ERROR, error.to_string()))?
-    {
+    let id = match runs::find(reader, prefix).await? {
         Lookup::Found(id) => id,
         Lookup::Missing => {
             return Err(Failure::new(
@@ -660,16 +658,11 @@ async fn show(reader: &Reader, args: &ArgMatches, output: Output) -> Result<Exit
             return Err(Failure::new(code::AMBIGUOUS_RUN, message));
         }
     };
-    let Some(detail) = runs::show(reader, &id, now_ms())
-        .await
-        .map_err(|error| Failure::new(code::IO_ERROR, error.to_string()))?
-    else {
+    let Some(detail) = runs::show(reader, &id, now_ms()).await? else {
         // A grant's revocation is a chain of its own, keyed by the grant's
         // id (F9 of the review of #289). Any other id with entries is a
         // run's, whatever they now say (#425).
-        let (revoked, chain) = runs::revocation(reader, &id)
-            .await
-            .map_err(|error| Failure::new(code::IO_ERROR, error.to_string()))?;
+        let (revoked, chain) = runs::revocation(reader, &id).await?;
         if revoked.is_none() && chain.broken.is_none() {
             return Err(Failure::new(
                 code::RUN_NOT_FOUND,

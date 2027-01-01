@@ -42,8 +42,8 @@ use callgate_exec::{
     ToolOutcome, WorkerPool,
 };
 use callgate_journal::{
-    Entry, EntryKind, JournalConfig, JournalReader, ResultKey, STUBS_SEQUENCE, records_call,
-    records_read, verify_chain,
+    Entry, EntryKind, JournalConfig, JournalReader, ResultKey, STUBS_SEQUENCE, StoreError,
+    records_call, records_read, verify_chain,
 };
 use callgate_proto::Language;
 use serde_json::{Map, Value, json};
@@ -59,7 +59,7 @@ const READ_OUTPUT: &str = "callgate.read_output";
 pub struct Refusal {
     /// `not_a_script_run`, `script_truncated`, `script_redacted`,
     /// `run_not_finished`, `output_missing`, `output_redacted`,
-    /// `results_missing`, `results_unreadable`, or `io_error`.
+    /// `results_missing`, `results_unreadable`, `store_busy`, or `io_error`.
     pub code: &'static str,
     /// What is wrong, for people.
     pub message: String,
@@ -78,6 +78,13 @@ impl Refusal {
     /// An `io_error`: something callgate needs cannot be read.
     pub fn io(message: impl Into<String>) -> Self {
         Self::new("io_error", message)
+    }
+
+    /// The store did not give what this replay reads of it
+    /// ([`store_failure`](crate::runs::store_failure)).
+    fn store(error: &StoreError, message: impl Into<String>) -> Self {
+        let (code, message) = crate::runs::store_failure(error, message);
+        Self::new(code, message)
     }
 
     fn new(code: &'static str, message: impl Into<String>) -> Self {
@@ -216,9 +223,9 @@ pub async fn replay(
     key: &ResultKey,
     worker: &Path,
 ) -> Result<Replayed, Refusal> {
-    let unreadable_journal = |error: &dyn std::fmt::Display| {
-        Refusal::new(
-            "io_error",
+    let unreadable_journal = |error: &StoreError| {
+        Refusal::store(
+            error,
             format!("cannot read the journal of run {run_id}: {error}"),
         )
     };
@@ -714,8 +721,8 @@ async fn stubs(
         .sealed_result(run_id, STUBS_SEQUENCE)
         .await
         .map_err(|error| {
-            Refusal::new(
-                "io_error",
+            Refusal::store(
+                &error,
                 format!("cannot read run {run_id}'s recorded results: {error}"),
             )
         })?
@@ -795,8 +802,8 @@ async fn recorded<'e>(
             .sealed_result(run_id, seq)
             .await
             .map_err(|error| {
-                Refusal::new(
-                    "io_error",
+                Refusal::store(
+                    &error,
                     format!("cannot read run {run_id}'s recorded results: {error}"),
                 )
             })?

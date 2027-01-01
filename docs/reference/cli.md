@@ -7,13 +7,14 @@ The `callgate` commands that exist today, with their flags, exit status and `--j
 - **Exit status:** `0` done; `1` the command ran and failed (a store refused, the config is not valid, a file could not be changed); `2` usage error (an unknown flag, a missing argument, an argument that breaks a rule); `130` stopped by Ctrl-C and `143` by SIGTERM, for a command whose section says so (`interrupted`, below). `141`: stdout or stderr closed (below).
 - **`--json`** prints exactly one JSON document on stdout, on success and on failure. The message for people still goes to stderr. `serve` is the exception: its stdout is the MCP protocol (or the `listening` line), so there `--json` makes its logs JSON lines, and its own errors stay text on stderr.
 - **A closed stdout or stderr** (#155), as when `| head` has read what it wanted and gone, is not a crash: the command stops writing, stops any server it still runs (as on a signal), and exits `141` (128 + SIGPIPE, what a shell reports for a process SIGPIPE ended), with no message and whether or not its work was done. Help, `--version` and usage errors follow it too. `serve --stdio` is the exception for stdout, which is its MCP transport: a closed stdout there means the client left, and the session ends as when its input closes (exit `0`). A closed stderr does not end a running `serve`: its logs are dropped and it keeps serving. What `serve` writes to stderr itself, such as a config warning before it serves or the error it ends with, follows the rule above and exits `141`. Any other failed write (a full disk under a redirected stdout) is said on stderr and is exit `1`.
-- **Failures with `--json`** (decision on #108): the document holds `"error": {"code": "<snake_case>", "message": "…"}` next to the command's own fields. `code` is one of the command's codes, listed in its section, for scripts to branch on; `message` is for people and may change. These codes are the CLI's own and none of them is a model-facing code ([errors.md](errors.md)), which describe tool calls, except the three approval answer codes, `invalid_answer`, `approval_decided` and `unknown_approval` (APP-005; ruling of 2026-11-11 on #217): one event has one name in every channel, so a script and a model read the same code for what became of an answer. Four are shared by every command:
+- **Failures with `--json`** (decision on #108): the document holds `"error": {"code": "<snake_case>", "message": "…"}` next to the command's own fields. `code` is one of the command's codes, listed in its section, for scripts to branch on; `message` is for people and may change. These codes are the CLI's own and none of them is a model-facing code ([errors.md](errors.md)), which describe tool calls, except the three approval answer codes, `invalid_answer`, `approval_decided` and `unknown_approval` (APP-005; ruling of 2026-11-11 on #217): one event has one name in every channel, so a script and a model read the same code for what became of an answer. Five are shared by every command:
 
 | Code | Exit | Meaning |
 |---|---|---|
 | `config_invalid` | 1 | The config is not valid; its problems are printed first, as `callgate check` prints them |
 | `io_error` | 1 | A file or directory callgate needs cannot be read, or one of its own files (a new `callgate.toml`, `init`'s undo record) cannot be written |
 | `store_newer` | 1 | The journal's store has a newer format than this callgate reads (data.md, "Storage"). Nothing in it was read or changed, but for one thing: when the last write to it was cut off by a kill, SQLite undoes that write as the store is opened. The message names the store, its format and the highest format this callgate reads: use the callgate that wrote the store, or a newer one |
+| `store_busy` | 1 | The store was busy: another process held its write lock, as a `serve` suspended in the middle of a write does. A command waits for the lock for at most 5 s. The command changed nothing in it, so the same command can be run again. Every command of `approvals`, `grants`, `runs`, `replay` and `tools` that opens the store can give it, also one that only reads: another process can hold the store as the command opens it, or an earlier callgate's store may have to be made ready first |
 | `interrupted` | 130, or 143 | Ctrl-C (130) or SIGTERM (143) stopped the command before it finished, and it cleaned up first (#138). The document has none of the command's own fields. `doctor` and `tools` use it; `serve` does not, because a signal is its normal shutdown |
 
 - **`--quiet`** (`-q`) prints nothing on stdout on success. With `--json`, the document is still printed: it is what was asked for. Problems still go to stderr.
@@ -356,6 +357,7 @@ Without `--json`: the run, its script (redacted), each call in order with its ar
 | `journal_missing` | 1 | No journal is at the path, or none is known (no config, no user data directory) |
 | `io_error` | 1 | The journal cannot be read, for example a file that is not a callgate journal |
 | `store_newer` | 1 | As in "Shared conventions" |
+| `store_busy` | 1 | As in "Shared conventions" |
 | `config_invalid` | 1 | The discovered config is not valid; `--store` reads a journal without it |
 | `run_not_found` | 1 | `show`: no run starts with the id |
 | `ambiguous_run` | 1 | `show`: several runs start with the prefix; the message names them |
@@ -395,6 +397,7 @@ Re-runs a recorded script against its recorded results and compares its output w
 | `config_invalid` | 1 | No config is found, or it is not valid |
 | `io_error` | 1 | The journal or the secrets backend cannot be read, or the sandbox cannot start |
 | `store_newer` | 1 | As in "Shared conventions" |
+| `store_busy` | 1 | As in "Shared conventions" |
 | `interrupted` | 130 or 143 | Ctrl-C (130) or SIGTERM (143) stopped the replay; its worker was ended |
 
 **Ctrl-C and SIGTERM** (#629). The worker replay starts leads a process group of its own, so a terminal's Ctrl-C reaches replay only. Replay then ends its worker and exits `130` (`143` on SIGTERM), with the shared `interrupted` error: on stderr, and as the `--json` document. What it printed before stays, and it prints no result for the replay it did not finish; it never writes to the journal.
@@ -445,6 +448,7 @@ On both failing ends, `io_error` and `interrupted`, the error document `{"error"
 | `config_invalid` | 1 | The discovered config is not valid |
 | `io_error` | 1 | The store or the approval key cannot be read, or `watch --json`'s stdin |
 | `store_newer` | 1 | As in "Shared conventions" |
+| `store_busy` | 1 | As in "Shared conventions" |
 | `interrupted` | 130, 143 | `watch --json`: Ctrl-C (130) or SIGTERM (143) stopped it |
 
 A malformed `ID` (anything but letters, digits and `_`) is a usage error, exit 2.
@@ -470,6 +474,7 @@ Revokes the live grant `ID` (`grt_…`) by the local user, and prints the id. It
 | `config_invalid` | 1 | The discovered config is not valid |
 | `io_error` | 1 | The store cannot be read or written, or the revocation could not be journaled (the grant is revoked) |
 | `store_newer` | 1 | As in "Shared conventions" |
+| `store_busy` | 1 | As in "Shared conventions" |
 
 ## `callgate tools`
 
@@ -560,6 +565,7 @@ Pins `TOOL` in `callgate.lock` at its recorded pending pin, the definition `tool
 |---|---|---|
 | `io_error` | 1 | No config is found, or it cannot be read |
 | `store_newer` | 1 | As in "Shared conventions" |
+| `store_busy` | 1 | As in "Shared conventions" |
 | `config_invalid` | 1 | The discovered config is not valid |
 | `listing_failed` | 1 | `list`, `search`: a server could not list its tools (it did not start or answer, or a secret it refers to cannot be resolved), and the others' are shown; `show`: the tool's server could not list its tools |
 | `listing_too_large` | 1 | `list`, `search`: every server that could not list its tools was over a listing limit in `[limits]` or the 16 MiB bound on one message (#162), and the others' are shown; `show`: the tool's server was |
