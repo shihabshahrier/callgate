@@ -1,4 +1,4 @@
-error[E0451]: fields `args`, `protected` and `named` of struct `PathsRead` are private
+error[E0451]: fields `args`, `protected` and `refusal` of struct `PathsRead` are private
   --> tests/compile_fail/paths_read_literal.rs:10:9
    |
  9 |     let _ = PathsRead {
@@ -7,5 +7,5 @@ error[E0451]: fields `args`, `protected` and `named` of struct `PathsRead` are p
    |         ^^^^ private field
 11 |         protected: Arc::new(ProtectedPaths::default()),
    |         ^^^^^^^^^ private field
-12 |         named: false,
-   |         ^^^^^ private field
+12 |         refusal: None,
+   |         ^^^^^^^ private field

@@ -22,8 +22,8 @@ use callgate_catalog::{
 use callgate_exec::ToolOutcome;
 use callgate_gate::approvals::{Approval, Taint};
 use callgate_gate::{
-    Answered, Call, Decision, Gate, InForce, LiveGrant, NotEnded, Outcome, PathsRead, Permit,
-    PlanUnanswered, Previewed, RunState, SitePathsRead, args_hash,
+    Answered, Call, Decision, Gate, InForce, LiveGrant, NotEnded, Outcome, PathsRead, PathsRefusal,
+    Permit, PlanUnanswered, Previewed, RunState, SitePathsRead, args_hash,
 };
 use callgate_journal::{
     CallRecord, CallStatus, ConversationDenials, Conversations, GrantInvalid, GrantRecord,
@@ -5615,6 +5615,17 @@ fn denial(name: &str, decision: &Decision) -> ModelError {
             "Do not retry this call with that path; ask the user if the task needs callgate's \
              own files.",
         ),
+        // #846: before the policy too.
+        Some("arguments_too_costly") => ModelError::new(
+            ErrorCode::ArgumentsTooCostly,
+            format!("`{name}` was not made: checking its arguments costs too much."),
+            decision
+                .reason
+                .clone()
+                .unwrap_or_else(|| PathsRefusal::TooCostly.reason().to_owned()),
+            "Send the text in smaller parts, each in a call of its own; do not retry this call \
+             as it is.",
+        ),
         Some("no_matching_rule") => ModelError::new(
             ErrorCode::Denied,
             format!("`{name}` is not allowed."),
@@ -5645,7 +5656,8 @@ fn denial(name: &str, decision: &Decision) -> ModelError {
 /// or by no matching rule, a spent budget, an approval denied or expired,
 /// or an ask no approval channel could take (`approval_unavailable`).
 /// Nothing else is: a call refused before the gate (an unknown tool,
-/// arguments its schema refuses, a quarantined tool, a protected path), a
+/// arguments its schema refuses, a quarantined tool, a protected path, or
+/// arguments that cost too much to check), a
 /// failure of the server or its transport, a gate input the host could not
 /// read (`taint_unavailable`, `decision_log_unavailable`), an ask still
 /// pending, or `too_many_denials` itself.
@@ -7147,6 +7159,7 @@ mod tests {
             ErrorCode::DecisionLogUnavailable,
             ErrorCode::TaintUnavailable,
             ErrorCode::ProtectedPath,
+            ErrorCode::ArgumentsTooCostly,
             ErrorCode::TooManyDenials,
             ErrorCode::ServerUnavailable,
             ErrorCode::UnknownTool,
@@ -9603,6 +9616,78 @@ mod tests {
         let again = std::mem::take(&mut *lock(&bounds.0));
         assert_eq!(again, first, "when its answer is taken");
         assert_ne!(first, [""], "the conversation it names bounds it");
+    }
+
+    /// #846: the arguments read again after an approval are held to the third
+    /// count as at the first read. The paths protected changed while the
+    /// request waited, and for those the same text costs more: one that
+    /// reaches the count is made, and one a byte longer is refused, with a
+    /// person's approval in hand.
+    #[tokio::test]
+    async fn gat_002_846_a_read_after_an_approval_is_refused_past_the_third_count() {
+        const COUNT: u64 = 400_000;
+        let paths = |dirs: usize| {
+            callgate_gate::ProtectedPaths::new(
+                ["/p/callgate.toml".to_owned()],
+                (0..dirs).map(|i| format!("/p/dir-{i}/state")),
+                "/p".to_owned(),
+                None,
+            )
+        };
+        let pad = |len: usize| json!({"pad": "quartz%state/".repeat(len / 13 + 1)[..len]});
+        let units = |paths: &callgate_gate::ProtectedPaths, len| {
+            let units = callgate_gate::protected::Units::up_to(u64::MAX);
+            assert_eq!(paths.named_within(&pad(len), &units), Some(false));
+            units.done()
+        };
+        let (few, many) = (paths(1), paths(64));
+        let (mut under, mut over) = (1, 100_000);
+        assert!(units(&many, over) > COUNT);
+        while over - under > 1 {
+            let middle = usize::midpoint(under, over);
+            if units(&many, middle) > COUNT {
+                over = middle;
+            } else {
+                under = middle;
+            }
+        }
+        let (near, beyond) = (units(&many, under), units(&many, over));
+        // One byte can make a path, which is held against each directory.
+        assert!(
+            beyond - near < COUNT / 50,
+            "{near} and {beyond} units: the pair is no edge"
+        );
+        assert!(units(&few, over) < COUNT, "the first read ends under it");
+        for (len, refused) in [(under, false), (over, true)] {
+            let rules = [("refunds", "true", "ask")];
+            let (mut calls, _requests, run_id, request) =
+                approved_with(&rules, &CallContext::new(), pad(len)).await;
+            calls.gate = Gate::new(calls.journal().clone())
+                .approvals(true)
+                .checking_up_to(COUNT);
+            calls.put_in_force(policy_of(&[("second", "true", "ask")]).protecting(few.clone()));
+            let tool = ping_tool();
+            let begun = match calls
+                .begin(resumed_call(&run_id, &tool, &request), pad(len))
+                .await
+            {
+                Started::Begun(begun) => begun,
+                Started::Ended(end) => panic!("ended before its decision: {end:?}"),
+            };
+            calls.put_in_force(policy_of(&rules).protecting(many.clone()));
+            let resolved = calls.resolve(*begun, None).await;
+            let decisions = decisions_of(&calls, &run_id).await;
+            let last = decisions.last().expect("a decision");
+            let ready = matches!(resolved, Resolved::Ready(_));
+            assert_eq!(ready, !refused, "{len} bytes: {decisions:#?}");
+            if refused {
+                assert_eq!(last["verdict"], "deny", "{len} bytes: {last}");
+                assert_eq!(last["code"], "arguments_too_costly", "{last}");
+                assert_eq!(last["reason"], PathsRefusal::TooCostly.reason(), "{last}");
+            } else {
+                assert_eq!(last["code"], Value::Null, "{len} bytes: {last}");
+            }
+        }
     }
 
     /// GAT-009 (finding 7 of the read 8233240177; the ruling 8233327618): an

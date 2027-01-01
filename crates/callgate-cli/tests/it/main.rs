@@ -22,6 +22,7 @@ mod cancelled_server;
 mod catalog_cache;
 mod catalog_load;
 mod check;
+mod check_cost;
 #[cfg(unix)]
 mod checkpoints;
 // #629: every child the executor starts leads a process group of its

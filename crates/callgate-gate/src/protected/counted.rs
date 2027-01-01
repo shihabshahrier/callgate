@@ -419,10 +419,7 @@ fn gat_002_815_a_check_in_a_slot_gives_the_same_answer() {
         let (paths, setup) = &shared[at % shared.len()];
         let args = Arc::new(json!({"text": text}));
         let named = paths.named_in(&args).is_some();
-        let check = ArgumentCheck {
-            protected: Arc::clone(paths),
-            args,
-        };
+        let check = ArgumentCheck::new(Arc::clone(paths), args);
         let here = AtomicBool::new(false);
         let (second, end) = (check.to_second_count(&here), check.to_its_end(&here));
         stopped += usize::from(second.is_none());

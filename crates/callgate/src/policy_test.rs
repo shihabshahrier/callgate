@@ -1109,6 +1109,8 @@ impl Decider {
     /// refused with `protected_path` before the policy, as `serve` refuses
     /// it: the paths are computed as `check` and `serve` compute them, from
     /// the working directory and the home (#297; I3 of the review of #276).
+    /// One whose arguments cost too much to check is refused with
+    /// `arguments_too_costly`, also as `serve` refuses it (#846).
     pub fn new(loaded: Loaded) -> Decider {
         let cwd = std::env::current_dir().unwrap_or_default();
         let home = crate::config::home();

@@ -57,12 +57,12 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use callgate_catalog::plan::MAX_DYNAMIC_CHARS;
-use callgate_gate::PlanMiss;
 use callgate_gate::approvals::{
     Approval, Binding, BoundArgs, Invalid, Item, KeyRing, MAX_BOUND_SITES, MAX_LISTED_SITES,
     PlanSite, PlanSummary, PlanView, Request, Spend, Taint, Unnamed, approve, check, check_seal,
     plan_binds_whole, render_plan_with_offers, render_with_offers, seal, sign,
 };
+use callgate_gate::{PathsRefusal, PlanMiss};
 use callgate_journal::{
     ApprovalInvalid, ApprovalItem, ApprovalRecord, ApprovalRecordItem, ApprovalRow, ApprovalState,
     ApprovalStore, ApprovalUnreadable, DeliveryFailed, GrantExpiry, Journal, NoMacKey, PlanCounts,
@@ -504,12 +504,10 @@ pub(crate) fn refused_sites(
                 tool: asked.tool,
                 arguments,
                 args: args.filter(|_| part.literal),
-                code: if refusing.protected {
-                    "protected_path"
-                } else {
-                    "denied"
-                }
-                .to_owned(),
+                code: refusing
+                    .refusal
+                    .map_or("denied", PathsRefusal::code)
+                    .to_owned(),
                 rules: asked.rules,
                 rule: asked.rule,
                 policy_hash: asked.policy_hash,

@@ -41,6 +41,16 @@ protected_path: `fs.write_file` names a path callgate protects. Its arguments na
 
 A script with a call site whose known arguments name one is not run (APP-001; the plan preview asks this first, as the gate does): the message names the site's tool and line, and `details` holds `run_id` and the site's `line`, `column` and `tool`.
 
+### arguments_too_costly
+
+Checking the call's arguments costs more than one call may (#846). The gate reads every string of them for the paths callgate protects, and counts the work of that in units, not in time. Past 12,500,000,000 units it refuses the call before its policy runs and before anything is sent, so no rule, preset, grant or approval can allow it. The refusal is not about a path: the check stopped before it had an answer. Ordinary text up to a call's size limit stays well under the count. Send the text in smaller parts, each in a call of its own. The error holds nothing of the arguments. A script sees a `PermissionError`.
+
+```text
+arguments_too_costly: `fs.write_file` was not made: checking its arguments costs too much. callgate reads every argument for the paths it protects, and reading these costs more than one call may. Send the text in smaller parts, each in a call of its own; do not retry this call as it is.
+```
+
+A script with a call site whose known arguments cost that much is not run, as for `protected_path`: the message names the site's tool and line, and `details` holds the same fields.
+
 ### approval_unavailable
 
 The policy asks for a person's approval, and no approval channel can take the request (`[approvals] channels` names none, the default), or the request could not be made, so the call is refused at once (APP-005).
@@ -174,7 +184,7 @@ taint_unavailable: callgate withheld this answer: another resume of run `run_01J
 
 ### too_many_denials
 
-callgate refused too many calls, in a script's run or in a conversation (APP-008; gate.md, "Escalation and fatigue"). A denial is every refusal of a call by the gate: a deny by rule or by no matching rule, `budget_exceeded`, `approval_denied`, `approval_expired` and `approval_unavailable`. A call refused before the gate (`unknown_tool`, `invalid_arguments`, `tool_quarantined`, `protected_path`) does not count, and neither does a failure of a server, a gate input the host could not read (`taint_unavailable`), an ask still waiting, or `too_many_denials` itself (ruling 1 on #291). The message names each refused tool once, at most 10, and never their arguments.
+callgate refused too many calls, in a script's run or in a conversation (APP-008; gate.md, "Escalation and fatigue"). A denial is every refusal of a call by the gate: a deny by rule or by no matching rule, `budget_exceeded`, `approval_denied`, `approval_expired` and `approval_unavailable`. A call refused before the gate (`unknown_tool`, `invalid_arguments`, `tool_quarantined`, `protected_path`, `arguments_too_costly`) does not count, and neither does a failure of a server, a gate input the host could not read (`taint_unavailable`), an ask still waiting, or `too_many_denials` itself (ruling 1 on #291). The message names each refused tool once, at most 10, and never their arguments.
 
 **In a run.** The script's run reached `[limits] denials_per_run`: the call that reached it ends the run. The worker is stopped, so the script cannot catch it, and no further call is made. In a batch (`asyncio.gather`, EXE-006), the certain denials count in `seq` order when the batch is decided, and an asking call counts when it is refused; no call waits for an ask. The calls before the one that ended the run keep their outcomes, and the calls after it are not sent, whatever was decided for them (the batch ruling of the design review of #291). A resumed run counts the denials it was served (APP-006, A8). `details` has `denials_per_run`, `run_id`, `truncated` and the partial-failure report's `calls`, `calls_total` and `calls_shown`, as `script_error`'s; the answer's second text block has what the script printed, and the third the report (JRN-003). The run ends `denied`: its `run_finished` has this code and no `limit`. With no `denials_per_run`, runs have no denial limit.
 

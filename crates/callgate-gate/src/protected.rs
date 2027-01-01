@@ -126,7 +126,7 @@
 //!
 //! 7. **Bounds:** the work is linear, at most [`MAX_READINGS`] readings of
 //!    each string and of each of its words, and no call is refused for its
-//!    size or its cost. What bounds it is where it runs. The check counts
+//!    size. What it costs is bounded by three counts. The check counts
 //!    its own work in units ([`Units`]), over the whole of a call's
 //!    arguments and not again for each string or key. Every step adds its
 //!    units before it does its work, never fewer than the bytes it reads:
@@ -146,8 +146,14 @@
 //!      measured it stands for under 1 ms.
 //!    - **The second,** [`SECOND_COUNT`]: a check that would pass it there
 //!      stops once more, gives its place back and waits for its turn to run
-//!      to its end. It stands for under 10 ms. So the slot the host keeps
+//!      to its end, or to the third. It stands for under 10 ms. So the slot the host keeps
 //!      for the checks under it is never held for longer by one check.
+//!    - **The third,** [`THIRD_COUNT`]: a check that would pass it is made no
+//!      further, and its call is refused for its cost
+//!      ([`PathsRefusal::TooCostly`](crate::PathsRefusal), #846), on every
+//!      path a call takes, before its policy runs: no rule or approval lifts
+//!      it. Like the others it is a count and no clock, so the answer is the
+//!      same on every machine.
 //!    - **A preview** reads the sites of a script one after another
 //!      ([`Gate::read_sites`](crate::Gate::read_sites)). Together they hold
 //!      the async thread for one first count: a site that would pass it
@@ -155,7 +161,8 @@
 //!      one that passes a whole first count alone goes through the host's
 //!      offload.
 //!    - **A stopped check is no answer:** nothing is decided, journaled or
-//!      counted from it, whatever it met so far.
+//!      counted from it, whatever it met so far. At the third count the
+//!      refusal is for the cost, and says nothing of a protected path.
 //!    - **Whose turn:** one check past the second count runs at a time for
 //!      each session; for a request without a session, for the conversation
 //!      it names; and the requests with neither share one turn, so they wait
@@ -219,6 +226,10 @@ pub const FIRST_COUNT: u64 = 250_000;
 /// about 10 ms of work at the dearest rate measured.
 pub const SECOND_COUNT: u64 = 2_500_000;
 
+/// The count past which a call is refused, in [`Units`] (#846): what checking
+/// one call may cost.
+pub const THIRD_COUNT: u64 = 12_500_000_000;
+
 /// What a reading may not hold anywhere (rule 4).
 const LINKS: [&str; 5] = ["/proc/", "/dev/fd", "/dev/std", "/dev/tcp", "/dev/udp"];
 
@@ -259,6 +270,8 @@ pub struct Units<'a> {
     done: Cell<u64>,
     limit: u64,
     stopped: Cell<bool>,
+    /// Whether it stopped at `limit`, and not because its call is gone.
+    at_limit: Cell<bool>,
     ended: Option<&'a AtomicBool>,
 }
 
@@ -270,6 +283,7 @@ impl<'a> Units<'a> {
             done: Cell::new(0),
             limit,
             stopped: Cell::new(false),
+            at_limit: Cell::new(false),
             ended: None,
         }
     }
@@ -291,6 +305,11 @@ impl<'a> Units<'a> {
         self.done.get()
     }
 
+    /// Whether the check stopped at the limit: it costs more than that.
+    pub fn at_limit(&self) -> bool {
+        self.at_limit.get()
+    }
+
     /// Adds `units` for a step of `pass`, before the step's work. Whether
     /// the check stops instead: then the step is not done and adds nothing,
     /// nor does any after it. What a step gives back once the check stopped
@@ -309,6 +328,7 @@ impl<'a> Units<'a> {
             .is_some_and(|ended| ended.load(Ordering::Relaxed));
         if done > self.limit || gone {
             self.stopped.set(true);
+            self.at_limit.set(!gone);
             return true;
         }
         self.done.set(done);

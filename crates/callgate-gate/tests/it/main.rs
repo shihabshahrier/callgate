@@ -14,6 +14,7 @@ mod approvals;
 mod args_hash;
 mod budgets;
 mod check;
+mod check_counts;
 mod clippy_probe;
 mod clock_free;
 mod compile_fail;

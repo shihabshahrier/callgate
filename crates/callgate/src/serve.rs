@@ -710,7 +710,18 @@ pub(crate) fn journal_dir(path: &Path, config: &Path) -> Result<(), String> {
 /// `serve`'s gate on `log`, its larger checks for protected paths in the slots
 /// this machine's cores give (#815).
 fn gate_of_this_machine(log: Arc<dyn callgate_gate::DecisionLog>) -> Gate {
-    Gate::new(log).offloading(Arc::new(crate::protected::CheckSlots::of_this_machine()))
+    let gate = Gate::new(log).offloading(Arc::new(crate::protected::CheckSlots::of_this_machine()));
+    // The test hook `CALLGATE_TEST_CHECK_UNITS=<count>` (test-hooks builds,
+    // #846): a lower count past which a call's check refuses it, so a test
+    // needs no text that takes seconds to read.
+    #[cfg(feature = "test-hooks")]
+    if let Some(count) = std::env::var("CALLGATE_TEST_CHECK_UNITS")
+        .ok()
+        .and_then(|count| count.parse().ok())
+    {
+        return gate.checking_up_to(count);
+    }
+    gate
 }
 
 /// The journal, the dispatcher and the gate `loaded` describes, as the

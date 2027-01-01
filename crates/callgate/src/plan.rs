@@ -37,7 +37,7 @@ use std::time::Duration;
 
 use callgate_catalog::plan::{Argument, Context, Kind, Plan, PlanError, Site, Tools};
 use callgate_gate::approvals::{PlanSite, PlanSummary, Source, Taint, Unnamed};
-use callgate_gate::{Call, InForce, Previewed, RunState, SitePathsRead};
+use callgate_gate::{Call, InForce, PathsRefusal, Previewed, RunState, SitePathsRead};
 use callgate_policy::labels::split;
 use callgate_policy::{Caller, Unknowns, Verdict};
 use callgate_proto::errors::{ErrorCode, ModelError};
@@ -275,8 +275,9 @@ pub(crate) enum Decided {
 #[derive(Debug)]
 pub(crate) struct RefusingSite {
     pub(crate) item: PlanItem,
-    /// Its known arguments name a protected path: no rule was asked.
-    pub(crate) protected: bool,
+    /// Why its known arguments refuse it before the policy, if they do: then
+    /// no rule was asked.
+    pub(crate) refusal: Option<PathsRefusal>,
 }
 
 /// One site, as the preview decided it.
@@ -289,8 +290,9 @@ struct Decision {
     labels: Vec<String>,
     verdict: Verdict,
     depends: bool,
-    /// Its known arguments name a protected path (#297): a certain deny.
-    protected: bool,
+    /// Why its known arguments refuse it before the policy (#297, #846): a
+    /// certain deny.
+    refusal: Option<PathsRefusal>,
     rules: Vec<String>,
     /// Those of `rules` whose verdict is `ask` (APP-004). The item records
     /// them, though a plan's site offers no grant.
@@ -510,7 +512,7 @@ pub(crate) async fn analyze(
                 let names = position_names(&d.site, positions.get(&d.site.tool));
                 let table = parameters.get(&d.site.tool).cloned().unwrap_or_default();
                 RefusingSite {
-                    protected: d.protected,
+                    refusal: d.refusal,
                     item: item(d, names, table, &why, &policy_hash, &[]),
                 }
             })
@@ -628,7 +630,7 @@ fn decide(
     match previewed {
         // Refused at runtime before the policy runs, whatever the rest of
         // its arguments are (the ruling of 9 Dec on #288).
-        Previewed::Protected => Decision {
+        Previewed::Refused(refusal) => Decision {
             site,
             tool,
             arguments,
@@ -636,7 +638,7 @@ fn decide(
             labels,
             verdict: Verdict::Deny,
             depends: false,
-            protected: true,
+            refusal: Some(refusal),
             rules: Vec::new(),
             asking: Vec::new(),
             rule: None,
@@ -653,7 +655,7 @@ fn decide(
                 labels,
                 verdict: evaluation.verdict,
                 depends: preview.depends,
-                protected: false,
+                refusal: None,
                 asking: Calls::asking_of(in_force, &evaluation.matched),
                 rules: evaluation.matched,
                 rule: evaluation.rule,
@@ -745,18 +747,26 @@ fn verdict_text(verdict: Verdict) -> &'static str {
 fn rejected(run_id: &str, denied: &Decision) -> ModelError {
     let line = denied.site.line;
     let tool = &denied.tool;
-    if denied.protected {
-        // #297: no rule is named; the path is not either (errors.md).
-        return ModelError::new(
-            ErrorCode::ProtectedPath,
-            format!(
-                "The script was not run: its call to `{tool}` on line {line} names a path \
-                 callgate protects."
+    if let Some(refusal) = denied.refusal {
+        // No rule is named; nothing of the arguments is either (errors.md).
+        let (code, what, advice) = match refusal {
+            PathsRefusal::Protected => (
+                ErrorCode::ProtectedPath,
+                "names a path callgate protects",
+                "Rewrite the script without that path; ask the user if the task needs callgate's \
+                 own files.",
             ),
-            "Its arguments name a path callgate keeps for itself: its config, policy, lock, \
-             journal, keys or state. No call may name one, whatever the policy says.",
-            "Rewrite the script without that path; ask the user if the task needs callgate's \
-             own files.",
+            PathsRefusal::TooCostly => (
+                ErrorCode::ArgumentsTooCostly,
+                "has arguments that cost too much to check",
+                "Rewrite the script to send the text in smaller parts, each in a call of its own.",
+            ),
+        };
+        return ModelError::new(
+            code,
+            format!("The script was not run: its call to `{tool}` on line {line} {what}."),
+            refusal.reason(),
+            advice,
         )
         .details(json!({
             "run_id": run_id,

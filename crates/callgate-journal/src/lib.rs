@@ -957,12 +957,12 @@ pub struct RefusedSite {
     /// Their hash, or their MAC when anything in them is redacted; `None`
     /// for a site whose arguments are not all literal.
     pub args: Option<BoundArgs>,
-    /// Why: `denied` or `protected_path`.
+    /// Why: `denied`, `protected_path` or `arguments_too_costly`.
     pub code: String,
-    /// The rules that matched; none for a protected path.
+    /// The rules that matched; none for a refusal before the policy.
     pub rules: Vec<String>,
     /// The rule that decided; `None` when no rule allows the call, and for
-    /// a protected path.
+    /// a refusal before the policy (`protected_path`, `arguments_too_costly`).
     pub rule: Option<String>,
     /// The hash of the policy those rules are in, as a `decision` holds it.
     pub policy_hash: String,
