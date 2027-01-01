@@ -3091,4 +3091,45 @@ mod tests {
             assert_eq!(word, 0, "{shape}: bytes of words read alone");
         }
     }
+
+    /// #814 (the tester's read, 8272831054, and the architect's ruling,
+    /// 8272959986): a word with a `\` is read alone though the text as
+    /// written holds none of E3's marks. Its JSON-unescaped reading can hold
+    /// one that the text read as one string does not name: here the word
+    /// unescapes to `file:p/state`, whose scheme's rest is read as `/p/state`.
+    /// E3's search for marks reads the text as written, so a `\` keeps a
+    /// text off it. The same with a newline for the tab; and, as a control,
+    /// the letter written out, which is named through its mark.
+    #[test]
+    fn gat_002_814_a_word_with_a_backslash_is_read_alone_though_it_holds_no_mark() {
+        let paths = paths();
+        for text in [
+            "1\tfile:p/st\\u0061te",
+            "1\nfile:p/st\\u0061te",
+            "1\tfile:p/state",
+        ] {
+            assert!(paths.names(text), "{text:?} names /p/state");
+        }
+    }
+
+    /// #814 (the tester's read, 8272831054, and the architect's ruling,
+    /// 8272959986): E4's saving, which the count row on the large shapes does
+    /// not reach, since none of them holds a protected directory's last
+    /// component. On lower-case ASCII text with no control character, rule
+    /// 5's four cases are one, so its sources are read for one case, not four:
+    /// the text whole and its tokens, under twice its bytes.
+    #[test]
+    fn gat_002_814_rule_5_reads_the_sources_of_equal_cases_once() {
+        let paths = paths();
+        let text = "a/statement/b";
+        work();
+        assert!(!paths.names(text), "{text:?} names nothing");
+        let [_, _, source, ..] = work();
+        assert!(source > 0, "{text:?} reaches rule 5's sources");
+        assert!(
+            source < 2 * text.len(),
+            "{text:?}: {source} bytes of sources, for {} bytes of text",
+            text.len()
+        );
+    }
 }
