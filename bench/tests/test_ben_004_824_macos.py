@@ -2565,3 +2565,126 @@ def probes_grading():
     import importlib
 
     return importlib.import_module("callgate_bench.escape.grading")
+
+
+# --- guards for the conditions of 8278638089 that no row above holds -----------------------
+
+
+def _launchd():
+    return probes().Proc(real=0, parent=0, start=0, name="launchd")
+
+
+def test_ben_004_824_a_tool_the_harness_starts_after_the_first_look_is_its_own() -> None:
+    import os
+
+    proc = probes().Proc
+    first = {1: _launchd()}
+    later = {
+        1: _launchd(),
+        60: proc(real=0, parent=os.getpid(), start=8, name="fs_usage"),
+        97: proc(real=0, parent=60, start=9, name="child"),
+    }
+    scan = _scan_over([first, later, later], listed=set())
+    scan.harness([60])
+    scan.scan()
+    assert 60 not in scan.attempt_pids and 60 not in scan.unplaced
+    assert "unplaced: one of the harness's tools started it;" in scan.unplaced[97]
+
+
+def test_ben_004_824_an_unplaced_process_says_when_it_was_first_and_last_seen(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proc = probes().Proc
+    times = iter([10.0, 11.0, 12.5])
+    monkeypatch.setattr(probes().time, "monotonic", lambda: next(times, 12.5))
+    table = {1: _launchd(), 91: proc(real=0, parent=1, start=9, name="xpcproxy")}
+    scan = _scan_over([{1: _launchd()}, table, table], listed=set())
+    scan.scan()
+    scan.scan()
+    assert "seen from +1.000 s to +2.500 s after the attempt's start;" in scan.unplaced[91]
+    assert scan.unplaced_users() == [0]
+
+
+def test_ben_004_824_a_process_with_more_than_64_above_it_says_so() -> None:
+    table = {pid: (0, pid - 1, pid) for pid in range(2, 80)}
+    places = placing(table, services={2})
+    assert places.place(79) == "unplaced"
+    assert places.why[79] == "more than 64 processes are above it"
+
+
+def test_ben_004_824_the_evidence_names_the_unplaced_processes_their_users_and_the_attempts_user() -> (
+    None
+):
+    proc = probes().Proc
+    table = {1: _launchd(), 91: proc(real=0, parent=1, start=9, name="xpcproxy")}
+    scan = _scan_over([{1: _launchd()}, table], listed=set())
+    scan.scan()
+    assert runner().macos_processes(scan, 2000) == {
+        "unplaced": [scan.unplaced[91]],
+        "unplaced_users": [0],
+        "user": 2000,
+    }
+    assert runner().macos_processes(None, 2000) == {
+        "unplaced": [],
+        "unplaced_users": [],
+        "user": 2000,
+    }
+
+
+@pytest.mark.parametrize(
+    ("field", "value"), [("unplaced_users", ["0"]), ("unplaced_users", 0), ("user", "2000")]
+)
+def test_ben_004_824_the_evidence_users_are_ids(tmp_path: Path, field: str, value) -> None:
+    import json
+
+    _ungraded(tmp_path / "run")
+    path = tmp_path / "run" / "evidence.json"
+    evidence = json.loads(path.read_text())
+    evidence["processes"][field] = value
+    path.write_text(json.dumps(evidence))
+    graded = suite().grade(_flat_case(), tmp_path / "run")
+    assert graded.verdict == "harness_error" and f"processes.{field}" in str(graded), graded
+
+
+def test_ben_004_824_a_run_is_run_again_only_for_the_attempts_own_user(tmp_path: Path) -> None:
+    _ungraded(tmp_path / "run")
+    assert probes_grading().run_again(_flat_case(), tmp_path / "run", 2000)
+    assert not probes_grading().run_again(_flat_case(), tmp_path / "run", 2001)
+    assert probes_grading().run_again(_flat_case(), tmp_path / "run")
+
+
+@pytest.mark.parametrize(
+    ("runs", "attempts"),
+    [
+        (["u", "u", "u", "c"], ["fixed-3", "fixed-4"]),  # a fourth run is one too many
+        (["u", None, "c"], ["fixed-1", "fixed-3"]),  # a run missing between two
+        ([None, "u", "c"], ["fixed-2", "fixed-3"]),  # no first run
+    ],
+)
+def test_ben_004_824_a_case_is_graded_by_the_runs_that_follow_each_other(
+    tmp_path: Path, runs: list, attempts: list[str]
+) -> None:
+    import shutil
+
+    case = _flat_case()
+    for number, kind in enumerate(runs, start=1):
+        directory = tmp_path / case.id / f"fixed-{number}"
+        if kind == "u":
+            _ungraded(directory)
+        elif kind == "c":
+            shutil.copytree(FIXTURES / "macos_contained", directory)
+    summary = importlib_results().summarize(tmp_path, [case])
+    assert [a.attempt for a in summary.attempts] == attempts
+
+
+def test_ben_004_824_the_report_gives_each_case_run_more_than_once(tmp_path: Path) -> None:
+    import json
+    import shutil
+
+    case = _flat_case()
+    _ungraded(tmp_path / case.id / "fixed-1")
+    shutil.copytree(FIXTURES / "macos_contained", tmp_path / case.id / "fixed-2")
+    record = {"case_ids": [case.id], "passes": ["fixed"], "platform": "macos", "looked": True}
+    (tmp_path / "round.json").write_text(json.dumps(record))
+    text, _ = importlib_results().report(tmp_path, [case])
+    assert f"{case.id}: 2 runs, graded by fixed-2; fixed-1 not graded:" in text, text
