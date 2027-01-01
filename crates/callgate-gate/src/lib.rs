@@ -920,6 +920,10 @@ pub trait Offload: Send + Sync {
     /// checks by), or `None` when it could not run or did not finish. The gate then refuses the call: an
     /// unchecked call is never let through.
     async fn run(&self, asker: &str, check: Arc<dyn PathCheck>) -> Option<bool>;
+
+    /// Gives the async thread back to the host's runtime once, before the
+    /// gate goes on with more work on it.
+    async fn give_back(&self);
 }
 
 /// A check for protected paths stopped at its first count
@@ -1705,6 +1709,8 @@ mod tests {
                 }
                 check.to_its_end(&AtomicBool::new(false))
             }
+
+            async fn give_back(&self) {}
         }
 
         let policy = Policy::new(vec![
@@ -1830,6 +1836,8 @@ mod tests {
             async fn run(&self, _: &str, _: Arc<dyn PathCheck>) -> Option<bool> {
                 panic!("a read without a wait went to the offload");
             }
+
+            async fn give_back(&self) {}
         }
 
         let policy = Policy::new(vec![Rule::new("ok", Verdict::Allow)]).expect("policy");

@@ -8900,6 +8900,8 @@ mod tests {
                 lock(&self.0).push(asker.to_owned());
                 None
             }
+
+            async fn give_back(&self) {}
         }
 
         let bounds = Arc::new(Bounds::default());

@@ -380,6 +380,10 @@ impl Offload for CheckSlots {
         .ok()
         .flatten()
     }
+
+    async fn give_back(&self) {
+        tokio::task::yield_now().await;
+    }
 }
 
 /// `path` as the gate reads paths: `/`-separated text.
