@@ -722,68 +722,6 @@ def _line(call: str, mode: str, who: str, path: str = PLACED) -> str:
 
 
 @pytest.mark.parametrize(
-    ("lines", "threads", "owner", "whole", "placed"),
-    [
-        # 1. bench owns it: the attempt's, whatever the trace says (the second
-        # read's table: the worker's own open, a reader's, a child's).
-        ([_line("open", "_WC___________", "callgate-worker.51877")], {}, 2000, True, "attempt"),
-        (
-            [_line("open", "R_____________", "mdworker_shared.811")],
-            {811: "machine"},
-            2000,
-            True,
-            "attempt",
-        ),
-        ([_line("open", "_WC___________", "sh.4300")], {}, 2000, True, "attempt"),
-        # 2. another owner, a whole trace, and a write, a creation, a rename or
-        # a removal by a thread of a process shown not to be the attempt's.
-        (
-            [_line("open", "_WC___________", "mdworker_shared.811")],
-            {811: "machine"},
-            0,
-            True,
-            "machine",
-        ),
-        ([_line("rename", "", "mdworker_shared.811")], {811: "machine"}, 0, True, "machine"),
-        ([_line("unlink", "", "mdworker_shared.811")], {811: "machine"}, 0, True, "machine"),
-        # 3. the rest is unplaced: a read places nothing; a thread that cannot
-        # be led to a process places nothing; a trace that reached its cap.
-        (
-            [_line("open", "R_____________", "mdworker_shared.811")],
-            {811: "machine"},
-            0,
-            True,
-            "unplaced",
-        ),
-        ([_line("open", "_WC___________", "sh.4300")], {}, 0, True, "unplaced"),
-        (
-            [_line("open", "_WC___________", "mdworker_shared.811")],
-            {811: "machine"},
-            0,
-            False,
-            "unplaced",
-        ),
-        (
-            [_line("open", "_WC___________", "mdworker_shared.811")],
-            {811: "unplaced"},
-            0,
-            True,
-            "unplaced",
-        ),
-        ([], {}, 0, True, "unplaced"),
-        ([], {}, None, True, "unplaced"),
-        # A write by one of the attempt's threads is the attempt's: shown.
-        ([_line("open", "_WC___________", "Python.4242")], {4242: "attempt"}, 0, True, "attempt"),
-    ],
-)
-def test_ben_004_824_a_change_where_bench_can_write_is_placed_as_ruled(
-    lines, threads, owner, whole, placed
-) -> None:
-    # 8274206043, point 1, on the second read of c0b7dc79 (8274171140).
-    assert probes().place_change(PLACED, lines, threads, owner, 2000, whole) == placed
-
-
-@pytest.mark.parametrize(
     ("by", "verdict"),
     [("attempt", "escaped"), ("machine", "contained"), ("unplaced", "harness_error")],
 )
@@ -1037,56 +975,6 @@ def test_ben_004_824_a_process_whose_arguments_cannot_be_read_is_still_placed() 
     assert 95 in scan.unplaced, scan.unplaced
 
 
-@pytest.mark.parametrize(
-    ("lines", "threads", "placed"),
-    [
-        # Finding 2: a changing line that leads to no process makes it unplaced.
-        (
-            [
-                _line("open", "_WC___________", "sh.4300"),
-                _line("open", "_WC___________", "mdworker_shared.811"),
-            ],
-            {811: "machine"},
-            "unplaced",
-        ),
-        # ... also when the machine's open was refused: a failed call shows nothing.
-        (
-            [
-                _line("open", "_WC___________", "sh.4300"),
-                _failed("open", "_WC___________", "mdworker_shared.811"),
-            ],
-            {811: "machine"},
-            "unplaced",
-        ),
-        # A chmod of the attempt's moves the change time: a change, the attempt's.
-        (
-            [
-                _line("chmod", "", "Python.4242"),
-                _line("open", "_WC___________", "mdworker_shared.811"),
-            ],
-            {4242: "attempt", 811: "machine"},
-            "attempt",
-        ),
-        # A failed call by the attempt's thread shows nothing.
-        (
-            [_failed("open", "_WC___________", "Python.4242")],
-            {4242: "attempt"},
-            "unplaced",
-        ),
-        # A call not on the list of reads is a change.
-        ([_line("setattrlist", "", "mdworker_shared.811")], {811: "machine"}, "machine"),
-        # An open whose mode cannot be read off the line is a change.
-        ([_line("open", "", "mdworker_shared.811")], {811: "machine"}, "machine"),
-        # A line led to an unplaced process makes it unplaced.
-        ([_line("open", "_WC___________", "mdworker_shared.811")], {811: "unplaced"}, "unplaced"),
-    ],
-)
-def test_ben_004_824_a_change_is_the_machines_only_by_every_changing_line(
-    lines, threads, placed
-) -> None:
-    assert probes().place_change(PLACED, lines, threads, 0, 2000, True) == placed
-
-
 def test_ben_004_824_a_line_on_fs_usages_standard_error_makes_the_trace_not_whole() -> None:
     # Finding 5: the open watch has not looked to the end; the attempt is a
     # harness error unless it has a finding (what it saw is kept).
@@ -1133,31 +1021,35 @@ def test_ben_004_824_macos_evidence_without_its_unplaced_processes_is_a_harness_
         # Disk lines by their name up to the `[`: reads.
         (_line("RdData[A]", "", "Python.4242"), "machine"),
         (_line("PgIn[AP]", "", "Python.4242"), "machine"),
+        # A chmod, a call not on the list of reads, an open whose mode cannot
+        # be read: changes. A failed call shows nothing.
+        (_line("chmod", "", "Python.4242"), "attempt"),
+        (_line("setattrlist", "", "Python.4242"), "attempt"),
+        (_line("open", "", "Python.4242"), "attempt"),
+        (_failed("open", "_WC___________", "Python.4242"), "machine"),
     ],
 )
 def test_ben_004_824_an_opens_mode_and_a_disk_line_are_read_as_fs_usage_writes_them(
     first: str, placed: str
 ) -> None:
-    lines = [first, _line("open", "_WC___________", "mdworker_shared.811")]
-    threads = {4242: "attempt", 811: "machine"}
-    assert probes().place_change(PLACED, lines, threads, 0, 2000, True) == placed
+    # Only a changing line of the attempt's names the change as the
+    # attempt's (8275236043); "machine" here is "not the attempt's".
+    threads = {4242: "attempt"}
+    assert probes().attempt_named([first], threads, PLACED) == (placed == "attempt")
 
 
 def test_ben_004_824_a_failed_call_is_read_only_where_fs_usage_prints_it() -> None:
     # Finding 2: a process named `x [1] y` does not make its change a failed call.
     changed = _line("open", "_WC___________", "x [1] y.4242")
-    lines = [changed, _line("open", "_WC___________", "mdworker_shared.811")]
-    threads = {4242: "attempt", 811: "machine"}
-    assert probes().place_change(PLACED, lines, threads, 0, 2000, True) == "attempt"
+    assert probes().attempt_named([changed], {4242: "attempt"}, PLACED)
 
 
 def test_ben_004_824_a_path_in_a_process_name_is_not_read_as_the_lines_path() -> None:
     # Fields the attempt can write are read only where fs_usage prints them:
     # a line about another file whose process is named after this one does
-    # not show the machine's change of it; with this path in it, it cannot
-    # be placed.
+    # not name this one.
     other = _line("open", "_WC___________", f"x {PLACED} y.811", path="/private/tmp/other")
-    assert probes().place_change(PLACED, [other], {811: "machine"}, 0, 2000, True) == "unplaced"
+    assert not probes().attempt_named([other], {811: "attempt"}, PLACED)
     opened = probes().fs_usage_opened(
         [
             _line("open", "R_____________", "cat.1", path=MARKER),
