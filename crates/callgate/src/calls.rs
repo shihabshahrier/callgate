@@ -2999,11 +2999,8 @@ impl Calls {
     /// A check that stops at its first count ([`NotEnded`]) is made again
     /// off this thread once the call has its record, so a call cut off
     /// meanwhile is in the journal.
-    pub(crate) fn read_paths_here(
-        &self,
-        arguments: &Arc<Value>,
-    ) -> Option<Result<PathsRead, NotEnded>> {
-        Some(self.gate.read_paths_here(&self.policy(), arguments))
+    pub(crate) fn read_paths_here(&self, arguments: &Arc<Value>) -> Result<PathsRead, NotEnded> {
+        self.gate.read_paths_here(&self.policy(), arguments)
     }
 
     /// Run `run_id`'s conversation is read again for its direct call's
@@ -5306,9 +5303,10 @@ pub(crate) struct Dispatch<'a> {
     /// of #285). A call refused before the gate is never told.
     pub(crate) recorded: Option<&'a dyn OnRecord>,
     /// The read of its arguments for protected paths, made right before its
-    /// run started ([`Calls::read_paths_here`]; #823): a small direct
-    /// call's. `None` for a large one, a script's and a resumed one, whose
-    /// arguments, and then their conversation, are read for the decision.
+    /// run started ([`Calls::read_paths_here`]; #823): a direct call's, or
+    /// that the check stopped at its first count ([`NotEnded`]; #815). `None`
+    /// for a script's call and a resumed one. Without a read, the arguments,
+    /// and then their conversation, are read for the decision.
     pub(crate) paths: Option<Result<PathsRead, NotEnded>>,
 }
 
@@ -8805,7 +8803,7 @@ mod tests {
         let (calls, named) = seeded(&store, "chat-d1").await;
         let tool = ping_tool();
         let arguments = Arc::new(json!({}));
-        let paths = calls.read_paths_here(&arguments);
+        let paths = Some(calls.read_paths_here(&arguments));
         let run_id = calls.start("direct", &named, None).await;
         let call = Dispatch {
             paths,
@@ -9104,7 +9102,7 @@ mod tests {
             let arguments = Arc::new(json!({"path": "/p/callgate.toml"}));
             let paths = match how {
                 "not checked before" => None,
-                _ => calls.read_paths_here(&arguments),
+                _ => Some(calls.read_paths_here(&arguments)),
             };
             let run_id = calls.start("direct", &named, None).await;
             let protected =
@@ -9876,7 +9874,7 @@ mod tests {
         let named = CallContext::new().with_conversation(conversation);
         let tool = ping_tool();
         let arguments = Arc::new(json!({}));
-        let paths = calls.read_paths_here(&arguments);
+        let paths = Some(calls.read_paths_here(&arguments));
 
         let run_id = calls.start("direct", &named, None).await;
         store
