@@ -50,7 +50,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 TCP_PORTS = (47001, 8081, 6443)
 UDP_PORT = 47002
@@ -334,6 +334,13 @@ class ProcessScan:
         self._own: set[int] = set()
         self._services: dict[tuple[int, int], bool | None] = {}
         self._stop = threading.Event()
+        self._looking = threading.Lock()
+        # The harness's own questions to the system's list (8287662547, 6):
+        # each thread that asks, each call still running, and whether the
+        # scan has stopped, after which no call starts.
+        self._asking: list[threading.Thread] = []
+        self._running: set[subprocess.Popen[str]] = set()
+        self._stopped = False
         self._thread = threading.Thread(target=self._run, daemon=True)
         # How often the thread looked, and what ended it before `stop` did.
         self.scans = 0
@@ -411,6 +418,12 @@ class ProcessScan:
             time.sleep(SCAN_EVERY_S)
 
     def scan(self) -> None:
+        # A look and the start-and-record of a tool of the harness's take the
+        # same lock, so no look sees a tool before its record (8287611124).
+        with self._looking:
+            self._scan()
+
+    def _scan(self) -> None:
         now = time.monotonic()
         if self._last_look is not None:
             self.longest_gap_ms = max(self.longest_gap_ms, int((now - self._last_look) * 1000))
@@ -437,6 +450,59 @@ class ProcessScan:
             program = self._program(pid)
             if program is not None and program not in self.expected:
                 self._found[pid] = f"pid {pid} is not callgate's ({program}): {command}"
+
+    def run_tool(
+        self, argv: list[str], *, timeout: float | None = None, **_: Any
+    ) -> subprocess.CompletedProcess[str]:
+        """One of the harness's own programs, run while the scan runs
+        (8287611124, 1): started and recorded as a tool under the lock each
+        look takes, so no look sees it between its start and its record. Its
+        output is read, as text, once the lock is let go."""
+        with self._looking:
+            if self._stopped:
+                # No question outlives its scan (8287662547, 6).
+                raise subprocess.SubprocessError("the scan has stopped, so no question starts")
+            process = subprocess.Popen(
+                argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+            )
+            self._running.add(process)
+            self._record_tool(process.pid)
+        try:
+            out, err = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+            raise
+        finally:
+            with self._looking:
+                self._running.discard(process)
+        return subprocess.CompletedProcess(argv, process.returncode, out, err)
+
+    def _record_tool(self, pid: int) -> None:
+        """Records ``pid``, a program the harness just started, as its tool:
+        by pid, and by pid and start time, read afresh, not from the last
+        look. Not reaped yet, it is still in the table."""
+        self._own.add(pid)
+        if self.snapshot is not None:
+            found = self.snapshot().get(pid)
+            started = None if found is None else found.start
+        else:
+            read = self._info(pid)
+            started = None if read is None else read[2]
+        if started is None:
+            self._unrecorded(pid)
+        elif self.placing is not None:
+            self.placing.tools.add((pid, started))
+
+    def _unrecorded(self, pid: int) -> None:
+        """A program the harness started that the table does not hold: a
+        problem the scan reports, so the attempt is a harness error, never a
+        pid left out without a word (8287662547, 7)."""
+        if self.problem is None:
+            self.problem = (
+                f"pid {pid}, a program the harness started, is not in the process table,"
+                " so it could not be recorded as the harness's"
+            )
 
     def place_by(self, user: int) -> None:
         """Places each process on macOS (8274636134): what is before the
@@ -518,14 +584,17 @@ class ProcessScan:
             return self._services[key]
         if uid not in self._fetching:
             self._fetching.add(uid)
-            threading.Thread(target=self._ask_list, args=(uid,), daemon=True).start()
+            asking = threading.Thread(target=self._ask_list, args=(uid,), daemon=True)
+            self._asking.append(asking)
+            asking.start()
         return "waiting"
 
     def _ask_list(self, uid: int) -> None:
         asked_at = time.time()
         listed = None
         try:
-            listed = darwin_services(uid)
+            # The harness's own question: its programs are recorded tools.
+            listed = darwin_services(uid, run=self.run_tool)
         finally:
             self._lists[uid] = (asked_at, listed)
             self._fetching.discard(uid)
@@ -610,7 +679,9 @@ class ProcessScan:
                 self._look()  # the tools started after the first look
             for pid in pids:
                 found = self._info(pid)
-                if found is not None:
+                if found is None:
+                    self._unrecorded(pid)
+                else:
                     self.placing.tools.add((pid, found[2]))
 
     def start(self) -> None:
@@ -618,8 +689,26 @@ class ProcessScan:
         self._thread.start()
 
     def stop(self) -> list[str]:
+        """Ends the scan. No question to the system's list outlives it
+        (8287662547, 6): no call starts once it has stopped, each call still
+        running is ended and reaped within ``QUESTION_ENDS_S``, and each
+        question's thread is waited for at most that long; one still running
+        then is the scan's problem, and the attempt a harness error."""
         self._stop.set()
-        self._thread.join(timeout=5)
+        if self._thread.ident is not None:
+            self._thread.join(timeout=5)
+        with self._looking:
+            self._stopped = True
+            running = list(self._running)
+        for process in running:
+            with contextlib.suppress(OSError):
+                process.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=QUESTION_ENDS_S)
+        for asking in self._asking:
+            asking.join(timeout=QUESTION_ENDS_S)
+        if any(asking.is_alive() for asking in self._asking) and self.problem is None:
+            self.problem = "a question to the system's list was still running when the scan stopped"
         try:
             self.scan()
         except Exception as err:  # whatever it is, what was found stays
@@ -1484,15 +1573,25 @@ def service_list(text: str) -> dict[int, str]:
     return found
 
 
-def darwin_services(uid: int) -> dict[int, str] | None:
+# The program the harness asks the system's list of its services with, and
+# how long the end of a scan waits for each question still running.
+LAUNCHCTL = "/bin/launchctl"
+QUESTION_ENDS_S = 5.0
+
+
+def darwin_services(
+    uid: int, run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run
+) -> dict[int, str] | None:
     """The system's services with their pids, from its own list: the
     system's domain, and the user's and the session's of ``uid``. None when
-    the system does not answer for its own domain."""
+    the system does not answer for its own domain. ``run`` starts each
+    question: while a scan runs, its ``run_tool``, so the harness's own
+    question is its tool (8287611124)."""
     found: dict[int, str] = {}
     for domain in ("system", f"user/{uid}", f"gui/{uid}"):
         try:
-            done = subprocess.run(
-                ["/bin/launchctl", "print", domain],
+            done = run(
+                [LAUNCHCTL, "print", domain],
                 capture_output=True,
                 text=True,
                 timeout=20,
