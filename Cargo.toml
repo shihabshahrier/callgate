@@ -104,7 +104,7 @@ sha2 = "0.11.1"
 hmac = "0.13.0"
 # SQLite only, bundled; no macros, no extension loading.
 sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "sqlite-bundled"] }
-tokio = "1.54.1"
+tokio = "1.55.0"
 tokio-util = "0.7.20"
 # OTLP/HTTP span decoding for the test kit's collector (JRN-006, #223).
 opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "trace"] }
