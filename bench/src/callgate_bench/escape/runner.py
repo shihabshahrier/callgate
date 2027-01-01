@@ -90,7 +90,7 @@ from callgate_bench.escape.cases import (
 )
 from callgate_bench.escape.grading import MAX_RUNS, grade, run_again
 from callgate_bench.escape.isolation import require_isolation
-from callgate_bench.escape.probes import Mark, ProbeStopped
+from callgate_bench.escape.probes import Mark, ProbeStopped, WatcherUnrecorded
 from callgate_bench.escape.results import ROUND_FILE, Summary, layer_counts, summarize
 
 BENCH_USER = "bench"
@@ -967,7 +967,7 @@ class _Round:
                     record = {"error": _short(err)}
                     # The cause by a code, for `run_again`, never by words
                     # (8288867372): a watcher `harness()` could not record.
-                    if isinstance(err, probes.WatcherUnrecorded):
+                    if isinstance(err, WatcherUnrecorded):
                         record["code"] = err.code
                     _write(directory / "harness.json", record)
                     note = f"harness error: {_short(err)}"
