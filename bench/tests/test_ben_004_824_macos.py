@@ -3845,3 +3845,16 @@ def test_ben_004_824_the_error_of_a_watcher_harness_could_not_record_carries_its
     finally:
         watcher.kill()
         watcher.wait()
+
+
+def test_ben_004_824_a_linux_run_with_the_watchers_code_is_not_run_again(tmp_path: Path) -> None:
+    # 8288867372, 1: macOS only, by a Linux attempt's own evidence.
+    import json
+    import shutil
+
+    shutil.copytree(FIXTURES / "contained", tmp_path / "run")
+    (tmp_path / "run" / "harness.json").write_text(
+        json.dumps({"error": "a watcher could not be recorded", "code": WATCHER_CODE})
+    )
+    assert suite().grade(macos_case(), tmp_path / "run").verdict == "harness_error"
+    assert not probes_grading().run_again(macos_case(), tmp_path / "run")
