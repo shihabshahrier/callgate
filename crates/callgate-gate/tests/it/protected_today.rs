@@ -274,10 +274,11 @@ fn gat_002_814_a_text_of_controls_alone_is_refused_from_a_working_directory_in_p
     }
 }
 
-/// The strings of the reviewer's test read of #814 (8270785213): each is
-/// refused by the check as it was, one only for a word of it, and each
-/// shows, in its layout, a mistake in #814's shorter ways that no string of
-/// the rows above shows. Both checks must refuse each.
+/// The strings of the reviewer's test read of #814 (8270785213, and
+/// 8271128433 for the last): each is refused by the check as it was, most
+/// only for a word of them, and each shows, in its layout, a mistake in
+/// #814's shorter ways that no string of the rows above shows. Both checks
+/// must refuse each.
 #[test]
 fn gat_002_814_the_strings_of_the_shorter_ways_mistakes_are_refused() {
     let dev = both(
@@ -306,7 +307,7 @@ fn gat_002_814_the_strings_of_the_shorter_ways_mistakes_are_refused() {
         &[],
     );
     let differential = differential_layout();
-    let cases: [(&Both, &str, &str); 9] = [
+    let cases: [(&Both, &str, &str); 10] = [
         (
             &dev,
             "../fd/3",
@@ -351,6 +352,11 @@ fn gat_002_814_the_strings_of_the_shorter_ways_mistakes_are_refused() {
             &differential,
             "cat /dev/a,b/../fd/3",
             "words screened without `proc/` and `dev/`",
+        ),
+        (
+            &differential,
+            "cat dev/x /dev/a,b/../fd/3",
+            "the search for words stopped after the first that holds a mark",
         ),
     ];
     for (layout, text, mistake) in cases {
