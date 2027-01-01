@@ -745,6 +745,39 @@ mod tests {
     }
 
     #[test]
+    fn gat_002_814_bench_check_holds_the_three_large_shapes_to_25_ms() {
+        // #814, criterion 6: the check of a call with just under 1 MiB of
+        // text, with the protected paths `serve` sets, is held to criterion
+        // 3's 25 ms, p50 and p99, in each of the three shapes; the text of
+        // criterion 5 and the long word with no protected paths stay
+        // reported only.
+        let limits = |name: &str| {
+            BUDGETS
+                .iter()
+                .find(|budget| budget.name == name)
+                .map(|budget| (budget.group, budget.baseline, budget.limits))
+        };
+        let large = Some(Limits {
+            p50_ms: 25.0,
+            p99_ms: Some(25.0),
+        });
+        for shape in ["long_word", "short_words", "separators"] {
+            assert_eq!(
+                limits(&format!("gate_check_protected_large_{shape}")),
+                Some(("gate_check", "noop", large)),
+                "{shape}"
+            );
+        }
+        for reported in ["gate_check_protected_large_steps", "gate_check_large"] {
+            assert_eq!(
+                limits(reported),
+                Some(("gate_check", "noop", None)),
+                "{reported}"
+            );
+        }
+    }
+
+    #[test]
     fn g7_times_are_utc() {
         let now = now_utc();
         assert_eq!(now.len(), 20, "{now}");
