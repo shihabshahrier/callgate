@@ -944,6 +944,13 @@ async fn held_load(alpha_ttl: Value, stages: &str) -> (Setup, Child, Client, std
         "the load kept no listing: {}",
         setup.stderr()
     );
+    // beta's request comes at once with alpha's, but nothing orders it
+    // before alpha's answer and keep (note 1 of 8269736725 on #786): wait
+    // for it, as the load's store row does.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while setup.listings() != (1, 1) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_eq!(
         setup.listings(),
         (1, 1),
@@ -1115,6 +1122,9 @@ async fn con_005_795_the_load_stores_no_catalog_older_than_the_listings_kept() {
     // its older listing of alpha, which offered `echo`. A search for "echo"
     // must not offer `alpha.echo`, and lists nothing to find that out
     // (criterion 4 of #795): alpha is listed twice, beta once.
+    // On a slow machine the load may not have stored its catalog 7 s after
+    // beta's listing arrived; the search then builds its own, and the row
+    // passes without trying the load's store (note 2 of 8269736725).
     let setup = changing_alpha_slow_beta();
     let (child, client) = setup.serve().await;
     let deadline = std::time::Instant::now() + Duration::from_secs(20);

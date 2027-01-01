@@ -561,6 +561,9 @@ async fn con_001_786_a_resume_that_meets_the_load_in_flight_runs_on_half_the_wor
     // waits for the load's listing of `svc` and takes it, from the deepest
     // point of that path, on half the worker stack: `svc` is listed once by
     // the second `serve`.
+    // On a slow machine the replay may outlast the hold, and the call then
+    // takes a listing already kept: the row passes without meeting the
+    // listing in flight (note 3 of 8269736725).
     const HOLD_MS: u64 = 3_000;
     let setup = Setup::new(Svc::stdio_holding_listings(HOLD_MS), TERMINAL);
     let run = approved_after_a_restart(&setup, SCRIPT).await;
