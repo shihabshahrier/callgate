@@ -74,7 +74,7 @@ bstr 1.13.1, under MIT
 bytecount 0.6.9, under MIT
 bytemuck 1.25.2, under MIT
 byteorder 1.5.0, under MIT
-bytes 1.12.1, under MIT
+bytes 1.12.2, under MIT
 camino 1.2.6, under MIT
 castaway 0.2.4, under MIT
 cbc 0.2.1, under MIT
@@ -85,8 +85,8 @@ chacha20poly1305 0.11.0, under MIT
 char_str 0.0.4, under MIT
 chrono 0.4.45, under MIT
 cipher 0.5.2, under MIT
-clap 4.6.7, under MIT
-clap_builder 4.6.7, under MIT
+clap 4.6.10, under MIT
+clap_builder 4.6.10, under MIT
 clap_lex 1.1.1, under MIT
 cmov 0.5.4, under MIT
 collection_literals 1.0.3, under MIT
@@ -188,11 +188,11 @@ inventory 0.3.25, under MIT
 ipnet 2.12.2, under MIT
 is-macro 0.3.8, under Apache-2.0
 is_terminal_polyfill 1.70.2, under MIT
-itertools 0.14.0, under MIT
+itertools 0.13.0, under MIT
 itertools 0.15.0, under MIT
 itoa 1.0.18, under MIT
-jiff 1.0.3, under MIT
-jiff-core 1.0.2, under MIT
+jiff 1.1.1, under MIT
+jiff-core 1.1.1, under MIT
 jiter 0.19.0, under MIT
 jsonschema 0.65.0, under MIT
 jsonschema-graph 0.65.0, under MIT
@@ -223,7 +223,7 @@ mime 0.3.17, under MIT
 minicbor 2.3.1, under BlueOak-1.0.0
 minicbor-serde 0.7.2, under BlueOak-1.0.0
 minimal-lexical 0.2.1, under MIT
-mio 1.2.4, under MIT
+mio 1.2.6, under MIT
 monty 1.7.0, under MIT AND Python-2.0.1
 monty-alloc 1.7.0, under MIT
 monty-macros 1.7.0, under MIT
@@ -276,8 +276,8 @@ proc-macro-crate 3.5.0, under MIT
 proc-macro-utils 0.10.0, under MIT
 proc-macro2 1.0.107, under MIT
 process-wrap 10.0.1, under MIT
-prost 0.14.4, under Apache-2.0
-prost-derive 0.14.4, under Apache-2.0
+prost 0.14.6, under Apache-2.0
+prost-derive 0.14.6, under Apache-2.0
 psm 0.1.32, under MIT
 quote 1.0.47, under MIT
 quote-use 0.9.0, under MIT
@@ -386,24 +386,24 @@ thiserror-impl 2.0.21, under MIT
 thread_local 1.1.10, under MIT
 tinystr 0.8.5, under Unicode-3.0
 tinyvec 1.13.3, under MIT
-tokio 1.54.1, under MIT
+tokio 1.55.0, under MIT
 tokio-macros 2.7.2, under MIT
 tokio-rustls 0.26.6, under MIT
 tokio-stream 0.1.19, under MIT
 tokio-util 0.7.20, under MIT
-toml 1.1.8+spec-1.1.0, under MIT
+toml 1.2.0+spec-1.1.0, under MIT
 toml_datetime 1.1.2+spec-1.1.0, under MIT
 toml_edit 0.25.17+spec-1.1.0, under MIT
 toml_parser 1.1.5+spec-1.1.0, under MIT
-toml_writer 1.1.3+spec-1.1.0, under MIT
+toml_writer 1.2.0+spec-1.1.0, under MIT
 tower 0.5.3, under MIT
 tower-http 0.6.11, under MIT
 tower-layer 0.3.3, under MIT
 tower-service 0.3.3, under MIT
-tracing 0.1.44, under MIT
-tracing-attributes 0.1.31, under MIT
+tracing 0.1.45, under MIT
+tracing-attributes 0.1.32, under MIT
 tracing-core 0.1.36, under MIT
-tracing-subscriber 0.3.23, under MIT
+tracing-subscriber 0.3.24, under MIT
 try-lock 0.2.5, under MIT
 ty_combine 0.0.21, under MIT
 ty_module_resolver 0.0.21, under MIT
@@ -440,6 +440,7 @@ windows-core 0.62.2, under MIT
 windows-future 0.3.2, under MIT
 windows-implement 0.60.2, under MIT
 windows-interface 0.59.3, under MIT
+windows-link 0.101.0, under MIT
 windows-link 0.2.1, under MIT
 windows-native-keyring-store 1.1.0, under MIT
 windows-numerics 0.3.1, under MIT
@@ -460,7 +461,7 @@ zcheapstr 1.2.0, under MIT
 zerocopy 0.8.63, under MIT
 zerofrom 0.1.8, under Unicode-3.0
 zerofrom-derive 0.1.8, under Unicode-3.0
-zeroize 1.9.1, under MIT
+zeroize 1.9.2, under MIT
 zeroize_derive 1.5.0, under MIT
 zerotrie 0.2.5, under Unicode-3.0
 zerovec 0.11.9, under Unicode-3.0
@@ -569,8 +570,8 @@ DEALINGS IN THE SOFTWARE.
 ==== text 4 of 209 (MIT) ====
   aho-corasick 1.1.5: LICENSE-MIT in its package
   byteorder 1.5.0: LICENSE-MIT in its package
-  jiff 1.0.3: LICENSE-MIT in its package
-  jiff-core 1.0.2: LICENSE-MIT in its package
+  jiff 1.1.1: LICENSE-MIT in its package
+  jiff-core 1.1.1: LICENSE-MIT in its package
   memchr 2.8.3: LICENSE-MIT in its package
 ====
 
@@ -630,19 +631,19 @@ DEALINGS IN THE SOFTWARE.
   anstyle-parse 1.0.0: LICENSE-MIT in its package
   anstyle-query 1.1.5: LICENSE-MIT in its package
   anstyle-wincon 3.0.11: LICENSE-MIT in its package
-  clap 4.6.7: LICENSE-MIT in its package
-  clap_builder 4.6.7: LICENSE-MIT in its package
+  clap 4.6.10: LICENSE-MIT in its package
+  clap_builder 4.6.10: LICENSE-MIT in its package
   clap_lex 1.1.1: LICENSE-MIT in its package
   colorchoice 1.0.5: LICENSE-MIT in its package
   is_terminal_polyfill 1.70.2: LICENSE-MIT in its package
   once_cell_polyfill 1.70.2: LICENSE-MIT in its package
   ruff_annotate_snippets 0.0.21: LICENSE-MIT in its package
   serde_spanned 1.1.2: LICENSE-MIT in its package
-  toml 1.1.8+spec-1.1.0: LICENSE-MIT in its package
+  toml 1.2.0+spec-1.1.0: LICENSE-MIT in its package
   toml_datetime 1.1.2+spec-1.1.0: LICENSE-MIT in its package
   toml_edit 0.25.17+spec-1.1.0: LICENSE-MIT in its package
   toml_parser 1.1.5+spec-1.1.0: LICENSE-MIT in its package
-  toml_writer 1.1.3+spec-1.1.0: LICENSE-MIT in its package
+  toml_writer 1.2.0+spec-1.1.0: LICENSE-MIT in its package
 ====
 
 Copyright (c) Individual contributors
@@ -2008,7 +2009,7 @@ The above copyright notice and this permission notice (including the next paragr
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==== text 35 of 209 (MIT) ====
-  bytes 1.12.1: LICENSE in its package
+  bytes 1.12.2: LICENSE in its package
 ====
 
 Copyright (c) 2018 Carl Lerche
@@ -3574,7 +3575,7 @@ DEALINGS IN THE SOFTWARE.
 
 ==== text 64 of 209 (MIT) ====
   either 1.19.0: LICENSE-MIT in its package
-  itertools 0.14.0: LICENSE-MIT in its package
+  itertools 0.13.0: LICENSE-MIT in its package
   itertools 0.15.0: LICENSE-MIT in its package
 ====
 
@@ -5931,7 +5932,7 @@ software or this license, under any kind of legal claim.***
 
 
 ==== text 119 of 209 (MIT) ====
-  mio 1.2.4: LICENSE in its package
+  mio 1.2.6: LICENSE in its package
 ====
 
 Copyright (c) 2014 Carl Lerche and other MIO contributors
@@ -6972,8 +6973,8 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==== text 133 of 209 (Apache-2.0) ====
-  prost 0.14.4: LICENSE in its package
-  prost-derive 0.14.4: LICENSE in its package
+  prost 0.14.6: LICENSE in its package
+  prost-derive 0.14.6: LICENSE in its package
   similar 3.2.1: LICENSE in its package
 ====
 
@@ -9769,7 +9770,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==== text 181 of 209 (MIT) ====
-  tokio 1.54.1: LICENSE in its package
+  tokio 1.55.0: LICENSE in its package
   tokio-stream 0.1.19: LICENSE in its package
   tokio-util 0.7.20: LICENSE in its package
 ====
@@ -9916,10 +9917,10 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==== text 186 of 209 (MIT) ====
-  tracing 0.1.44: LICENSE in its package
-  tracing-attributes 0.1.31: LICENSE in its package
+  tracing 0.1.45: LICENSE in its package
+  tracing-attributes 0.1.32: LICENSE in its package
   tracing-core 0.1.36: LICENSE in its package
-  tracing-subscriber 0.3.23: LICENSE in its package
+  tracing-subscriber 0.3.24: LICENSE in its package
 ====
 
 Copyright (c) 2019 Tokio Contributors
@@ -10594,6 +10595,7 @@ SOFTWARE.
   windows-future 0.3.2: license-mit in its package, named in about.toml
   windows-implement 0.60.2: license-mit in its package, named in about.toml
   windows-interface 0.59.3: license-mit in its package, named in about.toml
+  windows-link 0.101.0: license-mit in its package, named in about.toml
   windows-link 0.2.1: license-mit in its package, named in about.toml
   windows-numerics 0.3.1: license-mit in its package, named in about.toml
   windows-result 0.4.1: license-mit in its package, named in about.toml
@@ -10773,7 +10775,7 @@ DEALINGS IN THE SOFTWARE.
 
 
 ==== text 208 of 209 (MIT) ====
-  zeroize 1.9.1: LICENSE-MIT in its package
+  zeroize 1.9.2: LICENSE-MIT in its package
 ====
 
 Copyright (c) 2018-2026 The RustCrypto Project Developers

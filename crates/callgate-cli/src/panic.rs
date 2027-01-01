@@ -33,9 +33,10 @@ fn hook(info: &PanicHookInfo<'_>) {
     said(info);
     // A panic on the main thread ends the process here, its line written
     // (#385). Unwinding it would drop tokio's runtime, which waits for its
-    // threads: the blocking thread that reads a client's stdin, or the
-    // workers of a runtime that panicked while it built ("OS can't spawn
-    // worker thread"). `serve` would hang, its client waiting on a stream
+    // threads: the blocking thread that reads a client's stdin (and, with
+    // tokio before 1.55, the workers of a runtime that panicked while it
+    // built, "OS can't spawn worker thread"; since 1.55 that is an error of
+    // the build, #835). `serve` would hang, its client waiting on a stream
     // that never closes. The exit status is a panic's, 101. A panic on any
     // other thread unwinds as before: tokio catches a task's. `main` is
     // known by the id `install` recorded, not by a thread's name.

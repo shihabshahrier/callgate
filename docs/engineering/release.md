@@ -153,6 +153,21 @@ These dependencies are outside the wide groups:
 
 None of these is listed under `ignore`, which would stop its version updates altogether. GitHub's documentation says that `ignore` applies to security updates as well ([Controlling which dependencies are updated by Dependabot](https://docs.github.com/en/code-security/how-tos/secure-your-supply-chain/manage-your-dependency-security/controlling-dependencies-updated)), and none of these may lose its security update. A group for version updates does not group security updates, and neither the cooldown nor that limit applies to them ([Dependabot options reference](https://docs.github.com/en/code-security/dependabot/working-with-dependabot/dependabot-options-reference)).
 
+#### How an update lands
+
+A Dependabot pull request is the signal for an update, not the change that lands (#835). Its lock is resolved to the newest releases that match, past the cooldown that chose the versions it names; it does not regenerate `THIRD-PARTY-NOTICES`; and a duplicate it brings has no entry in `deny.toml`. So a builder takes its updates into a train:
+
+1. **One pull request from `main`**, which may take the month's proposals together. Each crate the bot named is moved with `cargo update -p <crate> --precise <version>`, so nothing else moves. Every release the lock changes is at least 7 days old when the commit is made: a newer one that comes with it (a crate's own dependency at its newest) is set back to one that is. The fuzz lock, `fuzz/Cargo.lock`, moves with the workspace's for every crate both hold, to the same version, with `cargo update --manifest-path fuzz/Cargo.toml -p <crate> --precise <version>` under the same rule; the `fuzz build` job is its check. The pull request lists each changed crate of either lock with its publication date on crates.io.
+2. **The checks of the lock:** `cargo deny check` passes, each new duplicate having its `skip` entry with a reason, or the crate that brings it staying back; `THIRD-PARTY-NOTICES` is regenerated (`cargo xtask package notices`), and `cargo xtask package notices --check` passes.
+3. **The reads:** the reviewer reads the new versions. A change in a release that callgate's use rests on is named in the pull request with the rows that hold that use, and the run includes every platform job those rows run on.
+4. **The bot's pull request is closed** with a comment naming the train.
+
+A bench or uv update lands the same way, with its own lock and checks.
+
+#### A proposal that cannot be taken yet
+
+Some proposals cannot be taken when they come: those of the `ruff_*` and `salsa*` families until #836, and the bench's while the measured round declared on #12 has not run. Such a proposal is closed, as the lines above say, with a comment that names the reason and the issue that carries the wait. It is not left open, since an open proposal counts toward `open-pull-requests-limit`. Closing a group's proposal ignores nothing; the bot says so on each one closed: "This pull request was built based on a group rule. Closing it will not ignore any of these versions in future pull requests." So the next monthly run proposes it again, and it is closed again in the same way while the wait holds; once the issue is done, a train takes it. `ignore` is not used for these, for the reason given above: it would stop their security updates too.
+
 ## Repository hardening
 
 | Setting | Value |
