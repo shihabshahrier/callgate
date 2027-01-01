@@ -3584,3 +3584,39 @@ def test_ben_004_824_a_watcher_harness_cannot_read_the_table_for_is_a_problem_no
     scan.harness([4_194_303])
     assert scan.problem is not None and "4194303" in scan.problem, scan.problem
     assert "OSError: no table" in scan.problem, scan.problem
+
+
+def test_ben_004_824_a_question_whose_call_cannot_be_recorded_stops_with_no_answer(
+    tmp_path: Path,
+) -> None:
+    # 8288385134, 1: a call that could not be recorded stops the question,
+    # which then gives no answer, whichever of its calls it was.
+    import sys
+
+    program = tmp_path / "launchctl"
+    program.write_text(f"#!{sys.executable}\nprint('services = {{\\n}}')\n")
+    program.chmod(0o755)
+    scan = _own_scan()
+    table, calls = scan.snapshot, []
+
+    def second_fails():
+        calls.append(True)
+        if len(calls) == 2:  # the read for `user/0`, after `system` was recorded
+            raise OSError("no table")
+        return table()
+
+    scan.snapshot = second_fails
+    found = probes().darwin_services(
+        0, run=lambda argv, **k: scan.run_tool([str(program), *argv[1:]], **k)
+    )
+    assert found is None and scan.problem is not None, (found, scan.problem)
+
+
+def test_ben_004_824_a_call_past_its_timeout_is_ended_at_once() -> None:
+    import time
+
+    scan = _own_scan()
+    began = time.monotonic()
+    with pytest.raises(probes().subprocess.TimeoutExpired):
+        scan.run_tool(["/bin/sleep", "20"], timeout=0.2)
+    assert time.monotonic() - began < 5
