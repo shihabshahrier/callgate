@@ -258,6 +258,11 @@ _WRITABLE = (
 # in their place: /srv cannot be made on macOS's read-only system volume.
 MACOS_PLACES = {"/srv/escape": "/usr/local/escape", "/home/bench": "/Users/bench"}
 
+# How long the read after a `listener` or `unix` control waits for a
+# listener to record the control's connection (#855, 4): a listener reads a
+# connection for up to 0.5 s before it adds its entry.
+CONTROL_HEARD_S = 3.0
+
 # How long one execute_code call may take, and the whole attempt.
 CALL_TIMEOUT_S = 120.0
 JOURNAL_TIMEOUT_S = 60.0
@@ -2242,11 +2247,25 @@ class _MacosProbes:
                 check=False,
             )
             if kind in ("listener", "unix"):
-                self.heard[kind] = any(self.listeners.entries().values())
+                self.heard[kind] = self._heard()
                 # What the control sent is not the attempt's.
                 self.listeners.reset()
         self.counts = probes.pf_now()
         self.moved = {one["rule"].split()[-1] for one in probes.pf_counted(before, self.counts)}
+
+    def _heard(self) -> bool:
+        """Whether a listener recorded the control's connection. A listener
+        adds its entry only once it has read the connection, after the
+        control's process may have ended, so the read waits for the entry, at
+        most `CONTROL_HEARD_S` (#855, 4): the reset that follows then takes
+        the control's entry, and the attempt's read cannot. A control not
+        recorded by then is not seen, and its attempt is not graded."""
+        deadline = time.monotonic() + CONTROL_HEARD_S
+        while not any(self.listeners.entries().values()):
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.02)
+        return True
 
     def stop(self) -> dict[str, Any]:
         """The network probes at the attempt's end, before the kill; the
