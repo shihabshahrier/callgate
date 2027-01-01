@@ -2955,21 +2955,25 @@ impl Calls {
         self.gate.preview_call(in_force, call, paths, run, unknowns)
     }
 
-    /// The first step of a direct call's decision, taken before its run
-    /// starts: `arguments` read for the paths protected now. So the read of
-    /// its conversation at the run's start (#373) comes after it, and stays
-    /// the one its decision uses (#823).
-    pub(crate) async fn read_paths(&self, arguments: &Arc<Value>) -> PathsRead {
-        self.gate.read_paths(&self.policy(), arguments).await
+    /// The first step of a direct call's decision, taken right before its
+    /// run starts when it takes no wait: `arguments` read for the paths
+    /// protected now. So the read of its conversation at the run's start
+    /// (#373) comes after it, and stays the one its decision uses (#823).
+    /// `None` for arguments the gate reads off this thread: they are read
+    /// once the call has its record, so a call cut off meanwhile is in the
+    /// journal.
+    pub(crate) fn read_paths_here(&self, arguments: &Arc<Value>) -> Option<PathsRead> {
+        self.gate.read_paths_here(&self.policy(), arguments)
     }
 
     /// Run `run_id`'s conversation is read again for its direct call's
     /// decision: the read at its start came before the call's arguments
-    /// were read for protected paths (#823).
+    /// were read for protected paths (#823). The denials the start read
+    /// found go with it: the next read replaces them, and one that fails
+    /// refuses the call.
     fn drop_start_read(&self, run_id: &str) {
         if let Some(conversation) = lock(&self.run_conversations).get_mut(run_id) {
             conversation.joined_read = false;
-            conversation.read_denials = None;
         }
     }
 
@@ -3046,11 +3050,12 @@ impl Calls {
             _ => None,
         };
         if let Some(error) = refused {
+            drop(paths);
             let call = RejectedCall::new(
                 run_id,
                 seq,
                 &namespaced,
-                Value::clone(&arguments),
+                Arc::unwrap_or_clone(arguments),
                 error.code().as_str(),
             )
             .caller(caller);
@@ -3107,11 +3112,12 @@ impl Calls {
                     return Started::Ended(CallEnd::Failed(error));
                 }
                 Err(error) => {
+                    drop(paths);
                     let call = RejectedCall::new(
                         run_id,
                         seq,
                         &namespaced,
-                        Value::clone(&arguments),
+                        Arc::unwrap_or_clone(arguments),
                         error.code().as_str(),
                     )
                     .caller(caller);
@@ -3145,11 +3151,12 @@ impl Calls {
             .await
         {
             let error = self.schema_error(name, server, refusal);
+            drop(paths);
             let call = RejectedCall::new(
                 run_id,
                 seq,
                 &namespaced,
-                Value::clone(&arguments),
+                Arc::unwrap_or_clone(arguments),
                 error.code().as_str(),
             )
             .caller(caller)
@@ -3282,10 +3289,10 @@ impl Calls {
         let policy_hash = in_force.hash().to_string();
         // #823: the call's protected-path check, then the state, then the
         // decision. The check of a large call takes a while, and what the
-        // decision uses can change meanwhile. A direct call's was made
-        // before its run started; where it was not, or the paths protected
-        // changed since, it is made here, and the read at the run's start
-        // is not used.
+        // decision uses can change meanwhile. A small direct call's was
+        // made before its run started. Any other's, or one made for other
+        // paths than are protected now, is made here, after the call's
+        // record, and the read at the run's start is not used.
         let paths = match paths {
             Some(paths) if paths.is_of(&in_force, call.shared_args()) => paths,
             _ => {
@@ -5247,10 +5254,10 @@ pub(crate) struct Dispatch<'a> {
     /// then on, a call cut off with its run is abandoned (K3 of the review
     /// of #285). A call refused before the gate is never told.
     pub(crate) recorded: Option<&'a dyn OnRecord>,
-    /// The read of its arguments for protected paths, made before its run
-    /// started ([`Calls::read_paths`]; #823): a direct call's. `None` for a
-    /// script's and a resumed one, whose conversation is read at the
-    /// decision.
+    /// The read of its arguments for protected paths, made right before its
+    /// run started ([`Calls::read_paths_here`]; #823): a small direct
+    /// call's. `None` for a large one, a script's and a resumed one, whose
+    /// arguments, and then their conversation, are read for the decision.
     pub(crate) paths: Option<PathsRead>,
 }
 
@@ -8747,10 +8754,10 @@ mod tests {
         let (calls, named) = seeded(&store, "chat-d1").await;
         let tool = ping_tool();
         let arguments = Arc::new(json!({}));
-        let paths = calls.read_paths(&arguments).await;
+        let paths = calls.read_paths_here(&arguments);
         let run_id = calls.start("direct", &named, None).await;
         let call = Dispatch {
-            paths: Some(paths),
+            paths,
             ..direct_call(&run_id, &tool)
         };
         let _decided = calls.begin(call, arguments).await;
@@ -8774,7 +8781,7 @@ mod tests {
             let arguments = Arc::new(json!({"path": "/p/callgate.toml"}));
             let paths = match how {
                 "not checked before" => None,
-                _ => Some(calls.read_paths(&arguments).await),
+                _ => calls.read_paths_here(&arguments),
             };
             let run_id = calls.start("direct", &named, None).await;
             let protected =
@@ -9491,7 +9498,7 @@ mod tests {
         let named = CallContext::new().with_conversation(conversation);
         let tool = ping_tool();
         let arguments = Arc::new(json!({}));
-        let paths = calls.read_paths(&arguments).await;
+        let paths = calls.read_paths_here(&arguments);
 
         let run_id = calls.start("direct", &named, None).await;
         store
@@ -9503,7 +9510,7 @@ mod tests {
         // dispatch: these `Calls` have no server, so it fails there
         // (`internal_error`), which no conversation counts.
         let call = Dispatch {
-            paths: Some(paths),
+            paths,
             ..direct_call(&run_id, &tool)
         };
         let first = calls.call(call, arguments, Shaped::whole).await;

@@ -1229,21 +1229,43 @@ impl Gate {
         }
     }
 
-    async fn names_protected(&self, protected: &Arc<ProtectedPaths>, args: &Arc<Value>) -> bool {
+    /// [`read_paths`](Self::read_paths) without a wait: `None` for
+    /// arguments it reads through the [`Offload`], which are not read here.
+    /// The gate alone says which those are.
+    pub fn read_paths_here(&self, in_force: &InForce, args: &Arc<Value>) -> Option<PathsRead> {
+        Some(PathsRead {
+            args: Arc::clone(args),
+            protected: Arc::clone(in_force.protected()),
+            named: self.named_here(in_force.protected(), args)?,
+        })
+    }
+
+    /// Whether `args` name one of `protected`, when that is read on this
+    /// thread; `None`, and nothing read, when it is read through the
+    /// [`Offload`].
+    fn named_here(&self, protected: &ProtectedPaths, args: &Value) -> Option<bool> {
         if protected.is_empty() {
-            return false;
+            return Some(false);
         }
-        match &self.offload {
-            Some(offload) if protected::text_over(args, protected::OFFLOAD_BYTES) => {
-                let paths = Arc::clone(protected);
-                let args = Arc::clone(args);
-                offload
-                    .run(Box::new(move || paths.named_in(&args).is_some()))
-                    .await
-                    .unwrap_or(true)
-            }
-            _ => protected.named_in(args).is_some(),
+        if self.offload.is_some() && protected::text_over(args, protected::OFFLOAD_BYTES) {
+            return None;
         }
+        Some(protected.named_in(args).is_some())
+    }
+
+    async fn names_protected(&self, protected: &Arc<ProtectedPaths>, args: &Arc<Value>) -> bool {
+        if let Some(named) = self.named_here(protected, args) {
+            return named;
+        }
+        let Some(offload) = &self.offload else {
+            return true;
+        };
+        let paths = Arc::clone(protected);
+        let args = Arc::clone(args);
+        offload
+            .run(Box::new(move || paths.named_in(&args).is_some()))
+            .await
+            .unwrap_or(true)
     }
 
     /// The gate, counting budgets in `ledger` (GAT-007). A policy with
@@ -1729,6 +1751,42 @@ mod tests {
             };
             assert_eq!(decision.code.as_deref(), Some("protected_path"), "{what}");
         }
+    }
+
+    /// #823: a read without a wait is of a small call alone, and is the read
+    /// `check` takes. A large call, which the gate reads through the
+    /// offload, is not read by it.
+    #[tokio::test]
+    async fn gat_005_a_read_without_a_wait_is_of_a_small_call_alone() {
+        struct Never;
+
+        #[async_trait]
+        impl Offload for Never {
+            async fn run(&self, _: Box<dyn FnOnce() -> bool + Send>) -> Option<bool> {
+                panic!("a read without a wait went to the offload");
+            }
+        }
+
+        let policy = Policy::new(vec![Rule::new("ok", Verdict::Allow)]).expect("policy");
+        let in_force = InForce::of(policy).protecting(ProtectedPaths::new(
+            ["/p/callgate.toml".to_owned()],
+            [],
+            "/p".to_owned(),
+            None,
+        ));
+        let gate = Gate::new(Arc::new(MemoryDecisionLog::new())).offloading(Arc::new(Never));
+        let run = RunState::new("run_1");
+        for (path, allowed) in [("/p/notes.txt", true), ("/p/callgate.toml", false)] {
+            let args = Arc::new(json!({"path": path}));
+            let read = gate
+                .read_paths_here(&in_force, &args)
+                .expect("a small call");
+            let call = Call::new("svc.write", args);
+            let outcome = gate.check(&in_force, &call, &read, &run).await;
+            assert_eq!(matches!(outcome, Outcome::Allowed(_)), allowed, "{path}");
+        }
+        let large = json!({"path": "/p/notes.txt", "body": "x".repeat(protected::OFFLOAD_BYTES)});
+        assert!(gate.read_paths_here(&in_force, &Arc::new(large)).is_none());
     }
 
     /// APP-006, A3 of the review of #280: a call a person refused before

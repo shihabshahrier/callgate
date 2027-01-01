@@ -269,10 +269,10 @@ impl Calls {
             return answer;
         }
         let wall = self.dispatcher.timeout(server);
-        // Before the run starts, which reads its conversation for the
-        // call's decision (#823).
         let arguments = Arc::new(call.arguments.clone());
-        let paths = self.read_paths(&arguments).await;
+        // Right before the run starts, which reads its conversation for
+        // the call's decision (#823).
+        let paths = self.read_paths_here(&arguments);
         let run_id = self.start(mode, from, wall).await;
         let run_id = run_id.as_str();
         if let Some(task) = &task {
@@ -342,7 +342,7 @@ impl Calls {
                 }),
                 resume: None,
                 recorded: None,
-                paths: Some(paths),
+                paths,
             };
             // Run here from before it is stored to its end or suspension, as a
             // script's run is (N2 of the re-check of #291): no sweep ends it,
