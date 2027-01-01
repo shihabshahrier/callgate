@@ -8,6 +8,7 @@ use std::time::Duration;
 use callgate_gate::{Call, Gate, InForce, MemoryDecisionLog, Outcome, Permit, RunState};
 use callgate_mcp::ServerConfig;
 use callgate_policy::{Policy, Rule, Verdict};
+use callgate_testkit::gate::FixedState as _;
 use callgate_testkit::stdio::{Scenario, StdioMock};
 use callgate_testkit::{MockServer, Response};
 use serde_json::{Value, json};
@@ -79,7 +80,7 @@ pub async fn permit(call: &Call) -> Permit {
     let in_force = InForce::of(policy);
     let gate = Gate::new(Arc::new(MemoryDecisionLog::new()));
     match gate
-        .check(&in_force, call, &RunState::new("run_dispatch_test"))
+        .check_fixed(&in_force, call, &RunState::new("run_dispatch_test"))
         .await
     {
         Outcome::Allowed(permit) => permit,

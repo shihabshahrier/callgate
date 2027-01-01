@@ -17,6 +17,7 @@ use std::sync::Arc;
 use callgate::config;
 use callgate_gate::{Call, Gate, InForce, MemoryDecisionLog, RunState};
 use callgate_policy::Caller;
+use callgate_testkit::gate::FixedState as _;
 use serde_json::{Map, Value, json};
 
 /// The keys of a case, and of a call.
@@ -132,7 +133,7 @@ async fn decide(cases: &Value, scratch: &Path) -> Result<Value, String> {
                     let request = Call::new(&call.tool, call.args.clone())
                         .caller(call.caller)
                         .labels(labels);
-                    let _ = gate.check(&in_force, &request, &run).await;
+                    let _ = gate.check_fixed(&in_force, &request, &run).await;
                     let record = log.records().pop().ok_or_else(|| {
                         at(&format!("{}: the gate recorded no decision", call.name))
                     })?;

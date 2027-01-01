@@ -5072,6 +5072,24 @@ fn mac(key: &[u8; 32], bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    /// Both steps of a gate's decision in one, for a test that gives the
+    /// run's state (#823).
+    trait FixedState {
+        fn check_fixed(
+            &self,
+            in_force: &InForce,
+            call: &Call,
+            run: &RunState,
+        ) -> impl Future<Output = Outcome> + Send;
+    }
+
+    impl FixedState for Gate {
+        async fn check_fixed(&self, in_force: &InForce, call: &Call, run: &RunState) -> Outcome {
+            let paths = self.read_paths(in_force, call.shared_args()).await;
+            self.check(in_force, call, &paths, run).await
+        }
+    }
+
     /// Point 2 of the re-check of #368: a `run_state` queued after a run's
     /// `run_finished` is dropped, by the writer that wrote the end and by a
     /// later one that finds it in the stored chain.
@@ -5131,7 +5149,7 @@ mod tests {
         journal.readmit(asked).await;
         journal.forget(run_id);
         let outcome = gate
-            .check(
+            .check_fixed(
                 &in_force,
                 &Call::new("svc.refund", args).sequence(1),
                 &RunState::new(run_id),
@@ -5451,7 +5469,7 @@ mod tests {
                 .await;
         }
         let Outcome::NeedsApproval(ticket) = gate
-            .check(
+            .check_fixed(
                 &in_force,
                 &Call::new("svc.refund", args.clone()).sequence(1),
                 &RunState::new("run_1"),
@@ -5461,7 +5479,7 @@ mod tests {
             panic!("the first call asks")
         };
         let second = gate
-            .check(
+            .check_fixed(
                 &in_force,
                 &Call::new("svc.refund", args.clone()).sequence(2),
                 &RunState::new("run_1").calls(1),
@@ -5512,7 +5530,7 @@ mod tests {
             .call(CallRecord::new("run_1", 1, "admin.login", args.clone()))
             .await;
         let outcome = gate
-            .check(
+            .check_fixed(
                 &in_force,
                 &Call::new("admin.login", args.clone()).sequence(1),
                 &RunState::new("run_1"),
@@ -5563,7 +5581,7 @@ mod tests {
             .call(CallRecord::new("run_1", 1, "admin.login", args.clone()))
             .await;
         let outcome = gate
-            .check(
+            .check_fixed(
                 &in_force,
                 &Call::new("admin.login", args.clone()).sequence(1),
                 &RunState::new("run_1"),
@@ -5989,7 +6007,7 @@ mod tests {
                 .sequence(seq)
                 .caller(Caller::Code);
             let outcome = gate
-                .check(&in_force, &call, &RunState::new("run_SHOW01"))
+                .check_fixed(&in_force, &call, &RunState::new("run_SHOW01"))
                 .await;
             assert!(matches!(outcome, Outcome::Allowed(_)), "{outcome:?}");
         }
@@ -6279,7 +6297,7 @@ mod tests {
             .call(CallRecord::new("run_1", 1, "notes.add", args.clone()))
             .await;
         let outcome = gate
-            .check(
+            .check_fixed(
                 &in_force,
                 &Call::new("notes.add", args.clone()).sequence(1),
                 &RunState::new("run_1"),
@@ -6406,7 +6424,7 @@ mod tests {
         let in_force = InForce::of(policy);
         let gate = Gate::new(journal.clone());
         let outcome = gate
-            .check(
+            .check_fixed(
                 &in_force,
                 &Call::new(tool, args.clone()),
                 &RunState::new("run_1"),
@@ -8048,7 +8066,7 @@ mod tests {
             let gate = Gate::new(journal.clone());
             let (call, state) = (Call::new("svc.fetch", args).sequence(1), RunState::new(run));
             let mut decided =
-                Box::pin(journal.as_runner(&claimer, gate.check(&in_force, &call, &state)));
+                Box::pin(journal.as_runner(&claimer, gate.check_fixed(&in_force, &call, &state)));
             let mut flushed = Box::pin(journal.flush_run(run));
             let short = Duration::from_millis(50);
             assert!(
@@ -8124,7 +8142,7 @@ mod tests {
         let gate = Gate::new(journal.clone());
         let (call, state) = (Call::new("svc.fetch", args).sequence(1), RunState::new(run));
         let decided = journal
-            .as_runner(&claimer, gate.check(&in_force, &call, &state))
+            .as_runner(&claimer, gate.check_fixed(&in_force, &call, &state))
             .await;
         assert!(
             !matches!(decided, Outcome::Allowed(_)),
@@ -8356,7 +8374,7 @@ mod tests {
             .call(CallRecord::new(live, 2, "svc.refund", args.clone()))
             .await;
         let outcome = gate
-            .check(
+            .check_fixed(
                 &in_force,
                 &Call::new("svc.refund", args).sequence(2),
                 &RunState::new(live),
@@ -8473,7 +8491,9 @@ mod tests {
                     Late::Decided => {
                         journal.call(call(2)).await;
                         let checked = Call::new("svc.fetch", args.clone()).sequence(2);
-                        let decided = gate.check(&in_force, &checked, &RunState::new(run)).await;
+                        let decided = gate
+                            .check_fixed(&in_force, &checked, &RunState::new(run))
+                            .await;
                         assert!(!matches!(decided, Outcome::Allowed(_)), "{what}");
                     }
                     Late::End => {
@@ -8637,7 +8657,9 @@ mod tests {
             journal.call(call(1)).await;
             journal.call(call(2)).await;
             let asks = Call::new("svc.fetch", args.clone()).sequence(2);
-            let asked = gate.check(&in_force, &asks, &RunState::new(run)).await;
+            let asked = gate
+                .check_fixed(&in_force, &asks, &RunState::new(run))
+                .await;
             assert!(matches!(asked, Outcome::NeedsApproval(_)), "{asked:?}");
         };
         journal.as_runner(&stale, before).await;
@@ -8700,7 +8722,7 @@ mod tests {
                 runner
             };
             let asks = async |runner: &Claimer, call: Call| {
-                let decided = gate.check(&asking, &call, &state);
+                let decided = gate.check_fixed(&asking, &call, &state);
                 match journal.as_runner(runner, decided).await {
                     Outcome::NeedsApproval(ticket) => ticket.decision().id.clone(),
                     other => panic!("{dropped}: no ask: {other:?}"),
@@ -8727,7 +8749,7 @@ mod tests {
             assert_eq!(journal.held_runs().await.asked, kept, "{dropped}");
 
             let answer = call().answering(second);
-            let answer = gate.check(&allowing, &answer, &state);
+            let answer = gate.check_fixed(&allowing, &answer, &state);
             let answered = journal.as_runner(&decides, answer).await;
             assert_eq!(
                 matches!(answered, Outcome::Allowed(_)),
@@ -8786,7 +8808,7 @@ mod tests {
                     .call(CallRecord::new(&run_id, 2, "svc.refund", args.clone()))
                     .await;
                 let outcome = gate
-                    .check(
+                    .check_fixed(
                         &in_force,
                         &Call::new("svc.refund", args).sequence(2),
                         &RunState::new(&run_id),

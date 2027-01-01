@@ -798,6 +798,7 @@ fn diverged(run_id: &str, seq: u64, tool: &str) -> ModelError {
 
 #[cfg(test)]
 mod tests {
+    use callgate_testkit::gate::FixedState as _;
     use std::sync::Arc;
 
     use callgate_gate::{Call, Gate, InForce, Outcome, RunState, args_hash, canonical_json};
@@ -857,7 +858,7 @@ mod tests {
         let state = RunState::new(RUN).calls(seq - 1);
         let in_force = all();
         let decided = gate
-            .check(
+            .check_fixed(
                 &in_force,
                 &Call::new(tool, arguments.clone()).sequence(seq),
                 &state,
@@ -1300,7 +1301,7 @@ mod tests {
         let state = RunState::new(RUN);
         let in_force = all();
         let decided = gate
-            .check(
+            .check_fixed(
                 &in_force,
                 &Call::new(TOOL, args.clone()).sequence(1),
                 &state,
@@ -1378,7 +1379,7 @@ mod tests {
         }
         // #2 is decided first, with one call before it: denied. Then #1.
         let second = gate
-            .check(
+            .check_fixed(
                 &in_force,
                 &Call::new(TOOL, args.clone()).sequence(2),
                 &RunState::new(RUN).calls(1),
@@ -1386,7 +1387,7 @@ mod tests {
             .await;
         assert!(matches!(second, Outcome::Denied(_)), "{second:?}");
         let first = gate
-            .check(
+            .check_fixed(
                 &in_force,
                 &Call::new(TOOL, args.clone()).sequence(1),
                 &RunState::new(RUN).calls(0),
@@ -1843,7 +1844,7 @@ mod tests {
             InForce::of(Policy::new(vec![Rule::new("refunds", Verdict::Ask)]).expect("policy"));
         let asking = Gate::new(journal.clone()).approvals(true);
         let decided = asking
-            .check(
+            .check_fixed(
                 &in_force,
                 &Call::new("repo.refund", args.clone()).sequence(3),
                 &RunState::new(RUN).calls(2),

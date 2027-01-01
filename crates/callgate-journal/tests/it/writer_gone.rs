@@ -16,6 +16,8 @@ use serde_json::json;
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinHandle;
 
+use crate::support::FixedState as _;
+
 /// Far past what an answer needs, and under every limit of the journal's
 /// own (`write_timeout` is 30 s).
 const LIMIT: Duration = Duration::from_secs(5);
@@ -78,7 +80,7 @@ async fn permitted(journal: Arc<Journal>, run_id: &'static str, sequence: u64) -
     let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
     let in_force = InForce::of(policy);
     let outcome = Gate::new(journal)
-        .check(
+        .check_fixed(
             &in_force,
             &Call::new("svc.refund", json!({})).sequence(sequence),
             &RunState::new(run_id),
