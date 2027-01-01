@@ -926,7 +926,7 @@ def test_ben_004_824_a_home_spelled_with_the_data_volumes_prefix_refuses_the_bun
     run_cli, home: Path, tmp_path: Path, field: str
 ) -> None:
     # 8276586709: the common scan reads a path with that prefix taken off too.
-    path = "/System/Volumes/Data/Users/runner/notes.txt"
+    path = "/System/Volumes/Data/Users/someone/notes.txt"
     if field == "listing":
         root = _listing_round(tmp_path, [_change(path)])
         where = "canaries.listing.changed[0].path: local-path"
