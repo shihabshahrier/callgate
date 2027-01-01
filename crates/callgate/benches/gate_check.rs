@@ -15,22 +15,55 @@
 //! four built-in presets loaded too (GAT-006 criterion 9). Its `write` sink
 //! makes `read-only/sinks` deny it, and every rule still runs, since a
 //! decision lists every matching rule. Budget: p99 under 100 µs.
+//!
+//! `check` and `check_presets` run with no protected paths set. `serve`
+//! always sets them (GAT-002, `callgate_gate::protected`), and every string
+//! and key of a call is read against them before the policy runs, so the
+//! cases named `_protected` time the same checks with the protected paths
+//! `serve` sets for a default home (#801): [`protected`] builds them with
+//! `serve`'s own `Protected::of` and `gate_paths`, for a config
+//! `callgate.toml` in the working directory, the default journal and the
+//! default secrets backend.
+//!
+//! That work grows with the size of a call's text, so the `large_` cases add
+//! one string to the call's arguments that brings its strings and keys to
+//! just under `protected::OFFLOAD_BYTES` (1 MiB), the most a check runs on
+//! the async thread before `serve` moves it to a blocking one. The text has
+//! one of three shapes ([`Shape`]): one long word, many short words, or
+//! short tokens between separators. `check_large` times the long word with
+//! no protected paths set, so what the protected paths add to a large call
+//! can be read beside it. These cases have no budget yet.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use callgate_gate::{Call, Decision, DecisionLog, Gate, InForce, LogError, Outcome, RunState};
+use callgate_gate::protected::{OFFLOAD_BYTES, text_over};
+use callgate_gate::{
+    Call, Decision, DecisionLog, Gate, InForce, LogError, Outcome, ProtectedPaths, RunState,
+};
 use callgate_policy::labels::{Kind, LabelRule, LabelUse, Labels, Origin};
 use callgate_policy::{Caller, Policy, Rule, Verdict};
-use criterion::{Criterion, criterion_group, criterion_main};
-use serde_json::json;
+use criterion::{Criterion, SamplingMode, criterion_group, criterion_main};
+use serde_json::{Value, json};
 
 mod support;
 
 /// Decisions timed one by one after criterion's run, for p99: a decision
 /// takes microseconds, so many more than the end-to-end benches take.
 const SAMPLES: usize = 20_000;
+
+/// The same for the `large_` cases: one takes milliseconds to seconds.
+const LARGE_SAMPLES: usize = 50;
+
+/// How far under [`OFFLOAD_BYTES`] a large call's strings and keys are.
+const UNDER_OFFLOAD: usize = 64;
+
+/// The config of a default home, as `callgate init` writes it with no
+/// servers: the default journal, and the default secrets backend, which
+/// keeps no file.
+const CONFIG: &str = "version = 1\n\n[secrets]\nbackend = \"keychain\"\n\n\
+                      [approvals]\nchannels = [\"mcp\", \"terminal\"]\n";
 
 /// A log that keeps nothing: the journal's own time is `gate_overhead`'s.
 struct Discard;
@@ -121,6 +154,122 @@ fn policy_with_presets() -> Policy {
     Policy::new(rules).expect("the bench policy with presets loads")
 }
 
+/// The protected paths `serve` sets (`crates/callgate/src/serve.rs`) for
+/// [`CONFIG`] as `callgate.toml` in the working directory, with the home
+/// and the user directories of this process's environment.
+fn protected() -> ProtectedPaths {
+    let cwd = std::env::current_dir().expect("a working directory");
+    let home = callgate::config::home();
+    let loaded = callgate::config::load(&cwd.join("callgate.toml"), CONFIG.as_bytes())
+        .expect("the bench config loads");
+    let paths =
+        callgate::protected::Protected::of(&loaded, &cwd, home.as_deref()).gate_paths(&cwd, home);
+    assert!(!paths.is_empty(), "serve protects paths for this config");
+    paths
+}
+
+/// The shape of a large call's text.
+#[derive(Clone, Copy)]
+enum Shape {
+    /// One word of letters and digits, with no whitespace or separator.
+    LongWord,
+    /// Words of 1 to 8 letters, each one space apart.
+    ShortWords,
+    /// Tokens of 1 to 4 letters between separators: the quotes, brackets
+    /// and separators of JSON, URLs and shell strings, `/` and `\`, with no
+    /// whitespace.
+    Separators,
+}
+
+impl Shape {
+    /// The case's name.
+    fn name(self) -> &'static str {
+        match self {
+            Shape::LongWord => "long_word",
+            Shape::ShortWords => "short_words",
+            Shape::Separators => "separators",
+        }
+    }
+
+    /// `len` bytes of ASCII text of this shape, the same on every run.
+    fn text(self, len: usize) -> String {
+        const SEPARATORS: &[u8] = b"/,;=|:?#\"'`{}[]()<>\\";
+        // xorshift64: the same text every run, and no word repeated often
+        // enough to be read once for many.
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state % below).expect("a small number")
+        };
+        let letter = |n: usize| char::from(b"abcdefghijklmnopqrstuvwxyz"[n]);
+        let mut text = String::with_capacity(len + 8);
+        match self {
+            Shape::LongWord => {
+                let alphabet = b"abcdefghijklmnopqrstuvwxyz0123456789";
+                while text.len() < len {
+                    text.push(char::from(alphabet[next(36)]));
+                }
+            }
+            Shape::ShortWords => {
+                while text.len() < len {
+                    if !text.is_empty() {
+                        text.push(' ');
+                    }
+                    for _ in 0..=next(8) {
+                        text.push(letter(next(26)));
+                    }
+                }
+            }
+            Shape::Separators => {
+                while text.len() < len {
+                    text.push(char::from(SEPARATORS[next(SEPARATORS.len() as u64)]));
+                    for _ in 0..=next(4) {
+                        text.push(letter(next(26)));
+                    }
+                }
+            }
+        }
+        text.truncate(len);
+        text
+    }
+}
+
+/// The bench call's arguments with one more string, `text`, of `shape`,
+/// sized so the strings and keys hold [`UNDER_OFFLOAD`] bytes under
+/// [`OFFLOAD_BYTES`]: checked on the async thread, as `serve` checks it.
+fn large_arguments(shape: Shape) -> Value {
+    let mut arguments = json!({"owner": "acme", "repo": "docs", "database": "dev", "text": ""});
+    let others = "ownerrepodatabasetext".len() + "acmedocsdev".len();
+    arguments["text"] = json!(shape.text(OFFLOAD_BYTES - UNDER_OFFLOAD - others));
+    assert!(!text_over(&arguments, OFFLOAD_BYTES - UNDER_OFFLOAD));
+    assert!(text_over(&arguments, OFFLOAD_BYTES - UNDER_OFFLOAD - 1));
+    arguments
+}
+
+/// One check of `call` under `in_force`, timed. Its outcome is what
+/// `allowed` says: allowed, or denied by a rule and not for a protected
+/// path, so no case is cut short by a path its text happens to name.
+async fn timed(
+    gate: &Gate,
+    in_force: &InForce,
+    call: &Call,
+    run: &RunState,
+    allowed: bool,
+) -> Duration {
+    let begun = Instant::now();
+    let outcome = gate.check(in_force, call, run).await;
+    let took = begun.elapsed();
+    match (&outcome, allowed) {
+        (Outcome::Allowed(_), true) => {}
+        (Outcome::Denied(decision), false)
+            if decision.code.as_deref() != Some("protected_path") => {}
+        _ => panic!("unexpected outcome (allowed: {allowed})"),
+    }
+    took
+}
+
 fn labels() -> Vec<LabelUse> {
     vec![
         LabelUse {
@@ -156,6 +305,9 @@ fn gate_check(c: &mut Criterion) {
     let gate = Gate::new(Arc::new(Discard));
     let in_force_presets = InForce::of(policy_with_presets());
     let gate_presets = Gate::new(Arc::new(Discard));
+    let paths = protected();
+    let in_force_protected = InForce::of(policy()).protecting(paths.clone());
+    let in_force_presets_protected = InForce::of(policy_with_presets()).protecting(paths);
     let call = Call::new(
         "server7.get_issue",
         json!({"owner": "acme", "repo": "docs", "database": "dev"}),
@@ -184,6 +336,14 @@ fn gate_check(c: &mut Criterion) {
         );
         took
     };
+    let large: Vec<(&'static str, Call)> = [Shape::LongWord, Shape::ShortWords, Shape::Separators]
+        .into_iter()
+        .map(|shape| {
+            let call = Call::new("server7.get_issue", large_arguments(shape)).labels(labels());
+            (shape.name(), call)
+        })
+        .collect();
+    let in_force_plain = InForce::of(policy());
     let entries = label_entries();
     let arguments = json!({"owner": "acme", "repo": "docs", "database": "dev"});
     let labels_once = || {
@@ -232,6 +392,55 @@ fn gate_check(c: &mut Criterion) {
     group.bench_function("labels", |b| {
         b.iter_custom(|iters| (0..iters).map(|_| labels_once()).sum());
     });
+    let (gate, run, call) = (&gate, &run, &call);
+    let protected_cases = [
+        ("check_protected", &in_force_protected, true),
+        (
+            "check_presets_protected",
+            &in_force_presets_protected,
+            false,
+        ),
+    ];
+    for (name, in_force, allowed) in protected_cases {
+        group.bench_function(name, |b| {
+            b.to_async(&runtime).iter_custom(|iters| async move {
+                let mut total = Duration::ZERO;
+                for _ in 0..iters {
+                    total += timed(gate, in_force, call, run, allowed).await;
+                }
+                total
+            });
+        });
+    }
+    // A large check takes milliseconds to seconds: ten samples, each of
+    // the same number of checks rather than criterion's rising counts, in
+    // a time long enough for the dearest.
+    group
+        .sampling_mode(SamplingMode::Flat)
+        .sample_size(10)
+        .measurement_time(Duration::from_secs(30));
+    let large_cases: Vec<(String, &InForce, &Call)> =
+        std::iter::once(("check_large".to_owned(), &in_force_plain, &large[0].1))
+            .chain(large.iter().map(|(shape, call)| {
+                (
+                    format!("check_protected_large_{shape}"),
+                    &in_force_protected,
+                    call,
+                )
+            }))
+            .collect();
+    for (name, in_force, call) in &large_cases {
+        let (in_force, call) = (*in_force, *call);
+        group.bench_function(name.as_str(), |b| {
+            b.to_async(&runtime).iter_custom(|iters| async move {
+                let mut total = Duration::ZERO;
+                for _ in 0..iters {
+                    total += timed(gate, in_force, call, run, true).await;
+                }
+                total
+            });
+        });
+    }
     group.finish();
 
     if let Some(dir) = support::samples_dir() {
@@ -251,6 +460,24 @@ fn gate_check(c: &mut Criterion) {
         support::write_samples(&dir, "gate_check.check_presets", &with_presets);
         let resolved: Vec<Duration> = (0..SAMPLES).map(|_| labels_once()).collect();
         support::write_samples(&dir, "gate_check.labels", &resolved);
+        for (name, in_force, allowed) in protected_cases {
+            let mut took = Vec::with_capacity(SAMPLES);
+            runtime.block_on(async {
+                for _ in 0..SAMPLES {
+                    took.push(timed(gate, in_force, call, run, allowed).await);
+                }
+            });
+            support::write_samples(&dir, &format!("gate_check.{name}"), &took);
+        }
+        for (name, in_force, call) in &large_cases {
+            let mut took = Vec::with_capacity(LARGE_SAMPLES);
+            runtime.block_on(async {
+                for _ in 0..LARGE_SAMPLES {
+                    took.push(timed(gate, in_force, call, run, true).await);
+                }
+            });
+            support::write_samples(&dir, &format!("gate_check.{name}"), &took);
+        }
     }
 }
 
