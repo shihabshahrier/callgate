@@ -20,6 +20,7 @@
 //!   needs beside it.
 //! - [`otlp`]: a test OpenTelemetry collector (OTLP/HTTP, protobuf).
 //! - [`protected_strings`]: the strings of the protected-path differential.
+//! - [`source_text`]: this repository's source code as a call's text.
 //! - [`model`]: the scripted fake model, which plays the model's side of an
 //!   MCP session from a script file.
 

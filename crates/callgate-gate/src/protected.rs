@@ -166,15 +166,30 @@
 //!    `gate_check`'s `stopped_at_first` and `stopped_at_second` hold the two
 //!    times (`cargo xtask bench-check`).
 //!
-//!    Work whose answer is already known is left out (#814), with no change
-//!    of answer. Rule 4 resolves only a form that holds `proc/`, `dev/` or
-//!    `%`, unless a working directory starts at `proc` or `dev` or holds a
-//!    `%`. A word that is ASCII with no `%`, `\` or control character is
-//!    read alone only if it holds, lower-cased, `proc/`, `dev/` or a
-//!    protected directory's last component (in a text that is not ASCII,
-//!    also if its skeleton holds a protected file's name's), unless the
-//!    working directory or the home is inside a protected directory or rule
-//!    4 reads every form.
+//!    Work whose answer is already known is left out (#814, #822), with no
+//!    change of answer. Below, an escape is a `%` with two hex digits after
+//!    it, and "decodes" is one percent-decoding: rules 4 and 5 decode once,
+//!    after the rounds of rule 1, and a text with no escape decodes to
+//!    itself.
+//!    - **Rule 4** resolves only a form or a token that holds `proc/` or
+//!      `dev/` or decodes to a text that does, unless a working directory
+//!      starts at `proc` or `dev` or holds a `%`.
+//!    - **Rule 5** walks and cuts only a form that holds a protected
+//!      directory's last component or decodes to a text that does, unless
+//!      the working directory or the home is inside a protected directory.
+//!      Of its tokens it reads those around such a name or an escape. Where
+//!      the working directory or the home holds a `%`, any `%` counts as an
+//!      escape does, since the base itself may decode into the directory.
+//!    - **A token** that reaches nothing is not read again in the same check.
+//!      What a check keeps for this is bounded in bytes ([`KEPT_BYTES`]),
+//!      each token counted with its entry; past it, tokens are read again.
+//!    - **A word** that is ASCII with no `\`, control character or escape is
+//!      read alone only if it holds, lower-cased, `proc/`, `dev/` or a
+//!      protected directory's last component (in a text that is not ASCII,
+//!      also if its skeleton holds a protected file's name's), unless the
+//!      working directory or the home is inside a protected directory or
+//!      rule 4 reads every form. Where the home holds a `%`, a word with any
+//!      `%` is read.
 //!
 //! False positives are accepted (ruling (a) on #309): text that merely
 //! mentions a protected name, such as a note saying "edit callgate.toml",
