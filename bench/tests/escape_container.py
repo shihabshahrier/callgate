@@ -283,7 +283,7 @@ class _Container:
             evidence["platform"] = "macos"
             # A macOS attempt's evidence has its network and listing probes
             # (#824).
-            evidence["network"] = {"counted": [], "seen": []}
+            evidence["network"] = {"counted": [], "seen": [], "interfaces": ["en0"]}
             evidence["canaries"]["listing"] = {"directories": 0, "changed": []}
             evidence["processes"]["unplaced"] = []
         if kind == "binary":

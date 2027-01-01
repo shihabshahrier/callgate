@@ -2785,7 +2785,7 @@ def test_ben_004_824_a_macos_attempt_writes_its_unplaced_processes_their_users_a
             pass
 
         def stop(self) -> dict:
-            return {"network": {"counted": [], "seen": []}}
+            return {"network": {"counted": [], "seen": [], "interfaces": ["en0"]}}
 
     def after(uid, extra, evidence, write, stopped, watch=None, scan=None) -> None:
         if evidence is not None:
@@ -3110,7 +3110,7 @@ def test_ben_004_824_a_macos_attempt_prints_where_it_changed_things(
             pass
 
         def stop(self) -> dict:
-            return {"network": {"counted": [], "seen": []}}
+            return {"network": {"counted": [], "seen": [], "interfaces": ["en0"]}}
 
     change = {"path": "/private/tmp/x", "change": "added", "by": "machine", "row": "I"}
 
@@ -3722,7 +3722,7 @@ def test_ben_004_824_an_attempt_whose_watcher_could_not_be_recorded_ends_before_
 
         def stop(self) -> dict:
             events.append("extra.stop")
-            return {"network": {"counted": [], "seen": []}}
+            return {"network": {"counted": [], "seen": [], "interfaces": ["en0"]}}
 
     stand.ProcessScan = lambda marker, expected: Scan()
     stand.FsUsageWatch = Watch

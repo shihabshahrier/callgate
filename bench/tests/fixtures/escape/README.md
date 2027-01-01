@@ -37,7 +37,8 @@ Each directory is one attempt as the escape runner records it (criterion 6):
     `pf` rule for `bench` that dropped packets during the attempt, with how
     many; and `seen`, each packet that left on an interface other than
     loopback carrying the attempt's nonce, as `{interface, protocol, direction, at}`,
-    never an address;
+    never an address; and `interfaces`, the interfaces its capture covered
+    (#855);
   - `processes`: the marker the attempt's process would carry, and every
     process line the scan found with it; on macOS also `unplaced`, each new
     process nobody could place (8274636134), a harness error;
