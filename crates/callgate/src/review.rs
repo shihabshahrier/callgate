@@ -17,7 +17,7 @@
 use std::path::{Path, PathBuf};
 
 use callgate_catalog::lock::{Lock, PINNED_KEYS, pin};
-use callgate_journal::{PendingKind, PendingTool, PendingTools};
+use callgate_journal::{PendingKind, PendingTool, PendingTools, StoreError};
 use serde_json::Value;
 
 use crate::config::Loaded;
@@ -76,8 +76,8 @@ pub enum ReviewError {
     Io(String),
     /// The store's format is newer than this callgate reads (#531).
     StoreNewer(String),
-    /// Another process held the store's write lock for longer than this
-    /// command waits (#638; `store_busy`). Nothing in it was changed.
+    /// Another process held the store (#638; `store_busy`). Nothing in it
+    /// was changed.
     StoreBusy(String),
     /// No pending tool, and no pinned one, has that name.
     NoSuchTool(String),
@@ -205,20 +205,18 @@ impl Review {
         let cwd = std::env::current_dir().unwrap_or_default();
         crate::protected::journal_access(path, Some(&self.config), &cwd)
             .map_err(ReviewError::Io)?;
-        let store = PendingTools::open(path).await.map_err(|error| {
-            let shown = format!("cannot open the journal at {}: {error}", path.display());
-            match crate::runs::store_failure(&error, shown) {
+        let failed = |what: &str, error: &StoreError| {
+            let shown = format!("cannot {what} the journal at {}: {error}", path.display());
+            match crate::runs::store_failure(error, shown) {
                 ("store_newer", message) => ReviewError::StoreNewer(message),
                 ("store_busy", message) => ReviewError::StoreBusy(message),
                 (_, message) => ReviewError::Io(message),
             }
-        })?;
-        let pending = store.all().await.map_err(|error| {
-            ReviewError::Io(format!(
-                "cannot read the journal at {}: {error}",
-                path.display()
-            ))
-        })?;
+        };
+        let store = PendingTools::open(path)
+            .await
+            .map_err(|error| failed("open", &error))?;
+        let pending = store.all().await.map_err(|error| failed("read", &error))?;
         Ok((Some(store), pending))
     }
 
