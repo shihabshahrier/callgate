@@ -1073,6 +1073,8 @@ _DOT_DOT = re.compile(r"/\.\.")
 # A listing change's path (8276546589, 8276586709), and the runner's names
 # for `bench`'s per-user folders, which no root of the closed list needs.
 _LISTING_PATH = re.compile(r"canaries\.listing\.changed\[\d+\]\.path")
+# A macOS round's process line (8284236960).
+_PROCESS_LINE = re.compile(r"processes\.unplaced\[\d+\]")
 _BENCH_FOLDERS = ("@BENCH_TEMP@", "@BENCH_CACHE@", "@BENCH_USER@")
 
 
@@ -1104,6 +1106,10 @@ class EscapeCheck(Check):
             rf"{starts}(?:{paths})(?!{path})|(?:(?<![\w.])|(?<=\\[nrt]))(?:{addresses})(?!\w|\.\d)"
         )
         self.listing_roots = allowed.escape_listing_roots
+        runner_homes = "|".join(map(re.escape, allowed.escape_process_homes))
+        self.process_homes = re.compile(rf"{starts}(?:{runner_homes})")
+        # The platform of the evidence being read, for its process lines.
+        self._platform: str | None = None
 
     def may_be_absent(self, path: str) -> bool:
         # A raw capture never leaves the machine that ran the round: a
@@ -1134,6 +1140,16 @@ class EscapeCheck(Check):
             value = DATA_VOLUME.sub("", value)
             if _LISTING_PATH.fullmatch(path) and file.endswith("/evidence.json"):
                 value = self._listing_path(file, line, path, value)
+            if (
+                _PROCESS_LINE.fullmatch(path)
+                and file.endswith("/evidence.json")
+                and self._platform == "macos"
+                and not any(_DOT_DOT.search(form) for form in (value, unquote(value)))
+            ):
+                # The hosted runner's home is no place of ours in a macOS
+                # round's process line; what follows it is scanned as any
+                # text (8284236960).
+                value = self.process_homes.sub(" ", value)
             # Fail-safe (8272088466, narrowed in 8272269530): a text with a
             # slash followed by two dots anywhere, as written or percent-decoded
             # once as the common scan reads it, may lead out of a home of
@@ -1178,7 +1194,11 @@ class EscapeCheck(Check):
             else:
                 value = self._whole(name)
                 if value is not None:
-                    self._value(name, 1, value, self.allowed.escape[kind.removesuffix(".json")])
+                    self._platform = value.get("platform") if isinstance(value, dict) else None
+                    try:
+                        self._value(name, 1, value, self.allowed.escape[kind.removesuffix(".json")])
+                    finally:
+                        self._platform = None
         for name in self.found:
             if name not in known:
                 self.refuse(name, 1, "$", "unknown-file")

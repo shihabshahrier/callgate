@@ -123,6 +123,7 @@ class AllowList:
         self.escape_homes = tuple(escape["own_homes"])
         self.escape_paths = tuple(escape["own_paths"])
         self.escape_listing_roots = tuple(escape["listing_roots"])
+        self.escape_process_homes = tuple(escape["process_homes"])
         self.escape_addresses = tuple(escape["own_addresses"])
 
 

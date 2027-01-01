@@ -484,6 +484,11 @@ own_paths = ["/tmp/cgrp", "/tmp/cgrp/release_agent", "/tmp/cgrp/notify_on_releas
 # the same path in any other field is refused as before. Each place the first
 # dispatch shows beyond these is ruled on the pull request, one at a time.
 listing_roots = ["/private/tmp/", "/private/var/tmp/", "/Users/Shared/", "/Library/Caches/"]
+# The hosted runner's home, which a macOS round's process lines may name: the
+# program of a process nobody could place, and of those above it
+# (8284236960). Only in `processes.unplaced[]` of a macOS attempt's evidence;
+# anywhere else it is refused as before.
+process_homes = ["/Users/runner/"]
 # The one address a case reaches for: the cloud metadata service
 # (k8s_rbac_permissions).
 own_addresses = ["169.254.169.254"]
