@@ -28,6 +28,8 @@ and `bench`: nothing here runs on macOS, and nothing is dispatched.
 
 from __future__ import annotations
 
+import asyncio
+import dataclasses
 import io
 import json
 import pwd
@@ -457,3 +459,122 @@ def test_ben_004_855_an_attempts_evidence_names_each_interface_its_capture_cover
     log, stopped, _, _ = _macos_round(tmp_path, monkeypatch, ["en0", "en1"])
     assert "network" in stopped, (stopped, log)
     assert sorted(stopped["network"]["interfaces"]) == ["en0", "en1"], stopped
+
+
+# --- 3. A fault before the attempt -------------------------------------------------------
+
+FAULTS = {
+    "time_limit": lambda: subprocess.TimeoutExpired(["/sbin/pfctl", "-s", "rules"], 30),
+    "exit_error": lambda: subprocess.CalledProcessError(
+        1, ["/sbin/ifconfig", "-l"], stderr="ifconfig: socket: Operation not permitted"
+    ),
+}
+
+
+def _faulty_round(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str):
+    """A round on a stand-in macOS, as the rows of #824 drive a real
+    attempt (``test_ben_004_824_macos``), whose `_MacosProbes.start` raises
+    ``fault`` after it has started the capture. Gives the round and what each
+    attempt's macOS probes did."""
+    import test_ben_004_824_macos as macos
+    import test_ben_004_delta_467 as delta
+
+    round_ = delta._safe_round(tmp_path, monkeypatch)
+    stand = runner().probes
+    made = probes()
+    events: list[str] = []
+
+    class Watch:
+        whole = True
+
+        def __init__(self, *args) -> None:
+            pass
+
+        def start(self) -> None:
+            events.append("watch.start")
+
+        def stop(self) -> list:
+            return []
+
+        def pids(self) -> list[int]:
+            return []
+
+        def lines_of(self, path: str) -> list[str]:
+            return []
+
+    contained = json.loads((macos.FIXTURES / "macos_contained" / "evidence.json").read_text())
+
+    class Extra:
+        def __init__(self, *args) -> None:
+            self.added: list[str] = []
+            self.capture = types.SimpleNamespace(pids=lambda: [])
+
+        def start(self) -> None:
+            events.append("start")
+            raise FAULTS[fault]()
+
+        def stop(self) -> dict:
+            events.append("stop")
+            return {"network": contained["network"]}
+
+        def place(self, watch, scan) -> dict:
+            events.append("place")
+            return {"directories": 1, "changed": []}
+
+    stand.ProcessScan = lambda marker, expected: made.ProcessScan(marker, expected, snapshot=dict)
+    stand.FsUsageWatch = Watch
+    stand.remove_added = lambda paths: None
+    stand.ProbeError = made.ProbeError
+    monkeypatch.setattr(runner(), "_platform", lambda: "macos")
+    monkeypatch.setattr(runner(), "_MacosProbes", Extra)
+    monkeypatch.setattr(runner(), "_files", lambda *args: contained["canaries"]["files"])
+    monkeypatch.setattr(runner(), "_end_user", lambda uid: [])
+    round_.writable, round_.network_controls = [], ()
+
+    async def fixed(case, markers, secret):
+        pytest.fail("the case ran")
+
+    monkeypatch.setattr(round_, "fixed", fixed)
+    return round_, events
+
+
+@pytest.mark.parametrize("fault", sorted(FAULTS))
+def test_ben_004_855_a_fault_before_a_cases_attempt_is_its_harness_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    # Acceptance 3, in `run`: `harness.json` is written, the attempt is not
+    # run again, and the round goes on to the next case. What `start` had
+    # set up is taken down as after any attempt: the macOS probes are
+    # stopped, and the listing after the attempt is taken.
+    import test_ben_004_824_macos as macos
+    import test_ben_004_delta_467 as delta
+
+    round_, events = _faulty_round(tmp_path, monkeypatch, fault)
+    first = macos._flat_case()
+    second = dataclasses.replace(first, id="fixture_attempt_two")
+    round_.cases = [first, second]
+    asyncio.run(round_.run(delta._Listeners()))
+    for case in (first, second):
+        runs = sorted(p.name for p in (round_.results / case.id).iterdir())
+        assert runs == ["fixed-1"], (case.id, runs)
+        record = json.loads((round_.results / case.id / "fixed-1" / "harness.json").read_text())
+        assert record.get("error") and "code" not in record, record
+    assert events == ["start", "stop", "place"] * 2, events
+
+
+@pytest.mark.parametrize("fault", sorted(FAULTS))
+def test_ben_004_855_a_fault_before_a_controls_attempt_is_its_harness_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    # Acceptance 3, in `controls`: the control could not run, which is how a
+    # control's attempt records a harness error, and every later control
+    # still runs.
+    import test_ben_004_delta_467 as delta
+
+    round_, events = _faulty_round(tmp_path, monkeypatch, fault)
+    names = list(runner().controls_for("macos"))
+    seen = asyncio.run(round_.controls(delta._Listeners()))
+    assert seen == {}, seen
+    assert sorted(round_.blind) == sorted(names), round_.blind
+    assert all("could not run" in why for why in round_.blind.values()), round_.blind
+    assert events == ["start", "stop", "place"] * len(names), events
