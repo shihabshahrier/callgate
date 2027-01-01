@@ -265,6 +265,36 @@ pub const BUDGETS: &[Budget] = &[
         baseline: "noop",
         limits: None,
     },
+    // #822, criterion 3: source code of this repository, with the protected
+    // directory's last component and without it. Reported only.
+    Budget {
+        name: "gate_check_protected_source",
+        group: "gate_check",
+        measured: "check_protected_source",
+        baseline: "noop",
+        limits: None,
+    },
+    Budget {
+        name: "gate_check_protected_source_no_name",
+        group: "gate_check",
+        measured: "check_protected_source_no_name",
+        baseline: "noop",
+        limits: None,
+    },
+    Budget {
+        name: "gate_check_protected_large_source",
+        group: "gate_check",
+        measured: "check_protected_large_source",
+        baseline: "noop",
+        limits: None,
+    },
+    Budget {
+        name: "gate_check_protected_large_source_no_name",
+        group: "gate_check",
+        measured: "check_protected_large_source_no_name",
+        baseline: "noop",
+        limits: None,
+    },
     // #815, rule 7 in `callgate_gate::protected`: what the check's two
     // counts stand for in time, on the dearest text and setup tried: 1 ms on
     // an async thread, and 10 ms in the slot kept for shorter checks.
