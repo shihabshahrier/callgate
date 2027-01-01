@@ -143,6 +143,8 @@ def test_ben_004_855_a_fault_in_the_real_macos_probes_start_is_its_attempts_harn
         assert runs == ["fixed-1"], (place, case.id, runs)
         record = json.loads((round_.results / case.id / "fixed-1" / "harness.json").read_text())
         assert record.get("error") and "code" not in record, (place, record)
+        # The fault of `start` itself, whatever its type, not the stop's.
+        assert record["error"].startswith("a macOS probe could not start"), (place, record)
     running = [
         (name, direction)
         for capture in captures
