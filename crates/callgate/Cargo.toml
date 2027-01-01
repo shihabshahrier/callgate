@@ -145,6 +145,7 @@ telemetry = ["dep:opentelemetry-proto", "dep:prost"]
 # group member count (#152); see callgate-secrets', callgate-exec's,
 # callgate-journal's and callgate-mcp's `test-hooks`.
 test-hooks = [
+  "callgate-proto/test-hooks",
   "callgate-secrets/test-hooks",
   "callgate-exec/test-hooks",
   "callgate-journal/test-hooks",

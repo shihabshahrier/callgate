@@ -331,6 +331,14 @@ fn main() -> ExitCode {
     let _scratch = ReleaseScratch;
     // A panic's message is redacted of the secrets loaded (#43).
     panic::install();
+    let status = command();
+    // A write failed on another thread: its exit gives the status (#853).
+    output::wait_if_ending();
+    status
+}
+
+/// Runs the command the arguments name.
+fn command() -> ExitCode {
     // Help, `--version` and usage errors go through `output` too, so a
     // closed stdout or stderr exits 141 there as well (#161 review).
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
@@ -762,6 +770,10 @@ fn serve(
                 // builds): a panic on the main thread while `serve` serves
                 // (#385).
                 callgate::secrets::test_panic_serving().await;
+                // The test hook `CALLGATE_TEST_WRITE_RACE` (test-hooks
+                // builds, #853): writes that fail at the same moment, from
+                // threads of their own.
+                output::race(callgate::test_write_race().await);
                 match first_end.as_mut() {
                     Some(first) => tokio::select! {
                         _ = signals.wait() => {}

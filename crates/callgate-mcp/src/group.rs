@@ -61,7 +61,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use callgate_proto::slots::{SLOTS, Slots};
+use callgate_proto::slots::{SLOTS, Slots, Spawning};
 
 /// How long a server has to exit after its input closes, and its group to
 /// end after SIGTERM, before the next step.
@@ -301,6 +301,11 @@ impl ProcessGroup {
             ENTERED.leave(id);
         }
         drop(groups);
+        // An exit with no stop has begun, and may have read the registry
+        // before this: the group is killed here (#850).
+        if ENTERED.is_closed() {
+            kill_now(id);
+        }
         Some(Self {
             handle: Handle { id, token },
         })
@@ -521,6 +526,25 @@ fn given_up(handle: Handle) {
     }
 }
 
+/// A server's spawn begins (#850), counted until its group is registered
+/// ([`ProcessGroup::of`]): `None`, and nothing may be started, once an exit
+/// with no stop has begun.
+pub(crate) fn starting() -> Option<Spawning<'static>> {
+    ENTERED.spawning()
+}
+
+/// An exit with no stop begins (#850): no server starts from now on. Before
+/// [`wait_for_spawns`] and [`kill_all_now`].
+pub fn start_no_more() {
+    ENTERED.close();
+}
+
+/// Waits for the servers being started to be registered, for at most
+/// `bound`: whether none is left ([`Slots::wait_for_spawns`]).
+pub fn wait_for_spawns(bound: Duration) -> bool {
+    ENTERED.wait_for_spawns(bound)
+}
+
 /// SIGKILL to every server group registered now, at once (#385): for an
 /// exit that runs no stop and no destructor, a panic on `main` or `serve`'s
 /// early-end deadline. It reads [`ENTERED`] and takes no lock, allocates
@@ -540,6 +564,10 @@ pub fn kill_all_now() {
     } else {
         1
     };
+    // #850 (test-hooks builds only): the record of the exits with no stop
+    // has what the registry holds as it is read.
+    #[cfg(feature = "test-hooks")]
+    callgate_proto::test_exit::record_read("servers", &ENTERED);
     for sent in 1..=kills {
         let mut left = false;
         // Read again each time: a group that left the registry meanwhile may
@@ -1276,6 +1304,54 @@ mod tests {
         drop(ga);
         assert_eq!(while_registered, vec!["KILL-NOW"], "a registered group");
         assert_eq!(after, vec!["KILL-NOW"], "a group that left was signalled");
+    }
+
+    /// Rule 5 of #850 (8286965335): a group registered once an exit with no
+    /// stop has begun is killed by its registration, since the exit's read may
+    /// have been before it; and no other spawn begins. nextest gives each test
+    /// a process of its own, so the registry closed here is closed for no
+    /// other.
+    #[tokio::test]
+    async fn dx_001_850_a_group_registered_after_the_close_is_killed_at_once() {
+        let _serial = SERIAL.lock().await;
+        let (a, b) = (900_000_850, 900_000_851);
+        fake_set(a, true, Some(true));
+        fake_set(b, true, Some(true));
+        let before = group(a, owner());
+        let sent_before = fake_sent(a);
+        let under_way = starting();
+        start_no_more();
+        let after = group(b, owner());
+        let sent_after = fake_sent(b);
+        let refused = starting().is_none();
+        fake_clear(&[a, b]);
+        drop((before, after));
+        assert!(under_way.is_some(), "an open registry refused a spawn");
+        assert_eq!(sent_before, Vec::<&str>::new(), "before the exit began");
+        assert_eq!(sent_after, vec!["KILL-NOW"], "after it began");
+        assert!(refused, "a spawn began after the close");
+    }
+
+    /// Rule 5 of #850 for a registry that is full: a group that found no slot
+    /// is read by no exit, so its registration kills it once one has begun.
+    #[tokio::test]
+    async fn dx_001_850_a_group_that_found_no_slot_after_the_close_is_killed() {
+        let _serial = SERIAL.lock().await;
+        let id = 900_000_852;
+        fake_set(id, true, Some(true));
+        // Numbers no process has; nothing here reads the registry to kill.
+        for n in 0..SLOTS {
+            let _ = ENTERED.enter(1_900_000_000 + i32::try_from(n).expect("small"));
+        }
+        start_no_more();
+        let late = group(id, owner());
+        let sent = fake_sent(id);
+        let mut entered = false;
+        ENTERED.each(|number| entered |= number == id);
+        fake_clear(&[id]);
+        drop(late);
+        assert!(!entered, "the full registry took the group");
+        assert_eq!(sent, vec!["KILL-NOW"], "a group in no slot was left");
     }
 
     /// A leader reaped while children remain (ESRCH from `getpgid`) is

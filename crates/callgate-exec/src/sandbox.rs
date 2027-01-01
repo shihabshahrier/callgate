@@ -695,7 +695,23 @@ static SENT: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 /// atomic load and one system call; the servers' kill accepts the same
 /// window (`group.rs`).
 pub fn kill_all_now() {
+    // #850 (test-hooks builds only): the record of the exits with no stop
+    // has what the registry holds as it is read.
+    #[cfg(feature = "test-hooks")]
+    callgate_proto::test_exit::record_read("children", &CHILDREN);
     CHILDREN.each(kill_now);
+}
+
+/// An exit with no stop begins (#850): the executor starts no child from now
+/// on. Before [`wait_for_spawns`] and [`kill_all_now`].
+pub fn start_no_more() {
+    CHILDREN.close();
+}
+
+/// Waits for the children being started to be entered, for at most `bound`:
+/// whether none is left ([`Slots::wait_for_spawns`]).
+pub fn wait_for_spawns(bound: Duration) -> bool {
+    CHILDREN.wait_for_spawns(bound)
 }
 
 fn kill_now(id: i32) {
@@ -742,20 +758,40 @@ impl Owned {
         // stays in `serve`'s session, and holds no terminal.
         #[cfg(unix)]
         command.process_group(0);
+        // Counted until the child is entered, and refused once an exit with
+        // no stop has begun (#850): what starts then is ended by nothing.
+        let Some(spawning) = CHILDREN.spawning() else {
+            return Err(start_error("spawn: callgate is exiting"));
+        };
+        // #850 (test-hooks builds only): the record of the exits with no
+        // stop has each spawn, just before it, and a test can hold one after
+        // it, its child running and not yet entered.
+        #[cfg(feature = "test-hooks")]
+        let program = std::path::Path::new(command.as_std().get_program())
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        #[cfg(feature = "test-hooks")]
+        callgate_proto::test_exit::record(&format!("spawn child {program}"));
         let child = command
             .spawn()
             .map_err(|e| start_error(&format!("spawn: {e}")))?;
+        #[cfg(feature = "test-hooks")]
+        callgate_proto::test_exit::hold_before_entry(&format!("child:{program}"), child.id());
         let entered = child.id().and_then(|id| i32::try_from(id).ok());
         let mut owned = Owned {
             child: Some(child),
             entered: None,
         };
         owned.enter(entered, None);
+        drop(spawning);
         Ok(owned)
     }
 
     /// Enters `id`, into `slot` when it is still free; a full registry is
-    /// said once.
+    /// said once. Once an exit with no stop has begun, its read may have been
+    /// before this, so the child is killed here (#850): one whose spawn the
+    /// exit gave up on, and one that was out to be probed.
     fn enter(&mut self, id: Option<i32>, slot: Option<usize>) {
         let Some(id) = id else {
             return;
@@ -772,6 +808,9 @@ impl Owned {
                 "the registry of children for an exit with no stop is full ({SLOTS}); \
                  a child not in it is ended only by a stop"
             );
+        }
+        if CHILDREN.is_closed() {
+            kill_now(id);
         }
     }
 
@@ -2218,6 +2257,43 @@ exit 3
         kill_all_now();
         assert_eq!(while_entered, 1, "an entered child was not killed");
         assert_eq!(sent(pid), 1, "a child that left was killed again");
+    }
+
+    #[tokio::test]
+    async fn dx_001_850_a_child_entered_after_the_close_is_killed_at_once() {
+        // Rule 5 of #850 (8286965335): a child entered once an exit with no
+        // stop has begun is killed by its entry, since the exit's read may
+        // have been before it. Here one that was out to be probed, which
+        // passes the same entry as a spawn. And no other child starts.
+        // nextest gives each test a process of its own, so the registry
+        // closed here is closed for no other.
+        let mut child = owned("exec sleep 30");
+        let pid = child.id().expect("pid");
+        assert!(child.is_alive());
+        assert_eq!(sent(pid), 0, "before the exit began");
+        start_no_more();
+        assert!(child.is_alive());
+        assert_eq!(sent(pid), 1, "after it began");
+        let started = Owned::spawn(Command::new("/bin/sh").args(["-c", "exit 0"]));
+        assert!(started.is_err(), "a child was started after the close");
+    }
+
+    #[tokio::test]
+    async fn dx_001_850_a_child_that_found_no_slot_after_the_close_is_killed() {
+        // Rule 5 of #850 for a registry that is full: a child that found no
+        // slot is read by no exit, so its entry kills it once one has begun.
+        let mut child = owned("exec sleep 30");
+        let pid = child.id().expect("pid");
+        let (id, _) = child.leave();
+        // Numbers no process has; nothing here reads the registry to kill.
+        for n in 0..SLOTS {
+            let _ = CHILDREN.enter(1_900_000_000 + i32::try_from(n).expect("small"));
+        }
+        start_no_more();
+        assert_eq!(sent(pid), 0, "before its entry");
+        child.enter(id, None);
+        assert!(child.entered.is_none(), "the full registry took the child");
+        assert_eq!(sent(pid), 1, "a child in no slot was left");
     }
 
     // --- #629: every child the executor starts leads a group of its own ---

@@ -36,6 +36,7 @@ pub use pool::{
 pub use sandbox::{
     Owned, Probe, ProbeReport, ProbeResult, ProgramDir, Sandbox, children_waited,
     finish_child_waits, kill_all_now as kill_all_children_now,
+    start_no_more as start_no_more_children, wait_for_spawns as wait_for_child_spawns,
 };
 #[cfg(unix)]
 pub use schema_pool::{
