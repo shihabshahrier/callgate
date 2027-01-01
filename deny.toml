@@ -134,10 +134,14 @@ license-files = [{ path = "data/LICENSE-UNICODE", hash = 0x43265414 }]
 #   { crate = "syn@2", reason = "rmcp's macros still use syn 2; our other deps use syn 3" },
 multiple-versions = "deny"
 skip = [
-    # rstest_macros 0.28 (dev-only) and tracing-attributes 0.1.31 (tracing, via
-    # rmcp, axum and hyper) are the newest releases and still use syn 2; the rest
-    # of the tree uses syn 3. Both are proc-macros, so syn never ships in a binary.
-    { crate = "syn@2", reason = "rstest_macros 0.28 and tracing-attributes 0.1.31 have no syn 3 release yet" },
+    # syn 2 is the workspace's own (callgate-gate's rows that read its source,
+    # and xtask) and these proc-macros': rstest_macros 0.28 (dev-only),
+    # prost-derive 0.14, strum_macros 0.28, phf_macros 0.13, zerocopy-derive 0.8,
+    # zeroize_derive 1.5, enumflags2_derive 0.7, is-macro 0.3, jni-macros 0.22,
+    # jni-sys-macros 0.4, windows-implement 0.60 and windows-interface 0.59. The
+    # rest of the tree, tracing-attributes 0.1.32 among it (#835), uses syn 3. No
+    # shipped binary holds syn: its other users are proc-macros.
+    { crate = "syn@2", reason = "the workspace's source-reading rows and xtask, and proc-macros such as rstest_macros 0.28, prost-derive 0.14, strum_macros 0.28 and zerocopy-derive 0.8, use syn 2; tracing-attributes 0.1.32 and the rest use syn 3" },
     # sqlx-core 0.9 (the SQLite journal store, JRN-001) still uses the previous
     # RustCrypto and base64 releases; we use the current ones (ADR-016).
     { crate = "sha2@0.10", reason = "sqlx-core 0.9 uses sha2 0.10; callgate uses 0.11 (ADR-016)" },
@@ -156,7 +160,7 @@ skip = [
     # monty (callgate-worker, EXE-002; 1.7 since the ruling of 2026-11-25 on
     # #228) and the ruff 0.0.21 crates it parses with pin other releases than
     # the rest of the tree (approved on #27). Each entry says when to remove it.
-    { crate = "itertools@0.14", reason = "prost-derive 0.14 (opentelemetry-proto, JRN-006) uses itertools 0.14, ruff_python_* 0.0.21 (monty's parser) use 0.15; remove when prost-derive moves to 0.15" },
+    { crate = "itertools@0.13", reason = "prost-derive 0.14.6 (opentelemetry-proto, JRN-006) uses itertools 0.13, as criterion 0.8 (dev only) does; ruff_python_* 0.0.21 (monty's parser) and the type checker use 0.15; remove when prost-derive moves to 0.15" },
     { crate = "phf@0.11", reason = "unicode_names2 4.0 (monty 1.7) uses phf 0.11, strum 0.28 0.13 and ruff_unicode_names2 0.0.21 0.14; remove when unicode_names2 moves on" },
     { crate = "phf_generator@0.11", reason = "via phf 0.11 in unicode_names2 4.0; remove with phf@0.11" },
     { crate = "phf_shared@0.11", reason = "via phf 0.11 in unicode_names2 4.0; remove with phf@0.11" },
@@ -180,6 +184,11 @@ skip = [
     { crate = "rand@0.9", reason = "opentelemetry_sdk 0.33 (JRN-006) uses rand 0.9, proptest (dev only) uses 0.10; remove when opentelemetry_sdk moves to 0.10" },
     { crate = "rand_core@0.9", reason = "via rand 0.9 in opentelemetry_sdk 0.33; remove with rand@0.9" },
     { crate = "rand_chacha@0.9", reason = "via rand 0.9 in opentelemetry_sdk 0.33; rand 0.8 (unicode_names2's build script) uses 0.3; remove with rand@0.9" },
+    # tokio 1.55 and fs4 1.1.1 (#835) use the windows-* 0.101 releases, the rest
+    # of the tree 0.2 and 0.61. Each is a dependency on Windows alone, which
+    # callgate does not build for.
+    { crate = "windows-link@0.101", reason = "tokio 1.55 and windows-sys 0.101 use windows-link 0.101 on Windows; chrono, parking_lot_core, windows-core and windows-sys 0.61 use 0.2; remove when they move to 0.101" },
+    { crate = "windows-sys@0.101", reason = "fs4 1.1.1 (xtask only) uses windows-sys 0.101 on Windows; the rest of the tree uses 0.61; remove when it moves to 0.101" },
 ]
 wildcards = "deny"
 # Path-only dev-dependencies (the unpublished test kit) are stripped on publish.
