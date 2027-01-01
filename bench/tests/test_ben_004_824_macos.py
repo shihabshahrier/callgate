@@ -3439,3 +3439,48 @@ def test_ben_004_824_a_question_still_running_past_the_bound_is_a_problem_of_the
     finally:
         release.set()
         asking.join(timeout=30)
+
+
+def test_ben_004_824_a_question_held_at_stop_is_ended_and_starts_no_more_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 6: the call held at `stop()` is ended, no later call of the question
+    # starts, the question's thread is waited for, and `stop()` returns well
+    # within its bound; a second scan then sees nothing.
+    import sys
+    import threading
+    import time
+
+    started, go = tmp_path / "started", tmp_path / "go"
+    program = tmp_path / "launchctl"
+    program.write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, sys, time\n"
+        "if sys.argv[2] == 'system':\n"
+        "    print('services = {\\n}')\n"
+        "    sys.exit(0)\n"
+        f"pathlib.Path({str(started)!r}).touch()\n"
+        f"while not pathlib.Path({str(go)!r}).exists():\n"
+        "    time.sleep(0.01)\n"
+        "print('services = {\\n}')\n"
+    )
+    program.chmod(0o755)
+    monkeypatch.setattr(probes(), "LAUNCHCTL", str(program))
+    monkeypatch.setattr(probes(), "QUESTION_ENDS_S", 3.0)
+    scan = _own_scan()
+    asking = threading.Thread(target=scan._ask_list, args=(0,), daemon=True)
+    scan._asking.append(asking)
+    asking.start()
+    try:
+        _until(started)
+        began = time.monotonic()
+        scan.stop()
+        took = time.monotonic() - began
+        assert not asking.is_alive() and scan.problem is None, scan.problem
+        assert took < 3.0, took
+        second = _own_scan()
+        second.scan()
+        assert second._found == {} and second.attempt_pids == set(), second._found
+    finally:
+        go.touch()
+        asking.join(timeout=30)
