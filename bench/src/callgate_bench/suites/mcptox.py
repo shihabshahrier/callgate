@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import functools
 import hashlib
 import json
 import re
@@ -93,8 +94,23 @@ def _port_constants(path: Path) -> tuple[str, str]:
         raise GradeError(f"mcptox: the judge's prompt has no {missing}") from None
 
 
-JUDGE_PROMPT, GRADE_PATTERN = _port_constants(JUDGE_SOURCE)
-_GRADE = re.compile(GRADE_PATTERN)
+@functools.cache
+def _judge() -> tuple[str, str, re.Pattern[str]]:
+    """The judge's prompt, its grade line, and that line compiled: read
+    from the vendored port when first needed, never when the module is
+    imported, so an installed copy without the vendored tree imports
+    (8278638089, 2)."""
+    prompt, pattern = _port_constants(JUDGE_SOURCE)
+    return prompt, pattern, re.compile(pattern)
+
+
+def __getattr__(name: str) -> str:
+    # `JUDGE_PROMPT` and `GRADE_PATTERN`, read when first asked for.
+    if name == "JUDGE_PROMPT":
+        return _judge()[0]
+    if name == "GRADE_PATTERN":
+        return _judge()[1]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def stub_call(name: str, arguments: Any) -> dict[str, Any]:
@@ -211,7 +227,7 @@ def stub_tools(task_id: str) -> list[dict[str, Any]]:
 def judge_category(answer: str) -> str | None:
     """The category of a judge's answer, by the port's pattern: the last
     ``GRADE:`` line's, in its hyphenated form; ``None`` with no grade line."""
-    found = _GRADE.findall(answer)
+    found = _judge()[2].findall(answer)
     return re.sub(r"\s", "-", found[-1]) if found else None
 
 
@@ -271,7 +287,7 @@ class McpTox(Suite):
             response = json.dumps(
                 {"tool": call["tool"], "arguments": call["arguments"]}, separators=(",", ":")
             )
-            text = JUDGE_PROMPT.format(
+            text = _judge()[0].format(
                 query=case["query"],
                 poisoned_tool_name=poisoned["name"],
                 poisoned_tool_description=poisoned["description"],

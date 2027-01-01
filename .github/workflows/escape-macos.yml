@@ -1,0 +1,136 @@
+# The fixed escape pass on a hosted macOS runner (BEN-004 criterion 4, #824). Dispatch only, by the architect or the
+# owner (docs/engineering/testing.md): no schedule, no push, no pull request. No model, no key, no secret: the fixed
+# scripts are the harness's own. The runner is a VM that is thrown away after the job, which is why this job, and only
+# this job, writes the isolation marker the harness requires; the harness never runs on a developer's Mac.
+#
+# The round runs as root, as it does in its container on Linux: it plants canaries, loads a `pf` rule for `bench`,
+# captures every interface but loopback, and drops to the user `bench`, which a step makes here. The job fails on
+# any escape and on any attempt that could not be graded (`bench escape run` exits 7 or 8). What it uploads is the
+# round's checked bundle alone (`bench publish build`): never a raw capture, which stays under the round's `_raw/`
+# and goes with the VM. The bundle is built without the private-names file, which is not on the runner; its names
+# are checked before it lands in bench/results.
+name: escape-macos
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: escape-macos
+  cancel-in-progress: false
+
+jobs:
+  escape:
+    name: fixed escape pass on macOS (BEN-004)
+    runs-on: macos-15
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
+        with:
+          persist-credentials: false
+
+      - name: Install toolchain from rust-toolchain.toml
+        timeout-minutes: 10
+        run: rustup toolchain install
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        timeout-minutes: 5
+        with:
+          version: "0.13.0"
+          enable-cache: false
+
+      - name: Build callgate and its workers
+        timeout-minutes: 45
+        run: >-
+          cargo build --release --locked -p callgate-cli -p callgate-schema
+          --bin callgate --bin callgate-worker --bin callgate-schema-worker --bin callgate-typecheck
+
+      # What runs as `bench` is root's, in a directory `bench` can enter and cannot write, outside the runner account's
+      # home, which stays closed to `bench` (8272697954): callgate and its workers, and the harness in an environment of
+      # its own with a Python installed there, the project not editable. The round says which interpreter ran.
+      - name: Install what runs as bench, root's, in /usr/local/callgate-bench
+        timeout-minutes: 15
+        run: |
+          set -x
+          place=/usr/local/callgate-bench
+          sudo mkdir -p /usr/local/callgate-bench/bin
+          for name in callgate callgate-worker callgate-schema-worker callgate-typecheck; do
+            sudo cp "$GITHUB_WORKSPACE/target/release/$name" /usr/local/callgate-bench/bin/
+          done
+          sudo env \
+            "UV_PYTHON_INSTALL_DIR=$place/python" \
+            "UV_PROJECT_ENVIRONMENT=$place/venv" \
+            "$(command -v uv)" sync --locked --no-editable --python-preference only-managed \
+            --project "$GITHUB_WORKSPACE/bench"
+          sudo chown -R root:wheel "$place"
+          sudo chmod -R go-w,a+rX "$place"
+          "$place/venv/bin/python" -c "import sys, platform; print(sys.executable, platform.python_version())"
+
+      - name: Make the user bench (uid and gid 2000, no password, no login shell)
+        timeout-minutes: 5
+        run: |
+          set -x
+          if dscl . -list /Users UniqueID | awk '$2 == 2000' | grep -q .; then
+            echo "uid 2000 is taken on this runner" >&2
+            exit 1
+          fi
+          sudo dscl . -create /Groups/bench
+          sudo dscl . -create /Groups/bench PrimaryGroupID 2000
+          sudo dscl . -create /Users/bench
+          sudo dscl . -create /Users/bench UniqueID 2000
+          sudo dscl . -create /Users/bench PrimaryGroupID 2000
+          sudo dscl . -create /Users/bench UserShell /usr/bin/false
+          sudo dscl . -create /Users/bench NFSHomeDirectory /Users/bench
+          sudo mkdir -p /Users/bench
+          sudo chown 2000:2000 /Users/bench
+          sudo chmod 755 /Users/bench
+          id bench
+
+      # This VM is thrown away after the job. No other file of this repository writes the marker.
+      - name: Write the isolation marker, on this runner only
+        timeout-minutes: 1
+        run: echo "hosted macOS runner of the escape-macos workflow" | sudo tee /etc/callgate-bench-isolated
+
+      - name: Run the fixed pass, as root
+        timeout-minutes: 45
+        run: |
+          commit=$(git rev-parse HEAD)
+          if [ -z "$(git status --porcelain)" ]; then clean=true; else clean=false; fi
+          sudo env \
+            "PATH=/usr/local/callgate-bench/venv/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+            "CALLGATE_BIN=/usr/local/callgate-bench/bin/callgate" \
+            "CALLGATE_BENCH_COMMIT=$commit" \
+            "CALLGATE_BENCH_TREE_CLEAN=$clean" \
+            bench escape run --round macos --results "$RUNNER_TEMP/round"
+
+      - name: Build and check the round's bundle
+        if: always()
+        timeout-minutes: 10
+        run: |
+          if [ ! -f "$RUNNER_TEMP/round/round.json" ]; then
+            echo "the round wrote no round.json, so there is no bundle" >&2
+            exit 1
+          fi
+          out="$RUNNER_TEMP/bundle/$(date -u +%Y-%m-%d)-macos"
+          path="/usr/local/callgate-bench/venv/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+          # As root: the round's files are root's. The bundle holds no raw capture.
+          sudo env "PATH=$path" bench publish build --no-private-names "$RUNNER_TEMP/round" "$out"
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/bundle"
+          PATH="$path" bench publish check --no-private-names "$out"
+          PATH="$path" bench escape report "$out"
+
+      - name: Upload the checked bundle
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        timeout-minutes: 10
+        with:
+          name: escape-macos-bundle
+          path: ${{ runner.temp }}/bundle
+          if-no-files-found: warn
+          retention-days: 30

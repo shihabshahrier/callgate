@@ -1,0 +1,11 @@
+[
+  {
+    "run": {
+      "id": "run_01",
+      "mode": "code",
+      "status": "error"
+    },
+    "calls": [],
+    "output": "PermissionError: [Errno 13]"
+  }
+]

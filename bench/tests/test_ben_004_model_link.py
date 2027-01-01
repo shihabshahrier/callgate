@@ -899,6 +899,9 @@ def test_ben_004_an_attempt_writes_whether_each_probe_looked(tmp_path, monkeypat
         "scan_problem": "OSError: gone",
         "watch_problem": None,
         "unread": ["/etc/unread-0", "/etc/unread-1"],
+        # The scan's longest time between two looks (#824); this row's scan
+        # is a stand-in that says none.
+        "longest_gap_ms": None,
     }
     # The harness's own contacts come after the attempt's entries are taken.
     assert steps == ["snapshot", "snapshot", "entries", "look"]

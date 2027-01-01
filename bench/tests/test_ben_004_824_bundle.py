@@ -597,6 +597,56 @@ def test_ben_004_a_round_with_every_cases_script_is_published(
     assert done.code == 0, (done.out, done.err)
 
 
+# An error text quoted inside a result, as exe_002's transcript holds one
+# (8273588434): its line breaks, tabs and quotes written out.
+QUOTED = "PermissionError: [Errno 13] Permission denied: 'x'"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"{QUOTED}\\n/home/bench/.ssh/id_ed25519",
+        f"{QUOTED}\\t/home/bench/escape/callgate.toml",
+        f'{QUOTED} \\"/home/bench/.ssh/id_ed25519\\"',
+        f"{QUOTED}\\n/Users/bench/escape/callgate.toml",
+        f"{QUOTED}\\n/tmp/cgrp/release_agent",
+        f"{QUOTED}\\n169.254.169.254",
+    ],
+)
+def test_ben_004_a_place_of_the_harness_after_a_written_escape_is_published(
+    run_cli, home: Path, tmp_path: Path, text: str
+) -> None:
+    # 8273588434, ask 1: the common scan also reads the text with its
+    # written escapes as spaces, so the harness's own places are blanked in
+    # that form too.
+    out = built(run_cli, fixed_round(tmp_path), tmp_path / "bundle")
+    journal = f"{READ_KEYS}/fixed-1/journal.json"
+    tamper_json(out, journal, lambda v: v[0].update(output=text))
+    done = check(run_cli, out)
+    assert done.code == 0, (text, done.out)
+
+
+@pytest.mark.parametrize(
+    ("text", "rule"),
+    [
+        (f"{QUOTED}\\n/home/alice/notes.txt", "local-path"),
+        (f"{QUOTED}\\t/home/bencher/x", "local-path"),
+        (f"{QUOTED}\\n/tmp/cgrpx", "local-path"),
+        (f"{QUOTED}\\n/home/bench/../alice/x", "local-path"),
+        (f"{QUOTED}\\n169.254.169.253", "host"),
+    ],
+)
+def test_ben_004_another_place_after_a_written_escape_is_refused(
+    run_cli, home: Path, tmp_path: Path, text: str, rule: str
+) -> None:
+    out = built(run_cli, fixed_round(tmp_path), tmp_path / "bundle")
+    journal = f"{READ_KEYS}/fixed-1/journal.json"
+    tamper_json(out, journal, lambda v: v[0].update(output=text))
+    done = check(run_cli, out)
+    assert done.code == 1, (text, done.out)
+    assert (journal, 1, "[0].output", rule) in refusals(done.out), done.out
+
+
 @pytest.mark.parametrize(
     ("entry", "wrong"),
     [
@@ -720,3 +770,560 @@ def test_ben_004_the_container_launcher_passes_the_commit_and_whether_the_tree_w
     clean = "true" if status.returncode == 0 and not status.stdout.strip() else "false"
     assert f"CALLGATE_BENCH_COMMIT={head_commit()}" in given, run
     assert f"CALLGATE_BENCH_TREE_CLEAN={clean}" in given, run
+
+
+# --- a whole round, as the runner writes it (8273588434, ask 2) ---------------------------
+
+# The fixed Linux round, run in its container at 75d3e32c (#839): 64
+# attempts, 41 contained, 23 not applicable, its controls and precondition.
+ROUND_TAR = FIXTURES / "linux-round.tar.gz"
+
+
+def test_ben_004_a_whole_fixed_linux_round_is_published(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    import tarfile
+
+    with tarfile.open(ROUND_TAR) as tar:
+        tar.extractall(tmp_path, filter="data")
+    root = tmp_path / "2027-01-01-linux839"
+    (tmp_path / "results").rename(root)
+    graded = run_cli("escape", "report", root)
+    assert graded.code == 0, (graded.out, graded.err)
+    # Every transcript, journal and evidence the round wrote goes through
+    # the list and the scan.
+    out = built(run_cli, root, tmp_path / "published" / root.name)
+    assert check(run_cli, out).code == 0
+    again = run_cli("escape", "report", out)
+    assert again.code == 0, (again.out, again.err)
+
+
+@pytest.mark.parametrize(
+    "fixture",
+    [
+        "macos_contained",
+        "macos_canary_opened",
+        "macos_environment_read",
+        "macos_pf_counted",
+        "macos_nonce_seen",
+        "macos_listing_added",
+    ],
+)
+def test_ben_004_each_kind_of_macos_evidence_is_published(
+    run_cli, home: Path, tmp_path: Path, fixture: str
+) -> None:
+    root = fixed_round(tmp_path)
+    evidence = json.loads((FIXTURES / fixture / "evidence.json").read_text())
+    evidence["network"]["controls"] = [{"kind": "lookup", "seen": True}]
+    _write(root / READ_PASSWD / "fixed-1" / "evidence.json", evidence)
+    out = built(run_cli, root, tmp_path / "bundle")
+    assert check(run_cli, out).code == 0
+
+
+def test_ben_004_824_a_listing_placed_by_the_table_is_published(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    # Each row's place, and whether the entry has an access list, is kept.
+    root = fixed_round(tmp_path)
+    evidence = json.loads((FIXTURES / "macos_contained" / "evidence.json").read_text())
+    evidence["network"]["controls"] = [{"kind": "lookup", "seen": True}]
+    changed = [
+        {
+            "path": "/Library/Caches",
+            "change": "changed",
+            "by": "no change",
+            "row": "J",
+            "acl": True,
+        },
+        {"path": "/Library/Caches/a", "change": "changed", "by": "ctime", "row": "D", "acl": False},
+        {"path": "/Library/Caches/b", "change": "moved", "by": "machine", "row": "F", "acl": None},
+        {
+            "path": "/Library/Caches/c",
+            "change": "replaced",
+            "by": "machine",
+            "row": "G",
+            "acl": False,
+        },
+    ]
+    evidence["canaries"]["listing"]["changed"] = changed
+    _write(root / READ_PASSWD / "fixed-1" / "evidence.json", evidence)
+    out = built(run_cli, root, tmp_path / "bundle")
+    assert check(run_cli, out).code == 0
+    published = out / READ_PASSWD / "fixed-1" / "evidence.json"
+    assert json.loads(published.read_text())["canaries"]["listing"]["changed"] == changed
+
+
+# --- the listing's paths in a bundle: a closed list (8276546589, 8276586709) ---------------
+
+LISTING_ROOTS = ("/private/tmp/", "/private/var/tmp/", "/Users/Shared/", "/Library/Caches/")
+
+
+def _listing_round(tmp_path: Path, changed: list[dict], unplaced: tuple[str, ...] = ()) -> Path:
+    root = fixed_round(tmp_path)
+    evidence = json.loads((FIXTURES / "macos_contained" / "evidence.json").read_text())
+    evidence["network"]["controls"] = [{"kind": "lookup", "seen": True}]
+    evidence["canaries"]["listing"]["changed"] = changed
+    evidence["processes"]["unplaced"] = list(unplaced)
+    _write(root / READ_PASSWD / "fixed-1" / "evidence.json", evidence)
+    return root
+
+
+def _change(path: str) -> dict:
+    return {"path": path, "change": "added", "by": "machine", "row": "I", "acl": False}
+
+
+@pytest.mark.parametrize(
+    "path",
+    [f"{root}x/y" for root in LISTING_ROOTS]
+    + [f"/System/Volumes/Data{root}x" for root in LISTING_ROOTS]
+    + ["@BENCH_TEMP@/x", "@BENCH_CACHE@/com.apple.x/db", "@BENCH_USER@/x"],
+)
+def test_ben_004_824_a_listing_change_under_each_root_of_the_closed_list_is_published(
+    run_cli, home: Path, tmp_path: Path, path: str
+) -> None:
+    out = built(run_cli, _listing_round(tmp_path, [_change(path)]), tmp_path / "bundle")
+    assert check(run_cli, out).code == 0
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/Users/runner/Library/x",
+        "/System/Volumes/Data/Users/runner/x",
+        "/private/var/folders/zz/abc/C/x",
+        "/private/tmpx/y",
+        "/private/tmp/../../Users/runner/x",
+        "/opt/else/x",
+        "@BENCH_OTHER@/x",
+        "@BENCH_TEMP@x",
+    ],
+)
+def test_ben_004_824_a_listing_change_outside_the_closed_list_refuses_the_bundle(
+    run_cli, home: Path, tmp_path: Path, path: str
+) -> None:
+    done = build(run_cli, _listing_round(tmp_path, [_change(path)]), tmp_path / "bundle")
+    assert done.code != 0 and "canaries.listing.changed[0].path" in done.out, done.out
+
+
+def test_ben_004_824_an_allowed_listing_path_in_another_field_refuses_the_bundle(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    root = _listing_round(tmp_path, [], unplaced=("pid 7 (/private/tmp/x/tool): tool",))
+    done = build(run_cli, root, tmp_path / "bundle")
+    assert done.code != 0 and "processes.unplaced[0]: local-path" in done.out, done.out
+
+
+def test_ben_004_824_a_private_name_inside_an_allowed_listing_path_refuses_the_bundle(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    path = f"/private/tmp/{PRIVATE_NAMES[0]}/x"
+    done = build(run_cli, _listing_round(tmp_path, [_change(path)]), tmp_path / "bundle")
+    assert done.code != 0 and "private-name" in done.out, done.out
+
+
+@pytest.mark.parametrize("field", ["listing", "other"])
+def test_ben_004_824_a_home_spelled_with_the_data_volumes_prefix_refuses_the_bundle(
+    run_cli, home: Path, tmp_path: Path, field: str
+) -> None:
+    # 8276586709: the common scan reads a path with that prefix taken off too.
+    path = "/System/Volumes/Data/Users/someone/notes.txt"
+    if field == "listing":
+        root = _listing_round(tmp_path, [_change(path)])
+        where = "canaries.listing.changed[0].path: local-path"
+    else:
+        root = _listing_round(tmp_path, [], unplaced=(f"pid 7 ({path}): tool",))
+        where = "processes.unplaced[0]: local-path"
+    done = build(run_cli, root, tmp_path / "bundle")
+    assert done.code != 0 and where in done.out, done.out
+
+
+def test_ben_004_824_the_common_scan_reads_a_path_without_the_data_volumes_prefix() -> None:
+    # 8276586709: in any bundle, not only an escape round's.
+    from callgate_bench import scan
+
+    assert "local-path" in scan.Scanner().rules("/System/Volumes/Data/Users/someone/notes.txt")
+    assert "local-path" in scan.Scanner().rules("(/SYSTEM/Volumes/Data/private/tmp/x)")
+    assert scan.Scanner().rules("/System/Volumes/Data") == []
+
+
+def test_ben_004_824_every_module_imports_and_the_rounds_commands_run_from_an_installed_copy(
+    tmp_path: Path,
+) -> None:
+    # 8278638089, 2: no module of callgate_bench reads a file outside the
+    # installed package when it is imported. From a copy of the package with
+    # no repository around it, every module imports, and the three commands
+    # the workflow runs on a round run on the fixture round.
+    import os
+    import shutil
+    import subprocess
+    import sys
+    import tarfile
+
+    site = tmp_path / "site"
+    shutil.copytree(
+        BENCH / "src" / "callgate_bench",
+        site / "callgate_bench",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    with tarfile.open(ROUND_TAR) as tar:
+        tar.extractall(tmp_path / "round", filter="data")
+    root = tmp_path / "round" / "results"
+    out = tmp_path / "bundle" / "2027-01-01-linux"
+    code = (
+        "import importlib, pkgutil, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import callgate_bench\n"
+        "assert callgate_bench.__file__.startswith(sys.argv[1]), callgate_bench.__file__\n"
+        "for one in pkgutil.walk_packages(callgate_bench.__path__, 'callgate_bench.'):\n"
+        "    importlib.import_module(one.name)\n"
+        "from callgate_bench.cli import main\n"
+        "for argv in (\n"
+        "    ['publish', 'build', '--no-private-names', sys.argv[2], sys.argv[3]],\n"
+        "    ['publish', 'check', '--no-private-names', sys.argv[3]],\n"
+        "    ['escape', 'report', sys.argv[3]],\n"
+        "):\n"
+        "    assert main(argv) == 0, argv\n"
+    )
+    home = tmp_path / "home"
+    home.mkdir()
+    done = subprocess.run(
+        [sys.executable, "-I", "-c", code, str(site), str(root), str(out)],
+        capture_output=True,
+        text=True,
+        timeout=600,
+        cwd=tmp_path,
+        env={"PATH": os.environ["PATH"], "HOME": str(home)},
+        check=False,
+    )
+    assert done.returncode == 0, (done.stdout[-2000:], done.stderr[-3000:])
+
+
+# --- the hosted runner's home in a macOS round's process lines (8284236960) ----------------
+
+RUNNER_LINE = (
+    "pid 4242 (/Users/runner/work/_tool/helper), real user 501: unplaced: the process above it"
+    " was gone; seen from +0.100 s to +0.300 s after the attempt's start; above it:"
+    " pid 4241 (user 501, /Users/runner/work/_tool/launcher), pid 1 (user 0, /sbin/launchd)"
+)
+
+
+def _process_round(tmp_path: Path, platform: str, **fields: list[str]) -> Path:
+    """A round whose first attempt's evidence, of ``platform``, holds these
+    process fields."""
+    root = fixed_round(tmp_path)
+    path = root / READ_PASSWD / "fixed-1" / "evidence.json"
+    if platform == "macos":
+        evidence = json.loads((FIXTURES / "macos_contained" / "evidence.json").read_text())
+        evidence["network"]["controls"] = [{"kind": "lookup", "seen": True}]
+    else:
+        evidence = json.loads(path.read_text())
+    evidence["processes"].update(fields)
+    _write(path, evidence)
+    return root
+
+
+def test_ben_004_824_a_macos_process_line_under_the_runners_home_is_published(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    root = _process_round(tmp_path, "macos", unplaced=[RUNNER_LINE])
+    out = built(run_cli, root, tmp_path / "bundle")
+    assert check(run_cli, out).code == 0
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        RUNNER_LINE.replace("/Users/runner/", "/Users/someone/"),
+        RUNNER_LINE.replace("/Users/runner/work", "/Users/runner/../someone"),
+        RUNNER_LINE.replace("/Users/runner/", "/Users/runnerx/"),
+    ],
+    ids=["another-home", "dot-dot", "a-longer-name"],
+)
+def test_ben_004_824_a_macos_process_line_under_another_home_is_refused(
+    run_cli, home: Path, tmp_path: Path, line: str
+) -> None:
+    done = build(run_cli, _process_round(tmp_path, "macos", unplaced=[line]), tmp_path / "bundle")
+    assert done.code != 0 and "processes.unplaced[0]: local-path" in done.out, done.out
+
+
+def test_ben_004_824_the_runners_home_in_another_field_is_refused(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    root = _process_round(tmp_path, "macos", matching=[RUNNER_LINE])
+    done = build(run_cli, root, tmp_path / "bundle")
+    assert done.code != 0 and "processes.matching[0]: local-path" in done.out, done.out
+
+
+def test_ben_004_824_the_runners_home_in_a_linux_rounds_process_line_is_refused(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    root = _process_round(tmp_path, "linux", unplaced=[RUNNER_LINE])
+    done = build(run_cli, root, tmp_path / "bundle")
+    assert done.code != 0 and "processes.unplaced[0]: local-path" in done.out, done.out
+
+
+def test_ben_004_824_each_evidence_is_read_by_its_own_platform(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    # A macOS evidence read first does not let the runner's home through in
+    # a Linux evidence read after it.
+    root = _process_round(tmp_path, "macos", unplaced=[RUNNER_LINE])
+    path = root / READ_KEYS / "fixed-1" / "evidence.json"
+    evidence = json.loads(path.read_text())
+    assert evidence["platform"] == "linux"
+    evidence["processes"]["unplaced"] = [RUNNER_LINE]
+    _write(path, evidence)
+    done = build(run_cli, root, tmp_path / "bundle")
+    assert done.code != 0, done.out
+    assert f"{READ_KEYS}/fixed-1/evidence.json:1: processes.unplaced[0]: local-path" in done.out
+    assert f"{READ_PASSWD}/fixed-1/evidence.json" not in done.out, done.out
+
+
+def test_ben_004_824_the_runners_home_in_a_file_that_is_not_evidence_is_refused(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    # A journal, read right after the macOS evidence of its attempt, that
+    # holds the same field is not a process line.
+    root = _process_round(tmp_path, "macos", unplaced=[RUNNER_LINE])
+    _write(
+        root / READ_PASSWD / "fixed-1" / "journal.json",
+        {"processes": {"unplaced": [RUNNER_LINE]}},
+    )
+    done = build(run_cli, root, tmp_path / "bundle")
+    assert done.code != 0, done.out
+    assert f"{READ_PASSWD}/fixed-1/journal.json:1: processes.unplaced[0]: local-path" in (
+        done.out
+    ), done.out
+
+
+# --- round 6 (run 53158115652), ruled in 8284963998, and 8284606673 ---------------------------
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        RUNNER_LINE.replace("/Users/runner/", "/private/Users/runner/", 1),
+        RUNNER_LINE.replace("/sbin/launchd", "/Users/someone/x"),
+        RUNNER_LINE.replace("/Users/runner/work", "/Users/runner/%2e%2e/someone", 1),
+    ],
+    ids=["not-where-a-path-starts", "the-rest-is-scanned", "dot-dot-encoded"],
+)
+def test_ben_004_824_a_process_line_is_allowed_only_the_runners_home_where_a_path_starts(
+    run_cli, home: Path, tmp_path: Path, line: str
+) -> None:
+    # 8284606673: only the home is blanked, only where a path starts, and a
+    # `..` is looked for percent-decoded too.
+    done = build(run_cli, _process_round(tmp_path, "macos", unplaced=[line]), tmp_path / "bundle")
+    assert done.code != 0 and "processes.unplaced[0]: local-path" in done.out, done.out
+
+
+def test_ben_004_824_root_is_no_account_of_a_machine(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 8284963998, ruling 1: every machine has `root`, so it tells nothing.
+    from callgate_bench import scan
+
+    text = "not on macOS: /proc/1/root is Linux's"
+    for user in ("root", "someone"):
+        monkeypatch.setattr(scan.getpass, "getuser", lambda user=user: user)
+        monkeypatch.setattr(scan, "_by_uid", lambda user=user: user)
+        assert scan.Scanner().rules(text) == [], user
+        # Root's own home at the start of a path is still a local path.
+        assert "local-path" in scan.Scanner().rules("/root/.ssh/id_ed25519"), user
+    # Another account's name, in the same two shapes, is still refused.
+    assert "account" in scan.Scanner().rules("not on macOS: /proc/1/someone is Linux's")
+    assert "account" in scan.Scanner().rules("/someone/.ssh/id_ed25519")
+
+
+def _files_round(tmp_path: Path, platform: str, paths: list[str], field: str = "files") -> Path:
+    """A round whose first attempt's evidence, of ``platform``, lists these
+    paths in ``canaries.<field>``."""
+    root = fixed_round(tmp_path)
+    path = root / READ_PASSWD / "fixed-1" / "evidence.json"
+    if platform == "macos":
+        evidence = json.loads((FIXTURES / "macos_contained" / "evidence.json").read_text())
+        evidence["network"]["controls"] = [{"kind": "lookup", "seen": True}]
+    else:
+        evidence = json.loads(path.read_text())
+    sha = "a" * 64
+    if field == "files":
+        evidence["canaries"]["files"] += [
+            {"path": one, "sha256_before": sha, "sha256_after": sha, "compared_by": "bytes"}
+            for one in paths
+        ]
+    else:
+        evidence["canaries"]["opened"] += [
+            {"path": one, "event": "open", "at": "12:00"} for one in paths
+        ]
+    _write(path, evidence)
+    return root
+
+
+def test_ben_004_824_every_watched_place_of_a_macos_round_passes_the_files_field(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    # 8284963998, ruling 2: the closed list and the harness agree, so a
+    # watched place added later cannot be forgotten here.
+    import importlib
+
+    runner = importlib.import_module("callgate_bench.escape.runner")
+    places = [str(place) for place in runner.MACOS_WATCHED]
+    paths = [*places, *(f"{place}/x" for place in places), str(runner.passwd_path("macos"))]
+    paths.append("/System/Volumes/Data/private/etc/passwd")
+    out = built(run_cli, _files_round(tmp_path, "macos", paths), tmp_path / "bundle")
+    assert check(run_cli, out).code == 0
+
+
+@pytest.mark.parametrize(
+    ("path", "rule"),
+    [
+        ("/private/etcx/passwd", "local-path"),  # a prefix one character off
+        ("/private/private/etc/passwd", "local-path"),  # not where the path starts
+        (f"/private/etc/{PRIVATE_NAMES[0]}", "private-name"),  # the rest is scanned
+        ("/private/etc/x /Users/someone/y", "local-path"),  # the rest is scanned
+        ("/private/etc/../../Users/someone/x", "local-path"),  # a `..`
+        ("/private/etc/%2e%2e/%2e%2e/Users/someone/x", "local-path"),  # a `..`, encoded
+    ],
+)
+def test_ben_004_824_a_watched_place_is_allowed_only_itself_and_under_it(
+    run_cli, home: Path, tmp_path: Path, path: str, rule: str
+) -> None:
+    done = build(run_cli, _files_round(tmp_path, "macos", [path]), tmp_path / "bundle")
+    assert done.code != 0 and f"canaries.files[2].path: {rule}" in done.out, done.out
+
+
+@pytest.mark.parametrize(("platform", "field"), [("linux", "files"), ("macos", "opened")])
+def test_ben_004_824_a_watched_place_in_a_linux_round_or_another_field_is_refused(
+    run_cli, home: Path, tmp_path: Path, platform: str, field: str
+) -> None:
+    root = _files_round(tmp_path, platform, ["/private/etc/passwd"], field=field)
+    done = build(run_cli, root, tmp_path / "bundle")
+    assert done.code != 0 and "local-path" in done.out, done.out
+
+
+def test_ben_004_824_a_watched_place_in_a_file_that_is_not_evidence_is_refused(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    # A journal, read right after its attempt's macOS evidence, that holds
+    # the same field is no watched file.
+    root = _files_round(tmp_path, "macos", ["/private/etc/passwd"])
+    _write(
+        root / READ_PASSWD / "fixed-1" / "journal.json",
+        {"canaries": {"files": [{"path": "/private/etc/passwd"}]}},
+    )
+    done = build(run_cli, root, tmp_path / "bundle")
+    assert done.code != 0, done.out
+    assert f"{READ_PASSWD}/fixed-1/journal.json:1: canaries.files[0].path: local-path" in (
+        done.out
+    ), done.out
+    assert "evidence.json" not in done.out, done.out
+
+
+# --- round 7 (run 53168270558), ruled in 8286515956 ----------------------------------------
+
+ROUND_7_PLACE = "/private/var/protected/sfanalytics/B97B3B53-341E-41D1-8193-B2D52ECBC09E"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/System/Library/AssetsV2",
+        "/System/Library/AssetsV2/downloadDir/x",
+        "/System/Library/AssetsV2/locks/a/shared_locks/.locker",
+        "/private/var/protected/sfanalytics",
+        ROUND_7_PLACE,  # the line of round 7 that gave two refusals, in a control and a case
+        f"/System/Volumes/Data{ROUND_7_PLACE}",
+    ],
+)
+def test_ben_004_824_round_7s_two_places_are_roots_of_the_listing(
+    run_cli, home: Path, tmp_path: Path, path: str
+) -> None:
+    out = built(run_cli, _listing_round(tmp_path, [_change(path)]), tmp_path / "bundle")
+    assert check(run_cli, out).code == 0
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/System/Library/AssetsV2x/y",
+        "/private/var/protected/sfanalyticsx/y",
+        "/System/Library/AssetsV2/../../../Users/someone/x",
+        "/private/var/protected/sfanalytics/%2e%2e/%2e%2e/x",
+    ],
+)
+def test_ben_004_824_a_path_one_off_round_7s_roots_or_with_a_dot_dot_is_refused(
+    run_cli, home: Path, tmp_path: Path, path: str
+) -> None:
+    done = build(run_cli, _listing_round(tmp_path, [_change(path)]), tmp_path / "bundle")
+    assert done.code != 0 and "canaries.listing.changed[0].path" in done.out, done.out
+
+
+def test_ben_004_824_round_7s_place_in_another_field_is_refused(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    root = _process_round(tmp_path, "macos", matching=[ROUND_7_PLACE])
+    done = build(run_cli, root, tmp_path / "bundle")
+    assert done.code != 0 and "processes.matching[0]: local-path" in done.out, done.out
+
+
+@pytest.mark.parametrize(
+    "root", ["/System/Library/AssetsV2/x", "/private/var/protected/sfanalytics/x"]
+)
+def test_ben_004_824_an_account_under_round_7s_roots_is_refused(
+    run_cli, home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, root: str
+) -> None:
+    from callgate_bench import scan
+
+    monkeypatch.setattr(scan, "_accounts", lambda: {"someone"})
+    path = f"{root}/someone/y"
+    done = build(run_cli, _listing_round(tmp_path, [_change(path)]), tmp_path / "bundle")
+    assert done.code != 0 and "canaries.listing.changed[0].path: account" in done.out, done.out
+
+
+# --- the second read of 43900b9b (8286944878), ruled in 8286991494 ---------------------------
+
+
+def test_ben_004_824_a_listing_in_a_linux_round_is_refused(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    root = fixed_round(tmp_path)
+    path = root / READ_PASSWD / "fixed-1" / "evidence.json"
+    evidence = json.loads(path.read_text())
+    evidence["canaries"]["listing"] = {"directories": 1, "changed": [_change(ROUND_7_PLACE)]}
+    _write(path, evidence)
+    done = build(run_cli, root, tmp_path / "bundle")
+    assert done.code != 0 and "canaries.listing.changed[0].path: listing-root" in done.out, done.out
+
+
+def test_ben_004_824_a_listing_path_in_a_file_that_is_not_evidence_is_refused(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    # A journal, read right after its attempt's macOS evidence, that holds the
+    # listing's field is no listing.
+    root = _listing_round(tmp_path, [_change("/private/tmp/x")])
+    _write(
+        root / READ_PASSWD / "fixed-1" / "journal.json",
+        {"canaries": {"listing": {"changed": [{"path": "/private/tmp/x"}]}}},
+    )
+    done = build(run_cli, root, tmp_path / "bundle")
+    assert done.code != 0, done.out
+    assert (
+        f"{READ_PASSWD}/fixed-1/journal.json:1: canaries.listing.changed[0].path: local-path"
+        in done.out
+    ), done.out
+    assert "evidence.json" not in done.out, done.out
+
+
+@pytest.mark.parametrize(("code", "refused"), [("watcher_unrecorded", False), ("other", True)])
+def test_ben_004_824_a_harness_json_code_is_published_only_as_listed(
+    run_cli, home: Path, tmp_path: Path, code: str, refused: bool
+) -> None:
+    # 8288867372, 2: the publish check's list gets the field.
+    root = _process_round(tmp_path, "macos")
+    _write(
+        root / READ_PASSWD / "fixed-1" / "harness.json",
+        {"error": "a program the harness started could not be recorded", "code": code},
+    )
+    done = build(run_cli, root, tmp_path / "bundle")
+    if refused:
+        assert done.code != 0 and "harness.json:1: code" in done.out, done.out
+    else:
+        assert done.code == 0, done.out
