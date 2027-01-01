@@ -197,6 +197,9 @@ pub async fn revoke(loaded: &Loaded, grant_id: &str) -> Result<Revoked, GrantsEr
     if !revoked.newly {
         return Ok(revoked);
     }
+    // The test stage `grant_revoking`: the grant is revoked, and nothing of
+    // it is journaled yet (#638).
+    crate::approvals::terminal::hold_if_asked("grant_revoking").await;
     let journal = Journal::new(
         store,
         JournalConfig::default().clock(crate::clock::from_env()),

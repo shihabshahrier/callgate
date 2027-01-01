@@ -96,6 +96,8 @@ fn not_busy(run: &Run, json: bool) -> Option<String> {
     .iter()
     .all(|part| said.contains(part))
         && (json || said.contains("store_busy"))
+        // SQLite does not always wait before it says so, so no time is named.
+        && !said.contains("longer than")
         && !run.stderr.contains("io_error");
     (run.code != Some(1) || !says).then(|| format!("exit {:?}: {said}", run.code))
 }
@@ -222,6 +224,36 @@ async fn app_006_a_command_that_cannot_make_the_store_ready_says_it_was_busy(
     assert_eq!(setup.received("ping"), 0);
 }
 
+/// Criterion 2, at the open, for a store that is not in the WAL's mode yet,
+/// as while another process makes it: the `tools` commands turn it to that
+/// mode, which takes the lock, and SQLite refuses them at once. The store's
+/// file is as it was.
+#[rstest::rstest]
+#[case::accept(&["tools", "accept", "svc.ping"])]
+#[case::diff(&["tools", "diff"])]
+#[case::list(&["tools", "list"])]
+#[case::search(&["tools", "search", "ping"])]
+#[case::show(&["tools", "show", "svc.ping"])]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_006_a_tools_command_that_cannot_turn_the_store_to_the_wal_says_it_was_busy(
+    #[case] command: &[&str],
+) {
+    let setup = setup();
+    made(setup.path(), "PRAGMA journal_mode = DELETE").await;
+    let file = setup.path().join("journal.db");
+    let before = std::fs::read(&file).expect("the store");
+
+    let other = holding(setup.path()).await;
+    let mut args = command.to_vec();
+    args.push("--json");
+    let run = setup.callgate(&args);
+    let_go(other).await;
+    assert_eq!(not_busy(&run, true), None, "{command:?}");
+    assert_eq!(setup.received("ping"), 0);
+    let after = std::fs::read(&file).expect("the store");
+    assert!(after == before, "{command:?} changed the store");
+}
+
 /// A command that only reads waits for no writer, but for one that holds the
 /// whole file, as SQLite does in the modes other than the WAL's. It is
 /// answered the same, by its own list of codes.
@@ -232,7 +264,18 @@ async fn app_006_a_command_that_cannot_make_the_store_ready_says_it_was_busy(
 async fn app_006_a_command_that_cannot_read_the_store_says_it_was_busy(#[case] command: &[&str]) {
     let setup = setup();
     made(setup.path(), "PRAGMA journal_mode = DELETE").await;
-    let options = SqliteConnectOptions::new().filename(setup.path().join("journal.db"));
+    let other = holding_the_file(setup.path()).await;
+    let mut args = command.to_vec();
+    args.push("--json");
+    let run = setup.callgate(&args);
+    let_go(other).await;
+    assert_eq!(not_busy(&run, true), None, "{command:?}");
+}
+
+/// The whole file of the store in `dir`, held, as SQLite's writers hold it
+/// in the modes other than the WAL's.
+async fn holding_the_file(dir: &Path) -> SqliteConnection {
+    let options = SqliteConnectOptions::new().filename(dir.join("journal.db"));
     let mut other = SqliteConnection::connect_with(&options)
         .await
         .expect("another connection");
@@ -240,11 +283,146 @@ async fn app_006_a_command_that_cannot_read_the_store_says_it_was_busy(#[case] c
         .execute(&mut other)
         .await
         .expect("the whole file");
+    other
+}
+
+/// `args` run until it is at the test stage `stage`, where `meanwhile` gives
+/// a connection that holds the store; the command goes on and ends, and the
+/// store is let go.
+async fn held_at<F: Future<Output = SqliteConnection>>(
+    setup: &Setup,
+    stage: &str,
+    args: &[&str],
+    meanwhile: impl FnOnce() -> F,
+) -> Run {
+    let holds = setup.path().join("holds");
+    std::fs::create_dir_all(&holds).expect("a directory");
+    let dir = setup.path().to_path_buf();
+    let hold = format!("hold:{stage}:{}", holds.display());
+    let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    let command = tokio::task::spawn_blocking(move || {
+        let mut env: Vec<(&str, &str)> = Setup::env();
+        env.push(("CALLGATE_TEST_STORE", hold.as_str()));
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        crate::support::callgate_with_env(&dir, &dir, &env, &args)
+    });
+    let held = holds.join(format!("{stage}-held"));
+    while !held.exists() {
+        assert!(!command.is_finished(), "it ended before {stage}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let other = meanwhile().await;
+    std::fs::write(holds.join(format!("{stage}-release")), b"").expect("release");
+    let run = command.await.expect("the command");
+    let_go(other).await;
+    run
+}
+
+/// The same after the open: the store is taken while the command, which has
+/// opened it, has read nothing yet. One cause has one answer.
+#[rstest::rstest]
+#[case::runs_list(&["runs", "list"])]
+#[case::runs_stats(&["runs", "stats"])]
+#[case::runs_show(&["runs", "show", "run_0000000001"])]
+#[case::replay(&["replay", "run_0000000001"])]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_006_a_read_after_the_open_that_meets_a_busy_store_says_so(#[case] command: &[&str]) {
+    let setup = setup();
+    made(setup.path(), "PRAGMA journal_mode = DELETE").await;
     let mut args = command.to_vec();
     args.push("--json");
-    let run = setup.callgate(&args);
-    let_go(other).await;
+    let run = held_at(&setup, "journal_reading", &args, || {
+        holding_the_file(setup.path())
+    })
+    .await;
     assert_eq!(not_busy(&run, true), None, "{command:?}");
+}
+
+/// A replay's own reads, past the run's lookup, say the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_006_a_replay_that_cannot_read_its_run_says_the_store_was_busy() {
+    let setup = setup();
+    made(setup.path(), "PRAGMA journal_mode = DELETE").await;
+    let reader = callgate::runs::open(&setup.path().join("journal.db"), None)
+        .await
+        .expect("the journal");
+    let key = callgate_journal::ResultKey::new([7; 32]);
+
+    let other = holding_the_file(setup.path()).await;
+    let refused =
+        callgate::replay::replay(&reader, "run_0000000001", &key, Path::new("no-worker")).await;
+    let_go(other).await;
+    let refused = refused.expect_err("the store is held");
+    assert_eq!(refused.code, "store_busy", "{}", refused.message);
+}
+
+/// `grants revoke` writes twice: the grant, then its record. When the store
+/// is busy at the second, the grant is revoked, so the command does not say
+/// that nothing was changed, nor to run it again: a second run would find no
+/// live grant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_006_a_revocation_that_cannot_be_journaled_says_the_grant_is_revoked() {
+    use callgate_gate::approvals::{KeyLine, KeyRing, sign_for};
+    use callgate_journal::GrantStore as _;
+
+    let setup = setup();
+    let path = setup.path().join("journal.db");
+    let store = callgate_journal::SqliteStore::open(&path)
+        .await
+        .expect("make the store");
+    let mut grant = callgate_journal::GrantRow {
+        grant_id: "grt_0000000001".into(),
+        approval_id: "apr_0000000001".into(),
+        item: 1,
+        run_id: "run_0000000001".into(),
+        tool: "svc.refund".into(),
+        constraints: serde_json::Map::new(),
+        rules: Vec::new(),
+        labels: Vec::new(),
+        scope: "conversation".into(),
+        keys: vec!["c1".into()],
+        expires_at_ms: None,
+        approver: "local".into(),
+        channel: "terminal".into(),
+        created_ms: 0,
+        revoked_ms: None,
+        revoker: None,
+        policy_hash: String::new(),
+        tool_hash: String::new(),
+        mac: String::new(),
+    };
+    // Sealed as `serve` seals one, under the setup's approval key: a grant
+    // that fails its seal can be revoked again.
+    let ring = KeyRing::new(vec![KeyLine {
+        secret: *b"approval-key-app-005-test-key-32",
+        expires_at_ms: None,
+    }])
+    .expect("the key ring");
+    grant.mac = sign_for(&ring, "grant", &grant.sealed_bytes());
+    assert!(store.insert_grant(&grant).await.expect("the grant"));
+    callgate_journal::Store::close(&store).await;
+    drop(store);
+
+    let args = ["grants", "revoke", "grt_0000000001", "--json"];
+    let run = held_at(&setup, "grant_revoking", &args, || holding(setup.path())).await;
+    assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
+    let document: Value = serde_json::from_str(&run.stdout).expect("one document");
+    assert_eq!(document["error"]["code"], "io_error", "{document}");
+    let said = document["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        said.contains("the grant is revoked, and its revocation could not be journaled"),
+        "{said}"
+    );
+    assert!(!said.contains("run the same command again"), "{said}");
+    assert!(!said.contains("Nothing in it was changed"), "{said}");
+
+    let again = setup.callgate(&args);
+    assert!(
+        again.stdout.contains("unknown_grant"),
+        "{}{}",
+        again.stdout,
+        again.stderr
+    );
 }
 
 /// `tools accept` writes the lock file, which is what accepts a tool. The

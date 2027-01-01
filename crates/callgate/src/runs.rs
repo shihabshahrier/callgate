@@ -107,7 +107,11 @@ pub async fn open(path: &Path, config: Option<&Path>) -> Result<JournalReader, R
         let (code, message) = store_failure(&error, shown);
         RunsError { message, code }
     })?;
-    Ok(proving_gone(reader, path).await)
+    let reader = proving_gone(reader, path).await;
+    // The test stage `journal_reading`: the journal is open, and nothing is
+    // read of it yet (#638).
+    crate::approvals::terminal::hold_if_asked("journal_reading").await;
+    Ok(reader)
 }
 
 /// `reader`, told which claimers of stored runs are proved gone by their

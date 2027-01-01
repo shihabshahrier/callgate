@@ -438,6 +438,12 @@ fn unknown(id: &str) -> Refusal {
 ///   request is made (GAT-009; 8208998803). So a test can put a new policy
 ///   in force between the decision and its request, which shows the
 ///   decision's rules and its policy's hash all the same.
+/// - `journal_reading`: `runs` and `replay`, once the journal is open and
+///   before anything is read of it. So a test can lock the store's file
+///   between the two (#638).
+/// - `grant_revoking`: `grants revoke`, once the grant is revoked in the
+///   store and before its record is journaled. So a test can lock the store
+///   between its two writes (#638).
 ///
 /// It is the same protocol as the stages of #291's runs. Without the
 /// `test-hooks` feature it does nothing, and the variable's name is not in
