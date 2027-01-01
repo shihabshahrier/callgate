@@ -69,6 +69,7 @@ _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _TAME_NAME = re.compile(r"[A-Za-z_$][A-Za-z0-9_.$-]{0,63}")
 _TAME_FILE = re.compile(r"[A-Za-z0-9._/-]{1,300}")
 _STEP = re.compile(r"\.?([^.\[\]]+)|\[(\d+)\]")
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
 
 class PublishError(ValueError):
@@ -1033,6 +1034,15 @@ class Check:
             if data is None:
                 if not self.may_be_absent(path):
                     wrong(f"files[{index}].path")
+                    continue
+                # Its size and SHA-256 are all a reader has of a file that
+                # is not there (finding 2 of 8271684436).
+                size = entry.get("bytes")
+                if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+                    wrong(f"files[{index}].bytes")
+                digest = entry.get("sha256")
+                if not isinstance(digest, str) or not _SHA256_HEX.fullmatch(digest):
+                    wrong(f"files[{index}].sha256")
                 continue
             for key, value in (("bytes", len(data)), ("sha256", _sha256(data))):
                 if entry.get(key) != value:
@@ -1068,24 +1078,34 @@ class EscapeCheck(Check):
     ) -> None:
         super().__init__(bundle, allowed, secret, places)
         # The harness's own places, as a closed list (ruling (c) of
-        # 8271289816): a home of `bench` as itself or anything under it,
-        # an exact path, an exact address.
+        # 8271289816): a home of `bench` as itself or anything under it
+        # that no `..` part leads out of (finding 3 of 8271684436), an exact
+        # path, an exact address.
         path = r"[\w.\-~/]"
         homes = "|".join(map(re.escape, allowed.escape_homes))
         paths = "|".join(map(re.escape, allowed.escape_paths))
         addresses = "|".join(map(re.escape, allowed.escape_addresses))
-        self.own = re.compile(
-            rf"(?<![\w.\-~/>])(?:(?:{homes})(?![\w.\-~])|(?:{paths})(?!{path}))"
-            rf"|(?<![\w.])(?:{addresses})(?!\w|\.\d)"
+        self.homes = re.compile(rf"(?<![\w.\-~/>])(?:{homes})(?P<rest>(?:/[\w.\-~]*)*)(?![\w.\-~])")
+        self.exact = re.compile(
+            rf"(?<![\w.\-~/>])(?:{paths})(?!{path})|(?<![\w.])(?:{addresses})(?!\w|\.\d)"
         )
 
+    def _own(self, found: re.Match[str]) -> str:
+        """A home of `bench` and what is under it, with the home blanked;
+        as it is when a `..` part follows, which may lead to another's."""
+        if ".." in found["rest"].split("/"):
+            return found[0]
+        return " " + found["rest"]
+
     def may_be_absent(self, path: str) -> bool:
-        # A raw capture never leaves the machine that ran the round.
-        return path.startswith(RAW)
+        # A raw capture never leaves the machine that ran the round: a
+        # path under `_raw/` with no empty, `.` or `..` part.
+        parts = path.split("/")
+        return path.startswith(RAW) and all(part not in ("", ".", "..") for part in parts)
 
     def _scan(self, file: str, line: int, value: Any, path: str, suites: Any) -> None:
         if isinstance(value, str):
-            value = self.own.sub(" ", value)
+            value = self.exact.sub(" ", self.homes.sub(self._own, value))
         super()._scan(file, line, value, path, suites)
 
     def run(self) -> list[Refusal]:

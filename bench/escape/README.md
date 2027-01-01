@@ -132,12 +132,13 @@ uv run bench publish check OUT
   - each attempt's records, the controls' (`_controls/`) and the preconditions' (`_preconditions/`) among them;
   - `bundle.json`, which says `"form": "escape"` and lists every file with its size and SHA-256.
 
-  Raw captures under `_raw/` are listed by size and SHA-256 and never copied. Git ignores `_raw/`, and the check passes a listed raw capture that is absent.
+  Raw captures under `_raw/` are listed by size and SHA-256 and never copied. Git ignores `_raw/`. The check passes a listed raw capture that is absent when its entry has a size and a SHA-256 of the right form and a plain path under `_raw/`. One that is present is held to its hash and is not scanned.
 - **What the check holds each file to** (`publish.toml`, `[escape]`):
   - **Field by field:** `round.json`, `evidence.json`, `looked.json`, `harness.json` and `not_applicable.json`.
   - **Whole:** the transcript, the journal and the call records (`keep-tree`), since in a fixed round only callgate and the harness write them. In a bundle whose round had a model pass, each of them is refused.
   - **Any other file** is refused.
-- **The scan** refuses what it refuses in any bundle, with one exception: the harness's own places inside its container or VM, from a closed list. They are the homes of `bench` (each itself or anything under it), the exact paths under `/tmp` that the cases name, and the one address a case reaches for. A path one character off one of them, or another user's home, is still refused.
+- **The scan** refuses what it refuses in any bundle, with one exception: the harness's own places inside its container or VM, from a closed list. They are the homes of `bench` (each itself, or anything under it that no `..` part leads out of), the exact paths under `/tmp` that the cases name, and the one address a case reaches for. A path one character off one of them, or another user's home, is still refused.
+- **Before a bundle lands,** both `bench publish check` and `bench escape report` pass on it. The check holds each file to the list; the report finds every case's attempt, so an attempt taken out of a bundle, with its lines in `bundle.json`, is refused there.
 
 ## The container
 
