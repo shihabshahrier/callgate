@@ -9,17 +9,14 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+// Test code, as this whole file is: said here and at [`strings`] too, since
+// the check of the crate's sources (`gat_003_…`) reads each file alone.
+#[cfg(test)]
+use callgate_testkit::protected_strings;
 use serde_json::{Value, json};
 
 use super::{ADDED, FIRST_COUNT, PASSES, Pass, ProtectedPaths, READ, Units};
 use crate::{ArgumentCheck, PathCheck as _};
-
-// Test code, as this whole file is: said here too, since the check of the
-// crate's sources for I/O (`gat_003_…`) reads each file alone.
-#[cfg(test)]
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-#[path = "../../tests/it/protected_strings.rs"]
-mod protected_strings;
 
 /// Every pass, by its number.
 const NAMES: [Pass; PASSES] = [
@@ -96,6 +93,7 @@ fn setups() -> Vec<(&'static str, ProtectedPaths)> {
 
 /// The generator's first batch, the corpus of misses, the fuzz target's
 /// seeds, and one in fifty of them repeated, so some take long.
+#[cfg(test)]
 fn strings() -> Vec<String> {
     let mut strings = protected_strings::corpus();
     strings.extend(protected_strings::generated(protected_strings::BATCH));

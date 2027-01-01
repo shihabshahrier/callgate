@@ -1,13 +1,14 @@
 //! The strings of the protected-path differential (`cargo xtask
-//! protected-diff`), which the rows of `protected_today.rs` and the unit
-//! rows on the check's count (`src/protected/counted.rs`) read.
+//! protected-diff`), which the gate's rows on its check read, in the crate
+//! and beside it, and the benches.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// The job's seed and batch (`xtask/src/protected_diff.rs` and the defaults
+/// The job's seed, as its batch ([`BATCH`]) is (`xtask/src/protected_diff.rs` and the defaults
 /// of `differential.py`).
 const SEED: u64 = 309;
+/// The job's batch: how many strings it draws from one state.
 pub const BATCH: u64 = 20_000;
 
 /// Prints `gen`'s strings as the job draws them, one JSON string a line.
@@ -51,10 +52,6 @@ pub fn corpus() -> Vec<String> {
 }
 
 /// The fuzz target's seeds (`fuzz/seeds/protected_paths`), as text.
-#[allow(
-    dead_code,
-    reason = "read by the unit rows; the integration rows compile it too"
-)]
 pub fn seeds() -> Vec<String> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/seeds/protected_paths");
     std::fs::read_dir(dir)

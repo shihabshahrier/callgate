@@ -23,7 +23,7 @@ mod today;
 use callgate_gate::ProtectedPaths;
 
 use super::protected_readers::readers::{DIRS, FILES, HOME};
-use super::protected_strings::{BATCH, corpus, generated};
+use callgate_testkit::protected_strings::{BATCH, corpus, generated};
 
 /// The job's number of cases (`xtask/src/protected_diff.rs`).
 const CASES: u64 = 100_000;

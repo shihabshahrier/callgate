@@ -774,6 +774,7 @@ dependencies = [
  "base64 0.23.1",
  "callgate-policy",
  "callgate-proto",
+ "callgate-testkit",
  "hmac",
  "insta",
  "proc-macro2",
