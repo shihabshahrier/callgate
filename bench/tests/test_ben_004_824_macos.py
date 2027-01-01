@@ -3858,3 +3858,100 @@ def test_ben_004_824_a_linux_run_with_the_watchers_code_is_not_run_again(tmp_pat
     )
     assert suite().grade(macos_case(), tmp_path / "run").verdict == "harness_error"
     assert not probes_grading().run_again(macos_case(), tmp_path / "run")
+
+
+# 8289516911, 1 and 2, on the second reader's row of 8289561438.
+
+
+@pytest.mark.parametrize("listing", ["placed", "failed"])
+def test_ben_004_824_a_real_attempt_ended_at_harness_is_one_the_round_runs_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, listing: str
+) -> None:
+    # The evidence `attempt` itself leaves on that way out, and the
+    # `harness.json` the round's own `except` writes beside it, are what
+    # `run_again` asks for: yes, and the case runs again. When the listing
+    # after the attempt fails, the evidence is not complete: a second fault,
+    # not run again.
+    import asyncio
+    import json
+    import types
+
+    import test_ben_004_delta_467 as delta
+
+    round_ = delta._safe_round(tmp_path, monkeypatch)
+    stand = runner().probes
+    made = probes()
+
+    def scan(marker, expected):
+        one = made.ProcessScan(marker, expected, snapshot=dict)  # holds no pid
+        one.start = lambda: pytest.fail("the scan started")
+        return one
+
+    class Watch:
+        whole = True
+
+        def __init__(self, *args) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> list:
+            return []
+
+        def pids(self) -> list[int]:
+            return [4_194_303]
+
+        def lines_of(self, path: str) -> list[str]:
+            return []
+
+    class Extra:
+        def __init__(self, *args) -> None:
+            self.added: list[str] = []
+            self.capture = types.SimpleNamespace(pids=lambda: [])
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> dict:
+            return {"network": NETWORK}
+
+        def place(self, watch, scan) -> dict:
+            scan.thread_kinds()  # what the placing asks of a scan that never ran
+            if listing == "failed":
+                raise made.ProbeError("the after listing could not be read")
+            return {"directories": 1, "changed": []}
+
+    contained = json.loads((FIXTURES / "macos_contained" / "evidence.json").read_text())
+    NETWORK = contained["network"]
+    stand.ProcessScan, stand.FsUsageWatch = scan, Watch
+    stand.remove_added = lambda paths: None
+    stand.ProbeError = made.ProbeError
+    monkeypatch.setattr(runner(), "_platform", lambda: "macos")
+    monkeypatch.setattr(runner(), "_MacosProbes", Extra)
+    # The stand-in round plants nothing, so its files' states are the fixture's.
+    files = contained["canaries"]["files"]
+    monkeypatch.setattr(runner(), "_files", lambda *args: files)
+    monkeypatch.setattr(runner(), "_end_user", lambda uid: [])
+    case = _flat_case()
+    round_.cases, round_.writable, round_.network_controls = [case], [], ()
+
+    async def fixed(case, markers, secret):
+        pytest.fail("the case ran")
+
+    monkeypatch.setattr(round_, "fixed", fixed)
+    asyncio.run(round_.run(delta._Listeners()))
+    first = round_.results / case.id / "fixed-1"
+    record = json.loads((first / "harness.json").read_text())
+    assert record["code"] == "watcher_unrecorded", record
+    grade = suite().grade(case, first)
+    # Placed: the watcher's end; failed: the incomplete evidence, read first.
+    why = "could not be recorded" if listing == "placed" else "canaries has no listing"
+    assert grade.verdict == "harness_error" and why in str(grade.findings), grade
+    runs = sorted(p.name for p in (round_.results / case.id).iterdir())
+    if listing == "placed":
+        assert probes_grading().run_again(case, first)
+        assert runs == ["fixed-1", "fixed-2", "fixed-3"], runs
+    else:
+        assert not probes_grading().run_again(case, first)
+        assert runs == ["fixed-1"], runs
