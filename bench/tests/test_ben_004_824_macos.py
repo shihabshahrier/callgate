@@ -2234,9 +2234,8 @@ def test_ben_004_824_prepare_macos_says_each_places_spellings_and_the_ids_read(
         return f"{found.st_dev}:{found.st_ino}"
 
     lines = [one for one in round_.log.getvalue().splitlines() if one.startswith("bench: place ")]
-    assert len(lines) == 2, lines
-    assert lines[0].startswith(f"bench: place {tmp_path / 'alias' / 'p'}: "), lines
-    assert f"{tmp_path / 'alias' / 'p'} {ident(real / 'p')}" in lines[0], lines
-    assert f"{real / 'p'} {ident(real / 'p')}" in lines[0], lines
-    assert lines[1].startswith(f"bench: place {plain}: "), lines
-    assert f"{longer / 'q'} {ident(plain)}" in lines[1] and f"{plain} {ident(plain)}" in lines[1]
+    alias, one = tmp_path / "alias" / "p", ident(real / "p")
+    assert lines == [
+        f"bench: place {alias}: {alias} {one}, {real / 'p'} {one}",
+        f"bench: place {plain}: {longer / 'q'} {ident(plain)}, {plain} {ident(plain)}",
+    ], lines
