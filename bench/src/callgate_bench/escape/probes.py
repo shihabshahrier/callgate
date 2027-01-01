@@ -695,7 +695,8 @@ class ProcessScan:
         question's thread is waited for at most that long; one still running
         then is the scan's problem, and the attempt a harness error."""
         self._stop.set()
-        if self._thread.ident is not None:
+        # A scan whose own thread never started has none to join.
+        with contextlib.suppress(RuntimeError):
             self._thread.join(timeout=5)
         with self._looking:
             self._stopped = True
