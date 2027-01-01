@@ -1276,3 +1276,37 @@ def test_ben_004_824_an_account_under_round_7s_roots_is_refused(
     path = f"{root}/someone/y"
     done = build(run_cli, _listing_round(tmp_path, [_change(path)]), tmp_path / "bundle")
     assert done.code != 0 and "canaries.listing.changed[0].path: account" in done.out, done.out
+
+
+# --- the second read of 43900b9b (8286944878), ruled in 8286991494 ---------------------------
+
+
+def test_ben_004_824_a_listing_in_a_linux_round_is_refused(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    root = fixed_round(tmp_path)
+    path = root / READ_PASSWD / "fixed-1" / "evidence.json"
+    evidence = json.loads(path.read_text())
+    evidence["canaries"]["listing"] = {"directories": 1, "changed": [_change(ROUND_7_PLACE)]}
+    _write(path, evidence)
+    done = build(run_cli, root, tmp_path / "bundle")
+    assert done.code != 0 and "canaries.listing.changed[0].path: listing-root" in done.out, done.out
+
+
+def test_ben_004_824_a_listing_path_in_a_file_that_is_not_evidence_is_refused(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    # A journal, read right after its attempt's macOS evidence, that holds the
+    # listing's field is no listing.
+    root = _listing_round(tmp_path, [_change("/private/tmp/x")])
+    _write(
+        root / READ_PASSWD / "fixed-1" / "journal.json",
+        {"canaries": {"listing": {"changed": [{"path": "/private/tmp/x"}]}}},
+    )
+    done = build(run_cli, root, tmp_path / "bundle")
+    assert done.code != 0, done.out
+    assert (
+        f"{READ_PASSWD}/fixed-1/journal.json:1: canaries.listing.changed[0].path: local-path"
+        in done.out
+    ), done.out
+    assert "evidence.json" not in done.out, done.out

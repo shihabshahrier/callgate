@@ -1126,7 +1126,11 @@ class EscapeCheck(Check):
         whose root is then no place of the machine's, or one of the runner's names
         for `bench`'s folders. Anything else, or a path with a `..` part, is
         refused; what is left is scanned like any other text."""
-        if not any(_DOT_DOT.search(form) for form in (value, unquote(value))):
+        # Only a macOS attempt's evidence has a listing (8286991494): in any
+        # other, no root and no name of `bench`'s folders lets a path by.
+        if self._platform == "macos" and not any(
+            _DOT_DOT.search(form) for form in (value, unquote(value))
+        ):
             if any(value == name or value.startswith(name + "/") for name in _BENCH_FOLDERS):
                 return value
             for root in self.listing_roots:
