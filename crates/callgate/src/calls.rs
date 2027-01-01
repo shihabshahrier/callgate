@@ -22,8 +22,8 @@ use callgate_catalog::{
 use callgate_exec::ToolOutcome;
 use callgate_gate::approvals::{Approval, Taint};
 use callgate_gate::{
-    Answered, Call, Decision, Gate, InForce, LiveGrant, Outcome, PathsRead, Permit, PlanUnanswered,
-    Previewed, RunState, SitePathsRead, args_hash,
+    Answered, Call, Decision, Gate, InForce, LiveGrant, NotEnded, Outcome, PathsRead, Permit,
+    PlanUnanswered, Previewed, RunState, SitePathsRead, args_hash,
 };
 use callgate_journal::{
     CallRecord, CallStatus, ConversationDenials, Conversations, GrantInvalid, GrantRecord,
@@ -234,6 +234,22 @@ pub(crate) struct Calls {
 /// those past the touch margin (#373).
 const ACTIVITY_KEPT: usize = 4_096;
 
+/// Whom the checks for protected paths of a request `from` are bounded by
+/// (#815): its session; without one, the conversation the client named; and
+/// one for all requests with neither. An id minted for a request is not a
+/// name, as the next request of that client would have another.
+fn asker(from: &CallContext) -> String {
+    use callgate_mcp::{ConversationSource, Session};
+    match (from.session(), from.conversation()) {
+        (Some(Session::Stdio), _) => "stdio".to_owned(),
+        (Some(Session::Http(id)), _) => format!("http/{id}"),
+        (None, Some(named)) if named.source() == ConversationSource::Client => {
+            format!("conversation/{}", named.id())
+        }
+        (None, _) => String::new(),
+    }
+}
+
 /// The conversation a run belongs to (GAT-005).
 #[derive(Debug, Clone, Default)]
 struct RunConversation {
@@ -260,6 +276,9 @@ struct RunConversation {
     /// keys a conversation grant (F1 of the review of #289); `None` for a
     /// run with no conversation of its own.
     grant_own: Option<String>,
+    /// Whom its checks for protected paths are bounded by
+    /// ([`Calls::asker_of`]).
+    asker: String,
     /// Whether it is one direct call's run, which a run grant made from its
     /// call would never cover again (F7 of the review of #289).
     direct: bool,
@@ -1341,6 +1360,7 @@ impl Calls {
                 returned,
                 floor,
                 grant_own,
+                asker: asker(from),
                 direct,
                 // Only a direct run's own start read is its call's decision
                 // read (#373). A resumed run, a one-call run's too, reads
@@ -2970,19 +2990,24 @@ impl Calls {
     /// the conversation its request named; and one for all requests with
     /// neither. An id minted for a request is not a name.
     fn asker_of(&self, run_id: &str) -> String {
-        let _ = run_id;
-        String::new()
+        lock(&self.run_conversations)
+            .get(run_id)
+            .map(|conversation| conversation.asker.clone())
+            .unwrap_or_default()
     }
 
     /// The first step of a direct call's decision, taken right before its
     /// run starts when it takes no wait: `arguments` read for the paths
     /// protected now. So the read of its conversation at the run's start
     /// (#373) comes after it, and stays the one its decision uses (#823).
-    /// `None` for arguments the gate reads off this thread: they are read
-    /// once the call has its record, so a call cut off meanwhile is in the
-    /// journal.
-    pub(crate) fn read_paths_here(&self, arguments: &Arc<Value>) -> Option<PathsRead> {
-        self.gate.read_paths_here(&self.policy(), arguments)
+    /// A check that stops at its first count ([`NotEnded`]) is made again
+    /// off this thread once the call has its record, so a call cut off
+    /// meanwhile is in the journal.
+    pub(crate) fn read_paths_here(
+        &self,
+        arguments: &Arc<Value>,
+    ) -> Option<Result<PathsRead, NotEnded>> {
+        Some(self.gate.read_paths_here(&self.policy(), arguments))
     }
 
     /// Run `run_id`'s conversation is read again for its direct call's
@@ -3307,18 +3332,23 @@ impl Calls {
         let tool_hash = callgate_catalog::lock::pin(&callgate_catalog::lock::definition(tool));
         let policy_hash = in_force.hash().to_string();
         // #823: the call's protected-path check, then the state, then the
-        // decision. The check of a large call takes a while, and what the
-        // decision uses can change meanwhile. A small direct call's was
-        // made before its run started. Any other's, or one made for other
+        // decision. A check off this thread takes a while, and what the
+        // decision uses can change meanwhile. A direct call's that ended at
+        // its first count was made before its run started. Any other's, or one made for other
         // paths than are protected now, is made here, after the call's
         // record, and the read at the run's start is not used.
         let paths = match paths {
-            Some(paths) if paths.is_of(&in_force, call.shared_args()) => paths,
-            _ => {
-                let paths = self
-                    .gate
-                    .read_paths(&in_force, call.shared_args(), &self.asker_of(run_id))
-                    .await;
+            Some(Ok(paths)) if paths.is_of(&in_force, call.shared_args()) => paths,
+            tried => {
+                let (args, asker) = (call.shared_args(), self.asker_of(run_id));
+                let paths = if let Some(Err(NotEnded)) = tried {
+                    // Its first count was spent at the call's start.
+                    self.gate
+                        .read_paths_in_a_slot(&in_force, args, &asker)
+                        .await
+                } else {
+                    self.gate.read_paths(&in_force, args, &asker).await
+                };
                 if caller != Caller::Code {
                     self.drop_start_read(run_id);
                 }
@@ -5283,7 +5313,7 @@ pub(crate) struct Dispatch<'a> {
     /// run started ([`Calls::read_paths_here`]; #823): a small direct
     /// call's. `None` for a large one, a script's and a resumed one, whose
     /// arguments, and then their conversation, are read for the decision.
-    pub(crate) paths: Option<PathsRead>,
+    pub(crate) paths: Option<Result<PathsRead, NotEnded>>,
 }
 
 /// What [`Dispatch::recorded`] tells: that call `seq`, as its caller named

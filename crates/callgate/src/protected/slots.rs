@@ -375,3 +375,22 @@ async fn gat_002_815_a_call_dropped_while_it_waits_starts_no_check() {
         assert_eq!(floor.started(), wanted);
     }
 }
+
+/// An asker is kept only while it has a check that holds its turn or waits
+/// for it, whether that check is answered or dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gat_002_815_no_asker_is_kept_after_its_checks() {
+    let (floor, offload) = (Floor::room(), CheckSlots::new(4));
+    let mut calls = Waiting::default();
+    let mut waits = Waiting::default();
+    calls.call(&offload, "a", made(&floor, "first", Size::Long));
+    calls.until(&floor, |started| long(started) == 1).await;
+    waits.call(&offload, "a", made(&floor, "second", Size::Long));
+    waits.until(&floor, |started| started.len() == 3).await;
+    assert_eq!(offload.askers(), 1);
+    drop(waits);
+    assert_eq!(offload.askers(), 1, "the first still holds its turn");
+    floor.open();
+    assert_eq!(calls.all().await, [Some(false)]);
+    assert_eq!(offload.askers(), 0);
+}

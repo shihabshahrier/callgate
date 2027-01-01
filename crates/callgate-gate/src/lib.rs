@@ -922,6 +922,12 @@ pub trait Offload: Send + Sync {
     async fn run(&self, asker: &str, check: Arc<dyn PathCheck>) -> Option<bool>;
 }
 
+/// A check for protected paths stopped at its first count
+/// ([`Gate::read_paths_here`]), so there is no read of the arguments yet:
+/// [`Gate::read_paths_in_a_slot`] makes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotEnded;
+
 /// [`PathCheck`] of one call's arguments.
 struct ArgumentCheck {
     protected: Arc<ProtectedPaths>,
@@ -1241,20 +1247,21 @@ impl Gate {
         Some(asking)
     }
 
-    /// The gate, checking a call whose strings and keys hold over
-    /// [`protected::OFFLOAD_BYTES`] for protected paths through `offload`,
-    /// so a large argument cannot stall the async threads (#297, rule 7 in
-    /// [`protected`]).
+    /// The gate, handing a check for protected paths that stops at its first
+    /// count ([`protected::FIRST_COUNT`]) to `offload`, so a large argument
+    /// cannot stall the async threads (#297, #815, rule 7 in
+    /// [`protected`]). Without one, every check runs to its end where it is
+    /// asked for.
     pub fn offloading(mut self, offload: Arc<dyn Offload>) -> Gate {
         self.offload = Some(offload);
         self
     }
 
     /// The first step of a decision: a call's arguments read for the paths
-    /// `in_force` protects (#297; I4). A large call is read through the
-    /// [`Offload`], when there is one, which can take a while; if that
-    /// fails, the call counts as naming one. Nothing is decided or
-    /// recorded.
+    /// `in_force` protects (#297; I4). A check that takes more than the
+    /// first count is made through the [`Offload`], when there is one, in
+    /// `asker`'s turn, which can take a while; if that fails, the call
+    /// counts as naming one. Nothing is decided or recorded.
     ///
     /// What the decision uses of the run ([`RunState`]) is read after this
     /// returns (#823).
@@ -1265,8 +1272,8 @@ impl Gate {
         asker: &str,
     ) -> PathsRead {
         match self.read_paths_here(in_force, args) {
-            Some(read) => read,
-            None => self.read_paths_in_a_slot(in_force, args, asker).await,
+            Ok(read) => read,
+            Err(NotEnded) => self.read_paths_in_a_slot(in_force, args, asker).await,
         }
     }
 
@@ -1294,28 +1301,28 @@ impl Gate {
         }
     }
 
-    /// [`read_paths`](Self::read_paths) without a wait: `None` for
-    /// arguments it reads through the [`Offload`], which are not read here.
-    /// The gate alone says which those are.
-    pub fn read_paths_here(&self, in_force: &InForce, args: &Arc<Value>) -> Option<PathsRead> {
-        Some(PathsRead {
+    /// [`read_paths`](Self::read_paths) without a wait: on this thread, up
+    /// to the first count when there is an [`Offload`]. Past it there is no
+    /// read, whatever the check met so far.
+    pub fn read_paths_here(
+        &self,
+        in_force: &InForce,
+        args: &Arc<Value>,
+    ) -> Result<PathsRead, NotEnded> {
+        let count = match self.offload {
+            Some(_) => protected::FIRST_COUNT,
+            None => u64::MAX,
+        };
+        let units = protected::Units::up_to(count);
+        let named = in_force
+            .protected()
+            .named_within(args, &units)
+            .ok_or(NotEnded)?;
+        Ok(PathsRead {
             args: Arc::clone(args),
             protected: Arc::clone(in_force.protected()),
-            named: self.named_here(in_force.protected(), args)?,
+            named,
         })
-    }
-
-    /// Whether `args` name one of `protected`, when that is read on this
-    /// thread; `None`, and nothing read, when it is read through the
-    /// [`Offload`].
-    fn named_here(&self, protected: &ProtectedPaths, args: &Value) -> Option<bool> {
-        if protected.is_empty() {
-            return Some(false);
-        }
-        if self.offload.is_some() && protected::text_over(args, protected::OFFLOAD_BYTES) {
-            return None;
-        }
-        Some(protected.named_in(args).is_some())
     }
 
     /// The gate, counting budgets in `ledger` (GAT-007). A policy with
@@ -1844,7 +1851,7 @@ mod tests {
             assert_eq!(matches!(outcome, Outcome::Allowed(_)), allowed, "{path}");
         }
         let large = json!({"path": "/p/notes.txt", "text": "x".repeat(LARGE)});
-        assert!(gate.read_paths_here(&in_force, &Arc::new(large)).is_none());
+        assert!(gate.read_paths_here(&in_force, &Arc::new(large)).is_err());
     }
 
     /// APP-006, A3 of the review of #280: a call a person refused before

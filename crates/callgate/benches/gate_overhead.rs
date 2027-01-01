@@ -13,6 +13,11 @@
 //! `fsync`; both are reported, not budgeted (#260, finding 7d).
 //! `calls_call_telemetry` is `calls_call` with telemetry on, exporting to a
 //! collector that answers: the same budget holds (JRN-006, criterion 6).
+//! `calls_call` has no arguments. `calls_call_small` has four short ones, and
+//! `calls_call_slot` 40,000 bytes of words, whose check for protected paths
+//! stops at its first count and is made again in a slot (#815): both are
+//! reported, not budgeted. `svc` reads the larger call too, so the second is
+//! callgate's time and the longer request's.
 
 use std::time::{Duration, Instant};
 
@@ -59,6 +64,20 @@ fn gate_overhead(c: &mut Criterion) {
             .await
             .expect("an allowed call")
     };
+    let small = json!({"owner": "acme", "repo": "docs", "database": "dev",
+                       "note": "see the release plan"});
+    let slot = json!({"text": "the plan says when each part ships ".repeat(40_000 / 35)});
+    let call_with = |arguments: &serde_json::Value| {
+        let arguments = arguments.clone();
+        let (bench, tool) = (&bench, &tool);
+        async move {
+            bench
+                .call("svc", tool, arguments)
+                .await
+                .expect("an allowed call")
+        }
+    };
+    let sized = [("calls_call_small", &small), ("calls_call_slot", &slot)];
     let durable_once = || async {
         durable
             .bench
@@ -113,6 +132,18 @@ fn gate_overhead(c: &mut Criterion) {
             total
         });
     });
+    for (name, arguments) in sized {
+        let call_with = &call_with;
+        group.bench_function(name, |b| {
+            b.to_async(&runtime).iter_custom(|iters| async move {
+                let mut total = Duration::ZERO;
+                for _ in 0..iters {
+                    total += call_with(arguments).await;
+                }
+                total
+            });
+        });
+    }
     group.bench_function("calls_call_telemetry", |b| {
         b.to_async(&runtime).iter_custom(|iters| async move {
             let mut total = Duration::ZERO;
@@ -165,6 +196,15 @@ fn gate_overhead(c: &mut Criterion) {
         support::write_samples(&dir, "gate_overhead.mock_alone", &mock);
         support::write_samples(&dir, "gate_overhead.calls_call", &calls);
         support::write_samples(&dir, "gate_overhead.calls_call_telemetry", &traced_calls);
+        for (name, arguments) in sized {
+            let mut took = Vec::with_capacity(support::SAMPLES);
+            runtime.block_on(async {
+                for _ in 0..support::SAMPLES {
+                    took.push(call_with(arguments).await);
+                }
+            });
+            support::write_samples(&dir, &format!("gate_overhead.{name}"), &took);
+        }
         // A disk sync each: a tenth as many.
         let mut durable_calls = Vec::with_capacity(support::SAMPLES / 10);
         runtime.block_on(async {

@@ -24,12 +24,13 @@
 //! call naming either form is refused. The gate's
 //! [`ProtectedPaths`](callgate_gate::ProtectedPaths) reads the calls' strings.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use callgate_gate::{Offload, PathCheck, ProtectedPaths};
+use tokio::sync::Semaphore;
 
 use crate::config::{self, Loaded};
 
@@ -229,25 +230,51 @@ impl Protected {
     }
 }
 
+/// The most checks for protected paths off the async threads at once. Each
+/// takes a core for as long as it runs.
+const MOST_SLOTS: usize = 4;
+
 /// How many checks for protected paths run off the async threads at once on
-/// a machine with `cores` cores: half of them, at least 1 and at most 4
-/// (ruling 8274643237 on #815).
+/// a machine with `cores` cores: half of them, so the other half serves
+/// every other call, at least 1 and at most [`MOST_SLOTS`] (ruling
+/// 8274643237 on #815).
 pub(crate) fn check_slots(cores: usize) -> usize {
-    let _ = cores;
-    usize::MAX
+    (cores / 2).clamp(1, MOST_SLOTS)
 }
 
 /// Where the gate checks a call whose check stopped at its first count
-/// (#815, rule 7 in `callgate_gate::protected`): on tokio's blocking
-/// threads, so a large argument cannot stall `serve` (#297).
+/// (#815, rule 7 in `callgate_gate::protected`): in a fixed number of slots,
+/// each one of tokio's blocking threads, so a large argument cannot stall
+/// `serve` (#297). One `CheckSlots` serves every session of a `serve`.
+///
+/// - No check starts without a slot, and one that waits is not refused.
+/// - A check runs up to its second count in any slot. One that stops there
+///   gives its slot back and starts again when its turn comes, and then runs
+///   to its end, however long that takes.
+/// - For such a check one asker (`Calls::asker_of`: a session, or a named
+///   conversation without one) has one turn at a time, and all of them
+///   together leave one slot free. So a check under the second count waits
+///   for others that end at it, never for one that runs on. With one slot
+///   there is no such reserve, and it waits for that one too.
+/// - When the call ends first, its check stops at the next step it counts,
+///   and its slot is counted as taken until then. One that waits never
+///   starts.
 pub(crate) struct CheckSlots {
-    slots: usize,
+    /// A permit for each slot.
+    slots: Arc<Semaphore>,
+    /// A permit for each slot a check past its second count may take.
+    long: Arc<Semaphore>,
+    turns: Arc<Turns>,
 }
 
 impl CheckSlots {
-    /// At most `slots` checks at once.
+    /// At most `slots` checks at once, which is at least 1.
     pub(crate) fn new(slots: usize) -> CheckSlots {
-        CheckSlots { slots }
+        CheckSlots {
+            slots: Arc::new(Semaphore::new(slots)),
+            long: Arc::new(Semaphore::new(slots.saturating_sub(1).max(1))),
+            turns: Arc::default(),
+        }
     }
 
     /// As many as this machine's cores give ([`check_slots`]), read once.
@@ -255,19 +282,103 @@ impl CheckSlots {
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         CheckSlots::new(check_slots(cores))
     }
+
+    /// How many askers hold or wait for a turn.
+    #[cfg(test)]
+    fn askers(&self) -> usize {
+        self.turns.lock().len()
+    }
+}
+
+/// The askers that hold or wait for a turn, each with its one permit and
+/// how many checks use it. An asker with none is not kept.
+#[derive(Default)]
+struct Turns(Mutex<HashMap<String, (Arc<Semaphore>, usize)>>);
+
+impl Turns {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, (Arc<Semaphore>, usize)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// One check's place in its asker's line, given up when dropped.
+struct Place {
+    turns: Arc<Turns>,
+    asker: String,
+    turn: Arc<Semaphore>,
+}
+
+impl Place {
+    fn of(turns: &Arc<Turns>, asker: &str) -> Place {
+        let mut askers = turns.lock();
+        let (turn, checks) = askers
+            .entry(asker.to_owned())
+            .or_insert_with(|| (Arc::new(Semaphore::new(1)), 0));
+        *checks += 1;
+        Place {
+            turns: Arc::clone(turns),
+            asker: asker.to_owned(),
+            turn: Arc::clone(turn),
+        }
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut askers = self.turns.lock();
+        if let Some((_, checks)) = askers.get_mut(&self.asker) {
+            *checks -= 1;
+            if *checks == 0 {
+                askers.remove(&self.asker);
+            }
+        }
+    }
+}
+
+/// Tells a check that its call is gone, when the call's wait for it is
+/// dropped. After an answer it tells nobody.
+struct Ended(Arc<AtomicBool>);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 #[async_trait::async_trait]
 impl Offload for CheckSlots {
-    async fn run(&self, _asker: &str, check: Arc<dyn PathCheck>) -> Option<bool> {
-        let _ = self.slots;
-        // The test stage `path_checking`: a check in a slot, before it runs
-        // (#823).
+    async fn run(&self, asker: &str, check: Arc<dyn PathCheck>) -> Option<bool> {
+        let ended = Ended(Arc::default());
+        let slot = Arc::clone(&self.slots).acquire_owned().await.ok()?;
+        // The test stage `path_checking`: a check in its slot, before it
+        // runs (#823).
         crate::approvals::terminal::hold_if_asked("path_checking").await;
-        tokio::task::spawn_blocking(move || check.to_its_end(&AtomicBool::new(false)))
-            .await
-            .ok()
-            .flatten()
+        // The slot goes with the work, so it is held until the work ends,
+        // also when this wait for it is dropped.
+        let (first, gone) = (Arc::clone(&check), Arc::clone(&ended.0));
+        let answer = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            first.to_second_count(&gone)
+        })
+        .await
+        .ok()?;
+        if answer.is_some() {
+            return answer;
+        }
+        // Its asker's turn, then one of the slots such checks may take, then
+        // a slot: whoever holds one of these waits for none before it.
+        let place = Place::of(&self.turns, asker);
+        let turn = Arc::clone(&place.turn).acquire_owned().await.ok()?;
+        let long = Arc::clone(&self.long).acquire_owned().await.ok()?;
+        let slot = Arc::clone(&self.slots).acquire_owned().await.ok()?;
+        let gone = Arc::clone(&ended.0);
+        tokio::task::spawn_blocking(move || {
+            let _held = (slot, long, turn, place);
+            check.to_its_end(&gone)
+        })
+        .await
+        .ok()
+        .flatten()
     }
 }
 

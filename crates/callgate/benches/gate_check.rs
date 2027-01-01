@@ -27,8 +27,9 @@
 //!
 //! That work grows with the size of a call's text, so the `large_` cases add
 //! one string to the call's arguments that brings its strings and keys to
-//! just under `protected::OFFLOAD_BYTES` (1 MiB), the most a check runs on
-//! the async thread before `serve` moves it to a blocking one. The text has
+//! just under 1 MiB. They time the whole check in one place, as the gate
+//! makes it with no `Offload`; `serve` stops it on the async thread at its
+//! first count and starts it again in a slot (#815). The text has
 //! one of four shapes ([`Shape`]): one long word, many short words, short
 //! tokens between separators, or words that each hold what a path needs (the
 //! protected directory's last component, a `%` and a `\`) and name nothing
@@ -37,12 +38,18 @@
 //! beside it. `bench-check` holds the long word, the short words and the
 //! separators with protected paths to p50 and p99 under 25 ms (#814); the
 //! other cases have no budget.
+//!
+//! `stopped_at_first` and `stopped_at_second` time a check up to each of its
+//! counts (`FIRST_COUNT` and `SECOND_COUNT`, #815) on the dearest text and
+//! setup of some 43,000 ([`dearest`]). Budget: p50 and p99 under 1 ms, what
+//! a check may hold an async thread for, and under 10 ms, what a check may
+//! hold the slot kept for the checks under the second count for.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use callgate_gate::protected::{OFFLOAD_BYTES, text_over};
+use callgate_gate::protected::{FIRST_COUNT, SECOND_COUNT};
 use callgate_gate::{
     Call, Decision, DecisionLog, Gate, InForce, LogError, Outcome, ProtectedPaths, RunState,
 };
@@ -51,6 +58,8 @@ use callgate_policy::{Caller, Policy, Rule, Verdict};
 use criterion::{Criterion, SamplingMode, criterion_group, criterion_main};
 use serde_json::{Value, json};
 
+#[path = "support/dearest.rs"]
+mod dearest;
 mod support;
 
 /// Decisions timed one by one after criterion's run, for p99: a decision
@@ -60,8 +69,12 @@ const SAMPLES: usize = 20_000;
 /// The same for the `large_` cases: one takes milliseconds to seconds.
 const LARGE_SAMPLES: usize = 50;
 
-/// How far under [`OFFLOAD_BYTES`] a large call's strings and keys are.
-const UNDER_OFFLOAD: usize = 64;
+/// The same for the two cases that stop at a count: about 1 and 10 ms each.
+const STOPPED_SAMPLES: usize = 1_000;
+
+/// What the strings and keys of a large call hold in bytes: 1 MiB, less a
+/// few, as since #801.
+const LARGE_BYTES: usize = (1 << 20) - 64;
 
 /// The config of a default home, as `callgate init` writes it with no
 /// servers: the default journal, and the default secrets backend, which
@@ -282,14 +295,11 @@ impl Shape {
 }
 
 /// The bench call's arguments with one more string, `text`, of `shape`,
-/// sized so the strings and keys hold [`UNDER_OFFLOAD`] bytes under
-/// [`OFFLOAD_BYTES`]: checked on the async thread, as `serve` checks it.
+/// sized so the strings and keys hold [`LARGE_BYTES`].
 fn large_arguments(shape: Shape) -> Value {
     let mut arguments = json!({"owner": "acme", "repo": "docs", "database": "dev", "text": ""});
     let others = "ownerrepodatabasetext".len() + "acmedocsdev".len();
-    arguments["text"] = json!(shape.text(OFFLOAD_BYTES - UNDER_OFFLOAD - others));
-    assert!(!text_over(&arguments, OFFLOAD_BYTES - UNDER_OFFLOAD));
-    assert!(text_over(&arguments, OFFLOAD_BYTES - UNDER_OFFLOAD - 1));
+    arguments["text"] = json!(shape.text(LARGE_BYTES - others));
     arguments
 }
 
@@ -352,6 +362,11 @@ fn gate_check(c: &mut Criterion) {
     let in_force_presets = InForce::of(policy_with_presets());
     let gate_presets = Gate::new(Arc::new(Discard));
     let paths = protected();
+    let dearest = dearest::of(paths.clone(), &[FIRST_COUNT, SECOND_COUNT]);
+    let stopped_cases: Vec<(&str, &dearest::Dearest)> = ["stopped_at_first", "stopped_at_second"]
+        .into_iter()
+        .zip(&dearest)
+        .collect();
     let in_force_protected = InForce::of(policy()).protecting(paths.clone());
     let in_force_presets_protected = InForce::of(policy_with_presets()).protecting(paths);
     let call = Call::new(
@@ -498,6 +513,11 @@ fn gate_check(c: &mut Criterion) {
             });
         });
     }
+    for (name, dearest) in &stopped_cases {
+        group.bench_function(*name, |b| {
+            b.iter_custom(|iters| (0..iters).map(|_| dearest.timed()).sum());
+        });
+    }
     group.finish();
 
     if let Some(dir) = support::samples_dir() {
@@ -524,6 +544,10 @@ fn gate_check(c: &mut Criterion) {
                     took.push(timed(gate, in_force, call, run, allowed).await);
                 }
             });
+            support::write_samples(&dir, &format!("gate_check.{name}"), &took);
+        }
+        for (name, dearest) in &stopped_cases {
+            let took: Vec<Duration> = (0..STOPPED_SAMPLES).map(|_| dearest.timed()).collect();
             support::write_samples(&dir, &format!("gate_check.{name}"), &took);
         }
         for (name, in_force, call) in &large_cases {
