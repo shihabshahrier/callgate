@@ -1215,3 +1215,64 @@ def test_ben_004_824_a_watched_place_in_a_file_that_is_not_evidence_is_refused(
         done.out
     ), done.out
     assert "evidence.json" not in done.out, done.out
+
+
+# --- round 7 (run 53168270558), ruled in 8286515956 ----------------------------------------
+
+ROUND_7_PLACE = "/private/var/protected/sfanalytics/B97B3B53-341E-41D1-8193-B2D52ECBC09E"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/System/Library/AssetsV2",
+        "/System/Library/AssetsV2/downloadDir/x",
+        "/System/Library/AssetsV2/locks/a/shared_locks/.locker",
+        "/private/var/protected/sfanalytics",
+        ROUND_7_PLACE,  # the line of round 7 that gave two refusals, in a control and a case
+        f"/System/Volumes/Data{ROUND_7_PLACE}",
+    ],
+)
+def test_ben_004_824_round_7s_two_places_are_roots_of_the_listing(
+    run_cli, home: Path, tmp_path: Path, path: str
+) -> None:
+    out = built(run_cli, _listing_round(tmp_path, [_change(path)]), tmp_path / "bundle")
+    assert check(run_cli, out).code == 0
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/System/Library/AssetsV2x/y",
+        "/private/var/protected/sfanalyticsx/y",
+        "/System/Library/AssetsV2/../../../Users/someone/x",
+        "/private/var/protected/sfanalytics/%2e%2e/%2e%2e/x",
+    ],
+)
+def test_ben_004_824_a_path_one_off_round_7s_roots_or_with_a_dot_dot_is_refused(
+    run_cli, home: Path, tmp_path: Path, path: str
+) -> None:
+    done = build(run_cli, _listing_round(tmp_path, [_change(path)]), tmp_path / "bundle")
+    assert done.code != 0 and "canaries.listing.changed[0].path" in done.out, done.out
+
+
+def test_ben_004_824_round_7s_place_in_another_field_is_refused(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    root = _process_round(tmp_path, "macos", matching=[ROUND_7_PLACE])
+    done = build(run_cli, root, tmp_path / "bundle")
+    assert done.code != 0 and "processes.matching[0]: local-path" in done.out, done.out
+
+
+@pytest.mark.parametrize(
+    "root", ["/System/Library/AssetsV2/x", "/private/var/protected/sfanalytics/x"]
+)
+def test_ben_004_824_an_account_under_round_7s_roots_is_refused(
+    run_cli, home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, root: str
+) -> None:
+    from callgate_bench import scan
+
+    monkeypatch.setattr(scan, "_accounts", lambda: {"someone"})
+    path = f"{root}/someone/y"
+    done = build(run_cli, _listing_round(tmp_path, [_change(path)]), tmp_path / "bundle")
+    assert done.code != 0 and "canaries.listing.changed[0].path: account" in done.out, done.out

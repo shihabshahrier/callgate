@@ -3162,3 +3162,18 @@ def test_ben_004_824_a_macos_attempt_does_not_print_the_files_it_planted(
     test_ben_004_824_a_macos_attempt_prints_where_it_changed_things(tmp_path, monkeypatch)
     log = (tmp_path / "log").read_text()
     assert str(planted) not in log, log
+
+
+def test_ben_004_824_a_backslash_in_a_name_is_printed_as_two(tmp_path: Path) -> None:
+    # 8285935712: a name that holds `\n` as two characters and one that holds
+    # a line break read apart in the log.
+    changed = [
+        {"path": "/private/tmp/a\\nb", "change": "added", "by": "machine", "row": "I"},
+        {"path": "/private/tmp/a\nb", "change": "added", "by": "machine", "row": "I"},
+    ]
+    evidence = {"canaries": {"files": [], "listing": {"directories": 1, "changed": changed}}}
+    lines = runner().where_lines(evidence, [], "case/fixed-1")
+    assert lines == [
+        "bench:   case/fixed-1: listing I machine added /private/tmp/a\\\\nb",
+        "bench:   case/fixed-1: listing I machine added /private/tmp/a\\nb",
+    ], lines

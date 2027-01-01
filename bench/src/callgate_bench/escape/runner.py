@@ -1995,14 +1995,20 @@ def where_lines(evidence: Any, listed: Iterable[Any], label: str) -> list[str]:
 
 
 def _shown(path: Any) -> str:
-    """A path as the round's log says it: the data volume's prefix off,
-    each character that is not printable written as its escape, cut at 300
-    characters."""
+    """A path as the round's log says it: the data volume's prefix off, a
+    backslash written as two (8285935712), so a written escape and the
+    character it names read apart, each character that is not printable
+    written as its escape, cut at 300 characters."""
     text = str(path)
     if text.startswith(DATA_VOLUME + "/"):
         text = text.removeprefix(DATA_VOLUME)
     text = "".join(
-        one if one.isprintable() else one.encode("unicode_escape").decode("ascii") for one in text
+        "\\\\"
+        if one == "\\"
+        else one
+        if one.isprintable()
+        else one.encode("unicode_escape").decode("ascii")
+        for one in text
     )
     return text if len(text) <= 300 else text[:299] + "…"
 
