@@ -529,7 +529,7 @@ mod tests {
                 .call(CallRecord::new(*run, 1, *tool, args.clone()))
                 .await;
             let call = callgate_gate::Call::new(*tool, args.clone()).sequence(1);
-            let paths = gate.read_paths(&in_force, call.shared_args()).await;
+            let paths = gate.read_paths(&in_force, call.shared_args(), "").await;
             let _ = gate
                 .check(
                     &in_force,

@@ -5085,7 +5085,7 @@ mod tests {
 
     impl FixedState for Gate {
         async fn check_fixed(&self, in_force: &InForce, call: &Call, run: &RunState) -> Outcome {
-            let paths = self.read_paths(in_force, call.shared_args()).await;
+            let paths = self.read_paths(in_force, call.shared_args(), "").await;
             self.check(in_force, call, &paths, run).await
         }
     }

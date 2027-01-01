@@ -53,7 +53,7 @@ pub trait FixedState {
 
 impl FixedState for Gate {
     async fn check_fixed(&self, in_force: &InForce, call: &Call, run: &RunState) -> Outcome {
-        let paths = self.read_paths(in_force, call.shared_args()).await;
+        let paths = self.read_paths(in_force, call.shared_args(), "").await;
         self.check(in_force, call, &paths, run).await
     }
 
@@ -63,7 +63,7 @@ impl FixedState for Gate {
         call: &Call,
         run: &RunState,
     ) -> Option<Vec<String>> {
-        let paths = self.read_paths(in_force, call.shared_args()).await;
+        let paths = self.read_paths(in_force, call.shared_args(), "").await;
         self.asking(in_force, call, &paths, run)
     }
 }

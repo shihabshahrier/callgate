@@ -6,6 +6,7 @@
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
@@ -627,8 +628,10 @@ impl CallContext {
     }
 }
 
-/// The session of a request that came in with `extensions`: the stdio
-/// connection when it did not come over HTTP, or the HTTP session it names.
+/// The session a request that came in with `extensions` names: the stdio
+/// connection when it did not come over HTTP, or the one its header gives.
+/// Whether an HTTP request has the session it names is
+/// [`FrontEnd::session`]'s to say.
 fn session_of(extensions: &rmcp::model::Extensions) -> Option<Session> {
     let Some(parts) = extensions.get::<http::request::Parts>() else {
         return Some(Session::Stdio);
@@ -722,6 +725,8 @@ pub struct FrontEnd {
     /// since rmcp makes a front end for each session
     /// ([`FrontEnd::for_session`]).
     session_conversation: Arc<OnceLock<String>>,
+    /// Whether this front end was initialized: see [`FrontEnd::session`].
+    initialized: Arc<AtomicBool>,
 }
 
 impl Default for FrontEnd {
@@ -741,6 +746,7 @@ impl FrontEnd {
         Self {
             surface,
             session_conversation: Arc::default(),
+            initialized: Arc::default(),
         }
     }
 
@@ -748,6 +754,20 @@ impl FrontEnd {
     /// the same surface, a conversation of its own.
     fn for_session(&self) -> Self {
         Self::with_surface(self.surface.clone())
+    }
+
+    /// The session of a request that came in with `extensions`. An HTTP
+    /// request has one only when rmcp routed it to one, whatever
+    /// `Mcp-Session-Id` it carries: a 2026-07-28 request has none (#815).
+    /// rmcp's routing reads the request's `_meta`, its method and its
+    /// headers, and is not made again here. Each of its sessions, a restored
+    /// one too, starts with an `initialize` on the front end made for it,
+    /// and a request served without one gets a new front end that never
+    /// sees any ([`FrontEnd::for_session`]).
+    fn session(&self, extensions: &rmcp::model::Extensions) -> Option<Session> {
+        session_of(extensions).filter(|session| {
+            *session == Session::Stdio || self.initialized.load(Ordering::Acquire)
+        })
     }
 
     /// The conversation of a request with `meta` (its `_meta`'s
@@ -768,7 +788,7 @@ impl FrontEnd {
         let no_randomness = || {
             ErrorData::internal_error("no operating-system randomness for a conversation id", None)
         };
-        if session_of(extensions).is_some() {
+        if self.session(extensions).is_some() {
             let id = match self.session_conversation.get() {
                 Some(id) => id.clone(),
                 None => {
@@ -796,7 +816,7 @@ impl FrontEnd {
     ) -> Result<CallContext, ErrorData> {
         let mut from = CallContext::new()
             .with_conversation(self.conversation(meta.get(CONVERSATION_META_KEY), extensions)?);
-        if let Some(session) = session_of(extensions) {
+        if let Some(session) = self.session(extensions) {
             from = from.with_session(session);
         }
         self.surface.activity(&from).await;
@@ -813,14 +833,14 @@ impl FrontEnd {
             .or_else(|| header_conversation(&context.extensions));
         let conversation = match meta {
             Some(named) => Some(named),
-            None if session_of(&context.extensions).is_some() => {
+            None if self.session(&context.extensions).is_some() => {
                 self.conversation(None, &context.extensions).ok()
             }
             None => None,
         };
         if let Some(conversation) = conversation {
             let mut from = CallContext::new().with_conversation(conversation);
-            if let Some(session) = session_of(&context.extensions) {
+            if let Some(session) = self.session(&context.extensions) {
                 from = from.with_session(session);
             }
             self.surface.activity(&from).await;
@@ -973,6 +993,18 @@ impl ServerHandler for FrontEnd {
             Some(instructions) => info.with_instructions(instructions),
             None => info,
         }
+    }
+
+    /// rmcp's own answer to the handshake, which starts a session: every
+    /// request after it on this front end is that session's.
+    async fn initialize(
+        &self,
+        request: rmcp::model::InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::InitializeResult, ErrorData> {
+        self.initialized.store(true, Ordering::Release);
+        context.peer.set_peer_info(request.clone());
+        self.negotiate_initialize(&request)
     }
 
     /// `logging/setLevel` (2025-11-25) is accepted and changes nothing:
@@ -2161,6 +2193,116 @@ mod tests {
         // Control characters are dropped before the cut, not counted.
         let controls = format!("{exact}\u{7}\u{7}");
         assert!(!CallContext::new().with_client(&controls).client_was_cut());
+    }
+
+    /// What each request and notification said of its session, and where its
+    /// conversation came from.
+    #[derive(Debug, Default)]
+    struct Seen(std::sync::Mutex<Vec<(Option<Session>, Option<ConversationSource>)>>);
+
+    #[async_trait]
+    impl Surface for Seen {
+        async fn list_tools(&self) -> Result<Vec<Tool>, ErrorData> {
+            Ok(Vec::new())
+        }
+
+        async fn call_tool(
+            &self,
+            _request: CallToolRequestParams,
+            _from: &CallContext,
+        ) -> Result<CallToolResponse, ErrorData> {
+            Err(ErrorData::invalid_request("no tools", None))
+        }
+
+        async fn activity(&self, from: &CallContext) {
+            self.0.lock().expect("seen").push((
+                from.session().cloned(),
+                from.conversation().map(Conversation::source),
+            ));
+        }
+    }
+
+    /// #815 (8275719919), rows 4 and 5: a request has an HTTP session only
+    /// when rmcp routed it to one. A 2026-07-28 request is served with no
+    /// session, so an `Mcp-Session-Id` it carries is ignored, also one that
+    /// names a live session: the same answer, no session, and a
+    /// conversation minted for the request. A 2025-11-25 session's requests
+    /// and notifications keep their session.
+    #[tokio::test]
+    async fn exe_004_815_only_a_request_routed_to_a_session_has_one() {
+        let seen = Arc::new(Seen::default());
+        let front = FrontEnd::with_surface(seen.clone())
+            .serve_http("127.0.0.1:0".parse().expect("an address"))
+            .await
+            .expect("serve");
+        let client = reqwest::Client::new();
+        let post = async |revision: &str, id: Option<&str>, body: serde_json::Value| {
+            let mut request = client
+                .post(front.url())
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .header("mcp-protocol-version", revision)
+                .header("mcp-method", body["method"].as_str().expect("a method"))
+                .body(body.to_string());
+            if let Some(id) = id {
+                request = request.header("mcp-session-id", id);
+            }
+            let answer = request.send().await.expect("post");
+            let session = answer.headers().get("mcp-session-id").cloned();
+            let status = answer.status().as_u16();
+            (status, session, answer.text().await.expect("an answer"))
+        };
+        let take = || std::mem::take(&mut *seen.0.lock().expect("seen"));
+
+        let (status, session, answer) = post(
+            "2025-11-25",
+            None,
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-11-25", "capabilities": {},
+                "clientInfo": {"name": "raw", "version": "1"}}}),
+        )
+        .await;
+        assert_eq!(status, 200, "{answer}");
+        let id = session.expect("a session id");
+        let id = id.to_str().expect("text");
+        let started = serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        let (status, _, answer) = post("2025-11-25", Some(id), started).await;
+        assert_eq!(status, 202, "{answer}");
+        let list = serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
+        for _ in 0..2 {
+            let (status, _, answer) = post("2025-11-25", Some(id), list.clone()).await;
+            assert_eq!(status, 200, "{answer}");
+        }
+        let of_session = (
+            Some(Session::Http(id.to_owned())),
+            Some(ConversationSource::Session),
+        );
+        let came = take();
+        assert!(came.len() >= 2, "{came:?}");
+        assert!(came.iter().all(|one| *one == of_session), "{came:?}");
+
+        let stateless = serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list",
+            "params": {"_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientInfo": {"name": "raw", "version": "1"},
+                "io.modelcontextprotocol/clientCapabilities": {}}}});
+        // The id minted for the request is its own each time.
+        let but_the_minted = |answer: &str| {
+            let (before, rest) = answer.split_once("conv_").unwrap_or((answer, ""));
+            let rest = rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric());
+            format!("{before}{rest}")
+        };
+        let (status, _, plain) = post("2026-07-28", None, stateless.clone()).await;
+        assert_eq!(status, 200, "{plain}");
+        for named in [id, "3f1c"] {
+            let (status, session, answer) =
+                post("2026-07-28", Some(named), stateless.clone()).await;
+            assert_eq!(status, 200, "{named}: {answer}");
+            assert_eq!(session, None, "{named}");
+            assert_eq!(but_the_minted(&answer), but_the_minted(&plain), "{named}");
+        }
+        assert_eq!(take(), vec![(None, Some(ConversationSource::Request)); 3]);
+        front.shutdown().await.expect("shut down");
     }
 
     /// #453, criterion 5 of the architect's 8013890575, as it is: a client's

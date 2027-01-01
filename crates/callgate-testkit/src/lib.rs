@@ -19,6 +19,7 @@
 //! - [`home`]: a config a test writes, with the lock and secrets callgate
 //!   needs beside it.
 //! - [`otlp`]: a test OpenTelemetry collector (OTLP/HTTP, protobuf).
+//! - [`protected_strings`]: the strings of the protected-path differential.
 //! - [`model`]: the scripted fake model, which plays the model's side of an
 //!   MCP session from a script file.
 
@@ -33,6 +34,7 @@ mod mock;
 pub mod model;
 pub mod otlp;
 pub mod outside_group;
+pub mod protected_strings;
 mod recorder;
 pub mod refuse_sockets;
 pub mod replay;

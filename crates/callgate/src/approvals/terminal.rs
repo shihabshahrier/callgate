@@ -444,8 +444,8 @@ fn unknown(id: &str) -> Refusal {
 /// - `grant_revoking`: `grants revoke`, once the grant is revoked in the
 ///   store and before its record is journaled. So a test can lock the store
 ///   between its two writes (#638).
-/// - `path_checking`: a call over 1 MiB, right before its arguments are read
-///   for protected paths. So a test can change what its decision reads
+/// - `path_checking`: a call whose check for protected paths stopped at its
+///   first count (#815), in its slot, right before the check is made again. So a test can change what its decision reads
 ///   meanwhile (#823).
 ///
 /// It is the same protocol as the stages of #291's runs. Without the

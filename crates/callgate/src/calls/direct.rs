@@ -272,7 +272,7 @@ impl Calls {
         let arguments = Arc::new(call.arguments.clone());
         // Right before the run starts, which reads its conversation for
         // the call's decision (#823).
-        let paths = self.read_paths_here(&arguments);
+        let paths = Some(self.read_paths_here(&arguments));
         let run_id = self.start(mode, from, wall).await;
         let run_id = run_id.as_str();
         if let Some(task) = &task {
