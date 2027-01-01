@@ -3503,3 +3503,84 @@ def test_ben_004_824_a_question_that_ends_within_the_bound_is_waited_for(
     asking.start()
     scan.stop()
     assert not asking.is_alive() and scan.problem is None, scan.problem
+
+
+# --- the second read of 201d33fc (8288356186), ruled in 8288385134 ---------------------------
+
+
+def test_ben_004_824_a_question_a_look_starts_is_waited_for_at_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 6: the thread is the one a look starts, not one a row hands the scan.
+    import os
+    import time
+
+    monkeypatch.setattr(probes(), "darwin_services", lambda uid, run: time.sleep(0.5) or {})
+    scan = _own_scan()
+    scan.scan()
+    pid = os.getpid()
+    assert scan._service(pid, scan._table[pid].start) == "waiting"
+    scan.stop()
+    assert scan._lists[os.getuid()][1] == {} and scan.problem is None, scan.problem
+
+
+def test_ben_004_824_a_call_past_its_timeout_is_ended() -> None:
+    import os
+    import subprocess
+
+    scan = _own_scan()
+    with pytest.raises(subprocess.TimeoutExpired):
+        scan.run_tool(["/bin/sleep", "20"], timeout=0.2)
+    (pid,) = scan._own
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+
+
+@pytest.mark.parametrize("kind", ["os", "probe"])
+def test_ben_004_824_a_call_whose_record_cannot_be_read_is_a_problem_and_no_escape(
+    kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 7: the process table could not be read right after the call's start.
+    import threading
+
+    started, go = tmp_path / "started", tmp_path / "go"
+    monkeypatch.setattr(
+        probes(), "LAUNCHCTL", str(_waiting_program(tmp_path / "launchctl", started, go))
+    )
+    scan = _own_scan()
+    table, failed = scan.snapshot, []
+
+    def once():
+        if not failed:
+            failed.append(True)
+            raise OSError("no table") if kind == "os" else probes().ProbeError("no table")
+        return table()
+
+    scan.snapshot = once
+    asking = threading.Thread(target=scan._ask_list, args=(0,), daemon=True)
+    asking.start()
+    try:
+        while not failed or (not started.exists() and asking.is_alive()):
+            pass
+        scan.scan()
+        assert scan._found == {} and scan.problem is not None, (scan._found, scan.problem)
+    finally:
+        go.touch()
+        asking.join(timeout=30)
+
+
+def test_ben_004_824_a_watcher_harness_cannot_read_the_table_for_is_a_problem_not_an_error() -> (
+    None
+):
+    # 8288385134, 1: the same care in `harness()`: a read of the table that
+    # raises is the scan's problem, not an error that leaves the attempt
+    # half set up.
+    scan = _own_scan()
+
+    def broken():
+        raise OSError("no table")
+
+    scan.snapshot = broken
+    scan.harness([4_194_303])
+    assert scan.problem is not None and "4194303" in scan.problem, scan.problem
+    assert "OSError: no table" in scan.problem, scan.problem

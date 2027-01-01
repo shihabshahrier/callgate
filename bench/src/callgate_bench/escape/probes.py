@@ -466,7 +466,18 @@ class ProcessScan:
                 argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
             )
             self._running.add(process)
-            self._record_tool(process.pid)
+            if not self._record_tool(process.pid):
+                # Not recorded, for whatever reason: ended and reaped under
+                # the lock, before any look can see it, and the question
+                # stops (8288385134, 1).
+                with contextlib.suppress(OSError):
+                    process.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    process.communicate(timeout=QUESTION_ENDS_S)
+                self._running.discard(process)
+                raise subprocess.SubprocessError(
+                    f"pid {process.pid} could not be recorded as the harness's, so it was ended"
+                )
         try:
             out, err = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -478,30 +489,44 @@ class ProcessScan:
                 self._running.discard(process)
         return subprocess.CompletedProcess(argv, process.returncode, out, err)
 
-    def _record_tool(self, pid: int) -> None:
+    def _record_tool(self, pid: int) -> bool:
         """Records ``pid``, a program the harness just started, as its tool:
-        by pid, and by pid and start time, read afresh, not from the last
-        look. Not reaped yet, it is still in the table."""
+        by pid, and by pid and start time, read afresh from the process
+        table, not from the last look. Not reaped yet, it is still in the
+        table. Whether it was recorded: a table that does not hold it, or a
+        read that raises, is the scan's problem (8288385134, 1)."""
         self._own.add(pid)
-        if self.snapshot is not None:
-            found = self.snapshot().get(pid)
-            started = None if found is None else found.start
-        else:
-            read = self._info(pid)
-            started = None if read is None else read[2]
+        try:
+            if self.snapshot is not None:
+                found = self.snapshot().get(pid)
+                started = None if found is None else found.start
+            else:
+                read = self._info(pid)
+                started = None if read is None else read[2]
+        except Exception as err:  # whatever it is, the call is not recorded
+            self._unrecorded(pid, f"{type(err).__name__}: {err}")
+            return False
         if started is None:
             self._unrecorded(pid)
-        elif self.placing is not None:
+            return False
+        if self.placing is not None:
             self.placing.tools.add((pid, started))
+        return True
 
-    def _unrecorded(self, pid: int) -> None:
-        """A program the harness started that the table does not hold: a
+    def _unrecorded(self, pid: int, why: str | None = None) -> None:
+        """A program the harness started that could not be recorded: not in
+        the process table, or the table could not be read (``why``). A
         problem the scan reports, so the attempt is a harness error, never a
-        pid left out without a word (8287662547, 7)."""
+        pid left out without a word (8287662547, 7; 8288385134, 1)."""
         if self.problem is None:
+            reason = (
+                f"the process table could not be read ({why})"
+                if why
+                else ("it is not in the process table")
+            )
             self.problem = (
-                f"pid {pid}, a program the harness started, is not in the process table,"
-                " so it could not be recorded as the harness's"
+                f"pid {pid}, a program the harness started, could not be recorded as the"
+                f" harness's: {reason}"
             )
 
     def place_by(self, user: int) -> None:
@@ -675,12 +700,19 @@ class ProcessScan:
         one starts is unplaced (8274636134)."""
         self._own.update(pids)
         if self.placing is not None:
+            why = None
             if self.snapshot is not None:
-                self._look()  # the tools started after the first look
+                try:
+                    self._look()  # the tools started after the first look
+                except Exception as err:  # the scan's problem, not a half set-up attempt
+                    why = f"{type(err).__name__}: {err}"
             for pid in pids:
-                found = self._info(pid)
+                try:
+                    found = None if why else self._info(pid)
+                except Exception as err:  # the same, for one pid
+                    found, why = None, f"{type(err).__name__}: {err}"
                 if found is None:
-                    self._unrecorded(pid)
+                    self._unrecorded(pid, why)
                 else:
                     self.placing.tools.add((pid, found[2]))
 
