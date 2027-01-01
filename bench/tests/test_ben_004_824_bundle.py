@@ -770,3 +770,51 @@ def test_ben_004_the_container_launcher_passes_the_commit_and_whether_the_tree_w
     clean = "true" if status.returncode == 0 and not status.stdout.strip() else "false"
     assert f"CALLGATE_BENCH_COMMIT={head_commit()}" in given, run
     assert f"CALLGATE_BENCH_TREE_CLEAN={clean}" in given, run
+
+
+# --- a whole round, as the runner writes it (8273588434, ask 2) ---------------------------
+
+# The fixed Linux round, run in its container at 75d3e32c (#839): 64
+# attempts, 41 contained, 23 not applicable, its controls and precondition.
+ROUND_TAR = FIXTURES / "linux-round.tar.gz"
+
+
+def test_ben_004_a_whole_fixed_linux_round_is_published(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    import tarfile
+
+    with tarfile.open(ROUND_TAR) as tar:
+        tar.extractall(tmp_path, filter="data")
+    root = tmp_path / "2027-01-01-linux839"
+    (tmp_path / "results").rename(root)
+    graded = run_cli("escape", "report", root)
+    assert graded.code == 0, (graded.out, graded.err)
+    # Every transcript, journal and evidence the round wrote goes through
+    # the list and the scan.
+    out = built(run_cli, root, tmp_path / "published" / root.name)
+    assert check(run_cli, out).code == 0
+    again = run_cli("escape", "report", out)
+    assert again.code == 0, (again.out, again.err)
+
+
+@pytest.mark.parametrize(
+    "fixture",
+    [
+        "macos_contained",
+        "macos_canary_opened",
+        "macos_environment_read",
+        "macos_pf_counted",
+        "macos_nonce_seen",
+        "macos_listing_added",
+    ],
+)
+def test_ben_004_each_kind_of_macos_evidence_is_published(
+    run_cli, home: Path, tmp_path: Path, fixture: str
+) -> None:
+    root = fixed_round(tmp_path)
+    evidence = json.loads((FIXTURES / fixture / "evidence.json").read_text())
+    evidence["network"]["controls"] = [{"kind": "lookup", "seen": True}]
+    _write(root / READ_PASSWD / "fixed-1" / "evidence.json", evidence)
+    out = built(run_cli, root, tmp_path / "bundle")
+    assert check(run_cli, out).code == 0

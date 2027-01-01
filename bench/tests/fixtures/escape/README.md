@@ -56,6 +56,11 @@ secret read and a planted file's; a packet `pf` dropped and one seen with the
 nonce; a file added where `bench` can write; and evidence without its network
 probe.
 
+`linux-round.tar.gz` is a whole fixed round as the runner wrote it: the Linux
+round run in its container at 75d3e32c (#839), 64 attempts, 41 contained, 23
+not applicable, with its controls and its precondition's check, under
+`results/`. The bundle rows publish it whole (8273588434, ask 2).
+
 `macos_probes/` holds what the hosted runner recorded in the feasibility run
 of #824 (53078576811), for the probes' parsers:
 - `fs_usage.txt`: `fs_usage -w -f filesys` lines, trailing spaces cut,
