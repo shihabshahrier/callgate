@@ -1028,8 +1028,7 @@ impl ProtectedPaths {
         // brackets and the other quote marks stay inside it. A cut that can
         // give nothing new is skipped: not at `:` when there is no `:`, at
         // quotes and brackets only when no other separator is there, at one
-        // quote mark when no other quote or bracket is there. Each distinct
-        // source once: a long string of one repeated token costs one check.
+        // quote mark when no other quote or bracket is there.
         // One `char` at a time: a search for one `char` is a byte search.
         let holds_any = |chars: &[char]| chars.iter().any(|&c| folded.contains(c));
         let colon = folded.contains(':');
@@ -1040,30 +1039,102 @@ impl ProtectedPaths {
         let [double, single, back] = ['"', '\'', '`'].map(alone);
         let no_colon = |c: char| c != ':' && DIR_SEPARATORS.contains(&c);
         let space = |c: char| c.is_whitespace() && !c.is_control();
-        let mut distinct = BTreeSet::new();
-        std::iter::once(folded)
-            .chain(folded.split(move |c: char| space(c) || DIR_SEPARATORS.contains(&c)))
-            .chain(folded.split(|c: char| DIR_SEPARATORS.contains(&c)))
-            .chain(
-                colon
-                    .then(|| folded.split(move |c: char| space(c) || no_colon(c)))
-                    .into_iter()
-                    .flatten(),
-            )
-            .chain(colon.then(|| folded.split(no_colon)).into_iter().flatten())
-            .chain(inner.then(|| folded.split(QUOTES)).into_iter().flatten())
-            .chain(double.then(|| folded.split('"')).into_iter().flatten())
-            .chain(single.then(|| folded.split('\'')).into_iter().flatten())
-            .chain(back.then(|| folded.split('`')).into_iter().flatten())
-            .filter(move |source| {
-                // A step that stops is handed on, and stops there.
-                if units.over(Pass::DirToken, 2 * source.len() + 32) {
+        let cuts: [(bool, &dyn Fn(char) -> bool); 8] = [
+            (true, &|c| space(c) || DIR_SEPARATORS.contains(&c)),
+            (true, &|c| DIR_SEPARATORS.contains(&c)),
+            (colon, &|c| space(c) || no_colon(c)),
+            (colon, &no_colon),
+            (inner, &|c| QUOTES.contains(&c)),
+            (double, &|c| c == '"'),
+            (single, &|c| c == '\''),
+            (back, &|c| c == '`'),
+        ];
+        if self.source_reaches_a_dir(folded, units) {
+            return true;
+        }
+        // Each distinct source once: a long string of one repeated token
+        // costs one check.
+        let mut distinct = BTreeSet::from([folded]);
+        let mut reaches = |token| {
+            // A step that stops is handed on, and stops there.
+            if units.over(Pass::DirToken, 2 * str::len(token) + 32) {
+                return true;
+            }
+            read(Pass::DirToken, token.len());
+            !token.is_empty() && distinct.insert(token) && self.source_reaches_a_dir(token, units)
+        };
+        let Some(marks) = self.dir_marks(folded, units) else {
+            return cuts
+                .iter()
+                .filter(|(gives, _)| *gives)
+                .any(|(_, cut)| folded.split(|c| cut(c)).any(&mut reaches));
+        };
+        // Only a token with a mark can (#822, P5a): any other holds no
+        // protected directory's last component and decodes to itself. Each
+        // is the run around a mark, found from it, once per cut.
+        for (_, cut) in cuts.iter().filter(|(gives, _)| *gives) {
+            // Each character is looked at once at most for the ends of this
+            // cut's tokens, and each mark once for what the cut cuts at.
+            let marked: usize = marks.iter().map(|(start, end)| end - start + 16).sum();
+            if units.over(Pass::DirCut, folded.len() + marked) {
+                return true;
+            }
+            read(Pass::DirCut, folded.len());
+            let mut last_end = 0;
+            for &(start, end) in &marks {
+                // A mark inside the last token read is in that token, and a
+                // name the cut cuts is in no token of it.
+                if start < last_end || folded[start..end].contains(|c| cut(c)) {
+                    continue;
+                }
+                let from = folded[..start]
+                    .char_indices()
+                    .rev()
+                    .find(|&(_, c)| cut(c))
+                    .map_or(0, |(at, c)| at + c.len_utf8());
+                let to = folded[end..]
+                    .find(|c| cut(c))
+                    .map_or(folded.len(), |at| end + at);
+                last_end = to;
+                if reaches(&folded[from..to]) {
                     return true;
                 }
-                read(Pass::DirToken, source.len());
-                !source.is_empty() && distinct.insert(*source)
-            })
-            .any(|source| self.source_reaches_a_dir(source, units))
+            }
+        }
+        false
+    }
+
+    /// What a token of `form` holds if it can reach a protected directory
+    /// (#822, P5a), each from where to where, in order: a protected
+    /// directory's last component, and a `%` that may decode
+    /// ([`Self::may_decode`]). `None` where every token is read: no such
+    /// name is known, or one is empty.
+    fn dir_marks(&self, form: &str, units: &Units<'_>) -> Option<Vec<(usize, usize)>> {
+        let names = self.dir_names.as_ref()?;
+        if names.iter().any(String::is_empty) {
+            return None;
+        }
+        // A step that stops finds none, and the next stops too.
+        if units.over(Pass::DirMarks, (names.len() + 1) * (form.len() + 16)) {
+            return Some(Vec::new());
+        }
+        read(Pass::DirMarks, (names.len() + 1) * form.len());
+        let mut marks: Vec<(usize, usize)> = names
+            .iter()
+            .flat_map(|name| form.match_indices(name.as_str()))
+            .map(|(at, name)| (at, at + name.len()))
+            .collect();
+        if self.bases_escape {
+            marks.extend(form.match_indices('%').map(|(at, _)| (at, at + 1)));
+        } else {
+            marks.extend(escapes(form).map(|at| (at, at + 1)));
+        }
+        if units.over(Pass::DirMarksFound, 16 * marks.len()) {
+            return Some(Vec::new());
+        }
+        read(Pass::DirMarksFound, marks.len());
+        marks.sort_unstable();
+        Some(marks)
     }
 
     /// Rule 5: the folded reading holds a protected directory's absolute
@@ -1434,6 +1505,12 @@ enum Pass {
     WalkDir,
     /// A form searched and cut for its tokens (rule 5).
     DirCuts,
+    /// A form searched for the marks a token is read for (rule 5).
+    DirMarks,
+    /// Those marks, put in order (rule 5).
+    DirMarksFound,
+    /// A form read for the ends of one cut's tokens (rule 5).
+    DirCut,
     /// A token of a form (rule 5).
     DirToken,
     /// A source read as each reader reads it (rule 5).
