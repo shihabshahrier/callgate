@@ -202,11 +202,12 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         // `RUST_BACKTRACE` is set as `ci.yml` sets it. Its tests, doctests
         // among them, start workers (EXE-003, #422). On GitHub's runners the
         // Linux pass runs these in shards (SPLIT_ONLY); this one command is
-        // what the macOS and Windows job runs, under its limit (#534).
+        // what the macOS and Windows job runs, under its limit (#534), which
+        // is 120 minutes while the macOS suite is cut into parts (#842).
         {
             let mut step = command(
                 "test: tests, doctests and snapshots",
-                minutes(60),
+                minutes(120),
                 "cargo",
                 &[
                     "insta",

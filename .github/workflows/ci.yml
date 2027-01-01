@@ -764,7 +764,10 @@ jobs:
       matrix:
         os: [macos-15]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    # #842: the whole suite in one job took 46 and 57 minutes, and a third run
+    # was stopped at 60 near its end. 120 while the suite is cut into parts,
+    # so a slow run on main ends failed or passed, never cancelled.
+    timeout-minutes: 120
     permissions:
       contents: read
     steps:
