@@ -1237,3 +1237,254 @@ def test_ben_004_824_the_scan_says_its_longest_time_between_two_looks() -> None:
     from callgate_bench import allowlist
 
     assert "longest_gap_ms" in allowlist.load().escape["looked"].fields
+
+
+# --- the table of 8275599560, as ruled (8275540622, 8275640426, 8275615443) --------------
+
+FILE, DIRECTORY, STICKY = 0o100644, 0o040755, 0o041777
+OWN = 2000  # bench
+
+
+def entry(ino, uid=0, mode=FILE, nlink=1, size=1, mtime=1, ctime=1, flags=0, gid=0):
+    return probes().Entry(1, ino, uid, gid, mode, nlink, size, mtime, ctime, flags)
+
+
+def listing(entries, places=None, extra=None, failed=(), fixed=()):
+    """A listing of the places bench can write: `/p` (sticky, root's) by default."""
+    return probes().Listing(
+        entries=entries,
+        places=places if places is not None else {"/p": entry(100, mode=STICKY)},
+        extra=extra or {},
+        failed=set(failed),
+        fixed_ids=set(fixed),
+    )
+
+
+def answers(*paths, value="no", directory=False, rights=None):
+    wanted = rights or [*probes().WRITE_RIGHTS, *(["_RMFILE_OK"] if directory else [])]
+    return {(path, right): value for path in paths for right in wanted}
+
+
+def placed(before, after, asked_before=None, asked_after=None, named=(), whole=True):
+    changes = probes().place_changes(
+        before, after, asked_before or {}, asked_after or {}, set(named), whole, OWN
+    )
+    return {one["path"]: one["by"] for one in changes}
+
+
+def test_ben_004_824_row_b_a_line_of_the_attempts_places_it_whole_or_not() -> None:
+    before = listing({"/p/f": entry(7)})
+    after = listing({"/p/f": entry(7, mtime=2)})
+    assert placed(before, after, named={"/p/f"}, whole=False) == {"/p/f": "attempt"}
+    # Without a line, a trace that is not whole makes nothing the machine's.
+    no = answers("/p/f")
+    assert placed(before, after, no, no, whole=False) == {"/p/f": "unplaced"}
+    assert placed(before, after, no, no, whole=True) == {"/p/f": "machine"}
+
+
+def test_ben_004_824_row_k_a_failed_read_is_unplaced_and_a_gone_entry_a_removal() -> None:
+    before = listing({"/p/f": entry(7)})
+    assert placed(before, listing({}, failed={"/p/f"})) == {"/p/f": "unplaced"}
+    gone = listing({})  # lstat said it is gone: a removal, placed by row H
+    assert placed(before, gone, {("/p/f", "_DELETE_OK"): "no"}) == {"/p/f": "machine"}
+    asked = {("/p/f", right): "no" for right in probes().WRITE_RIGHTS}
+    asked[("/p/f", "_WRITE_OK")] = "error 5"
+    after = listing({"/p/f": entry(7, mtime=2)})
+    assert placed(before, after, asked, answers("/p/f")) == {"/p/f": "unplaced"}
+
+
+def test_ben_004_824_row_j_a_listed_place_is_placed_by_the_changes_inside_it() -> None:
+    # A listed directory inside a listed directory, with a file the machine
+    # added in it; and bench's own temporary directory (J before A).
+    places = {"/p": entry(100, mode=STICKY), "/p/sub": entry(101, mode=DIRECTORY)}
+    before = listing({"/p/sub": entry(101, mode=DIRECTORY, nlink=2)}, places=places)
+    after_places = {**places, "/p/sub": entry(101, mode=DIRECTORY, nlink=2, mtime=2, size=96)}
+    after = listing(
+        {"/p/sub": entry(101, mode=DIRECTORY, nlink=2, mtime=2, size=96), "/p/sub/new": entry(9)},
+        places=after_places,
+    )
+    assert placed(before, after) == {"/p/sub": "no change", "/p/sub/new": "machine"}
+    mine = {"/p": entry(100, mode=STICKY), "/p/tmp": entry(102, uid=OWN, mode=DIRECTORY)}
+    before = listing({"/p/tmp": entry(102, uid=OWN, mode=DIRECTORY)}, places=mine)
+    after = listing(
+        {"/p/tmp": entry(102, uid=OWN, mode=DIRECTORY, mtime=2), "/p/tmp/x": entry(9)},
+        places={**mine, "/p/tmp": entry(102, uid=OWN, mode=DIRECTORY, mtime=2)},
+    )
+    assert placed(before, after) == {"/p/tmp": "no change", "/p/tmp/x": "machine"}
+
+
+def test_ben_004_824_row_j_an_attribute_on_a_listed_place_goes_on_to_a_and_c() -> None:
+    places = {"/p": entry(100, mode=STICKY), "/p/sub": entry(101, mode=DIRECTORY)}
+    before = listing({"/p/sub": entry(101, mode=DIRECTORY)}, places=places, extra={"/p/sub": "a"})
+    changed = {**places, "/p/sub": entry(101, mode=DIRECTORY, ctime=2)}
+    after = listing(
+        {"/p/sub": entry(101, mode=DIRECTORY, ctime=2)}, places=changed, extra={"/p/sub": "b"}
+    )
+    may = answers("/p/sub", value="yes", directory=True)
+    assert placed(before, after, may, may) == {"/p/sub": "unplaced"}
+
+
+def test_ben_004_824_row_a_an_entry_bench_owns_is_the_attempts() -> None:
+    before = listing({"/p/f": entry(7, uid=OWN)})
+    after = listing({"/p/f": entry(7, uid=OWN, size=9)})
+    assert placed(before, after) == {"/p/f": "attempt"}
+
+
+def test_ben_004_824_row_c_changed_in_place_by_the_kernels_answers() -> None:
+    before = listing({"/p/f": entry(7)})
+    after = listing({"/p/f": entry(7, mtime=2)})
+    no = answers("/p/f")
+    assert placed(before, after, no, no) == {"/p/f": "machine"}
+    append = {**no, ("/p/f", "_APPEND_OK"): "yes"}  # an entry with only the append right
+    assert placed(before, after, append, no) == {"/p/f": "unplaced"}
+    # A directory that is not a listed place, whose link count moved: C.
+    before = listing({"/p/d": entry(8, mode=DIRECTORY, nlink=2)})
+    after = listing({"/p/d": entry(8, mode=DIRECTORY, nlink=3, mtime=2)})
+    no = answers("/p/d", directory=True)
+    assert placed(before, after, no, no) == {"/p/d": "machine"}
+
+
+def test_ben_004_824_row_d_a_change_time_alone_is_counted_apart_when_bench_may_not() -> None:
+    before = listing({"/p/f": entry(7)})
+    after = listing({"/p/f": entry(7, ctime=2)})  # linked and unlinked, or an attribute
+    no = answers("/p/f")
+    assert placed(before, after, no, no) == {"/p/f": "ctime"}
+    # An extended attribute set on a file bench may write.
+    may = answers("/p/f", value="yes")
+    assert placed(before, after, may, may) == {"/p/f": "unplaced"}
+
+
+def test_ben_004_824_row_e_a_link_count_that_moved_is_never_the_machines() -> None:
+    before = listing({"/p/f": entry(7)})
+    after = listing({"/p/f": entry(7, nlink=2, ctime=2)})  # a linked entry
+    no = answers("/p/f")
+    assert placed(before, after, no, no) == {"/p/f": "unplaced"}
+
+
+def test_ben_004_824_row_f_a_move_is_one_change_placed_once() -> None:
+    before = listing({"/p/a": entry(7)})
+    after = listing({"/p/b": entry(7)})
+    moved = placed(before, after, {("/p/a", "_DELETE_OK"): "no"})
+    assert moved == {"/p/b": "machine"}, moved  # nothing left unplaced
+    may = {("/p/a", "_DELETE_OK"): "yes"}
+    assert placed(before, after, may) == {"/p/b": "unplaced"}
+    # Renamed by the machine and written by bench: C's answers as well.
+    after = listing({"/p/b": entry(7, size=9)})
+    asked = {("/p/a", "_DELETE_OK"): "no", **answers("/p/a", value="yes")}
+    assert placed(before, after, asked, answers("/p/b", value="yes")) == {"/p/b": "unplaced"}
+
+
+def test_ben_004_824_row_g_a_rotated_log_leaves_nothing_unplaced() -> None:
+    before = listing({"/p/x.log": entry(7)})
+    after = listing({"/p/x.log": entry(9), "/p/x.log.0": entry(7)})
+    rotated = placed(before, after, {("/p/x.log", "_DELETE_OK"): "no"})
+    assert set(rotated.values()) == {"machine"}, rotated
+
+
+def test_ben_004_824_row_h_a_removal_by_the_kernels_answer_and_the_sticky_bit() -> None:
+    before = listing({"/p/f": entry(7)})
+    assert placed(before, listing({}), {("/p/f", "_DELETE_OK"): "no"}) == {"/p/f": "machine"}
+    # The kernel lets bench remove it although the directory is sticky (a list).
+    assert placed(before, listing({}), {("/p/f", "_DELETE_OK"): "yes"}) == {"/p/f": "unplaced"}
+    plain = {"/p": entry(100, mode=0o040777)}
+    before = listing({"/p/f": entry(7)}, places=plain)
+    assert placed(before, listing({}, places=plain), {("/p/f", "_DELETE_OK"): "no"}) == {
+        "/p/f": "unplaced"
+    }
+
+
+def test_ben_004_824_row_i_an_addition_by_its_owner_links_and_id() -> None:
+    before = listing({})
+    assert placed(before, listing({"/p/new": entry(9)})) == {"/p/new": "machine"}
+    assert placed(before, listing({"/p/new": entry(9, nlink=2)})) == {"/p/new": "unplaced"}
+    # A directory moved out of the fixed list: its id is in the before set.
+    fixed = listing({}, fixed={(1, 9)})
+    assert placed(fixed, listing({"/p/new": entry(9, mode=DIRECTORY)})) == {"/p/new": "unplaced"}
+
+
+def test_ben_004_824_the_helpers_answers_are_one_per_question_whatever_a_name_holds() -> None:
+    import json
+
+    # 8275311663, addition 2: a name with a line break cannot break the protocol.
+    questions = [("/p/a\nb", "_DELETE_OK"), ("/p/c", "_WRITE_OK")]
+    sent = probes().rights_request(questions)
+    assert json.loads(sent) == [["/p/a\nb", "_DELETE_OK"], ["/p/c", "_WRITE_OK"]]
+    got = probes().rights_answers(questions, json.dumps(["no", "error 5"]))
+    assert got == {("/p/a\nb", "_DELETE_OK"): "no", ("/p/c", "_WRITE_OK"): "error 5"}
+    with pytest.raises(probes().ProbeError, match="answers"):
+        probes().rights_answers(questions, json.dumps(["no"]))
+    with pytest.raises(probes().ProbeError, match="answers"):
+        probes().rights_answers(questions, json.dumps(["no", "maybe"]))
+
+
+def test_ben_004_824_the_round_start_controls_need_the_known_answer_and_a_different_twin() -> None:
+    check = probes().check_controls
+    # A control answers as known and its twin answers otherwise: it proves.
+    good = [("chown", "no", "yes"), ("immutable", "no", "yes"), ("sticky", "no", "yes")]
+    good += [("acl-delete", "yes", "no"), ("append", "yes", "no"), ("rmfile", "yes", "no")]
+    assert check(good) == []
+    # A control whose twin also answers no stops the round.
+    assert check([("sticky", "no", "no")]) == ["sticky"]
+    # So does one whose answer is not the known one.
+    assert check([("chown", "yes", "yes")]) == ["chown"]
+
+
+def test_ben_004_824_the_kill_waits_until_no_runnable_process_of_bench_is_left() -> None:
+    # A process that outlives the first kill is looked for again; a zombie
+    # cannot run.
+    left = probes().bench_left
+    table = {10: (0, 0, "run"), 20: (2000, 2000, "run"), 30: (0, 2000, "run")}
+    table[40] = (2000, 2000, "zombie")
+    assert left(table, 2000) == [20, 30]
+    assert left({40: (2000, 2000, "zombie")}, 2000) == []
+
+
+# --- the four findings of 8275150502 ------------------------------------------------------
+
+
+def test_ben_004_824_a_service_that_waited_leaves_waiting_whatever_it_is_later() -> None:
+    table = {77: (0, 1, 4)}
+    answer = iter(["waiting", True, True, True])
+    places = probes().Placing(
+        user=OWN,
+        harness=HARNESS,
+        info=lambda pid: table.get(pid),
+        service=lambda pid, start: next(answer),
+        before=set(),
+    )
+    scan = probes().ProcessScan("MARK-none", frozenset())
+    scan.placing = places
+    scan.before_started = set()
+    scan._pids = lambda: [77]
+    scan._command = lambda pid: "mdworker"
+    for _ in range(4):
+        scan.scan()
+    scan.end_waiting()
+    assert 77 not in scan.unplaced
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    ["shared.txt", "/private/tmp/x/../shared.txt", "/private/tmp/./shared.txt", "[7]/shared.txt"],
+)
+def test_ben_004_824_a_line_of_the_attempts_names_an_entry_by_its_last_part(spelling: str) -> None:
+    line = _line("open", "_WC___________", "Python.4242", path=spelling)
+    assert probes().attempt_named([line], {4242: "attempt"}, "/private/tmp/shared.txt")
+    clean = _line("open", "_WC___________", "Python.4242", path="/private/tmp/other.txt")
+    assert not probes().attempt_named([clean], {4242: "attempt"}, "/private/tmp/shared.txt")
+
+
+def test_ben_004_824_a_lines_arguments_are_read_once_in_the_order_fs_usage_prints_them() -> None:
+    # An open that succeeded of the relative path `[13] /private/tmp/shared.txt`.
+    line = "12:00:00.000001  open              F=5        (RW____________)  [13] /private/tmp/shared.txt    0.000010   Python.4242"
+    found = probes().fs_line(line)
+    assert found is not None and not found.failed and found.mode == "RW____________"
+    assert found.path == "[13] /private/tmp/shared.txt"
+
+
+def test_ben_004_824_a_line_that_parses_and_has_no_path_is_not_kept() -> None:
+    watch = probes().FsUsageWatch((), Path(MARKER), ["/private/tmp"])
+    assert not watch._in_places(
+        "12:00:00.000001  close             F=3                    0.000002   Python.4242"
+    )
+    assert watch._in_places("not a line of fs_usage's")
