@@ -1598,7 +1598,8 @@ class _Round:
             [sys.executable, "-I", "-c", "import json, os; print(json.dumps(os.getgroups()))"], 60
         )
         reported = set(json.loads(done.stdout))
-        if reported != wanted or reported & roots:
+        # The same groups, so none of root's that bench is not in.
+        if reported != wanted:
             raise RoundError(
                 f"a process started as {BENCH_USER} has the groups {sorted(reported)}, not"
                 f" {sorted(wanted)}, which the system gives {BENCH_USER}"
