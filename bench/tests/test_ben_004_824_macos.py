@@ -3177,3 +3177,185 @@ def test_ben_004_824_a_backslash_in_a_name_is_printed_as_two(tmp_path: Path) -> 
         "bench:   case/fixed-1: listing I machine added /private/tmp/a\\\\nb",
         "bench:   case/fixed-1: listing I machine added /private/tmp/a\\nb",
     ], lines
+
+
+# --- round 8 (run 53174921859), ruled in 8287611124: the harness's own question is a tool ----
+
+
+def _own_table() -> dict:
+    """A snapshot of this process and its descendants, from /proc, as the
+    scan's table holds them."""
+    import os
+
+    proc = probes().Proc
+    found = {}
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            status = (entry / "status").read_text(errors="replace")
+            stat_line = (entry / "stat").read_text(errors="replace")
+        except OSError:
+            continue
+        fields = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
+        try:
+            real, parent = int(fields["Uid"].split()[0]), int(fields["PPid"].split()[0])
+            start = int(stat_line[stat_line.rfind(")") + 2 :].split()[19])
+        except (KeyError, ValueError, IndexError):
+            continue
+        name = stat_line[stat_line.find("(") + 1 : stat_line.rfind(")")][:16]
+        found[int(entry.name)] = proc(real=real, parent=parent, start=start, name=name)
+    mine = {os.getpid()}
+    grew = True
+    while grew:
+        grew = False
+        for pid, one in found.items():
+            if one.parent in mine and pid not in mine:
+                mine.add(pid)
+                grew = True
+    return {pid: found[pid] for pid in mine}
+
+
+def _waiting_program(path: Path, started: Path, go: Path, child: bool = False) -> Path:
+    """A program that says it started, then waits for `go`; with `child`,
+    it starts a child of its own that waits too."""
+    import sys
+
+    spawn = (
+        "import subprocess\n"
+        f"kid = subprocess.Popen([{sys.executable!r}, '-c', 'import pathlib, time\\n"
+        f"while not pathlib.Path({str(go)!r}).exists(): time.sleep(0.01)'])\n"
+        if child
+        else ""
+    )
+    path.write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, time\n"
+        f"{spawn}"
+        f"pathlib.Path({str(started)!r}).touch()\n"
+        f"while not pathlib.Path({str(go)!r}).exists():\n"
+        "    time.sleep(0.01)\n" + ("kid.wait()\n" if child else "") + "print('services = {\\n}')\n"
+    )
+    path.chmod(0o755)
+    return path
+
+
+def _until(path: Path) -> None:
+    import time
+
+    deadline = time.monotonic() + 20
+    while not path.exists():
+        assert time.monotonic() < deadline, f"{path} never came"
+        time.sleep(0.01)
+
+
+def _own_scan():
+    """A scan of this process's descendants, for a user no process has, that
+    leaves every service the machine's."""
+    scan = probes().ProcessScan("MARK-none", frozenset({CALLGATE}), snapshot=_own_table)
+    scan.place_by(3_999_999)
+    scan.placing.service = lambda pid, start: True
+    return scan
+
+
+def test_ben_004_824_the_harness_services_question_is_its_own_tool_while_the_scan_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 8287611124, 1 and 4: a look forced between the start of the services
+    # question and its end places it as a tool and reports nothing.
+    import threading
+
+    started, go = tmp_path / "started", tmp_path / "go"
+    monkeypatch.setattr(
+        probes(), "LAUNCHCTL", str(_waiting_program(tmp_path / "launchctl", started, go))
+    )
+    scan = _own_scan()
+    asking = threading.Thread(target=scan._ask_list, args=(0,))
+    asking.start()
+    try:
+        _until(started)
+        scan.scan()
+    finally:
+        go.touch()
+        asking.join(timeout=60)
+    assert scan._found == {}, scan._found
+    assert scan.attempt_pids == set(), scan.attempt_pids
+    assert scan._lists[0][1] == {}
+
+
+def test_ben_004_824_a_program_the_harness_starts_unrecorded_is_reported(
+    tmp_path: Path,
+) -> None:
+    # 8287611124, 4: the same look without the record reports it; a child of
+    # the harness that is not a recorded tool is the attempt's.
+    import subprocess
+
+    started, go = tmp_path / "started", tmp_path / "go"
+    program = _waiting_program(tmp_path / "launchctl", started, go)
+    scan = _own_scan()
+    running = subprocess.Popen([str(program)], stdout=subprocess.DEVNULL)
+    try:
+        _until(started)
+        scan.scan()
+    finally:
+        go.touch()
+        running.wait(timeout=60)
+    assert running.pid in scan.attempt_pids
+    assert "is not callgate's (launchctl (from the process table))" in scan._found[running.pid]
+
+
+def test_ben_004_824_a_look_waits_for_the_harness_to_record_a_tool_it_starts(
+    tmp_path: Path,
+) -> None:
+    # 8287611124, 1: no look between a tool's start and its record.
+    import threading
+    import time
+
+    started, go = tmp_path / "started", tmp_path / "go"
+    program = _waiting_program(tmp_path / "tool", started, go)
+    scan = _own_scan()
+    record = scan._record_tool
+    looked: list[bool] = []
+
+    def record_after_a_look_tries(pid: int) -> None:
+        look = threading.Thread(target=lambda: (scan.scan(), looked.append(True)))
+        look.start()
+        time.sleep(0.3)
+        looked.append(look.is_alive())  # the look waits for the record
+        record(pid)
+        threading.Thread(target=look.join).start()
+
+    scan._record_tool = record_after_a_look_tries
+    running = threading.Thread(target=scan.run_tool, args=([str(program)],), kwargs={"timeout": 60})
+    running.start()
+    try:
+        _until(started)
+        deadline = time.monotonic() + 20
+        while len(looked) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+    finally:
+        go.touch()
+        running.join(timeout=60)
+    assert looked[:2] == [True, True], looked
+    assert scan._found == {} and scan.attempt_pids == set(), (scan._found, scan.attempt_pids)
+
+
+def test_ben_004_824_what_a_tool_of_the_harness_starts_is_still_unplaced(tmp_path: Path) -> None:
+    # 8287611124, 4: a recorded tool is the harness's, and what it starts is
+    # no one's.
+    import threading
+
+    started, go = tmp_path / "started", tmp_path / "go"
+    program = _waiting_program(tmp_path / "tool", started, go, child=True)
+    scan = _own_scan()
+    running = threading.Thread(target=scan.run_tool, args=([str(program)],), kwargs={"timeout": 60})
+    running.start()
+    try:
+        _until(started)
+        scan.scan()
+    finally:
+        go.touch()
+        running.join(timeout=60)
+    assert scan._found == {}, scan._found
+    (line,) = scan.unplaced.values()
+    assert "unplaced: one of the harness's tools started it;" in line, line
