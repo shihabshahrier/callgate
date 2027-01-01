@@ -359,8 +359,38 @@ const JOURNAL_KEYS: &[&str] = &[
 /// Bounds of `[journal] queue_capacity`, in records (data.md, "Journal").
 const QUEUE_CAPACITY_RANGE: (i64, i64) = (100, 1_000_000);
 const TELEMETRY_KEYS: &[&str] = &["otlp_endpoint", "headers"];
-/// `[servers]`: the allow and deny lists (CON-006).
-const SERVERS_KEYS: &[&str] = &["allow", "deny"];
+/// `[servers]`: the allow and deny lists (CON-006), and when the servers
+/// begin to load (CON-001).
+const SERVERS_KEYS: &[&str] = &["allow", "deny", "load"];
+
+/// `[servers] load` (CON-001, #485): when `serve` begins to start and list
+/// its servers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ServerLoad {
+    /// As `serve` starts, all at once, in the background (the default).
+    #[default]
+    Start,
+    /// At the first call that needs a server's tools, as before #485.
+    FirstUse,
+}
+
+impl ServerLoad {
+    /// Every value, as `[servers] load` names them.
+    pub const ALL: &[ServerLoad] = &[ServerLoad::Start, ServerLoad::FirstUse];
+
+    /// `start` or `first_use`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ServerLoad::Start => "start",
+            ServerLoad::FirstUse => "first_use",
+        }
+    }
+
+    /// The value `name` names, if any.
+    pub fn parse(name: &str) -> Option<ServerLoad> {
+        Self::ALL.iter().copied().find(|load| load.as_str() == name)
+    }
+}
 /// The kinds of a `[servers]` entry; each entry has exactly one.
 const SERVER_ENTRY_KINDS: &[&str] = &["name", "command", "url"];
 
@@ -918,6 +948,8 @@ pub struct Loaded {
     pub telemetry: Option<TelemetrySettings>,
     /// `[servers]`: which servers may start (CON-006).
     pub server_lists: std::sync::Arc<callgate_mcp::ServerLists>,
+    /// `[servers] load`: when `serve` begins to load its servers (CON-001).
+    pub server_load: ServerLoad,
     /// `[expose] code_only`, `direct_only` and `direct` (EXP-004).
     pub calling_modes: crate::calling::CallingModes,
     /// `[approvals]` (APP-005).
@@ -1259,6 +1291,10 @@ pub fn effective(loaded: &Loaded) -> BTreeMap<String, String> {
         map.insert("servers.allow".into(), entries(allow));
     }
     map.insert("servers.deny".into(), entries(loaded.server_lists.deny()));
+    map.insert(
+        "servers.load".into(),
+        toml_text(loaded.server_load.as_str()),
+    );
     map.insert("secrets.backend".into(), toml_text(&loaded.secrets.backend));
     if let Some(file) = &loaded.secrets.file {
         map.insert(
@@ -1627,6 +1663,12 @@ pub fn load_with(
             .unwrap_or(Path::new(""))
             .join(callgate_catalog::lock::LOCK_FILE),
         server_lists: std::sync::Arc::new(server_lists(root)),
+        server_load: root
+            .get("servers")
+            .and_then(|v| v.get_ref().as_table())
+            .and_then(|t| text(t, "load"))
+            .and_then(|name| ServerLoad::parse(&name))
+            .unwrap_or_default(),
         warnings: summary.warnings,
         included: summary.included,
         path: main.to_path_buf(),
@@ -2238,6 +2280,21 @@ impl Checker {
             }
             if !misplaced {
                 self.unknown_keys(table, "in [servers]", SERVERS_KEYS);
+            }
+            if let Some(v) = table.get("load")
+                && let Some(text) = self.string(v, "`load` in [servers]")
+                && ServerLoad::parse(text).is_none()
+            {
+                let names: Vec<&str> = ServerLoad::ALL.iter().map(|l| l.as_str()).collect();
+                self.error(
+                    Some(v.span()),
+                    format!("unknown load `{text}` in [servers]"),
+                    Some(format!(
+                        "`load` is {}: `start` starts and lists every server once `serve`'s \
+                         start is done, `first_use` only when a call first needs it",
+                        either(&names)
+                    )),
+                );
             }
             let allow = table
                 .get("allow")
