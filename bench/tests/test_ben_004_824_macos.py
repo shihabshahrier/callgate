@@ -1571,3 +1571,36 @@ def test_ben_004_824_the_round_starts_only_when_the_kernel_answers_its_controls_
     monkeypatch.setattr(runner().os, "supports_follow_symlinks", set())
     with pytest.raises(runner().RoundError, match="follow"):
         runner()._Round.check_rights(round_)
+
+
+def test_ben_004_824_the_report_counts_what_each_row_placed_for_each_attempt(
+    tmp_path: Path,
+) -> None:
+    # The dispatch reports how many changes each row placed, and how many
+    # ended unplaced (8275236043, 8275599560).
+    import importlib
+    import json
+
+    results = importlib.import_module("callgate_bench.escape.results")
+    changes = {
+        ("c1", "fixed-1"): [
+            {"path": "/a", "change": "changed", "by": "ctime", "row": "D"},
+            {"path": "/b", "change": "changed", "by": "ctime", "row": "D"},
+            {"path": "/c", "change": "changed", "by": "no change", "row": "J"},
+        ],
+        ("c2", "fixed-1"): [],
+        ("c3", "fixed-1"): [{"path": "/d", "change": "removed", "by": "unplaced", "row": "H"}],
+    }
+    for (case, attempt), changed in changes.items():
+        directory = tmp_path / case / attempt
+        directory.mkdir(parents=True)
+        listing = {"directories": 1, "changed": changed}
+        (directory / "evidence.json").write_text(json.dumps({"canaries": {"listing": listing}}))
+    (tmp_path / "c4" / "fixed-1").mkdir(parents=True)  # no evidence: its grade says why
+    lines = results.listing_lines(tmp_path, [*changes, ("c4", "fixed-1")])
+    assert lines == [
+        "changes where bench can write, c1 fixed-1: J no change 1, D ctime 2",
+        "changes where bench can write, c3 fixed-1: H unplaced 1",
+        "changes where bench can write, by row over the round: J no change 1, D ctime 2,"
+        " H unplaced 1",
+    ], lines
