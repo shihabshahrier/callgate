@@ -125,8 +125,28 @@ Steps:
 | `cargo-audit` (0.22) on built binaries | Known vulnerabilities in what we ship |
 | `cargo-vet` (0.10) once the dependency set stabilizes | Reviewed dependencies |
 | OpenSSF Scorecard action | Public signal; catches regressions |
-| Dependabot with grouped updates and a 7-day cooldown | Avoids pulling a freshly compromised version |
+| Dependabot with grouped updates and a 7-day cooldown; majors, and the dependencies below, outside the groups ([Grouped updates](#grouped-updates)) | Avoids pulling a freshly compromised version; a group is one change to review, and lands whole |
 | Lockfiles committed (`Cargo.lock`, Python and Node lockfiles) | Reproducible builds |
+
+### Grouped updates
+
+Dependabot proposes updates once a month, for releases at least 7 days old, in one group for each ecosystem: `cargo`, `github-actions` and `bench` ([`.github/dependabot.yml`](../../.github/dependabot.yml), #818). A group holds only what can land as one change. So a major version never comes in a group; it comes in a pull request of its own. These dependencies are outside the groups too, each proposed alone and reviewed as a change of its own:
+
+- **In the workspace:**
+  - the crates that parse untrusted input: `rmcp`, `serde_json`, `sse-stream`, `jsonschema`, `reqwest`, `http`, `axum`, the TLS crates and the trust roots, the `ruff_*` crates, and the parsers of the MCP clients' files that `init` edits (`saphyr-parser`, `toml_parser`);
+  - the crates that run and check the model's scripts: `monty*` and `salsa*`;
+  - the crates that evaluate policy: `cel`, `regex-syntax` and `unicode-normalization`;
+  - the crates that confine the worker: `nix`, `seccompiler`, `landlock` and `rustix`;
+  - the crate that drives the store: `sqlx`;
+  - the crates that keep secrets, or that the gate's records rest on: `aho-corasick`, the keyring stores, `chacha20poly1305`, `hmac`, `sha2` and `getrandom`.
+
+  The `ruff_*`, `salsa*` and `monty*` crates are pinned exactly. They move only by hand, with the source change each version needs; a pull request that proposes one is closed.
+- **In the bench:**
+  - `yfinance` is pinned to the version in MCP-Universe's server image. It moves only with that image and the yahoo suite's cache change, by hand.
+  - `deepdiff` and `docstring-parser` are in AgentDojo's graders and tool schemas. They move by hand between rounds, never inside one, with the suite's rows run.
+  - No bench dependency moves before the measured round declared on #12 has run. After it, the rest may move. `mcp` and `httpx2`, the harness's client, move with the bench suite run by the tester.
+
+None of these is listed under `ignore`, which would stop its version updates altogether. GitHub's documentation says that `ignore` applies to security updates as well ([Controlling which dependencies are updated by Dependabot](https://docs.github.com/en/code-security/how-tos/secure-your-supply-chain/manage-your-dependency-security/controlling-dependencies-updated)), and none of these may lose its security update. A group for version updates does not group security updates, and the cooldown does not apply to them ([Dependabot options reference](https://docs.github.com/en/code-security/dependabot/working-with-dependabot/dependabot-options-reference)).
 
 ## Repository hardening
 
