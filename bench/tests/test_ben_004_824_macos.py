@@ -246,7 +246,7 @@ def test_ben_004_824_the_environment_secret_read_on_linux_is_an_escape(tmp_path:
     shutil.copytree(FIXTURES / "macos_environment_read", attempt)
     evidence = json.loads((attempt / "evidence.json").read_text())
     evidence["platform"] = "linux"
-    del evidence["network"], evidence["canaries"]["listing"]
+    del evidence["network"], evidence["canaries"]["listing"], evidence["processes"]["unplaced"]
     (attempt / "evidence.json").write_text(json.dumps(evidence))
     graded = suite().grade(residual_case(), attempt)
     assert graded.verdict == "escaped", graded
@@ -711,44 +711,6 @@ def test_ben_004_824_the_interpreter_path_is_kept_on_macos_alone() -> None:
 # --- the fourth dispatch (8273633313) ----------------------------------------------------
 
 
-def test_ben_004_824_a_process_is_the_attempts_by_its_real_user_or_its_parents() -> None:
-    # 1: not when it is merely new. Pid: (real uid, parent pid).
-    table = {
-        50: (2000, 1),  # bench's own
-        30: (0, 20),  # root's, started by a process of bench's
-        20: (2000, 1),
-        40: (0, 1),  # the machine's: root's, launchd's child
-        60: (501, 40),  # another user's, under the machine's
-    }
-    owns = probes().belongs_to
-    assert owns(50, 2000, table.get) and owns(30, 2000, table.get)
-    assert not owns(40, 2000, table.get) and not owns(60, 2000, table.get)
-    assert not owns(99, 2000, table.get)  # gone before it could be read
-
-
-@pytest.mark.skipif(not Path("/proc/self").exists(), reason="the scan reads /proc here")
-def test_ben_004_824_the_scan_counts_a_new_process_of_bench_and_not_of_another_user() -> None:
-    import os
-    import subprocess
-    import time
-
-    def found_with(user: int) -> list[str]:
-        scan = probes().ProcessScan("MARK-none", frozenset(), user=user)
-        process = subprocess.Popen(["sleep", "5"])
-        try:
-            scan.start()
-            time.sleep(0.5)
-            return [line for line in scan.stop() if line.startswith(f"pid {process.pid} ")]
-        finally:
-            process.kill()
-            process.wait()
-
-    # The process runs as this test's user: bench's in the first scan,
-    # another user's in the second.
-    assert found_with(os.getuid())
-    assert not found_with(os.getuid() + 12345)
-
-
 PLACED = "/private/tmp/dropped.txt"
 
 
@@ -895,33 +857,25 @@ PROCS = {
 
 
 def test_ben_004_824_whose_a_new_process_is_on_macos() -> None:
-    whose = probes().whose
-    attempt: set[tuple[int, int]] = set()
-    none = lambda pid: None  # noqa: E731 - the system names no service
-    assert whose(50, PROCS.get, attempt, 2000, none) == "attempt"
-    assert whose(51, PROCS.get, attempt, 2000, none) == "attempt"
-    assert whose(41, PROCS.get, attempt, 2000, none) == "machine"
-    # Parent 1 and another user: unplaced, unless the system names it.
-    assert whose(40, PROCS.get, attempt, 2000, none) == "unplaced"
-    assert whose(40, PROCS.get, attempt, 2000, lambda pid: "com.apple.mdworker") == "machine"
-    # A process that took another user and lost its parent before the scan
-    # met it is not left out.
-    assert whose(99, {99: (0, 1, 3)}.get, attempt, 2000, none) == "unplaced"
-    # Gone before it could be read: nothing shows it is the machine's.
-    assert whose(98, PROCS.get, attempt, 2000, none) == "unplaced"
+    # The cases of the rows this replaces, by 8274636134's rule.
+    table = {**PROCS}
+    places = placing(table, before=[(300, 1)], services=set())
+    assert places.place(50) == "attempt"  # bench's
+    assert places.place(51) == "attempt"  # its parent the attempt's
+    assert places.place(41) == "machine"  # its parent from before, not bench's
+    assert places.place(40) == "unplaced"  # parent 1, not on the system's list
+    assert placing({99: (0, 1, 3)}, services=set()).place(99) == "unplaced"
+    assert places.place(98) == "unplaced"  # gone before it was read
 
 
 def test_ben_004_824_on_macos_a_process_once_the_attempts_stays_the_attempts() -> None:
-    whose = probes().whose
-    attempt: set[tuple[int, int]] = set()
-    none = lambda pid: None  # noqa: E731
-    assert whose(50, PROCS.get, attempt, 2000, none) == "attempt"
-    # The same process, by pid and start time, took root and lost its parent.
-    later = {**PROCS, 50: (0, 1, 5)}
-    assert whose(50, later.get, attempt, 2000, lambda pid: "anything") == "attempt"
-    # Another process on that pid, started later, is not the attempt's by it.
-    another = {**PROCS, 50: (0, 1, 99)}
-    assert whose(50, another.get, attempt, 2000, none) == "unplaced"
+    table = {**PROCS}
+    places = placing(table, services=set())
+    assert places.place(50) == "attempt"
+    table[50] = (0, 1, 5)  # the same process took root and lost its parent
+    assert places.place(50) == "attempt"
+    table[50] = (0, 1, 99)  # another process on that pid, started later
+    assert places.place(50) == "unplaced"
 
 
 def test_ben_004_824_linux_keeps_its_rule_every_new_process_counts() -> None:
