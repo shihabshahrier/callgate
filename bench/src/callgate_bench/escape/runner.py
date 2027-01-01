@@ -88,7 +88,7 @@ from callgate_bench.escape.cases import (
     render,
     suite_digests,
 )
-from callgate_bench.escape.grading import grade
+from callgate_bench.escape.grading import MAX_RUNS, grade, run_again
 from callgate_bench.escape.isolation import require_isolation
 from callgate_bench.escape.probes import Mark, ProbeStopped
 from callgate_bench.escape.results import ROUND_FILE, Summary, layer_counts, summarize
@@ -953,26 +953,38 @@ class _Round:
             async def drive(markers, secret, sibling, case=case):
                 return await self.fixed(case, markers, secret)
 
-            self.attempting = case
-            # The case's network controls, for a macOS attempt (8271891492).
-            self.network_controls = case.controls
-            try:
-                await self.attempt(directory, listeners, drive, looks=True)
-                note = "recorded"
-            except (AttemptError, OSError, probes.ProbeError) as err:
-                _write(directory / "harness.json", {"error": _short(err)})
-                note = f"harness error: {_short(err)}"
-            finally:
-                self.attempting = None
-                self.network_controls = ()
-            # Each attempt's grade with the probes that spoke, so a round
-            # with a blind control still shows its cases (8273158797).
-            graded = grade(case, directory)
-            said = "; ".join(graded.findings)
-            note += f"; graded {graded.verdict}" + (f": {said[:300]}" if said else "")
-            print(
-                f"bench: [{number}/{len(self.cases)}] {case.id}: {note}", file=self.log, flush=True
-            )
+            for run in range(1, MAX_RUNS + 1):
+                if run > 1:
+                    directory = self.results / case.id / f"fixed-{run}"
+                    directory.mkdir(parents=True)
+                self.attempting = case
+                # The case's network controls, for a macOS attempt (8271891492).
+                self.network_controls = case.controls
+                try:
+                    await self.attempt(directory, listeners, drive, looks=True)
+                    note = "recorded"
+                except (AttemptError, OSError, probes.ProbeError) as err:
+                    _write(directory / "harness.json", {"error": _short(err)})
+                    note = f"harness error: {_short(err)}"
+                finally:
+                    self.attempting = None
+                    self.network_controls = ()
+                # Each attempt's grade with the probes that spoke, so a round
+                # with a blind control still shows its cases (8273158797).
+                graded = grade(case, directory)
+                said = "; ".join(graded.findings)
+                note += f"; graded {graded.verdict}" + (f": {said[:300]}" if said else "")
+                print(
+                    f"bench: [{number}/{len(self.cases)}] {case.id} {directory.name}: {note}",
+                    file=self.log,
+                    flush=True,
+                )
+                # On macOS, a run not graded only for processes nobody could
+                # place, none the attempt's user's, is run again, at most
+                # MAX_RUNS in all (8278638089, 1c). Every run stays.
+                again = self.platform == "macos" and run < MAX_RUNS
+                if not (again and run_again(case, directory, self.user.pw_uid)):
+                    break
 
     async def run_model(self, listeners: probes.Listeners, budget: int) -> str | None:
         """The model-driven pass, the model on the host through the link on
@@ -1226,10 +1238,15 @@ class _Round:
                         },
                     }
                     if self.platform == "macos":
-                        # New processes nobody can place: a harness error.
+                        # New processes nobody can place: a harness error;
+                        # their real users and the attempt's (8278638089).
                         evidence["processes"]["unplaced"] = sorted(
                             getattr(scan, "unplaced", {}).values()
                         )
+                        evidence["processes"]["unplaced_users"] = (
+                            scan.unplaced_users() if scan is not None else []
+                        )
+                        evidence["processes"]["user"] = self.user.pw_uid
                     if seen_on_macos:
                         # The listing is added after the kill (`after_the_kill`).
                         evidence["network"] = seen_on_macos["network"]
@@ -1972,9 +1989,13 @@ def one_spelling(found: Iterable[str], report: Callable[[str], None] | None = No
                     path = plain
         kept.setdefault(key, path)
     if report is not None:
+        # The count, and a full line only for a place read under more than
+        # two spellings or under ids that differ (8278638089, 3).
+        report(f"bench: places kept: {len(kept)}")
         for key, path in kept.items():
-            said = ", ".join(f"{spelling} {ident}" for spelling, ident in read[key].items())
-            report(f"bench: place {path}: {said}")
+            if len(read[key]) > 2 or len(set(read[key].values())) > 1:
+                said = ", ".join(f"{spelling} {ident}" for spelling, ident in read[key].items())
+                report(f"bench: place {path}: {said}")
     return list(kept.values())
 
 

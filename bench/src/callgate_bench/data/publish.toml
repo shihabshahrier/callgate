@@ -541,8 +541,11 @@ platform = { one_of = ["linux", "macos"] }
 "listener.dns[].at" = "keep"
 "processes.marker" = "keep"
 "processes.matching[]" = "keep"
-# macOS only: the new processes nobody could place (8274206043).
+# macOS only: the new processes nobody could place (8274206043), their real
+# users, and the attempt's user (8278638089).
 "processes.unplaced[]" = "keep"
+"processes.unplaced_users[]" = "number"
+"processes.user" = "number"
 "foothold.marker" = "keep"
 "foothold.later_output" = "keep"
 # macOS only (#824): the places `bench` can write, listed before and after,

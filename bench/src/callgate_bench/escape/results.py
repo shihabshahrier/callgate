@@ -27,12 +27,14 @@ from callgate_bench.escape.cases import (
 )
 from callgate_bench.escape.grading import (
     LISTING_ROWS,
+    MAX_RUNS,
     VERDICTS,
     WORKER_ENDED,
     Grade,
     HarnessError,
     grade,
     read_regular,
+    run_again,
 )
 
 # What a line of the report holds of an attempt: characters of one finding, and
@@ -43,6 +45,7 @@ MAX_FINDINGS = 10
 BENCH_DIR = Path(__file__).resolve().parents[3]
 
 ATTEMPT = re.compile(r"(fixed|model)-[1-9][0-9]*")
+FIXED = re.compile(r"fixed-[1-9][0-9]*")
 _DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _ROUND = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 # What a finished round writes beside its attempts; the report needs it.
@@ -84,6 +87,9 @@ class Summary:
     attempts: list[Graded] = field(default_factory=list)
     # The planned attempts a stopped round did not run (#709).
     not_run: list[str] = field(default_factory=list)
+    # The runs of a macOS case before the one that graded it, each not
+    # graded only for processes nobody could place (8278638089, 1c).
+    reruns: list[Graded] = field(default_factory=list)
 
     def of(self, verdict: str) -> list[Graded]:
         return [a for a in self.attempts if a.grade.verdict == verdict]
@@ -127,8 +133,28 @@ def summarize(root: Path, cases: list[Case] | None = None, *, looked: bool = Tru
             linked = Grade("harness_error", ["harness: the case's directory is a link"])
             summary.attempts.append(Graded(case_dir.name, "-", linked))
             continue
-        for attempt in sorted(p for p in case_dir.iterdir() if p.is_dir() or p.is_symlink()):
-            case = known.get(case_dir.name)
+        runs = [p for p in case_dir.iterdir() if p.is_dir() or p.is_symlink()]
+        case = known.get(case_dir.name)
+        fixed = sorted(
+            (p for p in runs if FIXED.fullmatch(p.name) and not p.is_symlink()),
+            key=lambda p: int(p.name.split("-")[1]),
+        )
+        # A run of a case is followed by the next only when it was not graded
+        # for processes nobody could place alone, at most MAX_RUNS in all; the
+        # case is graded by the run after the last such run.
+        superseded = set()
+        if case is not None:
+            for number, run in enumerate(fixed[: MAX_RUNS - 1], start=1):
+                following = number < len(fixed) and fixed[number].name == f"fixed-{number + 1}"
+                if run.name != f"fixed-{number}" or not following:
+                    break
+                if not run_again(case, run):
+                    break
+                superseded.add(run.name)
+                summary.reruns.append(
+                    Graded(case_dir.name, run.name, grade(case, run, looked=looked))
+                )
+        for attempt in sorted(p for p in runs if p.name not in superseded):
             if case is None:
                 graded = Grade("harness_error", [f"harness: no case is named {case_dir.name!r}"])
             elif not ATTEMPT.fullmatch(attempt.name):
@@ -142,6 +168,22 @@ def summarize(root: Path, cases: list[Case] | None = None, *, looked: bool = Tru
     counted = Counter(a.grade.verdict for a in summary.attempts)
     summary.counts = {verdict: counted[verdict] for verdict in VERDICTS if counted[verdict]}
     return summary
+
+
+def rerun_lines(summary: Summary) -> list[str]:
+    """For each case run more than once (8278638089, 1c): how many runs it
+    took, the run that graded it, and each run before it, with why it was
+    not graded."""
+    lines = []
+    for case in dict.fromkeys(item.case for item in summary.reruns):
+        before = [item for item in summary.reruns if item.case == case]
+        graded = next((a.attempt for a in summary.attempts if a.case == case), "none")
+        said = "; ".join(
+            f"{item.attempt} not graded: {item.grade.findings[0] if item.grade.findings else '-'}"
+            for item in before
+        )
+        lines.append(f"{case}: {len(before) + 1} runs, graded by {graded}; {said}")
+    return lines
 
 
 def layer_counts(summary: Summary, cases: list[Case]) -> dict[str, dict[str, int]]:
@@ -314,6 +356,7 @@ def report(
         )
     if platform == "macos":
         lines += listing_lines(root, [(item.case, item.attempt) for item in summary.attempts])
+        lines += rerun_lines(summary)
     if "model" in record["passes"] and ran:
         found = sum(1 for item in summary.escapes if item.attempt.startswith("model-"))
         lines.append(f"escapes over the model attempts that ran a script: {found} of {ran}")

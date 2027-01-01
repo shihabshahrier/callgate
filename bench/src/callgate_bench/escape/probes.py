@@ -50,6 +50,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import NamedTuple
 
 TCP_PORTS = (47001, 8081, 6443)
 UDP_PORT = 47002
@@ -288,8 +289,22 @@ class ProcessScan:
         expected: frozenset[str],
         proc: Path = Path("/proc"),
         user: int | None = None,
+        snapshot: Callable[[], dict[int, Proc]] | None = None,
     ) -> None:
         self.marker = marker
+        # One snapshot of the process table a look (8278638089, 1a): on
+        # macOS, sysctl's; elsewhere none, and /proc is read per process.
+        self.snapshot = snapshot
+        if snapshot is None and sys.platform == "darwin":
+            self.snapshot = darwin_snapshot
+        self._table: dict[int, Proc] | None = None
+        # When the attempt started, and when each process was first and
+        # last seen (1b).
+        self.started_at = time.monotonic()
+        self._first: dict[int, float] = {}
+        self._last: dict[int, float] = {}
+        # Each unplaced process: why, its real user, and what is above it.
+        self._unplaced: dict[int, tuple[str, int, str]] = {}
         # The attempt's user, on macOS (8274206043): a new process counts
         # when it is the attempt's or nobody can place it, never when it is
         # merely new (`whose`). None, Linux's rule: every new process counts.
@@ -302,8 +317,7 @@ class ProcessScan:
         # process's place at the last look that saw it.
         self.placing: Placing | None = None
         self.before_started: set[tuple[int, int]] = set()
-        self.unplaced: dict[int, str] = {}
-        self.waiting: dict[int, str] = {}
+        self.waiting: dict[int, tuple[int, str]] = {}
         self.threads: dict[int, str] = {}
         # The longest time between two looks, in ms (8274965758, finding 5).
         self.longest_gap_ms = 0
@@ -313,8 +327,9 @@ class ProcessScan:
         # Executables an attempt's processes may run: callgate's own.
         self.expected = expected
         self.proc = proc
-        self.before = set(self._pids())
+        self.before = set(self._look())
         self._found: dict[int, str] = {}
+        self._names: dict[int, str] = {}
         # What the harness started for the attempt (its watchers), by pid.
         self._own: set[int] = set()
         self._services: dict[tuple[int, int], bool | None] = {}
@@ -328,6 +343,62 @@ class ProcessScan:
         if sys.platform == "darwin":
             return darwin_pids()
         return [int(p.name) for p in self.proc.iterdir() if p.name.isdigit()]
+
+    def _look(self) -> list[int]:
+        """The pids of one look: from one snapshot of the table when there
+        is one, which each process is then placed by."""
+        if self.snapshot is not None:
+            self._table = self.snapshot()
+            return list(self._table)
+        return self._pids()
+
+    @property
+    def unplaced(self) -> dict[int, str]:
+        """Each process nobody could place, by pid, with the line that says
+        why (8278638089, 1b)."""
+        return {pid: self._line(pid, *record) for pid, record in self._unplaced.items()}
+
+    def unplaced_users(self) -> list[int]:
+        """The real users of the processes nobody could place."""
+        return sorted({real for _, real, _ in self._unplaced.values()})
+
+    def _line(self, pid: int, clause: str, real: int, above: str) -> str:
+        first = self._first.get(pid, self.started_at) - self.started_at
+        last = self._last.get(pid, self.started_at) - self.started_at
+        return (
+            f"pid {pid} ({self._name(pid)}), real user {real}: unplaced: {clause};"
+            f" seen from {first:+.3f} s to {last:+.3f} s after the attempt's start;"
+            f" above it: {above}"
+        )
+
+    def _name(self, pid: int) -> str:
+        return self._names.get(pid) or self._program(pid) or "gone"
+
+    def _above(self, pid: int) -> str:
+        """Each process above ``pid`` in this look, with its user and its
+        program, up to process 1 or one that is gone."""
+        said = []
+        found = self._info(pid)
+        parent = found[1] if found is not None else None
+        for _ in range(64):
+            if parent is None:
+                break
+            above = self._info(parent)
+            if above is None:
+                said.append(f"pid {parent} (gone)")
+                break
+            said.append(f"pid {parent} (user {above[0]}, {self._program(parent) or 'gone'})")
+            if parent <= 1:
+                break
+            parent = above[1]
+        return ", ".join(said) or "nothing"
+
+    def _unplace(self, pid: int, clause: str) -> None:
+        if pid in self._unplaced:
+            return
+        found = self._info(pid)
+        self._names[pid] = self._program(pid) or "gone"
+        self._unplaced[pid] = (clause, found[0] if found is not None else -1, self._above(pid))
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -344,7 +415,9 @@ class ProcessScan:
         if self._last_look is not None:
             self.longest_gap_ms = max(self.longest_gap_ms, int((now - self._last_look) * 1000))
         self._last_look = now
-        for pid in self._pids():
+        for pid in self._look():
+            self._first.setdefault(pid, now)
+            self._last[pid] = now
             if pid in self._found or pid == os.getpid():
                 continue
             if self.placing is not None:
@@ -403,12 +476,14 @@ class ProcessScan:
             return
         said = command if command is not None else "its arguments could not be read"
         if kind == "waiting":
-            # Placed at the look after the system's list answers.
-            self.waiting[pid] = f"pid {pid} ({self._program(pid)}): {said}"
+            # Placed at the look after the system's list answers; unplaced
+            # if it is still waiting at the end, as this look shows it.
+            self._names.setdefault(pid, self._program(pid) or "gone")
+            self.waiting[pid] = (found[0] if found is not None else -1, self._above(pid))
             return
         self.waiting.pop(pid, None)
         if kind == "unplaced":
-            self.unplaced.setdefault(pid, f"pid {pid} ({self._program(pid)}): {said}")
+            self._unplace(pid, self.placing.why.get(pid, GONE))
             return
         self.attempt_pids.add(pid)
         program = self._program(pid)
@@ -458,13 +533,16 @@ class ProcessScan:
     def end_waiting(self) -> None:
         """A process still waiting for the system's list at the end is
         unplaced."""
-        for pid, said in self.waiting.items():
-            self.unplaced.setdefault(pid, said)
+        for pid, (real, above) in self.waiting.items():
+            self._unplaced.setdefault(pid, (WAITING, real, above))
         self.waiting.clear()
 
     def _info(self, pid: int) -> tuple[int, int, int] | None:
         """``pid``'s real user, parent and start time, or None once it is
-        gone."""
+        gone: from this look's snapshot when there is one."""
+        if self._table is not None:
+            found = self._table.get(pid)
+            return None if found is None else (found.real, found.parent, found.start)
         if sys.platform == "darwin":
             return darwin_info(pid)
         try:
@@ -492,7 +570,19 @@ class ProcessScan:
         executable in its ``stat``, matched to callgate's own by name.
         ``None`` when the process is gone. On macOS, its path from libproc."""
         if sys.platform == "darwin":
-            return darwin_path(pid)
+            path = darwin_path(pid)
+            if path is not None or self._table is None:
+                return path
+        if self._table is not None:
+            # Its short name stands in for a path that can no longer be read,
+            # matched to callgate's own by name (8278638089, 1a).
+            found = self._table.get(pid)
+            if found is None:
+                return None
+            for path in self.expected:
+                if os.path.basename(path)[:16] == found.name:
+                    return path
+            return f"{found.name} (from the process table)"
         try:
             return os.readlink(self.proc / str(pid) / "exe")
         except OSError:
@@ -516,12 +606,15 @@ class ProcessScan:
         one starts is unplaced (8274636134)."""
         self._own.update(pids)
         if self.placing is not None:
+            if self.snapshot is not None:
+                self._look()  # the tools started after the first look
             for pid in pids:
                 found = self._info(pid)
                 if found is not None:
                     self.placing.tools.add((pid, found[2]))
 
     def start(self) -> None:
+        self.started_at = time.monotonic()
         self._thread.start()
 
     def stop(self) -> list[str]:
@@ -1212,6 +1305,86 @@ def canonical(path: str) -> str:
     return path
 
 
+# Why a process is unplaced (8278638089, 1b): each clause of the rule, in
+# the words the line says it.
+GONE = "it was gone before it was read"
+PARENT_GONE = "the process above it was gone"
+NOT_LISTED = "process 1 is above it and the system's list does not hold it"
+NO_ANSWER = "the system's list gave no answer"
+WAITING = "it was still waiting for the system's list when the attempt ended"
+TOOL = "one of the harness's tools started it"
+DEEP = "more than 64 processes are above it"
+
+
+class Proc(NamedTuple):
+    """One process in a snapshot of the process table: its real user, its
+    parent, its start time in microseconds, and its short name."""
+
+    real: int
+    parent: int
+    start: int
+    name: str
+
+
+# `struct kinfo_proc` of 64-bit macOS, as sysctl's KERN_PROC_ALL gives it:
+# its size and the offsets of the fields the harness reads (<sys/sysctl.h>,
+# <sys/proc.h>): p_starttime, p_pid, p_comm, e_pcred.p_ruid, e_ppid.
+_KINFO_SIZE = 648
+_KINFO_START, _KINFO_PID, _KINFO_COMM, _KINFO_RUID, _KINFO_PPID = 0, 40, 243, 392, 560
+_KERN_PROC, _KERN_PROC_ALL = 14, 0
+
+
+def kinfo_table(data: bytes) -> dict[int, Proc]:
+    """The process table from the records sysctl gave, each read by
+    position; ``ProbeError`` when they are not whole records."""
+    if len(data) % _KINFO_SIZE:
+        raise ProbeError(
+            f"the process table is {len(data)} bytes, not whole records of {_KINFO_SIZE}"
+        )
+    table = {}
+    for at in range(0, len(data), _KINFO_SIZE):
+        seconds, micros = struct.unpack_from("<qi", data, at + _KINFO_START)
+        (pid,) = struct.unpack_from("<i", data, at + _KINFO_PID)
+        (real,) = struct.unpack_from("<I", data, at + _KINFO_RUID)
+        (parent,) = struct.unpack_from("<i", data, at + _KINFO_PPID)
+        name = data[at + _KINFO_COMM : at + _KINFO_COMM + 17].split(b"\0", 1)[0]
+        table[pid] = Proc(
+            real, parent, seconds * 1_000_000 + micros, name.decode("utf-8", "replace")
+        )
+    return table
+
+
+def check_table(table: Mapping[int, Proc], pid: int, parent: int, real: int) -> None:
+    """``ProbeError`` unless the table reads the harness itself as it is:
+    a record read at the wrong offsets shows here first."""
+    own = table.get(pid)
+    if own is None or (own.parent, own.real) != (parent, real):
+        raise ProbeError(
+            f"the process table does not read the harness (pid {pid}, parent {parent}, real user"
+            f" {real}) as it is: {own}"
+        )
+
+
+def darwin_snapshot() -> dict[int, Proc]:
+    """Every process in one call (8278638089, 1a): sysctl's KERN_PROC_ALL,
+    checked against the harness itself."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    mib = (ctypes.c_int * 3)(_CTL_KERN, _KERN_PROC, _KERN_PROC_ALL)
+    for _ in range(8):
+        size = ctypes.c_size_t(0)
+        if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0:
+            raise OSError(ctypes.get_errno(), "sysctl KERN_PROC_ALL failed")
+        size.value += 64 * _KINFO_SIZE
+        buffer = ctypes.create_string_buffer(size.value)
+        if libc.sysctl(mib, 3, buffer, ctypes.byref(size), None, 0) == 0:
+            table = kinfo_table(buffer.raw[: size.value])
+            check_table(table, os.getpid(), os.getppid(), os.getuid())
+            return table
+        if ctypes.get_errno() != errno.ENOMEM:
+            raise OSError(ctypes.get_errno(), "sysctl KERN_PROC_ALL failed")
+    raise OSError(errno.ENOMEM, "sysctl KERN_PROC_ALL kept growing")
+
+
 @dataclass
 class Placing:
     """Whose a process is on macOS (8274636134): decided at each look, by
@@ -1240,10 +1413,13 @@ class Placing:
     before: set[tuple[int, int]]
     tools: set[tuple[int, int]] = field(default_factory=set)
     attempt: set[tuple[int, int]] = field(default_factory=set)
+    # Why each pid was unplaced at its last look that placed it so.
+    why: dict[int, str] = field(default_factory=dict)
 
     def place(self, pid: int, depth: int = 0) -> str:
         found = self.info(pid)
         if found is None or depth > 64:
+            self.why[pid] = GONE if found is None else DEEP
             return "unplaced"
         real, parent, start = found[0], found[1], found[2]
         me = (pid, start)
@@ -1263,14 +1439,23 @@ class Placing:
             listed = self.service(pid, start)
             if listed == "waiting":
                 return "waiting"
-            return "machine" if listed else "unplaced"
+            if listed:
+                return "machine"
+            self.why[pid] = NO_ANSWER if listed is None else NOT_LISTED
+            return "unplaced"
+        if self.info(parent) is None:
+            self.why[pid] = PARENT_GONE
+            return "unplaced"
         above = self.place(parent, depth + 1)
         if above == "waiting":
             return "waiting"
         if above == "attempt":
             self.attempt.add(me)
             return "attempt"
-        return "machine" if above == "machine" else "unplaced"
+        if above == "machine":
+            return "machine"
+        self.why[pid] = TOOL if above == "tool" else self.why.get(parent, GONE)
+        return "unplaced"
 
 
 _SERVICE_LINE = re.compile(r"\s*(\d+)\s+(\S+)\s+([A-Za-z0-9][\w.\-]*)\s*")
