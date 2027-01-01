@@ -3221,10 +3221,9 @@ def _waiting_program(path: Path, started: Path, go: Path, child: bool = False) -
     it starts a child of its own that waits too."""
     import sys
 
+    waits = f"import pathlib, time\nwhile not pathlib.Path({str(go)!r}).exists(): time.sleep(0.01)"
     spawn = (
-        "import subprocess\n"
-        f"kid = subprocess.Popen([{sys.executable!r}, '-c', 'import pathlib, time\\n"
-        f"while not pathlib.Path({str(go)!r}).exists(): time.sleep(0.01)'])\n"
+        f"import subprocess\nkid = subprocess.Popen([{sys.executable!r}, '-c', {waits!r}])\n"
         if child
         else ""
     )
