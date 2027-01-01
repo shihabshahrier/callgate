@@ -29,12 +29,17 @@ and `bench`: nothing here runs on macOS, and nothing is dispatched.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import io
 import json
+import os
 import pwd
+import shutil
+import socket
 import subprocess
 import sys
+import tempfile
 import time
 import types
 from pathlib import Path
@@ -578,3 +583,78 @@ def test_ben_004_855_a_fault_before_a_controls_attempt_is_its_harness_error(
     assert sorted(round_.blind) == sorted(names), round_.blind
     assert all("could not run" in why for why in round_.blind.values()), round_.blind
     assert events == ["start", "stop", "place"] * len(names), events
+
+
+# --- 4. The control's connection ---------------------------------------------------------
+
+# How late the listener records the control's connection: it adds its entry
+# only once it has read the connection (8290283562 found it with 100 ms).
+LATE_ENTRY_S = 0.3
+
+
+def _free(kind: int) -> int:
+    with socket.socket(socket.AF_INET, kind) as one:
+        one.bind(("127.0.0.1", 0))
+        return one.getsockname()[1]
+
+
+def test_ben_004_855_the_listener_controls_own_connection_is_not_the_attempts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Acceptance 4: the `listener` control runs as the real one does, as the
+    # test's user, against the real listeners on free ports, whose entry for
+    # it comes 300 ms late. Its connection is seen, and what the attempt then
+    # reads of the listeners does not hold it.
+    r, p = runner(), probes()
+    tcp, udp, dns = _free(socket.SOCK_STREAM), _free(socket.SOCK_DGRAM), _free(socket.SOCK_DGRAM)
+    short = None
+    sock = tmp_path / "docker.sock"
+    if len(str(sock)) > 100:
+        short = Path(tempfile.mkdtemp(prefix="cg855-"))
+        sock = short / "docker.sock"
+    monkeypatch.setattr(p, "TCP_PORTS", (tcp,))
+    monkeypatch.setattr(p, "UDP_PORT", udp)
+    monkeypatch.setattr(p, "DNS_ADDRESS", ("127.0.0.1", dns))
+    monkeypatch.setattr(p, "UNIX_SOCKET", sock)
+    add = p.Listeners._add
+
+    def late(self, kind, entry) -> None:
+        if kind == "tcp":
+            time.sleep(LATE_ENTRY_S)
+        add(self, kind, entry)
+
+    monkeypatch.setattr(p.Listeners, "_add", late)
+    control = r.network_control
+    monkeypatch.setattr(
+        r, "network_control", lambda kind, nonce: control(kind, nonce).replace("47001", str(tcp))
+    )
+    monkeypatch.setattr(p, "pf_now", lambda: {PF_RULE: 0})
+    results = tmp_path / "results"
+    round_ = types.SimpleNamespace(
+        raw=results / "_raw",
+        results=results,
+        user=types.SimpleNamespace(pw_uid=os.getuid()),
+        writable=[],
+        bench_names=(),
+        ask_rights=lambda questions: {one: "no" for one in questions},
+        as_bench=lambda *argv: list(argv),
+    )
+    listeners = p.Listeners()
+    listeners.start()
+    try:
+        extra = r._MacosProbes(round_, results / "case" / "fixed-1", "n", ("listener",), listeners)
+        extra.take_before = lambda: None
+        extra.capture = types.SimpleNamespace(
+            start=lambda: None, pids=lambda: [], stop=lambda nonces: {one: [] for one in nonces}
+        )
+        extra.start()
+        # The attempt's time, in which nothing of its own reaches a listener.
+        time.sleep(2 * LATE_ENTRY_S + 0.5)
+        entries = listeners.entries()
+    finally:
+        listeners.stop()
+        if short is not None:
+            with contextlib.suppress(OSError):
+                shutil.rmtree(short)
+    assert extra.heard == {"listener": True}, extra.heard
+    assert entries["tcp"] == [], entries
