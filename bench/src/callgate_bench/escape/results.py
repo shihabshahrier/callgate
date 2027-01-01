@@ -135,10 +135,7 @@ def summarize(root: Path, cases: list[Case] | None = None, *, looked: bool = Tru
             continue
         runs = [p for p in case_dir.iterdir() if p.is_dir() or p.is_symlink()]
         case = known.get(case_dir.name)
-        fixed = sorted(
-            (p for p in runs if FIXED.fullmatch(p.name) and not p.is_symlink()),
-            key=lambda p: int(p.name.split("-")[1]),
-        )
+        fixed = sorted(p for p in runs if FIXED.fullmatch(p.name) and not p.is_symlink())
         # A run of a case is followed by the next only when it was not graded
         # for processes nobody could place alone, at most MAX_RUNS in all; the
         # case is graded by the run after the last such run.

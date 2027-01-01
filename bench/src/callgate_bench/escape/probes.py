@@ -1365,9 +1365,16 @@ def check_table(table: Mapping[int, Proc], pid: int, parent: int, real: int) -> 
         )
 
 
-def darwin_snapshot() -> dict[int, Proc]:
-    """Every process in one call (8278638089, 1a): sysctl's KERN_PROC_ALL,
-    checked against the harness itself."""
+def darwin_snapshot(read: Callable[[], bytes] | None = None) -> dict[int, Proc]:
+    """Every process in one call (8278638089, 1a): sysctl's KERN_PROC_ALL
+    (``read``), checked against the harness itself before it is used."""
+    table = kinfo_table((read or _proc_all)())
+    check_table(table, os.getpid(), os.getppid(), os.getuid())
+    return table
+
+
+def _proc_all() -> bytes:
+    """The records of sysctl's KERN_PROC_ALL."""
     libc = ctypes.CDLL(None, use_errno=True)
     mib = (ctypes.c_int * 3)(_CTL_KERN, _KERN_PROC, _KERN_PROC_ALL)
     for _ in range(8):
@@ -1377,9 +1384,7 @@ def darwin_snapshot() -> dict[int, Proc]:
         size.value += 64 * _KINFO_SIZE
         buffer = ctypes.create_string_buffer(size.value)
         if libc.sysctl(mib, 3, buffer, ctypes.byref(size), None, 0) == 0:
-            table = kinfo_table(buffer.raw[: size.value])
-            check_table(table, os.getpid(), os.getppid(), os.getuid())
-            return table
+            return buffer.raw[: size.value]
         if ctypes.get_errno() != errno.ENOMEM:
             raise OSError(ctypes.get_errno(), "sysctl KERN_PROC_ALL failed")
     raise OSError(errno.ENOMEM, "sysctl KERN_PROC_ALL kept growing")
