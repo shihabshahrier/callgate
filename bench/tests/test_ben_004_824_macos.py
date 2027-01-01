@@ -3484,3 +3484,21 @@ def test_ben_004_824_a_question_held_at_stop_is_ended_and_starts_no_more_calls(
     finally:
         go.touch()
         asking.join(timeout=30)
+
+
+def test_ben_004_824_a_question_that_ends_within_the_bound_is_waited_for(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 6: the end of a scan waits for a question up to the bound, so one that
+    # ends within it, though not at once, is no problem.
+    import threading
+    import time
+
+    monkeypatch.setattr(probes(), "QUESTION_ENDS_S", 3.0)
+    monkeypatch.setattr(probes(), "darwin_services", lambda uid, run: time.sleep(0.5) or {})
+    scan = _own_scan()
+    asking = threading.Thread(target=scan._ask_list, args=(0,), daemon=True)
+    scan._asking.append(asking)
+    asking.start()
+    scan.stop()
+    assert not asking.is_alive() and scan.problem is None, scan.problem
