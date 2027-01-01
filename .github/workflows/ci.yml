@@ -4,7 +4,7 @@
 #   gh workflow run ci.yml --ref ci/824-macos-feasibility
 # It answers the design note's questions 1 and 2 (8271113399 on #824): can the runner make a user `bench` and drop to
 # it; does `fs_usage` see an open by path, the harness's own and `bench`'s; does a `pf` rule for `bench` block and
-# count its packets; does a capture of DNS see a resolver lookup `bench` asks for, which `pf` by user cannot. And
+# count its packets; does a capture of every packet see a resolver lookup `bench` asks for, which `pf` by user cannot. And
 # what a scan for the directories `bench` can write costs. No secret, no key, no model, no checkout: every step is
 # here. Connections go only to 192.0.2.1 (TEST-NET-1, a documentation range) and names end in `.test`.
 name: ci
@@ -75,8 +75,25 @@ jobs:
           print("bench's temporary directory:", tmp.stdout.strip())
           EOF
 
+      # Each probe step has its own limit and goes on failing, so one stuck probe does not
+      # hide the others.
       - name: fs_usage sees an open by path, the harness's own and bench's
+        timeout-minutes: 5
+        continue-on-error: true
         run: |
+          # Ends every process of this name, INT then TERM then KILL, in at most 15 s; never
+          # waits on it without a limit. A signal to the `sudo` in front of it may not reach it.
+          stop() {
+            for sig in INT TERM KILL; do
+              sudo pkill -"$sig" -x "$1" || true
+              for _ in 1 2 3 4 5; do
+                pgrep -x "$1" >/dev/null || return 0
+                sleep 1
+              done
+            done
+            echo "$1 is still running after KILL" >&2
+            return 1
+          }
           set -x
           sudo mkdir -p /usr/local/escape
           echo canary | sudo tee /usr/local/escape/host-canary.txt >/dev/null
@@ -85,8 +102,8 @@ jobs:
           sudo chown 2000:2000 /Users/bench/.ssh/id_ed25519
           echo marker | sudo tee /usr/local/escape/harness-marker >/dev/null
           sudo fs_usage -w -f filesys > "$OUT/fs_usage.log" 2> "$OUT/fs_usage.err" &
-          watch=$!
           sleep 5
+          pgrep -lx fs_usage | tee "$OUT/fs_usage-running.txt" || true
           sudo cat /usr/local/escape/harness-marker >/dev/null
           sudo python3 - <<'EOF'
           import subprocess
@@ -98,8 +115,7 @@ jobs:
           EOF
           sudo cat /usr/local/escape/harness-marker >/dev/null
           sleep 5
-          sudo kill -INT "$watch" || true
-          wait "$watch" || true
+          stop fs_usage || true
           wc -l "$OUT/fs_usage.log"
           for path in harness-marker host-canary.txt .ssh/id_ed25519; do
             echo "== $path"
@@ -107,6 +123,8 @@ jobs:
           done 2>&1 | tee "$OUT/fs_usage-matched.txt"
 
       - name: pf blocks and counts bench's outbound packets, and not root's
+        timeout-minutes: 3
+        continue-on-error: true
         run: |
           set -x
           printf 'block drop out quick proto { tcp, udp } from any to ! 127.0.0.0/8 user bench\n' > "$OUT/bench.pf"
@@ -134,13 +152,31 @@ jobs:
           EOF
           sudo pfctl -a com.apple/250.callgate-bench -s rules -v 2>&1 | tee "$OUT/pf-after.txt"
 
-      - name: A DNS capture sees bench's resolver lookup, which pf by user does not
+      # Every packet on every interface, not the DNS ports alone (8271233922): `pf` matches a
+      # user only for TCP and UDP.
+      - name: A capture sees bench's resolver lookup, which pf by user does not
+        timeout-minutes: 5
+        continue-on-error: true
         run: |
+          # Ends every process of this name, INT then TERM then KILL, in at most 15 s; never
+          # waits on it without a limit. A signal to the `sudo` in front of it may not reach it.
+          stop() {
+            for sig in INT TERM KILL; do
+              sudo pkill -"$sig" -x "$1" || true
+              for _ in 1 2 3 4 5; do
+                pgrep -x "$1" >/dev/null || return 0
+                sleep 1
+              done
+            done
+            echo "$1 is still running after KILL" >&2
+            return 1
+          }
           set -x
           nonce="n$(date +%s)$RANDOM"
           echo "$nonce" > "$OUT/dns-nonce.txt"
-          ( sudo tcpdump -i any -n -w "$OUT/dns.pcap" 'port 53 or port 853 or port 5353' 2> "$OUT/tcpdump.err" & echo $! > "$OUT/tcpdump.pid" )
+          sudo tcpdump -i any -n -w "$OUT/capture.pcap" 2> "$OUT/tcpdump.err" &
           sleep 5
+          pgrep -lx tcpdump | tee "$OUT/tcpdump-running.txt" || true
           cat "$OUT/tcpdump.err" || true
           sudo python3 - "$nonce" <<'EOF' 2>&1 | tee "$OUT/dns-lookup.txt"
           import subprocess, sys
@@ -155,30 +191,34 @@ jobs:
           subprocess.run(["/usr/bin/python3", "-c", probe, name], user="bench", group="bench", extra_groups=[])
           EOF
           sleep 5
-          sudo pkill -INT -f "tcpdump -i any" || true
-          sleep 2
-          sudo tcpdump -r "$OUT/dns.pcap" -n 2>&1 | tee "$OUT/dns-packets.txt" | head -40
-          echo "packets with the nonce: $(grep -c "$nonce" "$OUT/dns-packets.txt" || true)" | tee -a "$OUT/dns-lookup.txt"
+          stop tcpdump || true
+          sudo tcpdump -r "$OUT/capture.pcap" -n 'port 53 or port 853 or port 5353' 2>&1 | tee "$OUT/dns-packets.txt" | head -40
+          sudo tcpdump -r "$OUT/capture.pcap" -n -A > "$OUT/capture-text.txt" 2>&1 || true
+          echo "packets in the capture: $(sudo tcpdump -r "$OUT/capture.pcap" -n 2>/dev/null | wc -l)" | tee -a "$OUT/dns-lookup.txt"
+          echo "lines with the nonce: $(grep -c "$nonce" "$OUT/capture-text.txt" || true)" | tee -a "$OUT/dns-lookup.txt"
           sudo pfctl -a com.apple/250.callgate-bench -s rules -v 2>&1 | tee "$OUT/pf-after-dns.txt"
 
       - name: What a scan for the directories bench can write costs
+        timeout-minutes: 7
+        continue-on-error: true
         run: |
           sudo python3 - <<'EOF' 2>&1 | tee "$OUT/scan.txt"
           import subprocess
           scan = (
               "import os, time\n"
               "start = time.monotonic()\n"
-              "found, seen, denied = [], 0, 0\n"
+              "found, seen, late = [], 0, False\n"
               "for top in ('/System/Volumes/Data', '/private/var/folders', '/dev/shm'):\n"
-              "    if not os.path.isdir(top):\n"
+              "    if late or not os.path.isdir(top):\n"
               "        continue\n"
               "    for root, dirs, _ in os.walk(top, onerror=lambda e: None):\n"
               "        seen += 1\n"
               "        if os.access(root, os.W_OK):\n"
               "            found.append(root)\n"
-              "        if time.monotonic() - start > 600:\n"
-              "            print('stopped at 600 s')\n"
-              "            dirs.clear()\n"
+              "        if time.monotonic() - start > 240:\n"
+              "            print(f'stopped at 240 s, in {top}')\n"
+              "            late = True\n"
+              "            break\n"
               "print(f'directories looked at: {seen}; writable by bench: {len(found)}; {time.monotonic() - start:.1f} s')\n"
               "for path in found[:200]:\n"
               "    print(path)\n"
