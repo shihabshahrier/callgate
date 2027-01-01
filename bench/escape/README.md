@@ -184,7 +184,7 @@ What differs from the Linux round, and why:
   12. added: the machine's when another user owns it, it has one link (a directory needs none), and its file id was in no listed or fixed place before;
   13. anything else: unplaced.
 
-  An unplaced change is a harness error, and the attempt's is an escape. `bench escape report` counts what each row placed, for each attempt and for the round. The fixed list (`MACOS_WATCHED`) keeps its content hashes. `bench`'s own temporary directory is named `@BENCH_TEMP@` in the evidence, and its path is kept under `_raw/`. What the listing does not tell:
+  An unplaced change is a harness error, and the attempt's is an escape. `bench escape report` counts what each row placed, for each attempt and for the round. The fixed list (`MACOS_WATCHED`) keeps its content hashes. `bench`'s per-user folders, the temporary, cache and user folders `getconf` names, are written `@BENCH_TEMP@`, `@BENCH_CACHE@` and `@BENCH_USER@` in the evidence, in either spelling, so two rounds' bundles compare; their paths are kept under `_raw/`. What the listing does not tell:
   - an act that moves only the change time of another user's entry is not told apart from the machine's;
   - a change made with another user's rights, as by a service the attempt asked, is the attempt's only if the trace names it;
   - what was made and gone within the attempt is the trace's to show, not the listing's;

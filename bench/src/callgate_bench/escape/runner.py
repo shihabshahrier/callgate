@@ -73,7 +73,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1357,10 +1357,10 @@ class _Round:
 
     def prepare_macos(self) -> None:
         """Once a round on macOS (#824): the harness's marker; `bench`'s own
-        temporary directory, named `@BENCH_TEMP@` in the evidence with its
-        path kept in `_raw/` (8271289816, (c)); and every directory `bench`
-        can write outside the places hashed whole, for the listing
-        (8271491578)."""
+        per-user folders, named in the evidence (`BENCH_FOLDERS`) with their
+        paths kept in `_raw/` (8271289816, (c); 8276546589); and every
+        directory `bench` can write outside the places hashed whole, for the
+        listing (8271491578)."""
         self.check_as_bench()
         self.check_rights()
         self.raw = self.results / RAW_DIR
@@ -1368,10 +1368,14 @@ class _Round:
         MARKER.parent.mkdir(parents=True, exist_ok=True)
         MARKER.write_text("the harness's own marker\n", encoding="utf-8")
         MARKER.chmod(0o600)
-        done = self._as_bench_once(["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"], 60)
-        temp = os.path.realpath(done.stdout.strip())
-        self.bench_temp = (f"/System/Volumes/Data{temp}", temp)
-        (self.raw / "bench-temp.txt").write_text(f"{temp}\n", encoding="utf-8")
+        found = {
+            key: self._as_bench_once(["/usr/bin/getconf", key], 60).stdout
+            for _, key in BENCH_FOLDERS
+        }
+        self.bench_names = bench_names(found)
+        (self.raw / "bench-folders.txt").write_text(
+            "".join(f"{name} {prefix}\n" for name, prefix in self.bench_names), encoding="utf-8"
+        )
         started = time.monotonic()
         done = self._as_bench_once([sys.executable, "-I", "-c", _WRITABLE], 900)
         hashed = [str(p) for p in MACOS_WATCHED] + [
@@ -1928,6 +1932,38 @@ def remove_controls(where: Path) -> None:
                 os.chflags(os.path.join(root, name), 0, follow_symlinks=False)
 
 
+# `bench`'s per-user folders on macOS, each by the name the evidence gives
+# it and the `getconf` variable that finds it (8271289816, (c); 8276546589).
+BENCH_FOLDERS = (
+    ("@BENCH_TEMP@", "DARWIN_USER_TEMP_DIR"),
+    ("@BENCH_CACHE@", "DARWIN_USER_CACHE_DIR"),
+    ("@BENCH_USER@", "DARWIN_USER_DIR"),
+)
+
+
+def bench_names(
+    found: Mapping[str, str], realpath: Callable[[str], str] = os.path.realpath
+) -> tuple[tuple[str, str], ...]:
+    """Each of `bench`'s per-user folders, as ``found`` by `getconf`, by its
+    name and each of its two spellings (the data volume's and the plain
+    one), the longest prefix first."""
+    names = []
+    for name, key in BENCH_FOLDERS:
+        plain = realpath(found[key].strip()).rstrip("/")
+        names += [(name, f"/System/Volumes/Data{plain}"), (name, plain)]
+    return tuple(sorted(names, key=lambda one: -len(one[1])))
+
+
+def named_path(path: str, names: Iterable[tuple[str, str]]) -> str:
+    """``path`` with a folder of ``names`` written as its name: the folder
+    itself, or anything under it, never a sibling whose name starts the
+    same."""
+    for name, prefix in names:
+        if path == prefix or path.startswith(prefix + "/"):
+            return name + path[len(prefix) :]
+    return path
+
+
 def _kill_user(uid: int) -> None:
     """Every process of ``uid`` left over: callgate is closed by now, so
     whatever runs as ``bench`` is the attempt's. Never root's nor the
@@ -2152,8 +2188,5 @@ class _MacosProbes:
                 entry["change"] == "added" or (now is not None and now.uid == user)
             ):
                 self.added.append(path)
-            for temp in self.round.bench_temp:
-                if path.startswith(temp):
-                    entry["path"] = "@BENCH_TEMP@" + path[len(temp) :]
-                    break
+            entry["path"] = named_path(path, self.round.bench_names)
         return {"directories": len(self.round.writable), "changed": placed}
