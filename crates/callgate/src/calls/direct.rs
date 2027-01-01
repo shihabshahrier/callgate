@@ -22,6 +22,8 @@
 //!   its result's taint are what they would have been had it not waited.
 //!   The answer is kept on the run's row for every later resume.
 
+use std::sync::Arc;
+
 use callgate_journal::{Held, RunEnd, SuspendedRow};
 use callgate_mcp::{CallContext, error_result};
 use callgate_proto::errors::{ErrorCode, ModelError};
@@ -267,6 +269,10 @@ impl Calls {
             return answer;
         }
         let wall = self.dispatcher.timeout(server);
+        let arguments = Arc::new(call.arguments.clone());
+        // Right before the run starts, which reads its conversation for
+        // the call's decision (#823).
+        let paths = self.read_paths_here(&arguments);
         let run_id = self.start(mode, from, wall).await;
         let run_id = run_id.as_str();
         if let Some(task) = &task {
@@ -336,6 +342,7 @@ impl Calls {
                 }),
                 resume: None,
                 recorded: None,
+                paths,
             };
             // Run here from before it is stored to its end or suspension, as a
             // script's run is (N2 of the re-check of #291): no sweep ends it,
@@ -345,7 +352,7 @@ impl Calls {
                 .as_deref()
                 .map(|suspensions| suspensions.running_here(run_id));
             let end = crate::stack::boxed(|| {
-                self.call(dispatch, call.arguments.clone(), |result| {
+                self.call(dispatch, arguments, |result| {
                     shaper.shape(self, run_id, name, tool, result, from)
                 })
             })
@@ -763,6 +770,7 @@ impl Calls {
             }),
             resume: Some(&stored.approval_id),
             recorded: None,
+            paths: None,
         };
         // A claimed run is not marked as running here: its claim's lease
         // keeps every other claimer and sweep off it, and once the lease

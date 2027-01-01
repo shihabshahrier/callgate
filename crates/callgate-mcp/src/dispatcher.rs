@@ -1943,6 +1943,8 @@ mod tests {
     }
 
     async fn allowed(call: &Call) -> Permit {
+        use callgate_testkit::gate::FixedState as _;
+
         let policy = callgate_policy::Policy::new(vec![callgate_policy::Rule::new(
             "allow-all",
             callgate_policy::Verdict::Allow,
@@ -1951,7 +1953,7 @@ mod tests {
         let in_force = callgate_gate::InForce::of(policy);
         let gate = callgate_gate::Gate::new(Arc::new(callgate_gate::MemoryDecisionLog::new()));
         match gate
-            .check(
+            .check_fixed(
                 &in_force,
                 call,
                 &callgate_gate::RunState::new("run_progress"),

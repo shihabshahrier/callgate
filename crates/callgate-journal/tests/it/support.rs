@@ -30,7 +30,7 @@ pub async fn sample_run(journal: &Arc<Journal>, run_id: &str) {
         .call(CallRecord::new(run_id, 1, "github.get_issue", args.clone()))
         .await;
     let outcome = gate
-        .check(
+        .check_fixed(
             &in_force,
             &Call::new("github.get_issue", args).sequence(1),
             &RunState::new(run_id),
@@ -73,4 +73,25 @@ pub fn of_kind(entries: &[Entry], kind: EntryKind) -> Vec<&Value> {
 
 pub fn is_hex64(text: &str) -> bool {
     text.len() == 64 && text.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
+}
+
+/// Both steps of a gate's decision in one, for a test that gives the run's
+/// state: nothing reads it, so it cannot change during the first step
+/// (#823). `callgate`'s own code takes the two steps, and reads the state
+/// between them.
+pub trait FixedState {
+    /// [`Gate::check`], after the read it needs.
+    fn check_fixed(
+        &self,
+        in_force: &InForce,
+        call: &Call,
+        run: &RunState,
+    ) -> impl Future<Output = Outcome> + Send;
+}
+
+impl FixedState for Gate {
+    async fn check_fixed(&self, in_force: &InForce, call: &Call, run: &RunState) -> Outcome {
+        let paths = self.read_paths(in_force, call.shared_args()).await;
+        self.check(in_force, call, &paths, run).await
+    }
 }

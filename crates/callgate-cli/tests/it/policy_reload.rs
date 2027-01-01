@@ -3138,3 +3138,7 @@ fn gat_009_the_hash_changes_with_each_change_of_meaning(#[case] one: &str, #[cas
 fn gat_009_a_config_without_labels_hashes_as_before(#[case] more: &str, #[case] hash: &str) {
     assert_eq!(hashed(&format!("{BASE}{more}")), hash);
 }
+
+/// What a call is decided with is read after its path check (#823): the rows
+/// use this module's `serve`, stages and held calls.
+mod state_after_paths;

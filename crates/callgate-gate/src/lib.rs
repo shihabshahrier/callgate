@@ -183,11 +183,48 @@ impl fmt::Display for DecisionId {
     }
 }
 
+/// A call's arguments, read for the protected paths of one [`InForce`]
+/// (#297): the first of a decision's two steps, which
+/// [`Gate::read_paths`] and [`Gate::read_paths_here`] alone make.
+/// [`Gate::asking`] and [`Gate::check`] take it, so neither can run before
+/// the read has ended; the host reads the run's state between the two
+/// steps, so the decision uses nothing older than the read (#823).
+///
+/// It is the read of these arguments and these paths: with a call that has
+/// other arguments, or under a value that protects other paths, it counts
+/// as naming a protected path.
+#[derive(Debug)]
+pub struct PathsRead {
+    args: Arc<Value>,
+    protected: Arc<ProtectedPaths>,
+    named: bool,
+}
+
+impl PathsRead {
+    /// Whether this is the read of `args` for the paths `in_force`
+    /// protects. When it is not, they are read again.
+    pub fn is_of(&self, in_force: &InForce, args: &Arc<Value>) -> bool {
+        Arc::ptr_eq(&self.args, args) && Arc::ptr_eq(&self.protected, in_force.protected())
+    }
+
+    /// Whether `call` is refused for it under `in_force`.
+    fn refuses(&self, in_force: &InForce, call: &Call) -> bool {
+        self.named || !self.is_of(in_force, &call.args)
+    }
+}
+
+/// The known arguments of a plan's site, read for protected paths: a
+/// [`PathsRead`] for [`Gate::preview_call`] alone, since a site's other
+/// arguments were not read.
+#[derive(Debug)]
+pub struct SitePathsRead(PathsRead);
+
 /// One call presented to the gate.
 #[derive(Debug, Clone)]
 pub struct Call {
     tool: String,
-    args: Value,
+    /// Shared with the [`PathsRead`] of them, and never changed.
+    args: Arc<Value>,
     caller: Caller,
     sequence: Option<u64>,
     idempotency_key: Option<String>,
@@ -298,10 +335,10 @@ impl Refused {
 
 impl Call {
     /// A call to `tool` (`server.tool`) with `args`, made directly.
-    pub fn new(tool: impl Into<String>, args: Value) -> Self {
+    pub fn new(tool: impl Into<String>, args: impl Into<Arc<Value>>) -> Self {
         Self {
             tool: tool.into(),
-            args,
+            args: args.into(),
             caller: Caller::Direct,
             sequence: None,
             idempotency_key: None,
@@ -454,6 +491,11 @@ impl Call {
 
     /// The call's arguments.
     pub fn args(&self) -> &Value {
+        &self.args
+    }
+
+    /// The call's arguments, as [`Gate::read_paths`] takes them.
+    pub fn shared_args(&self) -> &Arc<Value> {
         &self.args
     }
 }
@@ -1037,7 +1079,7 @@ impl Gate {
     fn facts(call: &Call, run: &RunState) -> (Vec<LabelUse>, CallFacts) {
         let used = call.labels.clone().unwrap_or_else(labels::pessimistic);
         let (sources, sinks) = labels::split(&used);
-        let facts = CallFacts::new(call.tool.clone(), call.args.clone())
+        let facts = CallFacts::new(call.tool.clone(), Value::clone(&call.args))
             .caller(call.caller)
             .sources(sources)
             .sinks(sinks)
@@ -1065,21 +1107,18 @@ impl Gate {
         in_force.policy().preview(&facts, unknowns)
     }
 
-    /// A plan site's preview (APP-001): the question [`check`](Self::check)
-    /// asks at runtime, in its order. First the protected paths, through
-    /// the same function: a site whose known arguments name one is refused
-    /// whatever its other arguments are, a certain deny (the ruling of 9
-    /// Dec on #288). Arguments in `unknowns` are not judged for this: the
-    /// runtime check stands for them. Then the policy
-    /// ([`preview`](Self::preview)). Nothing is recorded or allowed.
-    pub async fn preview_call(
+    /// The first step of a plan site's preview (APP-001): the arguments of
+    /// `call` that are not in `unknowns`, read for the paths `in_force`
+    /// protects as [`read_paths`](Self::read_paths) reads a call's.
+    /// Arguments in `unknowns` are not judged for this: the runtime check
+    /// stands for them.
+    pub async fn read_site_paths(
         &self,
         in_force: &InForce,
         call: &Call,
-        run: &RunState,
         unknowns: &Unknowns,
-    ) -> Previewed {
-        let known = match &call.args {
+    ) -> SitePathsRead {
+        let known = match call.args() {
             _ if unknowns.every_argument() => Value::Null,
             Value::Object(map) => Value::Object(
                 map.iter()
@@ -1090,7 +1129,28 @@ impl Gate {
             _ if !unknowns.arguments.is_empty() => Value::Null,
             other => other.clone(),
         };
-        if self.names_protected(in_force, &known).await {
+        let read = self.read_paths(in_force, &Arc::new(known)).await;
+        SitePathsRead(PathsRead {
+            args: Arc::clone(&call.args),
+            ..read
+        })
+    }
+
+    /// A plan site's preview (APP-001): the question [`check`](Self::check)
+    /// asks at runtime, in its order. First `paths`, the read of its known
+    /// arguments: a site that names a protected path in them is refused
+    /// whatever its other arguments are, a certain deny (the ruling of 9
+    /// Dec on #288). Then the policy ([`preview`](Self::preview)). Nothing
+    /// is recorded or allowed.
+    pub fn preview_call(
+        &self,
+        in_force: &InForce,
+        call: &Call,
+        paths: &SitePathsRead,
+        run: &RunState,
+        unknowns: &Unknowns,
+    ) -> Previewed {
+        if paths.0.refuses(in_force, call) {
             return Previewed::Protected;
         }
         Previewed::Policy(self.preview(in_force, call, run, unknowns))
@@ -1109,15 +1169,19 @@ impl Gate {
     /// the call or the ask's one record says why it did not (the ruling of
     /// 13 Dec on #288). A plan's site answers the ask only if each of these
     /// rules is among the rules the site was shown with (ruling 7).
-    pub async fn asking(
+    ///
+    /// `paths` is the read of the call's arguments, the one `check` takes
+    /// after it, and `run` was read once that had ended (#823).
+    pub fn asking(
         &self,
         in_force: &InForce,
         call: &Call,
+        paths: &PathsRead,
         run: &RunState,
     ) -> Option<Vec<String>> {
         if call.refused.is_some()
             || run.conversation_taint.is_none()
-            || self.names_protected(in_force, &call.args).await
+            || paths.refuses(in_force, call)
         {
             return None;
         }
@@ -1149,25 +1213,59 @@ impl Gate {
         self
     }
 
-    /// Whether `args` name a protected path (#297; I4). A large call is
-    /// read through the [`Offload`], when there is one; if that fails, the
-    /// call counts as naming one.
-    async fn names_protected(&self, in_force: &InForce, args: &Value) -> bool {
-        let protected = in_force.protected();
+    /// The first step of a decision: a call's arguments read for the paths
+    /// `in_force` protects (#297; I4). A large call is read through the
+    /// [`Offload`], when there is one, which can take a while; if that
+    /// fails, the call counts as naming one. Nothing is decided or
+    /// recorded.
+    ///
+    /// What the decision uses of the run ([`RunState`]) is read after this
+    /// returns (#823).
+    pub async fn read_paths(&self, in_force: &InForce, args: &Arc<Value>) -> PathsRead {
+        PathsRead {
+            args: Arc::clone(args),
+            protected: Arc::clone(in_force.protected()),
+            named: self.names_protected(in_force.protected(), args).await,
+        }
+    }
+
+    /// [`read_paths`](Self::read_paths) without a wait: `None` for
+    /// arguments it reads through the [`Offload`], which are not read here.
+    /// The gate alone says which those are.
+    pub fn read_paths_here(&self, in_force: &InForce, args: &Arc<Value>) -> Option<PathsRead> {
+        Some(PathsRead {
+            args: Arc::clone(args),
+            protected: Arc::clone(in_force.protected()),
+            named: self.named_here(in_force.protected(), args)?,
+        })
+    }
+
+    /// Whether `args` name one of `protected`, when that is read on this
+    /// thread; `None`, and nothing read, when it is read through the
+    /// [`Offload`].
+    fn named_here(&self, protected: &ProtectedPaths, args: &Value) -> Option<bool> {
         if protected.is_empty() {
-            return false;
+            return Some(false);
         }
-        match &self.offload {
-            Some(offload) if protected::text_over(args, protected::OFFLOAD_BYTES) => {
-                let paths = Arc::clone(protected);
-                let args = args.clone();
-                offload
-                    .run(Box::new(move || paths.named_in(&args).is_some()))
-                    .await
-                    .unwrap_or(true)
-            }
-            _ => protected.named_in(args).is_some(),
+        if self.offload.is_some() && protected::text_over(args, protected::OFFLOAD_BYTES) {
+            return None;
         }
+        Some(protected.named_in(args).is_some())
+    }
+
+    async fn names_protected(&self, protected: &Arc<ProtectedPaths>, args: &Arc<Value>) -> bool {
+        if let Some(named) = self.named_here(protected, args) {
+            return named;
+        }
+        let Some(offload) = &self.offload else {
+            return true;
+        };
+        let paths = Arc::clone(protected);
+        let args = Arc::clone(args);
+        offload
+            .run(Box::new(move || paths.named_in(&args).is_some()))
+            .await
+            .unwrap_or(true)
     }
 
     /// The gate, counting budgets in `ledger` (GAT-007). A policy with
@@ -1180,11 +1278,22 @@ impl Gate {
 
     /// Decides on `call`. The decision record is written before this returns;
     /// a permit is issued only for an allow whose record was written.
-    pub async fn check(&self, in_force: &InForce, call: &Call, run: &RunState) -> Outcome {
+    ///
+    /// The second step of a decision: `paths` is the read of the call's
+    /// arguments ([`read_paths`](Self::read_paths)), and the host read `run`
+    /// once that had ended (#823). One read serves [`asking`](Self::asking)
+    /// and this.
+    pub async fn check(
+        &self,
+        in_force: &InForce,
+        call: &Call,
+        paths: &PathsRead,
+        run: &RunState,
+    ) -> Outcome {
         let (used, facts) = Self::facts(call, run);
         // #297 (I4): a call that names a protected path is refused before
         // the policy runs, so no rule, preset, grant or approval lifts it.
-        let refused = self.names_protected(in_force, &call.args).await;
+        let refused = paths.refuses(in_force, call);
         // GAT-005, ruling 2 on #209: a conversation whose taint the host
         // could not read is decided by no rule. The call is denied, and
         // the denial is recorded like any other.
@@ -1402,6 +1511,15 @@ impl Gate {
 }
 
 #[cfg(test)]
+impl Gate {
+    /// Both steps of a decision, for a test that gives the run's state.
+    async fn check_fixed(&self, in_force: &InForce, call: &Call, run: &RunState) -> Outcome {
+        let paths = self.read_paths(in_force, call.shared_args()).await;
+        self.check(in_force, call, &paths, run).await
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use serde_json::json;
 
@@ -1415,7 +1533,7 @@ mod tests {
 
     impl Bound<'_> {
         async fn check(&self, call: &Call, run: &RunState) -> Outcome {
-            self.0.check(self.1, call, run).await
+            self.0.check_fixed(self.1, call, run).await
         }
     }
 
@@ -1433,7 +1551,8 @@ mod tests {
             let gate = Gate::new(Arc::new(MemoryDecisionLog::new()))
                 .approvals(true)
                 .instance(&Instance::new(instance).expect("an instance"));
-            let Outcome::NeedsApproval(ticket) = gate.check(&in_force, &call, &run).await else {
+            let Outcome::NeedsApproval(ticket) = gate.check_fixed(&in_force, &call, &run).await
+            else {
                 panic!("an ask");
             };
             let asked = ticket.decision().id.to_string();
@@ -1448,7 +1567,7 @@ mod tests {
         }
         let in_force = InForce::of(policy());
         let plain = Gate::new(Arc::new(MemoryDecisionLog::new()));
-        let Outcome::Denied(decision) = plain.check(&in_force, &call, &run).await else {
+        let Outcome::Denied(decision) = plain.check_fixed(&in_force, &call, &run).await else {
             panic!("refused: no approvals");
         };
         assert_eq!(decision.id.to_string(), "dec_1");
@@ -1561,7 +1680,7 @@ mod tests {
             for (args, offloaded, named) in &calls {
                 let before = offload.runs.load(Ordering::Relaxed);
                 let outcome = gate
-                    .check(
+                    .check_fixed(
                         &in_force,
                         &Call::new("svc.write", args.clone()),
                         &RunState::new("run_1"),
@@ -1579,6 +1698,95 @@ mod tests {
                 assert_eq!(code.as_deref(), refused.then_some("protected_path"));
             }
         }
+    }
+
+    /// #823: a read of a call's arguments counts for that call under the
+    /// paths it was read for. With a call that has other arguments, equal
+    /// ones included, or under a value that protects other paths, the call
+    /// counts as naming a protected path: it is not asked about, and it is
+    /// refused.
+    #[tokio::test]
+    async fn gat_005_a_read_of_other_arguments_or_other_paths_allows_no_call() {
+        let policy = Policy::new(vec![
+            Rule::new("ok", Verdict::Allow).tools(["svc.write"]),
+            Rule::new("asks", Verdict::Ask).tools(["svc.send"]),
+        ])
+        .expect("policy");
+        let protecting = || {
+            InForce::of(policy.clone()).protecting(ProtectedPaths::new(
+                ["/p/callgate.toml".to_owned()],
+                [],
+                "/p".to_owned(),
+                None,
+            ))
+        };
+        let (in_force, other) = (protecting(), protecting());
+        let gate = Gate::new(Arc::new(MemoryDecisionLog::new())).approvals(true);
+        let run = RunState::new("run_1");
+        let args = Arc::new(json!({"path": "/p/notes.txt"}));
+        let write = Call::new("svc.write", Arc::clone(&args));
+        let send = Call::new("svc.send", Arc::clone(&args));
+        let read = gate.read_paths(&in_force, &args).await;
+        assert!(read.is_of(&in_force, &args));
+        assert!(matches!(
+            gate.check(&in_force, &write, &read, &run).await,
+            Outcome::Allowed(_)
+        ));
+        assert_eq!(
+            gate.asking(&in_force, &send, &read, &run),
+            Some(vec!["asks".to_owned()])
+        );
+
+        let equal = Arc::new(Value::clone(&args));
+        for (what, in_force, args) in [
+            ("other arguments", &in_force, &equal),
+            ("other paths", &other, &args),
+        ] {
+            assert!(!read.is_of(in_force, args), "{what}");
+            let write = Call::new("svc.write", Arc::clone(args));
+            let send = Call::new("svc.send", Arc::clone(args));
+            assert_eq!(gate.asking(in_force, &send, &read, &run), None, "{what}");
+            let Outcome::Denied(decision) = gate.check(in_force, &write, &read, &run).await else {
+                panic!("{what}: not refused");
+            };
+            assert_eq!(decision.code.as_deref(), Some("protected_path"), "{what}");
+        }
+    }
+
+    /// #823: a read without a wait is of a small call alone, and is the read
+    /// `check` takes. A large call, which the gate reads through the
+    /// offload, is not read by it.
+    #[tokio::test]
+    async fn gat_005_a_read_without_a_wait_is_of_a_small_call_alone() {
+        struct Never;
+
+        #[async_trait]
+        impl Offload for Never {
+            async fn run(&self, _: Box<dyn FnOnce() -> bool + Send>) -> Option<bool> {
+                panic!("a read without a wait went to the offload");
+            }
+        }
+
+        let policy = Policy::new(vec![Rule::new("ok", Verdict::Allow)]).expect("policy");
+        let in_force = InForce::of(policy).protecting(ProtectedPaths::new(
+            ["/p/callgate.toml".to_owned()],
+            [],
+            "/p".to_owned(),
+            None,
+        ));
+        let gate = Gate::new(Arc::new(MemoryDecisionLog::new())).offloading(Arc::new(Never));
+        let run = RunState::new("run_1");
+        for (path, allowed) in [("/p/notes.txt", true), ("/p/callgate.toml", false)] {
+            let args = Arc::new(json!({"path": path}));
+            let read = gate
+                .read_paths_here(&in_force, &args)
+                .expect("a small call");
+            let call = Call::new("svc.write", args);
+            let outcome = gate.check(&in_force, &call, &read, &run).await;
+            assert_eq!(matches!(outcome, Outcome::Allowed(_)), allowed, "{path}");
+        }
+        let large = json!({"path": "/p/notes.txt", "body": "x".repeat(protected::OFFLOAD_BYTES)});
+        assert!(gate.read_paths_here(&in_force, &Arc::new(large)).is_none());
     }
 
     /// APP-006, A3 of the review of #280: a call a person refused before
@@ -1613,7 +1821,7 @@ mod tests {
             let call = Call::new(tool, json!({}))
                 .sequence(2)
                 .refused_before(refused.clone());
-            let Outcome::Denied(decision) = gate.check(&in_force, &call, &run).await else {
+            let Outcome::Denied(decision) = gate.check_fixed(&in_force, &call, &run).await else {
                 panic!("{tool}: not denied");
             };
             assert_eq!(decision.verdict, Verdict::Deny, "{tool}");
@@ -1662,7 +1870,7 @@ mod tests {
         let gate = Gate::new(log.clone()).with_ledger(Arc::new(Failing));
 
         let outcome = gate
-            .check(
+            .check_fixed(
                 &in_force,
                 &Call::new("svc.echo", json!({})),
                 &RunState::new("run_1"),
@@ -1722,7 +1930,7 @@ mod tests {
             let gate = Gate::new(log.clone()).with_ledger(Arc::new(Answers(answer)));
 
             let outcome = gate
-                .check(
+                .check_fixed(
                     &in_force,
                     &Call::new("svc.echo", json!({})),
                     &RunState::new("run_1"),
@@ -1754,7 +1962,7 @@ mod tests {
 
         let in_force = InForce::of(asks());
         let off = Gate::new(Arc::new(MemoryDecisionLog::new()));
-        let Outcome::Denied(refused) = off.check(&in_force, &call, &run).await else {
+        let Outcome::Denied(refused) = off.check_fixed(&in_force, &call, &run).await else {
             panic!("without approvals an ask is refused")
         };
         assert_eq!(refused.code.as_deref(), Some("approval_unavailable"));
@@ -1781,7 +1989,8 @@ mod tests {
             let log = Arc::new(MemoryDecisionLog::new());
             let in_force = InForce::of(asks());
             let gate = Gate::new(log.clone()).approvals(true);
-            let Outcome::NeedsApproval(ticket) = gate.check(&in_force, &call, &run).await else {
+            let Outcome::NeedsApproval(ticket) = gate.check_fixed(&in_force, &call, &run).await
+            else {
                 panic!("with approvals an ask waits")
             };
             assert_eq!(ticket.decision().verdict, Verdict::Ask);
@@ -1862,10 +2071,10 @@ mod tests {
             .with_ledger(Arc::new(OneCall(Mutex::new(0))));
         let call = Call::new("svc.refund", json!({"order": "o-1"}));
         let run = RunState::new("run_1");
-        let Outcome::NeedsApproval(first) = gate.check(&in_force, &call, &run).await else {
+        let Outcome::NeedsApproval(first) = gate.check_fixed(&in_force, &call, &run).await else {
             panic!("the first ask waits")
         };
-        let Outcome::NeedsApproval(second) = gate.check(&in_force, &call, &run).await else {
+        let Outcome::NeedsApproval(second) = gate.check_fixed(&in_force, &call, &run).await else {
             panic!("the second ask waits: an ask takes nothing")
         };
         let allowed = gate
@@ -1934,8 +2143,9 @@ mod tests {
             let log = Arc::new(MemoryDecisionLog::new());
             let in_force = InForce::of(asks());
             let gate = Gate::new(log.clone()).approvals(true);
-            let Outcome::NeedsApproval(ticket) =
-                gate.check(&in_force, &asked, &RunState::new("run_1")).await
+            let Outcome::NeedsApproval(ticket) = gate
+                .check_fixed(&in_force, &asked, &RunState::new("run_1"))
+                .await
             else {
                 panic!("with approvals an ask waits")
             };
@@ -1951,8 +2161,9 @@ mod tests {
         let log = Arc::new(MemoryDecisionLog::new());
         let in_force = InForce::of(asks());
         let gate = Gate::new(log.clone()).approvals(true);
-        let Outcome::NeedsApproval(ticket) =
-            gate.check(&in_force, &asked, &RunState::new("run_2")).await
+        let Outcome::NeedsApproval(ticket) = gate
+            .check_fixed(&in_force, &asked, &RunState::new("run_2"))
+            .await
         else {
             panic!("with approvals an ask waits")
         };
@@ -1974,7 +2185,9 @@ mod tests {
         let gate = Gate::new(Arc::new(MemoryDecisionLog::new()));
         let call = Call::new("github.get_issue", json!({"owner": "acme"}));
 
-        let Outcome::Allowed(permit) = gate.check(&in_force, &call, &RunState::new("run_1")).await
+        let Outcome::Allowed(permit) = gate
+            .check_fixed(&in_force, &call, &RunState::new("run_1"))
+            .await
         else {
             panic!("an allow-all policy allows the call");
         };
@@ -2008,10 +2221,10 @@ mod tests {
         let unlabelled = Call::new("docs.read", json!({}));
 
         let allowed = gate
-            .check(&in_force, &labelled, &RunState::new("run_1"))
+            .check_fixed(&in_force, &labelled, &RunState::new("run_1"))
             .await;
         let denied = gate
-            .check(&in_force, &unlabelled, &RunState::new("run_1"))
+            .check_fixed(&in_force, &unlabelled, &RunState::new("run_1"))
             .await;
 
         assert!(matches!(allowed, Outcome::Allowed(_)));

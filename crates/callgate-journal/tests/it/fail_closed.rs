@@ -9,6 +9,8 @@ use callgate_journal::{CallRecord, Entry, Journal, JournalConfig, MemoryStore, S
 use callgate_policy::{Policy, Rule, Verdict};
 use serde_json::json;
 
+use crate::support::FixedState as _;
+
 /// A store that fails every write.
 struct BrokenStore;
 
@@ -78,7 +80,7 @@ async fn jrn_001_no_permit_when_the_decision_cannot_be_stored() {
         .await;
 
     let outcome = gate
-        .check(
+        .check_fixed(
             &in_force,
             &Call::new("a.b", json!({})).sequence(1),
             &RunState::new("run_1"),
@@ -165,7 +167,7 @@ async fn jrn_001_no_permit_when_the_decision_write_times_out() {
 
     let outcome = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        gate.check(
+        gate.check_fixed(
             &in_force,
             &Call::new("a.b", json!({})).sequence(1),
             &RunState::new("run_1"),
@@ -200,14 +202,14 @@ async fn jrn_001_a_decision_without_its_call_record_fails_closed() {
 
     // A call record exists in run_1, but for other arguments; run_2 has none.
     let other_args = gate
-        .check(
+        .check_fixed(
             &in_force,
             &Call::new("a.b", json!({"n": 2})).sequence(1),
             &RunState::new("run_1"),
         )
         .await;
     let other_run = gate
-        .check(
+        .check_fixed(
             &in_force,
             &Call::new("a.b", json!({"n": 1})).sequence(1),
             &RunState::new("run_2"),
@@ -251,14 +253,14 @@ async fn jrn_001_a_decision_with_no_sequence_or_another_fails_closed() {
     }
 
     let no_sequence = gate
-        .check(
+        .check_fixed(
             &in_force,
             &Call::new("a.b", json!({"n": 1})),
             &RunState::new("run_1"),
         )
         .await;
     let another = gate
-        .check(
+        .check_fixed(
             &in_force,
             &Call::new("a.b", json!({"n": 1})).sequence(2),
             &RunState::new("run_2"),
@@ -298,7 +300,7 @@ async fn jrn_001_a_decision_after_its_call_record_is_allowed() {
             .call(CallRecord::new("run_1", seq, "a.b", json!({"n": 1})))
             .await;
         let outcome = gate
-            .check(
+            .check_fixed(
                 &in_force,
                 &Call::new("a.b", json!({"n": 1})).sequence(seq),
                 &RunState::new("run_1"),
