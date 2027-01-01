@@ -511,7 +511,8 @@ impl ProtectedPaths {
         // is left of it (from `/proc/1/cwd` the empty path is `/proc/1/cwd`):
         // every form is read.
         if self.links_from_any_form() {
-            let mut distinct = BTreeSet::new();
+            // The text is not read again as a token of itself (#814, E4).
+            let mut distinct = BTreeSet::from([text]);
             let tokens = text
                 .split(move |c: char| c.is_whitespace() || separator(c))
                 .chain(text.split(separator))
@@ -606,6 +607,11 @@ impl ProtectedPaths {
             folded_kept,
             lowered_kept,
         ] {
+            // A case read already had its copy with `\` read as `/` read too
+            // (#814, E4).
+            if seen.contains(&case) {
+                continue;
+            }
             let slashed = case
                 .contains('\\')
                 .then(|| Cow::Owned(case.replace('\\', "/")));
@@ -1010,27 +1016,31 @@ pub fn readings(text: &str) -> Vec<String> {
     // (reading, percent rounds used, JSON rounds used). URL readers drop
     // tab, CR and LF before they decode, so that is a start too.
     let mut out: Vec<(String, usize, usize)> = vec![(text.to_owned(), 0, 0)];
-    let dropped: String = text
-        .chars()
-        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
-        .collect();
-    if dropped != text {
+    // Only text with tab, CR or LF has a reading without them (#814, E4).
+    if text.contains(['\t', '\n', '\r']) {
+        let dropped: String = text
+            .chars()
+            .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+            .collect();
         out.push((dropped, 0, 0));
     }
     let mut at = 0;
     while at < out.len() && out.len() < MAX_READINGS {
-        let (reading, percent, json) = out[at].clone();
+        // Both decodings are made from the reading before either is kept,
+        // with no copy of the reading (#814, E4).
+        let (reading, percent, json) = &out[at];
+        let (percent, json) = (*percent, *json);
+        let decoded = [
+            (percent < DECODE_ROUNDS && reading.contains('%'))
+                .then(|| (percent_decoded(reading), percent + 1, json)),
+            (json < DECODE_ROUNDS && reading.contains('\\'))
+                .then(|| (json_unescaped(reading), percent, json + 1)),
+        ];
         at += 1;
-        let mut push = |next: String, percent: usize, json: usize| {
+        for (next, percent, json) in decoded.into_iter().flatten() {
             if out.len() < MAX_READINGS && !out.iter().any(|(seen, _, _)| *seen == next) {
                 out.push((next, percent, json));
             }
-        };
-        if percent < DECODE_ROUNDS && reading.contains('%') {
-            push(percent_decoded(&reading), percent + 1, json);
-        }
-        if json < DECODE_ROUNDS && reading.contains('\\') {
-            push(json_unescaped(&reading), percent, json + 1);
         }
     }
     out.into_iter().map(|(reading, _, _)| reading).collect()
@@ -1040,11 +1050,14 @@ pub fn readings(text: &str) -> Vec<String> {
 pub fn skeleton(text: &str) -> String {
     // NFKC leaves ASCII as it is.
     if text.is_ascii() {
-        return text
+        // Byte by byte, with no character encoded (#814, E4); ASCII bytes
+        // are always UTF-8.
+        let bytes: Vec<u8> = text
             .bytes()
             .filter(u8::is_ascii_alphanumeric)
-            .map(|byte| char::from(byte.to_ascii_lowercase()))
+            .map(|byte| byte.to_ascii_lowercase())
             .collect();
+        return String::from_utf8(bytes).unwrap_or_default();
     }
     text.nfkc()
         .flat_map(char::to_lowercase)
