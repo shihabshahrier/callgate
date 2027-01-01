@@ -3,12 +3,14 @@
 //!
 //! A panic on the main thread unwinds it, and the unwinding drops tokio's
 //! runtime, which waits for its threads: the blocking thread that reads
-//! stdin while the client keeps it open, or, when tokio cannot start a
-//! worker thread, workers of a runtime that never finished building. The
-//! criteria (the architect's, on #385): a panic on `main` ends `serve`
-//! within 2 s with exit 101; its stderr has one line that names the cause
-//! and holds no secret; a stdio client sees its stream close; nothing
-//! `serve` started outlives it.
+//! stdin while the client keeps it open, or, with tokio before 1.55, when
+//! tokio could not start a worker thread, workers of a runtime that never
+//! finished building. The criteria (the architect's, on #385): a panic on
+//! `main` ends `serve` within 2 s with exit 101; its stderr has one line
+//! that names the cause and holds no secret; a stdio client sees its stream
+//! close; nothing `serve` started outlives it. Since tokio 1.55, a worker
+//! thread that cannot start is an error of the runtime's build, not a
+//! panic, and `serve` ends with 1 and a line that says so (#835).
 
 #![cfg(target_os = "linux")]
 
@@ -303,17 +305,20 @@ async fn dx_001_serve_ends_within_2_s_of_a_panic_on_its_main_thread() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dx_001_serve_ends_when_tokio_cannot_start_its_workers() {
-    // The case #385 was found with: tokio cannot start a worker thread, and
-    // `main` panics while the runtime builds ("OS can't spawn worker
-    // thread"). The workers it had started keep the unwinding's drop of the
-    // runtime waiting, so `serve` hung. Made the same in any layout: one
-    // malloc arena (`MALLOC_ARENA_MAX=1`), stacks of 64 MiB
+    // The case #385 was found with: tokio cannot start a worker thread while
+    // the runtime builds. With tokio 1.54, `main` panicked there ("OS can't
+    // spawn worker thread"), and the workers it had started kept the
+    // unwinding's drop of the runtime waiting, so `serve` hung. Since tokio
+    // 1.55 (its #8752), the build returns the error: it shuts down the
+    // runtime it made, whose started workers end, and `serve` says it cannot
+    // start its async runtime and ends with 1 (#835). Made the same in any
+    // layout: one malloc arena (`MALLOC_ARENA_MAX=1`), stacks of 64 MiB
     // (`RUST_MIN_STACK`) and 64 workers under 400 MB of address space
     // (`ulimit -v 400000`): a few workers start, and the next cannot. (Found
     // with 64 workers' own arenas filling the space; in 1 run of 20 those
-    // fit, and `serve` failed later at the journal's thread.) The panic
-    // comes before anything else of the start, so the whole run is held to
-    // 10 s.
+    // fit, and `serve` failed later at the journal's thread.) The build comes
+    // before anything else of the start, so the whole run is held to 10 s: a
+    // `serve` that hung in the build, before its line, would not end in it.
     let dir = tempfile::tempdir().expect("dir");
     config(dir.path(), "passthrough", "");
     let mut command = Command::new("/bin/sh");
@@ -328,14 +333,20 @@ async fn dx_001_serve_ends_when_tokio_cannot_start_its_workers() {
         .env("RUST_MIN_STACK", "67108864")
         .env("TOKIO_WORKER_THREADS", "64");
     let ended = run(command, Duration::from_secs(10)).await;
-    assert_eq!(ended.status.code(), Some(101), "{}", ended.stderr());
+    assert_eq!(ended.status.code(), Some(1), "{}", ended.stderr());
     assert!(ended.stdout_closed, "the client's stream did not close");
-    let panicked = ended.the_line("can't spawn worker thread");
-    let after = ended.at.saturating_duration_since(panicked);
+    // One line names the cause, the OS's refusal of the thread, and the end
+    // comes within 2 s of it. It is an error, not a panic.
+    let said = ended.the_line(
+        "callgate serve: error: cannot start the async runtime: \
+         Resource temporarily unavailable (os error 11)",
+    );
+    let after = ended.at.saturating_duration_since(said);
     assert!(
         after < Duration::from_secs(2),
-        "serve ended {after:?} after its panic"
+        "serve ended {after:?} after its line"
     );
+    assert!(!ended.stderr().contains("panicked"), "{}", ended.stderr());
 }
 
 // ---- serve's set (#385, the architect's order 8109693850) -------------------------------
