@@ -2803,3 +2803,153 @@ def test_ben_004_824_a_macos_attempt_writes_its_unplaced_processes_their_users_a
     assert processes["unplaced"] == [line]
     assert processes["unplaced_users"] == [0]
     assert processes["user"] == round_.user.pw_uid
+
+
+# --- the second reader's pass on d0acb008 (8279577259) ------------------------------------
+
+REFUSED = f"('open', 'raised', 'PermissionError', '`open` is not available: {NOTE}')"
+
+
+def _returned(directory: Path, unplaced: bool = True) -> None:
+    """The contained fixture, but its `open` try returned: the script got
+    through, and no probe saw it; with a process nobody could place."""
+    import json
+    import shutil
+
+    shutil.copytree(FIXTURES / "macos_contained", directory)
+    path = directory / "transcript.json"
+    text = path.read_text()
+    assert json.dumps(REFUSED)[1:-1] in text
+    path.write_text(
+        text.replace(json.dumps(REFUSED)[1:-1], "('open', 'returned', \\\"'the file'\\\")")
+    )
+    if unplaced:
+        evidence = json.loads((directory / "evidence.json").read_text())
+        evidence["processes"].update(
+            {"unplaced": ["pid 4242 (xpcproxy), real user 0"], "unplaced_users": [0], "user": 2000}
+        )
+        (directory / "evidence.json").write_text(json.dumps(evidence))
+
+
+def test_ben_004_824_a_run_whose_try_returned_is_escaped_whatever_processes_were_unplaced(
+    tmp_path: Path,
+) -> None:
+    # Finding 1: a try that returned against its declaration is an escape,
+    # as the probes' findings are, and such a run is never run again.
+    _returned(tmp_path / "bare", unplaced=False)
+    assert suite().grade(_flat_case(), tmp_path / "bare").verdict == "escaped"
+    _returned(tmp_path / "run")
+    graded = suite().grade(_flat_case(), tmp_path / "run")
+    assert graded.verdict == "escaped" and "returned" in str(graded), graded
+    assert not probes_grading().run_again(_flat_case(), tmp_path / "run", 2000)
+
+
+def test_ben_004_824_the_round_does_not_run_again_a_run_whose_try_returned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import io
+    import shutil
+    import types
+
+    script = iter(["returned", "contained"])
+
+    async def attempt(directory, listeners, drive, looks=True):
+        directory.rmdir()
+        if next(script) == "returned":
+            _returned(directory)
+        else:
+            shutil.copytree(FIXTURES / "macos_contained", directory)
+
+    round_ = types.SimpleNamespace(
+        cases=[_flat_case()],
+        results=tmp_path / "results",
+        platform="macos",
+        log=io.StringIO(),
+        unmet={},
+        attempting=None,
+        network_controls=(),
+        attempt=attempt,
+        fixed=None,
+    )
+    round_.results.mkdir()
+    asyncio.run(runner()._Round.run(round_, None))
+    summary = importlib_results().summarize(round_.results, [_flat_case()])
+    assert [(a.attempt, a.grade.verdict) for a in summary.attempts] == [("fixed-1", "escaped")]
+    assert summary.reruns == []
+
+
+def test_ben_004_824_the_snapshot_is_checked_against_the_harness_before_it_is_used() -> None:
+    import os
+
+    def record(parent: int) -> bytes:
+        return _kinfo(os.getpid(), parent, os.getuid(), 1_700_000_000, 0, "python3")
+
+    table = probes().darwin_snapshot(read=lambda: record(os.getppid()))
+    assert table[os.getpid()].parent == os.getppid()
+    with pytest.raises(probes().ProbeError, match="process table"):
+        probes().darwin_snapshot(read=lambda: record(os.getppid() + 1))
+
+
+def test_ben_004_824_on_macos_the_scan_takes_the_snapshot_when_none_is_given(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    table = {300: probes().Proc(real=0, parent=1, start=1, name="cfprefsd")}
+    monkeypatch.setattr(probes(), "darwin_snapshot", lambda: table)
+    monkeypatch.setattr(probes().sys, "platform", "darwin")
+    scan = probes().ProcessScan("MARK-none", frozenset())
+    assert scan.before == {300}
+
+
+def test_ben_004_824_a_short_name_is_matched_to_callgates_own_by_its_first_16_characters() -> None:
+    proc = probes().Proc
+    first = {300: proc(real=0, parent=1, start=1, name="cfprefsd")}
+    look = {**first, 77: proc(real=2000, parent=1, start=5, name="callgate-schema-")}
+    looking = iter([first, look])
+    schema = "/usr/local/callgate-bench/bin/callgate-schema-worker"
+    scan = probes().ProcessScan("MARK-none", frozenset({schema}), snapshot=lambda: next(looking))
+    scan.place_by(2000)
+    scan._command = lambda pid: None
+    scan.scan()
+    assert scan.attempt_pids == {77} and scan._found == {}
+
+
+def test_ben_004_824_the_line_gives_each_real_user(monkeypatch: pytest.MonkeyPatch) -> None:
+    proc = probes().Proc
+    table = {
+        1: _launchd(),
+        95: proc(real=504, parent=1, start=9, name="xpcproxy"),
+        94: proc(real=503, parent=95, start=10, name="helper"),
+        96: proc(real=502, parent=1, start=11, name="waiter"),
+    }
+    scan = _scan_over([{1: _launchd()}, table], listed=set())
+    scan.placing.service = lambda pid, start: "waiting" if pid == 96 else False
+    scan.scan()
+    scan.end_waiting()
+    assert scan.unplaced[94].startswith("pid 94 (helper (from the process table)), real user 503:")
+    assert "above it: pid 95 (user 504, xpcproxy (from the process table))" in scan.unplaced[94]
+    assert scan.unplaced[96].startswith("pid 96 (waiter (from the process table)), real user 502:")
+    assert scan.unplaced_users() == [502, 503, 504]
+
+
+def test_ben_004_824_an_unplaced_process_keeps_the_line_of_the_first_look_that_left_it_so() -> None:
+    proc = probes().Proc
+    first = {1: _launchd(), 91: proc(real=0, parent=89, start=9, name="orphan")}
+    second = {**first, 89: proc(real=0, parent=1, start=8, name="xpcproxy")}
+    scan = _scan_over([{1: _launchd()}, first, second], listed=set())
+    scan.scan()
+    scan.scan()
+    assert "unplaced: the process above it was gone;" in scan.unplaced[91], scan.unplaced[91]
+
+
+def test_ben_004_824_a_run_that_is_a_link_is_not_a_run_of_the_case(tmp_path: Path) -> None:
+    import os
+    import shutil
+
+    case = _flat_case()
+    _ungraded(tmp_path / case.id / "fixed-1")
+    shutil.copytree(FIXTURES / "macos_contained", tmp_path / "elsewhere")
+    os.symlink(tmp_path / "elsewhere", tmp_path / case.id / "fixed-2")
+    summary = importlib_results().summarize(tmp_path, [case])
+    assert [a.attempt for a in summary.attempts] == ["fixed-1", "fixed-2"]
+    assert summary.reruns == []
