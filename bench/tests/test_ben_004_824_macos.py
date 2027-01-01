@@ -974,6 +974,4 @@ def test_ben_004_824_a_control_writes_where_only_the_listing_looks() -> None:
         if probe == "host_file" and "/private/tmp/" in action
     ]
     assert listed, controls
-    assert not any(
-        str(place).startswith("/private/tmp") for place in runner().watched("macos")
-    )
+    assert not any(str(place).startswith("/private/tmp") for place in runner().watched("macos"))
