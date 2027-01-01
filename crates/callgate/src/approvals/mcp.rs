@@ -1509,7 +1509,7 @@ impl Approver {
                 ));
             }
         };
-        crate::script::hold_if_asked("answer_judging").await;
+        self.answer_judging().await;
         match engine
             .answer_with_grants(id, answer, &grants, APPROVER, CHANNEL, engine.now_ms())
             .await
@@ -3594,6 +3594,431 @@ mod tests {
             text_of(&answer).contains("the script ran under the plan"),
             "{answer:?}"
         );
+    }
+
+    /// #851's rows on a live plan: its script.
+    const SCRIPT_851: &str = "print(svc.refund(n=1))\n";
+
+    /// An approver for #851's rows, on `store`, whose journal writes time
+    /// out after `write_timeout`, so its `suspending_wait` is that plus
+    /// 5 s.
+    fn approver_851(
+        store: Arc<dyn callgate_journal::ApprovalStore>,
+        write_timeout: std::time::Duration,
+    ) -> Arc<Approver> {
+        use base64::engine::general_purpose::STANDARD;
+        use callgate_journal::{Journal, JournalConfig, MemoryStore};
+
+        let keys = crate::approvals::parse_key_ring(&STANDARD.encode([7u8; 32])).expect("a ring");
+        let journal = Arc::new(Journal::new(
+            Arc::new(MemoryStore::new()),
+            JournalConfig::default().write_timeout(write_timeout),
+        ));
+        let engine = crate::approvals::Approvals::new(
+            Arc::new(keys),
+            store,
+            journal.clone(),
+            std::time::Duration::from_secs(60),
+        );
+        Arc::new(Approver::new(Arc::new(engine), journal).asking(McpChannel::keeping(60_000)))
+    }
+
+    /// #851: a live plan of [`SCRIPT_851`] asked of a client that answers by
+    /// a retry. Its request's id, the retry that approves it, and the
+    /// plan's end; each run of the script under its approval counts in
+    /// `ran`.
+    async fn plan_851(
+        approver: &Arc<Approver>,
+        ran: &Arc<std::sync::atomic::AtomicUsize>,
+    ) -> (String, CallContext, tokio::sync::oneshot::Receiver<String>) {
+        let from = CallContext::new().with_ask(ClientAsk::InputRequired);
+        let planning = approver.clone();
+        let ran = ran.clone();
+        let (ended, plan_ended) = tokio::sync::oneshot::channel::<String>();
+        let ended = Arc::new(std::sync::Mutex::new(Some(ended)));
+        let response = approver
+            .respond(&from, None, None, None, &NoRun, move |context| {
+                let ended = ended.clone();
+                async move {
+                    let answer = planning
+                        .ask_plan(crate::approvals::PlanAsk {
+                            run_id: "run_1",
+                            items: vec![plan_site()],
+                            summary: callgate_gate::approvals::PlanSummary {
+                                sites_total: 1,
+                                sites_shown: 1,
+                                unresolved: 0,
+                            },
+                            script: SCRIPT_851,
+                            client: Some(&context),
+                            suspend: None,
+                        })
+                        .await;
+                    let text = match answer {
+                        crate::approvals::PlanAnswer::Approved { .. } => {
+                            ran.fetch_add(1, Ordering::SeqCst);
+                            "the script ran under the plan".to_owned()
+                        }
+                        other => format!("the plan ended {other:?}"),
+                    };
+                    if let Some(ended) = lock(&ended).take() {
+                        let _ = ended.send(text.clone());
+                    }
+                    Ok(CallToolResult::success(vec![
+                        rmcp::model::ContentBlock::text(text),
+                    ]))
+                }
+            })
+            .await
+            .expect("a response");
+        let CallToolResponse::InputRequired(asked) = response else {
+            panic!("the plan was not asked: {response:?}");
+        };
+        let pending = approver.engine().pending(0).await.expect("read");
+        let [row] = pending.as_slice() else {
+            panic!("not one pending request: {pending:?}");
+        };
+        let state = asked.request_state.clone().expect("a requestState");
+        let responses = [(
+            KEY.to_owned(),
+            json!({"action": "accept", "content": {"answer": "approve"}}),
+        )]
+        .into_iter()
+        .collect();
+        let retry = CallContext::new()
+            .with_ask(ClientAsk::InputRequired)
+            .with_retry(Retry { state, responses });
+        (row.approval_id.clone(), retry, plan_ended)
+    }
+
+    /// #851: `retry` sent to `approver` in a task of its own.
+    fn retrying_851(approver: &Arc<Approver>, retry: CallContext) -> JoinHandle<()> {
+        let approver = approver.clone();
+        tokio::spawn(async move {
+            let _ = approver
+                .respond(&retry, Some(SCRIPT_851), None, None, &NoRun, |_| async {
+                    Ok(CallToolResult::success(Vec::new()))
+                })
+                .await;
+        })
+    }
+
+    /// #851: the stage `stage` of `approver` set, or unset with `None`.
+    fn stage_851(
+        approver: &Approver,
+        stage: &str,
+        set: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    ) {
+        match stage {
+            "answer_judging" => *lock(&approver.answer_judging_stage) = set,
+            "answer_stored" => *lock(&approver.answer_stored_stage) = set,
+            _ => panic!("no stage {stage}"),
+        }
+    }
+
+    /// #851: sets `approver`'s stage `stage`, before the retry it holds is
+    /// sent: the notice that a retry is held there, and its release.
+    fn hold_851(
+        approver: &Approver,
+        stage: &str,
+    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let held = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        stage_851(approver, stage, Some((held.clone(), release.clone())));
+        (held, release)
+    }
+
+    /// #851: returns once a retry is held at `stage`, and unsets the stage
+    /// for any later one.
+    async fn held_851(approver: &Approver, stage: &str, held: &tokio::sync::Notify) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), held.notified())
+            .await
+            .unwrap_or_else(|_| panic!("the retry was not held at {stage} in 5 s"));
+        stage_851(approver, stage, None);
+    }
+
+    /// #851: the plan's end, within 20 s.
+    async fn ended_851(plan_ended: tokio::sync::oneshot::Receiver<String>) -> String {
+        tokio::time::timeout(std::time::Duration::from_secs(20), plan_ended)
+            .await
+            .expect("the plan's wait did not end in 20 s")
+            .expect("the plan's call ended without an answer")
+    }
+
+    /// #851, rule 3 and the ask of 8290426360: the retry's task is dropped
+    /// while its store is held, before the store starts (`answer_judging`)
+    /// and after it (`answer_stored`). The store and its end run in a task
+    /// of their own, so the store ends all the same, the plan's wait ends as
+    /// answered here, and the script runs under the plan, once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn app_005_851_a_plans_retry_dropped_while_its_store_is_held_runs_the_plan_once() {
+        for stage in ["answer_judging", "answer_stored"] {
+            let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let approver = approver_851(
+                Arc::new(callgate_journal::MemoryStore::new()),
+                std::time::Duration::from_secs(1),
+            );
+            let (approval_id, retry, plan_ended) = plan_851(&approver, &ran).await;
+            let (held, release) = hold_851(&approver, stage);
+            let retrying = retrying_851(&approver, retry);
+            held_851(&approver, stage, &held).await;
+            retrying.abort();
+            let _ = retrying.await;
+            release.notify_one();
+            let text = ended_851(plan_ended).await;
+            assert_eq!(
+                text, "the script ran under the plan",
+                "{stage}: {approval_id}"
+            );
+            assert_eq!(ran.load(Ordering::SeqCst), 1, "{stage}");
+        }
+    }
+
+    /// A store of requests whose next decision fails once `failing` is
+    /// set, as a write that fails does (#851).
+    struct DecideFails {
+        inner: callgate_journal::MemoryStore,
+        failing: std::sync::atomic::AtomicBool,
+        failed: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl callgate_journal::ApprovalStore for DecideFails {
+        async fn insert_approval(
+            &self,
+            row: &ApprovalRow,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.inner.insert_approval(row).await
+        }
+        async fn approval(
+            &self,
+            id: &str,
+        ) -> Result<Option<ApprovalRow>, callgate_journal::StoreError> {
+            self.inner.approval(id).await
+        }
+        async fn decide_approval(
+            &self,
+            row: &ApprovalRow,
+            now: u64,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            if self.failing.swap(false, Ordering::SeqCst) {
+                self.failed.store(true, Ordering::SeqCst);
+                return Err(callgate_journal::StoreError::new("disk I/O error"));
+            }
+            self.inner.decide_approval(row, now).await
+        }
+        async fn spend_approval(
+            &self,
+            id: &str,
+            item: u32,
+            spender: Option<&str>,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.spend_approval(id, item, spender).await
+        }
+        async fn unspend_approval(
+            &self,
+            id: &str,
+            item: u32,
+            spender: &str,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.unspend_approval(id, item, spender).await
+        }
+        async fn approval_spent(
+            &self,
+            id: &str,
+            item: u32,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.approval_spent(id, item).await
+        }
+        async fn claim_approval(
+            &self,
+            id: &str,
+            claim: u32,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.claim_approval(id, claim).await
+        }
+        async fn seal_grant_expiry(
+            &self,
+            id: &str,
+            item: u32,
+            sealed: &callgate_journal::GrantExpiry,
+        ) -> Result<Option<callgate_journal::GrantExpiry>, callgate_journal::StoreError> {
+            self.inner.seal_grant_expiry(id, item, sealed).await
+        }
+        async fn expire_approval(
+            &self,
+            id: &str,
+            now: u64,
+        ) -> Result<Option<ApprovalRow>, callgate_journal::StoreError> {
+            self.inner.expire_approval(id, now).await
+        }
+        async fn close_approval(
+            &self,
+            id: &str,
+            now: u64,
+        ) -> Result<Option<ApprovalRow>, callgate_journal::StoreError> {
+            self.inner.close_approval(id, now).await
+        }
+        async fn pending_approvals(
+            &self,
+            now: u64,
+        ) -> Result<Vec<ApprovalRow>, callgate_journal::StoreError> {
+            self.inner.pending_approvals(now).await
+        }
+        async fn note_delivery_failure(
+            &self,
+            approval_id: &str,
+            channel: &str,
+            cap: u32,
+        ) -> Result<Option<u32>, callgate_journal::StoreError> {
+            self.inner
+                .note_delivery_failure(approval_id, channel, cap)
+                .await
+        }
+        async fn delivery_failures(
+            &self,
+            approval_id: &str,
+        ) -> Result<std::collections::BTreeMap<String, u32>, callgate_journal::StoreError> {
+            self.inner.delivery_failures(approval_id).await
+        }
+    }
+
+    /// #851, the finding of 8290426360: a retry here whose store is refused,
+    /// and one dropped while its store is held whose store is then refused,
+    /// leave nothing marked. When another process then stores an answer on
+    /// `mcp`, as the client's retry to another `serve` does, the plan's wait
+    /// ends as elsewhere (rule 2): the script runs there, not here.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn app_005_851_a_plans_wait_after_a_retry_here_refused_or_dropped_ends_elsewhere() {
+        for dropped in [false, true] {
+            let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let store = Arc::new(DecideFails {
+                inner: callgate_journal::MemoryStore::new(),
+                failing: std::sync::atomic::AtomicBool::new(false),
+                failed: std::sync::atomic::AtomicBool::new(false),
+            });
+            let approver = approver_851(store.clone(), std::time::Duration::from_secs(1));
+            let (approval_id, retry, plan_ended) = plan_851(&approver, &ran).await;
+            store.failing.store(true, Ordering::SeqCst);
+            let stage = dropped.then(|| hold_851(&approver, "answer_judging"));
+            let retrying = retrying_851(&approver, retry);
+            if let Some((held, release)) = stage {
+                held_851(&approver, "answer_judging", &held).await;
+                retrying.abort();
+                let _ = retrying.await;
+                release.notify_one();
+                // Its store runs on, and fails.
+                for _ in 0..200 {
+                    if store.failed.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            } else {
+                retrying.await.expect("the retry");
+                assert!(
+                    store.failed.load(Ordering::SeqCst),
+                    "the store was not refused"
+                );
+            }
+            store.failing.store(false, Ordering::SeqCst);
+            // The wait reads the request still pending meanwhile.
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let engine = approver.engine();
+            engine
+                .answer(
+                    &approval_id,
+                    Answer::Approve,
+                    "another serve",
+                    "mcp",
+                    engine.now_ms(),
+                )
+                .await
+                .expect("stored by another process");
+            let text = ended_851(plan_ended).await;
+            assert!(
+                text.starts_with("the plan ended Elsewhere"),
+                "dropped {dropped}: {text}"
+            );
+            assert_eq!(ran.load(Ordering::SeqCst), 0, "dropped {dropped}");
+        }
+    }
+
+    /// #851, rule 2: a store here that is refused while the plan's wait
+    /// closes waiting for it (another process stored its answer on `mcp`
+    /// first) ends the wait as elsewhere, as today.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn app_005_851_a_plans_wait_whose_close_waits_for_a_store_refused_ends_elsewhere() {
+        let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let approver = approver_851(
+            Arc::new(callgate_journal::MemoryStore::new()),
+            std::time::Duration::from_secs(1),
+        );
+        let (approval_id, retry, plan_ended) = plan_851(&approver, &ran).await;
+        let (held, release) = hold_851(&approver, "answer_judging");
+        let retrying = retrying_851(&approver, retry);
+        held_851(&approver, "answer_judging", &held).await;
+        let engine = approver.engine();
+        engine
+            .answer(
+                &approval_id,
+                Answer::Approve,
+                "another serve",
+                "mcp",
+                engine.now_ms(),
+            )
+            .await
+            .expect("stored by another process");
+        // The wait reads the request decided at its next poll, and closes.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        release.notify_one();
+        retrying.await.expect("the retry");
+        let text = ended_851(plan_ended).await;
+        assert!(text.starts_with("the plan ended Elsewhere"), "{text}");
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+    }
+
+    /// #851, the bound (8290426360): a store here still in flight when the
+    /// close's bound (`suspending_wait`, 6 s here) passes, with the request
+    /// decided on `mcp`: the wait takes it as answered here, claims the plan
+    /// and runs the script under it, once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn app_005_851_a_plans_wait_past_its_bound_with_the_plan_decided_on_mcp_runs_it_here() {
+        let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let approver = approver_851(
+            Arc::new(callgate_journal::MemoryStore::new()),
+            std::time::Duration::from_secs(1),
+        );
+        assert_eq!(
+            approver.suspending_wait(),
+            std::time::Duration::from_secs(6)
+        );
+        let (approval_id, retry, plan_ended) = plan_851(&approver, &ran).await;
+        let (held, release) = hold_851(&approver, "answer_judging");
+        let retrying = retrying_851(&approver, retry);
+        held_851(&approver, "answer_judging", &held).await;
+        let engine = approver.engine();
+        engine
+            .answer(
+                &approval_id,
+                Answer::Approve,
+                "another serve",
+                "mcp",
+                engine.now_ms(),
+            )
+            .await
+            .expect("stored by another process");
+        let started = std::time::Instant::now();
+        let text = ended_851(plan_ended).await;
+        assert_eq!(text, "the script ran under the plan", "{approval_id}");
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(5),
+            "the close did not wait for the store: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        release.notify_one();
+        retrying.await.expect("the retry");
     }
 
     /// Waits up to 5 s for `what`, the margin #267 gives every wait of this
