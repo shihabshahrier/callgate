@@ -11,8 +11,8 @@
 # Jobs at once (#534, criterion 8): the first stage is the 12 jobs that need
 # nothing. The shards wait for `build` and every first-stage job but `clippy`
 # and `fuzz-build`, so at most those 2 and the 12 shards run together. `pass`
-# waits for all of them, and the platforms and release-depth (main and
-# dispatch only) wait for `pass`. So a pass never runs more than 14 jobs at
+# waits for all of them, and the macOS jobs and release-depth (main and
+# dispatch only) start after `pass`. So a pass never runs more than 14 jobs at
 # once, and two passes fit in the account's 40 (testing.md, "CI on GitHub's
 # runners").
 #
@@ -752,22 +752,21 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
 
-  # macOS builds and runs the whole suite itself, on pushes to main and on a
-  # dispatch, after the pass so it never adds to its jobs at once. A platform
+  # macOS runs the whole suite on pushes to main and on a dispatch, after the
+  # pass so it never adds to its jobs at once, cut as the pass cuts it (#842):
+  # one job builds, archives the tests and runs what runs once, shards run
+  # the archive, and a last job checks the snapshots across the shards. In
+  # one job the suite took 46 and 57 minutes and outgrew its 60. A platform
   # that fails shows as a failed job. Windows comes after v0.1 (#617).
-  platforms:
+  macos-build:
     needs: [pass]
     if: ${{ !cancelled() && github.event_name != 'pull_request' }}
-    name: test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15]
-    runs-on: ${{ matrix.os }}
-    # #842: the whole suite in one job took 46 and 57 minutes, and a third run
-    # was stopped at 60 near its end. 120 while the suite is cut into parts,
-    # so a slow run on main ends failed or passed, never cancelled.
-    timeout-minutes: 120
+    name: build (macos-15)
+    runs-on: macos-15
+    # 45 minutes. In the one job (run 53070869938) the build took about 10
+    # minutes and the three compile-fail tests 4 (160, 78 and 1 s); the
+    # script tests and the keychain step took under a minute together.
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
@@ -778,12 +777,12 @@ jobs:
         run: rustup toolchain install
       - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
-          tool: cargo-nextest@0.9.149,cargo-insta@1.49.0
+          tool: cargo-nextest@0.9.149
           fallback: none
       # The dco job's script tests, with the system's own bash (3.2) and tools
       # first, as a contributor's Mac has them (#747): bash before 4.4 takes an
       # empty array for an unset variable under `set -u`. Those left out are
-      # xtask's `LINUX_ONLY`. Before the suite, so a red suite does not hide it.
+      # xtask's `LINUX_ONLY`. First, so a red build does not hide them.
       - name: The script tests under macOS's own bash
         if: runner.os == 'macOS'
         run: |
@@ -793,25 +792,124 @@ jobs:
           scripts/fuzz-seeds.test.sh
           python3 -I scripts/box-nightly-report.test.py
           scripts/check-macos.test.sh
-      # One pass: `cargo insta test` runs nextest (ci profile, from NEXTEST_PROFILE),
-      # then the doctests, and fails on a changed, new or unreferenced snapshot.
-      - name: Tests, doctests and snapshots
-        run: cargo insta test --workspace --test-runner nextest --check --unreferenced=reject
-        env:
-          NEXTEST_PROFILE: ci
-      - name: Upload the JUnit report
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: junit-${{ matrix.os }}
-          path: target/nextest/ci/junit.xml
-          if-no-files-found: warn
-          retention-days: 14
+      # What the archive carries beside the tests ([profile.ci.archive]),
+      # which nextest's setup scripts build in a run from the sources. No
+      # harness test runs on macOS, so `callgate` is not built on its own.
+      - name: Build the binaries the tests start
+        run: cargo build --locked -p callgate-cli -p callgate-schema -p callgate-testkit --bin callgate-worker --bin callgate-schema-worker --bin callgate-typecheck --bin mock-mcp-server --bin fake-worker --bin outside-group --bin refuse-sockets
+      - name: Archive the tests
+        run: cargo nextest archive --workspace --locked --profile ci --archive-file nextest-archive.tar.zst
+      # As in the Linux build job: the compile-fail tests need the sources
+      # and the built dependencies, so they run here, once, and no shard
+      # runs them (COMPILE_FAIL_TESTS above).
+      - name: The nextest config without its setup scripts
+        run: python3 -I .github/scripts/nextest-shard-config.py .config/nextest.toml "$RUNNER_TEMP/nextest-shard.toml"
+      - name: Compile-fail tests
+        run: cargo nextest run --workspace --locked --config-file "$RUNNER_TEMP/nextest-shard.toml" --profile ci -E "$COMPILE_FAIL_TESTS"
+      - name: Doctests
+        run: cargo test --doc --workspace --locked
       # The keychain backend against the real macOS login keychain (CRD-001, #32);
       # every other run uses the mock keychain.
       - name: The real OS keychain (macOS)
         if: runner.os == 'macOS'
         run: cargo nextest run -p callgate-secrets --run-ignored only -E 'test(real_keychain)'
+      - name: Upload the compile-fail tests' JUnit report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-macos-15-build
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: warn
+          retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nextest-archive-macos
+          path: nextest-archive.tar.zst
+          if-no-files-found: error
+          retention-days: 1
+
+  # The archive's tests but the compile-fail tests, each shard its hash part,
+  # with the Linux shard's command. Four at once, under the plan's five macOS
+  # jobs at once (testing.md, "CI on GitHub's runners").
+  macos-test:
+    needs: [macos-build]
+    if: ${{ !cancelled() && needs.macos-build.result == 'success' }}
+    name: test (macos-15, ${{ matrix.shard }}/${{ strategy.job-total }})
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    runs-on: macos-15
+    # 30 minutes. In the one job the tests took 46 minutes on the runner for
+    # 130 minutes of test time; without the compile-fail tests and the setup
+    # scripts a quarter of it is about 30 minutes of test time.
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # xtask's schema_deps test runs the cargo that built it.
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: cargo-nextest@0.9.149
+          fallback: none
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nextest-archive-macos
+      - name: The nextest config without its setup scripts
+        run: python3 -I .github/scripts/nextest-shard-config.py .config/nextest.toml "$RUNNER_TEMP/nextest-shard.toml"
+      # Extracted where the build job built it, so the paths compiled into
+      # the tests (CARGO_MANIFEST_DIR, CARGO_BIN_EXE_*) hold.
+      - name: Tests and snapshots
+        run: cargo-nextest nextest run --archive-file nextest-archive.tar.zst --workspace-remap . --extract-to . --extract-overwrite --config-file "$RUNNER_TEMP/nextest-shard.toml" --profile ci --partition "hash:$SHARD" -E "not ($COMPILE_FAIL_TESTS)"
+        env:
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+          INSTA_UPDATE: "no"
+          INSTA_SNAPSHOT_REFERENCES_FILE: ${{ runner.temp }}/insta-references
+      - name: Keep the shard's snapshot references
+        if: always()
+        run: touch "$RUNNER_TEMP/insta-references"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-insta-references-${{ matrix.shard }}
+          path: ${{ runner.temp }}/insta-references
+          if-no-files-found: error
+          retention-days: 1
+      - name: Upload the JUnit report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-macos-15-${{ matrix.shard }}
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: warn
+          retention-days: 14
+
+  # A committed snapshot that no macOS shard asserted fails here, as `pass`
+  # fails one that no Linux shard asserted. On macOS, since the references
+  # are the shards' absolute paths.
+  macos-snapshots:
+    needs: [macos-test]
+    if: ${{ !cancelled() && needs.macos-test.result == 'success' }}
+    name: snapshots (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: macos-insta-references-*
+          path: insta-references
+      - name: Every committed snapshot is asserted by a test
+        run: python3 -I .github/scripts/insta-unreferenced.py . insta-references/*/insta-references
 
   # #567, criterion 5: the plan's and the worker's depth and token tests in a
   # release build, whose stack for a parse differs from debug's (the pass

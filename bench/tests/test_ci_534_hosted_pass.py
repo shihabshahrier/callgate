@@ -7,6 +7,8 @@ the switch (#534, the architect's answer of 2026-12-26).
 
 from __future__ import annotations
 
+import fnmatch
+import itertools
 import json
 import re
 import shutil
@@ -32,6 +34,9 @@ LIMIT = 14
 # 8117526282): the build job runs exactly these, and the shards leave them out.
 COMPILE_FAIL = "COMPILE_FAIL_TESTS"
 COMPILE_FAIL_TERM = re.compile(r"\(binary_id\(([\w-]+::[\w-]+)\) & test\(=([\w:]+)\)\)")
+# #842: macOS runs the suite in the pass's own cut, after `pass`: a build,
+# shards of its archive, and the check of snapshots across them.
+MACOS = ("macos-build", "macos-test", "macos-snapshots")
 
 
 def workflow() -> dict[str, Any]:
@@ -307,19 +312,154 @@ def test_ci_534_a_pass_never_runs_more_than_14_jobs_at_once() -> None:
         total = sum(width(jobs[n]) for n in later) + sum(width(jobs[n]) for n in still)
         assert total <= LIMIT, (name, later, still, total)
     # The gate needs every job but those that run after it on main and a
-    # dispatch, which wait for it: the platforms and release-depth (#567).
-    after = {"platforms", "release-depth"}
+    # dispatch: release-depth (#567) and the macOS jobs (#842). Release-depth
+    # and the macOS build wait for it; each later macOS job waits for the one
+    # before (the next test).
+    after = {"release-depth", *MACOS}
     assert set(needs(jobs["pass"])) == set(jobs) - {"pass"} - after
-    for name in sorted(after):
+    for name in ("release-depth", "macos-build"):
         assert needs(jobs[name]) == ["pass"], name
 
 
-def test_ci_534_macos_runs_on_main_and_on_a_dispatch() -> None:
-    job = workflow()["jobs"]["platforms"]
-    assert job["strategy"]["matrix"]["os"] == ["macos-15"]
+def test_ci_842_the_macos_jobs_start_after_the_pass_on_main_and_on_a_dispatch() -> None:
+    # #842, criterion 4: a pull request's run has no macOS job, and the macOS
+    # jobs start after `pass`. The build needs `pass` and skips a pull
+    # request; each later job needs the one before and runs only when it
+    # succeeded, so a skipped or failed build skips the rest.
+    jobs = workflow()["jobs"]
+    build, test, snapshots = (jobs[name] for name in MACOS)
+    assert needs(build) == ["pass"]
+    assert "github.event_name != 'pull_request'" in build["if"], build["if"]
+    assert "!cancelled()" in build["if"], build["if"]
+    assert needs(test) == ["macos-build"]
+    assert test["if"] == "${{ !cancelled() && needs.macos-build.result == 'success' }}"
+    assert needs(snapshots) == ["macos-test"]
+    assert snapshots["if"] == "${{ !cancelled() && needs.macos-test.result == 'success' }}"
+    for name in MACOS:
+        assert jobs[name]["runs-on"] == "macos-15", name
+        assert "continue-on-error" not in jobs[name], name
+    on_macos = [n for n, j in jobs.items() if "macos" in str(j["runs-on"])]
+    assert on_macos == list(MACOS), on_macos
+
+
+def test_ci_842_the_macos_build_runs_each_part_that_runs_once() -> None:
+    # #842, criterion 2: the script tests under the system's own bash and
+    # the real keychain step run once, and so do the compile-fail tests and
+    # the doctests, which need the sources and a target directory: in the
+    # macOS build, with the Linux build job's own commands, the script tests
+    # first so a red build does not hide them. Nothing skips a step or lets
+    # it fail green; the two macOS-only steps carry the `if:` that keeps
+    # them out of the Linux checks `cargo xtask ci` mirrors.
+    jobs = workflow()["jobs"]
+    linux = [s.get("run", "") for s in jobs["build"]["steps"]]
+    config = next(r for r in linux if "nextest-shard-config.py" in r)
+    compile_fail = next(r for r in linux if r.endswith('-E "$COMPILE_FAIL_TESTS"'))
+    archive = next(r for r in linux if r.startswith("cargo nextest archive "))
+    doctests = "cargo test --doc --workspace --locked"
+    keychain = "cargo nextest run -p callgate-secrets --run-ignored only -E 'test(real_keychain)'"
+    steps = jobs["macos-build"]["steps"]
+    runs = [s.get("run", "") for s in steps]
+    scripts = next(i for i, r in enumerate(runs) if r.startswith('export PATH="/bin:$PATH"\n'))
+    build = next(i for i, r in enumerate(runs) if r.startswith("cargo build "))
+    order = [
+        scripts,
+        build,
+        runs.index(archive),
+        runs.index(config),
+        runs.index(compile_fail),
+        runs.index(doctests),
+        runs.index(keychain),
+    ]
+    assert order == sorted(order), runs
+    for at in order:
+        step = steps[at]
+        if at in (scripts, runs.index(keychain)):
+            assert set(step) == {"name", "if", "run"}, step
+            assert step["if"] == "runner.os == 'macOS'", step
+        else:
+            assert set(step) == {"name", "run"}, step
+    # Each runs once across the macOS jobs.
+    every = [s.get("run", "") for name in MACOS for s in jobs[name]["steps"]]
+    for once in (runs[scripts], compile_fail, doctests, keychain, archive):
+        assert every.count(once) == 1, once
+    # The build makes each binary the archive carries beside the tests
+    # ([profile.ci.archive]), which nextest's setup scripts build in a run
+    # from the sources and which a shard has no cargo build for.
+    nextest = tomllib.loads((REPO / ".config/nextest.toml").read_text())
+    carried = [Path(i["path"]).name for i in nextest["profile"]["ci"]["archive"]["include"]]
+    words = runs[build].split()
+    for name in carried:
+        assert any(pair == ("--bin", name) for pair in itertools.pairwise(words)), name
+    upload = next(
+        s for s in steps if s.get("with", {}).get("path") == "nextest-archive.tar.zst"
+    )
+    assert upload["with"]["name"] == "nextest-archive-macos", upload
+    assert upload["with"]["if-no-files-found"] == "error", upload
+    assert runs.index(doctests) < steps.index(upload), runs
+
+
+def test_ci_842_the_macos_shards_run_the_archive_as_the_linux_shards_do() -> None:
+    # #842, criterion 2: every test that runs today runs. Together the
+    # shards run the archive's tests but the compile-fail tests, each its
+    # hash part, with the Linux shard's command and environment: a changed
+    # or new snapshot fails (INSTA_UPDATE=no), and each shard records the
+    # snapshots it asserted. The matrix is the shard list alone, so
+    # `strategy.job-total` is the shard count and no part is left unrun; at
+    # most 5 run at once, the plan's macOS jobs at once (testing.md).
+    jobs = workflow()["jobs"]
+    linux = next(s for s in jobs["test"]["steps"] if '--partition "hash:$SHARD"' in s.get("run", ""))
+    job = jobs["macos-test"]
+    matrix = job["strategy"]["matrix"]
+    assert list(matrix) == ["shard"], matrix
+    assert matrix["shard"] == list(range(1, len(matrix["shard"]) + 1)), matrix
+    assert 2 <= len(matrix["shard"]) <= 5, matrix
     assert job["strategy"]["fail-fast"] is False
-    assert "github.event_name != 'pull_request'" in job["if"]
-    assert "!cancelled()" in job["if"]
+    steps = job["steps"]
+    runs = [s.get("run", "") for s in steps]
+    run = next(s for s in steps if '--partition "hash:$SHARD"' in s.get("run", ""))
+    assert run == {**linux, "name": run["name"]}, run
+    assert set(run) == {"name", "run", "env"}, run
+    assert runs.index("rustup toolchain install") < runs.index(run["run"])
+    config = next(s.get("run", "") for s in jobs["test"]["steps"] if "nextest-shard-config" in s.get("run", ""))
+    assert runs.index(config) < runs.index(run["run"])
+    download = next(s for s in steps if "actions/download-artifact@" in s.get("uses", ""))
+    assert download["with"] == {"name": "nextest-archive-macos"}, download
+    assert steps.index(download) < steps.index(run)
+    # Each shard keeps its references, its tests failed or not.
+    touch = runs.index('touch "$RUNNER_TEMP/insta-references"')
+    assert steps[touch].get("if") == "always()", steps[touch]
+    upload = next(
+        s for s in steps if str(s.get("with", {}).get("name", "")).endswith("-references-${{ matrix.shard }}")
+    )
+    assert upload.get("if") == "always()", upload
+    assert upload["with"] == {
+        "name": "macos-insta-references-${{ matrix.shard }}",
+        "path": "${{ runner.temp }}/insta-references",
+        "if-no-files-found": "error",
+        "retention-days": 1,
+    }, upload
+
+
+def test_ci_842_a_snapshot_no_macos_shard_asserted_fails_the_run() -> None:
+    # #842, criterion 2: an unreferenced snapshot must not pass because its
+    # test sat in another part. The last macOS job reads every macOS shard's
+    # references, and only theirs, with the script `pass` runs on the Linux
+    # shards'. It runs on macOS: the references are the shards' absolute
+    # paths.
+    jobs = workflow()["jobs"]
+    steps = jobs["macos-snapshots"]["steps"]
+    download = next(s for s in steps if "actions/download-artifact@" in s.get("uses", ""))
+    assert download["with"] == {"pattern": "macos-insta-references-*", "path": "insta-references"}
+    assert "if" not in download, download
+    linux = next(s for s in jobs["pass"]["steps"] if "actions/download-artifact@" in s.get("uses", ""))
+    # Neither pattern takes the other system's references.
+    assert not fnmatch.fnmatchcase("macos-insta-references-1", linux["with"]["pattern"])
+    assert not fnmatch.fnmatchcase("insta-references-1", download["with"]["pattern"])
+    check = next(s for s in steps if "insta-unreferenced.py" in s.get("run", ""))
+    same = next(s for s in jobs["pass"]["steps"] if "insta-unreferenced.py" in s.get("run", ""))
+    assert check["run"] == same["run"], check
+    assert set(check) == {"name", "run"}, check
+    assert steps.index(download) < steps.index(check)
 
 
 def test_ci_534_every_action_is_pinned_by_commit_and_nothing_is_granted_by_default() -> None:
