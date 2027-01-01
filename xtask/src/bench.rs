@@ -668,7 +668,8 @@ mod tests {
     #[test]
     fn gat_003_801_the_cases_with_protected_paths_are_reported_with_no_budget() {
         // #801, criterion 4: the budgets held today are unchanged, and the
-        // new cases of `gate_check` are reported only.
+        // new cases of `gate_check` are reported only; #814's criterion 5
+        // adds the text that holds what a path needs at every step.
         let new: Vec<&Budget> = BUDGETS
             .iter()
             .filter(|budget| {
@@ -685,6 +686,7 @@ mod tests {
                 "gate_check_protected_large_long_word",
                 "gate_check_protected_large_short_words",
                 "gate_check_protected_large_separators",
+                "gate_check_protected_large_steps",
             ]
         );
         for budget in new {
