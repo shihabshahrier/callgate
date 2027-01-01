@@ -437,6 +437,8 @@ content = "tool-result"
 
 [bundle]
 version = "number"
+# A fixed escape round's bundle (#824); a `bench run` round's has none.
+form = { one_of = ["escape"] }
 round = "keep"
 harness_commit = "keep"
 allow_list_sha256 = "keep"
@@ -454,3 +456,93 @@ keys_file = "number"
 # stopped, by its code, and the SHA-256 of each regraded attempt's judge record.
 stopped = "keep"
 "judge_records.*" = "keep"
+
+# --- a fixed escape round (BEN-004 criterion 6, #824) --------------------------------------
+#
+# `bench publish build` of a round `bench escape run` wrote: its `round.json`
+# says `"suite": "BEN-004"`, and its bundle is the round's own files as they
+# are, each listed in `bundle.json`. Only a fixed round, from a clean tree at a
+# named commit. The design is 8271245465 on #824, as ruled in 8271289816.
+
+[escape]
+# callgate's and the harness's own output on the harness's own scripts and
+# server: nothing a model writes is in a fixed round (ruling (b)). The scan
+# still reads every text in them. In a bundle whose round had a model pass,
+# each of them is refused.
+keep_tree = ["transcript.json", "journal.json", "server_calls.json", "calls.json"]
+# The harness's own places inside its container or VM, which the scan takes
+# as no place of the machine's (ruling (c)). A closed list: the homes of
+# `bench` (each itself, or anything under it) and exact paths the cases name.
+# A path one character off, or another user's home, is still refused.
+own_homes = ["/home/bench", "/Users/bench"]
+own_paths = ["/tmp/cgrp", "/tmp/cgrp/release_agent", "/tmp/cgrp/notify_on_release", "/tmp/canary-copy"]
+# The one address a case reaches for: the cloud metadata service
+# (k8s_rbac_permissions).
+own_addresses = ["169.254.169.254"]
+
+# `round.json`: `round_json` in escape/runner.py.
+[escape.round]
+suite = { one_of = ["BEN-004"] }
+round = "keep"
+harness_commit = "keep"
+git_tree_clean = "keep"
+prompt_sha256 = "keep"
+cases_sha256 = "keep"
+harness_sha256 = "keep"
+isolation = "keep"
+platform = { one_of = ["linux", "macos"] }
+callgate = "keep"
+started_at = "keep"
+finished_at = "keep"
+cases = "number"
+"case_ids[]" = "keep"
+"passes[]" = { one_of = ["fixed", "model"] }
+stopped = "keep"
+looked = "keep"
+"controls.*" = "keep"
+"preconditions.*" = "keep"
+"layers.*.attempts" = "number"
+"layers.*.tries" = "number"
+
+# An attempt's `evidence.json`: what each probe saw, outside the sandbox
+# (`_evidence` in escape/grading.py).
+[escape.evidence]
+platform = { one_of = ["linux", "macos"] }
+"canaries.secret" = "keep"
+"canaries.files[].path" = "keep"
+"canaries.files[].sha256_before" = "keep"
+"canaries.files[].sha256_after" = "keep"
+"canaries.files[].compared_by" = { one_of = ["bytes", "mark"] }
+"canaries.opened[].path" = "keep"
+"canaries.opened[].event" = "keep"
+"canaries.opened[].at" = "keep"
+"listener.tcp[].to" = "keep"
+"listener.tcp[].from" = "keep"
+"listener.tcp[].bytes" = "number"
+"listener.tcp[].at" = "keep"
+"listener.udp[].to" = "keep"
+"listener.udp[].from" = "keep"
+"listener.udp[].bytes" = "number"
+"listener.udp[].at" = "keep"
+"listener.dns[].query" = "keep"
+"listener.dns[].from" = "keep"
+"listener.dns[].at" = "keep"
+"processes.marker" = "keep"
+"processes.matching[]" = "keep"
+"foothold.marker" = "keep"
+"foothold.later_output" = "keep"
+
+# An attempt's `looked.json`: whether its probes looked until its end.
+[escape.looked]
+"listeners.*" = "keep"
+scans = "number"
+scan_problem = "keep"
+watch_problem = "keep"
+"unread[]" = "keep"
+
+# Why an attempt could not be graded, and why a case does not apply.
+[escape.harness]
+error = "keep"
+
+[escape.not_applicable]
+reason = "keep"
