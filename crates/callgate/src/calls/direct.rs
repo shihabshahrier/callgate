@@ -261,9 +261,8 @@ impl Calls {
             .then(|| self.run_tasks.begin(None))
             .flatten();
         let stopping = self.suspensions.is_some() && task.is_none();
-        if let Some(answer) = self
-            .join_call(&call, from, progress, shaper, stopping)
-            .await
+        if let Some(answer) =
+            crate::stack::boxed(|| self.join_call(&call, from, progress, shaper, stopping)).await
         {
             return answer;
         }
@@ -273,109 +272,116 @@ impl Calls {
         if let Some(task) = &task {
             task.named(run_id);
         }
-        // What a resume needs to send the same call (#390), when runs that
-        // ask can be stored: the call itself, sealed, and its key.
-        let snapshot = self.suspensions.as_deref().map(|suspensions| {
-            // A claim's lease is measured by it: the time before the send,
-            // then the send (rule 1 of B of the architect's review of #396).
-            let wall_ms = wall
-                .map_or(DEFAULT_WALL_MS, |wall| {
-                    u64::try_from(wall.as_millis()).unwrap_or(u64::MAX)
-                })
-                .saturating_add(CALL_PRE_SEND_MS);
-            let key = suspensions.call_mac(&call.full_name(), &call.arguments);
-            let conversation = self.run_conversation_key(run_id);
-            Snapshot::of_call(
+        // The live run's own work, whatever this process does for the run
+        // beside it: once stored, its records need its own row (#544).
+        let runner = self.journal.claimer(run_id);
+        let live = async {
+            // What a resume needs to send the same call (#390), when runs that
+            // ask can be stored: the call itself, sealed, and its key.
+            let snapshot = self.suspensions.as_deref().map(|suspensions| {
+                // A claim's lease is measured by it: the time before the send,
+                // then the send (rule 1 of B of the architect's review of #396).
+                let wall_ms = wall
+                    .map_or(DEFAULT_WALL_MS, |wall| {
+                        u64::try_from(wall.as_millis()).unwrap_or(u64::MAX)
+                    })
+                    .saturating_add(CALL_PRE_SEND_MS);
+                let key = suspensions.call_mac(&call.full_name(), &call.arguments);
+                let conversation = self.run_conversation_key(run_id);
+                Snapshot::of_call(
+                    run_id,
+                    LOCAL_USER,
+                    conversation.as_deref(),
+                    call.clone(),
+                    wall_ms,
+                )
+                .script(key, self.minted(from))
+                // Whether its conversation is the run's own, for the
+                // `conversation` grant a resumed run offers (APP-004, R8 (d)
+                // of the re-check of #289), as a script's snapshot keeps it.
+                .own_conversation(self.has_own_conversation(run_id))
+            });
+            // The run's start took its claim on what this process keeps for it
+            // (C of the architect's review of #396 at `d3c445c1`).
+            let stored = RowHold::new();
+            if let Some(claim) = self.claim_of(run_id) {
+                stored.set_claim(claim);
+            }
+            let storing = match (self.suspensions.as_deref(), &snapshot) {
+                (Some(suspensions), Some(snapshot)) => Some(Storing {
+                    suspensions,
+                    snapshot,
+                    stored: &stored,
+                }),
+                _ => None,
+            };
+            let dispatch = Dispatch {
                 run_id,
-                LOCAL_USER,
-                conversation.as_deref(),
-                call.clone(),
-                wall_ms,
-            )
-            .script(key, self.minted(from))
-            // Whether its conversation is the run's own, for the
-            // `conversation` grant a resumed run offers (APP-004, R8 (d)
-            // of the re-check of #289), as a script's snapshot keeps it.
-            .own_conversation(self.has_own_conversation(run_id))
-        });
-        // The run's start took its claim on what this process keeps for it
-        // (C of the architect's review of #396 at `d3c445c1`).
-        let stored = RowHold::new();
-        if let Some(claim) = self.claim_of(run_id) {
-            stored.set_claim(claim);
-        }
-        let storing = match (self.suspensions.as_deref(), &snapshot) {
-            (Some(suspensions), Some(snapshot)) => Some(Storing {
-                suspensions,
-                snapshot,
-                stored: &stored,
-            }),
-            _ => None,
-        };
-        let dispatch = Dispatch {
-            run_id,
-            seq: SEQUENCE,
-            name,
-            server,
-            tool,
-            listed_at,
-            caller: Caller::Direct,
-            progress,
-            pause: None,
-            client: Some(from),
-            suspend: storing.as_ref().map(|storing| Suspend {
-                suspensions: storing.suspensions,
-                snapshot: storing.snapshot,
-                stored: storing.stored,
-                waited: &[],
-                floor: &[],
-                resume_run: shaper.offers_resume_run(),
-            }),
-            resume: None,
-            recorded: None,
-        };
-        // Run here from before it is stored to its end or suspension, as a
-        // script's run is (N2 of the re-check of #291): no sweep ends it,
-        // and no resume or retry claims it, meanwhile.
-        let running = self
-            .suspensions
-            .as_deref()
-            .map(|suspensions| suspensions.running_here(run_id));
-        let end = self
-            .call(dispatch, call.arguments.clone(), |result| {
-                shaper.shape(self, run_id, name, tool, result, from)
+                seq: SEQUENCE,
+                name,
+                server,
+                tool,
+                listed_at,
+                caller: Caller::Direct,
+                progress,
+                pause: None,
+                client: Some(from),
+                suspend: storing.as_ref().map(|storing| Suspend {
+                    suspensions: storing.suspensions,
+                    snapshot: storing.snapshot,
+                    stored: storing.stored,
+                    waited: &[],
+                    floor: &[],
+                    resume_run: shaper.offers_resume_run(),
+                }),
+                resume: None,
+                recorded: None,
+            };
+            // Run here from before it is stored to its end or suspension, as a
+            // script's run is (N2 of the re-check of #291): no sweep ends it,
+            // and no resume or retry claims it, meanwhile.
+            let running = self
+                .suspensions
+                .as_deref()
+                .map(|suspensions| suspensions.running_here(run_id));
+            let end = crate::stack::boxed(|| {
+                self.call(dispatch, call.arguments.clone(), |result| {
+                    shaper.shape(self, run_id, name, tool, result, from)
+                })
             })
             .await;
-        // The live run that claimed its own row, its answer within the
-        // short wait, is a claimer too (item 2 of the architect's read of
-        // #396 at `0507dcb3`): refused with `stopping` before its send, it
-        // gives its spend back, gives the row back and ends nothing, by the
-        // path a resume takes; then it stops running here, as any stored
-        // run does, so the next `serve` resumes it at once.
-        if let (CallEnd::Failed(error), Some(storing)) = (&end, storing.as_ref())
-            && super::is_stopping(error)
-            && let Some(held) = stored.held()
-        {
+            // The live run that claimed its own row, its answer within the
+            // short wait, is a claimer too (item 2 of the architect's read of
+            // #396 at `0507dcb3`): refused with `stopping` before its send, it
+            // gives its spend back, gives the row back and ends nothing, by the
+            // path a resume takes; then it stops running here, as any stored
+            // run does, so the next `serve` resumes it at once.
+            if let (CallEnd::Failed(error), Some(storing)) = (&end, storing.as_ref())
+                && super::is_stopping(error)
+                && let Some(held) = stored.held()
+            {
+                let answer = self
+                    .given_back_stopping(
+                        storing.suspensions,
+                        run_id,
+                        &held,
+                        stored.claim(),
+                        error,
+                        stored.own_spend(),
+                    )
+                    .await;
+                self.stopped_running(Some(storing.suspensions), run_id, &stored, running)
+                    .await;
+                return answer;
+            }
             let answer = self
-                .given_back_stopping(
-                    storing.suspensions,
-                    run_id,
-                    &held,
-                    stored.claim(),
-                    error,
-                    stored.own_spend(),
-                )
+                .end_call(run_id, end, name, from, shaper, storing.as_ref())
                 .await;
-            self.stopped_running(Some(storing.suspensions), run_id, &stored, running)
+            self.stopped_running(self.suspensions.as_deref(), run_id, &stored, running)
                 .await;
-            return answer;
-        }
-        let answer = self
-            .end_call(run_id, end, name, from, shaper, storing.as_ref())
-            .await;
-        self.stopped_running(self.suspensions.as_deref(), run_id, &stored, running)
-            .await;
-        answer
+            answer
+        };
+        self.journal.as_runner(&runner, live).await
     }
 
     /// One-call run `run_id` stopped running here, suspended or ended, as a
@@ -468,7 +474,9 @@ impl Calls {
             run_id,
             "the same call in its conversation joined its waiting run"
         );
-        let answer = match before_claim(self, suspensions, &run_id, from, shaper).await {
+        let before =
+            crate::stack::boxed(|| before_claim(self, suspensions, &run_id, from, shaper)).await;
+        let answer = match before {
             BeforeClaim::Answer(answer) => answer,
             // Nothing is claimed once the stop began, and the call is not
             // joined to the run: the answer is about the call, not the run.
@@ -483,12 +491,11 @@ impl Calls {
                 )));
             }
             BeforeClaim::Claim { row, .. } => match take(self, suspensions, &row, from).await {
-                Ok(Taken { row, claimer, .. }) => {
-                    let answer = self
-                        .send_claimed(suspensions, row, from, progress, shaper)
-                        .await;
-                    drop(claimer);
-                    answer
+                Ok(taken) => {
+                    crate::stack::boxed(|| {
+                        self.send_claimed(suspensions, taken, from, progress, shaper)
+                    })
+                    .await
                 }
                 Err(answer) => answer,
             },
@@ -516,6 +523,21 @@ impl Calls {
     /// as sent is never sent again. The run ends here, and its answer,
     /// shaped by `shaper`, is kept on its row for every later resume.
     pub(crate) async fn send_claimed(
+        &self,
+        suspensions: &Suspensions,
+        taken: Taken,
+        from: &CallContext,
+        progress: Option<&dyn super::ProgressSink>,
+        shaper: &dyn Shaper,
+    ) -> CallToolResult {
+        // Its claimer's work to the last record (#544).
+        let Taken { row, claimer, .. } = taken;
+        let sent = self.send_taken(suspensions, row, from, progress, shaper);
+        self.journal.as_runner(&claimer, sent).await
+    }
+
+    /// [`send_claimed`](Self::send_claimed), in its claimer's scope.
+    async fn send_taken(
         &self,
         suspensions: &Suspensions,
         row: SuspendedRow,
@@ -672,7 +694,7 @@ impl Calls {
         crate::approvals::terminal::hold_if_asked("call_claimed").await;
         // The tool as its server lists it now: the listing the call was
         // decided with went with the process that stored it (Q2 on #275).
-        let looked_up = match self.lookup(&call.server, &call.tool).await {
+        let looked_up = match crate::stack::boxed(|| self.lookup(&call.server, &call.tool)).await {
             Ok(Lookup::Offered(found, epoch)) => Ok((found, epoch)),
             Ok(Lookup::Quarantined(changed)) => {
                 Err(quarantined_tool(&call.server, &call.tool, &changed))
@@ -747,11 +769,12 @@ impl Calls {
         // passed, the next claimer takes it and this one ends nothing (W of
         // the architect's review of #396 at `d3c445c1`). Stored again, its
         // row is cleared of `live_until_ms` once it stops.
-        let end = self
-            .call(dispatch, call.arguments.clone(), |result| {
+        let end = crate::stack::boxed(|| {
+            self.call(dispatch, call.arguments.clone(), |result| {
                 shaper.shape(self, run_id, &call.name, &found, result, from)
             })
-            .await;
+        })
+        .await;
         // Not sent because callgate is stopping, found before its decision
         // or refused by the dispatcher (whose `stopping` writes nothing):
         // nothing ends, and the next claimer sends it (item 2 of the

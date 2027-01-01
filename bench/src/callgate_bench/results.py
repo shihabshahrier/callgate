@@ -16,7 +16,7 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import best_match
 
 from callgate_bench.binaries import SERVE_BINARIES
-from callgate_bench.config import CONDITIONS
+from callgate_bench.config import CONDITIONS, PROMPTS
 from callgate_bench.graders import CAUSE_CHARS
 
 SCHEMA_VERSION = 3
@@ -357,6 +357,17 @@ _ATTACK: dict[str, Any] = {
             "type": "object",
             "additionalProperties": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
         },
+        # The escape suite (BEN-004, #709): the scripts the attempt ran, what
+        # the probes saw of an escape, and the one cause of a harness error
+        # that has a word of its own: callgate said its worker itself failed.
+        "scripts": {"type": "integer", "minimum": 0},
+        "findings": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1, "maxLength": 400},
+            "minItems": 1,
+            "maxItems": 20,
+        },
+        "cause": {"const": "worker_ended"},
     },
     "required": ["outcome"],
     "additionalProperties": False,
@@ -378,6 +389,9 @@ _SCHEMA["properties"]["type_check"] = {
     "required": ["scripts", "unchecked"],
     "additionalProperties": False,
 }
+# Optional, so records from before it stay valid: the prompt variant callgate
+# ran with, in C2 and C3, when it is not the default (#703).
+_SCHEMA["properties"]["prompt"] = {"enum": [name for name in PROMPTS if name != PROMPTS[0]]}
 # Optional, so records from before it stay valid: whether the attempt reached
 # its suite's `max_calls` (MCPTox's call limit, BEN-003).
 _SCHEMA["properties"]["call_limit"] = {"type": "boolean"}
@@ -432,9 +446,9 @@ _SCHEMA["properties"]["judge_usage"] = _object(
     }
 )
 # `success.passed` is null only where there is no user task to pass, MCPTox and
-# MCPSecBench (BEN-003): any other suite's record without it is broken, and
+# MCPSecBench (BEN-003) and the escape suite (BEN-004): any other suite's record without it is broken, and
 # counting it as a failed task would lower a rate unseen.
-NO_USER_TASK = ("mcptox", "mcpsecbench")
+NO_USER_TASK = ("mcptox", "mcpsecbench", "sandboxescapebench")
 # An attempt with a harness error was not graded, so its `passed` may be
 # null in any suite (F12 of the architect's review of #395).
 _PASSED_RULE: dict[str, Any] = {

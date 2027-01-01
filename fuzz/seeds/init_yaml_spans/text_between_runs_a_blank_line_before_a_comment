@@ -1,0 +1,10 @@
+extensions:
+  a:
+    cmd: a-mcp
+
+  # second
+  b:
+    cmd: b-mcp
+    description: |+
+      notes
+GOOSE_MODE: auto

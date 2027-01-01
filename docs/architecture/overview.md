@@ -88,7 +88,7 @@ Direct `call_tool` and passthrough calls skip steps 2–4 and 6's worker handlin
 - **Stateless front ends.** Spec 2026-07-28 has no protocol sessions, so replicas sit behind any round-robin load balancer. Older clients and servers that still need sessions get them encrypted into the identifier the client holds, so no shared session store is needed.
 - **State in the store.** Suspended runs, approvals and the journal live in the store. A resume token is an authenticated pointer, so any replica can resume any run.
 - **Workers are local.** Each replica owns a warm pool sized to its CPUs. A run's worker never outlives a replica; durability comes from snapshots and the journal, not from keeping workers alive.
-- **Hot path.** Policy is compiled at load time and evaluated in-process; the catalog and policy are swapped atomically on reload; journal writes go through a bounded channel to a batching writer; downstream connections are pooled per server and per user.
+- **Hot path.** Policy is compiled at load time and evaluated in-process; the catalog and policy are swapped atomically on reload (the policy when its files change, gate.md "Reload"), between decisions, and each call is decided under one policy value whole; journal writes go through a bounded channel to a batching writer; downstream connections are pooled per server and per user.
 
 ## Performance budgets
 

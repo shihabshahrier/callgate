@@ -7,12 +7,12 @@ Status: draft v0.1 · 2026-11-01
 | Channel | Command | Built from | Phase |
 |---|---|---|---|
 | Homebrew | `brew install shahriar-labs/tap/callgate` | Signed release binaries | 3 |
-| Shell installer (macOS, Linux) | `curl -LsSf <release URL>/callgate-installer.sh \| sh` | Signed release binaries | 3 |
+| Shell installer (macOS, Linux) | `curl --proto '=https' --tlsv1.2 -LsSf <release URL>/callgate-installer.sh \| sh` | Signed release binaries | 3 |
 | PowerShell installer (Windows) | `irm <release URL>/callgate-installer.ps1 \| iex` | Signed release binaries | After v0.1, with Windows (#617) |
 | PyPI launcher | `uvx --from callgate-mcp callgate` / `pip install callgate-mcp` (PyPI refuses `callgate` beside `call-gate`) | Binary wheels | 3 |
 | npm launcher | `npx callgate` | Root package plus `@shahriar-labs/*` platform packages | 3 |
 | crates.io | `cargo install callgate-cli callgate-schema` (the binaries, both crates at the same version); `callgate` (library crate) | Source | 3 |
-| Docker | `docker run -i --rm ghcr.io/shahriar-labs/callgate`, with the flags of [docker.md](reference/docker.md) | The static musl binaries, on an empty base; signed (#538) | 3 |
+| Docker | `docker run -i --rm <image>`, with the flags of [docker.md](reference/docker.md) | The static musl binaries, on an empty base; the index has a GitHub attestation (#538) | 3 |
 | Python library | Import name `callgate`. Its PyPI name is decided at Phase 4: PyPI refuses `callgate`, and `callgate-mcp` is the launcher | PyO3 wheels | 4 |
 | npm library | `npm i callgate` (same package, library API) | napi-rs packages | 4 |
 | MCP Registry | listing as a server | — | 3 |

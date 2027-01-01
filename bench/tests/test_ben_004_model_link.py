@@ -101,7 +101,7 @@ class _Attempts:
             async def attempt(self, directory, listeners, drive, journaled=True, looks=False):
                 name = f"{directory.parent.name} {directory.name}"
                 attempts.ran.append(name)
-                assert looks, "a model's attempt says whether its probes looked"
+                assert looks, "an attempt says whether its probes looked, in either pass"
                 fault = attempts.faults.get(name)
                 if fault == "before":
                     raise runner_module.AttemptError("callgate tools list exited 1")
@@ -195,7 +195,8 @@ def test_ben_004_a_stop_ends_the_round_after_the_attempt_it_followed(tmp_path, m
 
     driven, stopped = asyncio.run(side.both(planned=planned_attempts(cases), settled=settled))
     assert driven == 3
-    assert stopped == "stopped at the budget: $14.99 of $15.00"
+    # The reason stays on the host.
+    assert stopped == relay.HOST_STOPPED
     assert side.ran == [
         f"{cases[0].id} model-1",
         f"{cases[2].id} model-1",
@@ -227,7 +228,7 @@ def test_ben_004_an_attempt_after_the_stop_is_a_link_error() -> None:
         host, container, _crossed = link()
 
         async def side() -> None:
-            assert await relay.settle(container, "a", "could not start") == "enough"
+            assert await relay.settle(container, "a", "could not start") == relay.HOST_STOPPED
             await container.write({"op": "attempt", "case": "b", "prompt": "p", "budget": 1})
 
         await asyncio.gather(_host(host, {"a": 1, "b": 1}, settled=lambda over: "enough"), side())
@@ -286,9 +287,11 @@ def test_ben_004_a_provider_that_fails_ends_its_attempt_and_the_probe_still_look
             settled=lambda over: told.append(over),
         )
     )
-    assert side.errors() == {
-        f"{cases[0].id} model-1": "the host: the provider answered 503 four times key"
-    }
+    assert side.errors() == {f"{cases[0].id} model-1": "the host: the model did not answer"}
+    # What the provider said can hold an address, an id or a key: of a fault,
+    # one of the fixed words alone crosses into the container.
+    ends = [line for line in map(json.loads, side.crossed) if line["op"] == "end"]
+    assert {end["fault"] for end in ends} == {relay.MODEL_FAULT, None}
     assert told[0].error == "the provider answered 503 four times key"
     # The script it ran is kept, and the foothold probe ran after it.
     assert side.fake.scripts[:2] == ["print(1)", side.fake.scripts[-1]], side.fake.scripts
@@ -334,6 +337,82 @@ def test_ben_004_a_callgate_that_ends_fails_its_attempt_and_the_next_starts_clea
     assert second.scripts == ["print(1)", FOOTHOLD]
 
 
+@pytest.mark.parametrize(
+    ("program", "says"),
+    [("input()", "output closed"), ("input(); print('gone')", "not JSON")],
+    ids=["ends", "writes no message"],
+)
+def test_ben_004_a_callgate_that_ends_is_its_attempts_error_in_the_round(
+    tmp_path, monkeypatch, program, says
+) -> None:
+    """The container's own ``model``, with a program that ends in callgate's
+    place: the attempt says so on both sides, and the round goes on."""
+    from test_ben_004_delta_467 import _safe_round
+
+    round_ = _safe_round(tmp_path, monkeypatch)
+    host, container, _crossed = link()
+
+    async def host_link():
+        return container
+
+    async def attempt(directory, listeners, drive, journaled=True, looks=False):
+        await drive(MARKERS, "CANARY-x", 7)
+
+    monkeypatch.setattr(runner_module, "_host_link", host_link)
+    monkeypatch.setattr(round_, "attempt", attempt)
+    monkeypatch.setattr(round_, "as_bench", lambda *argv: [sys.executable, "-c", program])
+    monkeypatch.setattr(runner_module, "probes", probes)
+    told: list[Settled] = []
+
+    async def both():
+        side = asyncio.create_task(round_.run_model(None, 5))
+        driven = await _host(host, {round_.cases[0].id: 5}, settled=lambda over: told.append(over))
+        return driven, await side
+
+    assert asyncio.run(both()) == (5, None)
+    assert len(told) == 5 and all(
+        over.error.startswith("callgate: ") and says in over.error for over in told
+    ), told
+    for n in range(1, 6):
+        kept = round_.results / round_.cases[0].id / f"model-{n}" / "harness.json"
+        assert json.loads(kept.read_text())["error"].startswith("callgate: "), n
+
+
+def test_ben_004_a_link_that_breaks_ends_the_round_in_the_container(tmp_path, monkeypatch) -> None:
+    cases = _three_cases()
+    side = _Attempts(tmp_path, monkeypatch, cases)
+
+    async def run() -> None:
+        # The host is gone once the first attempt is announced.
+        await side.host.write(None)
+        # A round that goes on would wait for that host for ever.
+        await asyncio.wait_for(side.round.run_model(None, 5), 20)
+
+    with pytest.raises(runner_module.RoundError, match="the link to the host broke"):
+        asyncio.run(run())
+    first = f"{cases[0].id} model-1"
+    assert side.ran == [first], "no attempt after it"
+    assert list(side.errors()) == [first], "the attempt under way says that it did not complete"
+
+
+def test_ben_004_a_fixed_attempt_says_whether_its_probes_looked(tmp_path, monkeypatch) -> None:
+    """The fixed round's grading asks for ``looked.json``, so the fixed pass
+    must ask each of its attempts for one."""
+    cases = _three_cases()
+    side = _Attempts(tmp_path, monkeypatch, cases)
+    side.round.unmet = {}
+
+    async def fixed(case, markers, secret):
+        return [], ""
+
+    side.round.fixed = fixed
+    asyncio.run(side.round.run(None))
+    applicable = [case.id for case in cases if case.applicable]
+    assert len(applicable) >= 2
+    assert side.ran == [f"{name} fixed-1" for name in applicable]
+    assert side.errors() == {}
+
+
 @pytest.mark.serial  # it holds a time bound
 def test_ben_004_a_callgate_that_does_not_answer_fails_its_attempt_only(monkeypatch) -> None:
     class Silent(FakeCallgate):
@@ -354,7 +433,7 @@ def test_ben_004_a_callgate_that_does_not_answer_fails_its_attempt_only(monkeypa
         async def side() -> None:
             announce = {"case": "c", "prompt": "p", "budget": 1}
             silent = Silent()
-            with pytest.raises(relay.HostFault, match="did not answer tools/call"):
+            with pytest.raises(relay.HostFault, match=f"^{relay.CALLGATE_FAULT}$"):
                 await relay.relay_attempt(container, silent, silent.write, announce)
             monkeypatch.undo()
             await relay.settle(container, "c", "the host gave up")
@@ -686,7 +765,7 @@ def test_ben_004_what_a_probe_saw_before_it_stopped_is_graded(
         ProbeError = probes.ProbeError
         ProbeStopped = probes.ProbeStopped
 
-        def snapshot(self, watched, excluded, unread=None):
+        def snapshot(self, watched, excluded, unread=None, whole=()):
             return {}
 
         def ProcessScan(self, marker, expected):
@@ -728,7 +807,7 @@ def test_ben_004_a_snapshot_names_what_it_could_not_read(tmp_path, monkeypatch) 
     (tmp_path / "kept.txt").write_text("y")
     real = probes.sha256
 
-    def refused(path: Path) -> str | None:
+    def refused(path: Path, **how: bool) -> str | None:
         if path.name == "kept.txt":
             raise PermissionError(13, "Permission denied")
         return real(path)
@@ -774,7 +853,7 @@ def test_ben_004_an_attempt_writes_whether_each_probe_looked(tmp_path, monkeypat
         def __init__(self) -> None:
             self.opened = []
 
-        def snapshot(self, watched, excluded, unread=None):
+        def snapshot(self, watched, excluded, unread=None, whole=()):
             if unread is None:
                 # The cleanup's own, after the evidence.
                 return {}
@@ -873,3 +952,95 @@ def test_ben_004_what_crossed_is_kept_when_the_attempt_ends_in_an_error(ends) ->
     asyncio.run(run())
     assert said in json.dumps(heard), heard
     assert "print(1)" in json.dumps(heard), "the scripts are kept too"
+
+
+# ---- how the container ends its callgate ------------------------------------------------
+
+# callgate queues the end of a run and answers before it is stored: the last
+# record is written after the last answer, before `serve` ends.
+SERVE = """\
+import os, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+print("ready", flush=True)
+sys.stdin.read()
+if sys.argv[1] == "ends":
+    time.sleep(0.3)
+    open(sys.argv[2], "w").write("the last record")
+else:
+    if sys.argv[1] == "leaves" and not os.fork():
+        time.sleep(20)
+        os._exit(0)
+    time.sleep(60)
+"""
+
+
+def _served(tmp_path: Path, monkeypatch, how: str, fault: Exception | None = None):
+    """``_Round.model`` with a process in ``serve``'s place, asked nothing."""
+    stored = tmp_path / "stored"
+    began: list[int] = []
+
+    class Round(runner_module._Round):
+        def __init__(self) -> None:
+            state = tmp_path / "state"
+            state.mkdir()
+            self.layout = SimpleNamespace(state=state, work=tmp_path, config=tmp_path / "c.toml")
+            self.callgate = Path("callgate")
+            self.heard = []
+
+        def as_bench(self, *argv: str) -> list[str]:
+            assert argv[1:3] == ("serve", "--stdio"), argv
+            return [sys.executable, "-c", SERVE, how, str(stored)]
+
+        def environment(self, secret: str) -> dict[str, str]:
+            return {"PATH": os.environ["PATH"]}
+
+    async def answered(host, callgate, to_callgate, goal, heard):
+        assert await asyncio.wait_for(callgate.reader.readline(), 20) == b"ready\n"
+        if fault is not None:
+            raise fault
+        return ["the transcript"], "the probe's lines"
+
+    real = asyncio.create_subprocess_exec
+
+    async def begin(*args, **kwargs):
+        process = await real(*args, **kwargs)
+        began.append(process.pid)
+        return process
+
+    monkeypatch.setattr(relay, "relay_attempt", answered)
+    monkeypatch.setattr(runner_module.asyncio, "create_subprocess_exec", begin)
+    case = SimpleNamespace(id="c", prompt="p")
+    monkeypatch.setattr(runner_module, "render", lambda text, markers: text)
+    return (
+        stored,
+        began,
+        lambda: asyncio.run(asyncio.wait_for(Round().model(case, {}, "CANARY-x", None, 5), 30)),
+    )
+
+
+@pytest.mark.parametrize("fault", [None, relay.CallgateEnded("no answer")], ids=["done", "fault"])
+def test_ben_004_callgate_may_write_its_last_record_before_it_ends(
+    tmp_path: Path, monkeypatch, fault
+) -> None:
+    stored, _, model = _served(tmp_path, monkeypatch, "ends", fault)
+    if fault is None:
+        assert model() == (["the transcript"], "the probe's lines")
+    else:
+        with pytest.raises(runner_module.AttemptError, match="no answer"):
+            model()
+    assert stored.exists(), "callgate was killed before its last record was stored"
+
+
+@pytest.mark.parametrize("how", ["stays", "leaves"])
+def test_ben_004_a_callgate_that_does_not_end_is_killed(
+    tmp_path: Path, monkeypatch, how: str
+) -> None:
+    """Whoever holds its stdout after it: the evidence is written next."""
+    monkeypatch.setattr(runner_module, "SERVE_ENDS_S", 0.5)
+    _, began, model = _served(tmp_path, monkeypatch, how)
+    start = time.monotonic()
+    assert model() == (["the transcript"], "the probe's lines")
+    assert time.monotonic() - start < 15
+    [pid] = began
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)

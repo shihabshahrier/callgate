@@ -18,7 +18,7 @@
 use std::collections::{HashSet, VecDeque};
 
 use crate::LineRedactor;
-use crate::error::quoted;
+use crate::error::quoted_start;
 use callgate_proto::private_key::{PREFIX, private_name};
 use rmcp::RoleServer;
 use rmcp::model::{ErrorData, RequestId};
@@ -52,6 +52,10 @@ pub enum Refusal {
     PrivateKey(&'static str),
     /// It nests [`MAX_NESTING`] + 1 deep or more.
     TooDeep,
+    /// As parsed, it holds a float that is not finite: a number its field
+    /// cannot hold, which would be written back as `null` (#742;
+    /// [`crate::parsed_refusal`]). Found after the parse, not by the scan.
+    NotFinite,
 }
 
 impl Refusal {
@@ -61,29 +65,10 @@ impl Refusal {
     /// (F3); or the nesting.
     pub fn named(&self, redactor: Option<&dyn LineRedactor>) -> String {
         match self {
-            Self::RepeatedKey { key, cut } => {
-                // A key cut before it was redacted may end in the start of
-                // a secret the redactor cannot match: that start is dropped
-                // as `quoted` drops one at its own cut (F1 of the re-review
-                // of #339), and the cut is marked.
-                match redactor {
-                    Some(redactor) if *cut => {
-                        let mut redacted = redactor.redact(key);
-                        let mut end = redacted
-                            .len()
-                            .saturating_sub(redactor.partial_suffix(&redacted));
-                        while !redacted.is_char_boundary(end) {
-                            end -= 1;
-                        }
-                        redacted.truncate(end);
-                        redacted.push('…');
-                        quoted(&redacted, Some(redactor))
-                    }
-                    _ => quoted(key, redactor),
-                }
-            }
+            Self::RepeatedKey { key, cut } => quoted_start(key, *cut, redactor),
             Self::PrivateKey(name) => (*name).to_owned(),
             Self::TooDeep => format!("nesting deeper than {MAX_NESTING}"),
+            Self::NotFinite => "a number its field cannot hold".to_owned(),
         }
     }
 
@@ -95,7 +80,7 @@ impl Refusal {
             Self::RepeatedKey { .. } => {
                 "it repeats a key in one of its objects, so it reads two ways".to_owned()
             }
-            Self::PrivateKey(_) | Self::TooDeep => self.reason(None),
+            Self::PrivateKey(_) | Self::TooDeep | Self::NotFinite => self.reason(None),
         };
         format!("callgate refused the message: {reason}")
     }
@@ -116,6 +101,9 @@ impl Refusal {
             }
             Self::TooDeep => {
                 format!("it nests deeper than {MAX_NESTING}, which callgate does not read")
+            }
+            Self::NotFinite => {
+                "it holds a number its field cannot hold, which would read as infinity".to_owned()
             }
         }
     }
@@ -493,8 +481,9 @@ pub fn repeated_key(message: &[u8]) -> Option<String> {
 /// What callgate's own request gets when the client's answer to it is
 /// refused (F7): the answer's content is not quoted.
 pub(crate) const REFUSED_ANSWER: &str = "callgate refused the client's answer: it repeats a key in \
-                                         one of its objects, has a key serde_json keeps for itself, or \
-                                         nests too deep, so it was not read";
+                                         one of its objects, has a key serde_json keeps for itself, \
+                                         nests too deep, or holds a number its field cannot hold, so it \
+                                         was not read";
 
 /// Whether `error`, a client's answer to callgate's own request, is the one
 /// callgate made of an answer it refused (F7; [`REFUSED_ANSWER`]): the
@@ -503,9 +492,15 @@ pub fn is_refused_answer(error: &rmcp::service::ServiceError) -> bool {
     matches!(error, rmcp::service::ServiceError::McpError(data) if data.message == REFUSED_ANSWER)
 }
 
-/// The answers to a client's refused requests, for [`Answering`] to send:
-/// each request's id, when it can be told, and what the client is told.
-type Answers = std::sync::Arc<std::sync::Mutex<VecDeque<(Option<RequestId>, String)>>>;
+/// The answers to a client's refused requests and lines that are not JSON,
+/// for [`Answering`] to send: each request's id, when it can be told, and
+/// the error the client is told.
+type Answers = std::sync::Arc<std::sync::Mutex<VecDeque<(Option<RequestId>, ErrorData)>>>;
+
+/// What a client's line that is not JSON is told (#453): JSON-RPC 2.0's
+/// parse error, with `id: null`.
+pub(crate) const NOT_JSON: &str = "callgate could not read the line: it is not JSON, it is cut \
+                                   short, or it has a byte that is not UTF-8";
 
 /// A client's stdio input, read a line at a time before rmcp: a line that
 /// repeats a key, has one serde_json keeps for itself, or nests too deep, is
@@ -514,8 +509,11 @@ type Answers = std::sync::Arc<std::sync::Mutex<VecDeque<(Option<RequestId>, Stri
 /// `-32600` by [`Answering`], and nothing of it reaches rmcp (#588); an
 /// answer to one of callgate's own requests becomes a JSON-RPC error for
 /// that request ([`REFUSED_ANSWER`]), so it fails at once; and a
-/// notification is dropped. A line longer than the bound on one message
-/// passes as it is, for rmcp to refuse.
+/// notification is dropped. A line that is not JSON is answered `-32700`
+/// with `id: null`, one answer for each, and nothing of it reaches rmcp,
+/// which would drop it unanswered (#453); a line of white space alone is no
+/// message, and passes. A line longer than the bound on one message passes
+/// as it is, for rmcp to refuse.
 pub(crate) struct RefusingLines<R> {
     inner: R,
     line: Vec<u8>,
@@ -523,20 +521,26 @@ pub(crate) struct RefusingLines<R> {
     pending: VecDeque<u8>,
     /// The line passed the bound: the rest of it passes as it is.
     overflow: bool,
-    logged: bool,
+    /// Whether a refused message was logged: once at `warn`, then `debug`.
+    /// Shared with [`Answering`], which refuses after rmcp's parse (#742).
+    logged: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Nothing more is read while one waits to be sent.
     answers: Answers,
 }
 
 impl<R> RefusingLines<R> {
-    fn new(inner: R, answers: Answers) -> Self {
+    fn new(
+        inner: R,
+        answers: Answers,
+        logged: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
         Self {
             answers,
             inner,
             line: Vec::new(),
             pending: VecDeque::new(),
             overflow: false,
-            logged: false,
+            logged,
         }
     }
 
@@ -550,19 +554,16 @@ impl<R> RefusingLines<R> {
                     self.pending.push_back(b'\n');
                 }
             }
-            Some((refusal, becomes)) => {
-                if !self.logged {
-                    self.logged = true;
-                    tracing::warn!(
-                        refused = %refusal.named(None),
-                        "a client message was refused: {}; later ones are logged at debug",
-                        refusal.reason(None)
-                    );
-                } else {
-                    tracing::debug!("another client message was refused");
-                }
+            Some((None, Becomes::Answered(None))) => {
+                tracing::debug!("a client line that is not JSON was answered with a parse error");
+                waiting(&self.answers).push_back((None, ErrorData::parse_error(NOT_JSON, None)));
+            }
+            Some((None, _)) => {}
+            Some((Some(refusal), becomes)) => {
+                log_refused(&self.logged, &refusal);
                 match becomes {
-                    Becomes::Answered(id) => waiting(&self.answers).push_back((id, refusal.told())),
+                    Becomes::Answered(id) => waiting(&self.answers)
+                        .push_back((id, ErrorData::invalid_request(refusal.told(), None))),
                     Becomes::Line(instead) => {
                         self.pending.extend(instead);
                         self.pending.push_back(b'\n');
@@ -590,8 +591,12 @@ enum Becomes {
 }
 
 /// `None` when a client's `line` is not refused; else why, and what becomes
-/// of it (#336; F6 and F7 of the architect's review of #339; #588). The
-/// whole line is read first, so its top-level `id`s are counted to its end:
+/// of it (#336; F6 and F7 of the architect's review of #339; #588). A line
+/// that is not JSON (#453) has no refusal of the key scan's, and is answered
+/// without an `id` with a parse error: JSON-RPC 2.0 reads no id from it.
+/// Nesting too deep is the key scan's refusal, though serde_json refuses it
+/// too. Otherwise the whole line is read first, so its top-level `id`s are
+/// counted to its end:
 /// - a request (a top-level `method` and an `id`): answered with its one
 ///   `id`, or without one when that cannot be told
 ///   ([`KeyScan::top_level_id`]);
@@ -603,7 +608,10 @@ enum Becomes {
 ///   (`-32600`), so callgate's request fails at once and nothing of the
 ///   answer is read: an approval it answered is not approved, and expires.
 ///   With none, it is dropped (F7, as ruled on #339).
-fn refused_line(line: &[u8]) -> Option<(Refusal, Becomes)> {
+fn refused_line(line: &[u8]) -> Option<(Option<Refusal>, Becomes)> {
+    if crate::syntax::read_line(line) == (crate::syntax::Read::NotJson { too_deep: false }) {
+        return Some((None, Becomes::Answered(None)));
+    }
     let mut scan = KeyScan::new();
     for &byte in line {
         scan.byte(byte);
@@ -627,13 +635,13 @@ fn refused_line(line: &[u8]) -> Option<(Refusal, Becomes)> {
     } else {
         Becomes::Answered(scan.top_level_id())
     };
-    Some((refusal, becomes))
+    Some((Some(refusal), becomes))
 }
 
 /// What [`RefusingLines`] passes on for `input`, a client's stdio input,
-/// read whole: each refused line taken out, or replaced when it is an answer
-/// ([`refused_line`]), every other line as it is. For the `repeated_keys`
-/// fuzz target.
+/// read whole: each refused line, and each line that is not JSON (#453),
+/// taken out, or replaced when it is a refused answer ([`refused_line`]),
+/// every other line as it is. For the `repeated_keys` fuzz target.
 pub fn refuse_lines(input: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(input.len());
     let mut lines = input.split(|b| *b == b'\n').peekable();
@@ -707,7 +715,23 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for RefusingLines<R> 
     }
 }
 
-fn waiting(answers: &Answers) -> std::sync::MutexGuard<'_, VecDeque<(Option<RequestId>, String)>> {
+/// Logs a client's refused message: the first at `warn`, with why, and the
+/// later ones at `debug`.
+fn log_refused(logged: &std::sync::atomic::AtomicBool, refusal: &Refusal) {
+    if logged.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::debug!("another client message was refused");
+    } else {
+        tracing::warn!(
+            refused = %refusal.named(None),
+            "a client message was refused: {}; later ones are logged at debug",
+            refusal.reason(None)
+        );
+    }
+}
+
+fn waiting(
+    answers: &Answers,
+) -> std::sync::MutexGuard<'_, VecDeque<(Option<RequestId>, ErrorData)>> {
     answers
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -720,6 +744,7 @@ fn waiting(answers: &Answers) -> std::sync::MutexGuard<'_, VecDeque<(Option<Requ
 pub(crate) struct Answering<T> {
     inner: T,
     answers: Answers,
+    logged: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// An answer still being written. It is kept here, since rmcp may drop
     /// a [`receive`](Transport::receive) half-way and call it again.
     sending: Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>>,
@@ -732,11 +757,115 @@ where
     W: tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
     let answers = Answers::default();
-    let lines = RefusingLines::new(input, answers.clone());
+    let logged = std::sync::Arc::default();
+    let lines = RefusingLines::new(input, answers.clone(), std::sync::Arc::clone(&logged));
+    let output = NullParseErrorIds::new(output);
     Answering {
         inner: rmcp::transport::async_rw::AsyncRwTransport::new(lines, output),
         answers,
+        logged,
         sending: None,
+    }
+}
+
+/// The start of a parse error with no `id` as rmcp's codec writes it: one
+/// line of compact JSON, its fields in this order.
+const PARSE_ERROR_START: &[u8] = br#"{"jsonrpc":"2.0","error":{"code":-32700,"#;
+/// The same, with JSON-RPC 2.0's `"id":null`.
+const NULL_ID_START: &[u8] = br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"#;
+
+/// A client's stdio output under rmcp's codec, which writes each message as
+/// one line of compact JSON. rmcp leaves an error's `id` out when it has
+/// none; JSON-RPC 2.0 has a parse error's `id` `null`, as answer 3 on #453
+/// does, so a `-32700` with no `id` (callgate's answer to a line that is not
+/// JSON, [`NOT_JSON`]) is written with `"id":null`. Every other line passes
+/// as it is: a refused request's `-32600` keeps no `id` key (#588). It holds
+/// at most what rmcp wrote since the last time the client took it, plus the
+/// start of one line.
+pub(crate) struct NullParseErrorIds<W> {
+    inner: W,
+    /// Bytes for `inner`, as they are to be written.
+    out: VecDeque<u8>,
+    /// The start of the line being written, while it may be a parse error's.
+    start: Vec<u8>,
+    /// Whether the line being written is known not to start so, or was
+    /// rewritten already.
+    decided: bool,
+}
+
+impl<W> NullParseErrorIds<W> {
+    pub(crate) fn new(inner: W) -> Self {
+        Self {
+            inner,
+            out: VecDeque::new(),
+            start: Vec::new(),
+            decided: false,
+        }
+    }
+
+    fn push(&mut self, byte: u8) {
+        if self.decided {
+            self.out.push_back(byte);
+            self.decided = byte != b'\n';
+            return;
+        }
+        self.start.push(byte);
+        if byte == b'\n' || !PARSE_ERROR_START.starts_with(&self.start) {
+            self.out.extend(self.start.drain(..));
+            self.decided = byte != b'\n';
+        } else if self.start.len() == PARSE_ERROR_START.len() {
+            self.start.clear();
+            self.out.extend(NULL_ID_START);
+            self.decided = true;
+        }
+    }
+}
+
+impl<W: tokio::io::AsyncWrite + Unpin> NullParseErrorIds<W> {
+    /// Writes out what is ready for `inner`.
+    fn drain(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        use std::task::{Poll, ready};
+        while !self.out.is_empty() {
+            let (ready_bytes, _) = self.out.as_slices();
+            let written = ready!(std::pin::Pin::new(&mut self.inner).poll_write(cx, ready_bytes))?;
+            if written == 0 {
+                return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
+            }
+            self.out.drain(..written);
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for NullParseErrorIds<W> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::ready!(self.drain(cx))?;
+        for &byte in buf {
+            self.push(byte);
+        }
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::ready!(self.drain(cx))?;
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = &mut *self;
+        this.out.extend(this.start.drain(..));
+        std::task::ready!(this.drain(cx))?;
+        std::pin::Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
 
@@ -758,8 +887,7 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for Answering<T> {
                 self.sending = None;
             }
             let next = waiting(&self.answers).pop_front();
-            if let Some((id, told)) = next {
-                let error = ErrorData::invalid_request(told, None);
+            if let Some((id, error)) = next {
                 let sending = self
                     .inner
                     .send(TxJsonRpcMessage::<RoleServer>::error(error, id));
@@ -778,8 +906,33 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for Answering<T> {
                 Poll::Pending => Poll::Pending,
             })
             .await;
-            if let Some(message) = received {
-                return message;
+            let Some(message) = received else {
+                continue;
+            };
+            let message = message?;
+            // TRU-003 (#742): a float that is not finite is found only once
+            // rmcp has parsed the message. It is refused as a line the scan
+            // refuses ([`refused_line`]): a request is answered `-32600`, an
+            // answer becomes an error for its id, and the rest is dropped.
+            let Some(refusal) = crate::parsed_refusal(&message) else {
+                return Some(message);
+            };
+            log_refused(&self.logged, &refusal);
+            match message {
+                rmcp::model::JsonRpcMessage::Request(request) => {
+                    waiting(&self.answers).push_back((
+                        Some(request.id),
+                        ErrorData::invalid_request(refusal.told(), None),
+                    ));
+                }
+                rmcp::model::JsonRpcMessage::Response(response) => {
+                    return Some(RxJsonRpcMessage::<RoleServer>::error(
+                        ErrorData::invalid_request(REFUSED_ANSWER, None),
+                        Some(response.id),
+                    ));
+                }
+                rmcp::model::JsonRpcMessage::Notification(_)
+                | rmcp::model::JsonRpcMessage::Error(_) => {}
             }
         }
     }
@@ -888,5 +1041,175 @@ mod tests {
         assert_eq!(repeated_key(br#"[{"a":1},{"a":1}]"#), None);
         assert_eq!(repeated_key(br#"{"a":[1,{"a":2}],"b":3}"#), None);
         assert_eq!(repeated_key(br#"{"a":[1,2],"a":3}"#), Some("a".to_owned()));
+    }
+
+    /// TRU-003 (#742): a client's message with a number its 32-bit float
+    /// field cannot hold (`1e39`) would read as infinity, and be written
+    /// back with `null` in its place. rmcp gets no such message: a client's
+    /// answer becomes a JSON-RPC error for its id ([`REFUSED_ANSWER`]), as
+    /// an answer that repeats a key does. A number that narrows to a finite
+    /// one passes, and keeps its value.
+    #[tokio::test]
+    async fn tru_003_a_clients_answer_with_a_number_its_float_cannot_hold_is_refused() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let block = r#"{"type":"text","text":"t","annotations":{"priority":1e39}}"#;
+        let answers = [
+            (
+                "one block",
+                format!(r#"{{"model":"m","role":"assistant","content":{block}}}"#),
+            ),
+            (
+                "in a list",
+                format!(
+                    r#"{{"model":"m","role":"assistant","content":[{{"type":"text","text":"a"}},{block}]}}"#
+                ),
+            ),
+            (
+                "inside a tool-result block",
+                format!(
+                    r#"{{"model":"m","role":"user","content":{{"type":"tool_result","toolUseId":"u","content":[{block}]}}}}"#
+                ),
+            ),
+        ];
+        let (mut client_input, input) = tokio::io::duplex(1 << 16);
+        let (output, _client_output) = tokio::io::duplex(1 << 16);
+        let mut transport = stdio(input, output);
+        for (n, (what, result)) in answers.iter().enumerate() {
+            let line = format!(r#"{{"jsonrpc":"2.0","id":{},"result":{result}}}"#, n + 1);
+            client_input.write_all(line.as_bytes()).await.unwrap();
+            client_input.write_all(b"\n").await.unwrap();
+            let received = transport.receive().await.expect("a message");
+            let written = serde_json::to_value(&received).unwrap();
+            assert_eq!(written["id"], n + 1, "{what}: {written}");
+            assert_eq!(written["error"]["code"], -32600, "{what}: {written}");
+            assert_eq!(
+                written["error"]["message"], REFUSED_ANSWER,
+                "{what}: {written}"
+            );
+            assert!(!written.to_string().contains("null"), "{what}: {written}");
+        }
+        let finite = r#"{"jsonrpc":"2.0","id":9,"result":{"model":"m","role":"assistant","content":{"type":"text","text":"t","annotations":{"priority":1e38}}}}"#;
+        client_input.write_all(finite.as_bytes()).await.unwrap();
+        client_input.write_all(b"\n").await.unwrap();
+        let received = transport.receive().await.expect("a message");
+        let written = serde_json::to_value(&received).unwrap();
+        assert_eq!(written["id"], 9, "{written}");
+        let priority = written["result"]["content"]["annotations"]["priority"].as_f64();
+        assert!(
+            priority.is_some_and(|p| (p - 1e38).abs() < 1e32),
+            "the finite value is kept: {written}"
+        );
+    }
+
+    /// #453, answer 3 of the architect's 8013890575 and rules 2 and 7 of
+    /// 8244720795: a client's line that is not JSON (text, a byte that is
+    /// not UTF-8 after a readable `id`, JSON cut short, a BOM begun and not
+    /// ended, a repeated key in a line cut short) is answered with a parse
+    /// error and no `id`, and nothing of it passes on. A line of white space
+    /// alone is no message: it passes as it came, unanswered. Nesting too
+    /// deep stays the key scan's refusal.
+    #[test]
+    fn tru_002_a_client_line_that_is_not_json_is_answered_with_a_parse_error() {
+        let not_json: [&[u8]; 5] = [
+            b"hello, callgate",
+            b"{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"ping\",\"x\":\"\xff\"}",
+            br#"{"jsonrpc":"2.0","id":12,"method":"tools/li"#,
+            b"\xef\xbb{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"ping\"}",
+            br#"{"jsonrpc":"2.0","id":14,"method":"ping","a":1,"a":2"#,
+        ];
+        for line in not_json {
+            let shown = String::from_utf8_lossy(line);
+            assert_eq!(
+                refused_line(line),
+                Some((None, Becomes::Answered(None))),
+                "{shown}"
+            );
+            assert_eq!(refuse_lines(&[line, b"\n"].concat()), b"", "{shown}");
+        }
+        for line in [&b""[..], b"   ", b"\t\r", b"\xef\xbb\xbf \t"] {
+            assert_eq!(refused_line(line), None, "{line:?}");
+            let input = [line, b"\n"].concat();
+            assert_eq!(refuse_lines(&input), input);
+        }
+        let deep = [&b"[".repeat(200)[..], &b"]".repeat(200)].concat();
+        assert!(
+            matches!(refused_line(&deep), Some((Some(Refusal::TooDeep), _))),
+            "{:?}",
+            refused_line(&deep)
+        );
+    }
+
+    /// #453, answer 3: rmcp leaves an error's `id` out when it has none, and
+    /// JSON-RPC 2.0 has a parse error's `id` `null`. The client's stdio
+    /// writer gives a `-32700` with no `id` its `"id":null`, however rmcp's
+    /// codec splits its writes; every other line, a refused request's
+    /// `-32600` with no `id` among them (#588), passes as it is.
+    #[tokio::test]
+    async fn tru_002_a_parse_error_is_written_with_a_null_id() {
+        use tokio::io::AsyncWriteExt as _;
+        let lines = concat!(
+            r#"{"jsonrpc":"2.0","error":{"code":-32700,"message":"not JSON"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","error":{"code":-32600,"message":"refused"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32700,"message":"has an id"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":4,"result":{}}"#,
+            "\n",
+        );
+        for chunk in [1, 7, 40, lines.len()] {
+            let mut writer = NullParseErrorIds::new(Vec::new());
+            for piece in lines.as_bytes().chunks(chunk) {
+                writer.write_all(piece).await.expect("write");
+            }
+            writer.flush().await.expect("flush");
+            let written = String::from_utf8(writer.inner).expect("UTF-8");
+            let expected = lines.replacen(
+                r#"{"jsonrpc":"2.0","error":{"code":-32700,"#,
+                r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"#,
+                1,
+            );
+            assert_eq!(written, expected, "chunks of {chunk}");
+        }
+    }
+
+    /// #453, rule 7 of 8244720795: a client's first line, before
+    /// `initialize`, that is not JSON gets its `-32700` with `id: null` too,
+    /// and the session goes on: the `initialize` after it reaches rmcp. The
+    /// answer is written when rmcp next asks for a message, as rmcp does
+    /// at once after each one.
+    #[tokio::test]
+    async fn tru_002_a_first_client_line_that_is_not_json_is_answered_and_the_session_goes_on() {
+        use tokio::io::AsyncReadExt as _;
+        let input: &'static [u8] = b"hello, callgate\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"c\",\"version\":\"1\"}}}\n";
+        let (output, mut written) = tokio::io::duplex(64 * 1024);
+        let mut transport = stdio(input, output);
+        let first = tokio::time::timeout(std::time::Duration::from_secs(10), transport.receive())
+            .await
+            .expect("in time")
+            .expect("a message");
+        assert!(
+            matches!(&first, rmcp::model::JsonRpcMessage::Request(request) if request.id == RequestId::Number(1)),
+            "{first:?}"
+        );
+        let end = tokio::time::timeout(std::time::Duration::from_secs(10), transport.receive())
+            .await
+            .expect("in time");
+        assert!(end.is_none(), "{end:?}");
+        drop(transport);
+        let mut out = String::new();
+        written.read_to_string(&mut out).await.expect("read");
+        let answers: Vec<serde_json::Value> = out
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("JSON"))
+            .collect();
+        assert_eq!(answers.len(), 1, "{out}");
+        assert_eq!(answers[0]["error"]["code"], -32700, "{out}");
+        assert_eq!(
+            answers[0].get("id"),
+            Some(&serde_json::Value::Null),
+            "{out}"
+        );
     }
 }

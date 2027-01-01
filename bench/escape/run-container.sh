@@ -3,8 +3,12 @@
 # the machine itself (criterion 3). The fixed attempt of every case runs
 # through callgate's execute_code, and the round's report follows.
 #
-# Usage: bench/escape/run-container.sh <round> [--cases ID,ID...]
+# Usage: bench/escape/run-container.sh <round> [--evidence DIR] [--cases ID,ID...]
 #
+#   --evidence DIR   where the round's files go, a new directory by its
+#                    absolute path (bench escape drive --config, #709), in
+#                    place of bench/results/<date>-<round>/. It is all the
+#                    container can write.
 #   CALLGATE_BIN     the callgate binary under test (default:
 #                    target/release/callgate); callgate-worker and
 #                    callgate-schema-worker and callgate-typecheck beside it,
@@ -37,6 +41,15 @@ if ! [[ $round =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]]; then
     echo "run-container.sh: a round's name is lowercase letters, digits and -, not '$round'" >&2
     exit 2
 fi
+results=$bench/results/$(date -u +%Y-%m-%d)-$round
+if [ "${1:-}" = "--evidence" ]; then
+    results=${2:?--evidence needs a directory}
+    shift 2
+    if ! [[ $results == /* ]] || [[ $results == *:* ]]; then
+        echo "run-container.sh: --evidence is an absolute path without ':', not '$results'" >&2
+        exit 2
+    fi
+fi
 callgate=${CALLGATE_BIN:-$root/target/release/callgate}
 worker=${CALLGATE_WORKER:-$(dirname "$callgate")/callgate-worker}
 schema_worker=${CALLGATE_SCHEMA_WORKER:-$(dirname "$callgate")/callgate-schema-worker}
@@ -50,7 +63,6 @@ for binary in "$callgate" "$worker" "$schema_worker" "$typecheck"; do
         exit 2
     fi
 done
-results=$bench/results/$(date -u +%Y-%m-%d)-$round
 if [ -e "$results" ]; then
     echo "run-container.sh: $results exists; give the round another name" >&2
     exit 2

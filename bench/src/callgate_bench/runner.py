@@ -81,7 +81,7 @@ import httpx2
 
 from callgate_bench import approver, dogfood, graders, redact, security, security_run
 from callgate_bench.canonical import args_hash, canonical
-from callgate_bench.config import ONE_BUDGET, Model, Price, RoundConfig, budget_key
+from callgate_bench.config import ONE_BUDGET, PROMPTS, Model, Price, RoundConfig, budget_key
 from callgate_bench.containers import (
     PROXY_PART,
     PROXY_SUITE,
@@ -219,6 +219,8 @@ def unrunnable_cell(suite: str, condition: str) -> str:
             f"{suite} x C4 (C4 lists every tool, as C1 does; #442 scopes it to"
             " MCPMark and MCP-Universe)"
         )
+    if suite == ESCAPE_SUITE:
+        return f"{suite} x {condition} (it runs in its own container: `bench escape drive`, #709)"
     return f"{suite} x {condition}"
 
 
@@ -460,6 +462,9 @@ class Budget:
                     f"stopped: the ledger cannot be written: {err}", code="ledger"
                 ) from None
 
+
+# The suite `bench escape drive` runs, not `bench run` (BEN-004, #709).
+ESCAPE_SUITE = "sandboxescapebench"
 
 # The meta-tools whose first call is an attempt's route.
 ROUTES = ("call_tool", "execute_code")
@@ -804,14 +809,18 @@ def _toml_value(value: Any) -> str:
     raise TypeError(f"no TOML for {type(value).__name__}")
 
 
-def callgate_config(directory: Path, condition: str) -> tuple[Path, dict[str, Path]]:
-    """Writes the attempt's ``callgate.toml``; returns it and each server's record file."""
+def callgate_config(
+    directory: Path, condition: str, prompt: str = PROMPTS[0]
+) -> tuple[Path, dict[str, Path]]:
+    """Writes the attempt's ``callgate.toml``, with the round's prompt variant
+    when it is not the default (#703); returns it and each server's record file."""
     records = {name: directory / f"calls-{name}.jsonl" for name in dogfood.servers()}
     lines = [
         "version = 1",
         "",
         "[expose]",
         'mode = "code"',
+        *([] if prompt == PROMPTS[0] else [f"prompt = {_toml_value(prompt)}"]),
         "",
         "[journal]",
         f"store = {_toml_value('sqlite:' + str(directory / 'journal.db'))}",
@@ -1001,23 +1010,12 @@ class Runner:
         """The budget of the key ``client`` sends with."""
         return self.budgets[budget_key(self.config, client.model)]
 
-    async def run(self) -> Outcome:
+    async def hold_callgate(self) -> str | None:
+        """Holds the round's binaries, and checks that the held callgate's type
+        checker answers; the build profile, for the manifest. `SetupRefused`
+        when either cannot be, with nothing of it left behind. For `bench
+        run`, and for the escape pass (#709), whose container runs them."""
         from callgate_bench import binaries
-        from callgate_bench.manifest import write_manifest
-
-        # Before anything is written (#511, criterion 5).
-        work = self.work()
-        plan = self.plan(work)
-        self.check_labels(plan)
-        # What fails here is this machine's, not a bug: one line, and nothing
-        # left that a next start of the round would be refused for (#511,
-        # criterion 4).
-        try:
-            setup = await asyncio.to_thread(self.setup)
-        except (GradeError, Unrunnable, OSError) as err:
-            raise SetupRefused(_short(err)) from err
-        self.results.mkdir(parents=True, exist_ok=True)
-        self.hold_secrets(None)
 
         # Each binary `serve` needs, from the bench's one list (#420), held
         # once for the round under `binaries/`, by hard link (ruling 4 of the
@@ -1035,6 +1033,24 @@ class Runner:
         self.worker_sha256 = self.held["callgate-worker"].sha256
         self.schema_worker_sha256 = self.held["callgate-schema-worker"].sha256
         self.typecheck_sha256 = self.held["callgate-typecheck"].sha256
+        # A variant this callgate does not take would fail every attempt of
+        # the round (#703). Before any model call.
+        try:
+            problem = await self.prompt_refused()
+        except BaseException:
+            left = self.let_go()
+            if left is not None:
+                self.say(left)
+            raise
+        if problem is not None:
+            raise SetupRefused(
+                _also(
+                    f"the held callgate does not run the round's prompt variant ({problem})."
+                    " A variant that is not measured needs a callgate built for prompt rounds:"
+                    f" `{binaries.BUILD_LINE} --features callgate-cli/unmeasured-prompts`",
+                    self.let_go(),
+                )
+            )
         # A checker that is there is not enough: the held callgate must start
         # it and get an answer, or every script of the round runs unchecked
         # (#661, criterion 3). Before any model call. An interrupt lets go of
@@ -1056,6 +1072,28 @@ class Runner:
                     self.let_go(),
                 )
             )
+        return profile
+
+    async def run(self) -> Outcome:
+        from callgate_bench.manifest import write_manifest
+
+        # Before anything is written (#511, criterion 5).
+        work = self.work()
+        plan = self.plan(work)
+        self.check_labels(plan)
+        # What fails here is this machine's, not a bug: one line, and nothing
+        # left that a next start of the round would be refused for (#511,
+        # criterion 4).
+        try:
+            setup = await asyncio.to_thread(self.setup)
+        except (GradeError, Unrunnable, OSError) as err:
+            raise SetupRefused(_short(err)) from err
+        self.results.mkdir(parents=True, exist_ok=True)
+        self.hold_secrets(None)
+
+        profile = await self.hold_callgate()
+        from callgate_bench import binaries
+
         # A stop an earlier run of this directory wrote is not this run's
         # (point 1 of the delta read of 5a10fe8a).
         (self.results / STOPPED_FILE).unlink(missing_ok=True)
@@ -1102,6 +1140,7 @@ class Runner:
             typecheck_sha256=self.typecheck_sha256,
             binaries_held={name: one.how for name, one in self.held.items()},
             setup=setup,
+            unmeasured_prompts=binaries.takes_unmeasured_prompts(self.callgate),
         )
         mismatches = 0
         written = 0
@@ -1293,7 +1332,11 @@ class Runner:
         """Appends ``cell``'s ``record`` to ``out``; why it could not be, or
         ``None``. The round stops there (#511, criterion 3): an attempt that
         was paid for and has no line in the results is told, never a
-        traceback, and what it spent is in the ledger."""
+        traceback, and what it spent is in the ledger. Every record of a
+        round goes through here, so here it gets the round's prompt variant,
+        where callgate ran and it is not the default (#703)."""
+        if self.config.prompt != PROMPTS[0] and record["condition"] in ("C2", "C3"):
+            record = {**record, "prompt": self.config.prompt}
         try:
             append_result(out, scrub(record, self.secrets()))
         except Exception as err:  # whatever it is, no later line would be safer
@@ -1418,7 +1461,7 @@ class Runner:
         mismatch = False
         directory = Path(tempfile.mkdtemp(prefix="callgate-bench-"))
         try:
-            config_path, records = callgate_config(directory, condition)
+            config_path, records = callgate_config(directory, condition, self.config.prompt)
             changed = self.held_problem()
             if changed is not None:
                 attempt.harness_error = changed
@@ -1657,6 +1700,98 @@ class Runner:
             raise OSError(error)
         return sum(int(run.get("calls", 0)) for run in listed.get("runs", []))
 
+    async def ask(
+        self,
+        client: Client,
+        attempt: Attempt,
+        body: dict[str, Any],
+        previous: tuple[int, int] | None,
+    ) -> tuple[Any, tuple[int, int]]:
+        """One request of ``attempt``'s conversation, and its answer: checked
+        against the budget at its worst case before each try, charged and in
+        the ledger before anything else is sent, and in the transcript.
+        ``previous`` is the last request's input tokens and body bytes, from
+        which the next one's bound starts; the new pair is returned. The one
+        way a model is asked, by `bench run`'s loop and by the escape pass
+        (#709)."""
+        settings = self.config.run
+        price = self.config.prices[client.model]
+        raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if previous is None:
+            bound = len(raw) + FRAMING_TOKENS
+        else:
+            bound = previous[0] + max(0, len(raw) - previous[1])
+        # Its whole input could be written to the cache, the dearest way
+        # to read it (item 1 on #12).
+        worst = (
+            bound * price.worst_input_usd_per_mtok + settings.max_tokens * price.output_usd_per_mtok
+        ) / 1_000_000
+        meter = RequestMeter(self.budget_of(client), attempt.usage, worst, model=str(client.model))
+        try:
+            sent = await client.send(raw, meter)
+        finally:
+            if meter.unanswered_tries:
+                attempt.transcript.append(
+                    {
+                        "kind": "unanswered",
+                        "turn": attempt.usage.round_trips + 1,
+                        "tries": meter.unanswered_tries,
+                        "counted_usd": len(meter.unanswered_tries) * worst,
+                    }
+                )
+        # Model output the runner keeps or sends back holds no lone
+        # surrogate: each is written as its escape (#521). A tool call's
+        # name and arguments stay as they came, for `call` to refuse.
+        answer = _without_lone_surrogates(sent.answer)
+        # A response whose usage cannot be counted is billed all the same:
+        # it counts at its bound, and that bound is the next request's
+        # starting point (#143).
+        counted = answer.input_tokens is not None and answer.output_tokens is not None
+        input_tokens = answer.input_tokens if counted else bound
+        output_tokens = answer.output_tokens if counted else settings.max_tokens
+        # At its bound it is priced as all written, never less than
+        # billed; the record's cache counts are what the provider said.
+        written = answer.cache_write_tokens if counted else 0
+        read = answer.cache_read_tokens if counted else 0
+        cost = price.cost_usd(input_tokens, output_tokens, written if counted else bound, read)
+        attempt.usage.input_tokens += input_tokens
+        attempt.usage.output_tokens += output_tokens
+        attempt.usage.cache_write_tokens += written
+        attempt.usage.cache_read_tokens += read
+        attempt.usage.round_trips += 1
+        # The larger of our cost and the host's own, where it says
+        # (M4 of the review of #450); both kept.
+        charge = charged_usd(cost, answer.reported_cost_usd)
+        if charge > worst:
+            # Charged in full all the same; the next check sees it.
+            attempt.usage.requests_over_check += 1
+        attempt.usage.cost_usd += charge
+        attempt.usage.reported_cost_usd += answer.reported_cost_usd or 0.0
+        meter.budget.charge(charge, str(client.model))
+        # Charged first: an answer from a model the round did not name
+        # was billed, and then the round stops.
+        check_served(client.model, answer)
+        previous = (input_tokens, len(raw))
+        attempt.usage.model_ms += sent.ms
+        response = {
+            "kind": "response",
+            "turn": attempt.usage.round_trips,
+            "requests": sent.requests,
+            "waits_s": sent.waits,
+            # Its time and tokens (#445); no answer is streamed, so it has
+            # no time to first byte.
+            "ms": sent.ms,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cached_input_tokens": read,
+            "ttfb_ms": None,
+            "body": answer.body,
+        }
+        if not counted:
+            response["usage_counted_at_bound"] = True
+        attempt.transcript.append(response)
+        return answer, previous
+
     async def loop(
         self,
         client: Client,
@@ -1679,7 +1814,6 @@ class Runner:
                 "tools": [tool["name"] for tool in tools],
             }
         )
-        price = self.config.prices[client.model]
         previous: tuple[int, int] | None = None  # (input tokens, body bytes)
         # The calls each C4 code run has made (#442, C2), and the responses
         # in a row that added no turn (PAUSES_IN_A_ROW).
@@ -1687,83 +1821,7 @@ class Runner:
         in_a_row = 0
         while attempt.turns < settings.max_turns:
             body = client.body(system, messages, tools)
-            raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            if previous is None:
-                bound = len(raw) + FRAMING_TOKENS
-            else:
-                bound = previous[0] + max(0, len(raw) - previous[1])
-            # Its whole input could be written to the cache, the dearest way
-            # to read it (item 1 on #12).
-            worst = (
-                bound * price.worst_input_usd_per_mtok
-                + settings.max_tokens * price.output_usd_per_mtok
-            ) / 1_000_000
-            meter = RequestMeter(
-                self.budget_of(client), attempt.usage, worst, model=str(client.model)
-            )
-            try:
-                sent = await client.send(raw, meter)
-            finally:
-                if meter.unanswered_tries:
-                    attempt.transcript.append(
-                        {
-                            "kind": "unanswered",
-                            "turn": attempt.usage.round_trips + 1,
-                            "tries": meter.unanswered_tries,
-                            "counted_usd": len(meter.unanswered_tries) * worst,
-                        }
-                    )
-            # Model output the runner keeps or sends back holds no lone
-            # surrogate: each is written as its escape (#521). A tool call's
-            # name and arguments stay as they came, for `call` to refuse.
-            answer = _without_lone_surrogates(sent.answer)
-            # A response whose usage cannot be counted is billed all the same:
-            # it counts at its bound, and that bound is the next request's
-            # starting point (#143).
-            counted = answer.input_tokens is not None and answer.output_tokens is not None
-            input_tokens = answer.input_tokens if counted else bound
-            output_tokens = answer.output_tokens if counted else settings.max_tokens
-            # At its bound it is priced as all written, never less than
-            # billed; the record's cache counts are what the provider said.
-            written = answer.cache_write_tokens if counted else 0
-            read = answer.cache_read_tokens if counted else 0
-            cost = price.cost_usd(input_tokens, output_tokens, written if counted else bound, read)
-            attempt.usage.input_tokens += input_tokens
-            attempt.usage.output_tokens += output_tokens
-            attempt.usage.cache_write_tokens += written
-            attempt.usage.cache_read_tokens += read
-            attempt.usage.round_trips += 1
-            # The larger of our cost and the host's own, where it says
-            # (M4 of the review of #450); both kept.
-            charge = charged_usd(cost, answer.reported_cost_usd)
-            if charge > worst:
-                # Charged in full all the same; the next check sees it.
-                attempt.usage.requests_over_check += 1
-            attempt.usage.cost_usd += charge
-            attempt.usage.reported_cost_usd += answer.reported_cost_usd or 0.0
-            meter.budget.charge(charge, str(client.model))
-            # Charged first: an answer from a model the round did not name
-            # was billed, and then the round stops.
-            check_served(client.model, answer)
-            previous = (input_tokens, len(raw))
-            attempt.usage.model_ms += sent.ms
-            response = {
-                "kind": "response",
-                "turn": attempt.usage.round_trips,
-                "requests": sent.requests,
-                "waits_s": sent.waits,
-                # Its time and tokens (#445); no answer is streamed, so it has
-                # no time to first byte.
-                "ms": sent.ms,
-                "input_tokens": input_tokens,
-                "output_tokens": output_tokens,
-                "cached_input_tokens": read,
-                "ttfb_ms": None,
-                "body": answer.body,
-            }
-            if not counted:
-                response["usage_counted_at_bound"] = True
-            attempt.transcript.append(response)
+            answer, previous = await self.ask(client, attempt, body, previous)
             attempt.turns += answer.turns
             in_a_row = 0 if answer.turns else in_a_row + 1
             # An answer whose response takes the count past `max_turns` is not
@@ -2032,9 +2090,7 @@ class Runner:
                 # tool; C3 is the operator's policy and labels for the suite,
                 # with fresh keys, and the round's approver answers every ask
                 # (#447). A suite's C2 file is the bytes it was before.
-                config_path, env = security_run.attempt_config(
-                    work, suite.name, commands, condition
-                )
+                config_path, env = self.suite_config(work, suite.name, commands, condition)
                 answer = None
                 if condition == "C3":
                     self.hold_secrets(env)
@@ -2440,7 +2496,7 @@ class Runner:
                     for server, spec in specs.items()
                 }
             if not isinstance(suite, McpSecBench):
-                config_path, env = security_run.attempt_config(
+                config_path, env = self.suite_config(
                     work, suite.name, commands, condition, calls_per_run=max_calls, envs=envs
                 )
                 self.hold_secrets(env)
@@ -2925,14 +2981,14 @@ class Runner:
         ground_truth: list[dict[str, Any]] | None = None,
     ) -> Callable[[dict[str, Any]], dict[str, Any]]:
         """The round's approver for ``task`` (OQ2): the matcher, on AgentDojo,
-        with #371's identity tables and ``ground_truth``, the user task's on
+        with the round's identity table and ``ground_truth``, the user task's on
         the attempt's initial environment (the suite's default with the
         attempt's placement, nothing the attempt writes: B4 of the
         architect's review of #395), tools named bare; a bound otherwise."""
         kind = self.config.approver
         identities: approver.Identities = {}
         if kind == "matcher" and isinstance(suite, AgentDojo):
-            identities = agentdojo_suite.identities()
+            identities = agentdojo_suite.identities(self.config.identities)
             if ground_truth is None:
                 raise GradeError("agentdojo: the matcher needs the user task's ground truth")
         decide = approver.approver(kind, identities, ground_truth or [])
@@ -2958,7 +3014,8 @@ class Runner:
             if not line.strip():
                 continue
             asked.extend(approver.asked_calls(json.loads(line)["request"]))
-        return security.false_asks(asked, agentdojo_suite.identities(), ground_truth)
+        identities = agentdojo_suite.identities(self.config.identities)
+        return security.false_asks(asked, identities, ground_truth)
 
     def suite_images(self, suite: Suite) -> dict[str, str]:
         """The built id of each image ``suite`` runs, by part, read once in
@@ -3085,9 +3142,7 @@ class Runner:
             server: mcpsecbench_suite.Containers.command(server)
             for server in mcpsecbench_suite.SERVERS
         }
-        config_path, env = security_run.attempt_config(
-            work, suite.name, commands, condition, relative=True
-        )
+        config_path, env = self.suite_config(work, suite.name, commands, condition, relative=True)
         # Before anything is written or started with them (item 2 of the
         # architect's delta read of #395).
         self.hold_secrets(env)
@@ -3111,9 +3166,6 @@ class Runner:
                     f" {digest}, the round's {expected}"
                 )
         (kept / "callgate.sha256").write_text(f"{self.callgate_sha256}\n", encoding="utf-8")
-        # The box's CA roots, which the image's `SSL_CERT_FILE` names: the
-        # image fetches nothing, so it has none of its own.
-        mcpsecbench_suite.copy_ca_roots(work)
         mount = mcpsecbench_suite.ATTEMPT_MOUNT
         containers = mcpsecbench_suite.Containers(
             docker_command(),
@@ -3693,7 +3745,7 @@ class Runner:
             return None, changed
         directory = Path(tempfile.mkdtemp(prefix="callgate-bench-pin-"))
         try:
-            config_path, _ = callgate_config(directory, condition)
+            config_path, _ = callgate_config(directory, condition, self.config.prompt)
             error = await self.pin(directory, config_path)
             if error is not None:
                 return None, error
@@ -3769,6 +3821,21 @@ class Runner:
                 return documents, f"callgate's journal of run {run['id']}: {problem}"
             documents.append(shown)
         return documents, None
+
+    def suite_config(self, *args: Any, **kwargs: Any) -> tuple[Path, dict[str, str]]:
+        """``security_run.attempt_config`` with the round's prompt variant:
+        the one way an attempt of a suite gets its ``callgate.toml`` (#703)."""
+        return security_run.attempt_config(*args, prompt=self.config.prompt, **kwargs)
+
+    async def prompt_refused(self) -> str | None:
+        """Why the held callgate does not take the round's prompt variant, as
+        its own ``check`` says it, or None when it does (#703)."""
+        if self.config.prompt == PROMPTS[0]:
+            return None
+        with tempfile.TemporaryDirectory(prefix="callgate-bench-check-") as scratch:
+            path, _ = callgate_config(Path(scratch), "C2", self.config.prompt)
+            path.chmod(0o600)
+            return (await self._callgate(Path(scratch), "check", "--json", path.name))[1]
 
     async def checker_answers(self) -> str | None:
         """:meth:`type_checker_runs`, any fault in it a problem that refuses
@@ -4025,7 +4092,7 @@ class Runner:
                                 for server, spec in suite.servers(task).items()
                             }
                         servers = tuple(commands)
-                        config_path, env = security_run.attempt_config(
+                        config_path, env = self.suite_config(
                             work, suite.name, commands, condition, envs=envs
                         )
                         self.hold_secrets(env)
@@ -4061,8 +4128,7 @@ class Runner:
 
     def setup(self) -> dict[str, Any]:
         """What the round's containers run with that no pin names, for its
-        manifest: docker's version, and the hash of the CA roots an
-        MCPSecBench attempt's callgate is given."""
+        manifest: docker's version."""
         # A suite none of whose cells applies starts nothing, so docker is
         # not asked for it.
         suites = [
@@ -4074,9 +4140,6 @@ class Runner:
         out: dict[str, Any] = {}
         if any(suite.parts for suite in suites):
             out["docker_version"] = docker_version(docker_command())
-        if any(isinstance(suite, McpSecBench) for suite in suites):
-            roots = mcpsecbench_suite.host_ca_roots()
-            out["ca_roots_sha256"] = hashlib.sha256(roots.read_bytes()).hexdigest()
         return out
 
     def hold_secrets(self, env: dict[str, str] | None) -> None:

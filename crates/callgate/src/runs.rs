@@ -671,6 +671,9 @@ pub struct ResultView {
     /// How the result was cut before the client got it (DAT-002):
     /// `{"handle", "total_bytes", "returned_bytes"}`, when it was.
     pub truncated: Option<Value>,
+    /// What stands for a result its script could not be given, though the
+    /// call was made (EXE-001, #788): `{"depth", "limit"}`, when it was.
+    pub too_deep: Option<Value>,
 }
 
 impl Detail {
@@ -810,6 +813,9 @@ impl CallView {
                 result.insert("replayed".into(), json!(r.replayed));
                 if let Some(truncated) = &r.truncated {
                     result.insert("truncated".into(), truncated.clone());
+                }
+                if let Some(too_deep) = &r.too_deep {
+                    result.insert("too_deep".into(), too_deep.clone());
                 }
                 Value::Object(result)
             }),
@@ -1121,6 +1127,7 @@ fn call_view(seq: u64, data: &Value) -> CallView {
             cause: None,
             replayed: 0,
             truncated: None,
+            too_deep: None,
         }),
     }
 }
@@ -1145,7 +1152,16 @@ fn result_view(data: &Value) -> ResultView {
             .filter(|cause| callgate_journal::SERVER_UNAVAILABLE_CAUSES.contains(&cause.as_str())),
         replayed: 0,
         truncated: data.get("truncated").filter(|t| t.is_object()).cloned(),
+        too_deep: too_deep(&data["too_deep"]),
     }
+}
+
+/// A result entry's `too_deep` (#788), its two numbers only: a journal
+/// written elsewhere may hold anything there.
+fn too_deep(data: &Value) -> Option<Value> {
+    let depth = data["depth"].as_u64()?;
+    let limit = data["limit"].as_u64()?;
+    Some(json!({"depth": depth, "limit": limit}))
 }
 
 /// A decision's `budgets` as `runs show` gives them (cli.md): each

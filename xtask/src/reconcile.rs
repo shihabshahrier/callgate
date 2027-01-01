@@ -521,14 +521,17 @@ mod tests {
             Rule::new("deny-drop", Verdict::Deny).tools(["bb.drop"]),
         ])
         .expect("policy");
-        let gate = callgate_gate::Gate::new(policy, journal.clone());
+        let in_force = callgate_gate::InForce::of(policy);
+        let gate = callgate_gate::Gate::new(journal.clone());
         for (run, tool, args) in calls {
             journal.run_started(RunRecord::without_script(*run)).await;
             journal
                 .call(CallRecord::new(*run, 1, *tool, args.clone()))
                 .await;
             let call = callgate_gate::Call::new(*tool, args.clone()).sequence(1);
-            let _ = gate.check(&call, &callgate_gate::RunState::new(*run)).await;
+            let _ = gate
+                .check(&in_force, &call, &callgate_gate::RunState::new(*run))
+                .await;
         }
         journal.flush().await.expect("flush");
     }

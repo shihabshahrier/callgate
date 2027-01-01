@@ -853,7 +853,14 @@ struct ReplayHost<'a> {
 
 impl ReplayHost<'_> {
     /// The recorded outcome of `seq`, when `matches` says its entry records
-    /// this call; otherwise the replay stops, naming it.
+    /// this call; otherwise the replay stops, naming it. A recorded value is
+    /// given as it is, unmeasured (the architect's ruling 8258338033 on
+    /// #788): a replay's promise is what the script had the first time.
+    /// Only a build before #788 recorded a value past `MAX_VALUE_DEPTH`. One
+    /// nested 61 or 62 levels is given and replayed, since its `result`
+    /// message, which wraps it in 2 levels, stays within the 64 a reader
+    /// takes. From 63 the worker refuses the message, and the replay is
+    /// refused as `io_error` and exits 1.
     fn answer(
         &self,
         seq: u64,
@@ -1084,7 +1091,7 @@ mod tests {
     async fn app_005_a_call_refused_when_asked_is_served_from_the_record() {
         use std::sync::Arc;
 
-        use callgate_gate::{Call, Gate, RunState};
+        use callgate_gate::{Call, Gate, InForce, RunState};
         use callgate_journal::{
             CallRecord, CallStatus, Journal, JournalConfig, ResultRecord, RunRecord, SqliteStore,
         };
@@ -1098,14 +1105,16 @@ mod tests {
         let config = JournalConfig::default().result_key(key());
         let journal = Arc::new(Journal::new(store, config));
         let asks = Rule::new("asks", Verdict::Ask).tools(["svc.refund"]);
-        let gate = Gate::new(Policy::new(vec![asks]).expect("policy"), journal.clone());
+        let in_force = InForce::of(Policy::new(vec![asks]).expect("policy"));
+        let gate = Gate::new(journal.clone());
         journal.run_started(RunRecord::new(RUN, "python")).await;
         for seq in [1, 2] {
             let arguments = json!({"n": seq});
             let record = CallRecord::new(RUN, seq, "svc.refund", arguments.clone());
             journal.call(record).await;
             let call = Call::new("svc.refund", arguments).sequence(seq);
-            gate.check(&call, &RunState::new(RUN).calls(seq - 1)).await;
+            gate.check(&in_force, &call, &RunState::new(RUN).calls(seq - 1))
+                .await;
         }
         let error = json!({"code": "invalid_arguments"});
         let refused = ResultRecord::new(RUN, 1, CallStatus::Failed, error.clone())

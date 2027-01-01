@@ -281,7 +281,16 @@ impl Staging<'_> {
             return None;
         };
         if self.pages.contains(&target) {
-            return None;
+            // mdBook renders a page named README.md as index.html, and writes
+            // a link to it as README.html, which it never makes.
+            let readme = path == "README.md" || path.ends_with("/README.md");
+            return readme.then(|| {
+                let index = format!("{}index.md", &path[..path.len() - "README.md".len()]);
+                match fragment {
+                    Some(fragment) => format!("{index}#{fragment}"),
+                    None => index,
+                }
+            });
         }
         let on_disk = self.root.join(&target);
         let base = if on_disk.is_dir() {

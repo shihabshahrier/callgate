@@ -623,12 +623,12 @@ note = "CON-005 (#275). With CLM-36, a definition that changes is refused before
 
 [[claims]]
 id = "CLM-59"
-quote = '''When the epoch moves after that check and before the call is sent (a reconnect or `list_changed`, for example while the call waits for an approval), the call is not sent: it fails with `server_unavailable`, cause `listing_changed` (ruling (a) on #275).'''
+quote = '''When the epoch moves after that check and before the call is sent (a reconnect or `list_changed`, for example while the call waits for an approval), the tool is checked again before anything is sent: the server is listed, through the pin check, and the call goes out only if the tool's definition is the one the call was decided with (the rulings on #791, which replace ruling (a) on #275).'''
 url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/interface.md#pinning-con-004"
-retrieved = "2026-12-09"
+retrieved = "2026-12-31"
 scope = "all_tool_calls"
 checks = ["CONF-18"]
-note = "CON-005 (#275): a call approved before its tool's listing changed is not sent on that approval."
+note = "CON-005 (#275, #787): a call approved before its tool changed is not sent on that approval."
 
 [[claims]]
 id = "CLM-60"

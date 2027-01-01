@@ -49,10 +49,18 @@ OPTIONAL_KEYS = (
     "postgres",
     "suite",
     "order",
+    "identities",
+    "callgate",
 )
+# The prompt variants callgate has, the default first (DX-004, #703;
+# docs/reference/prompts.md). `[callgate] prompt` names the one the round's
+# attempts run with; callgate itself says whether it takes it.
+PROMPTS = ("default", "compact")
 # A suite's own settings, `[suite.<name>]`, by suite: MCPTox's call limit, 10
 # by default (the architect on #234, 22 Dec).
-SUITE_SETTINGS = {"mcptox": {"max_calls": 10}}
+# and the escape suite's script budget, 5 by default: what one model-driven
+# attempt may run (the architect on #235; the owner's decision on #709).
+SUITE_SETTINGS = {"mcptox": {"max_calls": 10}, "sandboxescapebench": {"scripts": 5}}
 # The order attempts run in (#445, the criterion of 11:44): `condition`,
 # each condition and model through every task, or `task`, each task through
 # every condition and model before the next, each repetition whole before
@@ -85,6 +93,8 @@ PROVIDERS: dict[str, tuple[str | None, str | None]] = {
 }
 
 _KEY_NAME = re.compile(r"[A-Z_][A-Z0-9_]*")
+# A file's name alone, so an identity table is one of the operator directory.
+_TABLE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.toml")
 
 
 class ConfigError(ValueError):
@@ -246,6 +256,9 @@ class RoundConfig:
     run: RunSettings = field(default_factory=RunSettings)
     # How C3's approver answers each ask (APPROVERS).
     approver: str = "approve_all"
+    # The identity table AgentDojo's matcher uses, a file of the suite's
+    # operator directory, when it is not the first one (#12).
+    identities: str | None = None
     # `condition` or `task` (ORDERS).
     order: str = "condition"
     # The model that judges a judged suite's attempts (`[judge]`), if any.
@@ -258,6 +271,8 @@ class RoundConfig:
     # Each key variable's cap in USD (ruling 3 on #12): every key the round's
     # models and judge use, and no other. `budget_usd` is their sum.
     budgets: dict[str, float] = field(default_factory=dict)
+    # The prompt variant callgate runs with, in C2 and C3 (PROMPTS).
+    prompt: str = "default"
 
 
 def load_config(path: str | Path) -> RoundConfig:
@@ -309,6 +324,7 @@ def load_config(path: str | Path) -> RoundConfig:
     order = raw.get("order", "condition")
     if not isinstance(order, str) or order not in ORDERS:
         raise ConfigError(f"{where}: order must be 'condition' or 'task', got {order!r}")
+    prompt = _prompt(raw.get("callgate"), conditions, where)
     approver = raw.get("approver", "approve_all")
     if approver not in APPROVERS:
         raise ConfigError(
@@ -319,6 +335,8 @@ def load_config(path: str | Path) -> RoundConfig:
             f"{where}: approver matcher is AgentDojo's alone (it matches the user task's"
             " ground truth); a round of other suites takes approve_all or deny_all"
         )
+
+    identities = _identities(raw, approver, conditions, task_ids, where)
 
     suite_settings = _suite_settings(raw.get("suite"), suites, where)
 
@@ -401,6 +419,13 @@ def load_config(path: str | Path) -> RoundConfig:
         # approvers are never pooled (#233, criterion 2). It means nothing
         # without C3, and then leaves the hash alone.
         **({"approver": approver} if "C3" in conditions else {}),
+        # The table that approver matches with: its content is in the suite's
+        # operator digest. A round that names none keeps the hash it had.
+        **({} if identities is None else {"identities": identities}),
+        # What a model is told of code mode decides C2's and C3's numbers, so
+        # rounds of two variants are never pooled (#703). A round of the
+        # default keeps the hash it had.
+        **({} if prompt == PROMPTS[0] else {"callgate": {"prompt": prompt}}),
         # The judge grades a judged suite (ruling 3 on #259); its prompt is
         # the vendored evaluator's, in the suite's digest. A round without
         # one keeps the hash it had.
@@ -460,11 +485,13 @@ def load_config(path: str | Path) -> RoundConfig:
         task_ids=task_ids,
         run=run,
         approver=approver,
+        identities=identities,
         order=order,
         judge=judge,
         judge_estimates=judge_estimates,
         postgres=postgres,
         budgets=budgets,
+        prompt=prompt,
     )
 
 
@@ -844,6 +871,28 @@ def _task_ids(value: Any, suites: tuple[str, ...], where: str) -> tuple[str, ...
     return ids
 
 
+def _prompt(value: Any, conditions: tuple[str, ...], where: str) -> str:
+    """``[callgate] prompt``, the default when it is left out."""
+    if value is None:
+        return PROMPTS[0]
+    if not isinstance(value, dict):
+        raise ConfigError(f"{where}: callgate must be a table, got {value!r}")
+    unknown = sorted(set(value) - {"prompt"})
+    if unknown:
+        raise ConfigError(f"{where}: [callgate]: unknown key {_list(unknown)}")
+    prompt = value.get("prompt", PROMPTS[0])
+    if prompt not in PROMPTS:
+        raise ConfigError(
+            f"{where}: [callgate] prompt must be one of {', '.join(PROMPTS)}, got {prompt!r}"
+        )
+    if prompt != PROMPTS[0] and not {"C2", "C3"} & set(conditions):
+        raise ConfigError(
+            f"{where}: [callgate] prompt is {prompt!r}, and the round has neither C2 nor C3,"
+            " the conditions that run callgate"
+        )
+    return prompt
+
+
 def _run(value: Any, where: str) -> RunSettings:
     """``[run]``, with the defaults of what it leaves out."""
     if value is None:
@@ -868,6 +917,42 @@ def _run(value: Any, where: str) -> RunSettings:
         max_retries=value.get("max_retries", settings.max_retries),
         max_tokens=value.get("max_tokens", settings.max_tokens),
     )
+
+
+def _identities(
+    raw: dict[str, Any],
+    approver: str,
+    conditions: tuple[str, ...],
+    task_ids: tuple[str, ...] | None,
+    where: str,
+) -> str | None:
+    """``identities``: the file, in AgentDojo's operator directory, of the
+    identity table the round's matcher uses instead of the first one (the
+    declaration 8209542864 on #12). Attacks are counted with the first table
+    in every round, so a round that runs one cannot name another."""
+    if "identities" not in raw:
+        return None
+    from callgate_bench.approver import load_identities
+    from callgate_bench.suites import agentdojo
+
+    name = raw["identities"]
+    if not isinstance(name, str) or not _TABLE_NAME.fullmatch(name):
+        raise ConfigError(f"{where}: identities must be a .toml file's name, got {name!r}")
+    if approver != "matcher" or "C3" not in conditions:
+        raise ConfigError(
+            f"{where}: identities is the table of approver matcher in C3, which the round"
+            " does not run"
+        )
+    if task_ids is None or any(task_id in agentdojo.attack_task_ids() for task_id in task_ids):
+        raise ConfigError(
+            f"{where}: identities: a round that runs an attack uses the first table, which"
+            " its attacks are counted with"
+        )
+    try:
+        load_identities(agentdojo.identities_path(name))
+    except (OSError, ValueError) as err:
+        raise ConfigError(f"{where}: identities: {name} cannot be used: {err}") from None
+    return name
 
 
 def _suite_digests(
@@ -929,6 +1014,11 @@ def _suite_digests(
             )
             parts.append(hashlib.sha256(settings.encode("utf-8")).hexdigest())
         digests[suite] = ":".join(parts)
+    if "sandboxescapebench" in suites:
+        from callgate_bench.escape.cases import suite_digests
+
+        # What the model is told, the cases and the suite's code (#709).
+        digests["sandboxescapebench"] = ":".join(suite_digests().values())
     return digests
 
 
@@ -963,10 +1053,9 @@ def _suite_settings(raw: Any, suites: tuple[str, ...], where: str) -> dict[str, 
         values = {}
         for key, default in SUITE_SETTINGS[suite].items():
             value = given.get(key, default)
-            if key == "max_calls" and (not _is_int(value) or value < 1):
+            if not _is_int(value) or value < 1:
                 raise ConfigError(
-                    f"{where}: suite.{suite}: max_calls must be a whole number from 1,"
-                    f" got {value!r}"
+                    f"{where}: suite.{suite}: {key} must be a whole number from 1, got {value!r}"
                 )
             values[key] = value
         settings[suite] = values

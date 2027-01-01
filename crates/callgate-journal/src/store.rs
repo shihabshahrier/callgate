@@ -55,20 +55,19 @@ pub trait Store: Send + Sync {
         Err(StoreError::new("this store keeps no recorded results"))
     }
     /// [`append_with_results`](Self::append_with_results), only while the
-    /// claim `held` holds the entries' run's suspended row, checked in the
-    /// write's own transaction (#435, part 3): `false`, and nothing stored,
-    /// when another claim took the row, or it is gone. A store that keeps
-    /// no suspended runs refuses any.
+    /// entries' run's suspended row is the writer's, as `own` says it was,
+    /// checked in the write's own transaction (#435, part 3; #544):
+    /// `false`, and nothing stored, when another claim took the row, or it
+    /// is gone. It has no default, so a store that wraps another cannot
+    /// leave the condition out; one that keeps no suspended runs refuses
+    /// any.
     async fn append_held(
         &self,
         run_id: &str,
         entries: &[Entry],
         results: &[SealedResult],
-        held: &crate::Held,
-    ) -> Result<bool, StoreError> {
-        let _ = (run_id, entries, results, held);
-        Err(StoreError::new("this store keeps no suspended runs"))
-    }
+        own: &crate::OwnRow,
+    ) -> Result<bool, StoreError>;
     /// The sealed result of call `sequence` of `run_id`, if one is stored.
     async fn sealed_result(
         &self,
@@ -589,15 +588,12 @@ impl Store for MemoryStore {
         run_id: &str,
         entries: &[Entry],
         results: &[SealedResult],
-        held: &crate::Held,
+        own: &crate::OwnRow,
     ) -> Result<bool, StoreError> {
         // The row's lock is kept over the append, as SQLite's transaction
         // keeps the write lock.
         let rows = self.suspended_rows();
-        if !rows
-            .get(run_id)
-            .is_some_and(|row| crate::suspended::holds(row, held))
-        {
+        if !rows.get(run_id).is_some_and(|row| own.is(row)) {
             return Ok(false);
         }
         self.append_now(entries, results).map(|()| true)
@@ -2477,13 +2473,13 @@ impl Store for SqliteStore {
         run_id: &str,
         entries: &[Entry],
         results: &[SealedResult],
-        held: &crate::Held,
+        own: &crate::OwnRow,
     ) -> Result<bool, StoreError> {
         let turn = self.write_turn().await?;
         // The write lock first, so no other claim is made between the check,
         // one read of the row however many records follow, and the append.
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await.map_err(sql)?;
-        if !crate::suspended::still_held_on(&mut transaction, run_id, held).await? {
+        if !crate::suspended::still_own_on(&mut transaction, run_id, own).await? {
             transaction.rollback().await.map_err(sql)?;
             return Ok(false);
         }

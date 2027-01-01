@@ -1,0 +1,10 @@
+# réglages — 設定
+extensions:
+  a:
+    description: "日本語 🚀"
+    type: stdio
+    cmd: a
+  b:
+    cmd: "é"
+    enabled: true
+autre: ü
