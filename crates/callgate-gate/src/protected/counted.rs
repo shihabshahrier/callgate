@@ -12,7 +12,7 @@ use std::sync::atomic::AtomicBool;
 // Test code, as this whole file is: said here and at [`strings`] too, since
 // the check of the crate's sources (`gat_003_…`) reads each file alone.
 #[cfg(test)]
-use callgate_testkit::protected_strings;
+use callgate_testkit::{protected_strings, source_text};
 use serde_json::{Value, json};
 
 use super::{ADDED, FIRST_COUNT, PASSES, Pass, ProtectedPaths, READ, Units};
@@ -434,4 +434,85 @@ fn gat_002_815_a_check_in_a_slot_gives_the_same_answer() {
     }
     assert!(wrong.is_empty(), "{} wrong: {}", wrong.len(), wrong[0]);
     assert!(stopped > 0, "no string passed the second count");
+}
+
+/// The paths `serve` sets for a project and a default home: the protected
+/// directory's last component is `callgate`.
+#[cfg(test)]
+fn as_serve_sets_them() -> ProtectedPaths {
+    let state = "/home/u/.local/share/callgate";
+    ProtectedPaths::new(
+        [
+            "/home/u/work/acme/callgate.toml".to_owned(),
+            "/home/u/work/acme/callgate.lock".to_owned(),
+            format!("{state}/journal.db"),
+            format!("{state}/keychain-names"),
+        ],
+        [state.to_owned()],
+        "/home/u/work/acme".to_owned(),
+        Some("/home/u".to_owned()),
+    )
+}
+
+/// The bytes `passes` read in a check of `text`, which names nothing.
+#[cfg(test)]
+fn read_by<const N: usize>(paths: &ProtectedPaths, text: &str, passes: [Pass; N]) -> [usize; N] {
+    taken();
+    let (_, named) = whole(paths, &json!(text));
+    assert!(!named, "the text names no protected path");
+    let (read, _) = taken();
+    passes.map(|pass| usize::try_from(read[pass as usize]).expect("a small number"))
+}
+
+/// #822: source code of this repository that holds the protected directory's
+/// last component, a `%` and a `\\`: rule 5 reads the tokens around the name
+/// and the escapes, each once for all the readings. Before, it cut every
+/// token of every form, 23 bytes for each byte of the readings, and read 16.
+#[test]
+fn gat_002_822_source_code_with_the_name_is_read_around_it() {
+    let paths = as_serve_sets_them();
+    for len in [12 << 10, 32 << 10] {
+        let text = source_text::source(len);
+        let readings: usize = super::readings(&text).iter().map(String::len).sum();
+        let [tokens, sources] = read_by(&paths, &text, [Pass::DirToken, Pass::Source]);
+        assert!(
+            tokens <= 6 * readings && sources <= 9 * readings,
+            "{len} bytes, {readings} in its readings: {tokens} bytes of tokens cut, \
+             {sources} of sources read"
+        );
+    }
+}
+
+/// #822: the same source with the name changed by a letter: a `%` in it
+/// makes rule 5 read nothing apart (P1).
+#[test]
+fn gat_002_822_source_code_without_the_name_is_not_cut() {
+    let paths = as_serve_sets_them();
+    for len in [12 << 10, 32 << 10] {
+        let text = source_text::source_without_the_name(len);
+        let read = read_by(&paths, &text, [Pass::Walk, Pass::DirToken, Pass::Source]);
+        assert_eq!(read, [0; 3], "{len} bytes: walked, cut and read by rule 5");
+    }
+}
+
+/// #822: a `%` that decodes to nothing, as in a format or a remainder, makes
+/// rule 4 resolve no path (P2), and no word be read as a string of its own
+/// (P3).
+#[test]
+fn gat_002_822_a_percent_sign_that_decodes_to_nothing_costs_no_path_and_no_word() {
+    let paths = as_serve_sets_them();
+    let text = "the device took %d of %s, process 100% n";
+    let [paths_read, readings] = read_by(&paths, text, [Pass::LinkBase, Pass::Reading]);
+    assert_eq!(paths_read, 0, "bytes of paths rule 4 resolved");
+    assert_eq!(readings, text.len(), "bytes read as one string or a word");
+}
+
+/// #822, P4: a form's copy with `\\` read as `/`, and the form without control
+/// characters, are made once for rules 4 and 5.
+#[test]
+fn gat_002_822_rule_5_takes_the_copies_rule_4_made() {
+    let paths = as_serve_sets_them();
+    let text = "a\\qz";
+    let read = read_by(&paths, text, [Pass::Controls, Pass::Slashed]);
+    assert_eq!(read, [text.len(); 2], "controls looked for, and `\\`");
 }

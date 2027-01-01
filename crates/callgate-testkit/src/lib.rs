@@ -38,6 +38,7 @@ pub mod protected_strings;
 mod recorder;
 pub mod refuse_sockets;
 pub mod replay;
+pub mod source_text;
 pub mod stdio;
 pub mod tls;
 
