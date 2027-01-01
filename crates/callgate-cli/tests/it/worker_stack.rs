@@ -755,7 +755,15 @@ async fn con_003_783_a_direct_calls_lookup_makes_the_first_http_connection_on_ha
         ),
     ];
     for (mode, tool, arguments) in cases {
-        let setup = Setup::with(Svc::http().await, mode, TERMINAL, "");
+        // `load = "first_use"` (CON-001, #485; 8268530240 on #786): with the
+        // load at `serve`'s start, the load would make that connection, and
+        // the call would take its listing.
+        let setup = Setup::with(
+            Svc::http().await,
+            mode,
+            TERMINAL,
+            "\n[servers]\nload = \"first_use\"\n",
+        );
         let (child, client) = setup.serve(&on_half_the_stack()).await;
         assert_eq!(
             setup.svc.requests(),
