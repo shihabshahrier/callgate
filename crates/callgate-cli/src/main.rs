@@ -331,6 +331,14 @@ fn main() -> ExitCode {
     let _scratch = ReleaseScratch;
     // A panic's message is redacted of the secrets loaded (#43).
     panic::install();
+    let status = command();
+    // A write failed on another thread: its exit gives the status (#853).
+    output::wait_if_ending();
+    status
+}
+
+/// Runs the command the arguments name.
+fn command() -> ExitCode {
     // Help, `--version` and usage errors go through `output` too, so a
     // closed stdout or stderr exits 141 there as well (#161 review).
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();

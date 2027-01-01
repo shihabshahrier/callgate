@@ -195,7 +195,10 @@ impl Drop for Line {
         let text = String::from_utf8_lossy(&self.text);
         let redacted = self.redaction.redact(&text);
         // A line that cannot be written is dropped, not retried.
-        let _ = io::stderr().lock().write_all(redacted.as_bytes());
+        // None is tried once a write to stderr has failed (#853).
+        if crate::output::log_may_write() {
+            let _ = io::stderr().lock().write_all(redacted.as_bytes());
+        }
     }
 }
 
