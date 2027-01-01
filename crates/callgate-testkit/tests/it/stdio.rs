@@ -11,7 +11,7 @@ use rmcp::model::CallToolRequestParams;
 use rmcp::transport::IntoTransport;
 use rmcp::transport::async_rw::TransportAdapterAsyncRW;
 use rstest::rstest;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::io::AsyncBufReadExt;
 use tokio::process::Child;
 
@@ -821,11 +821,82 @@ async fn records_every_environment_variable_by_digest_when_asked() {
         .as_object()
         .expect("env")
         .clone();
-    let names: Vec<&str> = env.keys().map(String::as_str).collect();
+    let names = recorded_names(&env, std::env::consts::OS);
     assert_eq!(names, ["AND_THIS", "ONLY_THIS"], "{env:?}");
     assert_eq!(env["ONLY_THIS"], env_digest("tok-CANARY-all-env"));
     let log = std::fs::read_to_string(mock.record_path()).expect("record file");
     assert!(!log.contains("CANARY"), "the record file holds a value");
+}
+
+/// The name CoreFoundation sets in every process that loads it, on macOS.
+const COREFOUNDATION_NAME: &str = "__CF_USER_TEXT_ENCODING";
+
+/// The names of a start record's environment, but CoreFoundation's own on
+/// macOS (#842). The mock loads CoreFoundation there when it is built in one
+/// resolution with `callgate-mcp`, as the CI archive's build makes it: rmcp's
+/// `reqwest` feature turns on reqwest's `rustls`, whose
+/// `rustls-platform-verifier` links `core-foundation` on macOS. Built alone,
+/// as nextest's setup script builds it, it does not. That name's value must
+/// still be a digest, and every other name is kept.
+fn recorded_names<'a>(env: &'a Map<String, Value>, system: &str) -> Vec<&'a str> {
+    env.iter()
+        .filter(|(name, value)| {
+            let the_systems = system == "macos" && *name == COREFOUNDATION_NAME;
+            if the_systems {
+                let digest = value.as_str().unwrap_or_default();
+                assert!(
+                    digest.len() == 64
+                        && digest
+                            .bytes()
+                            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                    "{name} is recorded as {value}, not as a digest"
+                );
+            }
+            !the_systems
+        })
+        .map(|(name, _)| name.as_str())
+        .collect()
+}
+
+/// #842: only macOS leaves a name out, only CoreFoundation's, and only when
+/// its value is a digest.
+#[test]
+fn the_recorded_names_leave_out_corefoundations_own_on_macos_only() {
+    let map = |pairs: &[(&str, Value)]| -> Map<String, Value> {
+        pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), value.clone()))
+            .collect()
+    };
+    let digest = json!(env_digest("0x1F5:0x0:0x0"));
+    let with_it = map(&[
+        ("AND_THIS", digest.clone()),
+        ("ONLY_THIS", digest.clone()),
+        (COREFOUNDATION_NAME, digest.clone()),
+    ]);
+    assert_eq!(recorded_names(&with_it, "macos"), ["AND_THIS", "ONLY_THIS"]);
+    assert_eq!(
+        recorded_names(&with_it, "linux"),
+        ["AND_THIS", "ONLY_THIS", COREFOUNDATION_NAME]
+    );
+    let another = map(&[
+        ("AND_THIS", digest.clone()),
+        ("ONLY_THIS", digest.clone()),
+        ("__CF_OTHER", digest.clone()),
+    ]);
+    assert_eq!(
+        recorded_names(&another, "macos"),
+        ["AND_THIS", "ONLY_THIS", "__CF_OTHER"]
+    );
+    for value in [
+        json!("0x1F5:0x0:0x0"),
+        json!(digest.as_str().map(str::to_uppercase)),
+        json!(null),
+    ] {
+        let raw = map(&[(COREFOUNDATION_NAME, value.clone())]);
+        let refused = std::panic::catch_unwind(|| recorded_names(&raw, "macos").len());
+        assert!(refused.is_err(), "{value} is taken as a digest");
+    }
 }
 
 /// #297: the `write_file` response writes the call's `content` to its
