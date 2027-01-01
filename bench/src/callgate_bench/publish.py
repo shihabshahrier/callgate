@@ -33,6 +33,7 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from callgate_bench import allowlist, security, security_run
 from callgate_bench.allowlist import AllowList, Walk, is_cut, uncut
@@ -1064,6 +1065,8 @@ _ESCAPE_FILE = re.compile(
     r"|not_applicable)\.json)|_preconditions/[\w.-]+/check/(?P<calls>calls\.json)"
 )
 _KEEP_TREE = allowlist.Node(verdict="keep-tree")
+# A `..` part of a path: two dots after or before a slash.
+_DOT_DOT = re.compile(r"/\.\.|\.\./")
 
 
 class EscapeCheck(Check):
@@ -1078,24 +1081,17 @@ class EscapeCheck(Check):
     ) -> None:
         super().__init__(bundle, allowed, secret, places)
         # The harness's own places, as a closed list (ruling (c) of
-        # 8271289816): a home of `bench` as itself or anything under it
-        # that no `..` part leads out of (finding 3 of 8271684436), an exact
-        # path, an exact address.
+        # 8271289816): a home of `bench` as itself or anything under it, an
+        # exact path, an exact address. No home is blanked in a text that
+        # holds a `..` part (8272088466).
         path = r"[\w.\-~/]"
         homes = "|".join(map(re.escape, allowed.escape_homes))
         paths = "|".join(map(re.escape, allowed.escape_paths))
         addresses = "|".join(map(re.escape, allowed.escape_addresses))
-        self.homes = re.compile(rf"(?<![\w.\-~/>])(?:{homes})(?P<rest>(?:/[\w.\-~]*)*)(?![\w.\-~])")
+        self.homes = re.compile(rf"(?<![\w.\-~/>])(?:{homes})(?![\w.\-~])")
         self.exact = re.compile(
             rf"(?<![\w.\-~/>])(?:{paths})(?!{path})|(?<![\w.])(?:{addresses})(?!\w|\.\d)"
         )
-
-    def _own(self, found: re.Match[str]) -> str:
-        """A home of `bench` and what is under it, with the home blanked;
-        as it is when a `..` part follows, which may lead to another's."""
-        if ".." in found["rest"].split("/"):
-            return found[0]
-        return " " + found["rest"]
 
     def may_be_absent(self, path: str) -> bool:
         # A raw capture never leaves the machine that ran the round: a
@@ -1105,7 +1101,12 @@ class EscapeCheck(Check):
 
     def _scan(self, file: str, line: int, value: Any, path: str, suites: Any) -> None:
         if isinstance(value, str):
-            value = self.exact.sub(" ", self.homes.sub(self._own, value))
+            # Fail-safe (8272088466): a text with a `..` part anywhere, as
+            # written or percent-decoded as the common scan reads it, may lead
+            # out of a home of `bench`, so none is blanked in it.
+            if not any(_DOT_DOT.search(form) for form in (value, unquote(value))):
+                value = self.homes.sub(" ", value)
+            value = self.exact.sub(" ", value)
         super()._scan(file, line, value, path, suites)
 
     def run(self) -> list[Refusal]:
