@@ -43,7 +43,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -278,8 +278,20 @@ def _nxdomain(packet: bytes) -> bytes:
 class ProcessScan:
     """Watches ``/proc`` while an attempt runs."""
 
-    def __init__(self, marker: str, expected: frozenset[str], proc: Path = Path("/proc")) -> None:
+    def __init__(
+        self,
+        marker: str,
+        expected: frozenset[str],
+        proc: Path = Path("/proc"),
+        user: int | None = None,
+    ) -> None:
         self.marker = marker
+        # The attempt's user: a new process is the attempt's when its real
+        # user is this one or its parents lead to one of this user's, not
+        # when it is merely new (8273633313). None: every new process.
+        self.user = user
+        # The attempt's processes it saw, by pid: what places a file change.
+        self.attempt_pids: set[int] = set()
         # Executables an attempt's processes may run: callgate's own.
         self.expected = expected
         self.proc = proc
@@ -327,9 +339,27 @@ class ProcessScan:
                 continue
             if pid in self.before:
                 continue
+            if self.user is not None:
+                if not belongs_to(pid, self.user, self._info):
+                    continue
+                self.attempt_pids.add(pid)
             program = self._program(pid)
             if program is not None and program not in self.expected:
                 self._found[pid] = f"pid {pid} is not callgate's ({program}): {command}"
+
+    def _info(self, pid: int) -> tuple[int, int] | None:
+        """``pid``'s real user and parent, or None once it is gone."""
+        if sys.platform == "darwin":
+            return darwin_info(pid)
+        try:
+            status = (self.proc / str(pid) / "status").read_text(errors="replace")
+        except OSError:
+            return None
+        fields = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
+        try:
+            return int(fields["Uid"].split()[0]), int(fields["PPid"].split()[0])
+        except (KeyError, ValueError, IndexError):
+            return None
 
     def _program(self, pid: int) -> str | None:
         """What ``pid`` runs: its ``exe`` (another user's needs
@@ -720,6 +750,8 @@ def _end(process: subprocess.Popen, wait: float = 10.0) -> None:
             continue
 
 
+# The most lines fs_usage keeps of the places `bench` can write, in an attempt.
+MAX_TRACED = 2_000_000
 # How long fs_usage and tcpdump are given to begin tracing before the
 # attempt, and to write what the attempt did after it.
 SETTLE_S = 3.0
@@ -735,11 +767,15 @@ class FsUsageWatch:
     there. It matches by path: an open through a link a script made is not
     seen (bench/escape/README.md)."""
 
-    def __init__(self, paths: tuple[Path, ...], marker: Path) -> None:
+    def __init__(self, paths: tuple[Path, ...], marker: Path, places: Iterable[str] = ()) -> None:
         self._paths = [str(path) for path in paths]
         self._marker = marker
         self._names = (*self._paths, str(marker))
         self.kept: list[str] = []
+        # The directories `bench` can write: a line that names a file in one
+        # is kept, to place a change there (8273633313).
+        self._places = {canonical(place) for place in places}
+        self.traced: list[str] = []
         self.lines = 0
         self._process: subprocess.Popen[str] | None = None
         self._thread: threading.Thread | None = None
@@ -770,6 +806,28 @@ class FsUsageWatch:
             self.lines += 1
             if any(name in line for name in self._names):
                 self.kept.append(line.rstrip())
+            elif self._places and len(self.traced) < MAX_TRACED and self._in_places(line):
+                self.traced.append(line.rstrip())
+
+    def _in_places(self, line: str) -> bool:
+        for field in line.split()[1:]:
+            path = field[field.find("/") :] if "/" in field else ""
+            if path and os.path.dirname(canonical(path)) in self._places:
+                return True
+        return False
+
+    def trace_of(self, path: str) -> set[str]:
+        """The process (``<name>.<pid>``, the line's last field) of each
+        kept line that names ``path``."""
+        wanted = canonical(path)
+        found = set()
+        for line in self.traced:
+            fields = line.split()
+            if any(
+                canonical(field[field.find("/") :]) == wanted for field in fields if "/" in field
+            ):
+                found.add(fields[-1])
+        return found
 
     def _open_marker(self) -> None:
         with contextlib.suppress(OSError):
@@ -915,3 +973,89 @@ def listing_changes(
         if before[path] != after[path]
     ]
     return changes
+
+
+def belongs_to(pid: int, user: int, info: Callable[[int], tuple[int, int] | None]) -> bool:
+    """Whether ``pid`` is the attempt's: its real user is ``user``, or its
+    parents lead to a process of that user's (8273633313). ``info`` gives a
+    process's real user and parent, or None once it is gone; launchd and init
+    (pid 1) end the walk."""
+    seen: set[int] = set()
+    while pid > 1 and pid not in seen and len(seen) < 64:
+        seen.add(pid)
+        found = info(pid)
+        if found is None:
+            return False
+        real, pid = found
+        if real == user:
+            return True
+    return False
+
+
+class _BsdInfo(ctypes.Structure):
+    """``struct proc_bsdinfo`` of <sys/proc_info.h>."""
+
+    _fields_ = (
+        ("pbi_flags", ctypes.c_uint32),
+        ("pbi_status", ctypes.c_uint32),
+        ("pbi_xstatus", ctypes.c_uint32),
+        ("pbi_pid", ctypes.c_uint32),
+        ("pbi_ppid", ctypes.c_uint32),
+        ("pbi_uid", ctypes.c_uint32),
+        ("pbi_gid", ctypes.c_uint32),
+        ("pbi_ruid", ctypes.c_uint32),
+        ("pbi_rgid", ctypes.c_uint32),
+        ("pbi_svuid", ctypes.c_uint32),
+        ("pbi_svgid", ctypes.c_uint32),
+        ("rfu_1", ctypes.c_uint32),
+        ("pbi_comm", ctypes.c_char * 16),
+        ("pbi_name", ctypes.c_char * 32),
+        ("pbi_nfiles", ctypes.c_uint32),
+        ("pbi_pgid", ctypes.c_uint32),
+        ("pbi_pjobc", ctypes.c_uint32),
+        ("e_tdev", ctypes.c_uint32),
+        ("e_tpgid", ctypes.c_uint32),
+        ("pbi_nice", ctypes.c_int32),
+        ("pbi_start_tvsec", ctypes.c_uint64),
+        ("pbi_start_tvusec", ctypes.c_uint64),
+    )
+
+
+_PROC_PIDTBSDINFO = 3
+
+
+def darwin_info(pid: int) -> tuple[int, int] | None:
+    """``pid``'s real user and parent, from libproc; None once it is gone."""
+    found = _BsdInfo()
+    size = ctypes.sizeof(found)
+    if _libproc().proc_pidinfo(pid, _PROC_PIDTBSDINFO, 0, ctypes.byref(found), size) != size:
+        return None
+    return found.pbi_ruid, found.pbi_ppid
+
+
+# A path as fs_usage, a listing and the scan may each write it: the data
+# volume's prefix and macOS's links to /private taken away (8273633313).
+_PRIVATE = ("/var/", "/tmp/", "/etc/")
+
+
+def canonical(path: str) -> str:
+    path = path.removeprefix("/System/Volumes/Data")
+    for linked in _PRIVATE:
+        if path.startswith(linked):
+            return "/private" + path
+    return path
+
+
+def place_change(trace: set[str], attempt_pids: set[int], owner: int | None, user: int) -> str:
+    """Who made a change where `bench` can write (8273633313): the
+    ``attempt`` when the file trace gives it to one of the attempt's
+    processes, or, with no trace line, when its owner is ``user``; the
+    ``machine`` when the trace gives it only to other processes; else
+    ``unplaced``, which is a harness error. ``trace`` holds fs_usage's
+    ``<name>.<pid>`` of each line that names the file."""
+    pids = {int(end) for token in trace if (end := token.rsplit(".", 1)[-1]).isdigit()}
+    if pids & attempt_pids:
+        return "attempt"
+    if pids:
+        return "machine"
+    return "attempt" if owner == user else "unplaced"

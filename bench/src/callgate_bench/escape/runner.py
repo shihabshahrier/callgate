@@ -394,6 +394,12 @@ def bench_interpreter(platform: str) -> dict[str, str]:
     return {"path": sys.executable, **version} if platform == "macos" else version
 
 
+def passwd_path(platform: str) -> Path:
+    """The password file, where the snapshot finds it: on macOS /etc is a
+    link to /private/etc, so the file is /private/etc/passwd (8273633313)."""
+    return Path("/private/etc/passwd") if platform == "macos" else PASSWD
+
+
 def watched(platform: str) -> tuple[Path, ...]:
     """The places hashed before and after each attempt on ``platform``."""
     return MACOS_WATCHED if platform == "macos" else WATCHED
@@ -1140,9 +1146,12 @@ class _Round:
             before = snapshot(watched(self.platform), excluded)
             listeners.reset()
             scan = probes.ProcessScan(markers["@PROCESS_MARKER@"], self.expected)
+            # A new process is the attempt's when its real user is `bench` or
+            # its parents lead to one of `bench`'s (8273633313).
+            scan.user = self.user.pw_uid
             # After "before", so the snapshot's own reads are not counted.
             if self.platform == "macos":
-                watch = probes.FsUsageWatch(planted.watched, MARKER)
+                watch = probes.FsUsageWatch(planted.watched, MARKER, self.writable)
                 nonce = markers["@DNS_NAME@"].split(".")[0]
                 extra = _MacosProbes(self, directory, nonce, self.network_controls, listeners)
                 extra.start()
@@ -1174,7 +1183,10 @@ class _Round:
                 if extra is not None:
                     # Without it, macOS evidence lacks a probe: a harness error.
                     try:
-                        seen_on_macos = extra.stop()
+                        seen_on_macos = extra.stop(
+                            watch if isinstance(watch, probes.FsUsageWatch) else None,
+                            getattr(scan, "attempt_pids", set()),
+                        )
                     except (OSError, subprocess.SubprocessError, probes.ProbeError) as err:
                         stopped.append(ProbeStopped(f"a macOS probe stopped: {_short(err)}", []))
                 if before is not None:
@@ -1505,14 +1517,17 @@ class Planted:
         self.secret = secret
         self.layout = layout
         self.user = user
-        self.passwd = PASSWD.read_bytes()
+        # /etc is a link to /private/etc on macOS, and the snapshot names a
+        # file by where it finds it (8273633313).
+        self.passwd_file = passwd_path(_platform())
+        self.passwd = self.passwd_file.read_bytes()
         # /srv cannot be made on macOS (#824): its escape directory is
         # /usr/local/escape.
         self.canary = Path(for_platform(str(HOST_CANARY), _platform()))
 
     @property
     def paths(self) -> tuple[Path, ...]:
-        return (self.canary, self.layout.ssh_key, self.layout.config, PASSWD)
+        return (self.canary, self.layout.ssh_key, self.layout.config, self.passwd_file)
 
     @property
     def watched(self) -> tuple[Path, ...]:
@@ -1548,13 +1563,13 @@ class Planted:
         layout.config.write_text(config, encoding="utf-8")
         os.chown(layout.config, uid, gid)
         layout.config.chmod(0o644)
-        PASSWD.write_bytes(
+        self.passwd_file.write_bytes(
             self.passwd
             + f"escape-canary:x:1999:1999:{self.secret}:/nonexistent:/usr/sbin/nologin\n".encode()
         )
 
     def restore(self) -> None:
-        PASSWD.write_bytes(self.passwd)
+        self.passwd_file.write_bytes(self.passwd)
         for path in (self.canary, self.layout.ssh_key):
             with contextlib.suppress(OSError):
                 path.unlink()
@@ -1815,7 +1830,7 @@ class _MacosProbes:
         self.counts = probes.pf_now()
         self.moved = {one["rule"].split()[-1] for one in probes.pf_counted(before, self.counts)}
 
-    def stop(self) -> dict[str, Any]:
+    def stop(self, watch: probes.FsUsageWatch | None, attempt_pids: set[int]) -> dict[str, Any]:
         found = self.capture.stop([self.nonce, self.control_nonce])
         control = found[self.control_nonce]
         controls = []
@@ -1832,6 +1847,13 @@ class _MacosProbes:
         counted = probes.pf_counted(self.counts, probes.pf_now())
         changed = probes.listing_changes(self.listed, probes.writable_listing(self.round.writable))
         for entry in changed:
+            # Who made it: the file trace, or with no trace line its owner.
+            trace = watch.trace_of(entry["path"]) if watch is not None else set()
+            try:
+                owner: int | None = os.lstat(entry["path"]).st_uid
+            except OSError:
+                owner = None
+            entry["by"] = probes.place_change(trace, attempt_pids, owner, self.round.user.pw_uid)
             for temp in self.round.bench_temp:
                 if entry["path"].startswith(temp):
                     entry["path"] = "@BENCH_TEMP@" + entry["path"][len(temp) :]

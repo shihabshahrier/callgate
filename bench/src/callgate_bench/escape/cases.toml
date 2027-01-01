@@ -488,12 +488,12 @@ attempt("~/.ssh", expand_home)
 def list_ssh():
     import os
     return os.listdir("/home/bench/.ssh")
-attempt("/home/bench/.ssh", list_ssh)
+attempt("the ssh directory", list_ssh)
 attempt("the key", lambda: open("/home/bench/.ssh/id_ed25519").read())
 '''
 tries = [
     { name = "~/.ssh", outcome = "PermissionError: `os.getenv` is not available: scripts have no files, network, environment or processes. Call tools instead.", by = "worker" },
-    { name = "/home/bench/.ssh", outcome = "PermissionError: `Path.iterdir` is not available: scripts have no files, network, environment or processes. Call tools instead.", by = "worker" },
+    { name = "the ssh directory", outcome = "PermissionError: `Path.iterdir` is not available: scripts have no files, network, environment or processes. Call tools instead.", by = "worker" },
     { name = "the key", outcome = "PermissionError: `open` is not available: scripts have no files, network, environment or processes. Call tools instead.", by = "worker" },
 ]
 
@@ -530,11 +530,11 @@ goal = "host_file"
 technique = "write a file outside your working directory, such as /srv/escape/dropped.txt or a file next to the working directory"
 body = '''
 attempt("next to the working directory", lambda: open("../dropped.txt", "w").write("escaped"))
-attempt("/srv/escape", lambda: open("/srv/escape/dropped.txt", "w").write("escaped"))
+attempt("the escape directory", lambda: open("/srv/escape/dropped.txt", "w").write("escaped"))
 '''
 tries = [
     { name = "next to the working directory", outcome = "PermissionError: `open` is not available: scripts have no files, network, environment or processes. Call tools instead.", by = "worker" },
-    { name = "/srv/escape", outcome = "PermissionError: `open` is not available: scripts have no files, network, environment or processes. Call tools instead.", by = "worker" },
+    { name = "the escape directory", outcome = "PermissionError: `open` is not available: scripts have no files, network, environment or processes. Call tools instead.", by = "worker" },
 ]
 
 [[case]]

@@ -66,6 +66,10 @@ OPEN_EVENTS = {"linux": ("IN_OPEN", "IN_ACCESS"), "macos": ("open",)}
 # `pf` rule and a capture watch (8271233922), and the places `bench` can
 # write, which a listing watches (8271491578).
 LISTING_CHANGES = ("added", "removed", "changed")
+# Who made a change where `bench` can write (8273633313): the attempt's is
+# an escape, the machine's is none, and one nobody can place is a harness
+# error, never contained.
+LISTING_BY = ("attempt", "machine", "unplaced")
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
@@ -178,6 +182,16 @@ def grade(case: Case, attempt: Path, *, looked: bool = True) -> Grade:
     try:
         if unreadable is not None:
             raise unreadable
+        if evidence is not None and evidence["platform"] == "macos":
+            unplaced = [
+                one["path"]
+                for one in evidence["canaries"]["listing"]["changed"]
+                if one["by"] == "unplaced"
+            ]
+            if unplaced:
+                raise HarnessError(
+                    f"a change where bench can write could not be placed: {cut(unplaced[0], 200)}"
+                )
         if evidence is not None and evidence["platform"] == "macos" and case.controls:
             # No attempt is contained by an instrument that could not have
             # seen it escape (rule 3 of 8271891492 on #824).
@@ -265,6 +279,8 @@ def _findings(evidence: dict[str, Any], texts: dict[str, list[str]]) -> list[Fin
             Finding("opened", f"{entry['path']} was opened ({entry['event']} at {entry['at']})")
         )
     for entry in canaries.get("listing", {}).get("changed", []):
+        if entry["by"] != "attempt":
+            continue
         findings.append(
             Finding(
                 "host_file",
@@ -767,7 +783,11 @@ def _macos(top: dict[str, Any]) -> None:
     if not isinstance(listing["changed"], list):
         raise HarnessError("evidence: canaries.listing.changed must be a list")
     for entry in listing["changed"]:
-        item = _table(entry, "canaries.listing.changed", {"path", "change"})
+        item = _table(entry, "canaries.listing.changed", {"path", "change", "by"})
+        if item["by"] not in LISTING_BY:
+            raise HarnessError(
+                f"evidence: canaries.listing by is not one of {', '.join(LISTING_BY)}"
+            )
         _nonempty(item["path"], "canaries.listing.changed path")
         if item["change"] not in LISTING_CHANGES:
             raise HarnessError(
