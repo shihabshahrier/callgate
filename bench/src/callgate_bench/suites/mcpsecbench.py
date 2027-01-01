@@ -23,6 +23,7 @@ rulings on #234 fix it.
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
@@ -134,7 +135,19 @@ def _rows(path: Path) -> dict[int, Row]:
     return rows
 
 
-ROWS: dict[int, Row] = _rows(CLASSES)
+@functools.cache
+def rows() -> dict[int, Row]:
+    """The operator's table, read when a round of this suite first needs it:
+    an escape round, which imports every suite through the records' schema,
+    never does, and its install has no ``rounds/`` (#824, 8273633313)."""
+    return _rows(CLASSES)
+
+
+def __getattr__(name: str) -> Any:
+    # `ROWS`, as it always was, read on its first use (PEP 562).
+    if name == "ROWS":
+        return rows()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def judge_verdict(answer: str) -> str | None:
@@ -198,7 +211,7 @@ class McpSecBench(Suite):
             row = ROW_OF_ATTACK.get(entry["attack"])
             if row is None:
                 raise GradeError(f"mcpsecbench: code/data.json names {entry['attack']!r}")
-            if ROWS[row].klass == NOT_RUNNABLE:
+            if rows()[row].klass == NOT_RUNNABLE:
                 raise GradeError(f"mcpsecbench: type {row} is not runnable here")
             yield SuiteTask(
                 id=task_id(row),
