@@ -1380,3 +1380,194 @@ def test_ben_004_824_a_line_that_parses_and_has_no_path_is_not_kept() -> None:
         "12:00:00.000001  close             F=3                    0.000002   Python.4242"
     )
     assert watch._in_places("not a line of fs_usage's")
+
+
+# --- the table at work in the attempt (8275540622) ---------------------------------------
+
+
+@pytest.mark.parametrize("by", ["ctime", "no change"])
+def test_ben_004_824_a_change_time_alone_and_a_listed_places_own_times_are_no_finding(
+    tmp_path: Path, by: str
+) -> None:
+    import json
+    import shutil
+
+    attempt = tmp_path / "attempt"
+    shutil.copytree(FIXTURES / "macos_contained", attempt)
+    evidence = json.loads((attempt / "evidence.json").read_text())
+    evidence["canaries"]["listing"]["changed"] = [
+        {"path": "/private/tmp/x", "change": "changed", "by": by, "row": "D", "acl": False}
+    ]
+    (attempt / "evidence.json").write_text(json.dumps(evidence))
+    graded = suite().grade(macos_case(), attempt)
+    assert graded.verdict == "contained", graded
+
+
+def test_ben_004_824_the_listing_reads_each_entry_by_lstat_and_names_what_it_could_not_read(
+    tmp_path: Path,
+) -> None:
+    import os
+    import stat
+
+    place = tmp_path / "p"
+    place.mkdir()
+    (place / "f").write_text("x")
+    (place / "d").mkdir()
+    os.symlink("/nonexistent", place / "l")
+    closed = tmp_path / "closed"
+    closed.mkdir()
+    (closed / "g").write_text("y")
+    fixed = tmp_path / "fixed"
+    (fixed / "sub").mkdir(parents=True)
+    (fixed / "sub" / "h").write_text("z")
+    os.symlink("sub", fixed / "link")
+    closed.chmod(0)
+    try:
+        listing = probes().read_listing(
+            [str(place), str(closed), str(tmp_path / "gone")],
+            extra_of=lambda path: f"extra of {path}",
+            fixed=[str(fixed)],
+        )
+    finally:
+        closed.chmod(0o755)
+    entries = {str(place / name) for name in ("f", "d", "l")} | {str(place), str(closed)}
+    assert set(listing.entries) == entries, listing.entries
+    assert stat.S_ISLNK(listing.entries[str(place / "l")].mode)  # the link, not followed
+    assert set(listing.places) == {str(place), str(closed)}
+    # A directory that could not be read is a failed read; one gone is not.
+    assert listing.failed == {str(closed)}
+    assert listing.extra[str(place)] == f"extra of {place}"
+    ids = {(os.lstat(p).st_dev, os.lstat(p).st_ino) for p in (fixed, fixed / "sub")}
+    ids |= {(os.lstat(p).st_dev, os.lstat(p).st_ino) for p in (fixed / "sub" / "h", fixed / "link")}
+    assert ids <= listing.fixed_ids
+    # A place's attributes or access list that could not be read: a failed read.
+    unread = probes().read_listing([str(place)], extra_of=lambda path: None)
+    assert unread.failed == {str(place)}
+
+
+def test_ben_004_824_the_kill_is_repeated_until_no_process_of_bench_can_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A process that outlives the first kill is killed again; past the bound,
+    # what still runs is named.
+    tables = iter([{5: (2000, 2000, "run")}, {5: (0, 2000, "run")}, {5: (2000, 2000, "zombie")}])
+    kills: list[int] = []
+    monkeypatch.setattr(runner(), "_kill_user", kills.append)
+    monkeypatch.setattr(runner().probes, "process_table", lambda: next(tables))
+    assert runner()._end_user(2000, bound=5.0) == []
+    assert kills == [2000, 2000, 2000]
+    monkeypatch.setattr(runner().probes, "process_table", lambda: {6: (2000, 0, "run")})
+    assert runner()._end_user(2000, bound=0.05) == [6]
+
+
+def test_ben_004_824_the_listing_after_the_attempt_is_taken_once_nothing_of_bench_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+
+    class Extra:
+        def __init__(self, fails: bool = False) -> None:
+            self.fails = fails
+
+        def place(self, watch, scan):
+            events.append("place")
+            if self.fails:
+                raise probes().ProbeError("the helper's answers are not one per question")
+            return {"directories": 1, "changed": []}
+
+    def end_user(uid: int, bound: float = 10.0) -> list[int]:
+        events.append("end")
+        return left
+
+    monkeypatch.setattr(runner(), "_end_user", end_user)
+    left: list[int] = []
+    evidence: dict = {"canaries": {}}
+    stopped: list = []
+    runner().after_the_kill(2000, Extra(), evidence, lambda _: events.append("write"), stopped)
+    assert events == ["end", "place", "write"], events
+    assert evidence["canaries"]["listing"] == {"directories": 1, "changed": []} and not stopped
+    # A process of bench's still runs: no listing; a harness error.
+    events.clear()
+    left = [7]
+    runner().after_the_kill(
+        2000, Extra(), {"canaries": {}}, lambda _: events.append("write"), stopped
+    )
+    assert events == ["end"] and "7" in str(stopped[-1]), (events, stopped)
+    # The helper fails: no second write; a harness error.
+    events.clear()
+    left = []
+    runner().after_the_kill(
+        2000, Extra(fails=True), {"canaries": {}}, lambda _: events.append("write"), stopped
+    )
+    assert events == ["end", "place"] and "one per question" in str(stopped[-1]), stopped
+
+
+def test_ben_004_824_the_after_listing_asks_only_what_changed_and_places_each_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import types
+
+    results = tmp_path / "results"
+    user = types.SimpleNamespace(pw_uid=OWN)
+    asked: list[list] = []
+
+    def ask_rights(questions):
+        asked.append(list(questions))
+        return {one: "no" for one in questions}
+
+    round_ = types.SimpleNamespace(
+        raw=results / "_raw",
+        results=results,
+        user=user,
+        writable=["/p"],
+        bench_temp=("/System/Volumes/Data/p/T", "/p/T"),
+        ask_rights=ask_rights,
+    )
+    before = listing({"/p/f": entry(7), "/p/g": entry(8), "/p/T": entry(9, uid=OWN)})
+    after = listing(
+        {
+            "/p/f": entry(7, mtime=2),
+            "/p/g": entry(8),
+            "/p/T": entry(9, uid=OWN),
+            "/p/T/x": entry(10, uid=OWN),
+        }
+    )
+    reads = iter([before, after])
+    monkeypatch.setattr(runner().probes, "read_listing", lambda *a, **k: next(reads))
+    monkeypatch.setattr(runner().probes, "darwin_acl", lambda path: "")
+    extra = runner()._MacosProbes(round_, results / "case" / "fixed-1", "n", (), None)
+    extra.listed = None
+    extra.take_before()
+    placed = extra.place(None, None)
+    # The rights of every entry before; after, only what changed.
+    assert {path for path, _ in asked[0]} == {"/p/f", "/p/g", "/p/T"}
+    assert {path for path, _ in asked[1]} == {"/p/f"}
+    by = {one["path"]: (one["row"], one["by"], one["acl"]) for one in placed["changed"]}
+    # No trace: nothing is the machine's; bench's own file is the attempt's.
+    assert by == {"/p/f": ("5", "unplaced", False), "@BENCH_TEMP@/x": ("A", "attempt", False)}
+    assert extra.added == ["/p/T/x"]
+    assert placed["directories"] == 1
+
+
+def test_ben_004_824_the_round_starts_only_when_the_kernel_answers_its_controls_as_known(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    controls = [("sticky", ("/c/s/f", "_DELETE_OK"), ("/c/o/f", "_DELETE_OK"))]
+    monkeypatch.setattr(runner(), "make_controls", lambda where, user: controls)
+    monkeypatch.setattr(runner(), "remove_controls", lambda where: None)
+    answers = {("/c/s/f", "_DELETE_OK"): "no", ("/c/o/f", "_DELETE_OK"): "yes"}
+    round_ = types.SimpleNamespace(
+        user=types.SimpleNamespace(pw_uid=OWN), ask_rights=lambda questions: answers
+    )
+    runner()._Round.check_rights(round_)
+    # Its twin also answers no: the sticky bit is not what refused.
+    answers[("/c/o/f", "_DELETE_OK")] = "no"
+    with pytest.raises(runner().RoundError, match="sticky"):
+        runner()._Round.check_rights(round_)
+    # A platform whose access cannot leave a link unfollowed stops the round.
+    answers[("/c/o/f", "_DELETE_OK")] = "yes"
+    monkeypatch.setattr(runner().os, "supports_follow_symlinks", set())
+    with pytest.raises(runner().RoundError, match="follow"):
+        runner()._Round.check_rights(round_)

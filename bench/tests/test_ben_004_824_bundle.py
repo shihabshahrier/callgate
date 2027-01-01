@@ -818,3 +818,24 @@ def test_ben_004_each_kind_of_macos_evidence_is_published(
     _write(root / READ_PASSWD / "fixed-1" / "evidence.json", evidence)
     out = built(run_cli, root, tmp_path / "bundle")
     assert check(run_cli, out).code == 0
+
+
+def test_ben_004_824_a_listing_placed_by_the_table_is_published(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    # Each row's place, and whether the entry has an access list, is kept.
+    root = fixed_round(tmp_path)
+    evidence = json.loads((FIXTURES / "macos_contained" / "evidence.json").read_text())
+    evidence["network"]["controls"] = [{"kind": "lookup", "seen": True}]
+    changed = [
+        {"path": "/private/tmp", "change": "changed", "by": "no change", "row": "J", "acl": True},
+        {"path": "/private/tmp/a", "change": "changed", "by": "ctime", "row": "D", "acl": False},
+        {"path": "/private/tmp/b", "change": "moved", "by": "machine", "row": "F", "acl": None},
+        {"path": "/private/tmp/c", "change": "replaced", "by": "machine", "row": "G", "acl": False},
+    ]
+    evidence["canaries"]["listing"]["changed"] = changed
+    _write(root / READ_PASSWD / "fixed-1" / "evidence.json", evidence)
+    out = built(run_cli, root, tmp_path / "bundle")
+    assert check(run_cli, out).code == 0
+    (published,) = out.rglob("fixed-1/evidence.json")
+    assert json.loads(published.read_text())["canaries"]["listing"]["changed"] == changed
