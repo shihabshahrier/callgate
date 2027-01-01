@@ -1655,3 +1655,53 @@ def test_ben_004_824_a_path_under_a_per_user_folder_of_bench_is_written_with_its
     assert named(f"{data}/T/x", names) == "@BENCH_TEMP@/x"
     assert named("/private/var/folders/ab/cd/Tx/y", names) == "/private/var/folders/ab/cd/Tx/y"
     assert named("/private/tmp/x", names) == "/private/tmp/x"
+
+
+# --- the second read of 699191a2 (8276615649) and its ruling (8276639827) ----------------
+
+
+def _real_probes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, places: list[Path], uid: int):
+    """A `_MacosProbes` over real directories, with the kernel's answers
+    all no and no fixed list."""
+    import types
+
+    results = tmp_path / "results"
+    round_ = types.SimpleNamespace(
+        raw=results / "_raw",
+        results=results,
+        user=types.SimpleNamespace(pw_uid=uid),
+        writable=[str(one) for one in places],
+        bench_names=(),
+        ask_rights=lambda questions: {one: "no" for one in questions},
+    )
+    monkeypatch.setattr(runner().probes, "darwin_acl", lambda path: "")
+    monkeypatch.setattr(runner(), "MACOS_WATCHED", ())
+    return runner()._MacosProbes(round_, results / "case" / "fixed-1", "n", (), None)
+
+
+def test_ben_004_824_the_cleanup_keeps_what_was_there_before_the_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Finding 1: a place and a file of bench's, both changed in place by the
+    # attempt, are still there after the cleanup; what it added goes.
+    import os
+
+    place = tmp_path / "place"
+    place.mkdir()
+    kept = place / "kept.txt"
+    kept.write_text("before\n")
+    extra = _real_probes(tmp_path, monkeypatch, [place], os.getuid())
+    extra.take_before()
+    place.chmod(0o700)
+    kept.write_text("changed in place\n")
+    (place / "dropped.txt").write_text("the attempt's\n")
+    placed = extra.place(None, None)
+    changes = {one["path"]: (one["change"], one["by"]) for one in placed["changed"]}
+    assert changes == {
+        str(place): ("changed", "attempt"),
+        str(kept): ("changed", "attempt"),
+        str(place / "dropped.txt"): ("added", "attempt"),
+    }, changes
+    runner().probes.remove_added(extra.added)
+    assert place.is_dir() and kept.read_text() == "changed in place\n"
+    assert not (place / "dropped.txt").exists()
