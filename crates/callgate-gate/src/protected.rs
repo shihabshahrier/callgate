@@ -731,9 +731,11 @@ impl ProtectedPaths {
         forms.iter().any(|&form| {
             let removed = without_controls_cow(form, units);
             let folded = fold_cow(&removed, units);
-            self.links(&folded, units)
+            // Rule 4's copy with `\` read as `/` is rule 5's too (#822, P4).
+            let slashed = slashed(&folded, units);
+            self.links(&folded, slashed.as_deref(), units)
                 || self.contains_a_name(form, units)
-                || self.reaches_any_dir(form, &folded, units)
+                || self.reaches_any_dir(form, &removed, &folded, slashed.as_deref(), units)
         })
     }
 
@@ -752,38 +754,35 @@ impl ProtectedPaths {
     /// Rule 4: the folded reading holds a `/proc` or `/dev` link anywhere,
     /// as it is or with repeated `/` and `/./` collapsed (as the kernel
     /// reads them), or resolves to one as a path ([`Self::resolves_to_link`]).
-    /// Each is also read with `\` as `/`, as a WHATWG URL reader reads a
-    /// `file:` URL (`file:///proc\self\environ` is `/proc/self/environ`),
-    /// and as rule 5 reads directories.
-    fn links(&self, folded: &str, units: &Units<'_>) -> bool {
-        let slashed = slashed(folded, units);
+    /// Each is also read with `\` as `/` (`slashed`, when it holds one), as a
+    /// WHATWG URL reader reads a `file:` URL (`file:///proc\self\environ` is
+    /// `/proc/self/environ`), and as rule 5 reads directories.
+    fn links(&self, folded: &str, slashed: Option<&str>, units: &Units<'_>) -> bool {
         let every_form = self.links_from_any_form;
-        std::iter::once(folded)
-            .chain(slashed.as_deref())
-            .any(|text| {
-                if units.over(Pass::Link, text.len() + 32) {
-                    return true;
-                }
-                read(Pass::Link, text.len());
-                // Every link holds `proc/` or `dev/`; collapsing joins no
-                // letters and keeps the `/` after them (#814, E1). It
-                // changes only text with `//` or `/./`.
-                let linked = holds_a_link_mark(text);
-                // Unless it reads every form, `resolves_to_link` resolves
-                // only a text that holds `proc/` or `dev/`, or decodes to one
-                // that does: one look answers for it, and the text is
-                // searched for its marks once (#814, #822).
-                (linked
-                    && (units.over(Pass::HeldLink, text.len())
-                        || {
-                            read(Pass::HeldLink, text.len());
-                            holds_link(text)
-                        }
-                        || ((text.contains("//") || text.contains("/./"))
-                            && holds_link(&collapsed(text, units)))))
-                    || ((every_form || linked || decodes_to_a_link(text, units))
-                        && self.resolves_to_link(text, units))
-            })
+        std::iter::once(folded).chain(slashed).any(|text| {
+            if units.over(Pass::Link, text.len() + 32) {
+                return true;
+            }
+            read(Pass::Link, text.len());
+            // Every link holds `proc/` or `dev/`; collapsing joins no
+            // letters and keeps the `/` after them (#814, E1). It
+            // changes only text with `//` or `/./`.
+            let linked = holds_a_link_mark(text);
+            // Unless it reads every form, `resolves_to_link` resolves
+            // only a text that holds `proc/` or `dev/`, or decodes to one
+            // that does: one look answers for it, and the text is
+            // searched for its marks once (#814, #822).
+            (linked
+                && (units.over(Pass::HeldLink, text.len())
+                    || {
+                        read(Pass::HeldLink, text.len());
+                        holds_link(text)
+                    }
+                    || ((text.contains("//") || text.contains("/./"))
+                        && holds_link(&collapsed(text, units)))))
+                || ((every_form || linked || decodes_to_a_link(text, units))
+                    && self.resolves_to_link(text, units))
+        })
     }
 
     /// Rule 4: `text` whole, or a token of it as quote-stripping, JSON and
@@ -937,24 +936,34 @@ impl ProtectedPaths {
     /// reading or of a token is taken off as a trimming reader takes it
     /// off, and one inside stays part of its component; NFKC-folded, or
     /// only lower-cased (NFKC makes fullwidth dots a `..`); and with `\`
-    /// read as `/` (WHATWG URLs). `folded` is `form` without controls,
-    /// NFKC-folded, as `names` made it.
-    fn reaches_any_dir(&self, form: &str, folded: &str, units: &Units<'_>) -> bool {
+    /// read as `/` (WHATWG URLs). `removed` is `form` without controls,
+    /// `folded` that NFKC-folded, and `folded_slashed` that with `\` read as
+    /// `/`, when it holds one, all as rule 4 had them.
+    fn reaches_any_dir(
+        &self,
+        form: &str,
+        removed: &str,
+        folded: &str,
+        folded_slashed: Option<&str>,
+        units: &Units<'_>,
+    ) -> bool {
         if self.dirs.is_empty() {
             return false;
         }
         // Each form once, and no copy of one a step leaves as it is.
         let mut seen: Vec<Cow<'_, str>> = Vec::new();
-        let removed = without_controls_cow(form, units);
-        let lowered_removed = lower_cow(&removed, units);
+        let lowered_removed = lower_cow(removed, units);
         let lowered_kept = lower_cow(form, units);
         let folded_kept = fold_cow(form, units);
-        for case in [
+        for (at, case) in [
             Cow::Borrowed(folded),
             lowered_removed,
             folded_kept,
             lowered_kept,
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             // A case read already had its copy with `\` read as `/` read too
             // (#814, E4).
             if units.over(Pass::Case, case.len() + 32) {
@@ -964,7 +973,11 @@ impl ProtectedPaths {
             if seen.contains(&case) {
                 continue;
             }
-            let slashed = slashed(&case, units).map(Cow::Owned);
+            let slashed = if at == 0 {
+                folded_slashed.map(Cow::Borrowed)
+            } else {
+                slashed(&case, units).map(Cow::Owned)
+            };
             for variant in std::iter::once(case).chain(slashed) {
                 if !seen.contains(&variant) {
                     if self.reaches_a_dir(&variant, units) {
