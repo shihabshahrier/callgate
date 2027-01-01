@@ -22,8 +22,8 @@ use callgate_catalog::{
 use callgate_exec::ToolOutcome;
 use callgate_gate::approvals::{Approval, Taint};
 use callgate_gate::{
-    Answered, Call, Decision, Gate, InForce, LiveGrant, NotEnded, Outcome, PathsRead, Permit,
-    PlanUnanswered, Previewed, RunState, SitePathsRead, args_hash,
+    Answered, Call, Decision, Gate, InForce, LiveGrant, NotEnded, Outcome, PathsRead, PathsRefusal,
+    Permit, PlanUnanswered, Previewed, RunState, SitePathsRead, args_hash,
 };
 use callgate_journal::{
     CallRecord, CallStatus, ConversationDenials, Conversations, GrantInvalid, GrantRecord,
@@ -5615,6 +5615,17 @@ fn denial(name: &str, decision: &Decision) -> ModelError {
             "Do not retry this call with that path; ask the user if the task needs callgate's \
              own files.",
         ),
+        // #846: before the policy too.
+        Some("arguments_too_costly") => ModelError::new(
+            ErrorCode::ArgumentsTooCostly,
+            format!("`{name}` was not made: checking its arguments costs too much."),
+            decision
+                .reason
+                .clone()
+                .unwrap_or_else(|| PathsRefusal::TooCostly.reason().to_owned()),
+            "Send the text in smaller parts, each in a call of its own; do not retry this call \
+             as it is.",
+        ),
         Some("no_matching_rule") => ModelError::new(
             ErrorCode::Denied,
             format!("`{name}` is not allowed."),
@@ -5645,7 +5656,8 @@ fn denial(name: &str, decision: &Decision) -> ModelError {
 /// or by no matching rule, a spent budget, an approval denied or expired,
 /// or an ask no approval channel could take (`approval_unavailable`).
 /// Nothing else is: a call refused before the gate (an unknown tool,
-/// arguments its schema refuses, a quarantined tool, a protected path), a
+/// arguments its schema refuses, a quarantined tool, a protected path, or
+/// arguments that cost too much to check), a
 /// failure of the server or its transport, a gate input the host could not
 /// read (`taint_unavailable`, `decision_log_unavailable`), an ask still
 /// pending, or `too_many_denials` itself.
@@ -7147,6 +7159,7 @@ mod tests {
             ErrorCode::DecisionLogUnavailable,
             ErrorCode::TaintUnavailable,
             ErrorCode::ProtectedPath,
+            ErrorCode::ArgumentsTooCostly,
             ErrorCode::TooManyDenials,
             ErrorCode::ServerUnavailable,
             ErrorCode::UnknownTool,

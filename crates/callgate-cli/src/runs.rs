@@ -982,6 +982,7 @@ fn show_text(detail: &Detail) -> String {
             let tool = escape::line(refused["tool"].as_str().unwrap_or("-"));
             let why = match (refused["code"].as_str(), refused["rule"].as_str()) {
                 (Some("protected_path"), _) => "names a protected path".to_owned(),
+                (Some("arguments_too_costly"), _) => "costs too much to check".to_owned(),
                 (_, Some(rule)) => format!("denied by rule {}", escape::line(rule)),
                 (_, None) => "allowed by no rule".to_owned(),
             };

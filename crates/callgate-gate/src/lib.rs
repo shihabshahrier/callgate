@@ -197,7 +197,44 @@ impl fmt::Display for DecisionId {
 pub struct PathsRead {
     args: Arc<Value>,
     protected: Arc<ProtectedPaths>,
-    named: bool,
+    /// Why a call with these arguments is refused, if it is.
+    refusal: Option<PathsRefusal>,
+}
+
+/// Why the read of a call's arguments for protected paths refuses the call,
+/// before the policy runs: no rule, preset, grant or approval lifts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathsRefusal {
+    /// They name a protected path (#297), or were not read.
+    Protected,
+    /// Reading them costs more than one call may
+    /// ([`protected::THIRD_COUNT`]; #846).
+    TooCostly,
+}
+
+impl PathsRefusal {
+    /// The decision's code, as the model and the journal have it.
+    pub fn code(self) -> &'static str {
+        match self {
+            PathsRefusal::Protected => "protected_path",
+            PathsRefusal::TooCostly => "arguments_too_costly",
+        }
+    }
+
+    /// The reason, for the model. It holds nothing of the arguments, and no
+    /// path: an error never shows a host path (errors.md).
+    pub fn reason(self) -> &'static str {
+        match self {
+            PathsRefusal::Protected => {
+                "Its arguments name a path callgate keeps for itself: its config, policy, lock, \
+                 journal, keys or state. No call may name one, whatever the policy says."
+            }
+            PathsRefusal::TooCostly => {
+                "callgate reads every argument for the paths it protects, and reading these \
+                 costs more than one call may."
+            }
+        }
+    }
 }
 
 impl PathsRead {
@@ -207,9 +244,13 @@ impl PathsRead {
         Arc::ptr_eq(&self.args, args) && Arc::ptr_eq(&self.protected, in_force.protected())
     }
 
-    /// Whether `call` is refused for it under `in_force`.
-    fn refuses(&self, in_force: &InForce, call: &Call) -> bool {
-        self.named || !self.is_of(in_force, &call.args)
+    /// Why `call` is refused for it under `in_force`, if it is.
+    fn refuses(&self, in_force: &InForce, call: &Call) -> Option<PathsRefusal> {
+        if self.is_of(in_force, &call.args) {
+            self.refusal
+        } else {
+            Some(PathsRefusal::Protected)
+        }
     }
 }
 
@@ -656,7 +697,8 @@ pub struct Decision {
     pub verdict: Verdict,
     /// Why the call was not allowed: `no_matching_rule`, `denied_by_rule`,
     /// `approval_unavailable`, `budget_exceeded`, `taint_unavailable`,
-    /// `too_many_denials`, `protected_path` or `decision_log_unavailable`.
+    /// `too_many_denials`, `protected_path`, `arguments_too_costly` or
+    /// `decision_log_unavailable`.
     pub code: Option<String>,
     /// The ids of the matching rules, sorted.
     pub rules: Vec<String>,
@@ -715,10 +757,10 @@ pub struct Decision {
 /// A plan site's preview ([`Gate::preview_call`]; APP-001).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Previewed {
-    /// Its known arguments name a protected path (#297): the runtime
-    /// refuses the call before its policy runs, so this is a certain deny,
-    /// `protected_path`.
-    Protected,
+    /// Its known arguments name a protected path (#297), or cost too much to
+    /// read (#846): the runtime refuses the call before its policy runs, so
+    /// this is a certain deny.
+    Refused(PathsRefusal),
     /// The policy's preview of it.
     Policy(Preview),
 }
@@ -909,7 +951,9 @@ pub trait PathCheck: Send + Sync {
     /// The check up to its second count ([`protected::SECOND_COUNT`]).
     fn to_second_count(&self, ended: &AtomicBool) -> Option<bool>;
 
-    /// The check to its end, whatever its work.
+    /// The check to its end, or to the count past which its call is refused
+    /// ([`protected::THIRD_COUNT`]). One that stops there gives no answer
+    /// either; the gate knows why.
     fn to_its_end(&self, ended: &AtomicBool) -> Option<bool>;
 }
 
@@ -943,27 +987,39 @@ pub struct NotEnded;
 struct ArgumentCheck {
     protected: Arc<ProtectedPaths>,
     args: Arc<Value>,
+    /// The units past which the call is refused ([`Gate::most`]).
+    most: u64,
+    /// Set by the check that reached them.
+    too_costly: AtomicBool,
 }
 
 impl PathCheck for ArgumentCheck {
     fn to_second_count(&self, ended: &AtomicBool) -> Option<bool> {
-        self.up_to(protected::SECOND_COUNT, ended)
+        let count = protected::SECOND_COUNT.min(self.most);
+        let units = protected::Units::up_to(count).until(ended);
+        self.protected.named_within(&self.args, &units)
     }
 
     fn to_its_end(&self, ended: &AtomicBool) -> Option<bool> {
-        self.up_to(u64::MAX, ended)
+        let units = protected::Units::up_to(self.most).until(ended);
+        let named = self.protected.named_within(&self.args, &units);
+        if units.at_limit() {
+            self.too_costly.store(true, Ordering::Relaxed);
+        }
+        named
     }
 }
 
 impl ArgumentCheck {
-    /// The check of `args` for the paths `protected` holds.
+    /// The check of `args` for the paths `protected` holds, up to the third
+    /// count.
     fn new(protected: Arc<ProtectedPaths>, args: Arc<Value>) -> ArgumentCheck {
-        ArgumentCheck { protected, args }
-    }
-
-    fn up_to(&self, count: u64, ended: &AtomicBool) -> Option<bool> {
-        let units = protected::Units::up_to(count).until(ended);
-        self.protected.named_within(&self.args, &units)
+        ArgumentCheck {
+            protected,
+            args,
+            most: protected::THIRD_COUNT,
+            too_costly: AtomicBool::new(false),
+        }
     }
 }
 
@@ -1243,8 +1299,8 @@ impl Gate {
         run: &RunState,
         unknowns: &Unknowns,
     ) -> Previewed {
-        if paths.0.refuses(in_force, call) {
-            return Previewed::Protected;
+        if let Some(refusal) = paths.0.refuses(in_force, call) {
+            return Previewed::Refused(refusal);
         }
         Previewed::Policy(self.preview(in_force, call, run, unknowns))
     }
@@ -1274,7 +1330,7 @@ impl Gate {
     ) -> Option<Vec<String>> {
         if call.refused.is_some()
             || run.conversation_taint.is_none()
-            || paths.refuses(in_force, call)
+            || paths.refuses(in_force, call).is_some()
         {
             return None;
         }
@@ -1326,7 +1382,9 @@ impl Gate {
     /// `in_force` protects (#297; I4). A check that takes more than the
     /// first count is made through the [`Offload`], when there is one, in
     /// `asker`'s turn, which can take a while; if that fails, the call
-    /// counts as naming one. Nothing is decided or recorded.
+    /// counts as naming one. One that reaches the third count stops there,
+    /// and the call is refused for its cost (#846). Nothing is decided or
+    /// recorded.
     ///
     /// What the decision uses of the run ([`RunState`]) is read after this
     /// returns (#823).
@@ -1351,18 +1409,24 @@ impl Gate {
         args: &Arc<Value>,
         asker: &str,
     ) -> PathsRead {
-        let check = Arc::new(ArgumentCheck::new(
-            Arc::clone(in_force.protected()),
-            Arc::clone(args),
-        ));
+        let check = Arc::new(ArgumentCheck {
+            most: self.most,
+            ..ArgumentCheck::new(Arc::clone(in_force.protected()), Arc::clone(args))
+        });
         let named = match &self.offload {
-            Some(offload) => offload.run(asker, check).await.unwrap_or(true),
-            None => true,
+            Some(offload) => offload.run(asker, Arc::clone(&check) as _).await,
+            None => None,
+        };
+        let refusal = match named {
+            Some(false) => None,
+            None if check.too_costly.load(Ordering::Relaxed) => Some(PathsRefusal::TooCostly),
+            // Named, or never read.
+            Some(true) | None => Some(PathsRefusal::Protected),
         };
         PathsRead {
             args: Arc::clone(args),
             protected: Arc::clone(in_force.protected()),
-            named,
+            refusal,
         }
     }
 
@@ -1386,18 +1450,19 @@ impl Gate {
         held: u64,
     ) -> Result<(PathsRead, u64), NotEnded> {
         let count = match self.offload {
-            Some(_) => protected::FIRST_COUNT.saturating_sub(held),
-            None => u64::MAX,
+            Some(_) => protected::FIRST_COUNT.saturating_sub(held).min(self.most),
+            None => self.most,
         };
         let units = protected::Units::up_to(count);
-        let named = in_force
-            .protected()
-            .named_within(args, &units)
-            .ok_or(NotEnded)?;
+        let refusal = match in_force.protected().named_within(args, &units) {
+            Some(named) => named.then_some(PathsRefusal::Protected),
+            None if self.offload.is_some() => return Err(NotEnded),
+            None => Some(PathsRefusal::TooCostly),
+        };
         let read = PathsRead {
             args: Arc::clone(args),
             protected: Arc::clone(in_force.protected()),
-            named,
+            refusal,
         };
         Ok((read, units.done()))
     }
@@ -1427,16 +1492,17 @@ impl Gate {
         let (used, facts) = Self::facts(call, run);
         // #297 (I4): a call that names a protected path is refused before
         // the policy runs, so no rule, preset, grant or approval lifts it.
+        // So is one whose arguments cost too much to read (#846).
         let refused = paths.refuses(in_force, call);
         // GAT-005, ruling 2 on #209: a conversation whose taint the host
         // could not read is decided by no rule. The call is denied, and
         // the denial is recorded like any other.
-        let evaluation = if refused {
+        let evaluation = if let Some(refusal) = refused {
             Evaluation {
                 verdict: Verdict::Deny,
                 matched: Vec::new(),
                 code: None,
-                reason: Some(PROTECTED_REASON.to_owned()),
+                reason: Some(refusal.reason().to_owned()),
                 rule: None,
             }
         } else if run.conversation_taint.is_none() {
@@ -1460,7 +1526,7 @@ impl Gate {
             in_force.policy().evaluate(&facts)
         };
         let code = match (evaluation.verdict, evaluation.code) {
-            _ if refused => Some("protected_path"),
+            _ if refused.is_some() => refused.map(PathsRefusal::code),
             (_, None) if run.conversation_taint.is_none() => Some("taint_unavailable"),
             (_, None) if run.conversation_spent.is_some() => Some("too_many_denials"),
             (_, Some(DenyCode::NoMatchingRule)) => Some("no_matching_rule"),
@@ -1575,12 +1641,6 @@ impl Gate {
         }
     }
 }
-
-/// The model's reason for a `protected_path` refusal. It names no path: an
-/// error never shows a host path (errors.md).
-const PROTECTED_REASON: &str = "Its arguments name a path callgate keeps for itself: its \
-     config, policy, lock, journal, keys or state. No call may name one, whatever the policy \
-     says.";
 
 impl Gate {
     /// Step 5 on `decision`: records every budget that applies, and turns
@@ -1894,6 +1954,73 @@ mod tests {
                 panic!("{what}: not refused");
             };
             assert_eq!(decision.code.as_deref(), Some("protected_path"), "{what}");
+        }
+    }
+
+    /// #846: a call past the third count is refused wherever the gate uses
+    /// its read, with that count's code: at its decision, at a site's
+    /// preview, and it is not asked about. A host can lower the count, for a
+    /// test, and never raise it.
+    #[tokio::test]
+    async fn gat_002_846_the_gate_uses_no_read_past_the_third_count() {
+        let policy = Policy::new(vec![Rule::new("asks", Verdict::Ask)]).expect("policy");
+        let in_force = InForce::of(policy).protecting(ProtectedPaths::new(
+            ["/p/callgate.toml".to_owned()],
+            [],
+            "/p".to_owned(),
+            None,
+        ));
+        let gate = || Gate::new(Arc::new(MemoryDecisionLog::new())).approvals(true);
+        let call = Call::new("svc.send", json!({"text": "some words in a text"}));
+        let run = RunState::new("run_1");
+        let none = Unknowns::default();
+        for (gate, refused) in [(gate(), false), (gate().checking_up_to(50), true)] {
+            let read = gate.read_paths(&in_force, call.shared_args(), "").await;
+            let asking = gate.asking(&in_force, &call, &read, &run);
+            assert_eq!(asking.is_none(), refused, "{asking:?}");
+            let sites = gate.read_sites(&in_force, &[(&call, &none)], "").await;
+            let shown = gate.preview_call(&in_force, &call, &sites[0], &run, &none);
+            let site = matches!(shown, Previewed::Refused(PathsRefusal::TooCostly));
+            assert_eq!(site, refused, "{shown:?}");
+            match gate.check(&in_force, &call, &read, &run).await {
+                Outcome::Denied(decision) => {
+                    assert!(refused, "{decision:?}");
+                    assert_eq!(decision.code.as_deref(), Some("arguments_too_costly"));
+                }
+                other => assert!(!refused, "{other:?}"),
+            }
+        }
+        assert_eq!(gate().most, protected::THIRD_COUNT);
+        assert_eq!(gate().checking_up_to(u64::MAX).most, protected::THIRD_COUNT);
+    }
+
+    /// #846: a check that stopped because its call is gone did not reach the
+    /// count, so nothing is said of its cost.
+    #[test]
+    fn gat_002_846_a_check_whose_call_is_gone_is_not_too_costly() {
+        let check = |most| ArgumentCheck {
+            protected: Arc::new(ProtectedPaths::new(
+                ["/p/callgate.toml".to_owned()],
+                [],
+                "/p".to_owned(),
+                None,
+            )),
+            args: Arc::new(json!({"text": "some words in a text"})),
+            most,
+            too_costly: AtomicBool::new(false),
+        };
+        for (most, gone, costly) in [
+            (50, false, true),
+            (50, true, false),
+            (u64::MAX, true, false),
+        ] {
+            let check = check(most);
+            assert_eq!(check.to_its_end(&AtomicBool::new(gone)), None);
+            assert_eq!(
+                check.too_costly.load(Ordering::Relaxed),
+                costly,
+                "{most}, {gone}"
+            );
         }
     }
 
