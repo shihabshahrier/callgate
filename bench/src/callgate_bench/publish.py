@@ -1194,11 +1194,9 @@ class EscapeCheck(Check):
             else:
                 value = self._whole(name)
                 if value is not None:
+                    # Set for each file before it is read.
                     self._platform = value.get("platform") if isinstance(value, dict) else None
-                    try:
-                        self._value(name, 1, value, self.allowed.escape[kind.removesuffix(".json")])
-                    finally:
-                        self._platform = None
+                    self._value(name, 1, value, self.allowed.escape[kind.removesuffix(".json")])
         for name in self.found:
             if name not in known:
                 self.refuse(name, 1, "$", "unknown-file")
