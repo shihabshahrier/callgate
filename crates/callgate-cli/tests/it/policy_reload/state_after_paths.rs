@@ -21,16 +21,16 @@ fn large_send() -> String {
 }
 
 /// A refund asks, and the one grant a person gives covers its conversation.
-async fn granted(setup: &Setup, serve: &Serve<'_>) {
-    let (_, asked) = serve.begin("asking", "svc.refund", json!({}));
+async fn granted(setup: &Setup, serve: &Serve<'_>, conversation: &str) {
+    let (_, asked) = serve.begin(conversation, "svc.refund", json!({}));
     setup.grant(&setup.asked("call").await).await;
     let answer = asked.await.expect("the call");
     assert_eq!(refused(&answer), None, "{answer}");
 }
 
 /// The large refund of number `n` asked a person, who says no: nothing but
-/// the small one before it was sent.
-async fn assert_asked(setup: &Setup, n: u64, answer: JoinHandle<Value>) {
+/// the small one before it was sent. Its answer, for the row to read.
+async fn assert_asked(setup: &Setup, n: u64, answer: JoinHandle<Value>) -> Value {
     let decided = setup.decision(n).await;
     assert_eq!(decided["verdict"], "ask", "{decided}");
     assert!(decided["grant_id"].is_null(), "{decided}");
@@ -38,23 +38,40 @@ async fn assert_asked(setup: &Setup, n: u64, answer: JoinHandle<Value>) {
     let denied = setup.callgate(&["approvals", "deny", &id]);
     assert_eq!(denied.code, Some(0), "{}", denied.stderr);
     let answer = answer.await.expect("the call");
-    assert_eq!(refused(&answer), Some("approval_denied"), "{answer}");
     assert_eq!(setup.received("refund"), 1, "{answer}");
+    answer
 }
 
 fn refunds_ask() -> String {
     policy(&[&rule("refunds", "svc.refund", "ask")])
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn app_004_a_grant_revoked_during_the_path_check_answers_no_call() {
+async fn app_004_a_grant_revoked_during_the_path_check_answers_no_call(
+    #[values("direct", "script")] how: &str,
+) {
     let setup = Setup::new();
     let stage = Stage::new(&setup, "path_checking");
     let conf = setup.asking("5m", refunds_ask());
     let serve = setup.serve_with(&conf, &[stage.env()]).await;
-    granted(&setup, &serve).await;
+    granted(&setup, &serve, "script").await;
 
-    let (n, answer) = serve.begin("asking", "svc.refund", large());
+    let (n, answer) = if how == "direct" {
+        serve.begin("script", "svc.refund", large())
+    } else {
+        serve.sandbox().await;
+        // Through an alias, which the plan cannot follow, so the call asks
+        // when it is made.
+        let code = format!(
+            "refund = svc.refund\n\
+             try:\n\
+             \x20   print(refund(n={N}, pad='x' * 1100000))\n\
+             except PermissionError:\n\
+             \x20   print('refused')\n"
+        );
+        (N, serve.script(&code))
+    };
     stage.held().await;
     let grant = setup.grants().remove(0);
     let id = grant["grant_id"].as_str().expect("an id");
@@ -62,8 +79,13 @@ async fn app_004_a_grant_revoked_during_the_path_check_answers_no_call() {
     assert_eq!(revoked.code, Some(0), "{}", revoked.stderr);
     stage.put("release");
 
-    assert_asked(&setup, n, answer).await;
+    let answer = assert_asked(&setup, n, answer).await;
     serve.stop().await;
+    if how == "direct" {
+        assert_eq!(refused(&answer), Some("approval_denied"), "{answer}");
+    } else {
+        assert!(text(&answer).contains("refused"), "{answer}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -91,7 +113,7 @@ async fn app_004_a_grant_that_ends_during_the_path_check_answers_no_call() {
         ("CALLGATE_TEST_CLOCK", clock.display().to_string()),
     ];
     let serve = setup.serve_with(&conf, &env).await;
-    granted(&setup, &serve).await;
+    granted(&setup, &serve, "asking").await;
 
     let (n, answer) = serve.begin("asking", "svc.refund", large());
     stage.held().await;
@@ -228,6 +250,35 @@ async fn gat_004_a_label_the_run_reads_during_the_path_check_is_decided_with() {
     assert_eq!(decided["run_taint"], json!(["untrusted"]), "{decided}");
     assert_eq!(decided["verdict"], "allow", "{decided}");
     assert_eq!(setup.received("send"), 1, "{answer}");
+}
+
+/// What the journal holds of a call does not depend on where it was cut off:
+/// one that `serve` ends during its path check has its run's start and its
+/// call record (criterion 4 of #823).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_call_cut_off_during_its_path_check_is_in_the_journal() {
+    let setup = Setup::new();
+    let stage = Stage::new(&setup, "path_checking");
+    let serve = setup
+        .serve_with(&setup.conf(policy(&[])), &[stage.env()])
+        .await;
+    let (n, answer) = serve.begin("cut off", "svc.send", large());
+    stage.held().await;
+    // Its client leaves, so no answer comes.
+    answer.abort();
+    serve.stop().await;
+
+    let calls = setup.records(&["call"]).await;
+    let [(run, _, call)] = calls.as_slice() else {
+        panic!("not one call: {} records", calls.len());
+    };
+    assert_eq!(call["arguments"]["n"], json!(n));
+    let starts = setup.records(&["run_started"]).await;
+    assert!(
+        starts.iter().any(|(started, _, _)| started == run),
+        "{run} has no start"
+    );
+    assert_eq!(setup.received("send"), 0);
 }
 
 /// Criterion 3 of #823: in a run with an approved plan a call is asked about
