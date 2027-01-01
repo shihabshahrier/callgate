@@ -74,10 +74,23 @@ pub fn live(len: usize) -> String {
     text.to_owned()
 }
 
-/// `source` with the name changed by a letter, so that it holds no protected
-/// directory's last component.
+/// `source` with the name changed by a letter in each case it is written in,
+/// so that it holds no protected directory's last component: the check reads
+/// it lower-cased.
 pub fn without_the_name(source: &str) -> String {
-    source.replace("callgate", "kallgate")
+    let text = ["c", "C"].iter().fold(source.to_owned(), |text, first| {
+        let changed = if *first == "c" { "k" } else { "K" };
+        ["allgate", "allGate", "ALLGATE"]
+            .iter()
+            .fold(text, |text, rest| {
+                text.replace(&format!("{first}{rest}"), &format!("{changed}{rest}"))
+            })
+    });
+    assert!(
+        !text.to_lowercase().contains("callgate"),
+        "the source writes the name in a case this does not change"
+    );
+    text
 }
 
 /// The first `len` bytes of `text`, a few less where that would cut a
@@ -109,7 +122,10 @@ mod tests {
         for len in [12 << 10, PINNED_BYTES] {
             let text = pinned(len);
             assert!(text.len() > len - 4 && !text.contains('\r'), "{len}");
-            assert!(!without_the_name(&text).contains("callgate"), "{len}");
+            assert_eq!(without_the_name(&text).len(), text.len(), "{len}");
         }
+        let cased = "callgate Callgate-Conversation CALLGATE_WORKER";
+        let changed = "kallgate Kallgate-Conversation KALLGATE_WORKER";
+        assert_eq!(without_the_name(cased), changed);
     }
 }
