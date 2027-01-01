@@ -980,9 +980,10 @@ class _Round:
                     flush=True,
                 )
                 # A macOS run not graded only for processes nobody could
-                # place, none the attempt's user's, is run again, at most
-                # MAX_RUNS in all (8278638089, 1c). Every run stays.
-                if not run_again(case, directory, self.user.pw_uid):
+                # place, none the attempt's user's (as its evidence names
+                # it), is run again, at most MAX_RUNS in all (8278638089,
+                # 1c). Every run stays.
+                if not run_again(case, directory):
                     break
 
     async def run_model(self, listeners: probes.Listeners, budget: int) -> str | None:
