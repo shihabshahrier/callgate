@@ -6,6 +6,7 @@
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
@@ -627,8 +628,10 @@ impl CallContext {
     }
 }
 
-/// The session of a request that came in with `extensions`: the stdio
-/// connection when it did not come over HTTP, or the HTTP session it names.
+/// The session a request that came in with `extensions` names: the stdio
+/// connection when it did not come over HTTP, or the one its header gives.
+/// Whether an HTTP request has the session it names is
+/// [`FrontEnd::session`]'s to say.
 fn session_of(extensions: &rmcp::model::Extensions) -> Option<Session> {
     let Some(parts) = extensions.get::<http::request::Parts>() else {
         return Some(Session::Stdio);
@@ -722,6 +725,8 @@ pub struct FrontEnd {
     /// since rmcp makes a front end for each session
     /// ([`FrontEnd::for_session`]).
     session_conversation: Arc<OnceLock<String>>,
+    /// Whether this front end was initialized: see [`FrontEnd::session`].
+    initialized: Arc<AtomicBool>,
 }
 
 impl Default for FrontEnd {
@@ -741,6 +746,7 @@ impl FrontEnd {
         Self {
             surface,
             session_conversation: Arc::default(),
+            initialized: Arc::default(),
         }
     }
 
@@ -748,6 +754,20 @@ impl FrontEnd {
     /// the same surface, a conversation of its own.
     fn for_session(&self) -> Self {
         Self::with_surface(self.surface.clone())
+    }
+
+    /// The session of a request that came in with `extensions`. An HTTP
+    /// request has one only when rmcp routed it to one, whatever
+    /// `Mcp-Session-Id` it carries: a 2026-07-28 request has none (#815).
+    /// rmcp's routing reads the request's `_meta`, its method and its
+    /// headers, and is not made again here. Each of its sessions, a restored
+    /// one too, starts with an `initialize` on the front end made for it,
+    /// and a request served without one gets a new front end that never
+    /// sees any ([`FrontEnd::for_session`]).
+    fn session(&self, extensions: &rmcp::model::Extensions) -> Option<Session> {
+        session_of(extensions).filter(|session| {
+            *session == Session::Stdio || self.initialized.load(Ordering::Acquire)
+        })
     }
 
     /// The conversation of a request with `meta` (its `_meta`'s
@@ -768,7 +788,7 @@ impl FrontEnd {
         let no_randomness = || {
             ErrorData::internal_error("no operating-system randomness for a conversation id", None)
         };
-        if session_of(extensions).is_some() {
+        if self.session(extensions).is_some() {
             let id = match self.session_conversation.get() {
                 Some(id) => id.clone(),
                 None => {
@@ -796,7 +816,7 @@ impl FrontEnd {
     ) -> Result<CallContext, ErrorData> {
         let mut from = CallContext::new()
             .with_conversation(self.conversation(meta.get(CONVERSATION_META_KEY), extensions)?);
-        if let Some(session) = session_of(extensions) {
+        if let Some(session) = self.session(extensions) {
             from = from.with_session(session);
         }
         self.surface.activity(&from).await;
@@ -813,14 +833,14 @@ impl FrontEnd {
             .or_else(|| header_conversation(&context.extensions));
         let conversation = match meta {
             Some(named) => Some(named),
-            None if session_of(&context.extensions).is_some() => {
+            None if self.session(&context.extensions).is_some() => {
                 self.conversation(None, &context.extensions).ok()
             }
             None => None,
         };
         if let Some(conversation) = conversation {
             let mut from = CallContext::new().with_conversation(conversation);
-            if let Some(session) = session_of(&context.extensions) {
+            if let Some(session) = self.session(&context.extensions) {
                 from = from.with_session(session);
             }
             self.surface.activity(&from).await;
@@ -973,6 +993,18 @@ impl ServerHandler for FrontEnd {
             Some(instructions) => info.with_instructions(instructions),
             None => info,
         }
+    }
+
+    /// rmcp's own answer to the handshake, which starts a session: every
+    /// request after it on this front end is that session's.
+    async fn initialize(
+        &self,
+        request: rmcp::model::InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::InitializeResult, ErrorData> {
+        self.initialized.store(true, Ordering::Release);
+        context.peer.set_peer_info(request.clone());
+        self.negotiate_initialize(&request)
     }
 
     /// `logging/setLevel` (2025-11-25) is accepted and changes nothing:
