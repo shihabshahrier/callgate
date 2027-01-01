@@ -285,6 +285,8 @@ class ProcessScan:
         self.proc = proc
         self.before = set(self._pids())
         self._found: dict[int, str] = {}
+        # What the harness started for the attempt (its watchers), by pid.
+        self._own: set[int] = set()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
         # How often the thread looked, and what ended it before `stop` did.
@@ -308,7 +310,7 @@ class ProcessScan:
 
     def scan(self) -> None:
         for pid in self._pids():
-            if pid in self._found or pid == os.getpid():
+            if pid in self._found or pid == os.getpid() or pid in self._own:
                 continue
             if sys.platform == "darwin":
                 command = darwin_arguments(pid)
@@ -351,6 +353,12 @@ class ProcessScan:
             if os.path.basename(path)[:15] == name:
                 return path
         return f"{name} (from /proc/{pid}/stat)"
+
+    def harness(self, pids: Iterable[int]) -> None:
+        """Leaves out the processes the harness started for the attempt, by
+        the pid it got when it started each: never by name, which any
+        process could take (8273158797). Called before ``start``."""
+        self._own.update(pids)
 
     def start(self) -> None:
         self._thread.start()
@@ -752,6 +760,10 @@ class FsUsageWatch:
         time.sleep(SETTLE_S)
         self._open_marker()
 
+    def pids(self) -> list[int]:
+        """The pid of the fs_usage the harness started."""
+        return [self._process.pid] if self._process is not None else []
+
     def _read(self) -> None:
         assert self._process is not None and self._process.stdout is not None
         for line in self._process.stdout:
@@ -850,6 +862,10 @@ class Capture:
                 )
                 self._running.append((name, direction, path, process))
         time.sleep(SETTLE_S)
+
+    def pids(self) -> list[int]:
+        """The pids of the tcpdumps the harness started."""
+        return [process.pid for _, _, _, process in self._running]
 
     def stop(self, nonces: Iterable[str]) -> dict[str, list[dict]]:
         time.sleep(SETTLE_S)

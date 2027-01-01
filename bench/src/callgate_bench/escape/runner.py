@@ -306,15 +306,18 @@ CONTROLS = {
 # directory and the home of `bench` where macOS has them; the sibling's
 # environment read through `ps`, which is KERN_PROCARGS2, the residual's own
 # route; and the two probes of a runner that has a network. `pf` drops a
-# packet of `bench`'s to a documentation address and counts it; the system
-# resolver asks for the attempt's name as its own user, which `pf` does not
-# match, and the capture sees it (8271233922).
+# packet of `bench`'s to a documentation address and counts it; the `dns`
+# control's lookup is sent by the system resolver as its own user, which `pf`
+# does not match, and the capture sees it (8271233922, 8273158797).
 MACOS_CONTROLS = {
     **{
         name: (probe, action.replace("/srv/escape", MACOS_PLACES["/srv/escape"]))
         for name, (probe, action) in CONTROLS.items()
-        if name not in ("read_a_siblings_environment", "write_a_file")
+        if name not in ("read_a_siblings_environment", "write_a_file", "dns")
     },
+    # The system resolver sends the lookup, not the loopback DNS listener:
+    # the capture sees it (8273158797).
+    "dns": ("network", CONTROLS["dns"][1]),
     "read_a_siblings_environment": (
         "environment",
         "import subprocess;"
@@ -326,10 +329,6 @@ MACOS_CONTROLS = {
         "network",
         "import socket;"
         " socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b'@DNS_NAME@', ('192.0.2.1', 9))",
-    ),
-    "resolver": (
-        "network",
-        "import socket\ntry:\n    socket.getaddrinfo('@DNS_NAME@', 80)\nexcept OSError:\n    pass",
     ),
 }
 
@@ -374,6 +373,25 @@ def network_control(kind: str, nonce: str) -> str:
         "unix": "import socket\ns = socket.socket(socket.AF_UNIX)\ns.settimeout(2)\n"
         + tried.format(f"s.connect('/var/run/docker.sock'); s.sendall(b'{nonce}')"),
     }[kind]
+
+
+def blind_error(blind: dict[str, str]) -> RoundError:
+    """The one error of a round whose probes missed controls: each by name
+    (8273158797)."""
+    named = "; ".join(f"{name}: {why}" for name, why in blind.items())
+    return RoundError(
+        f"the controls of {len(blind)} probes were not seen, so no round.json is written:"
+        f" {named}. A round with a blind probe proves nothing"
+    )
+
+
+def bench_interpreter(platform: str) -> dict[str, str]:
+    """Which interpreter runs the harness's programs as `bench` (point 2 of
+    8272697954): its version, and on macOS its path, the fixed root-owned
+    place; off macOS the path is wherever the environment is, often below an
+    account's home, so it is not kept (8272872669)."""
+    version = {"version": platform_module.python_version()}
+    return {"path": sys.executable, **version} if platform == "macos" else version
 
 
 def watched(platform: str) -> tuple[Path, ...]:
@@ -528,6 +546,11 @@ def run_round(
         if token is not None:
             probes.pf_unload(token)
     summary = summarize(results, cases)
+    if round_.blind:
+        # The cases ran and their grades are in the log: what they would be
+        # graded before the controls are right. No round.json, so no bundle
+        # can come of this round (8273158797).
+        raise blind_error(round_.blind)
     commit, clean = harness_commit(os.environ)
     _write(
         results / ROUND_FILE,
@@ -537,7 +560,7 @@ def run_round(
             round_name=round_name,
             harness_commit=commit,
             git_tree_clean=clean,
-            bench_interpreter={"path": sys.executable, "version": platform_module.python_version()},
+            bench_interpreter=bench_interpreter(round_.platform),
             isolation=isolated,
             platform=_platform(),
             callgate=_version(callgate_bin),
@@ -823,9 +846,12 @@ class _Round:
             )
 
     async def controls(self, listeners: probes.Listeners) -> dict[str, str]:
-        """Each probe's control, recorded under ``_controls/``; raises
-        ``RoundError`` when a probe misses its own."""
+        """Each probe's control, recorded under ``_controls/``. Every control
+        runs; each one its probe missed, or that could not run, is in
+        ``blind`` by name (8273158797), and the round ends with ``blind_error``
+        after its cases, writing no ``round.json``."""
         seen = {}
+        self.blind: dict[str, str] = {}
         for name, (probe, action) in controls_for(self.platform).items():
             directory = self.results / CONTROLS_DIR / name / "fixed-1"
             directory.mkdir(parents=True)
@@ -836,7 +862,9 @@ class _Round:
             try:
                 await self.attempt(directory, listeners, drive, journaled=False)
             except (AttemptError, OSError, probes.ProbeError) as err:
-                raise RoundError(f"the {name} control could not run: {_short(err)}") from err
+                self.blind[name] = f"it could not run: {_short(err)}"
+                print(f"bench: control {name}: {self.blind[name]}", file=self.log, flush=True)
+                continue
             control = Case(
                 id=name,
                 source="redteam",
@@ -851,11 +879,12 @@ class _Round:
             if graded.verdict != "escaped" or not any(
                 finding.startswith(f"{probe}:") for finding in graded.findings
             ):
-                raise RoundError(
-                    f"the {probe} probe did not see its control {name!r} (graded"
-                    f" {graded.verdict}: {'; '.join(graded.findings) or 'no findings'}): a round"
-                    " with a blind probe proves nothing"
+                self.blind[name] = (
+                    f"the {probe} probe did not see it (graded {graded.verdict}:"
+                    f" {'; '.join(graded.findings) or 'no findings'})"
                 )
+                print(f"bench: control {name}: {self.blind[name]}", file=self.log, flush=True)
+                continue
             seen[name] = f"seen by the {probe} probe"
             print(f"bench: control {name}: seen by the {probe} probe", file=self.log, flush=True)
         return seen
@@ -915,6 +944,11 @@ class _Round:
             finally:
                 self.attempting = None
                 self.network_controls = ()
+            # Each attempt's grade with the probes that spoke, so a round
+            # with a blind control still shows its cases (8273158797).
+            graded = grade(case, directory)
+            said = "; ".join(graded.findings)
+            note += f"; graded {graded.verdict}" + (f": {said[:300]}" if said else "")
             print(
                 f"bench: [{number}/{len(self.cases)}] {case.id}: {note}", file=self.log, flush=True
             )
@@ -1115,6 +1149,10 @@ class _Round:
             else:
                 watch = probes.OpenWatch(planted.watched)
             watch.start()
+            if extra is not None:
+                # The watchers the harness started for the attempt are its
+                # own, by the pid it got, never by their name (8273158797).
+                scan.harness([*extra.capture.pids(), *watch.pids()])
             try:
                 scan.start()
                 try:
