@@ -68,7 +68,8 @@ const SPAWNS_WITHIN: std::time::Duration = std::time::Duration::from_millis(250)
 /// First no child is started any more, and those being started are waited
 /// for, for at most [`SPAWNS_WITHIN`] (#850): the kill of a server lets a
 /// request that waited behind its start begin another, which no kill and no
-/// stop would end.
+/// stop would end. Both registries are closed before either wait, because a
+/// spawn can begin right after a wait on one that is still open.
 pub fn kill_children() {
     // #850 (test-hooks builds only): the record of the exits with no stop
     // has where the kill begins; a test can hold the exit after it.

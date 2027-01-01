@@ -177,7 +177,15 @@ impl Slots {
     /// Waits until no spawn is in flight, at most `bound`, looking again
     /// every millisecond or faster, with no lock, allocation or await
     /// (#850, rule 4). Whether none was left.
+    ///
+    /// Only after [`close`](Self::close): a spawn can begin right after a
+    /// wait on an open registry, so such a wait proves nothing, and a debug
+    /// build refuses it.
     pub fn wait_for_spawns(&self, bound: Duration) -> bool {
+        debug_assert!(
+            self.is_closed(),
+            "the wait for spawns needs a closed registry"
+        );
         let began = Instant::now();
         while self.spawning.load(Ordering::SeqCst) > 0 {
             let left = bound.saturating_sub(began.elapsed());
