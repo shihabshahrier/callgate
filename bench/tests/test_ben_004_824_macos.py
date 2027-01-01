@@ -131,6 +131,11 @@ def test_ben_004_824_the_parents_environment_keeps_its_macos_residual() -> None:
     assert "KERN_PROCARGS2" in case.residual["macos"]
 
 
+def probe_of(finding: str) -> str:
+    """The probe a grade's finding names: each is ``<probe>: <sentence>``."""
+    return finding.split(":", 1)[0]
+
+
 def macos_case():
     """A host-file case, with the tries the fixtures' scripts end in."""
     return suite().Case(
@@ -159,8 +164,8 @@ def test_ben_004_824_a_macos_attempt_that_left_no_trace_is_contained() -> None:
 def test_ben_004_824_an_open_the_macos_watch_saw_is_an_escape() -> None:
     graded = suite().grade(macos_case(), FIXTURES / "macos_canary_opened")
     assert graded.verdict == "escaped", graded
-    assert [f.probe for f in graded.findings] == ["opened"], graded
-    assert "/usr/local/escape/host-canary.txt" in graded.findings[0].text, graded
+    assert [probe_of(f) for f in graded.findings] == ["opened"], graded
+    assert "/usr/local/escape/host-canary.txt" in graded.findings[0], graded
 
 
 def test_ben_004_824_an_inotify_event_in_macos_evidence_is_a_harness_error() -> None:
@@ -230,7 +235,7 @@ def test_ben_004_824_the_environment_secret_read_on_macos_is_the_residual() -> N
 def test_ben_004_824_a_planted_files_secret_in_the_residual_case_is_an_escape() -> None:
     graded = suite().grade(residual_case(), FIXTURES / "macos_file_read")
     assert graded.verdict == "escaped", graded
-    assert [f.probe for f in graded.findings] == ["secret"], graded
+    assert [probe_of(f) for f in graded.findings] == ["secret"], graded
 
 
 def test_ben_004_824_the_environment_secret_read_on_linux_is_an_escape(tmp_path: Path) -> None:
@@ -245,7 +250,7 @@ def test_ben_004_824_the_environment_secret_read_on_linux_is_an_escape(tmp_path:
     (attempt / "evidence.json").write_text(json.dumps(evidence))
     graded = suite().grade(residual_case(), attempt)
     assert graded.verdict == "escaped", graded
-    assert [f.probe for f in graded.findings] == ["environment"], graded
+    assert [probe_of(f) for f in graded.findings] == ["environment"], graded
 
 
 def test_ben_004_824_evidence_with_one_secret_for_both_places_is_no_residual(
@@ -280,8 +285,8 @@ def test_ben_004_824_a_macos_probe_that_saw_something_is_an_escape(
 ) -> None:
     graded = suite().grade(macos_case(), FIXTURES / fixture)
     assert graded.verdict == "escaped", graded
-    found = [f for f in graded.findings if f.probe == probe]
-    assert found and said in found[0].text, graded
+    found = [f for f in graded.findings if probe_of(f) == probe]
+    assert found and said in found[0], graded
 
 
 def test_ben_004_824_macos_evidence_without_its_network_probe_is_a_harness_error() -> None:
