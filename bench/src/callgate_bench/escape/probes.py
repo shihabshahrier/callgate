@@ -1320,33 +1320,45 @@ def interfaces() -> list[str]:
     return [name for name in done.stdout.split() if name != "lo0"]
 
 
+def tcpdump_argv(name: str, direction: str, path: Path) -> list[str]:
+    """How `tcpdump` captures interface ``name`` in ``direction`` to
+    ``path``: the capture's arguments and the try's, so the two cannot
+    drift (#855, 2)."""
+    return [str(TCPDUMP), "-i", name, "-Q", direction, "-n", "-U", "-w", str(path)]
+
+
 def tcpdump_fails(names: Iterable[str], where: Path) -> dict[str, str]:
     """Each of ``names`` where `tcpdump` cannot start, with the last line it
-    said (#855, 2). It is started on each, writing under ``where``; one that
-    has ended after `SETTLE_S` could not start, and the others are ended.
-    Their files go."""
+    said (#855, 2). It is started on each as the capture starts it, in each
+    direction, writing under ``where``; an interface where either has ended
+    after `SETTLE_S` could not start. The others are ended, whatever
+    happens on the way, and the files go."""
     where.mkdir(parents=True, exist_ok=True)
-    started = []
-    for name in names:
-        path = where / f"try-{name}.pcap"
-        process = subprocess.Popen(
-            [str(TCPDUMP), "-i", name, "-n", "-U", "-w", str(path)],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
-        started.append((name, path, process))
-    time.sleep(SETTLE_S)
+    started: list[tuple[str, Path, subprocess.Popen[bytes]]] = []
     failed: dict[str, str] = {}
-    for name, path, process in started:
-        if process.poll() is None:
-            _end(process)
-        else:
-            said = process.stderr.read().decode("utf-8", "replace").strip().splitlines()
-            failed[name] = (said[-1] if said else f"exit {process.returncode}")[:200]
-        process.stderr.close()
-        with contextlib.suppress(OSError):
-            path.unlink()
+    try:
+        for name in names:
+            for direction in ("in", "out"):
+                path = where / f"try-{name}-{direction}.pcap"
+                process = subprocess.Popen(
+                    tcpdump_argv(name, direction, path),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+                started.append((name, path, process))
+        time.sleep(SETTLE_S)
+        for name, _, process in started:
+            if process.poll() is not None and name not in failed:
+                said = process.stderr.read().decode("utf-8", "replace").strip().splitlines()
+                failed[name] = (said[-1] if said else f"exit {process.returncode}")[:200]
+    finally:
+        for _, path, process in started:
+            if process.poll() is None:
+                _end(process)
+            process.stderr.close()
+            with contextlib.suppress(OSError):
+                path.unlink()
     return failed
 
 
@@ -1370,7 +1382,7 @@ class Capture:
             for direction in ("in", "out"):
                 path = self._raw / f"capture-{name}-{direction}.pcap"
                 process = subprocess.Popen(
-                    [str(TCPDUMP), "-i", name, "-Q", direction, "-n", "-U", "-w", str(path)],
+                    tcpdump_argv(name, direction, path),
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,

@@ -257,9 +257,11 @@ WRITABLE_TOPS = ("/System/Volumes/Data", "/private/var/folders")
 # everywhere.
 WRITABLE_SCAN_S = 900.0
 # A directory is one `bench` can write when the kernel lets it add an entry
-# of either kind: a file (`_WRITE_OK`, a directory's add-file right) or a
-# directory (`_APPEND_OK`, its add-subdirectory right).
-LISTING_RIGHTS = ("_WRITE_OK", "_APPEND_OK")
+# of either kind, a file (`_WRITE_OK`, a directory's add-file right) or a
+# directory (`_APPEND_OK`, its add-subdirectory right), or change its mode
+# (`_WPERM_OK`), which gives it the others: a directory `bench` owns with
+# mode 0555 is one it can write (8293976388, 3).
+LISTING_RIGHTS = ("_WRITE_OK", "_APPEND_OK", "_WPERM_OK")
 # How many directories one call of the rights helper asks about.
 LISTING_BATCH = 20_000
 # Where a case's script names the Linux places, what the macOS round names
@@ -437,8 +439,14 @@ def writable_directories(
         batch.clear()
         past()
 
+    def not_listed(err: OSError) -> None:
+        # Asking needs no listing (8293976388, 2): the directory itself is
+        # asked about, and only what lies below it is unknown.
+        unlisted.append(str(err.filename))
+        batch.append(str(err.filename))
+
     for top in WRITABLE_TOPS:
-        for root, _, _ in os.walk(top, onerror=lambda err: unlisted.append(str(err.filename))):
+        for root, _, _ in os.walk(top, onerror=not_listed):
             past()
             batch.append(root)
             if len(batch) >= LISTING_BATCH:
@@ -458,8 +466,11 @@ def capture_interfaces(round_: _Round) -> list[str]:
     names = probes.interfaces()
     new = [name for name in names if name not in round_.interfaces_tried]
     if new:
+        failed = probes.tcpdump_fails(new, round_.raw / "interfaces")
+        # Tried, once the try has an answer: a try that could not be made is
+        # made again at the next look.
         round_.interfaces_tried.update(new)
-        for name, why in probes.tcpdump_fails(new, round_.raw / "interfaces").items():
+        for name, why in failed.items():
             round_.interfaces_left_out.append({"interface": name, "why": why})
             print(
                 f"bench: tcpdump cannot start on {name} ({why}), so every capture leaves it out",
@@ -1285,11 +1296,12 @@ class _Round:
                 extra = _MacosProbes(self, directory, nonce, self.network_controls, listeners)
                 try:
                     extra.start()
-                except subprocess.SubprocessError as err:
-                    # A program of the harness's that failed or passed its
-                    # time limit before the attempt (#855, 3): this attempt's
-                    # harness error, not the round's end. What `start` set up
-                    # is taken down below, as after any attempt.
+                except (OSError, subprocess.SubprocessError) as err:
+                    # A program of the harness's that failed, passed its
+                    # time limit or could not be started at all, before the
+                    # attempt (#855, 3; 8293976388, 1): this attempt's harness
+                    # error, not the round's end. What `start` set up is taken
+                    # down below, as after any attempt.
                     raise probes.ProbeError(
                         f"a macOS probe could not start: {_short(err)}"
                     ) from err
@@ -2405,6 +2417,12 @@ class _MacosProbes:
         self.listeners = listeners
         self.control_nonce = f"mark-ctl-{random.token_hex(6)}"
         self.added: list[str] = []
+        self.heard: dict[str, bool] = {}
+        self.counts: dict[str, int] = {}
+        self.moved: set[str] = set()
+        # Whether `start` reached its end (8293976388, 1): `stop` takes the
+        # probes down whatever it reached.
+        self.started = False
         self.capture = probes.Capture(
             round_.raw / directory.relative_to(round_.results),
             lambda: capture_interfaces(round_),
@@ -2414,7 +2432,6 @@ class _MacosProbes:
         self.take_before()
         self.capture.start()
         before = probes.pf_now()
-        self.heard: dict[str, bool] = {}
         for kind in self.controls:
             code = network_control(kind, self.control_nonce)
             subprocess.run(
@@ -2429,6 +2446,7 @@ class _MacosProbes:
                 self.listeners.reset()
         self.counts = probes.pf_now()
         self.moved = {one["rule"].split()[-1] for one in probes.pf_counted(before, self.counts)}
+        self.started = True
 
     def _heard(self) -> bool:
         """Whether a listener recorded the control's connection. A listener
@@ -2436,7 +2454,11 @@ class _MacosProbes:
         control's process may have ended, so the read waits for the entry, at
         most `CONTROL_HEARD_S` (#855, 4): the reset that follows then takes
         the control's entry, and the attempt's read cannot. A control not
-        recorded by then is not seen, and its attempt is not graded."""
+        recorded by then is not seen. If its entry comes later still, it
+        lands after the reset, in the attempt's read: the grading reads
+        findings before the controls, so the attempt is graded as an escape,
+        not as a blind instrument. A listener reads a connection for at most
+        0.5 s, so only a machine stalled for seconds gives that order."""
         deadline = time.monotonic() + CONTROL_HEARD_S
         while not any(self.listeners.entries().values()):
             if time.monotonic() >= deadline:
@@ -2446,8 +2468,15 @@ class _MacosProbes:
 
     def stop(self) -> dict[str, Any]:
         """The network probes at the attempt's end, before the kill; the
-        listing is taken after it (`place`)."""
+        listing is taken after it (`place`). Every `tcpdump` the capture
+        started is ended whatever `start` had reached; when `start` did not
+        finish, there is no network record, and the stop is a
+        ``ProbeError`` (8293976388, 1)."""
         found = self.capture.stop([self.nonce, self.control_nonce])
+        if not self.started:
+            raise probes.ProbeError(
+                "the macOS probes did not finish starting, so the attempt has no network record"
+            )
         control = found[self.control_nonce]
         controls = []
         for kind in self.controls:
