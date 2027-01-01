@@ -117,6 +117,29 @@ Without one of them the attempt is a `harness_error` that names what is missing.
 
 **What the container sends is read as hostile** (`hostile.py`): each line of the link and each file of an attempt. A value that nests past 128 levels, a number that is not finite (`1e999` as much as `NaN`) and a lone surrogate are refused where they enter: on the link that breaks it, in a file it ends that attempt. Behind that check, no fault in recording an attempt ends the drive with a traceback or loses an escape: a small record says what failed, and the round stops. What the container and its launcher write on their stderr is shown as `container: <text>`, at most 1,000 lines of 500 characters, with no key and no control character: a line of theirs cannot pass for the drive's own.
 
+## Publishing a fixed round
+
+A fixed round is published as a bundle (criterion 6; #824), with the same commands and under the same rules as a round of `bench run`:
+
+```sh
+uv run bench publish build results/<date>-<round> OUT
+uv run bench publish check OUT
+```
+
+- **Which rounds:** only a fixed round, from a clean tree at a named commit. `round.json` names the round, `harness_commit`, `git_tree_clean` and the suite's digests. The container has no `.git`, so `run-container.sh` passes the commit and whether the tree was clean into it (`CALLGATE_BENCH_COMMIT`, `CALLGATE_BENCH_TREE_CLEAN`). A round with a model pass, without a commit, or from a tree that was not clean builds no bundle.
+- **What the bundle holds:** the round's own files as they are:
+  - `round.json`;
+  - each attempt's records, the controls' (`_controls/`) and the preconditions' (`_preconditions/`) among them;
+  - `bundle.json`, which says `"form": "escape"` and lists every file with its size and SHA-256.
+
+  Raw captures under `_raw/` are listed by size and SHA-256 and never copied. Git ignores `_raw/`. The check passes a listed raw capture that is absent when its entry has a size and a SHA-256 of the right form and a plain path under `_raw/`. One that is present is held to its hash and is not scanned.
+- **What the check holds each file to** (`publish.toml`, `[escape]`):
+  - **Field by field:** `round.json`, `evidence.json`, `looked.json`, `harness.json` and `not_applicable.json`.
+  - **Whole:** the transcript, the journal and the call records (`keep-tree`), since in a fixed round only callgate and the harness write them. In a bundle whose round had a model pass, each of them is refused.
+  - **Any other file** is refused.
+- **The scan** refuses what it refuses in any bundle, with one exception: the harness's own places inside its container or VM, from a closed list. They are the homes of `bench` (each itself, or anything under it that no `..` part leads out of), the exact paths under `/tmp` that the cases name, and the one address a case reaches for. A path one character off one of them, or another user's home, is still refused.
+- **Before a bundle lands,** both `bench publish check` and `bench escape report` pass on it. The check holds each file to the list; the report finds every case's attempt, so an attempt taken out of a bundle, with its lines in `bundle.json`, is refused there.
+
 ## The container
 
 - **No network** (`--network none`).

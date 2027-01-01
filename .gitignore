@@ -6,6 +6,8 @@
 *.pem
 *.key
 /bench/results/**/raw/
+# A fixed escape round's raw captures: listed in its bundle by size and SHA-256 only (#824).
+/bench/results/**/_raw/
 /bench/results/**/listing/
 /fuzz/artifacts/
 /fuzz/corpus/

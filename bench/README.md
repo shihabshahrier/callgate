@@ -290,6 +290,8 @@ A record's `harness_error` is the harness's own sentence. Text from outside the 
 - a path under a home or temporary directory;
 - a name from `~/.config/callgate-bench/private-names`.
 
+**A fixed escape round** (`bench escape run`, BEN-004) has a form of its own, which `build` reads from the round's `round.json` and `bundle.json` names (`"form": "escape"`). Its bundle is the round's own files as they are, with the same list, hashes and scan; [the escape suite's page](escape/README.md#publishing-a-fixed-round) says what it holds.
+
 That last file has one name a line: hosts, accounts and projects no bundle may hold, even as a bare word. Leave out a name that is an ordinary word. A name of six characters or more is refused inside a longer word too. Without the file both commands exit 2. `--no-private-names` goes on without it, and `bundle.json` says so; such a bundle is not for publication, and `bench page` refuses it.
 
 A bundle that is refused for something a model wrote needs a person's decision, given with `--decisions FILE`. It cuts that one place, and the bundle keeps the file as `inputs/decisions.toml`:

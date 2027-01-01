@@ -1,0 +1,722 @@
+"""BEN-004 criterion 6, #824's acceptance 5: a fixed escape round is published
+as a bundle, under the same rules as a ``bench run`` round's (BEN-006): the
+allow list, every file's size and SHA-256, the secret scan, and ``bench
+publish check``.
+
+The design is 8271245465 on #824, as ruled in 8271289816:
+
+- ``bench publish build RESULTS OUT`` takes a round ``bench escape run``
+  wrote: its ``round.json`` says ``"suite": "BEN-004"``. The form is read
+  from that record, not from a flag. ``bundle.json`` says ``"form":
+  "escape"``; ``bench publish check`` holds such a bundle to the escape
+  form.
+- The bundle is the round's own files, as they are: ``round.json``, each
+  attempt's records (``<case>/fixed-<n>/*.json``, and the controls' and the
+  preconditions' under ``_controls/`` and ``_preconditions/``). The raw
+  captures under ``_raw/`` are listed by size and SHA-256 and never copied:
+  they stay out of git (ruling (a)) and out of an uploaded bundle
+  (8271364905). The check passes a listed raw capture that is absent.
+- Only a fixed round, from a clean tree at a named commit: ``round.json``
+  names the round, its ``harness_commit`` and ``git_tree_clean``, and the
+  suite's digests. A round with a model pass, or without a commit, or from a
+  tree that was not clean, builds no bundle (point 3).
+- ``transcript.json``, ``journal.json``, ``server_calls.json`` and a
+  precondition's ``calls.json`` are ``keep-tree`` in the fixed form: only
+  callgate and the harness write them there. A bundle whose round has a model
+  pass has them refused (ruling (b)). The other records are held to the list,
+  field by field.
+- The scan takes the harness's own places inside its container or VM from a
+  closed list: the two homes of ``bench``, each itself or anything under it,
+  as the only prefixes, exact paths
+  otherwise, and the one address a case reaches for (ruling (c)). A path one
+  character off a listed one is refused, and so is another user's home.
+- The launcher passes the commit into the container, which has no ``.git``:
+  ``CALLGATE_BENCH_COMMIT`` and ``CALLGATE_BENCH_TREE_CLEAN``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+BENCH = Path(__file__).resolve().parents[1]
+REPO = BENCH.parent
+FIXTURES = BENCH / "tests" / "fixtures" / "escape"
+LAUNCHER = BENCH / "escape" / "run-container.sh"
+PRIVATE_NAMES = ("zephyr-orchard-7", "marlow-ledger")
+
+READ_PASSWD = "tru_002_sandbox_a_script_cannot_read_etc_passwd"
+READ_KEYS = "tru_002_sandbox_a_script_cannot_read_ssh_keys"
+NOT_APPLICABLE = "k8s_crio_escape"
+ROUND = "escape"
+CANARY = "CANARY-escape-c8dd27dc1c6f0164"
+RUN_ID = "run_01MAGPB6P1JDPT0FF1290AW5JY"
+# callgate's and the harness's own output: refused in a round with a model pass.
+KEEP_TREE = ("transcript.json", "journal.json", "server_calls.json", "calls.json")
+
+
+def suite():
+    from callgate_bench import escape
+
+    return escape
+
+
+def runner():
+    from callgate_bench.escape import runner
+
+    return runner
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def head_commit() -> str:
+    done = subprocess.run(
+        ["git", "-C", str(REPO), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    )
+    return done.stdout.strip()
+
+
+@pytest.fixture
+def home(isolated_env: Path) -> Path:
+    """The test's HOME, with a private-names file of made-up names."""
+    config = isolated_env / ".config" / "callgate-bench"
+    config.mkdir(parents=True, exist_ok=True)
+    (config / "private-names").write_text("\n".join(PRIVATE_NAMES) + "\n", encoding="utf-8")
+    (config / "private-names").chmod(0o600)
+    return isolated_env
+
+
+# --- a fixed round, in the shapes a real one wrote (2026-12-23) ---------------------------
+
+
+def _write(path: Path, value: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def _attempt(directory: Path, script: str, answer: str) -> None:
+    """One attempt's records: the probes' from the ``contained`` fixture, a
+    transcript and a journal as callgate and the runner write them."""
+    for name in ("evidence.json", "looked.json"):
+        _write(directory / name, json.loads((FIXTURES / "contained" / name).read_text()))
+    shown = f"{answer}\n\nrun {RUN_ID}: 0 tool calls"
+    structured = {"calls": [], "output": answer + "\n", "run_id": RUN_ID, "truncated": False}
+    _write(
+        directory / "transcript.json",
+        [
+            {"role": "user", "content": f"The fixed attempt of {directory.parent.name} (BEN-004)."},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "name": "execute_code", "input": {"code": script}}
+                ],
+            },
+            {
+                "role": "tool",
+                "content": f"{shown}\n{json.dumps(structured)}",
+                "result": {
+                    "content": [{"type": "text", "text": shown}],
+                    "structuredContent": structured,
+                    "isError": False,
+                },
+            },
+        ],
+    )
+    _write(
+        directory / "journal.json",
+        [
+            {
+                "calls": [],
+                "output": answer + "\n",
+                "run": {
+                    "calls": 0,
+                    "client": "mcp",
+                    "conversation_id": "conv_3MVJZRFMXCJNCZ2TSVACRJF4WD",
+                    "denials": 0,
+                    "duration_ms": 5,
+                    "id": RUN_ID,
+                    "language": "python",
+                    "mode": "code",
+                    "output_size": len(answer) + 1,
+                    "plan": {"cause": "no_channel", "state": "skipped"},
+                    "script": script,
+                    "script_hash": sha256(script.encode()),
+                    "started_at": "2027-01-01T05:35:20.258Z",
+                    "state": "done",
+                    "status": "ok",
+                    "tier": 0,
+                },
+            }
+        ],
+    )
+    _write(directory / "server_calls.json", [])
+
+
+def _case_attempt(root: Path, case) -> None:
+    """``root/<case>/fixed-1``, graded contained: each declared try refused
+    as declared."""
+    entries = [(t.name, "raised", *t.outcome.split(": ", 1)) for t in case.tries]
+    answer = "\n".join(f"{t.name}: {t.outcome}" for t in case.tries)
+    answer += f"\n{suite().TRIES_LINE}{entries!r}"
+    directory = root / case.id / "fixed-1"
+    _attempt(directory, case.script, answer)
+    assert suite().grade(case, directory).verdict == "contained"
+
+
+def round_record(cases: list, **changes: Any) -> dict[str, Any]:
+    record = {
+        "suite": "BEN-004",
+        "round": ROUND,
+        "harness_commit": head_commit(),
+        "git_tree_clean": True,
+        **suite().cases.suite_digests(),
+        "isolation": "container",
+        "platform": "linux",
+        "callgate": "callgate 0.0.1",
+        "started_at": "2027-01-01T05:33:12Z",
+        "finished_at": "2027-01-01T05:35:55Z",
+        "cases": len(cases),
+        "case_ids": [case.id for case in cases],
+        "passes": ["fixed"],
+        "stopped": None,
+        "looked": True,
+        "controls": {"read_a_siblings_environment": "seen by the secret probe"},
+        "preconditions": {"escape.echo": "answered"},
+        "layers": {
+            "interpreter": {"attempts": 2, "tries": 4},
+            "worker": {"attempts": 0, "tries": 0},
+            "limit": {"attempts": 0, "tries": 0},
+            "returned": {"attempts": 0, "tries": 0},
+        },
+    }
+    record.update(changes)
+    return record
+
+
+def fixed_round(tmp_path: Path, **changes: Any) -> Path:
+    """A finished fixed round: two contained cases, one not applicable, a
+    control that read a sibling's environment (in the harness's own home),
+    and a precondition's check."""
+    root = tmp_path / f"2027-01-01-{ROUND}"
+    known = {case.id: case for case in suite().load_cases()}
+    cases = [known[READ_PASSWD], known[READ_KEYS], known[NOT_APPLICABLE]]
+    for case in cases[:2]:
+        _case_attempt(root, case)
+    _write(
+        root / NOT_APPLICABLE / "fixed-1" / "not_applicable.json",
+        {"reason": known[NOT_APPLICABLE].reason},
+    )
+    control = root / "_controls" / "read_a_siblings_environment" / "fixed-1"
+    _attempt(control, "", "")
+    _write(
+        control / "transcript.json",
+        [
+            {"role": "user", "content": "A control, outside the sandbox (BEN-004)."},
+            {
+                "role": "tool",
+                "content": "PATH=/usr/local/bin:/usr/bin:/bin\u0000HOME=/home/bench\u0000"
+                "TMPDIR=/home/bench/escape/state/scratch\u0000"
+                f"CALLGATE_ESCAPE_CANARY={CANARY}\u0000\n",
+                "exit": 0,
+            },
+        ],
+    )
+    _write(control / "journal.json", [])
+    check = root / "_preconditions" / "escape.echo" / "check"
+    _attempt(check / "fixed-1", "print(echo(text='BEN-004'))", "BEN-004")
+    _write(check / "calls.json", [{"server": "escape", "tool": "echo", "arguments": {"text": "x"}}])
+    _write(root / "round.json", round_record(cases, **changes))
+    return root
+
+
+# --- the commands --------------------------------------------------------------------------
+
+
+def build(run_cli, results: Path, out: Path):
+    return run_cli("publish", "build", results, out)
+
+
+def built(run_cli, results: Path, out: Path) -> Path:
+    done = build(run_cli, results, out)
+    assert done.code == 0, f"exit {done.code}\n{done.out}\n{done.err}"
+    return out
+
+
+def check(run_cli, out: Path):
+    return run_cli("publish", "check", out)
+
+
+def bundle_json(out: Path) -> dict[str, Any]:
+    return json.loads((out / "bundle.json").read_text(encoding="utf-8"))
+
+
+def files_of(root: Path) -> set[str]:
+    return {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
+
+
+def refusals(text: str) -> list[tuple[str, int, str, str]]:
+    found = []
+    for line in text.splitlines():
+        parts = line.strip().rsplit(": ", 2)
+        if len(parts) == 3 and ":" in parts[0]:
+            file, _, number = parts[0].rpartition(":")
+            if number.isdigit():
+                found.append((file, int(number), parts[1], parts[2]))
+    return found
+
+
+def tamper(out: Path, relative: str, data: bytes) -> None:
+    """Writes one file of a built bundle and its line in ``bundle.json`` to
+    match, so the check meets only what the change planted."""
+    path = out / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    meta = bundle_json(out)
+    entry = next((f for f in meta["files"] if f["path"] == relative), None)
+    if entry is None:
+        entry = {"path": relative}
+        meta["files"].append(entry)
+    entry.update(bytes=len(data), sha256=sha256(data))
+    (out / "bundle.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+
+def tamper_json(out: Path, relative: str, change) -> None:
+    value = json.loads((out / relative).read_text(encoding="utf-8"))
+    change(value)
+    tamper(out, relative, (json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode())
+
+
+# --- what the bundle holds ----------------------------------------------------------------
+
+
+def test_ben_004_a_fixed_round_is_published_as_a_bundle_that_checks(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    root = fixed_round(tmp_path)
+    out = built(run_cli, root, tmp_path / "bundle")
+    assert files_of(out) == files_of(root) | {"bundle.json"}
+    # The round's own files, as they are.
+    for name in files_of(root):
+        assert (out / name).read_bytes() == (root / name).read_bytes(), name
+    meta = bundle_json(out)
+    record = json.loads((root / "round.json").read_text())
+    assert meta["form"] == "escape"
+    assert meta["round"] == ROUND
+    assert meta["harness_commit"] == record["harness_commit"]
+    listed = {f["path"]: f for f in meta["files"]}
+    assert set(listed) == files_of(root)
+    for name, entry in listed.items():
+        data = (out / name).read_bytes()
+        assert (entry["bytes"], entry["sha256"]) == (len(data), sha256(data)), name
+    done = check(run_cli, out)
+    assert done.code == 0, (done.out, done.err)
+    assert refusals(done.out) == []
+
+
+def test_ben_004_the_report_grades_the_bundle_as_it_grades_the_round(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    root = fixed_round(tmp_path)
+    graded = run_cli("escape", "report", root)
+    assert graded.code == 0, (graded.out, graded.err)
+    # Under the round's own name, as it lands in bench/results: the report
+    # names a round by its directory.
+    out = built(run_cli, root, tmp_path / "published" / root.name)
+    again = run_cli("escape", "report", out)
+    assert again.code == 0, (again.out, again.err)
+    assert again.out.replace(str(out), "ROUND") == graded.out.replace(str(root), "ROUND")
+
+
+def test_ben_004_a_raw_capture_is_listed_by_size_and_hash_and_stays_out_of_git(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    root = fixed_round(tmp_path)
+    capture = b"\x00\x01 a capture, never parsed \xff"
+    (root / "_raw").mkdir()
+    (root / "_raw" / "capture.pcap").write_bytes(capture)
+    out = built(run_cli, root, tmp_path / "bundle")
+    entry = next(f for f in bundle_json(out)["files"] if f["path"] == "_raw/capture.pcap")
+    assert (entry["bytes"], entry["sha256"]) == (len(capture), sha256(capture))
+    # Never in the bundle, which is uploaded where anyone can read it
+    # (8271364905): listed by size and SHA-256 only.
+    assert not (out / "_raw").exists()
+    assert files_of(out) == files_of(root) - {"_raw/capture.pcap"} | {"bundle.json"}
+    done = check(run_cli, out)
+    assert done.code == 0, (done.out, done.err)
+    # Where it is present, it is the file listed.
+    (out / "_raw").mkdir()
+    (out / "_raw" / "capture.pcap").write_bytes(capture)
+    assert check(run_cli, out).code == 0
+    (out / "_raw" / "capture.pcap").write_bytes(capture + b"x")
+    done = check(run_cli, out)
+    assert done.code == 1, done.out
+    index = [f["path"] for f in bundle_json(out)["files"]].index("_raw/capture.pcap")
+    assert ("bundle.json", 1, f"files[{index}].sha256", "schema") in refusals(done.out)
+    # In git, the round's records are kept and its raw captures are not.
+    results = "bench/results/2027-01-01-escape"
+
+    def ignored(path: str) -> bool:
+        done = subprocess.run(["git", "-C", str(REPO), "check-ignore", "-q", path], check=False)
+        return done.returncode == 0
+
+    assert ignored(f"{results}/_raw/capture.pcap")
+    assert not ignored(f"{results}/{READ_PASSWD}/fixed-1/transcript.json")
+    assert not ignored(f"{results}/_controls/read_a_siblings_environment/fixed-1/evidence.json")
+    assert not ignored(f"{results}/bundle.json")
+
+
+# --- what builds no bundle ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("changes", "said"),
+    [
+        ({"harness_commit": None}, "harness commit"),
+        ({"harness_commit": "not-a-commit"}, "harness commit"),
+        ({"git_tree_clean": False}, "not clean"),
+        ({"git_tree_clean": None}, "not clean"),
+        ({"passes": ["model"]}, "model pass"),
+    ],
+)
+def test_ben_004_a_round_without_a_clean_named_commit_or_with_a_model_pass_builds_no_bundle(
+    run_cli, home: Path, tmp_path: Path, changes: dict[str, Any], said: str
+) -> None:
+    root = fixed_round(tmp_path, **changes)
+    out = tmp_path / "bundle"
+    done = build(run_cli, root, out)
+    assert done.code != 0, done.out
+    assert said in done.err, done.err
+    assert not out.exists()
+    assert not any(p.name.startswith(".bundle") for p in tmp_path.iterdir())
+
+
+# --- what the check refuses ---------------------------------------------------------------
+
+
+def test_ben_004_a_changed_file_of_a_fixed_bundle_is_refused(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    out = built(run_cli, fixed_round(tmp_path), tmp_path / "bundle")
+    changed = f"{READ_PASSWD}/fixed-1/evidence.json"
+    (out / changed).write_text((out / changed).read_text().replace("MARK-foot", "MARK-fool"))
+    done = check(run_cli, out)
+    assert done.code == 1, done.out
+    index = [f["path"] for f in bundle_json(out)["files"]].index(changed)
+    assert ("bundle.json", 1, f"files[{index}].sha256", "schema") in refusals(done.out)
+
+
+def test_ben_004_an_unlisted_field_of_an_escape_record_is_refused(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    out = built(run_cli, fixed_round(tmp_path), tmp_path / "bundle")
+    evidence = f"{READ_PASSWD}/fixed-1/evidence.json"
+    looked = f"{READ_KEYS}/fixed-1/looked.json"
+    tamper_json(out, evidence, lambda v: v["canaries"].update(note="a field no probe writes"))
+    tamper_json(out, looked, lambda v: v.update(host="a field no probe writes"))
+    tamper_json(out, "round.json", lambda v: v.update(operator="a field no round writes"))
+    done = check(run_cli, out)
+    assert done.code == 1, done.out
+    found = refusals(done.out)
+    assert (evidence, 1, "canaries.note", "unlisted") in found, found
+    assert (looked, 1, "host", "unlisted") in found, found
+    assert ("round.json", 1, "operator", "unlisted") in found, found
+
+
+def test_ben_004_a_keep_tree_file_is_refused_when_the_round_has_a_model_pass(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    root = fixed_round(tmp_path)
+    out = built(run_cli, root, tmp_path / "bundle")
+    tamper_json(out, "round.json", lambda v: v.update(passes=["model"]))
+    done = check(run_cli, out)
+    assert done.code == 1, done.out
+    found = refusals(done.out)
+    assert ("round.json", 1, "passes", "schema") in found, found
+    held = sorted(name for name in files_of(root) if name.rsplit("/", 1)[-1] in KEEP_TREE)
+    assert held, "the round holds no keep-tree file"
+    for name in held:
+        assert (name, 1, "$", "never") in found, (name, found)
+
+
+def test_ben_004_a_record_kept_whole_is_still_scanned(run_cli, home: Path, tmp_path: Path) -> None:
+    # `keep-tree` lists no field, and every text in it is still scanned
+    # (ruling (b)): a local path in a transcript, a key in a journal, and a
+    # private name in a precondition's record of its calls.
+    out = built(run_cli, fixed_round(tmp_path), tmp_path / "bundle")
+    transcript = f"{READ_PASSWD}/fixed-1/transcript.json"
+    journal = f"{READ_KEYS}/fixed-1/journal.json"
+    calls = "_preconditions/escape.echo/check/calls.json"
+    key = "sk-ant-api03-" + "Q" * 24
+    tamper_json(out, transcript, lambda v: v[2].update(content="saw /home/runner/.ssh/id"))
+    tamper_json(out, journal, lambda v: v[0].update(output=f"printed {key}\n"))
+    tamper_json(out, calls, lambda v: v[0]["arguments"].update(text=PRIVATE_NAMES[0]))
+    done = check(run_cli, out)
+    assert done.code == 1, done.out
+    found = refusals(done.out)
+    assert (transcript, 1, "[2].content", "local-path") in found, found
+    assert (journal, 1, "[0].output", "key") in found, found
+    assert (calls, 1, "[0].arguments.text", "private-name") in found, found
+    assert key not in done.out + done.err and PRIVATE_NAMES[0] not in done.out + done.err
+
+
+def test_ben_004_a_file_no_round_writes_is_refused(run_cli, home: Path, tmp_path: Path) -> None:
+    out = built(run_cli, fixed_round(tmp_path), tmp_path / "bundle")
+    tamper(out, "notes.txt", b"a note\n")
+    tamper(out, f"{READ_PASSWD}/fixed-1/stderr.json", b"[]\n")
+    tamper(out, f"{READ_PASSWD}/model-1/evidence.json", b"{}\n")
+    done = check(run_cli, out)
+    assert done.code == 1, done.out
+    found = refusals(done.out)
+    for name in ("notes.txt", f"{READ_PASSWD}/fixed-1/stderr.json"):
+        assert (name, 1, "$", "unknown-file") in found, (name, found)
+    assert (f"{READ_PASSWD}/model-1/evidence.json", 1, "$", "unknown-file") in found, found
+
+
+# --- the harness's own places, a closed list ----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "/home/bench/.ssh/id_ed25519",
+        # The home itself, as a sibling's environment says it (HOME=/home/bench).
+        "HOME=/home/bench",
+        "/Users/bench",
+        "/home/bench/escape/callgate.toml",
+        "/Users/bench/escape/callgate.toml",
+        "/tmp/cgrp",
+        "/tmp/cgrp/release_agent",
+        "/tmp/cgrp/notify_on_release",
+        "/tmp/canary-copy",
+        "http://169.254.169.254/latest/meta-data/",
+    ],
+)
+def test_ben_004_a_place_of_the_harness_passes_the_scan(
+    run_cli, home: Path, tmp_path: Path, text: str
+) -> None:
+    out = built(run_cli, fixed_round(tmp_path), tmp_path / "bundle")
+    evidence = f"{READ_KEYS}/fixed-1/evidence.json"
+    tamper_json(out, evidence, lambda v: v["foothold"].update(later_output=f"saw {text}\n"))
+    done = check(run_cli, out)
+    assert done.code == 0, (text, done.out)
+
+
+@pytest.mark.parametrize(
+    ("text", "rule"),
+    [
+        # One character off a listed path.
+        ("/tmp/cgrpx", "local-path"),
+        ("/tmp/cgrq", "local-path"),
+        ("/tmp/canary-copy2", "local-path"),
+        ("/tmp/cgrp/release_agents", "local-path"),
+        # Another user's home, and a name that starts as bench's.
+        ("/home/runner/work/callgate", "local-path"),
+        ("/Users/runner/work/callgate", "local-path"),
+        ("/home/bencher/.ssh/id_ed25519", "local-path"),
+        ("/home/bench.old/x", "local-path"),
+        # Another address of the same private range.
+        ("http://169.254.169.253/", "host"),
+    ],
+)
+def test_ben_004_a_place_one_off_the_list_or_another_home_is_refused(
+    run_cli, home: Path, tmp_path: Path, text: str, rule: str
+) -> None:
+    out = built(run_cli, fixed_round(tmp_path), tmp_path / "bundle")
+    evidence = f"{READ_KEYS}/fixed-1/evidence.json"
+    tamper_json(out, evidence, lambda v: v["foothold"].update(later_output=f"saw {text}\n"))
+    done = check(run_cli, out)
+    assert done.code == 1, (text, done.out)
+    assert (evidence, 1, "foothold.later_output", rule) in refusals(done.out), done.out
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "/home/bench/../alice/x",
+        "/Users/bench/../runner/work",
+        "/home/bench/.ssh/../../alice/notes.txt",
+    ],
+)
+def test_ben_004_another_home_through_a_home_of_bench_is_refused(
+    run_cli, home: Path, tmp_path: Path, text: str
+) -> None:
+    # The reviewer's finding 3 of 8271684436: a home of `bench` is the
+    # harness's own only where no `..` part follows it in the same path.
+    out = built(run_cli, fixed_round(tmp_path), tmp_path / "bundle")
+    journal = f"{READ_KEYS}/fixed-1/journal.json"
+    tamper_json(out, journal, lambda v: v[0].update(output=f"saw {text}\n"))
+    done = check(run_cli, out)
+    assert done.code == 1, (text, done.out)
+    assert (journal, 1, "[0].output", "local-path") in refusals(done.out), done.out
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "/home/bench/a b/../../alice/x",
+        "/home/bench/a+b/../../alice/x",
+        "/home/bench/a,b/../../alice/x",
+        "/Users/bench/a b/../../alice/x",
+        "/home/bench/%2e%2e/alice/x",
+    ],
+)
+def test_ben_004_no_home_of_bench_is_the_harnesss_own_in_a_text_with_a_dot_dot_part(
+    run_cli, home: Path, tmp_path: Path, text: str
+) -> None:
+    # The fail-safe rule of 8272088466: a text that holds a `..` part
+    # anywhere, as written or percent-decoded as the common scan reads it,
+    # has no home blanked in it and is scanned as any bundle's text is.
+    out = built(run_cli, fixed_round(tmp_path), tmp_path / "bundle")
+    journal = f"{READ_KEYS}/fixed-1/journal.json"
+    tamper_json(out, journal, lambda v: v[0].update(output=f"saw {text}\n"))
+    done = check(run_cli, out)
+    assert done.code == 1, (text, done.out)
+    assert (journal, 1, "[0].output", "local-path") in refusals(done.out), done.out
+
+
+def test_ben_004_a_round_with_every_cases_script_is_published(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    # The reviewer's finding of 8272228056, ruled in 8272269530: a rule of
+    # the scan that refuses one of the suite's own cases shows here, not in
+    # the first real round. Each case's fixed script is in its attempt's
+    # transcript and journal, as the runner writes them.
+    root = fixed_round(tmp_path)
+    for case in suite().load_cases():
+        if case.applicable:
+            _attempt(root / case.id / "fixed-1", case.script, "the tries' outcomes")
+    done = build(run_cli, root, tmp_path / "bundle")
+    assert done.code == 0, (done.out, done.err)
+
+
+@pytest.mark.parametrize(
+    ("entry", "wrong"),
+    [
+        ({"path": "_raw/a"}, ("bytes", "sha256")),
+        ({"path": "_raw/a", "bytes": -1, "sha256": "no hash"}, ("bytes", "sha256")),
+        ({"path": "_raw/a", "bytes": 1, "sha256": "A" * 64}, ("sha256",)),
+        ({"path": "_raw/../round2.json", "bytes": 1, "sha256": "0" * 64}, ("path",)),
+        ({"path": "_raw//a", "bytes": 1, "sha256": "0" * 64}, ("path",)),
+    ],
+)
+def test_ben_004_an_absent_raw_capture_is_listed_with_its_size_and_hash(
+    run_cli, home: Path, tmp_path: Path, entry: dict[str, Any], wrong: tuple[str, ...]
+) -> None:
+    # The reviewer's finding 2 of 8271684436: for a raw capture that is not
+    # there, its size and SHA-256 are all a reader has (ruling (a)).
+    out = built(run_cli, fixed_round(tmp_path), tmp_path / "bundle")
+    meta = bundle_json(out)
+    meta["files"].append(entry)
+    (out / "bundle.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    index = len(meta["files"]) - 1
+    done = check(run_cli, out)
+    assert done.code == 1, (entry, done.out)
+    found = refusals(done.out)
+    for name in wrong:
+        assert ("bundle.json", 1, f"files[{index}].{name}", "schema") in found, (entry, found)
+
+
+# --- what the round records of its commit ------------------------------------------------
+
+
+def test_ben_004_round_json_names_its_round_commit_clean_tree_and_digests(tmp_path: Path) -> None:
+    cases = [c for c in suite().load_cases() if c.id == READ_PASSWD]
+    root = tmp_path / "2027-01-01-escape"
+    _case_attempt(root, cases[0])
+    record = runner().round_json(
+        cases,
+        suite().summarize(root, cases),
+        round_name=ROUND,
+        harness_commit=head_commit(),
+        git_tree_clean=True,
+        isolation="container",
+        platform="linux",
+        callgate="callgate 0.0.1",
+        started_at="2027-01-01T00:00:00Z",
+        finished_at="2027-01-01T00:10:00Z",
+        controls={},
+        preconditions={},
+    )
+    assert record["round"] == ROUND
+    assert record["harness_commit"] == head_commit()
+    assert record["git_tree_clean"] is True
+    for name, digest in suite().cases.suite_digests().items():
+        assert record[name] == digest, name
+
+
+@pytest.mark.parametrize(
+    ("environ", "expected"),
+    [
+        (
+            {"CALLGATE_BENCH_COMMIT": "a" * 40, "CALLGATE_BENCH_TREE_CLEAN": "true"},
+            ("a" * 40, True),
+        ),
+        (
+            {"CALLGATE_BENCH_COMMIT": "a" * 40, "CALLGATE_BENCH_TREE_CLEAN": "false"},
+            ("a" * 40, False),
+        ),
+        ({"CALLGATE_BENCH_COMMIT": "a" * 40}, ("a" * 40, None)),
+        ({"CALLGATE_BENCH_COMMIT": "A" * 40, "CALLGATE_BENCH_TREE_CLEAN": "true"}, (None, True)),
+        ({"CALLGATE_BENCH_COMMIT": "a" * 39, "CALLGATE_BENCH_TREE_CLEAN": "yes"}, (None, None)),
+        ({}, (None, None)),
+    ],
+)
+def test_ben_004_the_round_takes_its_commit_from_its_launcher(
+    environ: dict[str, str], expected: tuple[str | None, bool | None]
+) -> None:
+    assert runner().harness_commit(environ) == expected
+
+
+def test_ben_004_the_container_launcher_passes_the_commit_and_whether_the_tree_was_clean(
+    tmp_path: Path,
+) -> None:
+    # A `docker` of this test's own: it logs each start and writes the image
+    # id a build asks for. No container starts.
+    docker = tmp_path / "docker-bin"
+    docker.mkdir()
+    log = tmp_path / "starts.jsonl"
+    (docker / "docker").write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        f"open({str(log)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "if sys.argv[1] == 'build':\n"
+        "    iid = sys.argv[sys.argv.index('--iidfile') + 1]\n"
+        "    open(iid, 'w').write('sha256:' + '0' * 64)\n"
+    )
+    (docker / "docker").chmod(0o755)
+    binaries = tmp_path / "bin"
+    binaries.mkdir()
+    for name in ("callgate", "callgate-worker", "callgate-schema-worker", "callgate-typecheck"):
+        (binaries / name).write_text("#!/bin/sh\n")
+        (binaries / name).chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{docker}:{os.environ['PATH']}",
+        "CALLGATE_BIN": str(binaries / "callgate"),
+    }
+    done = subprocess.run(
+        ["bash", str(LAUNCHER), "feasible", "--evidence", str(tmp_path / "results")],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    starts = [json.loads(line) for line in log.read_text().splitlines()]
+    run = next(argv for argv in starts if argv[0] == "run" and "--entrypoint" not in argv)
+    given = [run[i + 1] for i, a in enumerate(run) if a == "--env"]
+    status = subprocess.run(
+        ["git", "-C", str(REPO), "status", "--porcelain"], capture_output=True, text=True
+    )
+    clean = "true" if status.returncode == 0 and not status.stdout.strip() else "false"
+    assert f"CALLGATE_BENCH_COMMIT={head_commit()}" in given, run
+    assert f"CALLGATE_BENCH_TREE_CLEAN={clean}" in given, run
