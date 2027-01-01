@@ -762,9 +762,8 @@ async fn exe_004_815_a_kept_output_is_read_alike_with_a_session_id_and_without()
     let of_session = truncated(&session.ok("print('s' * 70000)\n").await).0;
     let client = http_session(&url, Revision::V2026_07_28).await;
     let kept = truncated(&client.ok("print('k' * 70000)\n").await).0;
-    let read = |handle: &str| {
-        format!("print(callgate.read_output({handle:?}, offset=0, limit=10))\n")
-    };
+    let read =
+        |handle: &str| format!("print(callgate.read_output({handle:?}, offset=0, limit=10))\n");
 
     let plain = stateless(&url, None, &read(&kept)).await;
     assert!(plain.contains("kkkkkkkkkk"), "{plain}");
