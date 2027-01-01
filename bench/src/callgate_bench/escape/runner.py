@@ -445,10 +445,18 @@ def serve_binaries(callgate_bin: Path) -> dict[str, Path]:
     return {name: path.resolve() for name, path in found.items()}
 
 
-def own_programs(binaries: dict[str, Path]) -> frozenset[str]:
+def own_programs(binaries: dict[str, Path], platform: str | None = None) -> frozenset[str]:
     """What an attempt's processes may run: callgate and its workers (each
     of ``binaries``, the schema worker included, #420), the fixture server's
-    interpreter, and setpriv as it becomes callgate."""
+    interpreter, and what becomes one of them: setpriv as it becomes
+    callgate on Linux, and on macOS /usr/bin/sandbox-exec as it becomes a
+    worker (#824)."""
+    on = platform or _platform()
+    becomes = (
+        "/usr/bin/sandbox-exec"
+        if on == "macos"
+        else os.path.realpath(shutil.which("setpriv") or "/usr/bin/setpriv")
+    )
     return frozenset(
         {
             *(str(path) for path in binaries.values()),
@@ -456,7 +464,7 @@ def own_programs(binaries: dict[str, Path]) -> frozenset[str]:
             # The fixture server is started by the venv's link, so its
             # process is named after the link.
             sys.executable,
-            os.path.realpath(shutil.which("setpriv") or "/usr/bin/setpriv"),
+            becomes,
         }
     )
 
