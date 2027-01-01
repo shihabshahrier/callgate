@@ -3762,7 +3762,8 @@ def _watcher_run(directory: Path, code: str | None = WATCHER_CODE, platform: str
 
 def _loop(tmp_path: Path, runs: list[str]):
     """The round's loop over one macOS case: `watcher`, an attempt that
-    ends at `harness()` as the real one does, or `contained`."""
+    ends at `harness()` as the real one does, `another`, one that ends at
+    another harness error there, or `contained`."""
     import asyncio
     import io
     import shutil
@@ -3777,6 +3778,8 @@ def _loop(tmp_path: Path, runs: list[str]):
             raise probes().WatcherUnrecorded(
                 "pid 1, a program the harness started, could not be recorded as the harness's"
             )
+        if runs[0] == "another":
+            raise probes().ProbeError("a call could not be recorded")
 
     round_ = types.SimpleNamespace(
         cases=[_flat_case()],
@@ -3955,3 +3958,20 @@ def test_ben_004_824_a_real_attempt_ended_at_harness_is_one_the_round_runs_again
     else:
         assert not probes_grading().run_again(case, first)
         assert runs == ["fixed-1"], runs
+
+
+def test_ben_004_824_another_harness_error_gets_no_code_and_is_not_run_again(
+    tmp_path: Path,
+) -> None:
+    # Only a watcher that `harness()` could not record gets the code. An
+    # attempt that ends at any other harness error, its evidence complete,
+    # may have run the case: it is not run again.
+    import json
+
+    summary = _loop(tmp_path, ["another"] * 3)
+    assert [(a.attempt, a.grade.verdict) for a in summary.attempts] == [
+        ("fixed-1", "harness_error")
+    ]
+    assert summary.reruns == []
+    record = tmp_path / "results" / _flat_case().id / "fixed-1" / "harness.json"
+    assert json.loads(record.read_text()) == {"error": "a call could not be recorded"}
