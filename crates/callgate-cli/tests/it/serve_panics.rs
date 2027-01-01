@@ -1310,6 +1310,52 @@ async fn exit_with_a_start_under_way(mut command: Command, dir: &Path, exit: Exi
     }
 }
 
+/// The journal `serve` left in `dir` after its exit (#850, answer 1 of
+/// 8287841746): every run's entries, each run's chain checked to verify.
+/// A run with no `run_finished` is one whose tail the exit cut, which the
+/// journal's rule for a cut tail covers: each entry is written whole or not
+/// at all, and the entries before the cut verify as a chain. The row says
+/// which case it met, on stderr, and returns the runs that were cut.
+async fn journal_after_the_exit(
+    dir: &Path,
+    exit: &str,
+) -> (Vec<callgate_journal::Entry>, Vec<String>) {
+    let entries = crate::support::journal_entries(dir).await;
+    let mut runs: BTreeMap<&str, Vec<callgate_journal::Entry>> = BTreeMap::new();
+    for entry in &entries {
+        runs.entry(entry.run_id.as_str())
+            .or_default()
+            .push(entry.clone());
+    }
+    let mut cut = Vec::new();
+    for (run, chain) in &runs {
+        callgate_journal::verify_chain(chain).unwrap_or_else(|error| {
+            panic!(
+                "{exit}: run {run}'s chain does not verify after the exit: {error:?}\n{chain:#?}"
+            )
+        });
+        if !chain
+            .iter()
+            .any(|entry| entry.kind == callgate_journal::EntryKind::RunFinished)
+        {
+            cut.push((*run).to_owned());
+        }
+    }
+    if cut.is_empty() {
+        eprintln!(
+            "{exit}: the journal verifies, {} runs, each whole",
+            runs.len()
+        );
+    } else {
+        eprintln!(
+            "{exit}: the journal verifies, {} runs, {} cut by the exit before `run_finished`: {cut:?}",
+            runs.len(),
+            cut.len()
+        );
+    }
+    (entries, cut)
+}
+
 #[rstest::rstest]
 #[case::panic_on_main(Exit::PanicOnMain, 101)]
 #[case::early_end(Exit::EarlyEnd, 1)]
@@ -1362,6 +1408,72 @@ async fn dx_001_850_no_server_starts_after_an_exits_kill(#[case] exit: Exit, #[c
         ended.left,
         starts(dir.path()),
         ended.stderr
+    );
+    // The journal verifies after each of the three exits (answer 1 of
+    // 8287841746), whole or with a tail the exit cut.
+    journal_after_the_exit(dir.path(), &format!("{exit:?}")).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dx_001_850_a_request_refused_at_an_exit_is_journaled_rejected_and_never_sent() {
+    // Answer 1 of 8287841746 (#850): a request whose start the exit refuses
+    // may still be journaled and answered before the process ends, and the
+    // call was not sent, so the journal says so. F2 on a panic on `main`,
+    // as in `dx_001_850_no_server_starts_after_an_exits_kill`: three
+    // `tools/call` of `svc__ping` wait on the stand-in's start, the exit's
+    // kill ends it, and the exit is held 300 ms after its kill (test-hooks
+    // builds), which gives the requests their time. Read after `serve`
+    // ended: each of the three calls is journaled once, as `rejected` with
+    // `server_unavailable`; nothing was sent (no `decision` that allows a
+    // call, no `result`); and the journal verifies.
+    let dir = tempfile::tempdir().expect("dir");
+    keyed_passthrough(dir.path(), &never_answering(dir.path()));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+    command.args(["serve", "--stdio"]);
+    serve(&mut command, dir.path());
+    command
+        .envs(KEYS)
+        .env("CALLGATE_TEST_EXIT_RECORD", dir.path().join(EXIT_RECORD))
+        .env("CALLGATE_TEST_EXIT_HOLD_MS", "300");
+    let ended = exit_with_a_start_under_way(command, dir.path(), Exit::PanicOnMain).await;
+    let record = exit_record(dir.path());
+    assert_eq!(
+        ended.status.code(),
+        Some(101),
+        "{}\n{record:#?}",
+        ended.stderr
+    );
+    let (entries, _) = journal_after_the_exit(dir.path(), "PanicOnMain").await;
+    let calls: Vec<&callgate_journal::Entry> = entries
+        .iter()
+        .filter(|entry| {
+            entry.kind == callgate_journal::EntryKind::Call && entry.data["tool"] == "svc__ping"
+        })
+        .collect();
+    assert_eq!(
+        calls.len(),
+        3,
+        "each of the three calls is journaled once after the exit: {calls:#?}\n{record:#?}\n{}",
+        ended.stderr
+    );
+    for call in &calls {
+        assert_eq!(
+            (call.data["status"].as_str(), call.data["code"].as_str()),
+            (Some("rejected"), Some("server_unavailable")),
+            "a call refused at the exit is journaled as rejected: {call:#?}"
+        );
+    }
+    let sent: Vec<&callgate_journal::Entry> = entries
+        .iter()
+        .filter(|entry| {
+            entry.kind == callgate_journal::EntryKind::Result
+                || (entry.kind == callgate_journal::EntryKind::Decision
+                    && entry.data["verdict"] == "allow")
+        })
+        .collect();
+    assert!(
+        sent.is_empty(),
+        "nothing was sent, and the journal says nothing was: {sent:#?}"
     );
 }
 
