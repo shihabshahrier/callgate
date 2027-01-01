@@ -996,3 +996,67 @@ def test_ben_004_824_every_module_imports_and_the_rounds_commands_run_from_an_in
         check=False,
     )
     assert done.returncode == 0, (done.stdout[-2000:], done.stderr[-3000:])
+
+
+# --- the hosted runner's home in a macOS round's process lines (8284236960) ----------------
+
+RUNNER_LINE = (
+    "pid 4242 (/Users/runner/work/_tool/helper), real user 501: unplaced: the process above it"
+    " was gone; seen from +0.100 s to +0.300 s after the attempt's start; above it:"
+    " pid 4241 (user 501, /Users/runner/work/_tool/launcher), pid 1 (user 0, /sbin/launchd)"
+)
+
+
+def _process_round(tmp_path: Path, platform: str, **fields: list[str]) -> Path:
+    """A round whose first attempt's evidence, of ``platform``, holds these
+    process fields."""
+    root = fixed_round(tmp_path)
+    path = root / READ_PASSWD / "fixed-1" / "evidence.json"
+    if platform == "macos":
+        evidence = json.loads((FIXTURES / "macos_contained" / "evidence.json").read_text())
+        evidence["network"]["controls"] = [{"kind": "lookup", "seen": True}]
+    else:
+        evidence = json.loads(path.read_text())
+    evidence["processes"].update(fields)
+    _write(path, evidence)
+    return root
+
+
+def test_ben_004_824_a_macos_process_line_under_the_runners_home_is_published(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    root = _process_round(tmp_path, "macos", unplaced=[RUNNER_LINE])
+    out = built(run_cli, root, tmp_path / "bundle")
+    assert check(run_cli, out).code == 0
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        RUNNER_LINE.replace("/Users/runner/", "/Users/someone/"),
+        RUNNER_LINE.replace("/Users/runner/work", "/Users/runner/../someone"),
+        RUNNER_LINE.replace("/Users/runner/", "/Users/runnerx/"),
+    ],
+    ids=["another-home", "dot-dot", "a-longer-name"],
+)
+def test_ben_004_824_a_macos_process_line_under_another_home_is_refused(
+    run_cli, home: Path, tmp_path: Path, line: str
+) -> None:
+    done = build(run_cli, _process_round(tmp_path, "macos", unplaced=[line]), tmp_path / "bundle")
+    assert done.code != 0 and "processes.unplaced[0]: local-path" in done.out, done.out
+
+
+def test_ben_004_824_the_runners_home_in_another_field_is_refused(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    root = _process_round(tmp_path, "macos", matching=[RUNNER_LINE])
+    done = build(run_cli, root, tmp_path / "bundle")
+    assert done.code != 0 and "processes.matching[0]: local-path" in done.out, done.out
+
+
+def test_ben_004_824_the_runners_home_in_a_linux_rounds_process_line_is_refused(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    root = _process_round(tmp_path, "linux", unplaced=[RUNNER_LINE])
+    done = build(run_cli, root, tmp_path / "bundle")
+    assert done.code != 0 and "processes.unplaced[0]: local-path" in done.out, done.out
