@@ -170,7 +170,7 @@ async fn replay(args: &ArgMatches, output: Output) -> Result<Replayed, Refusal> 
     let prefix = args.get_one::<String>("run").expect("clap requires RUN");
     let run_id = match runs::find(&reader, prefix)
         .await
-        .map_err(|error| Refusal::io(error.to_string()))?
+        .map_err(|error| Refusal::coded(error.code(), error.to_string()))?
     {
         Lookup::Found(id) => id,
         Lookup::Missing => {
@@ -360,6 +360,7 @@ fn code_of(refusal: &Refusal) -> &'static str {
         "run_not_found" => code::RUN_NOT_FOUND,
         "ambiguous_run" => code::AMBIGUOUS_RUN,
         "store_newer" => code::STORE_NEWER,
+        "store_busy" => code::STORE_BUSY,
         _ => code::IO_ERROR,
     }
 }

@@ -74,6 +74,7 @@ impl From<GrantsError> for Failure {
             "journal_missing" => code::JOURNAL_MISSING,
             "unknown_grant" => code::UNKNOWN_GRANT,
             "store_newer" => code::STORE_NEWER,
+            "store_busy" => code::STORE_BUSY,
             _ => code::IO_ERROR,
         };
         Failure {
