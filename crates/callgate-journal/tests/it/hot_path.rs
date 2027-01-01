@@ -14,6 +14,8 @@ use callgate_policy::{Policy, Rule, Verdict};
 use serde_json::json;
 use tokio::sync::{Notify, Semaphore};
 
+use crate::support::FixedState as _;
+
 /// A store whose writes wait until the test releases them.
 struct HeldStore {
     inner: MemoryStore,
@@ -102,7 +104,7 @@ async fn jrn_001_a_decision_is_stored_before_the_gate_returns() {
     let checking = tokio::spawn({
         let gate = gate.clone();
         async move {
-            gate.check(
+            gate.check_fixed(
                 &in_force,
                 &Call::new("a.b", json!({})).sequence(1),
                 &RunState::new("run_1"),

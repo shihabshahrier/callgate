@@ -235,6 +235,9 @@ pub(crate) struct BlockingThreads;
 #[async_trait::async_trait]
 impl Offload for BlockingThreads {
     async fn run(&self, work: Box<dyn FnOnce() -> bool + Send>) -> Option<bool> {
+        // The test stage `path_checking`: a large call's protected-path
+        // check, before it runs (#823).
+        crate::approvals::terminal::hold_if_asked("path_checking").await;
         tokio::task::spawn_blocking(work).await.ok()
     }
 }

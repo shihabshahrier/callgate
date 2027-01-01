@@ -10,7 +10,7 @@ use callgate_policy::{Caller, Rule, Verdict};
 use serde_json::json;
 use tokio::sync::{Notify, oneshot};
 
-use crate::support::{allow_all, call, gate, policy, run};
+use crate::support::{FixedState as _, allow_all, call, gate, policy, run};
 
 #[tokio::test]
 async fn gat_001_allow_returns_a_permit_bound_to_the_call() {
@@ -18,7 +18,7 @@ async fn gat_001_allow_returns_a_permit_bound_to_the_call() {
     let args = json!({"owner": "acme", "issue_number": 7});
 
     let outcome = gate
-        .check(
+        .check_fixed(
             &in_force,
             &call("github.get_issue", args.clone()),
             &run("run_1"),
@@ -52,7 +52,7 @@ async fn gat_001_deny_records_and_returns_no_permit() {
     let (gate, in_force, log) = gate(policy(rules));
 
     let outcome = gate
-        .check(
+        .check_fixed(
             &in_force,
             &call("github.delete_repo", json!({})),
             &run("run_1"),
@@ -75,7 +75,7 @@ async fn gat_001_empty_policy_denies_with_no_matching_rule() {
     let (gate, in_force, log) = gate(policy(Vec::new()));
 
     let outcome = gate
-        .check(&in_force, &call("a.b", json!({})), &run("run_1"))
+        .check_fixed(&in_force, &call("a.b", json!({})), &run("run_1"))
         .await;
 
     let Outcome::Denied(decision) = outcome else {
@@ -92,7 +92,7 @@ async fn gat_001_ask_is_denied_while_approvals_do_not_exist() {
     let (gate, in_force, log) = gate(policy(vec![Rule::new("ask-all", Verdict::Ask)]));
 
     let outcome = gate
-        .check(&in_force, &call("mail.send", json!({})), &run("run_1"))
+        .check_fixed(&in_force, &call("mail.send", json!({})), &run("run_1"))
         .await;
 
     let Outcome::Denied(decision) = outcome else {
@@ -118,7 +118,7 @@ async fn gat_001_every_check_writes_exactly_one_record() {
 
     for (tool, n) in calls {
         let _ = gate
-            .check(&in_force, &call(tool, json!({"n": n})), &run("run_1"))
+            .check_fixed(&in_force, &call(tool, json!({"n": n})), &run("run_1"))
             .await;
     }
 
@@ -162,7 +162,7 @@ async fn gat_001_the_record_is_written_before_check_returns() {
     let checking = tokio::spawn({
         let gate = gate.clone();
         async move {
-            gate.check(&in_force, &call("a.b", json!({})), &run("run_1"))
+            gate.check_fixed(&in_force, &call("a.b", json!({})), &run("run_1"))
                 .await
         }
     });
@@ -201,7 +201,7 @@ async fn gat_001_no_permit_without_a_record() {
     let gate = Gate::new(Arc::new(FailingLog));
 
     let outcome = gate
-        .check(&in_force, &call("a.b", json!({})), &run("run_1"))
+        .check_fixed(&in_force, &call("a.b", json!({})), &run("run_1"))
         .await;
 
     assert!(
@@ -232,7 +232,7 @@ async fn gat_001_record_carries_the_caller_and_policy_hash() {
         (&gate3, &in_force3),
     ] {
         let facts = call("github.get_issue", json!({})).caller(Caller::Code);
-        let _ = gate.check(in_force, &facts, &run("run_1")).await;
+        let _ = gate.check_fixed(in_force, &facts, &run("run_1")).await;
     }
 
     let (r1, r2, r3) = (&log1.records()[0], &log2.records()[0], &log3.records()[0]);

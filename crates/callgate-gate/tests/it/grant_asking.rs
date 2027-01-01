@@ -12,7 +12,7 @@ use callgate_policy::labels::{LabelUse, pessimistic};
 use callgate_policy::{Rule, Verdict};
 use serde_json::{Map, json};
 
-use crate::support::{gate, policy};
+use crate::support::{FixedState as _, gate, policy};
 
 /// Everything allowed, but a refund asks under `refunds`, and one over 100
 /// under `large` too.
@@ -60,8 +60,8 @@ async fn both(
     let (gate, in_force, log) = gate(rules());
     let gate = gate.approvals(true);
     let run = RunState::new("run_1").grants(grants);
-    let asking = gate.asking(&in_force, call, &run).await;
-    let checked = match gate.check(&in_force, call, &run).await {
+    let asking = gate.asking_fixed(&in_force, call, &run).await;
+    let checked = match gate.check_fixed(&in_force, call, &run).await {
         Outcome::Allowed(_) => {
             let records = log.records();
             let decision = records.last().expect("a decision");
