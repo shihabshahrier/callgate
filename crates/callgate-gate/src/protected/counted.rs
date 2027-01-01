@@ -482,8 +482,8 @@ fn read_by<const N: usize>(paths: &ProtectedPaths, text: &str, passes: [Pass; N]
 #[test]
 fn gat_002_822_source_code_with_the_name_is_read_around_it() {
     let paths = as_serve_sets_them();
-    for len in [12 << 10, 32 << 10] {
-        let text = source_text::source(len);
+    for len in [12 << 10, source_text::PINNED_BYTES] {
+        let text = source_text::pinned(len);
         let readings: usize = super::readings(&text).iter().map(String::len).sum();
         let [tokens, sources] = read_by(&paths, &text, [Pass::DirToken, Pass::Source]);
         assert!(
@@ -499,8 +499,8 @@ fn gat_002_822_source_code_with_the_name_is_read_around_it() {
 #[test]
 fn gat_002_822_source_code_without_the_name_is_not_cut() {
     let paths = as_serve_sets_them();
-    for len in [12 << 10, 32 << 10] {
-        let text = source_text::source_without_the_name(len);
+    for len in [12 << 10, source_text::PINNED_BYTES] {
+        let text = source_text::without_the_name(&source_text::pinned(len));
         let read = read_by(&paths, &text, [Pass::Walk, Pass::DirToken, Pass::Source]);
         assert_eq!(read, [0; 3], "{len} bytes: walked, cut and read by rule 5");
     }

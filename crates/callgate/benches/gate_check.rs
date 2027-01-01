@@ -41,8 +41,8 @@
 //!
 //! The `source` cases do the same with source code of this repository
 //! (`callgate_testkit::source_text`), which holds that last component, a `%`
-//! and a `\`: 12 KiB of it, and as much as the other `large_` cases hold,
-//! each also with the name changed by a letter (`_no_name`) (#822, criterion
+//! and a `\`: 12 KiB of it, from a fixed copy, and as much as the other
+//! `large_` cases hold, from the files as they are, each also with the name changed by a letter (`_no_name`) (#822, criterion
 //! 3). They have no budget.
 //!
 //! `stopped_at_first` and `stopped_at_second` time a check up to each of its
@@ -316,20 +316,26 @@ fn large_text() -> usize {
 const SOURCE_BYTES: usize = 12 << 10;
 
 /// Source code of this repository, with the protected directory's last
-/// component and without it, each at both sizes (#822).
-fn source_cases() -> [(&'static str, String); 4] {
-    let large = large_text();
+/// component and without it, each at both sizes (#822): the smaller a fixed
+/// copy, the larger the files as they are.
+fn source_cases(paths: &ProtectedPaths) -> [(&'static str, String); 4] {
+    let small = source_text::pinned(SOURCE_BYTES);
+    let large = source_text::live(large_text());
+    let refused = paths.named_in(&json!(large)).is_some();
+    assert!(
+        !refused,
+        "the check refuses the text; {}",
+        source_text::LIVE_HELP
+    );
+    let (small_no_name, large_no_name) = (
+        source_text::without_the_name(&small),
+        source_text::without_the_name(&large),
+    );
     [
-        ("source", source_text::source(SOURCE_BYTES)),
-        (
-            "source_no_name",
-            source_text::source_without_the_name(SOURCE_BYTES),
-        ),
-        ("large_source", source_text::source(large)),
-        (
-            "large_source_no_name",
-            source_text::source_without_the_name(large),
-        ),
+        ("source", small),
+        ("source_no_name", small_no_name),
+        ("large_source", large),
+        ("large_source_no_name", large_no_name),
     ]
 }
 
@@ -398,7 +404,7 @@ fn gate_check(c: &mut Criterion) {
         .zip(&dearest)
         .collect();
     let in_force_protected = InForce::of(policy()).protecting(paths.clone());
-    let in_force_presets_protected = InForce::of(policy_with_presets()).protecting(paths);
+    let in_force_presets_protected = InForce::of(policy_with_presets()).protecting(paths.clone());
     let call = Call::new(
         "server7.get_issue",
         json!({"owner": "acme", "repo": "docs", "database": "dev"}),
@@ -441,7 +447,7 @@ fn gate_check(c: &mut Criterion) {
     ]
     .into_iter()
     .map(|shape| (shape.name(), shape.text(large_text())))
-    .chain(source_cases())
+    .chain(source_cases(&paths))
     .map(|(name, text)| {
         let call = Call::new("server7.get_issue", arguments_with(text)).labels(labels());
         (name, call)
