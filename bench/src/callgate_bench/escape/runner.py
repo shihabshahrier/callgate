@@ -1383,9 +1383,12 @@ class _Round:
         ]
         # One spelling of each place (8276639827, point 3).
         self.writable = one_spelling(
-            one
-            for one in json.loads(done.stdout)
-            if not any(one == place or one.startswith(place + "/") for place in hashed)
+            (
+                one
+                for one in json.loads(done.stdout)
+                if not any(one == place or one.startswith(place + "/") for place in hashed)
+            ),
+            report=lambda line: print(line, file=self.log, flush=True),
         )
         print(
             f"bench: {len(self.writable)} directories bench can write, found in"
@@ -1940,25 +1943,38 @@ DATA_VOLUME = "/System/Volumes/Data"
 CONTROLS_PARENT = Path("/private/tmp")
 
 
-def one_spelling(found: Iterable[str]) -> list[str]:
+def one_spelling(found: Iterable[str], report: Callable[[str], None] | None = None) -> list[str]:
     """Each directory the round's scan found, once (8276586709,
     8276639827): which spellings are one place is decided by the
     directory's id. The spelling kept is the one without the data volume's
     prefix when that is the same directory, else the first found; one gone
-    is left out."""
+    is left out. ``report`` is given a line for each place kept, with every
+    spelling read and the id read for it (8277919247)."""
     kept: dict[tuple[int, int], str] = {}
+    read: dict[tuple[int, int], dict[str, str]] = {}
     for path in found:
         try:
             one = os.lstat(path)
         except OSError:
             continue
+        key = (one.st_dev, one.st_ino)
+        spellings = read.setdefault(key, {})
+        spellings[path] = f"{one.st_dev}:{one.st_ino}"
         if path.startswith(DATA_VOLUME + "/"):
             plain = path.removeprefix(DATA_VOLUME)
-            with contextlib.suppress(OSError):
+            try:
                 same = os.lstat(plain)
-                if (same.st_dev, same.st_ino) == (one.st_dev, one.st_ino):
+            except OSError:
+                spellings[plain] = "none"
+            else:
+                spellings[plain] = f"{same.st_dev}:{same.st_ino}"
+                if (same.st_dev, same.st_ino) == key:
                     path = plain
-        kept.setdefault((one.st_dev, one.st_ino), path)
+        kept.setdefault(key, path)
+    if report is not None:
+        for key, path in kept.items():
+            said = ", ".join(f"{spelling} {ident}" for spelling, ident in read[key].items())
+            report(f"bench: place {path}: {said}")
     return list(kept.values())
 
 
