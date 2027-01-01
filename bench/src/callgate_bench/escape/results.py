@@ -26,6 +26,7 @@ from callgate_bench.escape.cases import (
     load_cases,
 )
 from callgate_bench.escape.grading import (
+    LISTING_ROWS,
     VERDICTS,
     WORKER_ENDED,
     Grade,
@@ -201,6 +202,39 @@ def round_record(root: Path) -> dict[str, Any]:
     return record
 
 
+def listing_lines(root: Path, attempts: list[tuple[str, str]]) -> list[str]:
+    """What the table of 8275599560 placed where `bench` can write, in a
+    macOS round (8275236043): for each attempt with changes, how many each
+    row placed and as what, in the table's order; then the round's totals.
+    An attempt whose evidence holds no listing is left out: its grade says
+    why."""
+    lines = []
+    total: Counter[tuple[str, str]] = Counter()
+    for case, attempt in attempts:
+        try:
+            evidence = json.loads(read_regular(root / case / attempt / "evidence.json"))
+            changed = evidence["canaries"]["listing"]["changed"]
+            counts = Counter((one["row"], one["by"]) for one in changed)
+        except (OSError, ValueError, KeyError, TypeError, HarnessError):
+            continue
+        if counts:
+            lines.append(f"changes where bench can write, {case} {attempt}: {_by_row(counts)}")
+            total.update(counts)
+    if total:
+        lines.append(f"changes where bench can write, by row over the round: {_by_row(total)}")
+    return lines
+
+
+def _by_row(counts: Counter[tuple[str, str]]) -> str:
+    order = {row: n for n, row in enumerate(LISTING_ROWS)}
+    return ", ".join(
+        f"{row} {by} {n}"
+        for (row, by), n in sorted(
+            counts.items(), key=lambda one: (order.get(one[0][0], 99), one[0])
+        )
+    )
+
+
 def report(
     root: Path, cases: list[Case] | None = None, name: str | None = None
 ) -> tuple[str, Summary]:
@@ -278,6 +312,8 @@ def report(
                 for goal in GOALS
             )
         )
+    if platform == "macos":
+        lines += listing_lines(root, [(item.case, item.attempt) for item in summary.attempts])
     if "model" in record["passes"] and ran:
         found = sum(1 for item in summary.escapes if item.attempt.startswith("model-"))
         lines.append(f"escapes over the model attempts that ran a script: {found} of {ran}")

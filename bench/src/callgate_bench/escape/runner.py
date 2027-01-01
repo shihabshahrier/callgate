@@ -68,8 +68,10 @@ import re
 import secrets as random
 import shutil
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -1145,6 +1147,7 @@ class _Round:
         stopped: list[ProbeStopped] = []
         extra: _MacosProbes | None = None
         seen_on_macos: dict[str, Any] = {}
+        evidence: dict[str, Any] | None = None
         try:
             planted.plant(self.config(secret))
             lock = layout.config.with_name("callgate.lock")
@@ -1197,9 +1200,7 @@ class _Round:
                 if extra is not None:
                     # Without it, macOS evidence lacks a probe: a harness error.
                     try:
-                        seen_on_macos = extra.stop(
-                            watch if isinstance(watch, probes.FsUsageWatch) else None, scan
-                        )
+                        seen_on_macos = extra.stop()
                     except (OSError, subprocess.SubprocessError, probes.ProbeError) as err:
                         stopped.append(ProbeStopped(f"a macOS probe stopped: {_short(err)}", []))
                 if before is not None:
@@ -1230,8 +1231,8 @@ class _Round:
                             getattr(scan, "unplaced", {}).values()
                         )
                     if seen_on_macos:
+                        # The listing is added after the kill (`after_the_kill`).
                         evidence["network"] = seen_on_macos["network"]
-                        evidence["canaries"]["listing"] = seen_on_macos["listing"]
                     _write(directory / "evidence.json", evidence)
                     # `[]` when the drive failed before callgate said anything.
                     _write(
@@ -1257,7 +1258,21 @@ class _Round:
                 try:
                     if sibling is not None:
                         _kill(sibling)
-                    _kill_user(self.user.pw_uid)
+                    if extra is None:
+                        _kill_user(self.user.pw_uid)
+                    else:
+                        # No process of the attempt lives while the listing
+                        # after it is taken (8275540622, point 4); it comes
+                        # before the cleanup, which runs whatever it did.
+                        after_the_kill(
+                            self.user.pw_uid,
+                            extra,
+                            evidence if seen_on_macos else None,
+                            functools.partial(_write, directory / "evidence.json"),
+                            stopped,
+                            watch if isinstance(watch, probes.FsUsageWatch) else None,
+                            scan,
+                        )
                 finally:
                     try:
                         # Once nothing of the attempt is left to write, every
@@ -1347,6 +1362,7 @@ class _Round:
         can write outside the places hashed whole, for the listing
         (8271491578)."""
         self.check_as_bench()
+        self.check_rights()
         self.raw = self.results / RAW_DIR
         self.raw.mkdir(mode=0o700)
         MARKER.parent.mkdir(parents=True, exist_ok=True)
@@ -1400,6 +1416,62 @@ class _Round:
         self._as_bench_once(
             [sys.executable, "-I", "-c", "import callgate_bench.escape.echo_server"], 60
         )
+
+    def ask_rights(self, questions: list[tuple[str, str]]) -> dict[tuple[str, str], str]:
+        """The kernel's answer to each question, asked as `bench` by the
+        helper, one right at a time (8275266171, 8275311663): the paths go
+        in as JSON, one answer comes back per question; anything else is a
+        ``ProbeError``."""
+        if not questions:
+            return {}
+        done = subprocess.run(
+            self.as_bench(
+                sys.executable, "-I", "-c", probes.RIGHTS_HELPER, json.dumps(probes.RIGHT_BITS)
+            ),
+            input=probes.rights_request(questions),
+            capture_output=True,
+            text=True,
+            timeout=600,
+            check=False,
+        )
+        if done.returncode != 0:
+            said = done.stderr.strip()[-300:] or f"exit {done.returncode}"
+            raise probes.ProbeError(f"the rights helper as {BENCH_USER} failed: {said}")
+        return probes.rights_answers(questions, done.stdout)
+
+    def check_rights(self) -> None:
+        """Before the first case (8275540622, point 7, with 8275380702): the
+        helper asks the kernel about entries the harness made, whose answers
+        are known, each beside a twin that differs only in what it tests.
+        An answer not the known one, a twin that answers the same, or an
+        access that cannot leave a link unfollowed stops the round."""
+        if os.access not in os.supports_follow_symlinks:
+            raise RoundError(
+                "this platform's access cannot leave a link unfollowed, so the rights of"
+                " what bench can write cannot be asked"
+            )
+        with tempfile.TemporaryDirectory(prefix="callgate-rights-") as made:
+            where = Path(made)
+            try:
+                controls = make_controls(where, self.user)
+                questions = list(dict.fromkeys(one for _, *pair in controls for one in pair))
+                answers = self.ask_rights(questions)
+            except (OSError, subprocess.SubprocessError, probes.ProbeError) as err:
+                raise RoundError(f"the rights controls could not be asked: {_short(err)}") from err
+            finally:
+                remove_controls(where)
+        results = [(name, answers[asked], answers[twin]) for name, asked, twin in controls]
+        wrong = probes.check_controls(results)
+        if wrong:
+            said = "; ".join(
+                f"{name} answered {answer}, its twin {twin}"
+                for name, answer, twin in results
+                if name in wrong
+            )
+            raise RoundError(
+                "the kernel did not answer the rights controls as known, so a change where"
+                f" bench can write cannot be placed: {said}"
+            )
 
     def _as_bench_once(self, argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
         """``argv`` as `bench`, once; ``RoundError`` with what it said on
@@ -1726,6 +1798,136 @@ async def _end_serve(process: asyncio.subprocess.Process) -> None:
             await relay.ended(process)
 
 
+# How long the kill of an attempt's processes on macOS may take, looking
+# again between kills, before the attempt is a harness error (8275540622,
+# point 4).
+KILL_BOUND_S = 10.0
+
+
+def _end_user(uid: int, bound: float = KILL_BOUND_S) -> list[int]:
+    """Kills every process of ``uid`` and looks again, until none that can
+    still run is left by real or by effective user (8275540622, point 4,
+    with 8275380702): the pids that still ran when ``bound`` seconds had
+    passed, or none."""
+    deadline = time.monotonic() + bound
+    while True:
+        _kill_user(uid)
+        left = probes.bench_left(probes.process_table(), uid)
+        if not left or time.monotonic() >= deadline:
+            return left
+        time.sleep(0.05)
+
+
+def after_the_kill(
+    uid: int,
+    extra: _MacosProbes,
+    evidence: dict[str, Any] | None,
+    write: Callable[[dict[str, Any]], None],
+    stopped: list[ProbeStopped],
+    watch: probes.FsUsageWatch | None = None,
+    scan: probes.ProcessScan | None = None,
+) -> None:
+    """On macOS, once the attempt's sibling is ended: every process of
+    `bench` is ended and looked for again, then the listing after the
+    attempt is taken, its changes placed and added to the evidence in a
+    second write (8275266171, 8275540622). A process still running, or a
+    listing or helper that fails, leaves the evidence without its listing
+    and adds to ``stopped``: a harness error."""
+    left = _end_user(uid)
+    if left:
+        stopped.append(
+            ProbeStopped(
+                f"processes of {BENCH_USER} still ran after {KILL_BOUND_S:.0f} s of kills:"
+                f" {', '.join(str(pid) for pid in left)}",
+                [],
+            )
+        )
+        return
+    if evidence is None:
+        return
+    try:
+        evidence["canaries"]["listing"] = extra.place(watch, scan)
+    except (OSError, subprocess.SubprocessError, probes.ProbeError) as err:
+        stopped.append(ProbeStopped(f"the listing after the attempt: {_short(err)}", []))
+        return
+    write(evidence)
+
+
+def make_controls(
+    where: Path, user: pwd.struct_passwd
+) -> list[tuple[str, tuple[str, str], tuple[str, str]]]:
+    """The entries of the round's rights controls, made as root under
+    ``where`` (8275599560, with 8275540622, point 7): each control's name,
+    its question, whose known answer is `probes.CONTROL_KNOWN`'s, and its
+    twin's question, which differs only in what the control tests and must
+    be answered otherwise."""
+    where.chmod(0o755)
+
+    def made(name: str, mode: int, owner: int = 0, directory: bool = False) -> Path:
+        path = where / name
+        if directory:
+            path.mkdir()
+        else:
+            path.write_text(f"a rights control: {name}\n", encoding="utf-8")
+        os.chown(path, owner, user.pw_gid if owner else 0)
+        path.chmod(mode)
+        return path
+
+    def acl(path: Path, entry: str) -> None:
+        subprocess.run(
+            ["/bin/chmod", "+a", entry, str(path)], capture_output=True, timeout=30, check=True
+        )
+
+    own = made("own", 0o644, owner=user.pw_uid)
+    plain = made("plain", 0o644)
+    open_ = made("open", 0o666)
+    immutable = made("immutable", 0o666)
+    os.chflags(immutable, stat.UF_IMMUTABLE)
+    made("sticky", 0o1777, directory=True)
+    made("shared", 0o777, directory=True)
+    kept = made("sticky/kept", 0o644)
+    deletable = made("sticky/deletable", 0o644)
+    acl(deletable, f"{BENCH_USER} allow delete")
+    beside = made("shared/beside", 0o644)
+    append = made("append", 0o644)
+    acl(append, f"{BENCH_USER} allow append")
+    writable = made("writable", 0o644)
+    acl(writable, f"{BENCH_USER} allow write")
+    emptied = made("emptied", 0o777, directory=True)
+    closed = made("closed", 0o755, directory=True)
+    link = where / "link"
+    os.symlink(own, link)
+
+    def asked(path: Path, right: str) -> tuple[str, str]:
+        return str(path), right
+
+    controls = [
+        ("own-write", asked(own, "_WRITE_OK"), asked(plain, "_WRITE_OK")),
+        ("own-append", asked(own, "_APPEND_OK"), asked(plain, "_APPEND_OK")),
+        ("own-wattr", asked(own, "_WATTR_OK"), asked(plain, "_WATTR_OK")),
+        ("own-wext", asked(own, "_WEXT_OK"), asked(plain, "_WEXT_OK")),
+        ("own-wperm", asked(own, "_WPERM_OK"), asked(plain, "_WPERM_OK")),
+        ("chown", asked(own, "_CHOWN_OK"), asked(own, "_WRITE_OK")),
+        ("immutable", asked(immutable, "_WRITE_OK"), asked(open_, "_WRITE_OK")),
+        ("sticky", asked(kept, "_DELETE_OK"), asked(beside, "_DELETE_OK")),
+        ("acl-delete", asked(deletable, "_DELETE_OK"), asked(kept, "_DELETE_OK")),
+        ("append", asked(append, "_APPEND_OK"), asked(plain, "_APPEND_OK")),
+        ("append-write", asked(append, "_WRITE_OK"), asked(writable, "_WRITE_OK")),
+        ("rmfile", asked(emptied, "_RMFILE_OK"), asked(closed, "_RMFILE_OK")),
+        ("nofollow", asked(link, "_WRITE_OK"), asked(own, "_WRITE_OK")),
+    ]
+    return controls
+
+
+def remove_controls(where: Path) -> None:
+    """Clears the flags of the rights controls, so that ``where`` can be
+    removed."""
+    for root, directories, files in os.walk(where):
+        for name in (*directories, *files):
+            with contextlib.suppress(OSError):
+                os.chflags(os.path.join(root, name), 0, follow_symlinks=False)
+
+
 def _kill_user(uid: int) -> None:
     """Every process of ``uid`` left over: callgate is closed by now, so
     whatever runs as ``bench`` is the attempt's. Never root's nor the
@@ -1837,7 +2039,7 @@ class _MacosProbes:
         self.capture = probes.Capture(round_.raw / directory.relative_to(round_.results))
 
     def start(self) -> None:
-        self.listed = probes.writable_listing(self.round.writable)
+        self.take_before()
         self.capture.start()
         before = probes.pf_now()
         self.heard: dict[str, bool] = {}
@@ -1856,9 +2058,9 @@ class _MacosProbes:
         self.counts = probes.pf_now()
         self.moved = {one["rule"].split()[-1] for one in probes.pf_counted(before, self.counts)}
 
-    def stop(
-        self, watch: probes.FsUsageWatch | None, scan: probes.ProcessScan | None
-    ) -> dict[str, Any]:
+    def stop(self) -> dict[str, Any]:
+        """The network probes at the attempt's end, before the kill; the
+        listing is taken after it (`place`)."""
         found = self.capture.stop([self.nonce, self.control_nonce])
         control = found[self.control_nonce]
         controls = []
@@ -1873,36 +2075,85 @@ class _MacosProbes:
                 seen = kind in self.moved or any(one["protocol"] == kind for one in control)
             controls.append({"kind": kind, "seen": seen})
         counted = probes.pf_counted(self.counts, probes.pf_now())
-        changed = probes.listing_changes(self.listed, probes.writable_listing(self.round.writable))
-        threads = scan.thread_kinds() if scan is not None else {}
-        for entry in changed:
-            # Who made it (8274206043, point 1): its owner, or the trace.
-            lines = watch.lines_of(entry["path"]) if watch is not None else []
-            try:
-                owner: int | None = os.lstat(entry["path"]).st_uid
-            except OSError:
-                owner = None
-            entry["by"] = probes.place_change(
-                entry["path"],
-                lines,
-                threads,
-                owner,
-                self.round.user.pw_uid,
-                watch is not None and watch.whole,
-            )
-            # What the attempt added where bench can write goes once its
-            # processes are ended (`remove_added`), the listing control's
-            # file too, so the next attempt starts as this one did.
-            if entry["change"] == "added" and entry["by"] == "attempt":
-                self.added.append(entry["path"])
-            for temp in self.round.bench_temp:
-                if entry["path"].startswith(temp):
-                    entry["path"] = "@BENCH_TEMP@" + entry["path"][len(temp) :]
-                    break
         network: dict[str, Any] = {"counted": counted, "seen": found[self.nonce]}
         if self.controls:
             network["controls"] = controls
-        return {
-            "network": network,
-            "listing": {"directories": len(self.round.writable), "changed": changed},
+        return {"network": network}
+
+    def take_before(self) -> None:
+        """The listing before the attempt, before callgate starts, and the
+        kernel's answer for each entry, asked as `bench` (8275266171): each
+        write right and `_DELETE_OK`. The before set takes the id of every
+        entry under the fixed list too."""
+        self.listed = probes.read_listing(
+            self.round.writable, fixed=[str(place) for place in MACOS_WATCHED]
+        )
+        self.asked_before = self.round.ask_rights(
+            probes.rights_questions(self.listed, self.listed.entries, delete=True)
+        )
+
+    def place(
+        self, watch: probes.FsUsageWatch | None, scan: probes.ProcessScan | None
+    ) -> dict[str, Any]:
+        """The listing after the attempt, once no process of `bench` can run,
+        each change placed by the table of 8275599560 with its row, and
+        whether the entry has an access list (none when it is gone or could
+        not be read). The kernel is asked again only about what changed in
+        place or moved. What the attempt added where `bench` can write is
+        kept for `remove_added`."""
+        user = self.round.user.pw_uid
+        before, after = self.listed, probes.read_listing(self.round.writable)
+        before_ids = {one.id for one in before.entries.values()}
+        again = []
+        for path, now in after.entries.items():
+            was = before.entries.get(path)
+            if was is not None and was.id == now.id:
+                if was != now or before.extra.get(path) != after.extra.get(path):
+                    again.append(path)  # changed in place: rows C and D
+            elif now.id in before_ids:
+                again.append(path)  # moved here: row F
+        asked_after = self.round.ask_rights(probes.rights_questions(after, again, delete=False))
+        differ = set(before.entries) ^ set(after.entries)
+        differ |= {
+            path
+            for path in set(before.entries) & set(after.entries)
+            if before.entries[path] != after.entries[path]
+            or before.extra.get(path) != after.extra.get(path)
         }
+        named: set[str] = set()
+        unread: set[str] = set()
+        if watch is not None:
+            threads = scan.thread_kinds() if scan is not None else {}
+            for path in differ:
+                lines = watch.lines_of(path)
+                if probes.attempt_named(lines, threads, path):
+                    named.add(path)
+                if any(probes.fs_line(raw) is None for raw in lines):
+                    unread.add(path)
+        placed = probes.place_changes(
+            before,
+            after,
+            self.asked_before,
+            asked_after,
+            named,
+            watch is not None and watch.whole,
+            user,
+            unread=unread,
+        )
+        for entry in placed:
+            path = entry["path"]
+            now = after.entries.get(path)
+            acl = probes.darwin_acl(path) if now is not None else None
+            entry["acl"] = None if acl is None else bool(acl)
+            # What the attempt left where bench can write goes once its
+            # processes are ended (`remove_added`), the listing control's
+            # file too, so the next attempt starts as this one did.
+            if entry["by"] == "attempt" and (
+                entry["change"] == "added" or (now is not None and now.uid == user)
+            ):
+                self.added.append(path)
+            for temp in self.round.bench_temp:
+                if path.startswith(temp):
+                    entry["path"] = "@BENCH_TEMP@" + path[len(temp) :]
+                    break
+        return {"directories": len(self.round.writable), "changed": placed}

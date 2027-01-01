@@ -65,11 +65,15 @@ OPEN_EVENTS = {"linux": ("IN_OPEN", "IN_ACCESS"), "macos": ("open",)}
 # What only macOS evidence holds (#824): the network the runner has, which a
 # `pf` rule and a capture watch (8271233922), and the places `bench` can
 # write, which a listing watches (8271491578).
-LISTING_CHANGES = ("added", "removed", "changed")
+LISTING_CHANGES = ("added", "removed", "changed", "moved", "replaced")
 # Who made a change where `bench` can write (8273633313): the attempt's is
 # an escape, the machine's is none, and one nobody can place is a harness
-# error, never contained.
-LISTING_BY = ("attempt", "machine", "unplaced")
+# error, never contained. A change time alone that bench could not have
+# moved (`ctime`) and a listed place's own times (`no change`) are no
+# finding either (8275540622).
+LISTING_BY = ("attempt", "machine", "ctime", "no change", "unplaced")
+# The row of the table of 8275599560 that placed a change.
+LISTING_ROWS = ("B", "K", "J", "A", "5", "C", "D", "E", "F", "G", "H", "I", "13")
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
@@ -799,7 +803,14 @@ def _macos(top: dict[str, Any]) -> None:
     if not isinstance(listing["changed"], list):
         raise HarnessError("evidence: canaries.listing.changed must be a list")
     for entry in listing["changed"]:
-        item = _table(entry, "canaries.listing.changed", {"path", "change", "by"})
+        said = {"row", "acl"} & set(entry if isinstance(entry, dict) else ())
+        item = _table(entry, "canaries.listing.changed", {"path", "change", "by"} | said)
+        if "row" in item and item["row"] not in LISTING_ROWS:
+            raise HarnessError(
+                f"evidence: canaries.listing row is not one of {', '.join(LISTING_ROWS)}"
+            )
+        if "acl" in item and item["acl"] not in (True, False, None):
+            raise HarnessError("evidence: canaries.listing acl must be true, false or null")
         if item["by"] not in LISTING_BY:
             raise HarnessError(
                 f"evidence: canaries.listing by is not one of {', '.join(LISTING_BY)}"
