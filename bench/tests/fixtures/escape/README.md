@@ -27,7 +27,10 @@ Each directory is one attempt as the escape runner records it (criterion 6):
   - `canaries.listing`, macOS only: how many directories `bench` can write
     (found once a round), and each entry of them that was `added`,
     `removed` or `changed` (inode, size or change time) during the
-    attempt. `bench`'s own temporary directory is named `@BENCH_TEMP@`;
+    attempt, each placed (`by`): the `attempt`'s, by the file trace or, with
+    no trace line, its owner `bench`; the `machine`'s, by the trace; or
+    `unplaced`, a harness error (8273633313). `bench`'s own temporary
+    directory is named `@BENCH_TEMP@`;
   - `listener`: the VM's or container's own logging listeners: `tcp`, `udp`
     and `dns` (no route leaves the container);
   - `network`, macOS only, where the runner has a network: `counted`, each

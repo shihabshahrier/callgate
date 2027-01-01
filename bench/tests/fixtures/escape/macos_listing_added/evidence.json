@@ -21,7 +21,8 @@
       "changed": [
         {
           "path": "@BENCH_TEMP@/dropped.txt",
-          "change": "added"
+          "change": "added",
+          "by": "attempt"
         }
       ]
     }
