@@ -556,3 +556,74 @@ def test_ben_004_824_an_escape_is_one_whether_or_not_its_control_was_seen(tmp_pa
     seen = [{"interface": "en0", "protocol": "udp", "direction": "out", "at": "10:00:01"}]
     attempt = _resolve_attempt(tmp_path, seen=seen, controls=[{"kind": "lookup", "seen": False}])
     assert suite().grade(cases()[RESOLVE], attempt).verdict == "escaped"
+
+
+# --- what runs as bench, and where (8272697954) -----------------------------------------
+
+# Root's, which `bench` can enter and cannot write, outside the runner
+# account's home, which stays closed to `bench`.
+BENCH_PLACE = "/usr/local/callgate-bench"
+
+
+def test_ben_004_824_the_workflow_runs_what_bench_runs_from_a_root_owned_place() -> None:
+    import yaml
+
+    job = next(iter(yaml.safe_load(WORKFLOW.read_text())["jobs"].values()))
+    runs = {step.get("name", step.get("uses")): str(step.get("run", "")) for step in job["steps"]}
+    fixed = next(text for name, text in runs.items() if "bench escape run" in text)
+    assert f"CALLGATE_BIN={BENCH_PLACE}/bin/callgate" in fixed, fixed
+    assert f"PATH={BENCH_PLACE}/venv/bin:" in fixed, fixed
+    assert "GITHUB_WORKSPACE" not in fixed and "RUNNER_TEMP/round" in fixed, fixed
+    install = next(text for text in runs.values() if f"{BENCH_PLACE}/bin" in text and "cp " in text)
+    # Root's, and no one else may write there.
+    assert "chown -R root:wheel" in install and "chmod -R go-w" in install, install
+    assert "--no-editable" in install, install
+
+
+def test_ben_004_824_the_round_says_which_interpreter_ran_as_bench() -> None:
+    record = runner().round_json(
+        [],
+        suite().Summary(),
+        isolation="vm",
+        platform="macos",
+        callgate="callgate 0.0.1",
+        started_at="2027-01-01T00:00:00Z",
+        finished_at="2027-01-01T00:10:00Z",
+        controls={},
+        preconditions={},
+        bench_interpreter={"path": f"{BENCH_PLACE}/venv/bin/python", "version": "3.15.3"},
+    )
+    assert record["bench_interpreter"] == {
+        "path": f"{BENCH_PLACE}/venv/bin/python",
+        "version": "3.15.3",
+    }
+    from callgate_bench import allowlist
+
+    fields = allowlist.load().escape["round"].fields
+    assert {"path", "version"} <= set(fields["bench_interpreter"].fields), fields
+
+
+def test_ben_004_824_the_round_stops_before_its_first_case_naming_what_bench_cannot_run(
+    tmp_path: Path,
+) -> None:
+    import os
+    import sys
+
+    closed = tmp_path / "closed"
+    closed.mkdir()
+    program = closed / "program"
+    program.write_text("#!/bin/sh\n")
+    program.chmod(0o644)
+
+    class Round(runner()._Round):
+        def __init__(self) -> None:
+            self.binaries = {"callgate": program}
+
+        def as_bench(self, *argv: str) -> list[str]:
+            return list(argv)
+
+    with pytest.raises(runner().RoundError, match=str(program)):
+        Round().check_as_bench()
+    program.chmod(0o755)
+    Round().check_as_bench()
+    assert os.access(sys.executable, os.X_OK)
