@@ -15,7 +15,7 @@ use callgate_policy::budgets::{Budget, BudgetLimit, BudgetScope};
 use callgate_policy::{Policy, Verdict};
 use serde_json::json;
 
-use crate::support::{allow_all, call, gate, run};
+use crate::support::{FixedState as _, allow_all, call, gate, run};
 
 /// `allow_all` with one budget over `svc.*`: `limit` calls per run.
 fn budgeted(limit: u64) -> Policy {
@@ -75,7 +75,7 @@ async fn decide(
 ) -> (bool, Verdict, Option<String>) {
     let before = log.records().len();
     let outcome = gate
-        .check(in_force, &call(tool, json!({})), &run("run_1"))
+        .check_fixed(in_force, &call(tool, json!({})), &run("run_1"))
         .await;
     let records = log.records();
     assert_eq!(records.len(), before + 1, "one decision record per check");
@@ -140,10 +140,10 @@ async fn gat_007_only_an_allowed_call_takes_from_the_ledger() {
     let gate = Gate::new(log.clone()).with_ledger(ledger.clone());
 
     let _ = gate
-        .check(&in_force, &call("svc.echo", json!({})), &run("run_1"))
+        .check_fixed(&in_force, &call("svc.echo", json!({})), &run("run_1"))
         .await;
     let _ = gate
-        .check(&in_force, &call("svc.danger", json!({})), &run("run_1"))
+        .check_fixed(&in_force, &call("svc.danger", json!({})), &run("run_1"))
         .await;
     assert_eq!(*ledger.takes.lock().expect("lock"), [true, false]);
 }
@@ -156,7 +156,7 @@ async fn gat_007_budgets_are_part_of_the_policy_hash() {
         let in_force = InForce::of(policy);
         let gate = Gate::new(log.clone()).with_ledger(Arc::new(Counting::default()));
         let _ = gate
-            .check(&in_force, &call("svc.echo", json!({})), &run("run_1"))
+            .check_fixed(&in_force, &call("svc.echo", json!({})), &run("run_1"))
             .await;
         log.records().last().expect("a record").policy_hash
     }

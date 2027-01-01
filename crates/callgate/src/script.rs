@@ -9668,6 +9668,7 @@ fn shown_name(name: &str, secrets: &LoadedSecrets) -> String {
 
 #[cfg(test)]
 mod tests {
+    use callgate_testkit::gate::FixedState as _;
     mod runner_scopes;
 
     use super::*;
@@ -12814,7 +12815,7 @@ mod tests {
             let policy = Policy::new(vec![Rule::new("all", Verdict::Allow)]).expect("policy");
             let in_force = callgate_gate::InForce::of(policy);
             let decided = callgate_gate::Gate::new(journal.clone())
-                .check(
+                .check_fixed(
                     &in_force,
                     &callgate_gate::Call::new("svc.ping", arguments).sequence(seq),
                     &callgate_gate::RunState::new(&self.run_id).calls(seq - 1),
@@ -12842,7 +12843,7 @@ mod tests {
             let in_force = callgate_gate::InForce::of(policy);
             let gate = callgate_gate::Gate::new(journal.clone()).approvals(true);
             let asked = gate
-                .check(
+                .check_fixed(
                     &in_force,
                     &callgate_gate::Call::new("svc.refund", arguments).sequence(2),
                     &callgate_gate::RunState::new(&self.run_id).calls(1),
@@ -13757,7 +13758,7 @@ mod tests {
             let in_force = callgate_gate::InForce::of(policy);
             let asked = callgate_gate::Gate::new(other)
                 .approvals(true)
-                .check(
+                .check_fixed(
                     &in_force,
                     &callgate_gate::Call::new("svc.refund", arguments.clone()).sequence(3),
                     &callgate_gate::RunState::new(&run.run_id).calls(2),

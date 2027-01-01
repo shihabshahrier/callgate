@@ -14,6 +14,8 @@ use callgate_policy::{Policy, Rule, Verdict};
 use proptest::prelude::*;
 use serde_json::{Value, json};
 
+use crate::support::FixedState as _;
+
 /// The key serde_json writes its own numbers under. An object that holds it
 /// first does not read back as the object it is.
 const NUMBER_KEY: &str = "$serde_json::private::Number";
@@ -89,7 +91,7 @@ async fn jrn_001_a_call_no_read_would_take_back_fails_only_its_run() {
     // Whatever the gate says, a call is sent only while its run is writable
     // (data.md, "Journal": no audit, no action), which is asked after it.
     let _ = gate
-        .check(
+        .check_fixed(
             &in_force,
             &Call::new("svc.refund", args).sequence(1),
             &RunState::new("run_1"),

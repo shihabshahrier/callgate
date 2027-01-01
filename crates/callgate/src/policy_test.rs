@@ -1680,6 +1680,7 @@ impl Expect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use callgate_testkit::gate::FixedState as _;
 
     fn fixtures(text: &str) -> Result<Fixtures, FixtureError> {
         Fixtures::parse("f.toml", text.as_bytes())
@@ -2304,7 +2305,7 @@ max_calls = 3
                 let run = RunState::new(format!("run_{i}"))
                     .calls(run_calls)
                     .taint(run_taint.iter().map(|t| (*t).to_owned()));
-                let by_gate: Seen = match gate.check(&in_force, &request, &run).await {
+                let by_gate: Seen = match gate.check_fixed(&in_force, &request, &run).await {
                     Outcome::Allowed(permit) => {
                         ("allow".into(), None, None, permit.rules().to_vec())
                     }

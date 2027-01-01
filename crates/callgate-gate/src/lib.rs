@@ -1489,6 +1489,15 @@ impl Gate {
 }
 
 #[cfg(test)]
+impl Gate {
+    /// Both steps of a decision, for a test that gives the run's state.
+    async fn check_fixed(&self, in_force: &InForce, call: &Call, run: &RunState) -> Outcome {
+        let paths = self.read_paths(in_force, call.shared_args()).await;
+        self.check(in_force, call, &paths, run).await
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use serde_json::json;
 
@@ -1502,7 +1511,7 @@ mod tests {
 
     impl Bound<'_> {
         async fn check(&self, call: &Call, run: &RunState) -> Outcome {
-            self.0.check(self.1, call, run).await
+            self.0.check_fixed(self.1, call, run).await
         }
     }
 
@@ -1520,7 +1529,8 @@ mod tests {
             let gate = Gate::new(Arc::new(MemoryDecisionLog::new()))
                 .approvals(true)
                 .instance(&Instance::new(instance).expect("an instance"));
-            let Outcome::NeedsApproval(ticket) = gate.check(&in_force, &call, &run).await else {
+            let Outcome::NeedsApproval(ticket) = gate.check_fixed(&in_force, &call, &run).await
+            else {
                 panic!("an ask");
             };
             let asked = ticket.decision().id.to_string();
@@ -1535,7 +1545,7 @@ mod tests {
         }
         let in_force = InForce::of(policy());
         let plain = Gate::new(Arc::new(MemoryDecisionLog::new()));
-        let Outcome::Denied(decision) = plain.check(&in_force, &call, &run).await else {
+        let Outcome::Denied(decision) = plain.check_fixed(&in_force, &call, &run).await else {
             panic!("refused: no approvals");
         };
         assert_eq!(decision.id.to_string(), "dec_1");
@@ -1648,7 +1658,7 @@ mod tests {
             for (args, offloaded, named) in &calls {
                 let before = offload.runs.load(Ordering::Relaxed);
                 let outcome = gate
-                    .check(
+                    .check_fixed(
                         &in_force,
                         &Call::new("svc.write", args.clone()),
                         &RunState::new("run_1"),
@@ -1665,6 +1675,59 @@ mod tests {
                 let code = log.records().last().and_then(|record| record.code.clone());
                 assert_eq!(code.as_deref(), refused.then_some("protected_path"));
             }
+        }
+    }
+
+    /// #823: a read of a call's arguments counts for that call under the
+    /// paths it was read for. With a call that has other arguments, equal
+    /// ones included, or under a value that protects other paths, the call
+    /// counts as naming a protected path: it is not asked about, and it is
+    /// refused.
+    #[tokio::test]
+    async fn gat_005_a_read_of_other_arguments_or_other_paths_allows_no_call() {
+        let policy = Policy::new(vec![
+            Rule::new("ok", Verdict::Allow).tools(["svc.write"]),
+            Rule::new("asks", Verdict::Ask).tools(["svc.send"]),
+        ])
+        .expect("policy");
+        let protecting = || {
+            InForce::of(policy.clone()).protecting(ProtectedPaths::new(
+                ["/p/callgate.toml".to_owned()],
+                [],
+                "/p".to_owned(),
+                None,
+            ))
+        };
+        let (in_force, other) = (protecting(), protecting());
+        let gate = Gate::new(Arc::new(MemoryDecisionLog::new())).approvals(true);
+        let run = RunState::new("run_1");
+        let args = Arc::new(json!({"path": "/p/notes.txt"}));
+        let write = Call::new("svc.write", Arc::clone(&args));
+        let send = Call::new("svc.send", Arc::clone(&args));
+        let read = gate.read_paths(&in_force, &args).await;
+        assert!(read.is_of(&in_force, &args));
+        assert!(matches!(
+            gate.check(&in_force, &write, &read, &run).await,
+            Outcome::Allowed(_)
+        ));
+        assert_eq!(
+            gate.asking(&in_force, &send, &read, &run),
+            Some(vec!["asks".to_owned()])
+        );
+
+        let equal = Arc::new(Value::clone(&args));
+        for (what, in_force, args) in [
+            ("other arguments", &in_force, &equal),
+            ("other paths", &other, &args),
+        ] {
+            assert!(!read.is_of(in_force, args), "{what}");
+            let write = Call::new("svc.write", Arc::clone(args));
+            let send = Call::new("svc.send", Arc::clone(args));
+            assert_eq!(gate.asking(in_force, &send, &read, &run), None, "{what}");
+            let Outcome::Denied(decision) = gate.check(in_force, &write, &read, &run).await else {
+                panic!("{what}: not refused");
+            };
+            assert_eq!(decision.code.as_deref(), Some("protected_path"), "{what}");
         }
     }
 
@@ -1700,7 +1763,7 @@ mod tests {
             let call = Call::new(tool, json!({}))
                 .sequence(2)
                 .refused_before(refused.clone());
-            let Outcome::Denied(decision) = gate.check(&in_force, &call, &run).await else {
+            let Outcome::Denied(decision) = gate.check_fixed(&in_force, &call, &run).await else {
                 panic!("{tool}: not denied");
             };
             assert_eq!(decision.verdict, Verdict::Deny, "{tool}");
@@ -1749,7 +1812,7 @@ mod tests {
         let gate = Gate::new(log.clone()).with_ledger(Arc::new(Failing));
 
         let outcome = gate
-            .check(
+            .check_fixed(
                 &in_force,
                 &Call::new("svc.echo", json!({})),
                 &RunState::new("run_1"),
@@ -1809,7 +1872,7 @@ mod tests {
             let gate = Gate::new(log.clone()).with_ledger(Arc::new(Answers(answer)));
 
             let outcome = gate
-                .check(
+                .check_fixed(
                     &in_force,
                     &Call::new("svc.echo", json!({})),
                     &RunState::new("run_1"),
@@ -1841,7 +1904,7 @@ mod tests {
 
         let in_force = InForce::of(asks());
         let off = Gate::new(Arc::new(MemoryDecisionLog::new()));
-        let Outcome::Denied(refused) = off.check(&in_force, &call, &run).await else {
+        let Outcome::Denied(refused) = off.check_fixed(&in_force, &call, &run).await else {
             panic!("without approvals an ask is refused")
         };
         assert_eq!(refused.code.as_deref(), Some("approval_unavailable"));
@@ -1868,7 +1931,8 @@ mod tests {
             let log = Arc::new(MemoryDecisionLog::new());
             let in_force = InForce::of(asks());
             let gate = Gate::new(log.clone()).approvals(true);
-            let Outcome::NeedsApproval(ticket) = gate.check(&in_force, &call, &run).await else {
+            let Outcome::NeedsApproval(ticket) = gate.check_fixed(&in_force, &call, &run).await
+            else {
                 panic!("with approvals an ask waits")
             };
             assert_eq!(ticket.decision().verdict, Verdict::Ask);
@@ -1949,10 +2013,10 @@ mod tests {
             .with_ledger(Arc::new(OneCall(Mutex::new(0))));
         let call = Call::new("svc.refund", json!({"order": "o-1"}));
         let run = RunState::new("run_1");
-        let Outcome::NeedsApproval(first) = gate.check(&in_force, &call, &run).await else {
+        let Outcome::NeedsApproval(first) = gate.check_fixed(&in_force, &call, &run).await else {
             panic!("the first ask waits")
         };
-        let Outcome::NeedsApproval(second) = gate.check(&in_force, &call, &run).await else {
+        let Outcome::NeedsApproval(second) = gate.check_fixed(&in_force, &call, &run).await else {
             panic!("the second ask waits: an ask takes nothing")
         };
         let allowed = gate
@@ -2021,8 +2085,9 @@ mod tests {
             let log = Arc::new(MemoryDecisionLog::new());
             let in_force = InForce::of(asks());
             let gate = Gate::new(log.clone()).approvals(true);
-            let Outcome::NeedsApproval(ticket) =
-                gate.check(&in_force, &asked, &RunState::new("run_1")).await
+            let Outcome::NeedsApproval(ticket) = gate
+                .check_fixed(&in_force, &asked, &RunState::new("run_1"))
+                .await
             else {
                 panic!("with approvals an ask waits")
             };
@@ -2038,8 +2103,9 @@ mod tests {
         let log = Arc::new(MemoryDecisionLog::new());
         let in_force = InForce::of(asks());
         let gate = Gate::new(log.clone()).approvals(true);
-        let Outcome::NeedsApproval(ticket) =
-            gate.check(&in_force, &asked, &RunState::new("run_2")).await
+        let Outcome::NeedsApproval(ticket) = gate
+            .check_fixed(&in_force, &asked, &RunState::new("run_2"))
+            .await
         else {
             panic!("with approvals an ask waits")
         };
@@ -2061,7 +2127,9 @@ mod tests {
         let gate = Gate::new(Arc::new(MemoryDecisionLog::new()));
         let call = Call::new("github.get_issue", json!({"owner": "acme"}));
 
-        let Outcome::Allowed(permit) = gate.check(&in_force, &call, &RunState::new("run_1")).await
+        let Outcome::Allowed(permit) = gate
+            .check_fixed(&in_force, &call, &RunState::new("run_1"))
+            .await
         else {
             panic!("an allow-all policy allows the call");
         };
@@ -2095,10 +2163,10 @@ mod tests {
         let unlabelled = Call::new("docs.read", json!({}));
 
         let allowed = gate
-            .check(&in_force, &labelled, &RunState::new("run_1"))
+            .check_fixed(&in_force, &labelled, &RunState::new("run_1"))
             .await;
         let denied = gate
-            .check(&in_force, &unlabelled, &RunState::new("run_1"))
+            .check_fixed(&in_force, &unlabelled, &RunState::new("run_1"))
             .await;
 
         assert!(matches!(allowed, Outcome::Allowed(_)));

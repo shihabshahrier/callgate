@@ -6300,6 +6300,7 @@ fn current(claims: &HashMap<String, u64>, run_id: &str, claim: Option<ClaimToken
 #[cfg(test)]
 mod tests {
     use super::*;
+    use callgate_testkit::gate::FixedState as _;
 
     /// N1 and N2 of the architect's reviews of #396: `not_sent_in_time` is
     /// true whether the server held the call or the call was decided too
@@ -7150,7 +7151,7 @@ mod tests {
         let in_force = InForce::of(policy);
         let gate = Gate::new(Arc::new(callgate_gate::MemoryDecisionLog::new()));
         match gate
-            .check(
+            .check_fixed(
                 &in_force,
                 &Call::new(tool, json!({})),
                 &RunState::new("run_1"),
@@ -8717,6 +8718,7 @@ mod tests {
             suspend: None,
             resume: None,
             recorded: None,
+            paths: None,
         }
     }
 
@@ -8744,13 +8746,59 @@ mod tests {
         let store = Arc::new(Counted::default());
         let (calls, named) = seeded(&store, "chat-d1").await;
         let tool = ping_tool();
+        let arguments = Arc::new(json!({}));
+        let paths = calls.read_paths(&arguments).await;
         let run_id = calls.start("direct", &named, None).await;
-        let _decided = calls.begin(direct_call(&run_id, &tool), json!({})).await;
+        let call = Dispatch {
+            paths: Some(paths),
+            ..direct_call(&run_id, &tool)
+        };
+        let _decided = calls.begin(call, arguments).await;
         assert_eq!(
             store.take(),
             (1, 0),
             "a direct call, to its decision: (reads, writes)"
         );
+    }
+
+    /// #823: the read at a direct call's start is its decision's only when
+    /// the call's arguments were read for protected paths before it. Where
+    /// they were not, or the paths protected changed since, they are read
+    /// for the paths protected now, and then the conversation is read again.
+    #[tokio::test]
+    async fn gat_005_a_start_read_older_than_the_path_check_is_not_decided_with() {
+        for how in ["not checked before", "the protected paths changed"] {
+            let store = Arc::new(Counted::default());
+            let (calls, named) = seeded(&store, "chat-d1").await;
+            let tool = ping_tool();
+            let arguments = Arc::new(json!({"path": "/p/callgate.toml"}));
+            let paths = match how {
+                "not checked before" => None,
+                _ => Some(calls.read_paths(&arguments).await),
+            };
+            let run_id = calls.start("direct", &named, None).await;
+            let protected =
+                InForce::clone(&calls.policy()).protecting(callgate_gate::ProtectedPaths::new(
+                    ["/p/callgate.toml".to_owned()],
+                    [],
+                    "/p".to_owned(),
+                    None,
+                ));
+            calls.put_in_force(protected);
+            let call = Dispatch {
+                paths,
+                ..direct_call(&run_id, &tool)
+            };
+            let decided = calls.begin(call, arguments).await;
+            assert_eq!(store.take(), (2, 0), "{how}: (reads, writes)");
+            let Started::Begun(begun) = decided else {
+                panic!("{how}: ended before its decision");
+            };
+            let Outcome::Denied(decision) = &begun.outcome else {
+                panic!("{how}: {:?}", begun.outcome);
+            };
+            assert_eq!(decision.code.as_deref(), Some("protected_path"), "{how}");
+        }
     }
 
     // --- GAT-009: one value per decision ------------------------------------------------
@@ -9442,6 +9490,8 @@ mod tests {
             .expect("the first denial");
         let named = CallContext::new().with_conversation(conversation);
         let tool = ping_tool();
+        let arguments = Arc::new(json!({}));
+        let paths = calls.read_paths(&arguments).await;
 
         let run_id = calls.start("direct", &named, None).await;
         store
@@ -9452,9 +9502,11 @@ mod tests {
         // Decided on one denial, the call is allowed and goes on to its
         // dispatch: these `Calls` have no server, so it fails there
         // (`internal_error`), which no conversation counts.
-        let first = calls
-            .call(direct_call(&run_id, &tool), json!({}), Shaped::whole)
-            .await;
+        let call = Dispatch {
+            paths: Some(paths),
+            ..direct_call(&run_id, &tool)
+        };
+        let first = calls.call(call, arguments, Shaped::whole).await;
         match &first {
             CallEnd::Denied(error) => {
                 panic!("this request counted a denial recorded after its start: {error}")

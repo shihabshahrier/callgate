@@ -858,6 +858,7 @@ pub(crate) fn script_error(run_id: &str, error: &PlanError) -> ModelError {
 
 #[cfg(test)]
 mod tests {
+    use callgate_testkit::gate::FixedState as _;
     use std::collections::BTreeSet;
     use std::sync::Arc;
 
@@ -1078,7 +1079,7 @@ verdict = "ask"
                         .calls(calls)
                         .taint(taint.iter().cloned());
                     let preview = gate.preview(&in_force, &call, &run, &Unknowns::default());
-                    let outcome = gate.check(&in_force, &call, &run).await;
+                    let outcome = gate.check_fixed(&in_force, &call, &run).await;
                     let decided = log.records().pop().expect("a decision");
                     let verdict = match outcome {
                         Outcome::Allowed(_) => Verdict::Allow,
