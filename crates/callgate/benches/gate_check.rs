@@ -29,10 +29,12 @@
 //! one string to the call's arguments that brings its strings and keys to
 //! just under `protected::OFFLOAD_BYTES` (1 MiB), the most a check runs on
 //! the async thread before `serve` moves it to a blocking one. The text has
-//! one of three shapes ([`Shape`]): one long word, many short words, or
-//! short tokens between separators. `check_large` times the long word with
-//! no protected paths set, so what the protected paths add to a large call
-//! can be read beside it. These cases have no budget yet.
+//! one of four shapes ([`Shape`]): one long word, many short words, short
+//! tokens between separators, or words that each hold what a path needs (the
+//! protected directory's last component, a `%` and a `\`) and name nothing
+//! (#814, criterion 5). `check_large` times the long word with no protected
+//! paths set, so what the protected paths add to a large call can be read
+//! beside it. These cases have no budget yet.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -158,14 +160,42 @@ fn policy_with_presets() -> Policy {
 /// [`CONFIG`] as `callgate.toml` in the working directory, with the home
 /// and the user directories of this process's environment.
 fn protected() -> ProtectedPaths {
+    let (protected, cwd, home) = serve_protected();
+    let paths = protected.gate_paths(&cwd, home);
+    assert!(!paths.is_empty(), "serve protects paths for this config");
+    paths
+}
+
+/// What `serve` protects for [`CONFIG`], with the working directory and the
+/// home it reads them from.
+fn serve_protected() -> (
+    callgate::protected::Protected,
+    std::path::PathBuf,
+    Option<std::path::PathBuf>,
+) {
     let cwd = std::env::current_dir().expect("a working directory");
     let home = callgate::config::home();
     let loaded = callgate::config::load(&cwd.join("callgate.toml"), CONFIG.as_bytes())
         .expect("the bench config loads");
-    let paths =
-        callgate::protected::Protected::of(&loaded, &cwd, home.as_deref()).gate_paths(&cwd, home);
-    assert!(!paths.is_empty(), "serve protects paths for this config");
-    paths
+    let protected = callgate::protected::Protected::of(&loaded, &cwd, home.as_deref());
+    (protected, cwd, home)
+}
+
+/// The last component of the first directory `serve` protects for
+/// [`CONFIG`], lower-cased as the gate folds it.
+fn protected_dir_name() -> String {
+    let (protected, _, _) = serve_protected();
+    let dir = protected
+        .dirs
+        .first()
+        .expect("serve protects a directory of its own for this config");
+    let name = dir
+        .file_name()
+        .expect("a directory with a name")
+        .to_string_lossy()
+        .to_lowercase();
+    assert!(name.is_ascii(), "the directory's name is ASCII: {name:?}");
+    name
 }
 
 /// The shape of a large call's text.
@@ -179,6 +209,10 @@ enum Shape {
     /// and separators of JSON, URLs and shell strings, `/` and `\`, with no
     /// whitespace.
     Separators,
+    /// Words that each hold the last component of the directory `serve`
+    /// protects, a `%` and a `\`, glued to a number before it: at every step
+    /// what a path needs, and no protected path named (#814, criterion 5).
+    Steps,
 }
 
 impl Shape {
@@ -188,6 +222,7 @@ impl Shape {
             Shape::LongWord => "long_word",
             Shape::ShortWords => "short_words",
             Shape::Separators => "separators",
+            Shape::Steps => "steps",
         }
     }
 
@@ -228,6 +263,14 @@ impl Shape {
                     for _ in 0..=next(4) {
                         text.push(letter(next(26)));
                     }
+                }
+            }
+            Shape::Steps => {
+                let name = protected_dir_name();
+                let mut step = 0u64;
+                while text.len() < len {
+                    text.push_str(&format!("x{step}{name}%zz\\q "));
+                    step += 1;
                 }
             }
         }
@@ -336,13 +379,18 @@ fn gate_check(c: &mut Criterion) {
         );
         took
     };
-    let large: Vec<(&'static str, Call)> = [Shape::LongWord, Shape::ShortWords, Shape::Separators]
-        .into_iter()
-        .map(|shape| {
-            let call = Call::new("server7.get_issue", large_arguments(shape)).labels(labels());
-            (shape.name(), call)
-        })
-        .collect();
+    let large: Vec<(&'static str, Call)> = [
+        Shape::LongWord,
+        Shape::ShortWords,
+        Shape::Separators,
+        Shape::Steps,
+    ]
+    .into_iter()
+    .map(|shape| {
+        let call = Call::new("server7.get_issue", large_arguments(shape)).labels(labels());
+        (shape.name(), call)
+    })
+    .collect();
     let in_force_plain = InForce::of(policy());
     let entries = label_entries();
     let arguments = json!({"owner": "acme", "repo": "docs", "database": "dev"});

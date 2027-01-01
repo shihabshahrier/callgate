@@ -39,7 +39,8 @@
 //!               | "gate_check_protected" | "gate_check_presets_protected"
 //!               | "gate_check_large" | "gate_check_protected_large_long_word"
 //!               | "gate_check_protected_large_short_words"
-//!               | "gate_check_protected_large_separators",
+//!               | "gate_check_protected_large_separators"
+//!               | "gate_check_protected_large_steps",
 //!               "p50_ms": <ms>, "p99_ms": <ms> | null,
 //!               "budget": {"p50_ms": <ms>, "p99_ms": <ms> | null} | null,
 //!               "pass": <bool> | null,
@@ -216,6 +217,13 @@ pub const BUDGETS: &[Budget] = &[
         name: "gate_check_protected_large_separators",
         group: "gate_check",
         measured: "check_protected_large_separators",
+        baseline: "noop",
+        limits: None,
+    },
+    Budget {
+        name: "gate_check_protected_large_steps",
+        group: "gate_check",
+        measured: "check_protected_large_steps",
         baseline: "noop",
         limits: None,
     },
