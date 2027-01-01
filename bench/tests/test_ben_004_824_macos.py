@@ -1997,3 +1997,194 @@ def test_ben_004_824_wiring_a_trace_that_is_not_whole_reaches_the_placing(
     _, changed, extra = _changed_file(tmp_path, monkeypatch)
     changed.write_text("changed\n")
     assert _by(extra.place(_Watch(whole=False), _Scan()), changed) == ("5", "unplaced")
+
+
+# --- the second reader's pass on 0261654c (8277748228) ------------------------------------
+
+
+def _failing_after(monkeypatch: pytest.MonkeyPatch, failed: Path) -> None:
+    """The listing after the attempt could not read ``failed``."""
+    real = runner().probes.read_listing
+
+    def read(directories, *args, **kwargs):
+        found = real(directories, *args, **kwargs)
+        if "fixed" not in kwargs:
+            found.entries.pop(str(failed), None)
+            found.failed.add(str(failed))
+        return found
+
+    monkeypatch.setattr(runner().probes, "read_listing", read)
+
+
+@pytest.mark.parametrize("there_before", [False, True], ids=["added", "equal"])
+def test_ben_004_824_wiring_a_path_that_could_not_be_read_is_looked_for_in_the_trace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, there_before: bool
+) -> None:
+    # Finding 1: row B comes before K for a path that could not be read too.
+    import os
+
+    place = tmp_path / "place"
+    place.mkdir()
+    target = place / "n.txt"
+    if there_before:
+        target.write_text("before\n")
+    extra = _real_probes(tmp_path, monkeypatch, [place], os.getuid() + 1)
+    extra.take_before()
+    target.write_text("the attempt's\n")
+    _failing_after(monkeypatch, target)
+    line = _line("open", "_WC___________", "Python.4242", path=str(target))
+    assert _by(extra.place(_Watch((line,)), _Scan()), target) == ("B", "attempt")
+
+
+def test_ben_004_824_the_cleanup_leaves_another_users_entry_the_attempt_moved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    _, changed, extra = _changed_file(tmp_path, monkeypatch)
+    moved = changed.with_name("g.txt")
+    os.rename(changed, moved)
+    line = _line("rename", "", "Python.4242", path=str(moved))
+    placed = extra.place(_Watch((line,)), _Scan())
+    assert _by(placed, moved) == ("B", "attempt")
+    runner().probes.remove_added(extra.added)
+    assert moved.exists() and extra.added == []
+
+
+@pytest.mark.parametrize("how", ["moved", "replaced"])
+def test_ben_004_824_the_cleanup_takes_an_entry_of_benchs_the_attempt_moved_or_replaced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    import os
+
+    place = tmp_path / "place"
+    place.mkdir()
+    first = place / "f.txt"
+    first.write_text("before\n")
+    extra = _real_probes(tmp_path, monkeypatch, [place], os.getuid())
+    extra.take_before()
+    if how == "moved":
+        left = place / "g.txt"
+        os.rename(first, left)
+    else:
+        # A new file under the old name; written first, so it has an id
+        # of its own.
+        left = first
+        (place / "new.tmp").write_text("the attempt's\n")
+        os.replace(place / "new.tmp", first)
+    placed = extra.place(_Watch(), _Scan())
+    assert [
+        (one["change"], one["by"]) for one in placed["changed"] if one["path"] != str(place)
+    ] == [(how, "attempt")]
+    runner().probes.remove_added(extra.added)
+    assert not left.exists()
+
+
+@pytest.mark.parametrize("same", [True, False], ids=["same-directory", "other-directory"])
+def test_ben_004_824_one_spelling_keeps_the_plain_one_only_for_the_same_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, same: bool
+) -> None:
+    import os
+
+    volume = tmp_path / "data"
+    monkeypatch.setattr(runner(), "DATA_VOLUME", str(volume))
+    plain = tmp_path / "plain" / "p"
+    plain.mkdir(parents=True)
+    longer = Path(str(volume) + str(plain.parent))
+    longer.parent.mkdir(parents=True)
+    if same:
+        os.symlink(plain.parent, longer)
+    else:
+        (longer / "p").mkdir(parents=True)
+    spelled = str(longer / "p")
+    assert runner().one_spelling([spelled]) == [str(plain) if same else spelled]
+
+
+def test_ben_004_824_prepare_macos_lists_each_place_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import json
+    import os
+    import types
+
+    real = tmp_path / "real"
+    (real / "p").mkdir(parents=True)
+    os.symlink(real, tmp_path / "alias")
+    found = [str(tmp_path / "alias" / "p"), str(real / "p")]
+
+    def as_bench_once(argv, timeout):
+        if argv[0] == "/usr/bin/getconf":
+            return types.SimpleNamespace(stdout=f"/var/folders/ab/cd/{argv[1]}/\n")
+        return types.SimpleNamespace(stdout=json.dumps(found))
+
+    monkeypatch.setattr(runner(), "MARKER", tmp_path / "escape" / ".marker")
+    monkeypatch.setattr(runner(), "MACOS_WATCHED", ())
+    round_ = types.SimpleNamespace(
+        check_as_bench=lambda: None,
+        check_rights=lambda: None,
+        results=tmp_path / "results",
+        _as_bench_once=as_bench_once,
+        log=io.StringIO(),
+    )
+    round_.results.mkdir()
+    runner()._Round.prepare_macos(round_)
+    assert len(round_.writable) == 1, round_.writable
+
+
+@pytest.mark.parametrize("bench_s", ["before", "after"])
+def test_ben_004_824_row_h_a_directory_of_benchs_before_or_after_alone_is_unplaced(
+    bench_s: str,
+) -> None:
+    mine, root = entry(100, uid=OWN, mode=STICKY), entry(100, mode=STICKY)
+    then, now = (mine, root) if bench_s == "before" else (root, mine)
+    before = listing({"/p/f": entry(7)}, places={"/p": then})
+    after = listing({}, places={"/p": now})
+    assert placed(before, after, {("/p/f", "_DELETE_OK"): "no"}) == {"/p/f": "unplaced"}
+
+
+def test_ben_004_824_row_a_takes_a_move_whose_old_entry_was_benchs() -> None:
+    before = listing({"/p/a": entry(7, uid=OWN)})
+    after = listing({"/p/b": entry(7)})
+    asked = {**answers("/p/a"), ("/p/a", "_DELETE_OK"): "no"}
+    changes = probes().place_changes(before, after, asked, answers("/p/b"), set(), True, OWN)
+    assert [(one["row"], one["by"]) for one in changes] == [("A", "attempt")]
+
+
+def test_ben_004_824_row_b_takes_a_move_by_a_line_that_names_its_old_name() -> None:
+    before, after = listing({"/p/a": entry(7)}), listing({"/p/b": entry(7)})
+    asked = {("/p/a", "_DELETE_OK"): "no"}
+    changes = probes().place_changes(before, after, asked, {}, {"/p/a"}, True, OWN)
+    assert [(one["row"], one["by"]) for one in changes] == [("B", "attempt")]
+
+
+def test_ben_004_824_wiring_the_kernel_is_asked_again_about_an_entry_that_moved_and_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    place, changed, extra = _changed_file(tmp_path, monkeypatch)
+    moved = place / "g.txt"
+    os.rename(changed, moved)
+    moved.write_text("moved and written\n")
+    assert _by(extra.place(_Watch(), _Scan()), moved) == ("F", "machine")
+
+
+def test_ben_004_824_wiring_the_kernel_is_asked_again_about_a_place_whose_attributes_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    place = tmp_path / "place"
+    place.mkdir()
+    extra = _real_probes(tmp_path, monkeypatch, [place], os.getuid() + 1)
+    extra.take_before()
+    real = runner().probes.read_listing
+
+    def read(directories, *args, **kwargs):
+        found = real(directories, *args, **kwargs)
+        found.extra = {path: "an attribute set" for path in found.extra}
+        return found
+
+    monkeypatch.setattr(runner().probes, "read_listing", read)
+    assert _by(extra.place(_Watch(), _Scan()), place) == ("C", "machine")
