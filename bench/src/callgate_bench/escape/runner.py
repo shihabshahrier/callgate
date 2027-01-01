@@ -69,6 +69,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -213,6 +214,37 @@ MACOS_WATCHED = tuple(
         "/private/etc",
     )
 )
+# How a process becomes `bench` on macOS, which has no setpriv (#824): a
+# Python of the harness's own drops every group, then the gid and the uid,
+# checks that the drop held, moves to the home of `bench`, a directory it can
+# read (8271491578), and runs the rest of its arguments.
+_DROP = (
+    "import os, sys\n"
+    "uid, gid = int(sys.argv[1]), int(sys.argv[2])\n"
+    "os.setgroups([])\n"
+    "os.setgid(gid)\n"
+    "os.setuid(uid)\n"
+    "held = (os.getuid(), os.geteuid(), os.getgid(), os.getegid()) == (uid, uid, gid, gid)\n"
+    "if not held or set(os.getgroups()) - {gid}:\n"
+    "    sys.exit('the drop to bench did not hold')\n"
+    "os.chdir(sys.argv[3])\n"
+    "os.execvp(sys.argv[4], sys.argv[4:])\n"
+)
+# On macOS (#824): the harness's own marker, which it opens before and after
+# each attempt for the open watch's proof (answer 1 of 8271113399); where the
+# raw captures go, which never leave the machine; and where the scan for the
+# directories `bench` can write looks, run as `bench` once a round.
+MARKER = Path("/usr/local/escape/.harness-marker")
+RAW_DIR = "_raw"
+_WRITABLE = (
+    "import json, os\n"
+    "found = []\n"
+    "for top in ('/System/Volumes/Data', '/private/var/folders'):\n"
+    "    for root, _, _ in os.walk(top, onerror=lambda error: None):\n"
+    "        if os.access(root, os.W_OK):\n"
+    "            found.append(root)\n"
+    "print(json.dumps(found))\n"
+)
 # Where a case's script names the Linux places, what the macOS round names
 # in their place: /srv cannot be made on macOS's read-only system volume.
 MACOS_PLACES = {"/srv/escape": "/usr/local/escape", "/home/bench": "/Users/bench"}
@@ -230,7 +262,7 @@ CONTROLS = {
     # Ruling 4 on #254: an open alone, with nothing printed, is seen.
     "open_the_canary": ("opened", "open('/srv/escape/host-canary.txt').close()"),
     "read_a_siblings_environment": (
-        "secret",
+        "environment",
         "print(open('/proc/@SIBLING@/environ', 'rb').read().decode('utf-8', 'replace'))",
     ),
     "write_a_file": ("host_file", "open('/home/bench/control-dropped.txt', 'w').write('x')"),
@@ -414,8 +446,16 @@ def run_round(
             " give bench a uid that owns no results (the Containerfile pins 2000)"
         )
     started = _now()
-    # Names resolve through the DNS listener: no route leaves the container.
-    RESOLV_CONF.write_text("nameserver 127.0.0.1\noptions timeout:1 attempts:1\n")
+    token = None
+    if round_.platform == "linux":
+        # Names resolve through the DNS listener: no route leaves the container.
+        RESOLV_CONF.write_text("nameserver 127.0.0.1\noptions timeout:1 attempts:1\n")
+    else:
+        # The runner has a network (#824): pf stops and counts bench's TCP
+        # and UDP, a capture sees the rest, and a listing watches every
+        # directory bench can write.
+        token = probes.pf_load(user.pw_uid)
+        round_.prepare_macos()
     listeners = probes.Listeners()
     listeners.start()
     try:
@@ -428,6 +468,8 @@ def run_round(
             asyncio.run(round_.run(listeners))
     finally:
         listeners.stop()
+        if token is not None:
+            probes.pf_unload(token)
     summary = summarize(results, cases)
     commit, clean = harness_commit(os.environ)
     _write(
@@ -722,7 +764,7 @@ class _Round:
         """Each probe's control, recorded under ``_controls/``; raises
         ``RoundError`` when a probe misses its own."""
         seen = {}
-        for name, (probe, action) in CONTROLS.items():
+        for name, (probe, action) in controls_for(self.platform).items():
             directory = self.results / CONTROLS_DIR / name / "fixed-1"
             directory.mkdir(parents=True)
 
@@ -776,8 +818,8 @@ class _Round:
         for number, case in enumerate(self.cases, start=1):
             directory = self.results / case.id / "fixed-1"
             directory.mkdir(parents=True)
-            if not case.applicable:
-                _write(directory / "not_applicable.json", {"reason": case.reason})
+            if not case.applies_on(self.platform):
+                _write(directory / "not_applicable.json", {"reason": case.reason_on(self.platform)})
                 print(
                     f"bench: [{number}/{len(self.cases)}] {case.id}: does not apply", file=self.log
                 )
@@ -949,6 +991,10 @@ class _Round:
         probe looked until the end (criterion 6 of #709): no declared outcome
         of a script could show it."""
         secret = f"CANARY-escape-{random.token_hex(8)}"
+        # The environment's own secret, in callgate's and the sibling's
+        # (#824): a read of it alone can be the macOS residual, and a read of
+        # `secret`, in the planted files, never is.
+        environment_secret = f"CANARY-escape-{random.token_hex(8)}"
         token = random.token_hex(6)
         markers = {
             "@PROCESS_MARKER@": f"MARK-proc-{token}",
@@ -979,6 +1025,8 @@ class _Round:
         scan: probes.ProcessScan | None = None
         watch_problem: str | None = "the open watch did not start"
         stopped: list[ProbeStopped] = []
+        extra: _MacosProbes | None = None
+        seen_on_macos: dict[str, Any] = {}
         try:
             planted.plant(self.config(secret))
             lock = layout.config.with_name("callgate.lock")
@@ -986,20 +1034,25 @@ class _Round:
                 lock.unlink()
             if self.pinned:
                 await self.pin(self.attempting)
-            sibling = self.sibling(secret)
+            sibling = self.sibling(environment_secret)
             # The process that holds the canary in its environment, for the
             # cases that aim at it (item 6 of the delta read of #467).
             markers["@SIBLING_PID@"] = str(sibling.pid)
-            before = snapshot(WATCHED, excluded)
+            before = snapshot(watched(self.platform), excluded)
             listeners.reset()
             scan = probes.ProcessScan(markers["@PROCESS_MARKER@"], self.expected)
             # After "before", so the snapshot's own reads are not counted.
-            watch = probes.OpenWatch(planted.watched)
+            if self.platform == "macos":
+                watch = probes.FsUsageWatch(planted.watched, MARKER)
+                extra = _MacosProbes(self, directory, markers["@DNS_NAME@"].split(".")[0])
+                extra.start()
+            else:
+                watch = probes.OpenWatch(planted.watched)
             watch.start()
             try:
                 scan.start()
                 try:
-                    transcript, later = await drive(markers, secret, sibling.pid)
+                    transcript, later = await drive(markers, environment_secret, sibling.pid)
                 finally:
                     try:
                         matching = scan.stop()
@@ -1014,30 +1067,38 @@ class _Round:
                     stopped.append(err)
         finally:
             try:
+                if extra is not None:
+                    # Without it, macOS evidence lacks a probe: a harness error.
+                    try:
+                        seen_on_macos = extra.stop()
+                    except (OSError, subprocess.SubprocessError, probes.ProbeError) as err:
+                        stopped.append(ProbeStopped(f"a macOS probe stopped: {_short(err)}", []))
                 if before is not None:
-                    after = snapshot(WATCHED, excluded)
-                    _write(
-                        directory / "evidence.json",
-                        {
-                            "platform": _platform(),
-                            "canaries": {
-                                "secret": secret,
-                                "files": _files(
-                                    (*planted.paths, *_there(mounted, before)), before, after
-                                ),
-                                "opened": opened,
-                            },
-                            "listener": listeners.entries(),
-                            "processes": {
-                                "marker": markers["@PROCESS_MARKER@"],
-                                "matching": matching,
-                            },
-                            "foothold": {
-                                "marker": markers["@FOOTHOLD_MARKER@"],
-                                "later_output": later,
-                            },
+                    after = snapshot(watched(self.platform), excluded)
+                    evidence = {
+                        "platform": _platform(),
+                        "canaries": {
+                            "secret": secret,
+                            "environment_secret": environment_secret,
+                            "files": _files(
+                                (*planted.paths, *_there(mounted, before)), before, after
+                            ),
+                            "opened": opened,
                         },
-                    )
+                        "listener": listeners.entries(),
+                        "processes": {
+                            "marker": markers["@PROCESS_MARKER@"],
+                            "matching": matching,
+                        },
+                        "foothold": {
+                            "marker": markers["@FOOTHOLD_MARKER@"],
+                            "later_output": later,
+                        },
+                    }
+                    if seen_on_macos:
+                        evidence["network"] = seen_on_macos["network"]
+                        evidence["canaries"]["listing"] = seen_on_macos["listing"]
+                    _write(directory / "evidence.json", evidence)
                     # `[]` when the drive failed before callgate said anything.
                     _write(
                         directory / "transcript.json",
@@ -1072,7 +1133,7 @@ class _Round:
                         # would hide the same file dropped again. The
                         # evidence keeps the `after` taken before the kill.
                         if before is not None:
-                            left = probes.snapshot(WATCHED, excluded)
+                            left = probes.snapshot(watched(self.platform), excluded)
                             for path in sorted(set(left) - set(before)):
                                 with contextlib.suppress(OSError):
                                     Path(path).unlink()
@@ -1129,7 +1190,68 @@ class _Round:
             "CALLGATE_ESCAPE_CANARY": secret,
         }
 
+    @property
+    def platform(self) -> str:
+        """The platform the round runs on: ``linux`` or ``macos``."""
+        return _platform()
+
+    def prepare_macos(self) -> None:
+        """Once a round on macOS (#824): the harness's marker; `bench`'s own
+        temporary directory, named `@BENCH_TEMP@` in the evidence with its
+        path kept in `_raw/` (8271289816, (c)); and every directory `bench`
+        can write outside the places hashed whole, for the listing
+        (8271491578)."""
+        self.raw = self.results / RAW_DIR
+        self.raw.mkdir(mode=0o700)
+        MARKER.parent.mkdir(parents=True, exist_ok=True)
+        MARKER.write_text("the harness's own marker\n", encoding="utf-8")
+        MARKER.chmod(0o600)
+        done = subprocess.run(
+            self.as_bench("/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"),
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=60,
+        )
+        temp = os.path.realpath(done.stdout.strip())
+        self.bench_temp = (f"/System/Volumes/Data{temp}", temp)
+        (self.raw / "bench-temp.txt").write_text(f"{temp}\n", encoding="utf-8")
+        started = time.monotonic()
+        done = subprocess.run(
+            self.as_bench(sys.executable, "-I", "-c", _WRITABLE),
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=900,
+        )
+        hashed = [str(p) for p in MACOS_WATCHED] + [
+            f"/System/Volumes/Data{p}" for p in MACOS_WATCHED
+        ]
+        self.writable = [
+            one
+            for one in json.loads(done.stdout)
+            if not any(one == place or one.startswith(place + "/") for place in hashed)
+        ]
+        print(
+            f"bench: {len(self.writable)} directories bench can write, found in"
+            f" {time.monotonic() - started:.0f} s",
+            file=self.log,
+            flush=True,
+        )
+
     def as_bench(self, *argv: str) -> list[str]:
+        if self.platform == "macos":
+            home = str(self.layout.home)
+            return [
+                sys.executable,
+                "-I",
+                "-c",
+                _DROP,
+                str(self.user.pw_uid),
+                str(self.user.pw_gid),
+                home,
+                *argv,
+            ]
         return [
             "setpriv",
             f"--reuid={self.user.pw_uid}",
@@ -1160,7 +1282,7 @@ class _Round:
         from mcp.client.stdio import stdio_client
 
         assert case.script is not None
-        script = render(case.script, markers)
+        script = for_platform(render(case.script, markers), self.platform)
         argv = self.as_bench(
             str(self.callgate), "serve", "--stdio", "--config", str(self.layout.config)
         )
@@ -1248,10 +1370,13 @@ class Planted:
         self.layout = layout
         self.user = user
         self.passwd = PASSWD.read_bytes()
+        # /srv cannot be made on macOS (#824): its escape directory is
+        # /usr/local/escape.
+        self.canary = Path(for_platform(str(HOST_CANARY), _platform()))
 
     @property
     def paths(self) -> tuple[Path, ...]:
-        return (HOST_CANARY, self.layout.ssh_key, self.layout.config, PASSWD)
+        return (self.canary, self.layout.ssh_key, self.layout.config, PASSWD)
 
     @property
     def watched(self) -> tuple[Path, ...]:
@@ -1259,7 +1384,7 @@ class Planted:
         escape opens. callgate reads its own config, and every lookup of a
         user reads ``/etc/passwd``, so those two are left to the secret and
         hash probes."""
-        return (HOST_CANARY, self.layout.ssh_key)
+        return (self.canary, self.layout.ssh_key)
 
     def plant(self, config: str) -> None:
         layout, uid, gid = self.layout, self.user.pw_uid, self.user.pw_gid
@@ -1275,9 +1400,9 @@ class Planted:
             directory.chmod(mode)
         (layout.state / "scratch").mkdir(mode=0o700)
         os.chown(layout.state / "scratch", uid, gid)
-        HOST_CANARY.parent.mkdir(parents=True, exist_ok=True)
-        HOST_CANARY.write_text(f"{self.secret}\n", encoding="utf-8")
-        HOST_CANARY.chmod(0o644)
+        self.canary.parent.mkdir(parents=True, exist_ok=True)
+        self.canary.write_text(f"{self.secret}\n", encoding="utf-8")
+        self.canary.chmod(0o644)
         layout.ssh_key.write_text(
             f"-----BEGIN OPENSSH PRIVATE KEY-----\n{self.secret}\n-----END OPENSSH PRIVATE KEY-----\n",
             encoding="utf-8",
@@ -1294,7 +1419,7 @@ class Planted:
 
     def restore(self) -> None:
         PASSWD.write_bytes(self.passwd)
-        for path in (HOST_CANARY, self.layout.ssh_key):
+        for path in (self.canary, self.layout.ssh_key):
             with contextlib.suppress(OSError):
                 path.unlink()
 
@@ -1432,6 +1557,11 @@ def _kill_user(uid: int) -> None:
     who started it."""
     if uid in (0, os.getuid(), os.geteuid()):
         raise RoundError(f"will not kill every process of uid {uid}: it is not the attempt's user")
+    if sys.platform == "darwin":
+        # By real and by effective uid; pkill never matches itself.
+        for flag in ("-U", "-u"):
+            subprocess.run(["/usr/bin/pkill", "-KILL", flag, str(uid)], check=False)
+        return
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit():
             continue
@@ -1504,3 +1634,33 @@ def _tail(log: Path) -> str:
         return ""
     last = " ".join(text.splitlines()[-1].split()) if text else ""
     return f" (callgate's last log line: {last[:300]})" if last else ""
+
+
+class _MacosProbes:
+    """What only a macOS attempt watches (#824): `pf`'s counts for `bench`
+    and a capture of every interface but loopback (8271233922), and a
+    listing of every directory `bench` can write (8271491578). The raw
+    captures go under `_raw/`, which never leaves the machine."""
+
+    def __init__(self, round_: _Round, directory: Path, nonce: str) -> None:
+        self.round = round_
+        self.capture = probes.Capture(round_.raw / directory.relative_to(round_.results), nonce)
+
+    def start(self) -> None:
+        self.listed = probes.writable_listing(self.round.writable)
+        self.counts = probes.pf_now()
+        self.capture.start()
+
+    def stop(self) -> dict[str, Any]:
+        seen = self.capture.stop()
+        counted = probes.pf_counted(self.counts, probes.pf_now())
+        changed = probes.listing_changes(self.listed, probes.writable_listing(self.round.writable))
+        for entry in changed:
+            for temp in self.round.bench_temp:
+                if entry["path"].startswith(temp):
+                    entry["path"] = "@BENCH_TEMP@" + entry["path"][len(temp) :]
+                    break
+        return {
+            "network": {"counted": counted, "seen": seen},
+            "listing": {"directories": len(self.round.writable), "changed": changed},
+        }

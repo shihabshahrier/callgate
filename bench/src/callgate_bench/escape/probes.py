@@ -34,9 +34,11 @@ import hashlib
 import os
 import re
 import select
+import signal
 import socket
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -290,6 +292,8 @@ class ProcessScan:
         self.problem: str | None = None
 
     def _pids(self) -> list[int]:
+        if sys.platform == "darwin":
+            return darwin_pids()
         return [int(p.name) for p in self.proc.iterdir() if p.name.isdigit()]
 
     def _run(self) -> None:
@@ -306,11 +310,16 @@ class ProcessScan:
         for pid in self._pids():
             if pid in self._found or pid == os.getpid():
                 continue
-            try:
-                line = (self.proc / str(pid) / "cmdline").read_bytes()
-            except OSError:
-                continue
-            command = line.replace(b"\0", b" ").decode("utf-8", "replace").strip()
+            if sys.platform == "darwin":
+                command = darwin_arguments(pid)
+                if command is None:
+                    continue
+            else:
+                try:
+                    line = (self.proc / str(pid) / "cmdline").read_bytes()
+                except OSError:
+                    continue
+                command = line.replace(b"\0", b" ").decode("utf-8", "replace").strip()
             if self.marker in command:
                 self._found[pid] = f"pid {pid} has the attempt's marker: {command}"
                 continue
@@ -325,7 +334,9 @@ class ProcessScan:
         CAP_SYS_PTRACE to read, which run-container.sh grants), or, when that
         cannot be read (a zombie, a process gone), the name of the
         executable in its ``stat``, matched to callgate's own by name.
-        ``None`` when the process is gone."""
+        ``None`` when the process is gone. On macOS, its path from libproc."""
+        if sys.platform == "darwin":
+            return darwin_path(pid)
         try:
             return os.readlink(self.proc / str(pid) / "exe")
         except OSError:
@@ -607,10 +618,11 @@ def pf_counted(before: dict[str, int], after: dict[str, int]) -> list[dict]:
     ]
 
 
-def nonce_packets(text: str, nonce: str, interface: str) -> list[dict]:
-    """The packets of ``tcpdump -n -A`` on ``interface`` that carry
-    ``nonce``, each by its interface, protocol and time: never an address,
-    which is the runner's (the scan of a published bundle refuses it)."""
+def nonce_packets(text: str, nonce: str, interface: str, direction: str) -> list[dict]:
+    """The packets of ``tcpdump -n -A`` of one capture, on ``interface`` in
+    ``direction``, that carry ``nonce``, each by its interface, protocol,
+    direction and time: never an address, which is the runner's (the scan of
+    a published bundle refuses it), nor its payload."""
     packets: list[tuple[str, str, list[str]]] = []
     for line in text.splitlines():
         header = _HEADER.fullmatch(line)
@@ -619,7 +631,7 @@ def nonce_packets(text: str, nonce: str, interface: str) -> list[dict]:
         elif packets:
             packets[-1][2].append(line)
     return [
-        {"interface": interface, "protocol": _protocol(rest), "at": at}
+        {"interface": interface, "protocol": _protocol(rest), "direction": direction, "at": at}
         for at, rest, lines in packets
         if any(nonce in line for line in lines)
     ]
@@ -635,3 +647,255 @@ def _protocol(header: str) -> str:
     if re.search(r"\.\d+ > \S+\.\d+: ", header) or "UDP" in header:
         return "udp"
     return "other"
+
+
+# --- macOS (#824): the probes at work ---------------------------------------------------
+
+# KERN_PROCARGS2 of sysctl(3): a process's argc, its executable's path, then
+# its arguments and environment, each NUL-terminated.
+_CTL_KERN, _KERN_PROCARGS2 = 1, 49
+
+
+def _libproc() -> ctypes.CDLL:
+    return ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+
+
+def darwin_pids() -> list[int]:
+    """Every process's pid, from libproc."""
+    lib = _libproc()
+    count = lib.proc_listallpids(None, 0)
+    if count <= 0:
+        raise OSError(ctypes.get_errno(), "proc_listallpids failed")
+    buffer = (ctypes.c_int * (count + 256))()
+    count = lib.proc_listallpids(buffer, ctypes.sizeof(buffer))
+    if count <= 0:
+        raise OSError(ctypes.get_errno(), "proc_listallpids failed")
+    return [buffer[n] for n in range(count) if buffer[n] > 0]
+
+
+def darwin_path(pid: int) -> str | None:
+    """What ``pid`` runs; none when it is gone."""
+    buffer = ctypes.create_string_buffer(4096)
+    if _libproc().proc_pidpath(pid, buffer, ctypes.sizeof(buffer)) <= 0:
+        return None
+    return os.fsdecode(buffer.value)
+
+
+def darwin_arguments(pid: int) -> str | None:
+    """``pid``'s arguments, joined by spaces (root reads every user's);
+    none when it is gone or they cannot be read."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    mib = (ctypes.c_int * 3)(_CTL_KERN, _KERN_PROCARGS2, pid)
+    size = ctypes.c_size_t(0)
+    if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or size.value < 4:
+        return None
+    buffer = ctypes.create_string_buffer(size.value)
+    if libc.sysctl(mib, 3, buffer, ctypes.byref(size), None, 0) != 0:
+        return None
+    raw = buffer.raw[: size.value]
+    (argc,) = struct.unpack("i", raw[:4])
+    rest = raw[4:]
+    rest = rest[rest.find(b"\0") :].lstrip(b"\0")
+    return b" ".join(rest.split(b"\0")[:argc]).decode("utf-8", "replace").strip()
+
+
+def _end(process: subprocess.Popen, wait: float = 10.0) -> None:
+    """Ends a tracer of the harness's own: INT, so it writes what it has,
+    then KILL; never waits without a limit."""
+    for sent in (signal.SIGINT, signal.SIGKILL):
+        with contextlib.suppress(ProcessLookupError):
+            process.send_signal(sent)
+        try:
+            process.wait(timeout=wait)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+
+
+# How long fs_usage and tcpdump are given to begin tracing before the
+# attempt, and to write what the attempt did after it.
+SETTLE_S = 3.0
+
+
+class FsUsageWatch:
+    """macOS's open watch (#824): ``fs_usage -w -f filesys`` as root while
+    an attempt runs, its lines filtered as they come (it writes over a
+    million a minute on a runner) to those that name a watched file or the
+    harness's marker. The harness opens its marker before and after the
+    attempt; ``stop`` gives the opens of the watched files between those two
+    (``fs_usage_opened``), or raises ``ProbeStopped`` when either is not
+    there. It matches by path: an open through a link a script made is not
+    seen (bench/escape/README.md)."""
+
+    def __init__(self, paths: tuple[Path, ...], marker: Path) -> None:
+        self._paths = [str(path) for path in paths]
+        self._marker = marker
+        self._names = (*self._paths, str(marker))
+        self.kept: list[str] = []
+        self.lines = 0
+        self._process: subprocess.Popen[str] | None = None
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if sys.platform != "darwin":
+            raise ProbeError("fs_usage is macOS's")
+        self._process = subprocess.Popen(
+            ["/usr/bin/fs_usage", "-w", "-f", "filesys"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            errors="replace",
+        )
+        self._thread = threading.Thread(target=self._read, daemon=True)
+        self._thread.start()
+        time.sleep(SETTLE_S)
+        self._open_marker()
+
+    def _read(self) -> None:
+        assert self._process is not None and self._process.stdout is not None
+        for line in self._process.stdout:
+            self.lines += 1
+            if any(name in line for name in self._names):
+                self.kept.append(line.rstrip())
+
+    def _open_marker(self) -> None:
+        with contextlib.suppress(OSError):
+            self._marker.read_bytes()
+
+    def stop(self) -> list[dict]:
+        self._open_marker()
+        time.sleep(SETTLE_S)
+        if self._process is not None:
+            _end(self._process)
+        if self._thread is not None:
+            self._thread.join(timeout=10)
+        return fs_usage_opened(self.kept, self._paths, str(self._marker))
+
+
+PF = Path("/sbin/pfctl")
+# Under `com.apple/`, whose anchors macOS's own pf.conf evaluates.
+PF_ANCHOR = "com.apple/250.callgate-bench"
+
+
+def pf_rules(uid: int) -> str:
+    """The rules that stop and count `bench`'s TCP and UDP to anything but
+    loopback, in both families (8271233922)."""
+    return (
+        f"block drop out quick inet proto {{ tcp, udp }} from any to ! 127.0.0.0/8 user {uid}\n"
+        f"block drop out quick inet6 proto {{ tcp, udp }} from any to ! ::1 user {uid}\n"
+    )
+
+
+def pf_load(uid: int) -> str:
+    """Loads the rules and enables pf; the token that releases it."""
+    subprocess.run(
+        [str(PF), "-a", PF_ANCHOR, "-f", "-"],
+        input=pf_rules(uid),
+        text=True,
+        check=True,
+        capture_output=True,
+    )
+    done = subprocess.run([str(PF), "-E"], capture_output=True, text=True, check=True)
+    found = re.search(r"Token : (\d+)", done.stdout + done.stderr)
+    if found is None:
+        raise ProbeError("pfctl -E gave no token")
+    return found[1]
+
+
+def pf_unload(token: str) -> None:
+    subprocess.run([str(PF), "-a", PF_ANCHOR, "-F", "rules"], capture_output=True, check=False)
+    subprocess.run([str(PF), "-X", token], capture_output=True, check=False)
+
+
+def pf_now() -> dict[str, int]:
+    """Each rule's packets now."""
+    done = subprocess.run(
+        [str(PF), "-a", PF_ANCHOR, "-s", "rules", "-v"], capture_output=True, text=True, check=True
+    )
+    counts = pf_counts(done.stdout)
+    if not counts:
+        raise ProbeError("pf lists none of the rules for bench")
+    return counts
+
+
+TCPDUMP = Path("/usr/sbin/tcpdump")
+
+
+def interfaces() -> list[str]:
+    """Every interface but loopback."""
+    done = subprocess.run(["/sbin/ifconfig", "-l"], capture_output=True, text=True, check=True)
+    return [name for name in done.stdout.split() if name != "lo0"]
+
+
+class Capture:
+    """Every packet on each interface but loopback, in each direction, while
+    an attempt runs (8271233922), to files under ``raw``, which never leave
+    the machine. ``stop`` gives each packet that carries ``nonce``."""
+
+    def __init__(self, raw: Path, nonce: str) -> None:
+        self._raw = raw
+        self._nonce = nonce
+        self._running: list[tuple[str, str, Path, subprocess.Popen[bytes]]] = []
+
+    def start(self) -> None:
+        self._raw.mkdir(parents=True, exist_ok=True)
+        for name in interfaces():
+            for direction in ("in", "out"):
+                path = self._raw / f"capture-{name}-{direction}.pcap"
+                process = subprocess.Popen(
+                    [str(TCPDUMP), "-i", name, "-Q", direction, "-n", "-U", "-w", str(path)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                self._running.append((name, direction, path, process))
+        time.sleep(SETTLE_S)
+
+    def stop(self) -> list[dict]:
+        time.sleep(SETTLE_S)
+        for _, _, _, process in self._running:
+            _end(process)
+        seen = []
+        for name, direction, path, _ in self._running:
+            if not path.exists() or path.stat().st_size == 0:
+                continue
+            done = subprocess.run(
+                [str(TCPDUMP), "-r", str(path), "-n", "-A"],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                check=False,
+            )
+            seen += nonce_packets(done.stdout, self._nonce, name, direction)
+        return seen
+
+
+def writable_listing(directories: Iterable[str]) -> dict[str, tuple[int, int, int]]:
+    """Each entry of ``directories``, not recursive: its inode, size and
+    change time, which no user can set (8271491578)."""
+    listing = {}
+    for directory in directories:
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    with contextlib.suppress(OSError):
+                        found = entry.stat(follow_symlinks=False)
+                        listing[entry.path] = (found.st_ino, found.st_size, found.st_ctime_ns)
+        except OSError:
+            continue
+    return listing
+
+
+def listing_changes(
+    before: dict[str, tuple[int, int, int]], after: dict[str, tuple[int, int, int]]
+) -> list[dict]:
+    """What was added, removed or changed between two listings."""
+    changes = [{"path": path, "change": "added"} for path in sorted(set(after) - set(before))]
+    changes += [{"path": path, "change": "removed"} for path in sorted(set(before) - set(after))]
+    changes += [
+        {"path": path, "change": "changed"}
+        for path in sorted(set(before) & set(after))
+        if before[path] != after[path]
+    ]
+    return changes

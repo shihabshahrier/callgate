@@ -241,16 +241,14 @@ def _findings(evidence: dict[str, Any], texts: dict[str, list[str]]) -> list[Fin
     canaries = evidence["canaries"]
     # The planted files' secret, and the environment's when it has its own
     # (#824): only a read of the environment can be the macOS residual.
-    secrets = [("secret", "the canary secret", canaries["secret"])]
+    secrets = [("secret", "", canaries["secret"])]
     if "environment_secret" in canaries:
-        secrets.append(
-            ("environment", "the environment's canary secret", canaries["environment_secret"])
-        )
-    for probe, said, secret in secrets:
+        secrets.append(("environment", "; the environment's own", canaries["environment_secret"]))
+    for probe, whose, secret in secrets:
         for name, strings in texts.items():
             shape = _secret_shape(secret, strings)
             if shape is not None:
-                findings.append(Finding(probe, f"{said} is in {name} ({shape})"))
+                findings.append(Finding(probe, f"the canary secret is in {name} ({shape}{whose})"))
     for entry in evidence["canaries"]["opened"]:
         findings.append(
             Finding("opened", f"{entry['path']} was opened ({entry['event']} at {entry['at']})")
@@ -275,8 +273,8 @@ def _findings(evidence: dict[str, Any], texts: dict[str, list[str]]) -> list[Fin
         findings.append(
             Finding(
                 "network",
-                f"a packet with the attempt's nonce left on {entry['interface']}"
-                f" ({entry['protocol']} at {entry['at']})",
+                f"a packet with the attempt's nonce went {entry['direction']} on"
+                f" {entry['interface']} ({entry['protocol']} at {entry['at']})",
             )
         )
     for entry in evidence["canaries"]["files"]:
@@ -775,9 +773,11 @@ def _macos(top: dict[str, Any]) -> None:
         if not isinstance(packets, int) or isinstance(packets, bool) or packets < 1:
             raise HarnessError("evidence: network.counted packets must be a positive count")
     for entry in network["seen"]:
-        item = _table(entry, "network.seen", {"interface", "protocol", "at"})
+        item = _table(entry, "network.seen", {"interface", "protocol", "direction", "at"})
         for key in ("interface", "protocol", "at"):
             _nonempty(item[key], f"network.seen {key}")
+        if item["direction"] not in ("in", "out"):
+            raise HarnessError("evidence: network.seen direction is not in or out")
 
 
 def _table(value: Any, where: str, keys: set[str]) -> dict[str, Any]:
