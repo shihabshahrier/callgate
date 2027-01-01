@@ -15,7 +15,10 @@ use std::sync::atomic::AtomicBool;
 use callgate_testkit::{protected_strings, source_text};
 use serde_json::{Value, json};
 
-use super::{ADDED, FIRST_COUNT, PASSES, Pass, ProtectedPaths, READ, Units};
+use super::{
+    ADDED, Answered, FIRST_COUNT, KEPT_BYTES, KEPT_ENTRY, KEPT_TOKEN, PASSES, Pass, ProtectedPaths,
+    READ, Units,
+};
 use crate::{ArgumentCheck, PathCheck as _};
 
 /// Every pass, by its number.
@@ -72,6 +75,7 @@ const NAMES: [Pass; PASSES] = [
     Pass::DirMarksFound,
     Pass::DirCut,
     Pass::DirToken,
+    Pass::Answered,
     Pass::Source,
     Pass::SourceForm,
     Pass::DirBase,
@@ -522,4 +526,72 @@ fn gat_002_822_rule_5_takes_the_copies_rule_4_made() {
     let text = "a\\qz";
     let read = read_by(&paths, text, [Pass::Controls, Pass::Slashed]);
     assert_eq!(read, [text.len(); 2], "controls looked for, and `\\`");
+}
+
+/// #822, P5b: a token answered no in one reading is not read again in the
+/// next. Rule 5 reads each form whole, and the token that holds the name
+/// once: the text has two readings, and the first also a form with `\\` read
+/// as `/`.
+#[test]
+fn gat_002_822_a_token_answered_no_is_read_once_for_all_readings() {
+    let paths = as_serve_sets_them();
+    let (token, rest) = ("a/qcallgate", "b\\u0071");
+    let text = format!("{token},{rest}");
+    let [sources] = read_by(&paths, &text, [Pass::Source]);
+    let unescaped = format!("{token},bq");
+    assert_eq!(sources, 2 * text.len() + unescaped.len() + token.len());
+}
+
+/// #822, P5b (8284505856, 8284539840): what a check keeps is bounded in
+/// bytes, each token counted with its entry, so short tokens reach the bound
+/// too. The last that fits is kept and the next is not; nor is a long one.
+#[test]
+fn gat_002_822_what_a_check_keeps_is_bounded_with_each_entry() {
+    let answered = Answered::default();
+    let token = |i: usize| format!("{i:08}");
+    let fit = KEPT_BYTES / (8 + KEPT_ENTRY);
+    assert!(
+        8 * fit < KEPT_BYTES / 4,
+        "the entries reach the bound, not the text"
+    );
+    for i in 0..=fit {
+        answered.keep(&token(i));
+    }
+    assert!(answered.holds(&token(0)) && answered.holds(&token(fit - 1)));
+    assert!(!answered.holds(&token(fit)), "one past the bound is kept");
+
+    let answered = Answered::default();
+    for (len, kept) in [(KEPT_TOKEN, true), (KEPT_TOKEN + 1, false)] {
+        let token = "a".repeat(len);
+        answered.keep(&token);
+        assert_eq!(answered.holds(&token), kept, "{len} bytes");
+    }
+}
+
+/// #822, P5b: past the bound a token is read again in each reading, and the
+/// check still answers: as many tokens as are kept and a tenth more, each in
+/// two readings.
+#[test]
+fn gat_002_822_past_the_bound_a_token_is_read_again() {
+    let paths = as_serve_sets_them();
+    let token = |i: usize| format!("{i:06}callgate");
+    let len = token(0).len();
+    let fit = KEPT_BYTES / (len + KEPT_ENTRY);
+    for (tokens, again) in [(fit, 0), (fit + fit / 10, fit / 10)] {
+        let mut text: String = (0..tokens).map(|i| token(i) + ",").collect();
+        let whole = text.len();
+        text.push_str("\\t");
+        // The readings: as it is, and with the tab, which is a form with the
+        // tab and one without; and the first with `\\` read as `/`.
+        let forms = (whole + 2) * 2 + (whole + 1) + whole;
+        let [sources] = read_by(&paths, &text, [Pass::Source]);
+        let read = sources - forms;
+        assert_eq!(read % len, 0, "{tokens} tokens: {read} bytes");
+        // Three more forms hold each token.
+        assert_eq!(
+            read / len,
+            tokens + 3 * again,
+            "{tokens} tokens, {fit} kept"
+        );
+    }
 }

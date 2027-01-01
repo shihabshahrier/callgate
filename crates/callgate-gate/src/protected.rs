@@ -181,7 +181,7 @@
 //! is refused too.
 
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -349,6 +349,47 @@ fn components(text: &str) -> usize {
 /// those of its letters whose lower case depends on the letters around them
 /// it takes the most time of the two.
 const CHAR_BYTE: usize = 8;
+
+/// The longest token whose answer a check keeps past the form it was cut
+/// from ([`Answered`]), in bytes. A longer one is kept for its form.
+const KEPT_TOKEN: usize = 256;
+
+/// What a check keeps at most in [`Answered`], in bytes: each token's own and
+/// [`KEPT_ENTRY`]. Past it nothing more is kept, and a token is read again.
+const KEPT_BYTES: usize = 4 << 20;
+
+/// What one kept token takes beside its bytes, no less than it is: its
+/// place in a node of the tree that may be half empty (twice 16 bytes, and
+/// its share of the node), and its own allocation, rounded up.
+const KEPT_ENTRY: usize = 96;
+
+/// The tokens one check has read by rule 5 and found to reach no protected
+/// directory (#822, P5b), so that none is read again for another form,
+/// reading or word. The answer is read from the token and the paths as set,
+/// and from nothing else. Made for each check, as its paths are: an answer
+/// under others means nothing.
+#[derive(Debug, Default)]
+struct Answered {
+    tokens: RefCell<BTreeSet<Box<str>>>,
+    bytes: Cell<usize>,
+}
+
+impl Answered {
+    /// Whether `token` was read and reaches nothing.
+    fn holds(&self, token: &str) -> bool {
+        self.tokens.borrow().contains(token)
+    }
+
+    /// Keeps `token`, read and found to reach nothing, unless it is long or
+    /// the check keeps as much as it may.
+    fn keep(&self, token: &str) {
+        let bytes = self.bytes.get() + token.len() + KEPT_ENTRY;
+        if token.len() <= KEPT_TOKEN && bytes <= KEPT_BYTES {
+            self.tokens.borrow_mut().insert(token.into());
+            self.bytes.set(bytes);
+        }
+    }
+}
 
 /// The units of a pass that reads `text` byte by byte when it is ASCII, and
 /// character by character when it is not: to make its NFKC form ([`nfkc`])
@@ -536,11 +577,14 @@ impl ProtectedPaths {
         if self.is_empty() {
             return None;
         }
+        let answered = Answered::default();
         // Iterative, so arguments of any depth cannot exhaust the stack.
         let mut pending = vec![args];
         while let Some(value) = pending.pop() {
             match value {
-                Value::String(text) if self.text_names(text, units) => return Some(text),
+                Value::String(text) if self.text_names(text, &answered, units) => {
+                    return Some(text);
+                }
                 Value::Array(items) => {
                     if units.over(Pass::Items, 2 * items.len()) {
                         return None;
@@ -554,7 +598,7 @@ impl ProtectedPaths {
                             return Some(key);
                         }
                         read(Pass::Key, 1);
-                        if self.text_names(key, units) {
+                        if self.text_names(key, &answered, units) {
                             return Some(key);
                         }
                         pending.push(item);
@@ -570,11 +614,11 @@ impl ProtectedPaths {
     /// `text` read as one string, or a word of it read as a string of its
     /// own (rule 5, `words`).
     pub fn names(&self, text: &str) -> bool {
-        self.text_names(text, &Units::unbounded())
+        self.text_names(text, &Answered::default(), &Units::unbounded())
     }
 
     /// [`names`](Self::names), counted in `units`.
-    fn text_names(&self, text: &str, units: &Units<'_>) -> bool {
+    fn text_names(&self, text: &str, answered: &Answered, units: &Units<'_>) -> bool {
         if self.is_empty() || text.is_empty() {
             return false;
         }
@@ -582,11 +626,11 @@ impl ProtectedPaths {
             return true;
         }
         read(Pass::Text, text.len());
-        if self.names_as_one(text, units) {
+        if self.names_as_one(text, answered, units) {
             return true;
         }
         let Some(marks) = self.word_marks() else {
-            return words(text, units, |_| true).any(|word| self.word_names(word, units));
+            return words(text, units, |_| true).any(|word| self.word_names(word, answered, units));
         };
         // A simple word is read alone only if it holds a mark; in a text that
         // is not ASCII, also if its skeleton holds a protected file's name's
@@ -636,7 +680,7 @@ impl ProtectedPaths {
                     return true;
                 }
                 read(Pass::MarkedWord, word.len());
-                if alone.insert(word) && self.word_names(word, units) {
+                if alone.insert(word) && self.word_names(word, answered, units) {
                     return true;
                 }
             }
@@ -655,13 +699,13 @@ impl ProtectedPaths {
                 || holds_a_mark(word)
                 || (!ascii && self.contains_a_name(word, units))
         })
-        .any(|word| self.word_names(word, units))
+        .any(|word| self.word_names(word, answered, units))
     }
 
     /// Whether `word`, read as a string of its own, names a protected path.
-    fn word_names(&self, word: &str, units: &Units<'_>) -> bool {
+    fn word_names(&self, word: &str, answered: &Answered, units: &Units<'_>) -> bool {
         count(Work::Word, word.len());
-        self.names_as_one(word, units)
+        self.names_as_one(word, answered, units)
     }
 
     /// Whether `word` is simple (#814, E3): ASCII, with no `\`, control
@@ -703,18 +747,18 @@ impl ProtectedPaths {
 
     /// Whether any reading of `text`, read as one string, names a protected
     /// path (rules 1 to 6).
-    fn names_as_one(&self, text: &str, units: &Units<'_>) -> bool {
+    fn names_as_one(&self, text: &str, answered: &Answered, units: &Units<'_>) -> bool {
         // Without these, `text` is its only reading.
         if !text.contains(['%', '\\', '\t', '\n', '\r']) {
-            return self.reading_names(text, units);
+            return self.reading_names(text, answered, units);
         }
         readings_within(text, units)
             .iter()
-            .any(|reading| self.reading_names(reading, units))
+            .any(|reading| self.reading_names(reading, answered, units))
     }
 
     /// Whether one reading names a protected path (rules 3 to 6).
-    fn reading_names(&self, reading: &str, units: &Units<'_>) -> bool {
+    fn reading_names(&self, reading: &str, answered: &Answered, units: &Units<'_>) -> bool {
         if units.over(Pass::Reading, 2 * reading.len() + 32) {
             return true;
         }
@@ -735,7 +779,14 @@ impl ProtectedPaths {
             let slashed = slashed(&folded, units);
             self.links(&folded, slashed.as_deref(), units)
                 || self.contains_a_name(form, units)
-                || self.reaches_any_dir(form, &removed, &folded, slashed.as_deref(), units)
+                || self.reaches_any_dir(
+                    form,
+                    &removed,
+                    &folded,
+                    slashed.as_deref(),
+                    answered,
+                    units,
+                )
         })
     }
 
@@ -945,6 +996,7 @@ impl ProtectedPaths {
         removed: &str,
         folded: &str,
         folded_slashed: Option<&str>,
+        answered: &Answered,
         units: &Units<'_>,
     ) -> bool {
         if self.dirs.is_empty() {
@@ -980,7 +1032,7 @@ impl ProtectedPaths {
             };
             for variant in std::iter::once(case).chain(slashed) {
                 if !seen.contains(&variant) {
-                    if self.reaches_a_dir(&variant, units) {
+                    if self.reaches_a_dir(&variant, answered, units) {
                         return true;
                     }
                     seen.push(variant);
@@ -995,7 +1047,7 @@ impl ProtectedPaths {
     /// token of it, read as each modelled reader reads it
     /// ([`Self::source_reaches_a_dir`]), resolves lexically to a protected
     /// directory or under one.
-    fn reaches_a_dir(&self, folded: &str, units: &Units<'_>) -> bool {
+    fn reaches_a_dir(&self, folded: &str, answered: &Answered, units: &Units<'_>) -> bool {
         if self.dirs.is_empty() {
             return false;
         }
@@ -1061,7 +1113,23 @@ impl ProtectedPaths {
                 return true;
             }
             read(Pass::DirToken, token.len());
-            !token.is_empty() && distinct.insert(token) && self.source_reaches_a_dir(token, units)
+            if token.is_empty() || !distinct.insert(token) {
+                return false;
+            }
+            // One answered no for another form, reading or word is not read
+            // again (#822, P5b).
+            if units.over(Pass::Answered, 2 * token.len() + 16) {
+                return true;
+            }
+            read(Pass::Answered, token.len());
+            if answered.holds(token) {
+                return false;
+            }
+            if self.source_reaches_a_dir(token, units) {
+                return true;
+            }
+            answered.keep(token);
+            false
         };
         let Some(marks) = self.dir_marks(folded, units) else {
             return cuts
@@ -1513,6 +1581,8 @@ enum Pass {
     DirCut,
     /// A token of a form (rule 5).
     DirToken,
+    /// A token looked up among those answered before (rule 5).
+    Answered,
     /// A source read as each reader reads it (rule 5).
     Source,
     /// One form of a source (rule 5).
