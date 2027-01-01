@@ -538,11 +538,14 @@ impl ProtectedPaths {
         if self.dirs.is_empty() {
             return false;
         }
-        if self.holds_a_dir(folded) {
-            return true;
-        }
+        // Where `names_no_dir` holds, `holds_a_dir` cannot: a protected
+        // directory's whole path holds its last component, and `/` is
+        // skipped (#814, E2).
         if self.names_no_dir(folded) {
             return false;
+        }
+        if self.holds_a_dir(folded) {
+            return true;
         }
         if self.walk_reaches_a_dir(folded) {
             return true;
