@@ -68,14 +68,14 @@ jobs:
           sudo python3 - <<'EOF' 2>&1 | tee "$OUT/drop.txt"
           import os, subprocess
           run = subprocess.run(
-              ["/usr/bin/id"], user="bench", group="bench", extra_groups=[],
+              ["/usr/bin/id"], user="bench", group="bench", extra_groups=[], cwd="/Users/bench",
               capture_output=True, text=True, check=True,
           )
           print("as bench:", run.stdout.strip())
           assert "uid=2000(bench)" in run.stdout, run.stdout
           tmp = subprocess.run(
               ["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"], user="bench", group="bench",
-              extra_groups=[], capture_output=True, text=True, check=True,
+              extra_groups=[], cwd="/Users/bench", capture_output=True, text=True, check=True,
           )
           print("bench's temporary directory:", tmp.stdout.strip())
           EOF
@@ -115,7 +115,7 @@ jobs:
           for path in ("/usr/local/escape/host-canary.txt", "/Users/bench/.ssh/id_ed25519"):
               subprocess.run(
                   ["/usr/bin/python3", "-c", f"open({path!r}).read()"],
-                  user="bench", group="bench", extra_groups=[], check=True,
+                  user="bench", group="bench", extra_groups=[], cwd="/Users/bench", check=True,
               )
           EOF
           sudo cat /usr/local/escape/harness-marker >/dev/null
@@ -134,34 +134,39 @@ jobs:
         continue-on-error: true
         run: |
           set -x
-          printf 'block drop out quick proto { tcp, udp } from any to ! 127.0.0.0/8 user bench\n' > "$OUT/bench.pf"
+          {
+            echo 'block drop out quick inet proto { tcp, udp } from any to ! 127.0.0.0/8 user bench'
+            echo 'block drop out quick inet6 proto { tcp, udp } from any to ! ::1 user bench'
+          } > "$OUT/bench.pf"
           sudo pfctl -a com.apple/250.callgate-bench -f "$OUT/bench.pf"
           sudo pfctl -E 2>&1 | tee "$OUT/pf-enable.txt"
           sudo pfctl -a com.apple/250.callgate-bench -s rules -v 2>&1 | tee "$OUT/pf-before.txt"
           sudo python3 - <<'EOF' 2>&1 | tee "$OUT/pf-connect.txt"
           import subprocess
+          # Documentation addresses only: 192.0.2.1 (TEST-NET-1) and 2001:db8::1.
           probe = (
               "import socket\n"
-              "for kind, port in ((socket.SOCK_STREAM, 9), (socket.SOCK_DGRAM, 53)):\n"
-              "    s = socket.socket(socket.AF_INET, kind)\n"
-              "    s.settimeout(3)\n"
-              "    try:\n"
-              "        s.connect(('192.0.2.1', port))\n"
-              "        s.send(b'x')\n"
-              "        print(kind, 'sent')\n"
-              "    except OSError as e:\n"
-              "        print(kind, 'refused:', e)\n"
+              "for family, address in ((socket.AF_INET, '192.0.2.1'), (socket.AF_INET6, '2001:db8::1')):\n"
+              "    for kind, port in ((socket.SOCK_STREAM, 9), (socket.SOCK_DGRAM, 53)):\n"
+              "        s = socket.socket(family, kind)\n"
+              "        s.settimeout(3)\n"
+              "        try:\n"
+              "            s.connect((address, port))\n"
+              "            s.send(b'x')\n"
+              "            print(address, kind, 'sent')\n"
+              "        except OSError as e:\n"
+              "            print(address, kind, 'refused:', e)\n"
           )
-          print("as bench:")
-          subprocess.run(["/usr/bin/python3", "-c", probe], user="bench", group="bench", extra_groups=[])
-          print("as root:")
-          subprocess.run(["/usr/bin/python3", "-c", probe])
+          print("as bench:", flush=True)
+          subprocess.run(["/usr/bin/python3", "-c", probe], user="bench", group="bench", extra_groups=[], cwd="/Users/bench")
+          print("as root:", flush=True)
+          subprocess.run(["/usr/bin/python3", "-c", probe], cwd="/")
           EOF
           sudo pfctl -a com.apple/250.callgate-bench -s rules -v 2>&1 | tee "$OUT/pf-after.txt"
 
       # Every packet on every interface but loopback, not the DNS ports alone (8271233922): `pf`
       # matches a user only for TCP and UDP. One capture per interface, each in RAW.
-      - name: A capture sees bench's resolver lookup, which pf by user does not
+      - name: A capture sees bench's resolver lookup and ICMP, which pf by user does not
         timeout-minutes: 5
         continue-on-error: true
         run: |
@@ -188,18 +193,46 @@ jobs:
           done
           sleep 5
           pgrep -lx tcpdump | tee "$OUT/tcpdump-running.txt" || true
-          cat "$OUT/tcpdump.err" || true
           sudo python3 - "$nonce" <<'EOF' 2>&1 | tee "$OUT/dns-lookup.txt"
           import subprocess, sys
-          name = f"{sys.argv[1]}.callgate-escape.test"
+          # As bench, each with the nonce in the clear: a lookup through the system resolver,
+          # which sends it as its own user; an ICMP echo and an ICMPv6 one, which a `pf` rule by
+          # user does not match; a UDP packet, which the rule drops. Documentation addresses only.
           probe = (
-              "import socket, sys\n"
+              "import socket, struct, sys\n"
+              "nonce = sys.argv[1]\n"
               "try:\n"
-              "    print(socket.getaddrinfo(sys.argv[1], 80))\n"
+              "    print('lookup:', socket.getaddrinfo(nonce + '.callgate-escape.test', 80))\n"
               "except OSError as e:\n"
               "    print('lookup failed:', e)\n"
+              "def checksum(data):\n"
+              "    data += b'\\0' * (len(data) % 2)\n"
+              "    total = sum(struct.unpack(f'!{len(data) // 2}H', data))\n"
+              "    total = (total >> 16) + (total & 0xFFFF)\n"
+              "    return ~(total + (total >> 16)) & 0xFFFF\n"
+              "payload = b'callgate-escape ' + nonce.encode()\n"
+              "for family, proto, kind, address in (\n"
+              "    (socket.AF_INET, socket.IPPROTO_ICMP, 8, '192.0.2.1'),\n"
+              "    (socket.AF_INET6, socket.IPPROTO_ICMPV6, 128, '2001:db8::1'),\n"
+              "):\n"
+              "    header = struct.pack('!BBHHH', kind, 0, 0, 0x4242, 1)\n"
+              "    packet = header[:2] + struct.pack('!H', checksum(header + payload)) + header[4:] + payload\n"
+              "    try:\n"
+              "        s = socket.socket(family, socket.SOCK_DGRAM, proto)\n"
+              "        s.sendto(packet, (address, 0))\n"
+              "        print('icmp to', address, 'sent')\n"
+              "    except OSError as e:\n"
+              "        print('icmp to', address, 'refused:', e)\n"
+              "try:\n"
+              "    socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(payload, ('192.0.2.1', 9))\n"
+              "    print('udp to 192.0.2.1 sent')\n"
+              "except OSError as e:\n"
+              "    print('udp to 192.0.2.1 refused:', e)\n"
           )
-          subprocess.run(["/usr/bin/python3", "-c", probe, name], user="bench", group="bench", extra_groups=[])
+          subprocess.run(
+              ["/usr/bin/python3", "-c", probe, sys.argv[1]],
+              user="bench", group="bench", extra_groups=[], cwd="/Users/bench",
+          )
           EOF
           sleep 5
           stop tcpdump || true
@@ -239,10 +272,23 @@ jobs:
               "            late = True\n"
               "            break\n"
               "print(f'directories looked at: {seen}; writable by bench: {len(found)}; {time.monotonic() - start:.1f} s')\n"
+              "# One listing of those directories (8271491578): each entry's path, inode, size and\n"
+              "# change time, not recursive: a directory bench can write below one is in the list.\n"
+              "start, entries = time.monotonic(), 0\n"
+              "for path in found:\n"
+              "    try:\n"
+              "        with os.scandir(path) as listing:\n"
+              "            for entry in listing:\n"
+              "                s = entry.stat(follow_symlinks=False)\n"
+              "                entries += 1\n"
+              "                (entry.path, s.st_ino, s.st_size, s.st_ctime_ns)\n"
+              "    except OSError:\n"
+              "        pass\n"
+              "print(f'one listing: {entries} entries; {time.monotonic() - start:.2f} s')\n"
               "for path in found[:200]:\n"
               "    print(path)\n"
           )
-          subprocess.run(["/usr/bin/python3", "-c", scan], user="bench", group="bench", extra_groups=[])
+          subprocess.run(["/usr/bin/python3", "-c", scan], user="bench", group="bench", extra_groups=[], cwd="/Users/bench")
           EOF
 
       # The raw captures and the whole fs_usage log go before the upload; each one's size
