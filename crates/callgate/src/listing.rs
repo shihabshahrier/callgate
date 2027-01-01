@@ -277,7 +277,10 @@ fn usable_at(
 /// What a listing task of [`Listings::listed_as`] got for its server.
 enum Got {
     /// A listing kept for the principal while the task waited for the
-    /// server's guard (CON-001), which a request may use.
+    /// server's guard (CON-001): a request's task takes it when
+    /// [`usable_at`] says it may serve it; the load's task takes it while the
+    /// server's listing epoch is the one it was taken at, whatever its
+    /// `ttlMs`, and gives it no use (#848).
     Kept(Kept),
     /// A listing it took itself.
     Listed(Result<callgate_mcp::Listed, DispatchError>),
