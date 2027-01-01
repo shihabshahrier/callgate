@@ -762,6 +762,10 @@ fn serve(
                 // builds): a panic on the main thread while `serve` serves
                 // (#385).
                 callgate::secrets::test_panic_serving().await;
+                // The test hook `CALLGATE_TEST_WRITE_RACE` (test-hooks
+                // builds, #853): writes that fail at the same moment, from
+                // threads of their own.
+                output::race(callgate::test_write_race().await);
                 match first_end.as_mut() {
                     Some(first) => tokio::select! {
                         _ = signals.wait() => {}

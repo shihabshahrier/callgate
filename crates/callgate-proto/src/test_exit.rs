@@ -16,6 +16,14 @@
 //! - **An exit held after its kill** (`CALLGATE_TEST_EXIT_HOLD_MS=<ms>`):
 //!   the exit waits that long after its kill, before the process ends, so
 //!   what the rest of the process does meanwhile shows.
+//! - **A write race** (#853, `CALLGATE_TEST_WRITE_RACE=<streams>`, used by
+//!   `callgate-cli`): `serve` writes to each stream named (`stdout` or
+//!   `stderr`, comma-separated) from a thread of its own, all at the same
+//!   moment. The record has `failed <stream>` when a failed write enters
+//!   its exit, `stop servers` when that exit's stop of the servers begins,
+//!   and `write returned <stream> <n>` when racing write `n` returned. The
+//!   first entrant of the exit waits, at most 2 s, until another racing
+//!   write has returned or entered the exit too ([`wait_for_lines`]).
 
 use std::io::Write as _;
 use std::time::{Duration, Instant};
@@ -64,6 +72,22 @@ pub fn hold_before_entry(who: &str, pid: Option<u32>) {
         let text = std::fs::read_to_string(&path).unwrap_or_default();
         if text.lines().any(|line| line == "exit") {
             std::thread::sleep(Duration::from_millis(20));
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Waits until the record holds at least `count` lines that `counted`
+/// counts, at most `limit` (#853). Returns at once when there is no record.
+pub fn wait_for_lines(counted: impl Fn(&str) -> bool, count: usize, limit: Duration) {
+    let Some(path) = std::env::var_os(RECORD) else {
+        return;
+    };
+    let began = Instant::now();
+    while began.elapsed() < limit {
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        if text.lines().filter(|line| counted(line)).count() >= count {
             return;
         }
         std::thread::sleep(Duration::from_millis(1));

@@ -1642,3 +1642,389 @@ async fn dx_001_850_a_worker_spawned_and_not_yet_entered_is_read_by_a_panics_kil
         ended.stderr()
     );
 }
+
+// --- a write that fails while a server is reaped (#853) --------------------
+
+/// The most a failed write's exit may take in #853's rows a to c: from the
+/// test's go, which the failed write follows by 100 ms, to `serve`'s end.
+/// The fix names its own bound (rule 3 of #853); this row's is that bound
+/// with room for a loaded runner, and changes with it in a commit of its
+/// own if the named bound is larger.
+const CLOSED_OUTPUT_BOUND: Duration = Duration::from_secs(10);
+
+/// The stand-in of #853's rows a to c: a shell that waits for the testkit
+/// server `svc` (`"$@"`) rather than becoming it, so the stop's signal ends
+/// the shell and its reap is logged at `info`. It writes its pid to
+/// `svc.pids`. With `[servers] load = "first_use"` no load starts it: the
+/// first request that needs it does, and once that request has its answer
+/// the server is idle, so it is the stop's own thread that reaps it (a
+/// start that fails is reaped where its connection is dropped).
+fn waiting_for_the_mock(dir: &Path) -> (StdioMock, String) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let svc = server();
+    let script = dir.join("waiting.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho $$ >> '{dir}/svc.pids'\n\"$@\"\n",
+            dir = dir.display()
+        ),
+    )
+    .expect("write the stand-in");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let args: Vec<String> = std::iter::once(svc.program().display().to_string())
+        .chain(svc.args().iter().cloned())
+        .collect();
+    let table = format!(
+        "[server.svc]\ncommand = {:?}\nargs = {args:?}\n\n{PING_ALLOWED}\n[servers]\nload = \"first_use\"\n",
+        script.display().to_string()
+    );
+    (svc, table)
+}
+
+/// Kills every group of the stand-in's starts (they lead their groups).
+fn kill_starts(dir: &Path) {
+    for pid in starts(dir) {
+        let _ = std::process::Command::new("kill")
+            .args(["-s", "KILL", "--", &format!("-{pid}")])
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// What `serve` did in #853's rows: its status, how long it took from the
+/// test's go (the failed write follows it by 100 ms) to its end, what it
+/// wrote to stderr when that was open, and the processes of the stand-in's
+/// groups still running 2 s after it ended.
+struct WriteFailed {
+    status: std::process::ExitStatus,
+    took: Duration,
+    stderr: String,
+    left: Vec<u32>,
+}
+
+/// Waits for `child`, `serve`, to end after the test's go, at most 90 s (a
+/// hang bound), and collects what is left 2 s after, which it kills.
+async fn ended_after_the_go(
+    child: &mut tokio::process::Child,
+    dir: &Path,
+    stderr: Option<tokio::task::JoinHandle<String>>,
+) -> WriteFailed {
+    std::fs::write(dir.join("go"), b"").expect("the go");
+    let began = Instant::now();
+    let Ok(status) = tokio::time::timeout(Duration::from_secs(90), child.wait()).await else {
+        let _ = child.start_kill();
+        kill_starts(dir);
+        panic!(
+            "serve did not end within 90 s (a hang bound; #853's when the record has no `exit` line): {:#?}",
+            exit_record(dir)
+        );
+    };
+    let took = began.elapsed();
+    let status = status.expect("wait");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let left = in_groups(&starts(dir));
+    kill_starts(dir);
+    let stderr = match stderr {
+        Some(reading) => tokio::time::timeout(Duration::from_secs(5), reading)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default(),
+        None => String::new(),
+    };
+    WriteFailed {
+        status,
+        took,
+        stderr,
+        left,
+    }
+}
+
+#[rstest::rstest]
+#[case::default_level(None)]
+#[case::debug_level(Some("debug"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dx_001_853_a_closed_stderr_ends_serve_while_a_server_a_request_started_is_reaped(
+    #[case] level: Option<&str>,
+) {
+    // Rows a and b of #853: `serve`'s stderr is closed. A request starts
+    // the stand-in and has its answer, so the server is idle. Then
+    // `serve`'s early end writes its line to stderr, the write fails, and
+    // its exit stops the servers: the stop's thread kills and reaps the
+    // stand-in and logs the reap at `info`. On `main` the failed write
+    // holds the stderr lock while that thread is joined, and the log line
+    // waits for the lock, so `serve` never ends. By the rule of #853,
+    // `serve` ends within the bound with 141, and no process of the
+    // stand-in is left. Row a runs at the default level; row b at `debug`,
+    // where more of the stop is logged.
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+    let dir = tempfile::tempdir().expect("dir");
+    let (_svc, table) = waiting_for_the_mock(dir.path());
+    keyed_passthrough(dir.path(), &table);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+    command.args(["serve", "--stdio"]);
+    serve(&mut command, dir.path());
+    command
+        .envs(KEYS)
+        .env("CALLGATE_TEST_EXIT_RECORD", dir.path().join(EXIT_RECORD))
+        .env("CALLGATE_TEST_PANIC_AFTER", dir.path().join("go"))
+        .env("CALLGATE_TEST_STORE", "panic:sweep-loop");
+    if let Some(level) = level {
+        command.env("CALLGATE_LOG", level);
+    }
+    let (reader, writer) = std::io::pipe().expect("a pipe");
+    drop(reader);
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(writer))
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start serve");
+    let mut stdin = child.stdin.take().expect("stdin");
+    for message in calling("svc__ping", json!({})) {
+        stdin
+            .write_all(format!("{message}\n").as_bytes())
+            .await
+            .expect("write a message");
+    }
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().expect("stdout")).lines();
+    let answer = tokio::time::timeout(Duration::from_secs(30), async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            if serde_json::from_str::<Value>(&line).is_ok_and(|message| message["id"] == 2) {
+                return Some(line);
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some(answer) = answer else {
+        let _ = child.start_kill();
+        kill_starts(dir.path());
+        panic!("the call had no answer: {:#?}", exit_record(dir.path()));
+    };
+    assert!(
+        !answer.contains("\"isError\":true"),
+        "the call failed: {answer}"
+    );
+    let ended = ended_after_the_go(&mut child, dir.path(), None).await;
+    drop((stdin, lines));
+    let record = exit_record(dir.path());
+    assert!(
+        record.iter().any(|line| line == "failed stderr"),
+        "the exit was not the failed write's: {record:#?}"
+    );
+    assert_eq!(ended.status.code(), Some(141), "{record:#?}");
+    assert!(
+        ended.took < CLOSED_OUTPUT_BOUND,
+        "serve ended {:?} after the go, past {CLOSED_OUTPUT_BOUND:?}: {record:#?}",
+        ended.took
+    );
+    assert!(
+        ended.left.is_empty(),
+        "still running 2 s after serve ended: {:?} (the stand-in's starts: {:?})\n{record:#?}",
+        ended.left,
+        starts(dir.path())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dx_001_853_a_closed_stdout_ends_serve_while_a_server_a_request_started_is_reaped() {
+    // Row c of #853: `output::stdout` has the shape of `output::stderr`: a
+    // failed write holds the stdout lock while its exit stops the servers.
+    // A log line goes to stderr and does not need that lock, so no hang is
+    // expected. Only `serve` logs, and in `serve --stdio` stdout is the
+    // client's stream, written by rmcp and not through `output`; so this
+    // is `serve --http`, whose stdout has its listening line through
+    // `output`, and the stdout is closed once that line is read. A request
+    // over HTTP starts the stand-in and has its answer; then a write to
+    // stdout (the write race of `callgate_proto::test_exit`, one stream)
+    // fails, and its exit stops the servers, whose stop logs the stand-in's
+    // reap at `info` on stderr, which is read. `serve` ends within the
+    // bound with 141, the reap's line on stderr, and nothing of the
+    // stand-in left.
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
+
+    let dir = tempfile::tempdir().expect("dir");
+    let (_svc, table) = waiting_for_the_mock(dir.path());
+    keyed_passthrough(dir.path(), &table);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+    command.args(["serve", "--http", "127.0.0.1:0"]);
+    serve(&mut command, dir.path());
+    command
+        .envs(KEYS)
+        .env("CALLGATE_TEST_EXIT_RECORD", dir.path().join(EXIT_RECORD))
+        .env("CALLGATE_TEST_PANIC_AFTER", dir.path().join("go"))
+        .env("CALLGATE_TEST_WRITE_RACE", "stdout");
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start serve");
+    let mut stderr = child.stderr.take().expect("stderr");
+    let reading = tokio::spawn(async move {
+        let mut text = String::new();
+        let _ = stderr.read_to_string(&mut text).await;
+        text
+    });
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().expect("stdout")).lines();
+    let line = tokio::time::timeout(Duration::from_secs(30), lines.next_line())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+        .unwrap_or_default();
+    let Some(url) = line.strip_prefix("listening ").map(str::to_owned) else {
+        let _ = child.start_kill();
+        panic!("serve --http printed no listening line: {line:?}");
+    };
+    // The stdout's reader goes: from now on a write to it fails.
+    drop(lines);
+    let client = tokio::time::timeout(
+        Duration::from_secs(30),
+        callgate_testkit::connect_http(&url, callgate_testkit::Revision::V2025_11_25),
+    )
+    .await
+    .expect("connect in time")
+    .expect("connect over HTTP");
+    let answer = tokio::time::timeout(
+        Duration::from_secs(30),
+        client.call_tool(rmcp::model::CallToolRequestParams::new(
+            "svc__ping".to_owned(),
+        )),
+    )
+    .await
+    .expect("an answer in time")
+    .expect("an answer");
+    assert_ne!(answer.is_error, Some(true), "the call failed: {answer:?}");
+    let ended = ended_after_the_go(&mut child, dir.path(), Some(reading)).await;
+    drop(client);
+    let record = exit_record(dir.path());
+    assert!(
+        record.iter().any(|line| line == "failed stdout"),
+        "the exit was not the failed write's: {record:#?}\n{}",
+        ended.stderr
+    );
+    assert_eq!(
+        ended.status.code(),
+        Some(141),
+        "{record:#?}\n{}",
+        ended.stderr
+    );
+    assert!(
+        ended.took < CLOSED_OUTPUT_BOUND,
+        "serve ended {:?} after the go, past {CLOSED_OUTPUT_BOUND:?}: {record:#?}",
+        ended.took
+    );
+    assert!(
+        ended.stderr.contains("the server's process was reaped"),
+        "no log line of the stand-in's reap on stderr during the stop: {}",
+        ended.stderr
+    );
+    assert!(
+        ended.left.is_empty(),
+        "still running 2 s after serve ended: {:?}\n{record:#?}",
+        ended.left
+    );
+}
+
+#[rstest::rstest]
+#[case::one_stream(&["stderr", "stderr"])]
+#[case::both_streams(&["stdout", "stderr"])]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dx_001_853_writes_that_fail_at_the_same_moment_end_serve_once(#[case] streams: &[&str]) {
+    // Row d of #853: two threads write at the same moment to closed streams
+    // (the write race of `callgate_proto::test_exit`, test-hooks builds),
+    // once the load's start of the stand-in runs. The first failed write to
+    // enter the exit waits, at most 2 s, until the other write has returned
+    // or entered the exit too. By rule 2 of #853 the exit is decided once:
+    // the other write returns, writing nothing, with no second exit and no
+    // wait for the first; `serve` stops its servers once, kills what is
+    // registered once, and ends with 141. On `main`, one stream: the other
+    // write waits for good on the lock the exit holds. Both streams: the
+    // other write enters an exit of its own, and the servers' stop begins
+    // twice.
+    let dir = tempfile::tempdir().expect("dir");
+    keyed_passthrough(dir.path(), &never_answering(dir.path()));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+    command.args(["serve", "--stdio"]);
+    serve(&mut command, dir.path());
+    command
+        .envs(KEYS)
+        .env("CALLGATE_TEST_EXIT_RECORD", dir.path().join(EXIT_RECORD))
+        .env("CALLGATE_TEST_WRITE_RACE", streams.join(","))
+        .env("CALLGATE_TEST_PANIC_AFTER", dir.path().join("svc.started"));
+    let closed = || {
+        let (reader, writer) = std::io::pipe().expect("a pipe");
+        drop(reader);
+        Stdio::from(writer)
+    };
+    command
+        .stdin(Stdio::piped())
+        .stdout(if streams.contains(&"stdout") {
+            closed()
+        } else {
+            Stdio::null()
+        })
+        .stderr(closed())
+        .kill_on_drop(true);
+    let mut child = command.spawn().expect("start serve");
+    // The client sends nothing and keeps its side open, so `serve` writes
+    // nothing to stdout but the race's line.
+    let stdin = child.stdin.take().expect("stdin");
+    let status = tokio::time::timeout(Duration::from_secs(90), child.wait()).await;
+    let record = exit_record(dir.path());
+    let Ok(status) = status else {
+        let _ = child.start_kill();
+        for pid in starts(dir.path()) {
+            let _ = std::process::Command::new("kill")
+                .args(["-s", "KILL", "--", &format!("-{pid}")])
+                .stderr(Stdio::null())
+                .status();
+        }
+        panic!("serve did not end within 90 s (a hang bound): {record:#?}");
+    };
+    drop(stdin);
+    let status = status.expect("wait");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let left = in_groups(&starts(dir.path()));
+    for pid in starts(dir.path()) {
+        let _ = std::process::Command::new("kill")
+            .args(["-s", "KILL", "--", &format!("-{pid}")])
+            .stderr(Stdio::null())
+            .status();
+    }
+    let count = |prefix: &str| {
+        record
+            .iter()
+            .filter(|line| line.starts_with(prefix))
+            .count()
+    };
+    assert_eq!(status.code(), Some(141), "{record:#?}");
+    assert_eq!(
+        count("stop servers"),
+        1,
+        "the servers' stop began more than once, or not at all: {record:#?}"
+    );
+    assert_eq!(
+        count("exit"),
+        1,
+        "the kill of what is registered began more than once, or not at all: {record:#?}"
+    );
+    assert_eq!(
+        count("write returned "),
+        streams.len() - 1,
+        "a write after the first failed one waited for the exit, or entered one of its own: {record:#?}"
+    );
+    assert!(
+        left.is_empty(),
+        "still running 2 s after serve ended: {left:?}\n{record:#?}"
+    );
+}

@@ -71,6 +71,50 @@ pub fn kill_children() {
     #[cfg(feature = "test-hooks")]
     callgate_proto::test_exit::hold_after_kill();
 }
+
+/// A line in the record of the exits with no stop (#853; test-hooks builds,
+/// `callgate_proto::test_exit`). Elsewhere it does nothing.
+pub fn test_exit_record(line: &str) {
+    #[cfg(feature = "test-hooks")]
+    callgate_proto::test_exit::record(line);
+    #[cfg(not(feature = "test-hooks"))]
+    let _ = line;
+}
+
+/// The test hook `CALLGATE_TEST_WRITE_RACE=<streams>` (#853; test-hooks
+/// builds): the streams, `stdout` or `stderr`, comma-separated, that
+/// `serve` writes to at the same moment from a thread each, once
+/// `CALLGATE_TEST_PANIC_AFTER`'s file exists. Empty, at once, when the
+/// variable is not set, and in other builds.
+pub async fn test_write_race() -> Vec<String> {
+    #[cfg(feature = "test-hooks")]
+    if let Ok(streams) = std::env::var("CALLGATE_TEST_WRITE_RACE") {
+        redaction::test_panic_after().await;
+        return streams.split(',').map(str::to_owned).collect();
+    }
+    Vec::new()
+}
+
+/// A write to `stream` failed and enters its exit (#853; test-hooks
+/// builds): the record has `failed <stream>`. In a write race, the first
+/// entrant waits, at most 2 s, until another racing write has returned or
+/// entered the exit too, so the order "one write fails and its exit is
+/// under way, then another fails" is forced. Elsewhere it does nothing.
+pub fn test_failed_write(stream: &str) {
+    #[cfg(feature = "test-hooks")]
+    {
+        callgate_proto::test_exit::record(&format!("failed {stream}"));
+        if std::env::var_os("CALLGATE_TEST_WRITE_RACE").is_some() {
+            callgate_proto::test_exit::wait_for_lines(
+                |line| line.starts_with("failed ") || line.starts_with("write returned "),
+                2,
+                std::time::Duration::from_secs(2),
+            );
+        }
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    let _ = stream;
+}
 // TRU-003's fuzz target `meta_tool_arguments` parses as code mode does.
 #[doc(hidden)]
 pub use approvals::{
