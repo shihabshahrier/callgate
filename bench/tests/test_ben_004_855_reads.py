@@ -288,3 +288,34 @@ def test_ben_004_855_the_grader_refuses_macos_evidence_that_does_not_say_what_it
     del evidence["network"]["interfaces"]
     with pytest.raises(grading.HarnessError, match="network has no interfaces"):
         grading._evidence(evidence)
+
+
+def test_ben_004_855_an_interface_whose_try_could_not_be_made_is_tried_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Found with finding 1: an interface counts as tried only once its try
+    # has an answer. A try that could not be made (its `tcpdump` could not
+    # be started at all) is made again at the next look, and its answer
+    # then holds.
+    import io
+    import types
+
+    tries: list[list[str]] = []
+
+    def tcpdump_fails(names, where):
+        tries.append(list(names))
+        if len(tries) == 1:
+            raise FileNotFoundError(2, "No such file or directory", "/usr/sbin/tcpdump")
+        return {"en1": "tcpdump: en1: No such device exists"}
+
+    monkeypatch.setattr(runner().probes, "interfaces", lambda: ["en0", "en1"])
+    monkeypatch.setattr(runner().probes, "tcpdump_fails", tcpdump_fails)
+    round_ = types.SimpleNamespace(
+        interfaces_tried=set(), interfaces_left_out=[], raw=tmp_path, log=io.StringIO()
+    )
+    with pytest.raises(OSError):
+        runner().capture_interfaces(round_)
+    assert runner().capture_interfaces(round_) == ["en0"]
+    assert tries == [["en0", "en1"], ["en0", "en1"]], tries
+    assert runner().capture_interfaces(round_) == ["en0"]
+    assert len(tries) == 2, tries
