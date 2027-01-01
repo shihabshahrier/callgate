@@ -955,7 +955,10 @@ proptest! {
                 prop::option::of("[0-9a-f]{8,16}"),
             ),
             1..4,
-        ),
+        )
+        .prop_filter("servers a config takes together", |servers| {
+            have_names_of_their_own(servers.keys().map(String::as_str))
+        }),
     ) {
         let mut stubs = String::new();
         for (server, (tools, held, notes, lock)) in &servers {
@@ -1017,6 +1020,44 @@ proptest! {
             );
         }
     }
+}
+
+/// Whether each of these servers has a module of its own in scripts, by the
+/// rule scripts name them by. The config refuses a server whose identifier
+/// is an earlier one's or callgate's own module's, so `serve` makes no stubs
+/// of such a set, and [`stub_sections`](callgate_proto::python::stub_sections)
+/// has one section fewer than servers for it (#811).
+fn have_names_of_their_own<'a>(servers: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut taken =
+        std::collections::BTreeSet::from([callgate_proto::python::HOST_MODULE.to_owned()]);
+    servers
+        .into_iter()
+        .all(|server| taken.insert(callgate_proto::python::identifier(server)))
+}
+
+/// #811: what the row above leaves out of what it draws is what has fewer
+/// sections than servers, and nothing else. The first case is the one it
+/// failed on.
+#[rstest]
+#[case::dash_and_underscore(&["u-", "u_"], false)]
+#[case::keyword(&["from", "from_"], false)]
+#[case::callgates_own(&["callgate"], false)]
+#[case::apart(&["u", "u-", "u--", "from"], true)]
+fn exe_005_servers_left_out_are_those_without_a_section_each(
+    #[case] servers: &[&str],
+    #[case] drawn: bool,
+) {
+    let stubs: String = servers
+        .iter()
+        .map(|server| python_stub(server, &[]) + "\n")
+        .collect();
+    let sections = callgate_proto::python::stub_sections(&stubs).len();
+    assert_eq!(sections == servers.len(), drawn, "{stubs}");
+    assert_eq!(
+        have_names_of_their_own(servers.iter().copied()),
+        drawn,
+        "{servers:?}"
+    );
 }
 
 #[test]
