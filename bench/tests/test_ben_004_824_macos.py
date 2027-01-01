@@ -1550,10 +1550,11 @@ def test_ben_004_824_the_after_listing_asks_only_what_changed_and_places_each_ch
 
 
 def test_ben_004_824_the_round_starts_only_when_the_kernel_answers_its_controls_as_known(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import types
 
+    monkeypatch.setattr(runner(), "CONTROLS_PARENT", tmp_path)
     controls = [("sticky", ("/c/s/f", "_DELETE_OK"), ("/c/o/f", "_DELETE_OK"))]
     monkeypatch.setattr(runner(), "make_controls", lambda where, user: controls)
     monkeypatch.setattr(runner(), "remove_controls", lambda where: None)
