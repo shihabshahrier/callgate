@@ -764,8 +764,8 @@ jobs:
     name: build (macos-15)
     runs-on: macos-15
     # 45 minutes. In the one job (run 53070869938) the build took about 10
-    # minutes and the two compile-fail tests 4; the script tests and the
-    # keychain step took under a minute together.
+    # minutes and the three compile-fail tests 4 (160, 78 and 1 s); the
+    # script tests and the keychain step took under a minute together.
     timeout-minutes: 45
     permissions:
       contents: read
