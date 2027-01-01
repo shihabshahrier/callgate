@@ -5,14 +5,14 @@
 //! `serve` runs with a lower count (`CALLGATE_TEST_CHECK_UNITS`, test-hooks
 //! builds), still past the check's second, so a check here waits for its
 //! session's turn as a dear one does. The two texts of each row, a byte apart,
-//! are found by asking `serve`: the longest that is made, and the next. The
-//! rows for a resumed run and for a read after an approval are in
+//! are found from that count, with the paths `serve` protects. The rows for a resumed run and for a read after an approval are in
 //! `durable_resume` and in `callgate`'s own tests.
 
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
+use callgate_gate::protected::{SECOND_COUNT, Units};
 use callgate_testkit::stdio::{Scenario, StdioMock};
 use callgate_testkit::{Client, Revision};
 use rmcp::RoleClient;
@@ -31,8 +31,9 @@ const RESULT_KEY: &str = "cmVzdWx0LWtleS1hcHAtMDA1LXRlc3RzLTMyLWJ5dGU=";
 const RESUME_KEY: &str = "cmVzdW1lLWtleS1hcHAtMDA1LXRlc3RzLTMyLWJ5dGU=";
 
 /// The count of these rows, in the check's units: past its second count,
-/// 2,500,000.
-pub const COUNT: &str = "3000000";
+/// 2,500,000, so a check refused at it has had its session's turn.
+pub const COUNT: u64 = 3_000_000;
+const _: () = assert!(COUNT > SECOND_COUNT);
 
 /// What the texts repeat. It names no protected path, and no character in it
 /// is escaped in a Python literal.
@@ -55,17 +56,58 @@ pub fn made_pad(len: usize) -> String {
     format!("{PIECE:?} * {whole} * n + {PIECE:?}[:{rest}]")
 }
 
-/// The longest text `made` says is made, and the next, which is not.
-pub async fn a_byte_apart(made: impl AsyncFn(usize) -> bool) -> (usize, usize) {
+/// The paths a `serve` protects whose home and working directory are `dir`,
+/// with its journal there, and its secrets file in `secrets`.
+fn protected(dir: &Path, secrets: Option<&str>) -> callgate_gate::ProtectedPaths {
+    let state = callgate::config::user_data_dir(&|name| match name {
+        "HOME" => Some(dir.into()),
+        "XDG_DATA_HOME" => Some(dir.join(".local/share").into()),
+        _ => None,
+    })
+    .map(|data| data.join("callgate"))
+    .expect("the state directory");
+    let mut files: Vec<_> = [
+        "callgate.toml",
+        "callgate.lock",
+        "journal.db",
+        "journal.db-wal",
+        "journal.db-shm",
+        "journal.db-journal",
+    ]
+    .iter()
+    .copied()
+    .chain(secrets)
+    .map(|name| dir.join(name))
+    .collect();
+    files.extend(["keychain-names", "init-undo.json"].map(|name| state.join(name)));
+    callgate::protected::Protected {
+        files,
+        dirs: vec![state],
+        shared: Vec::new(),
+    }
+    .gate_paths(dir, Some(dir.to_path_buf()))
+}
+
+/// The longest text whose check, as the one argument `pad`, ends at
+/// [`COUNT`] units, and the next: found from the count, with the paths
+/// `serve` protects ([`protected`]). A row that makes the one and is refused
+/// the other holds that `serve`'s edge is there.
+pub fn a_byte_apart(dir: &Path, secrets: Option<&str>) -> (usize, usize) {
+    let paths = protected(dir, secrets);
+    let past = |len: usize| {
+        let units = Units::up_to(u64::MAX);
+        let named = paths.named_within(&json!({"pad": pad(len)}), &units);
+        assert_eq!(named, Some(false), "the text names a protected path");
+        units.done() > COUNT
+    };
     let (mut under, mut over) = (1, 1 << 20);
-    assert!(made(under).await, "a call with one byte is refused");
-    assert!(!made(over).await, "a call with 1 MiB is made");
+    assert!(!past(under) && past(over), "1 byte and 1 MiB");
     while over - under > 1 {
         let middle = usize::midpoint(under, over);
-        if made(middle).await {
-            under = middle;
-        } else {
+        if past(middle) {
             over = middle;
+        } else {
+            under = middle;
         }
     }
     (under, over)
@@ -139,7 +181,7 @@ impl Setup {
             .env("TMPDIR", dir)
             .env("XDG_CONFIG_HOME", dir.join(".config"))
             .env("XDG_DATA_HOME", dir.join(".local/share"))
-            .env("CALLGATE_TEST_CHECK_UNITS", COUNT)
+            .env("CALLGATE_TEST_CHECK_UNITS", COUNT.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -256,7 +298,7 @@ fn words(tool: &str) -> String {
 }
 
 /// Its reason, as the journal has it too.
-const REASON: &str = "callgate reads every argument for the paths it protects, and reading these \
+pub const REASON: &str = "callgate reads every argument for the paths it protects, and reading these \
                       costs more than one call may.";
 
 #[rstest::rstest]
@@ -272,11 +314,9 @@ async fn gat_002_846_a_call_past_the_third_count_is_refused(#[case] how: &str) {
     } else {
         "code"
     };
-    let direct = if how == "script" { "call_tool" } else { how };
     let setup = Setup::new(mode, "allow", false);
     let (child, client) = setup.serve().await;
-    let (under, over) =
-        a_byte_apart(async |len| said(&put(&client, direct, len).await) == "kept").await;
+    let (under, over) = a_byte_apart(setup.path(), Some("secrets.toml"));
 
     let before = setup.sent().len();
     let refused = said(&put(&client, how, over).await);
@@ -313,11 +353,12 @@ async fn gat_002_846_a_call_past_the_third_count_is_refused(#[case] how: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gat_002_846_a_site_past_the_third_count_refuses_its_script_at_the_preview() {
     // Acceptance 3: the plan's preview shows the refusal for that site, and
-    // no worker runs the script. The record of the site has the code.
+    // no worker runs the script. The record of the site has the code, which
+    // is the whole of its cause there (#510): no rule is in it. The reason is
+    // in the answer.
     let setup = Setup::new("code", "allow", true);
     let (child, client) = setup.serve().await;
-    let (under, over) =
-        a_byte_apart(async |len| said(&put(&client, "call_tool", len).await) == "kept").await;
+    let (under, over) = a_byte_apart(setup.path(), Some("secrets.toml"));
     let script =
         |len: usize| json!({"code": format!("print('on')\nprint(svc.put(pad={:?}))\n", pad(len))});
     let before = setup.sent().len();
@@ -331,6 +372,7 @@ async fn gat_002_846_a_site_past_the_third_count_refuses_its_script_at_the_previ
     assert_eq!(error["details"]["line"], 2, "{error}");
     assert_eq!(error["details"]["tool"], "svc.put", "{error}");
     assert!(text.contains("The script was not run"), "{text}");
+    assert!(text.contains(REASON), "{text}");
     assert!(text.contains("smaller parts"), "{text}");
     assert!(
         !text.contains("protects.") && !text.contains(PIECE.trim()),
@@ -341,8 +383,11 @@ async fn gat_002_846_a_site_past_the_third_count_refuses_its_script_at_the_previ
     let sites = setup
         .records(callgate_journal::EntryKind::SiteRefused)
         .await;
-    let codes: Vec<&Value> = sites.iter().map(|site| &site["code"]).collect();
-    assert_eq!(codes, [CODE], "the sites refused");
+    assert_eq!(sites.len(), 1, "the sites refused: {sites:?}");
+    assert_eq!(sites[0]["verdict"], "deny", "{}", sites[0]);
+    assert_eq!(sites[0]["code"], CODE, "{}", sites[0]);
+    assert_eq!(sites[0]["rules"], json!([]), "{}", sites[0]);
+    assert_eq!(sites[0]["rule"], Value::Null, "{}", sites[0]);
     let run_id = error["details"]["run_id"].as_str().expect("a run id");
     let shown = setup.callgate(&["runs", "show", run_id]);
     assert!(

@@ -95,6 +95,9 @@ enum Size {
     Quick,
     /// Over the second count, and held at the door after it.
     Long,
+    /// The same, and it gives no answer at its end, as a check that reached
+    /// the third count (#846).
+    Dear,
 }
 
 struct Made {
@@ -110,14 +113,14 @@ impl PathCheck for Made {
         self.floor.work(self.name.clone(), self.size == Size::Short);
         self.gone
             .store(ended.load(Ordering::SeqCst), Ordering::SeqCst);
-        (self.size != Size::Long).then_some(false)
+        matches!(self.size, Size::Short | Size::Quick).then_some(false)
     }
 
     fn to_its_end(&self, ended: &AtomicBool) -> Option<bool> {
         self.floor.work(format!("{} to its end", self.name), true);
         self.gone
             .store(ended.load(Ordering::SeqCst), Ordering::SeqCst);
-        Some(false)
+        (self.size != Size::Dear).then_some(false)
     }
 }
 
@@ -433,4 +436,33 @@ async fn gat_002_815_no_asker_is_kept_after_its_checks() {
     floor.open();
     assert_eq!(calls.all().await, [Some(false)]);
     assert_eq!(offload.askers(), 0);
+}
+
+/// #846: a check that gives no answer at its end, as one that reached the
+/// third count, gives back all it held, as an answered one does: no asker is
+/// kept, and every slot and every place for a long check can be taken at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gat_002_846_a_check_with_no_answer_at_its_end_gives_back_all_it_held() {
+    for slots in [1, 2, 4] {
+        let (floor, offload) = (Floor::room(), CheckSlots::new(slots));
+        let long_places = offload.long.available_permits();
+        let mut calls = Waiting::default();
+        calls.call(&offload, "a", made(&floor, "dear", Size::Dear));
+        calls.until(&floor, |started| long(started) == 1).await;
+        assert_eq!(offload.askers(), 1, "{slots} slots: it holds its turn");
+        assert_eq!(
+            offload.slots.available_permits(),
+            slots - 1,
+            "{slots} slots"
+        );
+        floor.open();
+        assert_eq!(calls.all().await, [None], "{slots} slots");
+        assert_eq!(offload.askers(), 0, "{slots} slots: an asker is kept");
+        assert_eq!(offload.slots.available_permits(), slots, "a slot is kept");
+        assert_eq!(
+            offload.long.available_permits(),
+            long_places,
+            "{slots} slots: a long check's place is kept"
+        );
+    }
 }

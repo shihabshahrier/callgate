@@ -9674,12 +9674,13 @@ mod tests {
             let last = decisions.last().expect("a decision");
             let ready = matches!(resolved, Resolved::Ready(_));
             assert_eq!(ready, !refused, "{len} bytes: {decisions:#?}");
-            let wanted = if refused {
-                json!("arguments_too_costly")
+            if refused {
+                assert_eq!(last["verdict"], "deny", "{len} bytes: {last}");
+                assert_eq!(last["code"], "arguments_too_costly", "{last}");
+                assert_eq!(last["reason"], PathsRefusal::TooCostly.reason(), "{last}");
             } else {
-                Value::Null
-            };
-            assert_eq!(last["code"], wanted, "{len} bytes: {decisions:#?}");
+                assert_eq!(last["code"], Value::Null, "{len} bytes: {last}");
+            }
         }
     }
 
