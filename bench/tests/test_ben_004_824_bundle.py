@@ -26,7 +26,8 @@ The design is 8271245465 on #824, as ruled in 8271289816:
   pass has them refused (ruling (b)). The other records are held to the list,
   field by field.
 - The scan takes the harness's own places inside its container or VM from a
-  closed list: the two homes of ``bench`` as the only prefixes, exact paths
+  closed list: the two homes of ``bench``, each itself or anything under it,
+  as the only prefixes, exact paths
   otherwise, and the one address a case reaches for (ruling (c)). A path one
   character off a listed one is refused, and so is another user's home.
 - The launcher passes the commit into the container, which has no ``.git``:
@@ -463,6 +464,9 @@ def test_ben_004_a_file_no_round_writes_is_refused(run_cli, home: Path, tmp_path
     "text",
     [
         "/home/bench/.ssh/id_ed25519",
+        # The home itself, as a sibling's environment says it (HOME=/home/bench).
+        "HOME=/home/bench",
+        "/Users/bench",
         "/home/bench/escape/callgate.toml",
         "/Users/bench/escape/callgate.toml",
         "/tmp/cgrp",
@@ -494,7 +498,7 @@ def test_ben_004_a_place_of_the_harness_passes_the_scan(
         ("/home/runner/work/callgate", "local-path"),
         ("/Users/runner/work/callgate", "local-path"),
         ("/home/bencher/.ssh/id_ed25519", "local-path"),
-        ("/home/bench", "local-path"),
+        ("/home/bench.old/x", "local-path"),
         # Another address of the same private range.
         ("http://169.254.169.253/", "host"),
     ],
