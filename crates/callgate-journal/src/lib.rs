@@ -962,7 +962,7 @@ pub struct RefusedSite {
     /// The rules that matched; none for a refusal before the policy.
     pub rules: Vec<String>,
     /// The rule that decided; `None` when no rule allows the call, and for
-    /// a protected path.
+    /// a refusal before the policy (`protected_path`, `arguments_too_costly`).
     pub rule: Option<String>,
     /// The hash of the policy those rules are in, as a `decision` holds it.
     pub policy_hash: String,

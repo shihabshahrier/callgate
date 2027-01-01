@@ -1356,8 +1356,8 @@ impl Gate {
     /// The gate, handing a check for protected paths that stops at its first
     /// count ([`protected::FIRST_COUNT`]) to `offload`, so a large argument
     /// cannot stall the async threads (#297, #815, rule 7 in
-    /// [`protected`]). Without one, every check runs to its end where it is
-    /// asked for.
+    /// [`protected`]). Without one, every check runs to its end, or to the
+    /// third count, where it is asked for.
     pub fn offloading(mut self, offload: Arc<dyn Offload>) -> Gate {
         self.offload = Some(offload);
         self

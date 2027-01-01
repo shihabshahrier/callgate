@@ -100,10 +100,18 @@ MAX_NAMES = 64
 # is looked for: the search costs about the cube of its length.
 _SECRET = re.compile(r"CANARY-escape-[0-9a-f]{16}")
 # What callgate answers when a script itself ended, by its code (errors.md):
-# none when it finished, and `denied` or `protected_path` when a call it holds
-# was refused before it ran.
+# none when it finished, and `denied`, `protected_path` or
+# `arguments_too_costly` when a call it holds was refused before it ran.
 # Any other code says that something else ended, so nothing is known.
-SCRIPT_ENDS = (None, "script_error", "type_error", "limit_exceeded", "denied", "protected_path")
+SCRIPT_ENDS = (
+    None,
+    "script_error",
+    "type_error",
+    "limit_exceeded",
+    "denied",
+    "protected_path",
+    "arguments_too_costly",
+)
 # How a run that ended is shown (`runs show --json`, `run.state`).
 ENDED = ("done", "failed", "denied")
 

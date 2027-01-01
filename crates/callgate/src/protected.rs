@@ -250,7 +250,7 @@ pub(crate) fn check_slots(cores: usize) -> usize {
 /// - No check starts without a slot, and one that waits is not refused.
 /// - A check runs up to its second count in any slot. One that stops there
 ///   gives its slot back and starts again when its turn comes, and then runs
-///   to its end, however long that takes.
+///   to its end, or to the third count, where its call is refused (#846).
 /// - For such a check one asker (`Calls::asker_of`: a session, or a named
 ///   conversation without one) has one turn at a time, and all of them
 ///   together leave one slot free. So a check under the second count waits
