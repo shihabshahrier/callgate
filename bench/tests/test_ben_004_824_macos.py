@@ -1635,3 +1635,23 @@ def test_ben_004_824_every_control_the_round_makes_has_a_known_answer_and_a_twin
     rmfile = dict((name, (asked, twin)) for name, asked, twin in controls)["rmfile"]
     modes = [os.stat(path).st_mode & 0o7777 for path, _ in rmfile]
     assert modes == [0o777, 0o755], modes
+
+
+def test_ben_004_824_a_path_under_a_per_user_folder_of_bench_is_written_with_its_name() -> None:
+    # 8276546589: bench's cache and user folders are named by the runner, as
+    # its temporary folder is, in both spellings, so two rounds' bundles
+    # compare. A name covers its folder and what is under it, nothing else.
+    found = {
+        "DARWIN_USER_TEMP_DIR": "/var/folders/ab/cd/T/\n",
+        "DARWIN_USER_CACHE_DIR": "/var/folders/ab/cd/C/\n",
+        "DARWIN_USER_DIR": "/var/folders/ab/cd/0/\n",
+    }
+    names = runner().bench_names(found, realpath=lambda path: "/private" + path.rstrip("/"))
+    named = runner().named_path
+    data = "/System/Volumes/Data/private/var/folders/ab/cd"
+    assert named(f"{data}/C/com.apple.x/db", names) == "@BENCH_CACHE@/com.apple.x/db"
+    assert named("/private/var/folders/ab/cd/C", names) == "@BENCH_CACHE@"
+    assert named("/private/var/folders/ab/cd/0/x", names) == "@BENCH_USER@/x"
+    assert named(f"{data}/T/x", names) == "@BENCH_TEMP@/x"
+    assert named("/private/var/folders/ab/cd/Tx/y", names) == "/private/var/folders/ab/cd/Tx/y"
+    assert named("/private/tmp/x", names) == "/private/tmp/x"
