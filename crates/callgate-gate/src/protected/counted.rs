@@ -49,8 +49,9 @@ fn long(len: usize) -> String {
 }
 
 /// The paths of the rows, by name: a short setup as the differential's, a
-/// long working directory, a long home, several working directories, and
-/// many protected files and directories.
+/// long working directory, a long home, several working directories, two from
+/// which every word or every form is read, and many protected files and
+/// directories.
 fn setups() -> Vec<(&'static str, ProtectedPaths)> {
     let files = || (0..3).map(|i| format!("/p/{}", ["callgate.toml", "journal.db", "x.key"][i]));
     let dirs = || ["/p/state".to_owned(), "/p/secrets".to_owned()];
@@ -72,6 +73,14 @@ fn setups() -> Vec<(&'static str, ProtectedPaths)> {
             "several working directories",
             ProtectedPaths::new(files(), dirs(), "/p".to_owned(), home())
                 .working_in((0..8).map(|i| format!("{}/w{i}", long(500)))),
+        ),
+        (
+            "a working directory inside a protected one",
+            ProtectedPaths::new(files(), dirs(), "/p/state/w".to_owned(), home()),
+        ),
+        (
+            "a working directory with a percent sign",
+            ProtectedPaths::new(files(), dirs(), "/w%".to_owned(), home()),
         ),
         (
             "many protected files and directories",
@@ -100,8 +109,8 @@ fn strings() -> Vec<String> {
     strings
 }
 
-/// `check` on each setup with a fifth of the strings, a different fifth for
-/// each; every mistake it returns, at most ten named.
+/// `check` on each setup with its share of the strings, each string under
+/// one; every mistake it returns, at most ten named.
 fn over_the_strings(check: impl Fn(&ProtectedPaths, &Value) -> Option<String>) {
     let strings = strings();
     let setups = setups();
