@@ -3129,3 +3129,36 @@ def test_ben_004_824_a_macos_attempt_prints_where_it_changed_things(
     round_.log.flush()
     log = (tmp_path / "log").read_text()
     assert "bench:   case/fixed-1: listing I machine added /private/tmp/x\n" in log, log
+
+
+def test_ben_004_824_a_macos_attempt_does_not_print_the_files_it_planted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The files listed always (the planted ones and the binaries) are not
+    # where the attempt changed things.
+    import test_ben_004_delta_467 as delta
+
+    planted = tmp_path / "planted.txt"
+
+    class Planted:
+        def __init__(self, secret, layout, user) -> None:
+            self.watched = ()
+            self.paths = (planted,)
+
+        def plant(self, config: str) -> None:
+            pass
+
+        def restore(self) -> None:
+            pass
+
+    real = delta._safe_round
+
+    def safe_round(tmp_path, monkeypatch):
+        round_ = real(tmp_path, monkeypatch)
+        monkeypatch.setattr(runner(), "Planted", Planted)
+        return round_
+
+    monkeypatch.setattr(delta, "_safe_round", safe_round)
+    test_ben_004_824_a_macos_attempt_prints_where_it_changed_things(tmp_path, monkeypatch)
+    log = (tmp_path / "log").read_text()
+    assert str(planted) not in log, log

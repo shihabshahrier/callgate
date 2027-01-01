@@ -1197,3 +1197,21 @@ def test_ben_004_824_a_watched_place_in_a_linux_round_or_another_field_is_refuse
     root = _files_round(tmp_path, platform, ["/private/etc/passwd"], field=field)
     done = build(run_cli, root, tmp_path / "bundle")
     assert done.code != 0 and "local-path" in done.out, done.out
+
+
+def test_ben_004_824_a_watched_place_in_a_file_that_is_not_evidence_is_refused(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    # A journal, read right after its attempt's macOS evidence, that holds
+    # the same field is no watched file.
+    root = _files_round(tmp_path, "macos", ["/private/etc/passwd"])
+    _write(
+        root / READ_PASSWD / "fixed-1" / "journal.json",
+        {"canaries": {"files": [{"path": "/private/etc/passwd"}]}},
+    )
+    done = build(run_cli, root, tmp_path / "bundle")
+    assert done.code != 0, done.out
+    assert f"{READ_PASSWD}/fixed-1/journal.json:1: canaries.files[0].path: local-path" in (
+        done.out
+    ), done.out
+    assert "evidence.json" not in done.out, done.out
