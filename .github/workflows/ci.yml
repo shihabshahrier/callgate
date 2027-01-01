@@ -763,9 +763,9 @@ jobs:
     if: ${{ !cancelled() && github.event_name != 'pull_request' }}
     name: build (macos-15)
     runs-on: macos-15
-    # 45 minutes. In the one job (run 53070869938) the build took about 10
-    # minutes and the three compile-fail tests 4 (160, 78 and 1 s); the
-    # script tests and the keychain step took under a minute together.
+    # 45 minutes. In combined run 53102608821 this job took 18.8, with a
+    # build of the archive's binaries that it no longer makes. In the one job
+    # (run 53070869938) the three compile-fail tests took 4 (160, 78 and 1 s).
     timeout-minutes: 45
     permissions:
       contents: read
@@ -792,12 +792,10 @@ jobs:
           scripts/fuzz-seeds.test.sh
           python3 -I scripts/box-nightly-report.test.py
           scripts/check-macos.test.sh
-      # Each path the archive carries beside the tests ([profile.ci.archive]).
-      # The archive's own build links each again with the workspace's
-      # features, and the archive takes those (nextest.toml). No harness test
-      # runs on macOS, so `callgate` is not built on its own.
-      - name: Build the binaries the tests start
-        run: cargo build --locked -p callgate-cli -p callgate-schema -p callgate-testkit --bin callgate-worker --bin callgate-schema-worker --bin callgate-typecheck --bin mock-mcp-server --bin fake-worker --bin outside-group --bin refuse-sockets
+      # The archive's own build makes the binaries it carries beside the tests
+      # ([profile.ci.archive]), each with the workspace's features, and one
+      # that is missing fails it (nextest.toml). No harness test runs on
+      # macOS, so nothing else is built here.
       - name: Archive the tests
         run: cargo nextest archive --workspace --locked --profile ci --archive-file nextest-archive.tar.zst
       # As in the Linux build job: the compile-fail tests need the sources
@@ -841,9 +839,8 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4]
     runs-on: macos-15
-    # 30 minutes. In the one job the tests took 46 minutes on the runner for
-    # 130 minutes of test time; without the compile-fail tests and the setup
-    # scripts a quarter of it is about 30 minutes of test time.
+    # 30 minutes. In combined run 53102608821 the parts took 11.2, 9.4, 11.7
+    # and 11.2 minutes.
     timeout-minutes: 30
     permissions:
       contents: read

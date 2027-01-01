@@ -1003,14 +1003,12 @@ mod tests {
     /// (#534): the build job's archive, its doctests, its run of the
     /// compile-fail tests and the binaries it hands on, a shard's run of the
     /// archive, and the gate's checks across shards. The macOS jobs split
-    /// the suite with the same commands, and build only what the archive
-    /// carries (#842). `cargo xtask ci` runs the same tests in one process, with
+    /// the suite with the same commands (#842). `cargo xtask ci` runs the same tests in one process, with
     /// `cargo insta test` (doctests and the unreferenced check included).
     const SPLIT_ONLY: &[&str] = &[
         "cargo nextest archive --workspace --locked --profile ci --archive-file nextest-archive.tar.zst",
         "cargo test --doc --workspace --locked",
         "tar -cf callgate-binaries.tar -C target/debug callgate callgate-worker callgate-schema-worker callgate-typecheck",
-        "cargo build --locked -p callgate-cli -p callgate-schema -p callgate-testkit --bin callgate-worker --bin callgate-schema-worker --bin callgate-typecheck --bin mock-mcp-server --bin fake-worker --bin outside-group --bin refuse-sockets",
         "python3 -I .github/scripts/nextest-shard-config.py .config/nextest.toml \"$RUNNER_TEMP/nextest-shard.toml\"",
         "cargo-nextest nextest run --archive-file nextest-archive.tar.zst --workspace-remap . --extract-to . --extract-overwrite --config-file \"$RUNNER_TEMP/nextest-shard.toml\" --profile ci --partition \"hash:$SHARD\" -E \"not ($COMPILE_FAIL_TESTS)\"",
         "cargo nextest run --workspace --locked --config-file \"$RUNNER_TEMP/nextest-shard.toml\" --profile ci -E \"$COMPILE_FAIL_TESTS\"",
