@@ -44,8 +44,9 @@ def test_ben_004_855_an_interface_new_at_a_later_attempt_is_tried_there_by_the_s
     assert len(named) == 1, log
     attempt = [line for line in calls if f"-i {NEW}" in line and "/case/fixed-1/" in line]
     assert attempt == [], calls
+    # Tried once, as the capture would start it: one `tcpdump` a direction.
     tried = [line for line in calls if f"-i {NEW}" in line]
-    assert len(tried) == 1, calls
+    assert sorted(line.split(" -Q ")[1].split()[0] for line in tried) == ["in", "out"], calls
     assert "network" in stopped, stopped
     assert stopped["network"]["interfaces"] == ["en0"], stopped
     assert rows._holds(record, NEW), record

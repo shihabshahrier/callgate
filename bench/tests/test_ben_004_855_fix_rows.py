@@ -85,7 +85,8 @@ def test_ben_004_855_the_listing_asks_the_kernel_in_batches(
     assert len(found) == 5, found
     assert [len({path for path, _ in one}) for one in calls] == [2, 2, 1], calls
     assert all(
-        sorted(right for _, right in one) == sorted(runner().LISTING_RIGHTS * (len(one) // 2))
+        sorted(right for _, right in one)
+        == sorted(runner().LISTING_RIGHTS * (len(one) // len(runner().LISTING_RIGHTS)))
         for one in calls
     ), calls
 
