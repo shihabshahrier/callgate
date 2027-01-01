@@ -8,6 +8,7 @@ the switch (#534, the architect's answer of 2026-12-26).
 from __future__ import annotations
 
 import fnmatch
+import itertools
 import json
 import re
 import shutil
@@ -388,7 +389,7 @@ def test_ci_842_the_macos_build_runs_each_part_that_runs_once() -> None:
     carried = [Path(i["path"]).name for i in nextest["profile"]["ci"]["archive"]["include"]]
     words = runs[build].split()
     for name in carried:
-        assert any(a == "--bin" and b == name for a, b in zip(words, words[1:])), name
+        assert any(pair == ("--bin", name) for pair in itertools.pairwise(words)), name
     upload = next(
         s for s in steps if s.get("with", {}).get("path") == "nextest-archive.tar.zst"
     )
