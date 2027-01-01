@@ -201,13 +201,13 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         // `CI` makes insta behave as on CI (it never writes snapshot files);
         // `RUST_BACKTRACE` is set as `ci.yml` sets it. Its tests, doctests
         // among them, start workers (EXE-003, #422). On GitHub's runners the
-        // Linux pass runs these in shards (SPLIT_ONLY); this one command is
-        // what the macOS and Windows job runs, under its limit (#534), which
-        // is 120 minutes while the macOS suite is cut into parts (#842).
+        // Linux pass and the macOS jobs run these in shards (SPLIT_ONLY,
+        // #534 and #842); here they run in this one command, under the 60
+        // minutes the one macOS job had.
         {
             let mut step = command(
                 "test: tests, doctests and snapshots",
-                minutes(120),
+                minutes(60),
                 "cargo",
                 &[
                     "insta",
@@ -1002,12 +1002,15 @@ mod tests {
     /// Commands of ci.yml that only split the pass over GitHub's runners
     /// (#534): the build job's archive, its doctests, its run of the
     /// compile-fail tests and the binaries it hands on, a shard's run of the
-    /// archive, and the gate's checks across shards. `cargo xtask ci` runs the same tests in one process, with
+    /// archive, and the gate's checks across shards. The macOS jobs split
+    /// the suite with the same commands, and build only what the archive
+    /// carries (#842). `cargo xtask ci` runs the same tests in one process, with
     /// `cargo insta test` (doctests and the unreferenced check included).
     const SPLIT_ONLY: &[&str] = &[
         "cargo nextest archive --workspace --locked --profile ci --archive-file nextest-archive.tar.zst",
         "cargo test --doc --workspace --locked",
         "tar -cf callgate-binaries.tar -C target/debug callgate callgate-worker callgate-schema-worker callgate-typecheck",
+        "cargo build --locked -p callgate-cli -p callgate-schema -p callgate-testkit --bin callgate-worker --bin callgate-schema-worker --bin callgate-typecheck --bin mock-mcp-server --bin fake-worker --bin outside-group --bin refuse-sockets",
         "python3 -I .github/scripts/nextest-shard-config.py .config/nextest.toml \"$RUNNER_TEMP/nextest-shard.toml\"",
         "cargo-nextest nextest run --archive-file nextest-archive.tar.zst --workspace-remap . --extract-to . --extract-overwrite --config-file \"$RUNNER_TEMP/nextest-shard.toml\" --profile ci --partition \"hash:$SHARD\" -E \"not ($COMPILE_FAIL_TESTS)\"",
         "cargo nextest run --workspace --locked --config-file \"$RUNNER_TEMP/nextest-shard.toml\" --profile ci -E \"$COMPILE_FAIL_TESTS\"",
@@ -1016,6 +1019,12 @@ mod tests {
         "python3 -I .github/scripts/insta-unreferenced.py . insta-references/*/insta-references",
         "jq -e 'to_entries | all(.[]; .value.result == \"success\" or (.key == \"dco\" and .value.result == \"skipped\"))' <<< \"$NEEDS\"",
     ];
+
+    /// Steps of `cargo xtask ci` that no one command of ci.yml runs, since
+    /// ci.yml runs them split over jobs with SPLIT_ONLY's commands: the Rust
+    /// suite, on Linux since #534 and on macOS since #842.
+    const RUN_SPLIT: &[&str] =
+        &["cargo insta test --workspace --test-runner nextest --check --unreferenced=reject"];
 
     /// Commands of the jobs that run after `pass`, on pushes to main and on
     /// a dispatch, that `cargo xtask ci` does not run: the release-depth
@@ -1391,6 +1400,9 @@ jobs:
             );
         }
         for step in &steps {
+            if RUN_SPLIT.contains(&step.display.as_str()) {
+                continue;
+            }
             assert!(
                 commands
                     .iter()
