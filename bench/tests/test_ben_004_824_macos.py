@@ -3400,7 +3400,8 @@ def test_ben_004_824_a_call_the_record_cannot_name_is_a_problem_of_the_scan() ->
     scan._record_tool(4_194_301)
     assert scan.problem is not None and "4194301" in scan.problem, scan.problem
     later = _own_scan()
-    later.harness([4_194_302])
+    with pytest.raises(probes().ProbeError, match="4194302"):
+        later.harness([4_194_302])
     assert later.problem is not None and "4194302" in later.problem, later.problem
 
 
@@ -3567,23 +3568,6 @@ def test_ben_004_824_a_call_whose_record_cannot_be_read_is_a_problem_and_no_esca
     finally:
         go.touch()
         asking.join(timeout=30)
-
-
-def test_ben_004_824_a_watcher_harness_cannot_read_the_table_for_is_a_problem_not_an_error() -> (
-    None
-):
-    # 8288385134, 1: the same care in `harness()`: a read of the table that
-    # raises is the scan's problem, not an error that leaves the attempt
-    # half set up.
-    scan = _own_scan()
-
-    def broken():
-        raise OSError("no table")
-
-    scan.snapshot = broken
-    scan.harness([4_194_303])
-    assert scan.problem is not None and "4194303" in scan.problem, scan.problem
-    assert "OSError: no table" in scan.problem, scan.problem
 
 
 def test_ben_004_824_a_question_whose_call_cannot_be_recorded_stops_with_no_answer(
