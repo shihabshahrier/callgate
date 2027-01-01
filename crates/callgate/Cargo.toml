@@ -76,7 +76,7 @@ rustix = { workspace = true, features = ["fs"] }
 
 # The journal's drive type, for the same (#589, APP-006).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.101", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 # The benches (`benches/`, G7) use the facade's `bench` entry points.

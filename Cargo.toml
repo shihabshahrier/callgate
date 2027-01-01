@@ -47,11 +47,11 @@ apple-native-keyring-store = { version = "1.0.2", default-features = false, feat
 windows-native-keyring-store = { version = "1.1.0", default-features = false }
 zbus-secret-service-keyring-store = { version = "1.0.1", default-features = false, features = ["rt-async-io-crypto-rust"] }
 # `callgate secrets set`'s no-echo prompt on a terminal (CRD-001).
-rpassword = "7.5.4"
+rpassword = "8.0.0"
 fs4 = { version = "1.1.0", default-features = false }
 # Output-schema validation (ADR-012): no remote or file `$ref` resolution, and
 # numbers as the workspace's arbitrary-precision serde_json holds them.
-jsonschema = { version = "0.65.0", default-features = false, features = ["arbitrary-precision"] }
+jsonschema = { version = "0.67.0", default-features = false, features = ["arbitrary-precision"] }
 base64 = "0.23.1"
 # Operating-system randomness: run ids and the journal MAC key (EXP-003).
 getrandom = "0.4.3"
@@ -70,7 +70,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 # CEL without chrono (no clock functions: decisions are deterministic) or its
 # regex feature: policies get their own matches(), with literal patterns
 # compiled once at load (#31).
-cel = { version = "0.15.0", default-features = false }
+cel = { version = "0.16.1", default-features = false }
 # Linear-time regular expressions (no backtracking, so no ReDoS) for matches().
 regex = "1.13.1"
 # The syntax tree of a matches() pattern, to refuse escapes with a Unicode
@@ -81,7 +81,7 @@ regex-syntax = { version = "0.8.11", default-features = false, features = ["std"
 # check-fuzz` (TRU-003) reads Rust source as syntax and scans its tokens for
 # the marker trait (ruling 3 on #253), both with line numbers from
 # proc-macro2's span locations. Both already in the tree through derives.
-syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "visit"] }
+syn = { version = "3.0.9", default-features = false, features = ["full", "parsing", "visit"] }
 proc-macro2 = { version = "1.0.107", default-features = false, features = ["span-locations"] }
 # `xtask site` (DX-003, #693): the built site's HTML read for its references,
 # policy and anchors (the tokenizer only), and the staged pages' links.
@@ -94,7 +94,7 @@ futures-util = { version = "0.3.34", default-features = false }
 bytes = "1.12.1"
 # SSE events parsed as rmcp parses them, from callgate's own bounded HTTP
 # client (#170). Already in the tree through rmcp.
-sse-stream = { version = "0.2.6", default-features = false }
+sse-stream = { version = "0.3.0", default-features = false }
 # Header names and values for rmcp's `custom_headers` (`[server] headers`, #17).
 http = "1.5.0"
 rmcp = { version = "3.9.0", default-features = false }
@@ -144,16 +144,16 @@ monty-type-checking = { version = "=1.7.0", default-features = false }
 # does not build against 0.28.6 (`cycle_initial` takes a fourth argument),
 # so the three salsa crates are pinned at 0.28.5 for the checker alone.
 # 0.28.5 is the first release without RUSTSEC-2026-0308.
-salsa = { version = "=0.28.5", default-features = false }
-salsa-macros = "=0.28.5"
-salsa-macro-rules = "=0.28.5"
+salsa = { version = "=0.29.0", default-features = false }
+salsa-macros = "=0.29.0"
+salsa-macro-rules = "=0.29.0"
 # A stack of a named size on a confined process's main thread, allocated
 # before it is confined: the worker's (#495) and the type checker's (ruling
 # 8044945570 on #251). Already in the lockfile, through the parser's
 # `stacker` feature.
 stacker = "0.1.25"
 # Integers of any size between JSON and the interpreter (the worker).
-num-bigint = "0.4.8"
+num-bigint = "0.5.1"
 # The worker's global allocator, so Monty's memory limit holds (EXE-003).
 monty-alloc = { version = "=1.7.0", default-features = false }
 # Worker confinement on Linux (ADR-007): a seccomp allowlist and Landlock
@@ -162,7 +162,7 @@ seccompiler = { version = "0.5.0", default-features = false }
 landlock = { version = "0.4.7", default-features = false }
 # Raw-descriptor and ptrace calls the worker's start-up and probes need,
 # without unsafe code.
-nix = { version = "0.31.3", default-features = false }
+nix = { version = "0.32.0", default-features = false }
 libc = "0.2.191"
 
 # Test-only crates (dev-dependencies). Versions from docs/engineering/testing.md where listed.
@@ -170,7 +170,7 @@ assert_cmd = "2.2.2"
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support", "async_tokio"] }
 insta = "1.49.0"
 proptest = "1.12.0"
-rstest = "0.28.0"
+rstest = "0.29.1"
 # CON-002 (#17): the tests read goose's `config.yaml` back after `init`
 # rewires it. A maintained YAML 1.2 parser (MIT OR Apache-2.0).
 saphyr = { version = "0.5.0", default-features = false }
@@ -181,9 +181,9 @@ saphyr = { version = "0.5.0", default-features = false }
 # stack on the heap where a script recurses it deep (#486): named here, so
 # every crate that parses a script has it, not only those that build with
 # Monty.
-ruff_python_ast = "=0.0.21"
-ruff_python_parser = { version = "=0.0.21", features = ["stacker"] }
-ruff_text_size = "=0.0.21"
+ruff_python_ast = "=0.0.25"
+ruff_python_parser = { version = "=0.0.25", features = ["stacker"] }
+ruff_text_size = "=0.0.25"
 # A descriptor without close-on-exec, for the sandbox test that a worker
 # inherits only stdin, stdout and stderr (EXE-002). Already in the lockfile.
 rustix = { version = "1.1.6", default-features = false, features = ["std"] }
