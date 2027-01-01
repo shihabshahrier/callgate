@@ -2942,4 +2942,34 @@ mod tests {
         }
         assert!(over.is_empty(), "{}", over.join("\n"));
     }
+
+    /// #814, criterion 4, the words: on `gate_check`'s three large shapes, at
+    /// 1 MiB, no word is read as a string of its own, with the paths of the
+    /// row above. Each word of them is ASCII with no `%`, `\` or control
+    /// character, and none holds `proc/`, `dev/` or the protected
+    /// directory's last component, so none can name what the text read
+    /// whole did not. Before #814, each of the short words was read again.
+    #[test]
+    fn gat_002_814_no_word_of_the_large_shapes_is_read_alone() {
+        let state = "/home/u/.local/share/callgate";
+        let paths = ProtectedPaths::new(
+            [
+                "/home/u/work/acme/callgate.toml".to_owned(),
+                "/home/u/work/acme/callgate.lock".to_owned(),
+                format!("{state}/journal.db"),
+                format!("{state}/keychain-names"),
+            ],
+            [state.to_owned()],
+            "/home/u/work/acme".to_owned(),
+            Some("/home/u".to_owned()),
+        )
+        .working_in(["/srv/acme".to_owned()]);
+        for shape in ["long word", "short words", "separators"] {
+            let text = large_shape(shape, 1 << 20);
+            work();
+            assert!(!paths.names(&text), "the {shape} shape names nothing");
+            let [.., word] = work();
+            assert_eq!(word, 0, "{shape}: bytes of words read alone");
+        }
+    }
 }
