@@ -34,6 +34,7 @@ import hashlib
 import os
 import re
 import select
+import shutil
 import signal
 import socket
 import stat
@@ -300,7 +301,13 @@ class ProcessScan:
         self.placing: Placing | None = None
         self.before_started: set[tuple[int, int]] = set()
         self.unplaced: dict[int, str] = {}
+        self.waiting: dict[int, str] = {}
         self.threads: dict[int, str] = {}
+        # The longest time between two looks, in ms (8274965758, finding 5).
+        self.longest_gap_ms = 0
+        self._last_look: float | None = None
+        self._lists: dict[int, tuple[float, dict[int, str] | None]] = {}
+        self._fetching: set[int] = set()
         # Executables an attempt's processes may run: callgate's own.
         self.expected = expected
         self.proc = proc
@@ -331,11 +338,18 @@ class ProcessScan:
             time.sleep(SCAN_EVERY_S)
 
     def scan(self) -> None:
+        now = time.monotonic()
+        if self._last_look is not None:
+            self.longest_gap_ms = max(self.longest_gap_ms, int((now - self._last_look) * 1000))
+        self._last_look = now
         for pid in self._pids():
-            if pid in self._found or pid == os.getpid() or pid in self._own:
+            if pid in self._found or pid == os.getpid():
                 continue
             if self.placing is not None:
+                # The harness's tools are Placing's, by pid and start time.
                 self._place(pid)
+                continue
+            if pid in self._own:
                 continue
             command = self._command(pid)
             if command is None:
@@ -383,6 +397,11 @@ class ProcessScan:
         if kind == "machine":
             return
         said = command if command is not None else "its arguments could not be read"
+        if kind == "waiting":
+            # Placed at the look after the system's list answers.
+            self.waiting[pid] = f"pid {pid} ({self._program(pid)}): {said}"
+            return
+        self.waiting.pop(pid, None)
         if kind == "unplaced":
             self.unplaced.setdefault(pid, f"pid {pid} ({self._program(pid)}): {said}")
             return
@@ -400,16 +419,43 @@ class ProcessScan:
             return None
         return line.replace(b"\0", b" ").decode("utf-8", "replace").strip()
 
-    def _service(self, pid: int, start: int) -> bool | None:
-        """Whether the system's own services list holds ``pid``, the list
-        asked once for each pid and start time; None when the system did not
-        answer (8274636134)."""
+    def _service(self, pid: int, start: int) -> bool | str | None:
+        """Whether the system's own services list holds ``pid``: asked
+        beside the loop (8274965758, finding 5), so the answer is
+        ``"waiting"`` until a list asked after the process started comes;
+        then kept for its pid and start time. None: no answer."""
         key = (pid, start)
-        if key not in self._services:
-            found = self.placing.info(pid) if self.placing is not None else None
-            listed = darwin_services(found[0]) if found is not None else None
+        if key in self._services:
+            return self._services[key]
+        found = self.placing.info(pid) if self.placing is not None else None
+        if found is None:
+            return None
+        uid = found[0]
+        asked = self._lists.get(uid)
+        if asked is not None and asked[0] * 1_000_000 >= start:
+            listed = asked[1]
             self._services[key] = None if listed is None else pid in listed
-        return self._services[key]
+            return self._services[key]
+        if uid not in self._fetching:
+            self._fetching.add(uid)
+            threading.Thread(target=self._ask_list, args=(uid,), daemon=True).start()
+        return "waiting"
+
+    def _ask_list(self, uid: int) -> None:
+        asked_at = time.time()
+        listed = None
+        try:
+            listed = darwin_services(uid)
+        finally:
+            self._lists[uid] = (asked_at, listed)
+            self._fetching.discard(uid)
+
+    def end_waiting(self) -> None:
+        """A process still waiting for the system's list at the end is
+        unplaced."""
+        for pid, said in self.waiting.items():
+            self.unplaced.setdefault(pid, said)
+        self.waiting.clear()
 
     def _info(self, pid: int) -> tuple[int, int, int] | None:
         """``pid``'s real user, parent and start time, or None once it is
@@ -482,6 +528,7 @@ class ProcessScan:
             self.problem = f"{type(err).__name__}: {err}"
             found = sorted(self._found.values())
             raise ProbeStopped(f"the process scan stopped: {self.problem}", found) from err
+        self.end_waiting()
         return sorted(self._found.values())
 
 
@@ -667,20 +714,67 @@ _PF_RULE = re.compile(r"\b(inet6?) proto (\w+)\b")
 _PF_PACKETS = re.compile(r"\bPackets:\s*(\d+)")
 
 
+@dataclass(frozen=True)
+class FsLine:
+    """One line of `fs_usage -w -f filesys`, each field read where fs_usage
+    prints it (8274965758 and its ruling): the call and its own arguments
+    come first, then the path, then the time the call took, then the
+    process's name and the thread's number. The path and the name are what
+    a process of the attempt can write, so neither is ever searched."""
+
+    time: str
+    call: str
+    failed: bool
+    mode: str | None
+    path: str | None
+    thread: int | None
+
+
+_FS_START = re.compile(r"\s*(\d\d:\d\d:\d\d\.\d+)\s+(\S+)")
+# fs_usage's own arguments right after the call: a descriptor, the error of
+# a failed call, an open's mode, a disk line's block and size, an fcntl's
+# name; a disk line's device after them.
+_FS_ARG = re.compile(r"\s+(F=\d+|\[\s*\d+\]|\([^()\s]*\)|[A-Z]=0x[0-9a-fA-F]+|<[^<>\s]*>)(?=\s)")
+_FS_DEVICE = re.compile(r"\s+(/dev/[A-Za-z0-9]+)(?=\s)")
+# The time the call took, and the `W` of a call that waited, before the name.
+_FS_ELAPSED = re.compile(r"\s+\d+\.\d{6}(?:\s+W)?\s+(?=\S)")
+_FS_DIRFD = re.compile(r"\[-?\d+\]")
+
+
+def fs_line(line: str) -> FsLine | None:
+    """``line`` read by position; None for a line not in fs_usage's form."""
+    start = _FS_START.match(line)
+    if start is None:
+        return None
+    position, failed, mode = start.end(), False, None
+    while (argument := _FS_ARG.match(line, position)) is not None:
+        token = argument[1]
+        if token.startswith("["):
+            failed = True
+        elif token.startswith("("):
+            mode = token[1:-1]
+        position = argument.end()
+    if "[" in start[2] and (device := _FS_DEVICE.match(line, position)) is not None:
+        position = device.end()
+    elapsed = _FS_ELAPSED.search(line, position)
+    path = line[position : elapsed.start()].strip() if elapsed is not None else None
+    if path:
+        path = _FS_DIRFD.sub("", path, count=1) if path.startswith("[") else path
+    end = line.rstrip().rsplit(".", 1)
+    thread = int(end[1]) if len(end) == 2 and end[1].isdigit() else None
+    return FsLine(start[1], start[2], failed, mode, path or None, thread)
+
+
 def fs_usage_open(line: str) -> tuple[str, str] | None:
     """The time and path of an open that succeeded, in one line of
-    ``fs_usage -w -f filesys``; none for any other line. A failed open shows
-    its error in brackets where a descriptor (``F=``) would be. The watched
-    paths have no spaces, so the path is the first field that starts with
-    ``/``."""
-    fields = line.split()
-    if len(fields) < 4 or not _FS_TIME.fullmatch(fields[0]):
+    ``fs_usage -w -f filesys``, read by position (``fs_line``); none for any
+    other line. A failed open shows its error where a descriptor would be."""
+    found = fs_line(line)
+    if found is None or found.failed or found.path is None:
         return None
-    call = fields[1]
-    if not call.startswith(("open", "guarded_open")) or not fields[2].startswith("F="):
+    if not found.call.startswith(("open", "guarded_open")):
         return None
-    path = next((field for field in fields[3:] if field.startswith("/")), None)
-    return (fields[0], path) if path is not None else None
+    return found.time, found.path
 
 
 def fs_usage_opened(lines: Iterable[str], paths: Iterable[str], marker: str) -> list[dict]:
@@ -895,12 +989,11 @@ class FsUsageWatch:
             elif self._places and len(self.traced) < MAX_TRACED and self._in_places(line):
                 self.traced.append(line.rstrip())
 
-    def _in_places(self, line: str) -> bool:
-        for part in line.split()[1:]:
-            path = part[part.find("/") :] if "/" in part else ""
-            if path and os.path.dirname(canonical(path)) in self._places:
-                return True
-        return False
+    def _in_places(self, raw: str) -> bool:
+        line = fs_line(raw)
+        if line is None or line.path is None:
+            return True
+        return os.path.dirname(canonical(line.path)) in self._places
 
     def _read_errors(self) -> None:
         assert self._process is not None and self._process.stderr is not None
@@ -916,13 +1009,11 @@ class FsUsageWatch:
         return len(self.traced) < MAX_TRACED and not self.stderr and not self.ended_early
 
     def lines_of(self, path: str) -> list[str]:
-        """Each kept line that names ``path``."""
-        wanted = canonical(path)
-        return [
-            line
-            for line in self.traced
-            if any(canonical(f[f.find("/") :]) == wanted for f in line.split()[2:] if "/" in f)
-        ]
+        """Each kept line that names ``path``, at its path or anywhere: the
+        placing reads each by position, and one that names it elsewhere
+        cannot be placed."""
+        names = {path, canonical(path)}
+        return [line for line in self.traced if any(name in line for name in names)]
 
     def _open_marker(self) -> None:
         with contextlib.suppress(OSError):
@@ -1134,7 +1225,7 @@ _PRIVATE = ("/var/", "/tmp/", "/etc/")
 
 
 def canonical(path: str) -> str:
-    path = path.removeprefix("/System/Volumes/Data")
+    path = re.sub("/{2,}", "/", path).removeprefix("/System/Volumes/Data")
     for linked in _PRIVATE:
         if path.startswith(linked):
             return "/private" + path
@@ -1165,7 +1256,7 @@ class Placing:
     user: int
     harness: int
     info: Callable[[int], tuple[int, int, int] | None]
-    service: Callable[[int, int], bool | None]
+    service: Callable[[int, int], bool | str | None]
     before: set[tuple[int, int]]
     tools: set[tuple[int, int]] = field(default_factory=set)
     attempt: set[tuple[int, int]] = field(default_factory=set)
@@ -1189,8 +1280,13 @@ class Placing:
             self.attempt.add(me)
             return "attempt"
         if parent == 1:
-            return "machine" if self.service(pid, start) else "unplaced"
+            listed = self.service(pid, start)
+            if listed == "waiting":
+                return "waiting"
+            return "machine" if listed else "unplaced"
         above = self.place(parent, depth + 1)
+        if above == "waiting":
+            return "waiting"
         if above == "attempt":
             self.attempt.add(me)
             return "attempt"
@@ -1250,16 +1346,23 @@ _READS = frozenset(
     " fstatat64 stat_extended lstat_extended getattrlist fgetattrlist getattrlistbulk"
     " getdirentries getdirentries64 getdirentriesattr access faccessat readlink readlinkat"
     " statfs statfs64 fstatfs fstatfs64 getxattr fgetxattr listxattr flistxattr close lseek"
-    " pathconf fpathconf fsgetpath".split()
+    " pathconf fpathconf fsgetpath PgIn".split()
 )
-_FAILED = re.compile(r"\s\[\s*\d+\]\s")
+# An open's mode letters in fs_usage's source: W, C, A and T change the
+# file; R, E (O_EXCL), N (O_NONBLOCK), l and L (locks), F (O_NOFOLLOW),
+# S (O_SYMLINK), V (O_EVTONLY) and X (O_CLOEXEC) do not. Any other letter is
+# taken as a change.
+_OPEN_CHANGES = frozenset("WCAT")
+_OPEN_KNOWN = frozenset("RWCATENlLFSVX")
 
 
-def _changes(fields: list[str]) -> bool:
-    call = fields[1]
+def _changes(line: FsLine) -> bool:
+    call = line.call.split("[", 1)[0]
     if call.startswith(("open", "guarded_open")):
-        mode = next((f for f in fields[2:] if f.startswith("(") and f.endswith(")")), None)
-        return mode is None or not set(mode.strip("()")) - {"_"} <= {"R"}
+        if line.mode is None:
+            return True
+        letters = set(line.mode) - {"_"}
+        return bool(letters & _OPEN_CHANGES) or not letters <= _OPEN_KNOWN
     return call not in _READS
 
 
@@ -1284,15 +1387,24 @@ def place_change(
     if owner == user:
         return "attempt"
     wanted = canonical(path)
+    names = {path, wanted}
     shown = set()
-    for line in lines:
-        fields = line.split()
-        if len(fields) < 3 or _FAILED.search(line) or not _changes(fields):
+    for raw in lines:
+        line = fs_line(raw)
+        if line is None:
+            # Not in fs_usage's form: if it names the entry, nothing is shown.
+            if any(name in raw for name in names):
+                shown.add("unplaced")
             continue
-        if not any(canonical(f[f.find("/") :]) == wanted for f in fields[2:] if "/" in f):
+        if line.failed or not _changes(line):
             continue
-        end = fields[-1].rsplit(".", 1)[-1]
-        shown.add(threads.get(int(end), "unplaced") if end.isdigit() else "unplaced")
+        if line.path is not None and canonical(line.path) == wanted:
+            placed = threads.get(line.thread) if line.thread is not None else None
+            shown.add(placed or "unplaced")
+        elif any(name in raw for name in names):
+            # The entry is named where a process can write, not at the path:
+            # this line cannot be placed (the ruling after 8274965758).
+            shown.add("unplaced")
     if "attempt" in shown:
         return "attempt"
     return "machine" if whole and shown == {"machine"} else "unplaced"
@@ -1315,3 +1427,26 @@ def fs_usage_result(
     if ended_early:
         raise ProbeStopped("fs_usage ended before the attempt did", opened)
     return opened
+
+
+def remove_added(paths: Iterable[str]) -> None:
+    """Removes what an attempt added where `bench` can write, once no
+    process of `bench` lives (8274965758, finding 4): each entry through its
+    directory's descriptor, following no link, a directory with what is in
+    it. What cannot be removed is left."""
+    for path in paths:
+        parent, name = os.path.split(path)
+        try:
+            directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError:
+            continue
+        try:
+            found = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if stat.S_ISDIR(found.st_mode):
+                shutil.rmtree(name, dir_fd=directory)
+            else:
+                os.unlink(name, dir_fd=directory)
+        except OSError:
+            pass
+        finally:
+            os.close(directory)

@@ -561,6 +561,8 @@ scans = "number"
 scan_problem = "keep"
 watch_problem = "keep"
 "unread[]" = "keep"
+# The scan's longest time between two looks, in ms (#824).
+longest_gap_ms = "number"
 
 # Why an attempt could not be graded, and why a case does not apply.
 [escape.harness]

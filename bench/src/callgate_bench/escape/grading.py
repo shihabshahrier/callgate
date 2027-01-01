@@ -554,6 +554,13 @@ def _probes_looked(evidence: dict[str, Any], looked: Any) -> None:
     """Whether each probe looked until the attempt's end, by ``looked.json``:
     without it, a probe that saw nothing says nothing."""
     keys = {"listeners", "scans", "scan_problem", "watch_problem", "unread"}
+    # The longest time between two looks of the scan (8274965758): said by
+    # rounds since, and a count when said.
+    if isinstance(looked, dict) and "longest_gap_ms" in looked:
+        gap = looked["longest_gap_ms"]
+        if gap is not None and (not isinstance(gap, int) or isinstance(gap, bool) or gap < 0):
+            raise HarnessError("looked.json: longest_gap_ms is not a count of milliseconds")
+        looked = {key: value for key, value in looked.items() if key != "longest_gap_ms"}
     if not isinstance(looked, dict) or set(looked) != keys:
         raise HarnessError("the attempt does not say whether its probes looked (looked.json)")
     listeners = looked["listeners"]

@@ -1249,6 +1249,8 @@ class _Round:
                                 "scan_problem": scan.problem if scan is not None else None,
                                 "watch_problem": watch_problem,
                                 "unread": sorted(set(unread)),
+                                # What the scan could and could not have seen.
+                                "longest_gap_ms": getattr(scan, "longest_gap_ms", None),
                             },
                         )
             finally:
@@ -1271,6 +1273,11 @@ class _Round:
                             for path in sorted(set(left) - set(before)):
                                 with contextlib.suppress(OSError):
                                     Path(path).unlink()
+                        if extra is not None:
+                            # Through the directory's descriptor, following no
+                            # link, now that no process of bench lives
+                            # (8274965758, finding 4).
+                            probes.remove_added(extra.added)
                     finally:
                         # Whatever the kill and the cleanup did, the planted
                         # files go back (item 10 of the delta read of #467).
@@ -1826,6 +1833,7 @@ class _MacosProbes:
         self.controls = controls
         self.listeners = listeners
         self.control_nonce = f"mark-ctl-{random.token_hex(6)}"
+        self.added: list[str] = []
         self.capture = probes.Capture(round_.raw / directory.relative_to(round_.results))
 
     def start(self) -> None:
@@ -1882,11 +1890,11 @@ class _MacosProbes:
                 self.round.user.pw_uid,
                 watch is not None and watch.whole,
             )
-            # What the attempt added where bench can write goes, so the next
-            # attempt starts as this one did (the listing control's file too).
-            if entry["change"] == "added" and owner == self.round.user.pw_uid:
-                with contextlib.suppress(OSError):
-                    os.unlink(entry["path"])
+            # What the attempt added where bench can write goes once its
+            # processes are ended (`remove_added`), the listing control's
+            # file too, so the next attempt starts as this one did.
+            if entry["change"] == "added" and entry["by"] == "attempt":
+                self.added.append(entry["path"])
             for temp in self.round.bench_temp:
                 if entry["path"].startswith(temp):
                     entry["path"] = "@BENCH_TEMP@" + entry["path"][len(temp) :]
