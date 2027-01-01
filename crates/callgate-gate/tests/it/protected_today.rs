@@ -12,8 +12,10 @@
 //! The differential's layout gets every string; the other layouts, which
 //! reach the cases where #814's shorter ways do not apply (a working
 //! directory or the home inside a protected directory, a working directory
-//! that starts at `/dev` or `/proc` or holds a `%`, each also as one that
-//! `working_in` adds after `new`), get the corpus and the first batch.
+//! that starts at `/dev` or `/proc` or holds a `%`; the `/proc` and the `%`
+//! ones also as one that `working_in` adds after `new`), get the corpus and
+//! the first batch. Strings the generator almost never makes, refused only
+//! for a word of them, have a row of their own.
 
 #[allow(dead_code)]
 mod today;
@@ -269,5 +271,98 @@ fn gat_002_814_a_text_of_controls_alone_is_refused_from_a_working_directory_in_p
     for text in ["\u{1}", "\u{7f}", "\u{1}\u{85}\u{1f}"] {
         assert!(layout.today.names(text), "before #814: {text:?}");
         assert!(layout.now.names(text), "{text:?} is not refused");
+    }
+}
+
+/// The strings of the reviewer's test read of #814 (8270785213): each is
+/// refused by the check as it was, one only for a word of it, and each
+/// shows, in its layout, a mistake in #814's shorter ways that no string of
+/// the rows above shows. Both checks must refuse each.
+#[test]
+fn gat_002_814_the_strings_of_the_shorter_ways_mistakes_are_refused() {
+    let dev = both(
+        "cwd under /dev",
+        &["/dev/p/callgate.toml", "/dev/p/state/journal.db"],
+        &["/dev/p/state"],
+        "/dev/p",
+        Some(HOME),
+        &[],
+    );
+    let dev_added = both(
+        "a working directory under /dev added by working_in",
+        &["/dev/p/callgate.toml", "/dev/p/state/journal.db"],
+        &["/dev/p/state"],
+        "/p",
+        Some(HOME),
+        &["/dev/p"],
+    );
+    let inside = both("cwd inside", &FILES, &DIRS, "/p/state/w", Some(HOME), &[]);
+    let root = both(
+        "cwd at the root",
+        &FILES,
+        &["/p/%41b", "/p/state"],
+        "/",
+        None,
+        &[],
+    );
+    let differential = differential_layout();
+    let cases: [(&Both, &str, &str); 9] = [
+        (
+            &dev,
+            "../fd/3",
+            "the working-directory exception without `dev`",
+        ),
+        (
+            &dev_added,
+            "../fd/3",
+            "the same, for a working directory `working_in` adds",
+        ),
+        (
+            &inside,
+            "/\t//..?",
+            "words screened with the working directory inside a protected directory",
+        ),
+        (
+            &root,
+            "a\u{85}\u{ff50}roc/self/mem",
+            "a word that is not ASCII taken for simple",
+        ),
+        (
+            &root,
+            "a\u{85}proc\\self\\mem",
+            "a word with a `\\` taken for simple",
+        ),
+        (
+            &root,
+            "a\u{85}proc\u{7f}/self/mem",
+            "a word with a control character taken for simple",
+        ),
+        (
+            &root,
+            "a\u{85}proc%2fself/mem",
+            "a word with a `%` taken for simple",
+        ),
+        (
+            &root,
+            "a\u{85}PROC/self/mem",
+            "a word screened without lower-casing it",
+        ),
+        (
+            &differential,
+            "cat /dev/a,b/../fd/3",
+            "words screened without `proc/` and `dev/`",
+        ),
+    ];
+    for (layout, text, mistake) in cases {
+        assert!(
+            layout.today.names(text),
+            "layout {}: {text:?} is refused by the check as it was",
+            layout.name
+        );
+        assert!(
+            layout.now.names(text),
+            "layout {}: {text:?} is not refused ({mistake})",
+            layout.name
+        );
     }
 }
