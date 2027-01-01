@@ -739,11 +739,14 @@ mod tests {
         // #801, criterion 4: the budgets held today are unchanged, and the
         // new cases of `gate_check` are reported only; #814's criterion 5
         // adds the text that holds what a path needs at every step, and its
-        // criterion 6 holds the three large shapes to 25 ms.
+        // criterion 6 holds the three large shapes to 25 ms. #822's criterion
+        // 3 adds source code, reported only.
         let new: Vec<&Budget> = BUDGETS
             .iter()
             .filter(|budget| {
-                budget.measured.ends_with("_protected") || budget.measured.contains("_large")
+                budget.measured.ends_with("_protected")
+                    || budget.measured.contains("_large")
+                    || budget.measured.contains("_source")
             })
             .collect();
         let names: Vec<&str> = new.iter().map(|budget| budget.name).collect();
@@ -757,6 +760,10 @@ mod tests {
                 "gate_check_protected_large_short_words",
                 "gate_check_protected_large_separators",
                 "gate_check_protected_large_steps",
+                "gate_check_protected_source",
+                "gate_check_protected_source_no_name",
+                "gate_check_protected_large_source",
+                "gate_check_protected_large_source_no_name",
             ]
         );
         let large = Some(Limits {
